@@ -1069,8 +1069,8 @@ async fn the_folder_s_entries_through_ingest_read_as_a_stream_s_do() {
     ingest.folder_end(run, 0, None, Some(ATTEMPT)).await.unwrap();
     assert!(entry(&server, run).get("ended").is_none());
     // The counts, and a rank whose liveness cannot be judged.
-    ingest.folder_lines(run, 0, 4, 1).unwrap();
-    ingest.folder_liveness(run, 0, Some("no beat file")).unwrap();
+    ingest.folder_lines(run, 0, 4, 1).await.unwrap();
+    ingest.folder_liveness(run, 0, Some("no beat file")).await.unwrap();
     let got = entry(&server, run);
     assert_eq!(
         (got["lines_skipped"].clone(), got["lines_left_out"].clone()),
@@ -1756,13 +1756,13 @@ async fn a_look_that_shows_nothing_new_about_a_run_let_go_of_changes_nothing() {
             .folder_beat(finished, 0, &let_go_beat(finished, 5, 15.0))
             .await
             .unwrap());
-        ingest.folder_lines(finished, 0, 2, 1).unwrap();
+        ingest.folder_lines(finished, 0, 2, 1).await.unwrap();
         ingest
             .folder_end(finished, 0, Some(closed.clone()), Some(ATTEMPT))
             .await
             .unwrap();
-        ingest.folder_liveness(unjudged, 0, Some("no beat file")).unwrap();
-        ingest.folder_lines(unjudged, 0, 4, 0).unwrap();
+        ingest.folder_liveness(unjudged, 0, Some("no beat file")).await.unwrap();
+        ingest.folder_lines(unjudged, 0, 4, 0).await.unwrap();
         ingest
             .folder_end(unjudged, 0, Some(closed.clone()), Some(ATTEMPT))
             .await
@@ -1804,10 +1804,10 @@ async fn a_look_that_shows_nothing_new_about_a_run_let_go_of_changes_nothing() {
                 .folder_end(finished, 0, Some(closed.clone()), Some(ATTEMPT))
                 .await
                 .unwrap();
-            ingest.folder_lines(finished, 0, 2, 1).unwrap();
-            ingest.folder_liveness(finished, 0, None).unwrap();
-            ingest.folder_liveness(unjudged, 0, Some("no beat file")).unwrap();
-            ingest.folder_lines(unjudged, 0, 4, 0).unwrap();
+            ingest.folder_lines(finished, 0, 2, 1).await.unwrap();
+            ingest.folder_liveness(finished, 0, None).await.unwrap();
+            ingest.folder_liveness(unjudged, 0, Some("no beat file")).await.unwrap();
+            ingest.folder_lines(unjudged, 0, 4, 0).await.unwrap();
             ingest
                 .folder_end(unjudged, 0, Some(closed.clone()), Some(ATTEMPT))
                 .await
@@ -1817,7 +1817,7 @@ async fn a_look_that_shows_nothing_new_about_a_run_let_go_of_changes_nothing() {
                 .await
                 .unwrap();
             ingest.folder_end(killed, 0, None, None).await.unwrap();
-            ingest.folder_lines(killed, 0, 0, 0).unwrap();
+            ingest.folder_lines(killed, 0, 0, 0).await.unwrap();
         }
         ingest.write_watchdog().await;
         for (run, before) in [finished, unjudged, killed].iter().zip(&written) {

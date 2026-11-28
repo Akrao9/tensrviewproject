@@ -335,6 +335,7 @@ served_after_a_panic_under! {
     served_after_a_panic_under_order_locks: order_locks,
     served_after_a_panic_under_streams: streams,
     served_after_a_panic_under_held: held,
+    served_after_a_panic_under_let_go: let_go,
 }
 
 /// The same requests on a server where nothing was poisoned: the scenario itself passes.

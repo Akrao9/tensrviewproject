@@ -214,8 +214,15 @@
 //! (or with one that cannot be read) is a dropped stream, `reconnecting` and then `lost`, with `ended`
 //! `{"state": "without_notice", "seen": "clean_close_without_end"}`. A clean close from a sender older
 //! than the end message (no `end_version`) reads `finished` with no `ended`, as before, and a stream that
-//! ends in an error is no end, as before. `ended` is cleared when a stream of the rank opens again or a
-//! newer attempt owns the rank, and is kept over a restart. A rank that never had one has no key.
+//! ends in an error is no end, as before. An end that came on a stream whose input ended without error is
+//! the rank's at once, even while an older connection of the rank is still counted, and that connection's
+//! later end, in an error or not, does not unsay it. `ended` is cleared when a stream of the rank opens
+//! again or a newer attempt owns the rank, and is kept over a restart. A rank that never had one has no
+//! key.
+//!
+//! Every way a newer attempt comes to own a rank (its claim in a beat, a folder's end or the store's order
+//! at a restart, or its rows arriving first) goes through one place, `Progress::leave_earlier_attempt`:
+//! the earlier attempt's capture stop, stall and end go, and a rank that had finished is open again.
 //!
 //! # A rank read from a records folder (the folder route's page, sections 2.2, 5.3, 5.4 and 6)
 //!
@@ -230,10 +237,11 @@
 //! `reconnecting` and, after the floor, `lost` (a killed job reads `lost` within the floor plus that
 //! window after its last beat, never `finished`). A beat seen again opens it again. The folder's end
 //! (an end marker, a stop notice) is given as the stream's is ([`Watchdog::folder_end`]), and withdrawn
-//! when the reader finds it no longer matches the file; a beat of the same attempt seen after it leaves
-//! the rank ended. A rank whose liveness cannot be judged (no beat file, or a records folder on a network
+//! when the reader finds it no longer matches the file, which starts every clock of the rank at the
+//! withdrawal, as a restart does; a beat of the same attempt seen after it leaves the rank ended. A rank whose liveness cannot be judged (no beat file, or a records folder on a network
 //! filesystem: [`Watchdog::folder_liveness`]) reads `finished` or `capture_stopped` when the folder says
-//! so and `active` otherwise, never `silent`, `reconnecting` or `lost`; until the folder says it ended,
+//! so and `active` otherwise, never `silent`, `reconnecting` or `lost`, its stream shown `open` and its
+//! reason kept in `restart` over a restart; until the folder says it ended,
 //! its entry says `liveness: "not_checked"` with `liveness_reason`, and the run state has a `degraded` reason,
 //! `liveness_not_checked`, naming `rank_silent` and `job_stalled`. The lines the reader skipped and
 //! left out are on the entry as `lines_skipped` and `lines_left_out`, totals as the reader keeps them,
@@ -509,6 +517,12 @@ const EXCEPTION_CHARS: usize = 100;
 /// The longest reason a folder reader may give for a rank whose liveness is not judged.
 const LIVENESS_REASON_CHARS: usize = 200;
 
+/// A reason a rank's liveness is not judged, as the entry keeps it: bounded, `unknown` when empty.
+pub fn liveness_reason(why: &str) -> String {
+    let why = if why.is_empty() { "unknown" } else { why };
+    why.chars().take(LIVENESS_REASON_CHARS).collect()
+}
+
 /// A rank's end (the folder route's page, section 9), as a stream's end batch says it (`rank_end`) or
 /// the folder's end marker and stop notice do, and as the rank's entry writes it (`ended`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -691,20 +705,7 @@ impl Progress {
     fn take_attempt(&mut self, attempt: i64, now: Instant, window: Duration) {
         let known = self.attempt != 0 || self.last_step.is_some() || self.attempt_since.is_some();
         self.attempt = attempt;
-        self.capture_stopped = None;
-        // The earlier attempt's stall is not this attempt's (wave AH, P1-1), nor its end.
-        self.held = None;
-        self.ended = None;
-        // A rank whose stream had finished: the job was started again, and the new process
-        // has not opened its stream. It is a stream not open yet from this beat, under the start
-        // window, and not finished (decided Nov 19, 2026; until then it read finished for good,
-        // with the new attempt shown beside it). The time it had been finished is not time
-        // disconnected, which would give the run up at once after a long gap.
-        let reopened = self.stream == Stream::Finished;
-        if reopened {
-            self.stream = Stream::Dropped;
-            self.last_change = now;
-        }
+        let reopened = self.leave_earlier_attempt(now, window);
         if known || reopened {
             self.attempt_since = Some(now);
             self.last_step = None;
@@ -730,6 +731,39 @@ impl Progress {
             self.phase = TRAIN.to_string();
             self.phase_since = now;
         }
+    }
+
+    /// A newer attempt owns the rank from `now`: the one place where what the earlier attempt left goes
+    /// (`take_attempt` for a claim: a beat, a folder's end, the store's order at a restart; `Watchdog::batch`
+    /// for rows of the newer attempt that arrive first). Its capture stop, its stall (wave AH, P1-1) and its
+    /// end (section 9 of the folder route's page) are not the newer attempt's. A rank whose stream had
+    /// finished, by a stream's clean close or by the folder's end, is open again: the job was started
+    /// again (decided Nov 19, 2026; until then it read finished for good, with the new attempt shown
+    /// beside it). A stream's rank is a stream not open yet from now, under `window` and then `lost`, until
+    /// the new process opens its stream; a folder's rank judged by its beat file is open, its freshness
+    /// counted from now (the newer attempt's beat or rows were just seen) and `lost` the floor after it
+    /// goes stale (F7); one whose liveness is not judged is open. The time it had been finished is not time
+    /// disconnected, which would give the run up at once after a long gap. True when it was reopened.
+    fn leave_earlier_attempt(&mut self, now: Instant, window: Duration) -> bool {
+        self.capture_stopped = None;
+        self.held = None;
+        self.ended = None;
+        let reopened = self.stream == Stream::Finished;
+        if reopened {
+            self.last_change = now;
+            if let Some(clock) = &mut self.beat_file {
+                clock.seen_at = now;
+                self.stream = Stream::Open;
+                self.fresh = None;
+            } else if self.liveness_not_checked.is_some() {
+                self.stream = Stream::Open;
+                self.fresh = None;
+            } else {
+                self.stream = Stream::Dropped;
+                self.fresh = Some((now.checked_add(window).unwrap_or(now), RankState::Lost));
+            }
+        }
+        reopened
     }
 
     /// No batch stored to judge the rank by: none at all, or none of its current attempt.
@@ -1074,6 +1108,16 @@ impl Progress {
         if self.scalars_not_newer > 0 {
             carry["scalars_not_newer"] = json!(self.scalars_not_newer);
         }
+        // A folder's rank (sections 5.3 and 5.4 of the folder route's page), so a status a stream's rank
+        // writes is as before: why its liveness is not judged, kept whatever the entry shows (an ended
+        // rank's entry has no `liveness`), and the last `(attempt, beat)` seen in its beat file, which a
+        // server that let the run go, or started again, compares a look against (`Ingest`'s folder entries).
+        if let Some(why) = &self.liveness_not_checked {
+            carry["liveness_not_checked"] = json!(why);
+        }
+        if let Some(clock) = &self.beat_file {
+            carry["beat"] = json!([clock.last.0, clock.last.1]);
+        }
         carry
     }
 
@@ -1210,7 +1254,9 @@ impl Progress {
             // A folder's rank: its reader gives its liveness again at its first look after the start,
             // which counts as a beat, as every rank gets a fresh window at a restart.
             beat_file: None,
-            liveness_not_checked: None,
+            // Kept in `restart` (a folder's rank whose liveness is not judged is never judged by a dropped
+            // stream's rules, a restart's included).
+            liveness_not_checked: carry["liveness_not_checked"].as_str().map(liveness_reason),
             // Totals the folder reader keeps in its offset object and gives again; until it does, the
             // entry's.
             lines_skipped: entry["lines_skipped"].as_u64().unwrap_or(0),
@@ -1220,7 +1266,12 @@ impl Progress {
             // A fresh window from the restart for every rank that was not finished (decided Nov 17,
             // 2026): its clocks start again at the restart, so it is not called stopped, nor
             // critical, before its sender has had the time a new rank gets.
-            if progress.stream != Stream::Finished {
+            if progress.liveness_not_checked.is_some() {
+                // Not judged: open, as it reads, unless the folder ended it.
+                if progress.stream != Stream::Finished {
+                    progress.stream = Stream::Open;
+                }
+            } else if progress.stream != Stream::Finished {
                 let window = Duration::try_from_secs_f64(progress.window(config)).unwrap_or(Duration::MAX);
                 let was = if state == "unresponsive" {
                     RankState::Unresponsive
@@ -1410,12 +1461,15 @@ impl Watchdog {
         );
     }
 
-    /// A counted stream of the rank ended, as `close` says (section 9 of the folder route's page). When it
-    /// was the rank's last open stream, the rank's stream is finished (a clean close) or dropped (an error,
-    /// or a declared end that did not come), and its end is the rank's `ended`: the end it sent, or
-    /// `without_notice`. A stopped capture's end is the owner attempt's stop, as a stop beat's is (the
-    /// first reason seen kept), taken whether or not another stream of the rank is still open. All in one
-    /// change of the rank, so no status reads the stream finished without its end.
+    /// A counted stream of the rank ended, as `close` says (section 9 of the folder route's page). A stream
+    /// that closed cleanly with its end gives the rank that end at once (`ended`, the stream `finished`; a
+    /// stopped capture's end is the owner attempt's stop, as a stop beat's is, the first reason seen kept),
+    /// whether or not another connection of the rank is still counted; such an end stays until a stream of
+    /// the rank opens again or a newer attempt owns it, and the later end of an older connection, in an error
+    /// or not, changes nothing. Otherwise, when it was the rank's last open stream, the rank's stream is
+    /// finished (a clean close from a sender older than the end message) or dropped (an error, or a declared
+    /// end that did not come, `ended` `without_notice`). All in one change of the rank, so no status reads
+    /// the stream finished without its end.
     pub fn stream_closed(&self, key: &Key, close: StreamClose, now: Instant) {
         let config = &self.config;
         self.with(key, now, |p| {
@@ -1425,11 +1479,22 @@ impl Watchdog {
             // healthy rank that was killed has an old last batch and stale beats within seconds.
             let before = p.state(now, config);
             let was_open = p.stream == Stream::Open;
-            if let StreamClose::Clean(Some(RankEnd::CaptureStopped { reason, step })) = &close {
-                p.stop_capture(reason, *step, now);
+            if let StreamClose::Clean(Some(end)) = &close {
+                // The rank's end for its attempt (section 9: it counts once the stream's input has ended
+                // without error), whatever other connection of the rank is still counted: the rank reads
+                // its end from now, and a later error of an older connection does not unsay it.
+                if let RankEnd::CaptureStopped { reason, step } = end {
+                    p.stop_capture(reason, *step, now);
+                }
+                p.ended = Some(end.clone());
+                p.stream = Stream::Finished;
+                p.last_change = now;
+                p.held = None;
+                p.fresh = None;
             }
             p.open_streams = p.open_streams.saturating_sub(1);
-            if p.open_streams == 0 {
+            let ended = matches!(p.ended, Some(RankEnd::Closed { .. } | RankEnd::CaptureStopped { .. }));
+            if p.open_streams == 0 && !ended {
                 if clean {
                     p.held = None;
                 } else if was_open {
@@ -1683,7 +1748,8 @@ impl Watchdog {
     /// (a closed end reads `finished`, a stopped capture `capture_stopped` with its reason and step, the
     /// stop taken as the owner attempt's, its first reason kept); `None` when the reader no longer finds
     /// one (a marker removed by a session that opened the file again, or one the file has grown past),
-    /// which withdraws an end it gave: the rank is judged as an open stream again, by its beat file.
+    /// which withdraws an end it gave: the rank is judged as an open stream again, by its beat file, every
+    /// clock of it started at the withdrawal (a fresh window, as at a restart).
     ///
     /// `attempt` is the attempt the marker or notice names, a claim as a beat's is: the rank takes it
     /// first ([`Watchdog::attempt_seen`]), so a beat or rows of the same session seen after the end leave
@@ -1710,9 +1776,17 @@ impl Watchdog {
             }
             None => {
                 if p.ended.take().is_some() && p.stream == Stream::Finished {
+                    // A session opened the file again (it removed the marker, or wrote past it): the rank
+                    // is judged afresh from the withdrawal, as at a restart, never by the clocks of the
+                    // time it read finished. Its beat counts from now until the new session's first beat.
                     p.stream = Stream::Open;
                     p.last_change = now;
-                    // Its freshness is its beat file's, from the last beat seen: a withdrawal is no beat.
+                    p.restarted = Some(now);
+                    p.held = None;
+                    p.fresh = None;
+                    if let Some(clock) = &mut p.beat_file {
+                        clock.seen_at = now;
+                    }
                 }
             }
         });
@@ -1724,10 +1798,14 @@ impl Watchdog {
     /// when it can, by its beat file. Bounded to 200 characters.
     pub fn folder_liveness(&self, key: &Key, not_checked: Option<&str>, now: Instant) {
         self.with(key, now, |p| {
-            p.liveness_not_checked = not_checked.map(|why| {
-                let why = if why.is_empty() { "unknown" } else { why };
-                why.chars().take(LIVENESS_REASON_CHARS).collect()
-            });
+            p.liveness_not_checked = not_checked.map(liveness_reason);
+            if p.liveness_not_checked.is_some() && p.stream == Stream::Dropped {
+                // Never a dropped stream: shown open, as it reads (`active`), unless the folder ends it.
+                p.stream = Stream::Open;
+                p.last_change = now;
+                p.fresh = None;
+                p.held = None;
+            }
         });
     }
 
@@ -1767,6 +1845,7 @@ impl Watchdog {
     /// when every row was one the server already had. A batch that holds the end of one attempt
     /// and the start of the next is one call, for the later attempt: one gap, as any batch.
     pub fn batch(&self, key: &Key, attempt: i64, new_last: Option<i64>, world_size: Option<i32>, now: Instant) {
+        let window = self.config.start_limit;
         self.with(key, now, |p| {
             if world_size.is_some() {
                 p.world_size = world_size;
@@ -1796,7 +1875,12 @@ impl Watchdog {
                 // Decided before `attempt` is taken, which a heartbeat may already have raised.
                 let new_attempt = attempt != p.attempt || p.attempt_since.is_some();
                 if attempt != p.attempt {
-                    p.capture_stopped = None;
+                    if p.attempt != 0 || p.last_step.is_some() {
+                        // A newer attempt's rows before any claim of it: what the earlier one left goes.
+                        p.leave_earlier_attempt(now, window);
+                    } else {
+                        p.capture_stopped = None;
+                    }
                 }
                 p.attempt_since = None;
                 let gap = now.saturating_duration_since(from).as_secs_f64();
@@ -1820,12 +1904,19 @@ impl Watchdog {
     /// lock a stream takes to open, so a rank that comes back meanwhile keeps the run. True when
     /// it was let go of, or nothing of it was held.
     pub fn evict(&self, run_id: &str, now: Instant) -> bool {
+        self.evict_remembering(run_id, now).0
+    }
+
+    /// [`Watchdog::evict`], and what a folder's look is compared against once the run is let go of
+    /// ([`let_go_ranks`] of the status it was let go of with), none when nothing of it was held.
+    pub fn evict_remembering(&self, run_id: &str, now: Instant) -> (bool, Option<HashMap<i32, LetGo>>) {
         let mut ranks = locked(&self.ranks);
         for ((run, _), progress) in ranks.iter_mut() {
             if run == run_id {
                 progress.settle(now, &self.config);
             }
         }
+        let mut remembered = None;
         let settled = {
             let mut members: Vec<(i32, &Progress)> = ranks
                 .iter()
@@ -1836,14 +1927,22 @@ impl Watchdog {
             members.is_empty()
                 || members.iter().all(|(_, progress)| progress.open_streams == 0) && {
                     let status = run_status(run_id, &members, now, 0, &self.config, true);
-                    status["summary"] == "finished" || status["abandoned"] == true
+                    remembered = let_go_ranks(&status);
+                    remembered.is_some()
                 }
         };
-        if settled {
-            ranks.retain(|(run, _), _| run != run_id);
-            locked(&self.pending_orders).retain(|(run, _), _| run != run_id);
+        if !settled {
+            return (false, None);
         }
-        settled
+        ranks.retain(|(run, _), _| run != run_id);
+        locked(&self.pending_orders).retain(|(run, _), _| run != run_id);
+        (true, remembered)
+    }
+
+    /// Whether the watchdog holds the rank: false for one it never saw since it started and for one of
+    /// a run it let go of.
+    pub fn holds(&self, key: &Key) -> bool {
+        locked(&self.ranks).contains_key(key)
     }
 
     /// The runs any rank is held for.
@@ -1889,6 +1988,77 @@ impl Watchdog {
             })
             .collect()
     }
+}
+
+/// What a folder's look at a rank of a run this server settled and let go of (its status finished or
+/// abandoned) is compared against, so that a look showing nothing new about it changes nothing and writes
+/// nothing (`Ingest`'s folder entries): from the rank's entry and its `restart` carry in that status, the
+/// one it was let go of with or, after a restart, the store's `watchdog.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LetGo {
+    attempt: i64,
+    ended: Option<RankEnd>,
+    beat: Option<(i64, i64)>,
+    liveness_not_checked: Option<String>,
+    lines: (u64, u64),
+}
+
+impl LetGo {
+    /// The beat file's `(attempt, beat)` is the last one seen.
+    pub fn beat_unchanged(&self, beat: &FolderBeat) -> bool {
+        self.beat == Some((beat.attempt.unwrap_or(0), beat.beat))
+    }
+
+    /// The same end of the same attempt (`Some`), or no end where it had none (`None`).
+    pub fn end_unchanged(&self, end: Option<&RankEnd>, attempt: Option<i64>) -> bool {
+        match end {
+            Some(end) => self.ended.as_ref() == Some(end) && attempt.is_none_or(|attempt| attempt == self.attempt),
+            None => self.ended.is_none(),
+        }
+    }
+
+    pub fn liveness_unchanged(&self, not_checked: Option<&str>) -> bool {
+        self.liveness_not_checked == not_checked.map(liveness_reason)
+    }
+
+    pub fn lines_unchanged(&self, lines_skipped: u64, lines_left_out: u64) -> bool {
+        self.lines == (lines_skipped, lines_left_out)
+    }
+}
+
+/// Each rank's [`LetGo`] in `status`, by rank; none when the status is not of a settled run (finished or
+/// abandoned): such a run is taken up again by a restarted server, and every look at it is news.
+pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
+    if !(status["summary"] == "finished" || status["abandoned"] == true) {
+        return None;
+    }
+    let mut carries: HashMap<i64, &Value> = HashMap::new();
+    for carry in status["restart"].as_array().map_or(&[][..], Vec::as_slice) {
+        if let Some(rank) = carry["rank"].as_i64() {
+            carries.entry(rank).or_insert(carry);
+        }
+    }
+    let mut ranks = HashMap::new();
+    for entry in status["ranks"].as_array().map_or(&[][..], Vec::as_slice) {
+        let Some(rank) = entry["rank"].as_i64().and_then(|rank| i32::try_from(rank).ok()) else {
+            continue;
+        };
+        let carry = carries.get(&i64::from(rank)).copied().unwrap_or(&Value::Null);
+        let beat = carry["beat"]
+            .as_array()
+            .and_then(|pair| Some((pair.first()?.as_i64()?, pair.get(1)?.as_i64()?)));
+        ranks.entry(rank).or_insert(LetGo {
+            attempt: entry["attempt"].as_i64().unwrap_or(0),
+            ended: entry.get("ended").and_then(|end| RankEnd::read(end, true)),
+            beat,
+            liveness_not_checked: carry["liveness_not_checked"].as_str().map(liveness_reason),
+            lines: (
+                entry["lines_skipped"].as_u64().unwrap_or(0),
+                entry["lines_left_out"].as_u64().unwrap_or(0),
+            ),
+        });
+    }
+    Some(ranks)
 }
 
 /// The status document of one run. Pure, so tests can give it any clock.

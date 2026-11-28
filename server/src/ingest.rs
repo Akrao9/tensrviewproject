@@ -74,13 +74,18 @@
 //! only once the request has ended without error and the rank's rows are stored: then the watchdog is
 //! told the stream closed with its end, or, for a stream that declared it and sent none, as a dropped
 //! stream (`watchdog::StreamClose`). A sender older than the keys is read as before. Neither key ever
-//! refuses a batch: each is read whatever its value ([`Lenient`], [`EndObject`]).
+//! refuses a batch: the metadata is read and checked as the base reads it, with neither key known to that
+//! pass, and the two keys are read after in passes of their own whose failure refuses nothing
+//! ([`end_keys`]: an `end_version` that cannot be read declares the end message, a `rank_end` that cannot be
+//! read is no end).
 //!
 //! The folder route's reader (`--records`, lane FR-2) hands the server what it reads from a records
 //! folder through entries that do what a stream's do: [`FolderRows`] for a rank's rows, and
 //! [`Ingest::folder_beat`], [`Ingest::folder_end`], [`Ingest::folder_liveness`] and
 //! [`Ingest::folder_lines`] for its beat file, its end marker or stop notice, whether its liveness can be
-//! judged, and the lines it skipped and left out. [`Ingest::held`] gives the read API what a rank holds
+//! judged, and the lines it skipped and left out; a look that shows nothing new about a rank of a settled
+//! run the server let go of, or did not take up at a restart, changes nothing and writes nothing
+//! (`Ingest::nothing_new`). [`Ingest::held`] gives the read API what a rank holds
 //! and has not stored (`WAVE_AN_CONTRACT.md` section 4), from a copy kept beside the rank's buffer.
 
 use std::collections::{BTreeMap, HashMap};
@@ -383,30 +388,56 @@ struct BatchMetadata {
     /// `Ingest::confirm_refusal`); never an acknowledgement and never a position the server keeps.
     #[serde(default)]
     start_byte_offset: Option<i64>,
-    /// The end message's version (the folder route's page, section 9; senders from lane FR-3 on say
-    /// `1` on every batch of a stream that sends its rank's end at its close). Any value but null
-    /// declares it. Read so that no value refuses a batch a server older than the key takes ([`Lenient`]).
-    #[serde(default)]
-    end_version: Option<Lenient>,
-    /// The rank's end, on the empty last batch of a sender's own close ([`RankEnd::from_end_message`]);
-    /// one that cannot be read is no end. Read the same way ([`EndObject`]).
-    #[serde(default)]
-    rank_end: Option<EndObject>,
+    // The end message's keys (`end_version`, `rank_end`) are not read here: this pass reads the metadata
+    // as a server older than them does, so nothing in them can refuse a batch. [`end_keys`] reads them.
 }
 
-impl BatchMetadata {
-    /// The batch declares the end message (`end_version` present and not null).
-    fn declares_end(&self) -> bool {
-        self.end_version.is_some()
+/// The end message's keys of one batch's metadata (the folder route's page, section 9; senders from lane
+/// FR-3 on): whether it declares the end message (`end_version`, on every batch of a stream that sends its
+/// rank's end at its close), and the rank's end it carries (`rank_end`, on the empty last batch of the
+/// sender's own close, [`RankEnd::from_end_message`]).
+///
+/// Read in passes of their own, after the metadata was read and checked as the base reads it
+/// (`batch_metadata`, which knows neither key), so that no value of either refuses a batch the base takes:
+/// a failure here refuses nothing. First both keys at once; when that fails (a lone surrogate escape or
+/// bytes that are not UTF-8 in a string, a number past the float range, a key given twice: anything in
+/// them serde_json refuses to read, which the base passes over under an unknown key), each key alone:
+/// - an `end_version` that cannot be read declares the end message: the key is there and not null, and
+///   only a sender of the end message writes it. So that stream's clean close with no end that can be
+///   read is a dropped stream (`without_notice`), never `finished`: less than the run may be, never more.
+/// - a `rank_end` that cannot be read is no end, as one that can be read and is not an end.
+///
+/// An `end_version` of any value but null declares it; null and an absent key do not.
+fn end_keys(app_metadata: &[u8]) -> (bool, Option<RankEnd>) {
+    #[derive(Deserialize)]
+    struct Both {
+        #[serde(default)]
+        end_version: Option<Lenient>,
+        #[serde(default)]
+        rank_end: Option<EndObject>,
     }
-
-    /// The rank's end the batch carries, if it carries one that can be read.
-    fn rank_end(&self) -> Option<RankEnd> {
-        let EndObject(Some(fields)) = self.rank_end.as_ref()? else {
-            return None;
-        };
-        RankEnd::from_end_message(&serde_json::Value::Object(fields.clone()))
+    #[derive(Deserialize)]
+    struct Version {
+        #[serde(default)]
+        end_version: Option<Lenient>,
     }
+    #[derive(Deserialize)]
+    struct End {
+        #[serde(default)]
+        rank_end: Option<EndObject>,
+    }
+    let end = |object: Option<EndObject>| match object {
+        Some(EndObject(Some(fields))) => RankEnd::from_end_message(&serde_json::Value::Object(fields)),
+        _ => None,
+    };
+    if let Ok(both) = serde_json::from_slice::<Both>(app_metadata) {
+        return (both.end_version.is_some(), end(both.rank_end));
+    }
+    let declared = serde_json::from_slice::<Version>(app_metadata).map_or(true, |keys| keys.end_version.is_some());
+    let rank_end = serde_json::from_slice::<End>(app_metadata)
+        .ok()
+        .and_then(|keys| end(keys.rank_end));
+    (declared, rank_end)
 }
 
 /// A value of a batch's end keys, read whatever it is: a scalar kept, an array or object consumed
@@ -914,6 +945,12 @@ pub struct Ingest {
     /// ([`Ingest::held`]). An entry is made with its buffer and goes with it. Locked after `buffers`,
     /// never before.
     held: Mutex<HashMap<Key, Arc<Mutex<Option<Held>>>>>,
+    /// What the folder's looks at a rank of a settled run this server let go of are compared against
+    /// ([`watchdog::LetGo`]), by run: `Some` with each rank's from the status the run was let go of with
+    /// (`evict_run`) or, after a restart, from the store's `watchdog.json`, read once at the first look;
+    /// `None` for a run whose status is not settled or that has none (every look at it is news). A rank's
+    /// goes once a look at it shows something new, and the run's when it is let go of again.
+    let_go: Mutex<HashMap<String, Option<HashMap<i32, crate::watchdog::LetGo>>>>,
 }
 
 impl Ingest {
@@ -947,6 +984,7 @@ impl Ingest {
             streams: Mutex::new(HashMap::new()),
             next_stream: std::sync::atomic::AtomicU64::new(0),
             held: Mutex::new(HashMap::new()),
+            let_go: Mutex::new(HashMap::new()),
             used: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             stopping: tokio::sync::watch::Sender::new(false),
@@ -2146,7 +2184,7 @@ impl Ingest {
             let key = key
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("the first message needs a FlightDescriptor"))?;
-            let metadata = self
+            let (declares, end) = self
                 .take_batch(
                     key,
                     Some(stream_id),
@@ -2156,8 +2194,8 @@ impl Ingest {
                     ack,
                 )
                 .await?;
-            declared |= metadata.declares_end();
-            if let Some(end) = metadata.rank_end() {
+            declared |= declares;
+            if let Some(end) = end {
                 rank_end = Some(end);
             }
         }
@@ -2177,8 +2215,8 @@ impl Ingest {
 
     /// One batch of a rank, as a stream takes it: its metadata read and checked against the rank, the
     /// attempt its first batch names placed as a claim (`named`; `stream_id` is the stream's, none for
-    /// the folder's rows), the rows taken (`accept`), and its run manifest stored. Returns the metadata,
-    /// the manifest taken out.
+    /// the folder's rows), the rows taken (`accept`), and its run manifest stored. Returns the end
+    /// message's keys (`end_keys`), read once the batch is taken.
     async fn take_batch(
         &self,
         key: &Key,
@@ -2187,7 +2225,7 @@ impl Ingest {
         batch: RecordBatch,
         app_metadata: &[u8],
         ack: &AckSender,
-    ) -> Result<BatchMetadata, Status> {
+    ) -> Result<(bool, Option<RankEnd>), Status> {
         let mut metadata = batch_metadata(key, app_metadata)?;
         if let (false, Some(sender)) = (*named, metadata.sender_attempt) {
             // The first batch names the attempt whose process sends the stream: a claim.
@@ -2213,7 +2251,7 @@ impl Ingest {
         if let Some(manifest) = metadata.run_manifest.take() {
             self.store_manifest(&key.0, manifest).await;
         }
-        Ok(metadata)
+        Ok(end_keys(app_metadata))
     }
 
     /// The rank buffer `buffer`, locked, set back to what a restart leaves if a panic unwinds while it
@@ -2414,16 +2452,63 @@ impl Ingest {
         Ok(())
     }
 
+    /// Whether a folder's look at `key` shows nothing new about a rank of a settled run this server let go
+    /// of (finished or abandoned, written so, and let go of by `evict_run`, or not taken up by a restarted
+    /// server): then the look changes nothing and writes nothing, and the caller returns at once. `unchanged`
+    /// compares the look with what the run's status says of the rank ([`watchdog::LetGo`]). A rank the
+    /// watchdog holds, one of a run whose status is not settled or that has none, and one the status does
+    /// not name, are never so: every look at them is taken. A look that shows something new is taken, and
+    /// the rank is watched afresh from it, as a rank of a let-go run that comes back over a stream is. The
+    /// store's status is read once a run, at its first look since the server started; when it cannot be
+    /// read the look is refused with `UNAVAILABLE` (nothing changed), and the next look tries again.
+    async fn nothing_new(
+        &self,
+        key: &Key,
+        unchanged: impl Fn(&crate::watchdog::LetGo) -> bool,
+    ) -> Result<bool, Status> {
+        if self.watchdog.holds(key) {
+            return Ok(false);
+        }
+        let known = locked(&self.let_go)
+            .get(&key.0)
+            .map(|ranks| ranks.as_ref().and_then(|ranks| ranks.get(&key.1)).map(&unchanged));
+        let verdict = match known {
+            Some(verdict) => verdict,
+            None => {
+                let status = self
+                    .storage
+                    .read_status(&key.0)
+                    .await
+                    .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+                let ranks = status.as_ref().and_then(crate::watchdog::let_go_ranks);
+                let verdict = ranks.as_ref().and_then(|ranks| ranks.get(&key.1)).map(&unchanged);
+                locked(&self.let_go).entry(key.0.clone()).or_insert(ranks);
+                verdict
+            }
+        };
+        if verdict == Some(false) {
+            if let Some(Some(ranks)) = locked(&self.let_go).get_mut(&key.0) {
+                ranks.remove(&key.1);
+            }
+        }
+        Ok(verdict == Some(true))
+    }
+
     /// One look at a folder's rank's beat file (lane FR-2's folder reader; the folder route's page,
     /// sections 5.3 and 6), the entry that does for a folder what the `heartbeat` action does for a
     /// stream. Its attempt is placed in the rank's order first, as a heartbeat's is (refused with
     /// `UNAVAILABLE` when that cannot be stored, as a heartbeat is); then [`Watchdog::folder_beat`] takes
-    /// it. Call it at every look, changed or not (a look with the same `(attempt, beat)` is no beat, and
-    /// costs a lookup), and at least once a beat interval, so the rank's freshness is judged as the file
-    /// is seen; never with a time from the file. Returns whether the look was a beat. A run ID or rank
-    /// a stream could not name is refused with `INVALID_ARGUMENT`, as a stream's descriptor is.
+    /// it. It may be called at every look, changed or not (a look with the same `(attempt, beat)` is no
+    /// beat, and costs a lookup; one that shows nothing new about a rank of a run this server let go of
+    /// changes nothing, `nothing_new`), and at least once a beat interval, so the rank's freshness is
+    /// judged as the file is seen; never with a time from the file. Returns whether the look was a beat.
+    /// A run ID or rank a stream could not name is refused with `INVALID_ARGUMENT`, as a stream's
+    /// descriptor is.
     pub async fn folder_beat(&self, run_id: &str, rank: i32, beat: &FolderBeat) -> Result<bool, Status> {
         let key = folder_key(run_id, rank)?;
+        if self.nothing_new(&key, |rank| rank.beat_unchanged(beat)).await? {
+            return Ok(false);
+        }
         if let Some(attempt) = beat.attempt {
             self.place(&key, Some(attempt), &[]).await?;
         }
@@ -2438,11 +2523,12 @@ impl Ingest {
     /// end marker (`RankEnd::closed` with its `outcome` and `exception`) or a stop notice
     /// (`RankEnd::capture_stopped` with its `reason` and `step`) that matches the records file's size,
     /// the notice when there are both; `None` when the reader no longer finds one it gave (see
-    /// [`Watchdog::folder_end`]). The same `ended` a stream's end batch gives.
+    /// [`Watchdog::folder_end`]). The same `ended` a stream's end batch gives. May be given at every look.
     ///
     /// `attempt` is the attempt the marker or notice names: placed in the rank's order as a beat's is
     /// (refused with `UNAVAILABLE` when that cannot be stored), then a claim, so an end of an attempt placed
-    /// before the owner is not taken (`false`).
+    /// before the owner is not taken (`false`). `false` too for a look that shows nothing new about a rank
+    /// of a run this server let go of (`nothing_new`), which changes nothing.
     pub async fn folder_end(
         &self,
         run_id: &str,
@@ -2451,6 +2537,12 @@ impl Ingest {
         attempt: Option<i64>,
     ) -> Result<bool, Status> {
         let key = folder_key(run_id, rank)?;
+        if self
+            .nothing_new(&key, |rank| rank.end_unchanged(end.as_ref(), attempt))
+            .await?
+        {
+            return Ok(false);
+        }
         if let (Some(_), Some(attempt)) = (&end, attempt) {
             self.place(&key, Some(attempt), &[]).await?;
         }
@@ -2463,18 +2555,38 @@ impl Ingest {
 
     /// Whether a folder's rank's liveness can be judged (lane FR-2; section 5.4 of the folder route's
     /// page): `Some(reason)` for a rank with no beat file, and for every rank of a records folder on a
-    /// network filesystem; `None` once it can be, by its beat file. See [`Watchdog::folder_liveness`].
-    pub fn folder_liveness(&self, run_id: &str, rank: i32, not_checked: Option<&str>) -> Result<(), Status> {
+    /// network filesystem; `None` once it can be, by its beat file. See [`Watchdog::folder_liveness`]. A
+    /// look that shows nothing new about a rank of a run this server let go of changes nothing.
+    pub async fn folder_liveness(&self, run_id: &str, rank: i32, not_checked: Option<&str>) -> Result<(), Status> {
         let key = folder_key(run_id, rank)?;
+        if self
+            .nothing_new(&key, |rank| rank.liveness_unchanged(not_checked))
+            .await?
+        {
+            return Ok(());
+        }
         self.watchdog.folder_liveness(&key, not_checked, Instant::now());
         Ok(())
     }
 
     /// The lines of a folder's rank's records file its reader skipped and left out (lane FR-2; section
     /// 2.2 of the folder route's page): the totals it keeps in its offset object, written in the rank's
-    /// entry as `lines_skipped` and `lines_left_out` when not zero.
-    pub fn folder_lines(&self, run_id: &str, rank: i32, lines_skipped: u64, lines_left_out: u64) -> Result<(), Status> {
+    /// entry as `lines_skipped` and `lines_left_out` when not zero. A look that shows nothing new about a
+    /// rank of a run this server let go of changes nothing.
+    pub async fn folder_lines(
+        &self,
+        run_id: &str,
+        rank: i32,
+        lines_skipped: u64,
+        lines_left_out: u64,
+    ) -> Result<(), Status> {
         let key = folder_key(run_id, rank)?;
+        if self
+            .nothing_new(&key, |rank| rank.lines_unchanged(lines_skipped, lines_left_out))
+            .await?
+        {
+            return Ok(());
+        }
         self.watchdog
             .folder_lines(&key, lines_skipped, lines_left_out, Instant::now());
         Ok(())
@@ -2683,9 +2795,16 @@ impl Ingest {
                 return false;
             }
         }
-        if !self.watchdog.evict(run_id, now) {
+        let (evicted, remembered) = self.watchdog.evict_remembering(run_id, now);
+        if !evicted {
             return false;
         }
+        // What a look at the run is compared against from now (folder route; the run's status as it was
+        // let go of with), or, when nothing of it was held, the store's status at the next look.
+        match remembered {
+            Some(ranks) => locked(&self.let_go).insert(run_id.to_string(), Some(ranks)),
+            None => locked(&self.let_go).remove(run_id),
+        };
         for key in &keys {
             buffers.remove(key);
         }
@@ -2892,7 +3011,8 @@ impl FolderRows {
 /// such a file of `run_id` and `rank` (not JSON, another marker or version, another run or rank, no whole
 /// `beat` counter). The other fields are read as a heartbeat's are: the phase (40 characters, `train`
 /// when absent), the interval, the work counter, the attempt, and the capture stop's reason and step.
-/// Any other key (a time written in it among them) is not read.
+/// Any other key (a time written in it among them) is not read. It reads the bytes it is given whole, with
+/// no limit of its own: the caller bounds the read (the SDK writes a beat file of a few hundred bytes).
 pub fn read_beat_file(bytes: &[u8], run_id: &str, rank: i32) -> Option<FolderBeat> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if value.get("marker")? != "tensorquill_beat" || value.get("version")? != 1 {
