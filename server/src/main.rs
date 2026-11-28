@@ -9,7 +9,10 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use tensorquill_server::catalog::{self, Catalog, CatalogConfig, CatalogSetting, CatalogStart};
 use tensorquill_server::detect::Thresholds;
 use tensorquill_server::folder::offset::OffsetStore;
-use tensorquill_server::folder::store::{default_store, records_real_path, store_inside_records, write_source};
+use tensorquill_server::folder::store::{
+    default_store, make as make_default_store, not_inside_records, records_real_path, store_inside_records,
+    write_source,
+};
 use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
 use tensorquill_server::folder::{self, FolderConfig, Progress};
 use tensorquill_server::http::{self, Api, HttpConfig};
@@ -319,6 +322,12 @@ impl StopSignals {
         Ok(Self {})
     }
 
+    /// Whether a SIGTERM or Ctrl-C has come since `register`, without waiting.
+    fn came(&mut self) -> bool {
+        use futures::FutureExt;
+        self.received().now_or_never().is_some()
+    }
+
     /// Returns at the first SIGTERM or Ctrl-C since `register`.
     async fn received(&mut self) {
         #[cfg(unix)]
@@ -342,6 +351,13 @@ fn store_name(store: &str) -> String {
 }
 
 async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
+    // The stop signals first of all: a SIGTERM at any moment of the start is then an ordinary stop, never the
+    // default action (exit 143 to a supervisor). Every step of the start below that writes is followed by a look
+    // at them, and a signal seen there ends the start cleanly, with nothing half-written.
+    let stop = StopSignals::register().map_err(|error| format!("cannot listen for SIGTERM: {error}"));
+    // Held since the first instruction of main (`hold_stop_signals`): let through now that they are the server's.
+    hold_stop_signals(false);
+    let mut stop = stop?;
     // --records (folder route section 1.3, Q3 a): no Flight listener, and --listen with it refused in 0.1.0.
     if args.records.is_some() && listen_given {
         return Err(
@@ -368,6 +384,20 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         (None, Some(store)) => (store, Chosen::Flag, None, None),
         (None, None) => return Err("--store is required (or --records)".into()),
     };
+    // Nothing the server writes may be in the folder of records (section 1.1): the store (above), --catalog PATH, and
+    // the catalog's default places.
+    if let Some(real) = &records {
+        match args.catalog.as_deref().map(CatalogSetting::parse) {
+            Some(CatalogSetting::Path(path)) => not_inside_records(&path, real, "--catalog")?,
+            Some(CatalogSetting::Off) => {}
+            Some(CatalogSetting::Default) | None => {
+                let folders = catalog::place::Folders::from_env();
+                for folder in [folders.state_folder(), folders.tmp_folder()].into_iter().flatten() {
+                    not_inside_records(&folder, real, "the catalog's default place")?;
+                }
+            }
+        }
+    }
     let token = args.token.filter(|token| !token.is_empty());
     if records.is_none() {
         check_bind(&args.listen, token.is_some(), args.allow_unauthenticated)?;
@@ -430,16 +460,50 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     // a network filesystem, or naming a folder or another program's file. The catalog's own refusal at its
     // start (Catalog::start) is left only for a path that changed between this look and that one.
     Catalog::check_flag(&catalog_config, store_root.as_deref())?;
-    // One ingest server a store (section 4): the lock, before anything is written to the store. Held by
-    // another server: read-only. No locks where the default store is: stopped, naming --store.
-    let lock = store_lock::take(&store, chosen)?;
+    // Flight's listener, and the read API's beside it, before the store is made, locked, opened or read, so a port in
+    // use stops the server before any other work and leaves nothing behind, with a line that names the address (and
+    // --http-listen 127.0.0.1:0, D20). None for Flight with --records.
+    let listener = match records {
+        Some(_) => None,
+        None => Some(
+            TcpListener::bind(args.listen)
+                .await
+                .map_err(|error| format!("cannot listen on {} (--listen): {error}", args.listen))?,
+        ),
+    };
+    let http_listener = match args.http_listen {
+        Some(address) => Some(http::bind(address).map_err(|error| format!("--http-listen {address}: {error}"))?),
+        None => None,
+    };
+    if stop.came() {
+        return Ok(());
+    }
+    if let Some(made) = &made {
+        make_default_store(made)?;
+    }
+    // One ingest server a store (section 4): the lock, before anything is written to the store. A server asked to
+    // ingest (--listen given, or --records) waits a while for a lock another server holds, so a restart that
+    // overlaps the old process's stop becomes the ingest server; one that is not, or that waited in vain, is
+    // read-only when it has the read API to serve, and otherwise refuses to start. No locks where the default store
+    // is: stopped, naming --store.
+    let lock = if listen_given || records.is_some() {
+        tokio::select! {
+            lock = store_lock::take_waiting(&store, chosen, store_lock::WAIT_AT_START) => lock?,
+            _ = stop.received() => return Ok(()),
+        }
+    } else {
+        store_lock::take(&store, chosen)?
+    };
     if lock.mode == Mode::Stopped {
         return Err(lock.line.unwrap_or_default().into());
+    }
+    let read_only = lock.mode == Mode::ReadOnly;
+    if read_only && http_listener.is_none() {
+        return Err(store_lock::nothing_to_serve(&store).into());
     }
     if let Some(line) = &lock.line {
         eprintln!("{line}");
     }
-    let read_only = lock.mode == Mode::ReadOnly;
     if let Some(real) = &records {
         eprintln!(
             "tensorquill-server: records {}, store {}",
@@ -450,21 +514,13 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     if let (Some(made), false) = (&made, read_only) {
         write_source(made)?;
     }
-    // Flight's listener, and the read API's beside it, before the store is opened or read, so a port in
-    // use stops the server before any other work, with a line that names the address and
-    // --http-listen 127.0.0.1:0 (D20). None with --records, and none for a read-only server.
-    let listener = match (records.is_some() || read_only, args.listen) {
-        (true, _) => None,
-        (false, address) => Some(TcpListener::bind(address).await?),
-    };
-    let http_listener = match args.http_listen {
-        Some(address) => Some(http::bind(address)?),
-        None => None,
-    };
     if read_only {
-        return run_read_only(http_listener, allow_hosts, &store, &options).await;
+        // The read-only server takes no stream: its Flight listener is let go.
+        drop(listener);
+        return run_read_only(http_listener, allow_hosts, &store, &options, stop).await;
     }
-    let held_lock = lock.lock.map(Arc::new);
+    let watched = lock.watched;
+    let held_lock = lock.lock.map(Arc::new).filter(|_| watched);
     // The catalog's channel, before the first put: every put of the store offers its event on it
     // (section 1.4).
     let (events, inbox) = catalog::channel(catalog_config.queue);
@@ -488,6 +544,9 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         .await
         .map_err(|error| format!("cannot read or write the store ID of {}: {error}", store_name(&store)))?;
     eprintln!("tensorquill-server: store ID {store_id}");
+    if stop.came() {
+        return Ok(());
+    }
     // The catalog, named by the store's ID (section 1.2): on, off and said, or --catalog PATH refused,
     // which stops the server.
     let catalog = match Catalog::start(
@@ -508,9 +567,12 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
             Some(catalog)
         }
     };
-    // Before the listening line, so that a SIGTERM sent as soon as that line is read takes the
-    // ordinary stop below.
-    let mut stop = StopSignals::register().map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
+    if stop.came() {
+        if let Some(catalog) = catalog {
+            catalog.stop().await;
+        }
+        return Ok(());
+    }
     // Scripts and tests that ask for port 0 read the real address from this line.
     if let Some(listener) = &listener {
         println!("tensorquill-server listening on {}", listener.local_addr()?);
@@ -594,8 +656,12 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
             result = serving => result?,
             _ = stop.received() => {}
             line = lock_lost => {
+                // Another server may hold the store now: nothing more is written to it, not even the last parts
+                // and statuses. The rows not stored are not acknowledged, so their senders send them again, and a
+                // records folder's lines stay in its files for the server that holds the store.
                 eprintln!("{line}");
-                failure = Some("the store's lock was lost".to_string());
+                eprintln!("tensorquill-server: stopped without a last flush: the rows not stored stay with their senders and in the records' files");
+                std::process::exit(1);
             }
             error = folder_ended => {
                 failure = Some(error);
@@ -644,8 +710,8 @@ async fn run_read_only(
     allow_hosts: Vec<String>,
     store: &str,
     options: &StoreOptions,
+    mut stop: StopSignals,
 ) -> Result<(), Error> {
-    let mut stop = StopSignals::register().map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
     let http_server = match http_listener {
         Some(http_listener) => {
             for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
@@ -676,14 +742,50 @@ async fn run_read_only(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// SIGTERM and SIGINT blocked from the first instruction of `main` until the server's own handlers are registered
+/// (`run`), so a signal that comes during the start is held, not taken by the default action, and is then an
+/// ordinary stop; every thread the runtime starts has them blocked too, and the main thread takes them once they
+/// are let through. A signal that comes before `main` runs at all (the first milliseconds after the process is
+/// made) still meets the default action: nothing in the program can be earlier.
+#[cfg(unix)]
+fn hold_stop_signals(hold: bool) {
+    // SAFETY: a signal set made empty and given two signals, then passed to pthread_sigmask for this thread; all
+    // values are plain integers and the pointers outlive the calls.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        let how = if hold { libc::SIG_BLOCK } else { libc::SIG_UNBLOCK };
+        libc::pthread_sigmask(how, &set, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn hold_stop_signals(_hold: bool) {}
+
+fn main() -> ExitCode {
+    hold_stop_signals(true);
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("tensorquill-server: cannot start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(start_main())
+}
+
+async fn start_main() -> ExitCode {
     let matches = Args::command().get_matches();
     let listen_given = matches.value_source("listen") == Some(ValueSource::CommandLine);
     let mut args = match Args::from_arg_matches(&matches) {
         Ok(args) => args,
         Err(error) => error.exit(),
     };
+    if args.command.is_some() {
+        hold_stop_signals(false);
+    }
     let outcome = match args.command.take() {
         Some(Command::Detect {
             input,

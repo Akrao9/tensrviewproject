@@ -9,8 +9,13 @@
 //!   is a rank's records, followed by a [`follow::Follower`]. A second writer's `<run_id>.rank<N>.<pid>.jsonl`
 //!   is listed and never stored (section 7, Q12 a). A rank of 100,000 or more (`watchdog::MAX_RANKS`), or a
 //!   run ID ingest does not take as a folder's name, is listed with the reason and nothing of it is read.
-//! - **Following** (`follow`): by polling every [`FolderConfig::poll_interval`] (1 s, F6), from the offset saved
-//!   in the store (`offset`), moved only once the rows are stored (F4).
+//! - **Following** (`follow`): from the offset saved in the store (`offset`), moved only once the rows are stored
+//!   (F4). The folder is looked at every [`FolderConfig::list_interval`] (1 s, F6), as cheaply as what can change
+//!   allows (`Watcher`): a full listing when the folder's own times change and every 30 s, otherwise one `stat` of
+//!   each records file (every 5 s for one quiet for a minute). A follower is woken only by a change of its files.
+//!   Measured (release, this M1 Pro, Nov 28, 2026, the server's defaults): 2,000 ranks whose files do not change use
+//!   0.9% of a core (finished) and 0.6% (killed) after the first minute, the process 19 threads. A rank quiet for
+//!   a minute that writes again is seen up to 5 s later, unless its beat file's rename (every 15 s) shows it first.
 //! - **The first open** (section 8, Q14 a with the owner's cap): each rank's file from its start, in file order;
 //!   ranks side by side, converting on at most [`workers`] threads at once: half the cores the process may use,
 //!   at least one, never more than there are ranks. Progress is kept per rank as bytes read, stored and present
@@ -32,7 +37,7 @@ pub mod sink;
 pub mod store;
 pub mod to_ingest_fr4;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -229,6 +234,37 @@ pub struct Listing {
     pub writers: BTreeMap<RankKey, Vec<String>>,
     /// Files listed and not read, with why.
     pub listed: Vec<Listed>,
+    /// For each rank read, a summary of its records file and the files beside it (size, modification time and
+    /// inode of each, or its absence): a follower is woken only when it changes.
+    pub sigs: BTreeMap<RankKey, u64>,
+}
+
+/// The summary of a rank's files the listing gives ([`Listing::sigs`]), from one `lstat` of each (a FIFO is not
+/// opened).
+fn files_sig(folder: &Path, name: &RecordsName) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let files = [
+        name.file.clone(),
+        names::beside(name, names::END_SUFFIX),
+        names::beside(name, names::STOP_SUFFIX),
+        names::beside(name, names::BEAT_SUFFIX),
+    ];
+    for file in files {
+        match std::fs::symlink_metadata(folder.join(file)) {
+            Ok(found) => {
+                found.len().hash(&mut hash);
+                found.modified().ok().hash(&mut hash);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    (found.ino(), found.mtime_nsec(), found.ctime(), found.ctime_nsec()).hash(&mut hash);
+                }
+            }
+            Err(_) => 0u8.hash(&mut hash),
+        }
+    }
+    hash.finish().max(1)
 }
 
 /// Lists the records folder (see the module): its own entries, not folders below it. An entry whose name is a
@@ -321,16 +357,142 @@ pub fn list(folder: &Path) -> std::io::Result<Listing> {
         }
     }
     listing.listed.sort_by(|a, b| a.file.cmp(&b.file));
+    listing.sigs = listing
+        .ranks
+        .iter()
+        .map(|(key, name)| (key.clone(), files_sig(folder, name)))
+        .collect();
     Ok(listing)
 }
 
-/// [`list`] on a blocking thread: a listing of a network filesystem that hangs holds that thread, never the
-/// async threads the read API shares.
-async fn list_off_the_runtime(folder: &Path) -> std::io::Result<Listing> {
-    let folder = folder.to_path_buf();
-    tokio::task::spawn_blocking(move || list(&folder))
-        .await
-        .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())))
+/// A full listing at least this often, whatever the folder's own time says (a file rewritten in place, with no
+/// entry of the folder made, removed or renamed).
+pub const FULL_LISTING_EVERY: Duration = Duration::from_secs(30);
+/// A rank whose records file has not changed for this long is looked at every [`QUIET_POLL`] instead of every poll,
+/// until it changes, or the folder's own time does.
+pub const QUIET_AFTER: Duration = Duration::from_secs(60);
+pub const QUIET_POLL: Duration = Duration::from_secs(5);
+
+/// A records file's size, modification time and inode, from one `stat`.
+type Stamp = Option<(u64, Option<std::time::SystemTime>, u64)>;
+
+fn stamp_of(path: &Path) -> Stamp {
+    let found = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        found.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((found.len(), found.modified().ok(), inode))
+}
+
+/// The folder's own times: an entry made, removed or renamed in it changes them.
+/// A folder's modification time and its change time (seconds and nanoseconds).
+type FolderStamp = (Option<std::time::SystemTime>, Option<(i64, i64)>);
+
+fn folder_stamp(folder: &Path) -> std::io::Result<FolderStamp> {
+    let found = std::fs::metadata(folder)?;
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        Some((found.ctime(), found.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let changed = None;
+    Ok((found.modified().ok(), changed))
+}
+
+struct Watched {
+    name: RecordsName,
+    records: Stamp,
+    sig: u64,
+    changed_at: std::time::Instant,
+    next: std::time::Instant,
+}
+
+/// What one poll of the folder found.
+enum Polled {
+    Full(Listing),
+    Changed(Vec<(RankKey, u64)>),
+}
+
+/// The folder looked at once a poll, as cheaply as what can change allows. A full listing (every entry, and the
+/// size, time and inode of each rank's records file and the three files beside it) is made when the folder's own
+/// times changed (an entry made, removed or renamed: the SDK writes its end marker, stop notice and beat file by a
+/// rename, and a new session removes the end marker before it writes), and at least every [`FULL_LISTING_EVERY`].
+/// Otherwise only records files are looked at, which grow in place: one `stat` each, every poll for a rank that
+/// changed in the last [`QUIET_AFTER`], every [`QUIET_POLL`] for one that did not.
+struct Watcher {
+    folder: PathBuf,
+    stamp: Option<FolderStamp>,
+    full_at: Option<std::time::Instant>,
+    ranks: BTreeMap<RankKey, Watched>,
+}
+
+impl Watcher {
+    fn new(folder: PathBuf) -> Self {
+        Self {
+            folder,
+            stamp: None,
+            full_at: None,
+            ranks: BTreeMap::new(),
+        }
+    }
+
+    fn poll(&mut self, every: Duration) -> std::io::Result<Polled> {
+        let now = std::time::Instant::now();
+        let stamp = folder_stamp(&self.folder)?;
+        let due = self
+            .full_at
+            .is_none_or(|at| now.duration_since(at) >= FULL_LISTING_EVERY);
+        if self.stamp != Some(stamp) || due {
+            let listing = list(&self.folder)?;
+            self.stamp = Some(stamp);
+            self.full_at = Some(now);
+            let mut ranks = BTreeMap::new();
+            for (key, name) in &listing.ranks {
+                let sig = listing.sigs.get(key).copied().unwrap_or(0);
+                let records = stamp_of(&self.folder.join(&name.file));
+                let changed_at = match self.ranks.remove(key) {
+                    Some(old) if old.sig == sig => old.changed_at,
+                    _ => now,
+                };
+                ranks.insert(
+                    key.clone(),
+                    Watched {
+                        name: name.clone(),
+                        records,
+                        sig,
+                        changed_at,
+                        next: now + every,
+                    },
+                );
+            }
+            self.ranks = ranks;
+            return Ok(Polled::Full(listing));
+        }
+        let mut changed = Vec::new();
+        for (key, watched) in &mut self.ranks {
+            if watched.next > now {
+                continue;
+            }
+            let records = stamp_of(&self.folder.join(&watched.name.file));
+            if records != watched.records {
+                watched.records = records;
+                watched.changed_at = now;
+                let sig = files_sig(&self.folder, &watched.name);
+                if sig != watched.sig {
+                    watched.sig = sig;
+                    changed.push((key.clone(), sig));
+                }
+            }
+            let quiet = now.duration_since(watched.changed_at) >= QUIET_AFTER;
+            watched.next = now + if quiet { QUIET_POLL } else { every };
+        }
+        Ok(Polled::Changed(changed))
+    }
 }
 
 /// Why no rank of a folder on this filesystem has its liveness judged, when none does (D6, Q10 a).
@@ -361,9 +523,20 @@ pub async fn run<S: FolderSink, O: Offsets>(
     stop: impl Future<Output = ()>,
 ) -> Result<Stopped<S>, String> {
     let folder = config.records.clone();
-    let first = list_off_the_runtime(&folder)
-        .await
-        .map_err(|error| format!("--records {}: {error}", folder.display()))?;
+    let every = config.list_interval;
+    let mut watcher = Watcher::new(folder.clone());
+    let (back, first) = tokio::task::spawn_blocking(move || {
+        let polled = watcher.poll(every);
+        (watcher, polled)
+    })
+    .await
+    .map_err(|error| format!("--records {}: {error}", folder.display()))?;
+    watcher = back;
+    let first = match first {
+        Ok(Polled::Full(listing)) => listing,
+        Ok(Polled::Changed(_)) => Listing::default(),
+        Err(error) => return Err(format!("--records {}: {error}", folder.display())),
+    };
     let kind = match config.filesystem {
         Some(kind) => kind,
         None => {
@@ -381,28 +554,42 @@ pub async fn run<S: FolderSink, O: Offsets>(
     );
     let (stopping, stopped) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
-    let mut followed: BTreeSet<RankKey> = BTreeSet::new();
+    let mut followed: BTreeMap<RankKey, watch::Sender<u64>> = BTreeMap::new();
     let mut writers: BTreeMap<RankKey, Vec<String>> = BTreeMap::new();
     let mut said_listing = false;
-    let mut take = |listing: Listing, tasks: &mut tokio::task::JoinSet<Option<S::Rows>>| {
+    let mut take = |listing: Listing,
+                    tasks: &mut tokio::task::JoinSet<Option<S::Rows>>,
+                    followed: &mut BTreeMap<RankKey, watch::Sender<u64>>| {
         for listed in &listing.listed {
             progress.listed(&listed.file, listed.reason.clone());
         }
         for (key, name) in listing.ranks {
-            if followed.insert(key.clone()) {
-                let follower = Follower::new(
-                    key,
-                    name,
-                    folder.clone(),
-                    sink.clone(),
-                    offsets.clone(),
-                    shared.clone(),
-                    config.read_config(),
-                    progress.clone(),
-                    not_checked.clone(),
-                )
-                .with_stop(stopped.clone());
-                tasks.spawn(follower.run());
+            let sig = listing.sigs.get(&key).copied().unwrap_or(0);
+            if let Some(changes) = followed.get(&key) {
+                changes.send_if_modified(|seen| std::mem::replace(seen, sig) != sig);
+                continue;
+            }
+            let (changes, changed) = watch::channel(sig);
+            followed.insert(key.clone(), changes);
+            let follower = Follower::new(
+                key,
+                name,
+                folder.clone(),
+                sink.clone(),
+                offsets.clone(),
+                shared.clone(),
+                config.read_config(),
+                progress.clone(),
+                not_checked.clone(),
+            )
+            .with_stop(stopped.clone())
+            .with_changes(changed);
+            tasks.spawn(follower.run());
+        }
+        // A rank whose file is no longer listed (gone): woken once, to see it gone.
+        for (key, changes) in followed.iter() {
+            if !listing.sigs.contains_key(key) {
+                changes.send_if_modified(|seen| std::mem::replace(seen, 0) != 0);
             }
         }
         for (key, files) in &listing.writers {
@@ -418,21 +605,44 @@ pub async fn run<S: FolderSink, O: Offsets>(
         writers = listing.writers;
         progress.listing_done();
     };
-    take(first, &mut tasks);
+    take(first, &mut tasks, &mut followed);
     tokio::pin!(stop);
     loop {
         tokio::select! {
             _ = &mut stop => break,
             _ = tokio::time::sleep(config.list_interval) => {}
         }
-        let listing = tokio::select! {
+        let every = config.list_interval;
+        let looking = tokio::task::spawn_blocking(move || {
+            let polled = watcher.poll(every);
+            (watcher, polled)
+        });
+        let polled = tokio::select! {
             _ = &mut stop => break,
-            listing = list_off_the_runtime(&folder) => listing,
+            polled = looking => polled,
         };
-        match listing {
-            Ok(listing) => {
+        let polled = match polled {
+            Ok((back, polled)) => {
+                watcher = back;
+                polled
+            }
+            Err(error) => {
+                watcher = Watcher::new(folder.clone());
+                Err(std::io::Error::other(error.to_string()))
+            }
+        };
+        match polled {
+            Ok(Polled::Full(listing)) => {
                 said_listing = false;
-                take(listing, &mut tasks);
+                take(listing, &mut tasks, &mut followed);
+            }
+            Ok(Polled::Changed(changed)) => {
+                said_listing = false;
+                for (key, sig) in changed {
+                    if let Some(changes) = followed.get(&key) {
+                        changes.send_if_modified(|seen| std::mem::replace(seen, sig) != sig);
+                    }
+                }
             }
             Err(error) if !said_listing => {
                 said_listing = true;

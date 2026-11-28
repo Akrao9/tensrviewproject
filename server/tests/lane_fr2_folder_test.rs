@@ -167,6 +167,8 @@ fn a_folder_by_two_paths_is_one_default_store_and_two_folders_are_two() {
     let folders = cache_folders(&home, vec![]);
     let host = || Ok("gpu-a".to_string());
     let one = default_store_with(&runs.join("exp1"), &folders, |_| FsKind::Local, host).unwrap();
+    assert!(!one.folder.exists(), "nothing is made until make()");
+    tensorquill_server::folder::store::make(&one).unwrap();
     let alias = default_store_with(&dir.path().join("alias"), &folders, |_| FsKind::Local, host).unwrap();
     let two = default_store_with(&runs.join("exp2"), &folders, |_| FsKind::Local, host).unwrap();
     assert_eq!(one, alias);
@@ -411,14 +413,21 @@ fn end_marker(path: &Path, outcome: &str, bytes: u64) {
         document["exception"] = json!("RuntimeError");
     }
     let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
-    std::fs::write(path.with_file_name(beside(&name, END_SUFFIX)), document.to_string()).unwrap();
+    write_beside(&path.with_file_name(beside(&name, END_SUFFIX)), &document.to_string());
 }
 
 fn stop_notice(path: &Path, bytes: u64) {
     let document = json!({"marker": "tensorquill_capture_stopped", "version": 1, "run_id": "fr-end", "rank": 0,
         "attempt": 1, "reason": "sink_error", "step": 7, "records_bytes": bytes});
     let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
-    std::fs::write(path.with_file_name(beside(&name, STOP_SUFFIX)), document.to_string()).unwrap();
+    write_beside(&path.with_file_name(beside(&name, STOP_SUFFIX)), &document.to_string());
+}
+
+/// Writes a file beside a records file as the SDK writes it: a scratch file, then a rename.
+fn write_beside(path: &Path, text: &str) {
+    let scratch = path.with_file_name(format!(".{}.tmp", path.file_name().unwrap().to_string_lossy()));
+    std::fs::write(&scratch, text).unwrap();
+    std::fs::rename(&scratch, path).unwrap();
 }
 
 /// A beat file of the run and rank the records file's name gives (FR-4's reading refuses another).
@@ -430,7 +439,7 @@ fn beat_file(path: &Path, attempt: i64, beat: i64, extra: Value) {
     for (key, value) in extra.as_object().unwrap() {
         document[key] = value.clone();
     }
-    std::fs::write(path.with_file_name(beside(&name, BEAT_SUFFIX)), document.to_string()).unwrap();
+    write_beside(&path.with_file_name(beside(&name, BEAT_SUFFIX)), &document.to_string());
 }
 
 /// Each end-state case: what the folder holds, as the reader reads it. The rank's state word is the
@@ -2726,7 +2735,9 @@ fn seam_records_with_the_default_store_and_a_second_server_read_only() {
     }
     assert!(folder.join("source.json").is_file());
     assert!(folder.join("folder/fr-seam.rank0.jsonl.json").is_file());
-    let second = server_process(&args, dir.path());
+    // A viewer of the same store: read-only at once (it is not asked to ingest), serving the read API.
+    let viewer_args = ["--store", folder.to_str().unwrap(), "--http-listen", "127.0.0.1:0"];
+    let second = server_process(&viewer_args, dir.path());
     second.wait_said("read-only");
     let (code, said) = second.stop();
     assert_eq!(code, Some(0), "{said}");
@@ -2888,8 +2899,12 @@ fn r3_a_read_only_start_with_nothing_to_serve_is_refused() {
         dir.path(),
     );
     holder.wait_said("listening on");
-    let mut viewer = server_process(&["--store", store.to_str().unwrap()], dir.path());
-    let code = viewer.exits_within(Duration::from_secs(20));
+    // Asked to ingest (--listen given), it waits for the lock first, then refuses: it has no read API to serve.
+    let mut viewer = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    let code = viewer.exits_within(Duration::from_secs(30));
     let said = viewer.said();
     holder.stop();
     assert_eq!(code, Some(1), "{said}");
@@ -2970,8 +2985,11 @@ fn r3_refusals_at_start_leave_nothing_behind() {
 }
 
 /// Review finding 8: SIGTERM at any moment of the start is a clean stop: exit 0, never killed by the signal.
-/// At 0 ms the signal can come before the process has run its first instruction of main; what happens there is
-/// printed, not asserted.
+/// A signal that comes before the process has run the first instruction of `main` meets the default action, and
+/// nothing in the program can be earlier. Measured on this Mac (M1 Pro, debug build, Nov 28, 2026): from a Python
+/// Popen, which returns once the exec is done, a SIGTERM 0 and 2 ms later killed the process and one 5 ms or more
+/// later was a clean stop; from Rust's Command::spawn, which returns before the 100 MB debug binary is loaded, the
+/// window reaches about 20 ms. So 0, 5 and 20 ms are printed, and 50 and 100 ms asserted.
 #[test]
 fn r3_a_sigterm_during_start_is_a_clean_stop() {
     let dir = homes();
@@ -2986,7 +3004,7 @@ fn r3_a_sigterm_during_start_is_a_clean_stop() {
             std::thread::sleep(Duration::from_millis(delay));
             let (code, signal, said) = process.signal_exit();
             seen.push((delay, code, signal));
-            if delay > 0 {
+            if delay >= 50 {
                 assert_eq!((code, signal), (Some(0), None), "{delay} ms: {said}");
             }
             if let Ok(text) = std::fs::read_to_string(store.join("store.json")) {
@@ -3032,4 +3050,95 @@ fn r3_no_start_line_holds_two_spaces() {
     for line in said.lines().chain(held.lines()) {
         assert!(!line.contains("  "), "{line:?}");
     }
+}
+
+/// Review finding 6: the lock watch stops a server only on positive evidence seen three looks in a row; an error is
+/// said once and changes nothing; and no watch runs where the lock is not enforced.
+#[test]
+fn r3_the_lock_watch_stops_only_on_evidence_seen_three_times() {
+    use store_lock::{Evidence, Watch};
+    let path = Path::new("/s/ingest.lock");
+    let mut watch = Watch::default();
+    let error = || Evidence::Error("Stale NFS file handle (os error 70)".into());
+    assert!(matches!(watch.take(path, error()), Ok(Some(line)) if line.contains("cannot be looked at")));
+    assert_eq!(watch.take(path, error()), Ok(None), "an error is said once");
+    assert_eq!(watch.take(path, Evidence::Gone), Ok(None));
+    assert_eq!(watch.take(path, Evidence::Other), Ok(None));
+    assert_eq!(watch.take(path, Evidence::Same), Ok(None), "the count starts again");
+    assert_eq!(watch.take(path, Evidence::Gone), Ok(None));
+    assert_eq!(watch.take(path, error()), Ok(None));
+    assert_eq!(watch.take(path, Evidence::Gone), Ok(None));
+    assert!(
+        watch.take(path, Evidence::Gone).is_err(),
+        "three looks that found it gone, in a row"
+    );
+    let dir = homes();
+    let taken = store_lock::take(dir.path().join("store").to_str().unwrap(), Chosen::Flag).unwrap();
+    assert!(taken.watched);
+    let network = store_lock::start(Chosen::Flag, &LockGot::TakenNetwork("network".into()), "/s", None);
+    assert!(!network.watched, "no watch where the lock is not enforced");
+}
+
+/// Review finding 5, measured by hand (release): a folder of `FR2_RANKS` ranks (2,000) whose files do not change,
+/// finished (end marker) or killed (a stale beat and no end, `FR2_KILLED=1`), read for a minute, then the process's
+/// CPU time and threads over `FR2_SECONDS` (30) more. Prints the figures.
+#[test]
+#[ignore]
+fn idle_folder_measured() {
+    let number = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (ranks, seconds) = (number("FR2_RANKS", 2000), number("FR2_SECONDS", 30) as u64);
+    let killed = std::env::var("FR2_KILLED").is_ok_and(|v| v == "1");
+    let dir = homes();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    for rank in 0..ranks {
+        let path = records.join(format!("fr-idle.rank{rank}.jsonl"));
+        let text: String = (0..20).map(|step| line_of("fr-idle", rank as i32, 1, step)).collect();
+        std::fs::write(&path, text).unwrap();
+        beat_file(&path, 1, 5, json!({}));
+        if !killed {
+            end_marker(&path, "closed", size(&path));
+        }
+    }
+    let cpu = || {
+        // SAFETY: getrusage writes into the struct it is given.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        seconds(usage.ru_utime) + seconds(usage.ru_stime)
+    };
+    let threads = || {
+        let out = std::process::Command::new("ps")
+            .args(["-M", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().count().saturating_sub(1)
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The server's defaults: the timed flush every 10 s (ingest's flusher looks at every rank's buffer then).
+        std::fs::create_dir_all(&store).unwrap();
+        let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+        let ingest = Ingest::new(Storage::new(Arc::new(objects), "".into()), IngestConfig::default());
+        let flusher = ingest.spawn_flusher();
+        let mut config = FolderConfig::new(&records);
+        config.filesystem = Some(FsKind::Local);
+        let reader = start_reader(config, &ingest, &store);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let (cpu_before, started) = (cpu(), std::time::Instant::now());
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        let (used, wall, now_threads) = (cpu() - cpu_before, started.elapsed().as_secs_f64(), threads());
+        let caught = reader.progress.snapshot().ranks.iter().filter(|r| r.caught_up).count();
+        reader.stop(Duration::from_secs(10)).await;
+        ingest.stop([flusher]).await.unwrap();
+        println!(
+            "idle folder: {ranks} {} ranks ({caught} caught up) after a minute: {used:.2} s of CPU over {wall:.1} s \
+             ({:.1}% of a core), {now_threads} threads",
+            if killed { "killed" } else { "finished" },
+            100.0 * used / wall
+        );
+    });
 }
