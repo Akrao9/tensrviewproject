@@ -34,6 +34,22 @@ def name_built_server(environ=os.environ, target: Path = _TARGET) -> Path | None
 # Before any test module is imported, so the tests' skip decision and the Rust detectors agree for the run.
 name_built_server()
 
+STATE_HOME_ENV = "XDG_STATE_HOME"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _state_home_of_the_session(tmp_path_factory):
+    """A state folder of the session's own, in the environment every child process inherits: a server a
+    test starts without `--catalog` keeps its catalog under `$XDG_STATE_HOME/tensorquill`, and without this
+    it would be the user's own (`~/.local/state/tensorquill`). Set before any test runs, restored after."""
+    before = os.environ.get(STATE_HOME_ENV)
+    os.environ[STATE_HOME_ENV] = str(tmp_path_factory.mktemp("state-home"))
+    yield
+    if before is None:
+        os.environ.pop(STATE_HOME_ENV, None)
+    else:
+        os.environ[STATE_HOME_ENV] = before
+
 
 def contract_page(name: str) -> str:
     """The text of the contract page `name` (a `*_CONTRACT.md`), for a test that holds the page to the code.

@@ -384,6 +384,12 @@ impl Storage {
         self
     }
 
+    /// The object store and the store's root, for a reader of its own that only gets and lists (the
+    /// read API, `read.rs`): it offers no catalog event, since it puts nothing.
+    pub fn object_store(&self) -> (Arc<dyn ObjectStore>, Path) {
+        (Arc::clone(&self.store), self.root.clone())
+    }
+
     /// Offers the event `make` gives, made only when there is a catalog to offer it to.
     fn offer(&self, make: impl FnOnce() -> CatalogEvent) {
         if let Some(events) = &self.events {
@@ -1142,10 +1148,12 @@ fn to_parquet_err(err: object_store::Error) -> ParquetError {
     ParquetError::External(Box::new(err))
 }
 
-struct FooterSuffixFetch<'a> {
-    store: &'a dyn ObjectStore,
-    path: &'a Path,
-    size: u64,
+/// A Parquet footer read from the end of an object (`max_step`, `max_seq`, and the read API's column
+/// check in `read.rs`).
+pub(crate) struct FooterSuffixFetch<'a> {
+    pub(crate) store: &'a dyn ObjectStore,
+    pub(crate) path: &'a Path,
+    pub(crate) size: u64,
 }
 
 impl MetadataFetch for FooterSuffixFetch<'_> {
@@ -1182,7 +1190,7 @@ impl MetadataSuffixFetch for FooterSuffixFetch<'_> {
 /// The attempts `parts` belong to, in numeric order, each once.
 /// The attempt an object under the rank's folder `dir` belongs to: the partition directly under it,
 /// read relative to it; 0 for an object in no `attempt=` partition.
-fn attempt_of(dir: &Path, location: &Path) -> i64 {
+pub(crate) fn attempt_of(dir: &Path, location: &Path) -> i64 {
     location
         .prefix_match(dir)
         .and_then(|mut below| below.next())
@@ -1208,7 +1216,7 @@ fn is_part(path: &Path) -> bool {
 /// A part's step range as its name gives it: `part-00000000-00000049.parquet` -> `(0, 49)`,
 /// and `part--0000010--0000001.parquet` -> `(-10, -1)`. The `-` between the two numbers is
 /// the first one after the first number's own digits; each number may start with a sign.
-fn name_steps(path: &Path) -> Option<(i64, i64)> {
+pub(crate) fn name_steps(path: &Path) -> Option<(i64, i64)> {
     let name = path.filename()?.strip_prefix("part-")?.strip_suffix(".parquet")?;
     let at = name.get(1..)?.find('-')? + 1;
     Some((name[..at].parse().ok()?, name[at + 1..].parse().ok()?))
@@ -1222,7 +1230,7 @@ fn is_scalars(path: &Path) -> bool {
 
 /// An object of scalar-only rows' `seq` range as its name gives it:
 /// `scalars-00000000-00000004.parquet` -> `(0, 4)`. A `seq` is never negative, so the name has no sign.
-fn name_seqs(path: &Path) -> Option<(i64, i64)> {
+pub(crate) fn name_seqs(path: &Path) -> Option<(i64, i64)> {
     let name = path
         .filename()?
         .strip_prefix(SCALARS_PREFIX)?

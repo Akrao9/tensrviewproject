@@ -877,17 +877,33 @@ class _Server:
                                  f"exit {self.process.returncode}, stderr: {err[-600:]}")
 
     def _lines(self, wanted: int, deadline: float = 20.0) -> list[str]:
-        lines: list[str] = []
+        """Up to `wanted` lines of the server's standard output, waiting at most `deadline` seconds. The pipe's
+        descriptor is read with `os.read`, never through the buffered `stdout`: a buffered `readline` takes
+        every line already in the pipe into its own buffer, where `select` cannot see them, so a line printed
+        in the same write as the one before it was lost. Bytes read past the lines returned are kept on the
+        object and the next call starts from them."""
+        fd = self.process.stdout.fileno()
+        pending = getattr(self, "_pending", b"")
+        ended = False
+        end = time.monotonic() + deadline
         with selectors.DefaultSelector() as chosen:
-            chosen.register(self.process.stdout, selectors.EVENT_READ)
-            end = time.monotonic() + deadline
-            while len(lines) < wanted and time.monotonic() < end:
+            chosen.register(fd, selectors.EVENT_READ)
+            while pending.count(b"\n") < wanted and time.monotonic() < end:
                 if not chosen.select(timeout=max(0.0, end - time.monotonic())):
                     break
-                line = self.process.stdout.readline()
-                if not line:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    ended = True
                     break
-                lines.append(line.strip())
+                pending += chunk
+        lines: list[str] = []
+        while len(lines) < wanted and b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            lines.append(line.decode(errors="replace").strip())
+        if ended and pending and len(lines) < wanted:
+            lines.append(pending.decode(errors="replace").strip())
+            pending = b""
+        self._pending = pending
         return lines
 
     def get(self, path: str, token: str | None = None) -> tuple[int, object]:
@@ -960,7 +976,6 @@ def _rank_folder(store: Path, run_id: str = RUN) -> Path:
     return store / "runs" / run_id / "rank=0"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_API)
 def test_target_api_runs_page(tmp_path, server_factory):
     case = BY_NAME["api_runs_page"]
     _pyarrow()
@@ -983,7 +998,6 @@ def test_target_api_runs_page(tmp_path, server_factory):
     assert pages == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_API)
 def test_target_api_errors(tmp_path, server_factory):
     case = BY_NAME["api_errors"]
     given = case["input"]
@@ -997,7 +1011,6 @@ def test_target_api_errors(tmp_path, server_factory):
     assert got == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_API)
 @pytest.mark.parametrize("name", ["series_keeps_spikes", "series_short_is_whole"])
 def test_target_series(tmp_path, server_factory, name):
     case = BY_NAME[name]
@@ -1012,7 +1025,6 @@ def test_target_series(tmp_path, server_factory, name):
     assert got == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_API)
 def test_target_scan_pages_by_step_range(tmp_path, server_factory):
     case = BY_NAME["scan_pages_by_step_range"]
     given = case["input"]
@@ -1034,7 +1046,6 @@ def test_target_scan_pages_by_step_range(tmp_path, server_factory):
     assert pages == case["expect"]["pages"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_ALLOW)
 def test_target_host_allowlist(tmp_path, server_factory):
     """Section 6.2.1: each request of case `host_allowlist` sent with its own `Host` and `Origin`, to a server
     told `--allow-host` for the case's extra name."""
@@ -1048,7 +1059,6 @@ def test_target_host_allowlist(tmp_path, server_factory):
     assert got == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_ALLOW)
 def test_target_framing_refused(tmp_path, server_factory):
     """Section 6.2.1 (D22): the two headers on every answer, a refusal and an error included."""
     case = BY_NAME["framing_refused"]
@@ -1060,7 +1070,6 @@ def test_target_framing_refused(tmp_path, server_factory):
     assert got == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_LISTEN)
 def test_target_start_lines(tmp_path, server_factory):
     """Section 2.1 (D18, D19): after Flight's line, the address, the URL, and the tunnel hint when the server
     is started from an SSH session."""
@@ -1070,7 +1079,6 @@ def test_target_start_lines(tmp_path, server_factory):
     assert server.lines[1:] == start_lines([{"bound": server.http_address, "env": ssh}])[0]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_LISTEN)
 def test_target_port_taken(tmp_path):
     """Section 2.1 (D20): an address in use stops the server, exit 1, with a line naming the address and
     `--http-listen 127.0.0.1:0`. On the base the server refuses `--http-listen` itself (exit 2), and its message
@@ -1118,13 +1126,13 @@ def _scalar_store(root: Path, given: dict) -> Path:
         folder = rank / f"attempt={attempt}"
         folder.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.Table.from_pylist([flight.record_to_row(r) for r in records], schema=schema),
-                       folder / f"part-{records[0]['step']:08}-{records[-1]['step']:08}.parquet")
+                       folder / f"part-{records[0]['step']:08}-{records[-1]['step']:08}.parquet", compression="zstd")
     for attempt, records in scalar_only.items():
         records.sort(key=lambda record: record["seq"])
         folder = rank / f"attempt={attempt}"
         folder.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.Table.from_pylist([flight.record_to_row(r) for r in records], schema=schema),
-                       folder / f"scalars-{records[0]['seq']:08}-{records[-1]['seq']:08}.parquet")
+                       folder / f"scalars-{records[0]['seq']:08}-{records[-1]['seq']:08}.parquet", compression="zstd")
     (rank / "attempts.json").write_text(json.dumps({"schema_version": 1, "run_id": RUN, "rank": 0, "attempts": [
         {"attempt": attempt, "by": "claim"} for attempt in given["order"]]}))
     return root / "runs" / RUN
@@ -1150,7 +1158,6 @@ def test_pin_scalar_series_python_reader(tmp_path, name):
     assert evidence.scalar_series(run)[given["name"]] == points
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_SCALARS)
 @pytest.mark.parametrize("name", ["scalar_series_merge", "scalar_series_rolled_back"])
 def test_target_scalar_series_over_http(tmp_path, server_factory, name):
     given, points = _resolved_scenario(name)
