@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -581,7 +581,7 @@ struct StandIn {
     /// The next put panics.
     panic_once: Arc<std::sync::atomic::AtomicBool>,
     /// A batch holding this step is refused, as ingest refuses a row it cannot take.
-    refuse_step: Arc<Mutex<Option<i64>>>,
+    refuse_steps: Arc<Mutex<BTreeSet<i64>>>,
     /// Every batch with a row is refused: a refusal that is not about a line.
     refuse_all: Arc<std::sync::atomic::AtomicBool>,
     /// The puts and the flushes asked for.
@@ -595,7 +595,7 @@ struct StandInRows {
     hold: Arc<std::sync::atomic::AtomicBool>,
     fail: Arc<std::sync::atomic::AtomicBool>,
     panic_once: Arc<std::sync::atomic::AtomicBool>,
-    refuse_step: Arc<Mutex<Option<i64>>>,
+    refuse_steps: Arc<Mutex<BTreeSet<i64>>>,
     refuse_all: Arc<std::sync::atomic::AtomicBool>,
     puts: Arc<AtomicUsize>,
     flushes: Arc<AtomicUsize>,
@@ -619,10 +619,13 @@ impl RankRows for StandInRows {
         }
         self.puts.fetch_add(1, Ordering::SeqCst);
         let steps = steps_of(&batch);
-        let refused_step = *self.refuse_step.lock().unwrap();
-        if (self.refuse_all.load(Ordering::SeqCst) && !steps.is_empty())
-            || refused_step.is_some_and(|refused| steps.contains(&refused))
-        {
+        let refused = self
+            .refuse_steps
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|step| steps.contains(step));
+        if (self.refuse_all.load(Ordering::SeqCst) && !steps.is_empty()) || refused {
             return Err(SinkError::Refused(
                 "InvalidArgument: a row this sink does not take".to_string(),
             ));
@@ -668,7 +671,7 @@ impl FolderSink for StandIn {
             hold: self.hold.clone(),
             fail: self.fail.clone(),
             panic_once: self.panic_once.clone(),
-            refuse_step: self.refuse_step.clone(),
+            refuse_steps: self.refuse_steps.clone(),
             refuse_all: self.refuse_all.clone(),
             puts: self.puts.clone(),
             flushes: self.flushes.clone(),
@@ -2809,7 +2812,7 @@ async fn r3_one_refused_line_is_found_by_halving_and_left_out() {
     let path = dir.path().join("fr-refuse.rank0.jsonl");
     write_records(&path, "fr-refuse", 0..500);
     let sink = Arc::new(StandIn::default());
-    *sink.refuse_step.lock().unwrap() = Some(250);
+    sink.refuse_steps.lock().unwrap().insert(250);
     let offsets = Arc::new(Memory::default());
     let mut f = follower(dir.path(), "fr-refuse", sink.clone(), offsets.clone(), 500, None);
     drive(&mut f, 200).await;
@@ -3141,4 +3144,728 @@ fn idle_folder_measured() {
             100.0 * used / wall
         );
     });
+}
+
+// --- Round 4: what the review of round 3's binary found ---------------------------------------------------------
+
+/// A port free now (bound and let go): the test then names it on two servers' command lines.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A sender over Flight to a port, as the SDK's sender works: one row a step, the stream's acknowledgements read,
+/// and after a stream ends a new one, sending again from the step after the last acknowledged (the watermark
+/// drops what the store holds).
+struct FlightSender {
+    acked: Arc<AtomicI64>,
+    sent: Arc<AtomicI64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn flight_sender(port: u16, run_id: &'static str) -> FlightSender {
+    use arrow::array::{Float64Array, Int32Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_flight::{FlightClient, FlightData, FlightDescriptor};
+    use futures::{StreamExt, TryStreamExt};
+    let (acked, sent, stop) = (
+        Arc::new(AtomicI64::new(-1)),
+        Arc::new(AtomicI64::new(-1)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (a, s, st) = (acked.clone(), sent.clone(), stop.clone());
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("schema_version", DataType::Int32, false),
+                Field::new("run_id", DataType::Utf8, false),
+                Field::new("rank", DataType::Int32, false),
+                Field::new("step", DataType::Int64, false),
+                Field::new("ts", DataType::Float64, true),
+            ]));
+            loop {
+                if st.load(Ordering::SeqCst) && a.load(Ordering::SeqCst) >= s.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(channel) = tonic::transport::Channel::from_shared(format!("http://127.0.0.1:{port}"))
+                    .unwrap()
+                    .connect()
+                    .await
+                else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let mut client = FlightClient::new(channel);
+                let (messages, outgoing) = tokio::sync::mpsc::unbounded_channel();
+                let descriptor = FlightDescriptor::new_path(vec!["runs".into(), run_id.into(), "rank=0".into()]);
+                let opening: Vec<FlightData> = FlightDataEncoderBuilder::new()
+                    .with_flight_descriptor(Some(descriptor))
+                    .with_schema(schema.clone())
+                    .build(futures::stream::empty())
+                    .try_collect()
+                    .await
+                    .unwrap();
+                for message in opening {
+                    let _ = messages.send(Ok(message));
+                }
+                let Ok(mut acks) = client.do_put(tokio_stream::wrappers::UnboundedReceiverStream::new(outgoing)).await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                // Sent again from the step after the last acknowledged.
+                let mut next = a.load(Ordering::SeqCst) + 1;
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    tokio::select! {
+                        ack = acks.next() => match ack {
+                            Some(Ok(result)) => {
+                                let value: Value = serde_json::from_slice(&result.app_metadata).unwrap();
+                                let offset = value["end_byte_offset"].as_i64().unwrap();
+                                a.fetch_max(offset - 1, Ordering::SeqCst);
+                            }
+                            _ => break,
+                        },
+                        _ = tick.tick() => {
+                            if st.load(Ordering::SeqCst) {
+                                if a.load(Ordering::SeqCst) >= s.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let batch = RecordBatch::try_new(schema.clone(), vec![
+                                Arc::new(Int32Array::from(vec![1])),
+                                Arc::new(StringArray::from(vec![run_id])),
+                                Arc::new(Int32Array::from(vec![0])),
+                                Arc::new(Int64Array::from(vec![next])),
+                                Arc::new(Float64Array::from(vec![next as f64])),
+                            ]).unwrap();
+                            let metadata = format!("{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":0,\"min_step\":{next},\"max_step\":{next},\"end_byte_offset\":{}}}", next + 1);
+                            let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
+                                .with_max_flight_data_size(usize::MAX)
+                                .build(futures::stream::iter([Ok(batch)]))
+                                .try_collect()
+                                .await
+                                .unwrap();
+                            let mut gone = false;
+                            for mut message in encoded.into_iter().skip(1) {
+                                message.app_metadata = metadata.clone().into();
+                                gone |= messages.send(Ok(message)).is_err();
+                            }
+                            if gone {
+                                break;
+                            }
+                            s.fetch_max(next, Ordering::SeqCst);
+                            next += 1;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    });
+    FlightSender {
+        acked,
+        sent,
+        stop,
+        thread: Some(thread),
+    }
+}
+
+impl FlightSender {
+    /// Stops sending and waits until every step sent is acknowledged; the last step sent.
+    fn finish(mut self, within: Duration) -> i64 {
+        self.stop.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + within;
+        while self.acked.load(Ordering::SeqCst) < self.sent.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sender's last steps were not acknowledged"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.thread.take().unwrap().join().unwrap();
+        self.sent.load(Ordering::SeqCst)
+    }
+}
+
+/// Every stored step of a run, of every part (the sender's rows have no attempt column).
+fn stored_steps(store: &Path, run_id: &str) -> Vec<i64> {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|e| e == "parquet") {
+                found.push(path);
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    walk(&store.join("runs").join(run_id), &mut parts);
+    let mut steps = Vec::new();
+    for part in parts {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&part).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let column = batch
+                .column_by_name("step")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .clone();
+            steps.extend((0..batch.num_rows()).map(|row| column.value(row)));
+        }
+    }
+    steps.sort();
+    steps
+}
+
+/// The restarts of review finding 1: `restarts` times, a server with the same flags as the running one is started
+/// while it runs, and the running one is SIGTERMed 0 to 8 s later; the new one must become the ingest server.
+fn same_flags_restarts(restarts: usize, records: bool) {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let records_folder = dir.path().join("records");
+    std::fs::create_dir_all(&records_folder).unwrap();
+    let path = records_folder.join("fr-restarts.rank0.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let http = format!("127.0.0.1:{}", free_port());
+    let flight = format!("127.0.0.1:{}", free_port());
+    let (s, r) = (
+        store.to_str().unwrap().to_string(),
+        records_folder.to_str().unwrap().to_string(),
+    );
+    let args: Vec<&str> = if records {
+        vec![
+            "--records",
+            &r,
+            "--store",
+            &s,
+            "--http-listen",
+            &http,
+            "--flush-seconds",
+            "0.2",
+        ]
+    } else {
+        vec![
+            "--store",
+            &s,
+            "--listen",
+            &flight,
+            "--http-listen",
+            &http,
+            "--flush-seconds",
+            "0.2",
+        ]
+    };
+    let ready = if records { "http on" } else { "listening on" };
+    let mut current = server_process(&args, dir.path());
+    current.wait_said(ready);
+    let sender = (!records).then(|| flight_sender(flight.rsplit(':').next().unwrap().parse().unwrap(), "fr-restarts"));
+    let writing = Arc::new(AtomicBool::new(true));
+    let written = Arc::new(AtomicI64::new(0));
+    let writer = records.then(|| {
+        let (writing, written, path) = (writing.clone(), written.clone(), path.clone());
+        std::thread::spawn(move || {
+            let mut step = 0;
+            while writing.load(Ordering::SeqCst) {
+                append(&path, &line_of("fr-restarts", 0, 1, step));
+                step += 1;
+                written.store(step, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    });
+    for restart in 0..restarts {
+        let next = server_process(&args, dir.path());
+        std::thread::sleep(Duration::from_millis(((restart as u64) * 2_731) % 8_000));
+        let (code, said) = current.stop();
+        assert_eq!(code, Some(0), "restart {restart}, the old server: {said}");
+        let started = std::time::Instant::now();
+        next.wait_said(ready);
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "restart {restart}: {}",
+            next.said()
+        );
+        assert!(!next.said().contains("read-only"), "restart {restart}: {}", next.said());
+        current = next;
+    }
+    let (steps, last) = if records {
+        writing.store(false, Ordering::SeqCst);
+        writer.unwrap().join().unwrap();
+        let last = written.load(Ordering::SeqCst) - 1;
+        end_marker(&path, "closed", size(&path));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while stored(&store, "fr-restarts").len() < (last + 1) as usize && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        (
+            stored(&store, "fr-restarts")
+                .into_iter()
+                .map(|(_, step)| step)
+                .collect::<Vec<_>>(),
+            last,
+        )
+    } else {
+        let last = sender.unwrap().finish(Duration::from_secs(60));
+        (stored_steps(&store, "fr-restarts"), last)
+    };
+    let (code, said) = current.stop();
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(
+        steps,
+        (0..=last).collect::<Vec<_>>(),
+        "every step once, after {restarts} restarts"
+    );
+}
+
+/// Review finding 1: restarts with identical flags (fixed Flight and read API ports), a sender attached.
+#[test]
+fn r4_restarts_with_the_same_ports_become_the_ingest_server() {
+    same_flags_restarts(3, false);
+}
+
+/// Review finding 1: restarts of a --records server with a fixed --http-listen.
+#[test]
+fn r4_records_restarts_with_the_same_port_become_the_ingest_server() {
+    same_flags_restarts(3, true);
+}
+
+/// Review finding 1, thirty times each (run by hand: `--ignored`).
+#[test]
+#[ignore]
+fn r4_thirty_restarts_with_the_same_flags() {
+    same_flags_restarts(30, false);
+    same_flags_restarts(30, true);
+}
+
+/// Review finding 2: a second server on a held store with --http-listen and no --listen serves reads read-only;
+/// it never binds the default Flight port, here held by the test (or by something else).
+#[test]
+fn r4_a_viewer_of_a_held_store_never_binds_flight() {
+    let _held = std::net::TcpListener::bind("127.0.0.1:50051");
+    let dir = homes();
+    let store = dir.path().join("store");
+    let holder = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    holder.wait_said("listening on");
+    let viewer = server_process(
+        &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    let said = viewer.wait_said("read-only");
+    std::thread::sleep(Duration::from_millis(300));
+    let (code, said_all) = viewer.stop();
+    holder.stop();
+    assert_eq!(code, Some(0), "{said_all}");
+    assert!(
+        said_all.contains("http on") && !said_all.contains("listening on"),
+        "{said} {said_all}"
+    );
+}
+
+/// Review finding 3: a store whose filesystem reads as network or unknown keeps its lock for the server's life;
+/// a second server is read-only. The kind is forced through the debug build's seam.
+#[test]
+fn r4_the_lock_is_held_on_a_network_or_unknown_filesystem() {
+    for kind in ["network", "unknown"] {
+        let dir = homes();
+        let store = dir.path().join("store");
+        let env = [("TENSORQUILL_TEST_STORE_FS_KIND", kind)];
+        let first = server_process_with(
+            &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+            dir.path(),
+            &env,
+        );
+        let said = first.wait_said("listening on");
+        assert!(
+            said.contains("not enforced across machines") || kind == "unknown" || said.contains(kind),
+            "{said}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let second = server_process_with(
+            &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+            dir.path(),
+            &env,
+        );
+        second.wait_said("read-only");
+        second.stop();
+        first.stop();
+    }
+}
+
+/// Review finding 6: after a look finds the lock's file gone, the next looks come 1 s apart: the stop comes about
+/// 2 s after the first evidence, not two more ordinary intervals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_the_lock_watch_looks_again_soon_after_evidence() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let taken = store_lock::take(store.to_str().unwrap(), Chosen::Flag).unwrap();
+    let lock = Arc::new(taken.lock.unwrap());
+    std::fs::remove_file(store.join(store_lock::LOCK_FILE)).unwrap();
+    let started = std::time::Instant::now();
+    let line = store_lock::watch(lock, Duration::from_secs(3)).await;
+    let took = started.elapsed();
+    assert!(line.contains("removed or replaced"));
+    // First look at 3 s finds it gone; the two more 1 s apart.
+    assert!(
+        took >= Duration::from_secs(5) && took < Duration::from_millis(6_500),
+        "{took:?}"
+    );
+}
+
+/// Review finding 8: a records folder inside the store is refused at start, nothing written.
+#[test]
+fn r4_a_records_folder_inside_the_store_is_refused() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let records = store.join("runs");
+    std::fs::create_dir_all(&records).unwrap();
+    let before = tree_of(dir.path());
+    let mut process = server_process(
+        &[
+            "--records",
+            records.to_str().unwrap(),
+            "--store",
+            store.to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        process.exits_within(Duration::from_secs(20)),
+        Some(1),
+        "{}",
+        process.said()
+    );
+    assert!(process.said().contains("inside"), "{}", process.said());
+    assert_eq!(tree_of(dir.path()), before);
+}
+
+/// Review finding 9 (b): a port in use is said as the read API page's D20 line, the Flight port alike.
+#[test]
+fn r4_a_port_in_use_is_said_as_the_page_says() {
+    let dir = homes();
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().to_string();
+    let store = dir.path().join("store");
+    for (args, line) in [
+        (
+            vec![
+                "--store",
+                store.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1:0",
+                "--http-listen",
+                &port,
+            ],
+            format!("tensorquill-server: {port} is in use; to take a free port, give --http-listen 127.0.0.1:0"),
+        ),
+        (
+            vec!["--store", store.to_str().unwrap(), "--listen", &port],
+            format!("tensorquill-server: {port} is in use; to take a free port, give --listen 127.0.0.1:0"),
+        ),
+    ] {
+        let mut process = server_process(&args, dir.path());
+        assert_eq!(
+            process.exits_within(Duration::from_secs(20)),
+            Some(1),
+            "{}",
+            process.said()
+        );
+        assert!(
+            process.said().lines().any(|said| said == line),
+            "{} wanted {line}",
+            process.said()
+        );
+    }
+}
+
+/// Review finding 9 (c): a closed standard output is no panic: protocol and --help exit 0 quietly.
+#[test]
+fn r4_a_closed_stdout_is_no_panic() {
+    for args in [vec!["protocol"], vec!["--help"], vec!["--version"]] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
+
+/// Review finding 10: the default-store route through the binary, its cache folder outside any temporary folder:
+/// a restart finds the same store, two records folders of one name get two stores, a refusal leaves nothing.
+#[test]
+fn r4_the_default_store_route_through_the_binary() {
+    let dir = homes();
+    let (one, two) = (dir.path().join("a/exp"), dir.path().join("b/exp"));
+    for folder in [&one, &two] {
+        std::fs::create_dir_all(folder).unwrap();
+        let path = folder.join("fr-default.rank0.jsonl");
+        write_records(&path, "fr-default", 0..5);
+        end_marker(&path, "closed", size(&path));
+    }
+    let store_of = |said: &str| {
+        said.lines()
+            .find_map(|line| line.split(", store ").nth(1))
+            .map(String::from)
+    };
+    let start = |folder: &Path| {
+        let process = server_process(
+            &["--records", folder.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+            dir.path(),
+        );
+        let said = process.wait_said("http on");
+        let (code, said_all) = process.stop();
+        assert_eq!(code, Some(0), "{said_all}");
+        store_of(&said).unwrap()
+    };
+    let first = start(&one);
+    let again = start(&one);
+    let other = start(&two);
+    assert_eq!(first, again, "a restart finds the same store");
+    assert_ne!(first, other, "two records folders of one name get two stores");
+    assert!(first.contains("/exp-") && other.contains("/exp-"));
+    // A refusal (the read API's port in use) leaves nothing in the cache folder.
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().to_string();
+    let fresh = dir.path().join("c/exp");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let before = tree_of(dir.path());
+    let mut process = server_process(
+        &["--records", fresh.to_str().unwrap(), "--http-listen", &port],
+        dir.path(),
+    );
+    assert_eq!(
+        process.exits_within(Duration::from_secs(20)),
+        Some(1),
+        "{}",
+        process.said()
+    );
+    assert_eq!(tree_of(dir.path()), before, "{}", process.said());
+}
+
+// The refused-line rules of review findings 4 and 5, with the reviewer's mutations as a sink stand-in.
+
+/// A follower over a stand-in that refuses the given steps, on `lines` lines; returns it with its sink and offsets.
+fn refusing(
+    lines: i64,
+    refused: impl IntoIterator<Item = i64>,
+    end: bool,
+) -> (
+    tempfile::TempDir,
+    Arc<StandIn>,
+    Arc<Memory>,
+    Progress,
+    Follower<StandIn, Memory>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-refuse.rank0.jsonl");
+    write_records(&path, "fr-refuse", 0..lines);
+    if end {
+        end_marker(&path, "closed", size(&path));
+    }
+    let sink = Arc::new(StandIn::default());
+    sink.refuse_steps.lock().unwrap().extend(refused);
+    let offsets = Arc::new(Memory::default());
+    let progress = Progress::default();
+    let f = Follower::new(
+        RankKey {
+            run_id: "fr-refuse".into(),
+            rank: 0,
+        },
+        records_name("fr-refuse.rank0.jsonl").unwrap(),
+        dir.path().to_path_buf(),
+        sink.clone(),
+        offsets.clone(),
+        shared(),
+        read_config(500),
+        progress.clone(),
+        None,
+    );
+    (dir, sink, offsets, progress, f)
+}
+
+/// The steps the stand-in stored, by the step watermark as ingest keeps it (a step not above the highest stored
+/// is dropped).
+fn watermarked(sink: &StandIn) -> Vec<i64> {
+    let mut stored = Vec::new();
+    let mut high = -1;
+    for step in sink.steps() {
+        if step > high {
+            stored.push(step);
+            high = step;
+        }
+    }
+    stored
+}
+
+async fn drive_until<S: FolderSink, O: Offsets>(f: &mut Follower<S, O>, within: Duration) {
+    let deadline = std::time::Instant::now() + within;
+    let mut quiet = 0;
+    while std::time::Instant::now() < deadline && quiet < 3 {
+        match f.pass().await {
+            Ok(Step::Read(_)) => quiet = 0,
+            Ok(Step::Ended) => quiet += 1,
+            _ => {
+                quiet = 0;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn r4_adjacent_refused_lines_mid_file_are_left_out_and_the_rest_stored() {
+    for (first, run) in [(1234i64, 4i64), (2000, 5), (3000, 50)] {
+        let refused: Vec<i64> = (first..first + run).collect();
+        let (_dir, sink, offsets, _, mut f) = refusing(5000, refused.clone(), false);
+        drive_until(&mut f, Duration::from_secs(30)).await;
+        let want: Vec<i64> = (0..5000).filter(|s| !refused.contains(s)).collect();
+        assert_eq!(watermarked(&sink), want, "{run} refused from {first}");
+        let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
+        assert_eq!(saved.lines_left_out, run as u64, "{run} refused from {first}");
+        let puts = sink.puts.load(Ordering::SeqCst);
+        assert!(puts <= 40 + 2 * run as usize, "{puts} puts for {run} refused lines");
+    }
+}
+
+#[tokio::test]
+async fn r4_a_refused_last_line_is_left_out_and_counted_at_the_end() {
+    for refused in [vec![99i64], vec![96, 97, 98, 99]] {
+        let (_dir, sink, offsets, progress, mut f) = refusing(100, refused.clone(), true);
+        drive_until(&mut f, Duration::from_secs(20)).await;
+        assert_eq!(
+            watermarked(&sink),
+            (0..100).filter(|s| !refused.contains(s)).collect::<Vec<_>>()
+        );
+        let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
+        assert_eq!(saved.lines_left_out, refused.len() as u64, "{refused:?}");
+        assert_eq!(
+            saved.offset,
+            std::fs::metadata(_dir.path().join("fr-refuse.rank0.jsonl"))
+                .unwrap()
+                .len()
+        );
+        assert!(
+            progress.snapshot().ranks[0].ended.is_some(),
+            "the rank reads its end: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r4_a_refusal_of_everything_for_a_while_leaves_nothing_out() {
+    let (_dir, sink, offsets, _, mut f) = refusing(500, [], false);
+    sink.refuse_all.store(true, Ordering::SeqCst);
+    drive_until(&mut f, Duration::from_secs(5)).await;
+    sink.refuse_all.store(false, Ordering::SeqCst);
+    drive_until(&mut f, Duration::from_secs(60)).await;
+    assert_eq!(watermarked(&sink), (0..500).collect::<Vec<_>>());
+    let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!(saved.lines_left_out, 0);
+}
+
+/// Every line refused for good on a finished folder: nothing is left out, ever; a handful of puts over the time
+/// given (`FR2_REFUSE_SECONDS`, 12; the review asked for 40), and Progress says the rank waits on refused lines.
+#[tokio::test]
+async fn r4_a_refusal_of_everything_for_good_waits_and_leaves_nothing_out() {
+    let seconds: u64 = std::env::var("FR2_REFUSE_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let (_dir, sink, offsets, progress, mut f) = refusing(500, [], true);
+    sink.refuse_all.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    while std::time::Instant::now() < deadline {
+        let _ = f.pass().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let puts = sink.puts.load(Ordering::SeqCst);
+    let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap();
+    assert!(
+        saved.as_ref().is_none_or(|s| s.lines_left_out == 0 && s.offset == 0),
+        "{saved:?}"
+    );
+    let rank = progress.snapshot().ranks[0].clone();
+    assert!(
+        rank.ended.is_none(),
+        "a rank whose lines are all refused never reads its end"
+    );
+    assert!(
+        rank.problem.as_deref().is_some_and(|p| p.contains("waits on")),
+        "{:?}",
+        rank.problem
+    );
+    assert!(puts <= 20 + seconds as usize / 2, "{puts} puts in {seconds} s");
+}
+
+/// A kill between any two probes: a follower dropped after a varying number of passes and made again on the same
+/// offsets, 100 times; the refused lines alone are missing, none twice, the counts right.
+#[tokio::test]
+async fn r4_kills_between_probes_keep_exactly_the_refused_lines_missing() {
+    let refused: Vec<i64> = vec![17, 40, 41, 42, 43, 44, 300, 499];
+    let (dir, sink, offsets, _, _) = refusing(500, refused.clone(), true);
+    for kill in 0..100 {
+        let mut f = Follower::new(
+            RankKey {
+                run_id: "fr-refuse".into(),
+                rank: 0,
+            },
+            records_name("fr-refuse.rank0.jsonl").unwrap(),
+            dir.path().to_path_buf(),
+            sink.clone(),
+            offsets.clone(),
+            shared(),
+            read_config(100),
+            Progress::default(),
+            None,
+        );
+        for _ in 0..(kill % 7) + 1 {
+            let _ = f.pass().await;
+        }
+        drop(f);
+    }
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-refuse".into(),
+            rank: 0,
+        },
+        records_name("fr-refuse.rank0.jsonl").unwrap(),
+        dir.path().to_path_buf(),
+        sink.clone(),
+        offsets.clone(),
+        shared(),
+        read_config(100),
+        Progress::default(),
+        None,
+    );
+    drive_until(&mut f, Duration::from_secs(60)).await;
+    assert_eq!(
+        watermarked(&sink),
+        (0..500).filter(|s| !refused.contains(s)).collect::<Vec<_>>()
+    );
+    let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!(saved.lines_left_out, refused.len() as u64);
 }
