@@ -93,11 +93,12 @@ async fn the_store_id_is_kept_across_restarts_shared_by_two_addresses_and_new_fo
     let again = Binary::start(&store, &address);
     assert_eq!(store_id_of(&acks(&again, "run-a", 1, 200).await, 200), id);
 
-    // A second address that reaches the same store: the same ID.
+    // A second address that reaches the same store: the same ID. One ingest server a store (the
+    // store lock): the first is stopped before the second starts, where once they ran together.
+    again.stop();
     let beside = Binary::start(&store, "127.0.0.1:0");
     assert_ne!(beside.address, address);
     assert_eq!(store_id_of(&acks(&beside, "run-b", 0, 300).await, 300), id);
-    again.stop();
     beside.stop();
 
     // The store wiped and recreated behind the same address: a new ID.

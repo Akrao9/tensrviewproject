@@ -1,0 +1,2687 @@
+//! Lane FR-2, the folder reader (WAVE_AS_CONTRACT.md sections 1, 3, 4, 6, 7, 8 and 10's F4), held to the shared
+//! cases of sdk/tests/fixtures/folder_route/cases.json where they are this lane's, and to the page's rules
+//! where the cases leave a behaviour to the reader: files that change under it, the end and the beat read and
+//! handed on, a second writer listed, the folder never written into.
+//!
+//! The reader is tested against a stand-in of its sink and, where today's ingest suffices, against the real one
+//! in this process (folder::to_ingest_fr4::Fr4Sink). A server killed during a run is a Tokio runtime shut down
+//! with its tasks never polled again, so nothing buffered is stored at the kill.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arrow::array::{Array, Int64Array};
+use arrow::record_batch::RecordBatch;
+use futures::FutureExt;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use serde_json::{json, Value};
+use tensorquill_server::catalog::place::FsKind;
+use tensorquill_server::folder::beside::{read_beat, read_end, BeatLooks, BeatRead};
+use tensorquill_server::folder::follow::{Follower, ReadConfig, Shared, Step};
+use tensorquill_server::folder::names::{beside, records_name, BEAT_SUFFIX, END_SUFFIX, STOP_SUFFIX};
+use tensorquill_server::folder::offset::{read_fingerprint, OffsetStore, Offsets, Saved, OFFSET_VERSION};
+use tensorquill_server::folder::sink::{FolderSink, RankKey, RankRows, SinkError};
+use tensorquill_server::folder::store::{
+    default_store_with, kept_name, key_holds_host, store_folder_name, store_key, CacheFolders,
+};
+use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
+use tensorquill_server::folder::{folder_not_checked, list, run, workers, FolderConfig, Progress};
+use tensorquill_server::ingest::{Ingest, IngestConfig};
+use tensorquill_server::storage::Storage;
+use tensorquill_server::store_lock::{self, decide, no_locks, Chosen, LockGot, Mode};
+
+fn cases() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures/folder_route/cases.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn of_kind(kind: &str) -> Vec<Value> {
+    cases()["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["kind"] == kind)
+        .cloned()
+        .collect()
+}
+
+fn named(name: &str) -> Value {
+    cases()["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap()
+        .clone()
+}
+
+fn fs_kind(word: &str) -> FsKind {
+    match word {
+        "local" => FsKind::Local,
+        "network" => FsKind::Network,
+        _ => FsKind::Unknown,
+    }
+}
+
+// --- Names (sections 1.1, 5.2 and 7) ------------------------------------------------------------------------
+
+#[test]
+fn names_records_and_second_writer() {
+    let case = named("names_records_and_second_writer");
+    for (file, want) in case["files"].as_object().unwrap() {
+        let got = records_name(file).map(|name| json!([name.run_id, name.rank as u64, name.pid.map(|pid| pid as u64)]));
+        assert_eq!(got.unwrap_or(Value::Null), *want, "{file}");
+    }
+    // The longest run ID that leaves a rank after it, as Python's greedy pattern takes it.
+    let name = records_name("a.rank1.rank2.jsonl").unwrap();
+    assert_eq!((name.run_id.as_str(), name.rank, name.pid), ("a.rank1", 2, None));
+    for no in [
+        ".rank3.jsonl",
+        "x.rank.jsonl",
+        "x.rank3.jsonl\n",
+        "x.rank3.4.5.jsonl",
+        "x.rank٣.jsonl",
+        "x.rank3.json",
+    ] {
+        assert_eq!(records_name(no), None, "{no:?}");
+    }
+}
+
+#[test]
+fn names_beat_file_and_stop_notice_are_no_records_file() {
+    let case = named("names_beat_file_and_stop_notice_are_no_records_file");
+    for proposed in case["proposed"].as_array().unwrap() {
+        assert_eq!(records_name(proposed.as_str().unwrap()), None, "{proposed}");
+    }
+    let first = records_name("run-slurm1234.0.rank3.jsonl").unwrap();
+    let second = records_name("run-slurm1234.0.rank3.4242.jsonl").unwrap();
+    let made = [
+        beside(&first, BEAT_SUFFIX),
+        beside(&first, STOP_SUFFIX),
+        beside(&second, BEAT_SUFFIX),
+        beside(&second, STOP_SUFFIX),
+    ];
+    let proposed: Vec<&str> = case["proposed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(made.iter().map(String::as_str).collect::<Vec<_>>(), proposed);
+    assert_eq!(beside(&first, END_SUFFIX), case["taken"][1].as_str().unwrap());
+}
+
+// --- Section 3: the default store ---------------------------------------------------------------------------
+
+fn key_of(spec: &Value) -> String {
+    let kind = fs_kind(spec["fs"].as_str().unwrap());
+    let host = key_holds_host(kind).then(|| spec["host"].as_str().unwrap());
+    store_key(Path::new(spec["real"].as_str().unwrap()), host)
+}
+
+#[test]
+fn each_store_key_case() {
+    let cases = of_kind("store_key");
+    assert_eq!(cases.len(), 5);
+    for case in cases {
+        let same = key_of(&case["first"]) == key_of(&case["second"]);
+        assert_eq!(same, case["same"].as_bool().unwrap(), "{}", case["name"]);
+    }
+}
+
+#[test]
+fn the_store_folder_is_the_records_folder_s_name_then_the_key() {
+    let (case,) = <[Value; 1]>::try_from(of_kind("store_folder")).map(|[c]| (c,)).unwrap();
+    for spec in case["opens"].as_array().unwrap() {
+        let folder = store_folder_name(Path::new(spec["real"].as_str().unwrap()), &key_of(spec));
+        assert_eq!(folder, spec["folder"].as_str().unwrap(), "{}", spec["real"]);
+    }
+    assert_eq!(kept_name("exp1"), "exp1");
+    assert_eq!(kept_name("my runs/é"), "my_runs__");
+    assert_eq!(kept_name("..hidden"), "hidden");
+    assert_eq!(kept_name("..."), "records");
+    assert_eq!(kept_name(&"a".repeat(100)).len(), 64);
+}
+
+fn cache_folders(home: &Path, tmp: Vec<PathBuf>) -> CacheFolders {
+    CacheFolders {
+        home: Some(home.to_path_buf()),
+        xdg_cache: None,
+        macos: false,
+        tmp,
+    }
+}
+
+#[test]
+fn a_folder_by_two_paths_is_one_default_store_and_two_folders_are_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, runs) = (dir.path().join("home"), dir.path().join("runs"));
+    for folder in ["exp1", "exp2"] {
+        std::fs::create_dir_all(runs.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink(runs.join("exp1"), dir.path().join("alias")).unwrap();
+    let folders = cache_folders(&home, vec![]);
+    let host = || Ok("gpu-a".to_string());
+    let one = default_store_with(&runs.join("exp1"), &folders, |_| FsKind::Local, host).unwrap();
+    let alias = default_store_with(&dir.path().join("alias"), &folders, |_| FsKind::Local, host).unwrap();
+    let two = default_store_with(&runs.join("exp2"), &folders, |_| FsKind::Local, host).unwrap();
+    assert_eq!(one, alias);
+    assert_ne!(one.folder, two.folder);
+    assert_eq!(one.host, None);
+    let real = runs.join("exp1").canonicalize().unwrap();
+    assert_eq!(
+        one.folder.parent().unwrap(),
+        home.join(".cache/tensorquill/stores").canonicalize().unwrap()
+    );
+    assert_eq!(
+        one.folder.file_name().unwrap().to_str().unwrap(),
+        format!("exp1-{}", store_key(&real, None))
+    );
+    assert!(one.folder.is_dir());
+    assert_eq!(
+        one.start_line(),
+        format!(
+            "tensorquill-server: records {}, store {}",
+            real.display(),
+            one.folder.display()
+        )
+    );
+    // A network cache folder, or one whose type cannot be read: the machine's name is in the key.
+    for kind in [FsKind::Network, FsKind::Unknown] {
+        let a = default_store_with(&runs.join("exp1"), &folders, |_| kind, || Ok("a".into())).unwrap();
+        let b = default_store_with(&runs.join("exp1"), &folders, |_| kind, || Ok("b".into())).unwrap();
+        assert_ne!(a.folder, b.folder);
+        assert_eq!(a.key, store_key(&real, Some("a")));
+    }
+    // macOS's cache folder, and XDG_CACHE_HOME elsewhere.
+    let mac = CacheFolders {
+        macos: true,
+        ..folders.clone()
+    };
+    assert_eq!(
+        mac.stores_folder().unwrap(),
+        home.join("Library/Caches/tensorquill/stores")
+    );
+    let xdg = CacheFolders {
+        xdg_cache: Some(dir.path().join("xdg")),
+        ..folders.clone()
+    };
+    assert_eq!(xdg.stores_folder().unwrap(), dir.path().join("xdg/tensorquill/stores"));
+    // An XDG_CACHE_HOME given is taken on macOS too.
+    let mac_xdg = CacheFolders {
+        macos: true,
+        ..xdg.clone()
+    };
+    assert_eq!(
+        mac_xdg.stores_folder().unwrap(),
+        dir.path().join("xdg/tensorquill/stores")
+    );
+}
+
+#[test]
+fn a_start_with_no_cache_folder_stops_naming_the_store_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("runs");
+    std::fs::create_dir_all(&records).unwrap();
+    let host = || Ok("h".to_string());
+    let no_home = CacheFolders {
+        home: None,
+        xdg_cache: None,
+        macos: false,
+        tmp: vec![],
+    };
+    let error = default_store_with(&records, &no_home, |_| FsKind::Local, host).unwrap_err();
+    assert!(error.contains("--store"), "{error}");
+    // A cache folder under the temporary folder: never used.
+    let under_tmp = cache_folders(&dir.path().join("home"), vec![dir.path().to_path_buf()]);
+    let error = default_store_with(&records, &under_tmp, |_| FsKind::Local, host).unwrap_err();
+    assert!(error.contains("--store") && error.contains("temporary"), "{error}");
+    // A records folder that is not there.
+    let error = default_store_with(
+        &dir.path().join("none"),
+        &cache_folders(&dir.path().join("home"), vec![]),
+        |_| FsKind::Local,
+        host,
+    )
+    .unwrap_err();
+    assert!(error.contains("--records"), "{error}");
+    // A machine's name that cannot be read where the key needs it.
+    let error = default_store_with(
+        &records,
+        &cache_folders(&dir.path().join("home"), vec![]),
+        |_| FsKind::Network,
+        || Err("refused".to_string()),
+    )
+    .unwrap_err();
+    assert!(error.contains("--store") && error.contains("machine's name"), "{error}");
+}
+
+// --- Section 4: one ingest server a store -------------------------------------------------------------------
+
+#[test]
+fn each_store_lock_case() {
+    let cases = of_kind("store_lock");
+    assert_eq!(cases.len(), 6);
+    for case in cases {
+        let chosen = if case["chosen"] == "default" {
+            Chosen::Default
+        } else {
+            Chosen::Flag
+        };
+        let got = match case["lock"].as_str().unwrap() {
+            "taken" => LockGot::Taken,
+            "held" => LockGot::Held,
+            "no_locks" => LockGot::NoLocks("no locks".into()),
+            _ => LockGot::ObjectStore,
+        };
+        let (mode, says) = decide(chosen, &got);
+        let mode = match mode {
+            Mode::Ingest => "ingest",
+            Mode::ReadOnly => "read_only",
+            Mode::Stopped => "stopped",
+        };
+        assert_eq!(mode, case["expect"]["mode"], "{}", case["name"]);
+        assert_eq!(
+            says.map(|s| s.as_str()).map_or(Value::Null, Value::from),
+            case["expect"]["says"],
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+#[test]
+fn the_lock_is_taken_once_and_a_second_server_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let location = store.to_str().unwrap();
+    let first = store_lock::take(location, Chosen::Default).unwrap();
+    assert_eq!(
+        (first.mode, first.says, first.line.is_none()),
+        (Mode::Ingest, None, true)
+    );
+    assert!(store.join(store_lock::LOCK_FILE).is_file());
+    for chosen in [Chosen::Default, Chosen::Flag] {
+        let second = store_lock::take(&format!("file://{location}"), chosen).unwrap();
+        assert_eq!(second.mode, Mode::ReadOnly);
+        assert!(second.lock.is_none());
+        assert!(second.line.unwrap().contains("read-only"));
+    }
+    drop(first);
+    // The lock goes with its holder: the next server takes it.
+    let third = store_lock::take(location, Chosen::Flag).unwrap();
+    assert_eq!(third.mode, Mode::Ingest);
+    // An object store has no file to lock: it runs and says so.
+    let cloud = store_lock::take("s3://bucket/prefix", Chosen::Flag).unwrap();
+    assert_eq!(cloud.mode, Mode::Ingest);
+    assert!(cloud.line.unwrap().contains("not enforced"));
+    // A lock file that cannot be opened is no answer about locks: the start stops.
+    std::fs::write(dir.path().join("file"), b"").unwrap();
+    assert!(store_lock::take(dir.path().join("file").to_str().unwrap(), Chosen::Flag).is_err());
+}
+
+#[test]
+fn the_errors_read_as_no_locks() {
+    for code in [
+        libc::ENOLCK,
+        libc::ENOTSUP,
+        libc::EOPNOTSUPP,
+        libc::ENOSYS,
+        libc::EINVAL,
+    ] {
+        assert!(no_locks(&std::io::Error::from_raw_os_error(code)), "{code}");
+    }
+    assert!(no_locks(&std::io::Error::from(std::io::ErrorKind::Unsupported)));
+    for code in [libc::EACCES, libc::EROFS, libc::EIO, libc::EWOULDBLOCK] {
+        assert!(!no_locks(&std::io::Error::from_raw_os_error(code)), "{code}");
+    }
+    let said = store_lock::start(Chosen::Default, &LockGot::NoLocks("x".into()), "/s", None);
+    assert_eq!(said.mode, Mode::Stopped);
+    assert!(said.line.unwrap().contains("--store"));
+    let said = store_lock::start(Chosen::Flag, &LockGot::NoLocks("x".into()), "/s", None);
+    assert_eq!(said.mode, Mode::Ingest);
+    assert!(said.line.unwrap().contains("not enforced"));
+}
+
+// --- Section 8 and F6: the cores and the intervals -----------------------------------------------------------
+
+#[test]
+fn first_open_cores_are_at_most_half() {
+    let case = named("first_open_cores_are_at_most_half");
+    for row in case["rows"].as_array().unwrap() {
+        let (cores, ranks) = (
+            row["cores"].as_u64().unwrap() as usize,
+            row["ranks"].as_u64().unwrap() as usize,
+        );
+        assert_eq!(workers(cores, ranks) as u64, row["workers"].as_u64().unwrap(), "{row}");
+    }
+}
+
+#[test]
+fn live_lag_figure() {
+    let case = named("live_lag_figure");
+    let config = FolderConfig::new("/x");
+    assert_eq!(
+        config.poll_interval.as_secs_f64(),
+        case["poll_seconds"].as_f64().unwrap()
+    );
+    assert_eq!(
+        config.list_interval.as_secs_f64(),
+        case["poll_seconds"].as_f64().unwrap()
+    );
+    assert_eq!(
+        IngestConfig::default().flush_interval.as_secs_f64(),
+        case["flush_seconds"].as_f64().unwrap()
+    );
+    assert!(config.batch_bytes <= 256 * 1024 * 1024);
+}
+
+// --- Sections 5 and 6: the end, the stop notice and the beat file, read -------------------------------------
+
+fn records_line(run_id: &str, attempt: i64, step: i64) -> String {
+    format!("{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":0,\"attempt\":{attempt},\"step\":{step},\"ts\":1.5,\"grad_norm\":0.25}}\n")
+}
+
+fn write_records(path: &Path, run_id: &str, steps: impl IntoIterator<Item = i64>) {
+    let text: String = steps.into_iter().map(|step| records_line(run_id, 1, step)).collect();
+    std::fs::write(path, text).unwrap();
+}
+
+fn append(path: &Path, text: &str) {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+fn size(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+fn end_marker(path: &Path, outcome: &str, bytes: u64) {
+    let mut document = json!({"marker": "tensorquill_run_end", "version": 1, "run_id": "fr-end", "rank": 0,
+        "attempt": 1, "closed_at": 1.0, "records_bytes": bytes, "outcome": outcome});
+    if outcome == "raised" {
+        document["exception"] = json!("RuntimeError");
+    }
+    let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(path.with_file_name(beside(&name, END_SUFFIX)), document.to_string()).unwrap();
+}
+
+fn stop_notice(path: &Path, bytes: u64) {
+    let document = json!({"marker": "tensorquill_capture_stopped", "version": 1, "run_id": "fr-end", "rank": 0,
+        "attempt": 1, "reason": "sink_error", "step": 7, "records_bytes": bytes});
+    let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(path.with_file_name(beside(&name, STOP_SUFFIX)), document.to_string()).unwrap();
+}
+
+/// A beat file of the run and rank the records file's name gives (FR-4's reading refuses another).
+fn beat_file(path: &Path, attempt: i64, beat: i64, extra: Value) {
+    let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+    let mut document = json!({"marker": "tensorquill_beat", "version": 1, "run_id": name.run_id,
+        "rank": name.rank as u64, "attempt": attempt, "phase": "train", "work": 3, "beat": beat,
+        "interval_seconds": 15.0});
+    for (key, value) in extra.as_object().unwrap() {
+        document[key] = value.clone();
+    }
+    std::fs::write(path.with_file_name(beside(&name, BEAT_SUFFIX)), document.to_string()).unwrap();
+}
+
+/// Each end-state case: what the folder holds, as the reader reads it. The rank's state word is the
+/// watchdog's (lane FR-4); the reader's part is the end it hands on, and whether liveness is judged at all.
+#[test]
+fn each_end_state_case_is_read_as_the_case_has_it() {
+    let cases = of_kind("end_state");
+    assert_eq!(cases.len(), 15);
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fr-end.rank0.jsonl");
+        write_records(&path, "fr-end", 0..8);
+        let folder = &case["folder"];
+        let bytes = size(&path);
+        match folder["marker"].as_str() {
+            Some("written_after_close") => {
+                end_marker(&path, "closed", bytes);
+                append(&path, &records_line("fr-end", 1, 8));
+            }
+            Some(outcome) => end_marker(&path, outcome, bytes),
+            None => {}
+        }
+        match folder["stop"].as_str() {
+            Some("present") => stop_notice(&path, size(&path)),
+            Some("stale") => {
+                stop_notice(&path, size(&path));
+                append(&path, &records_line("fr-end", 1, 9));
+            }
+            _ => {}
+        }
+        if folder.get("beat").is_some_and(|beat| beat != "none") {
+            beat_file(&path, 1, 1, json!({}));
+        }
+        let name = records_name("fr-end.rank0.jsonl").unwrap();
+        let end = read_end(dir.path(), &name, size(&path)).map(|found| found.end);
+        assert_eq!(end.as_ref(), case["expect"].get("ended"), "{}", case["name"]);
+        let kind = fs_kind(folder["fs"].as_str().unwrap_or("local"));
+        let not_checked = folder_not_checked(kind).is_some() || read_beat(dir.path(), &name) == BeatRead::None;
+        if case["expect"]["liveness"] == "not_checked" {
+            assert!(not_checked && end.is_none(), "{}", case["name"]);
+        }
+        if ["silent", "reconnecting", "lost"].contains(&case["expect"]["state"].as_str().unwrap()) {
+            assert!(!not_checked && end.is_none(), "{}: judged by its beats", case["name"]);
+        }
+    }
+}
+
+/// Each beat case: the looks at which the reader hands a beat on, judged by the window the watchdog gives a
+/// heartbeat (the larger of three intervals and 30 s, the cases' rules), give the case's freshness.
+#[test]
+fn each_beat_case_hands_on_the_beats_the_case_reads() {
+    let rules = cases()["rules"].clone();
+    let cases = of_kind("beat");
+    assert_eq!(cases.len(), 6);
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fr-end.rank0.jsonl");
+        write_records(&path, "fr-end", 0..1);
+        let name = records_name("fr-end.rank0.jsonl").unwrap();
+        let interval = case["interval_seconds"].as_f64().unwrap();
+        let window = (rules["beat_stale_intervals"].as_f64().unwrap() * interval)
+            .max(rules["beat_stale_min_seconds"].as_f64().unwrap());
+        let mut looks = BeatLooks::default();
+        let mut seen_at = None;
+        let mut got = Vec::new();
+        for look in case["looks"].as_array().unwrap() {
+            // A wall time in the file is written and never read.
+            let extra = look.get("written_at").map_or(json!({}), |at| json!({"written_at": at}));
+            beat_file(&path, 1, look["beat"].as_i64().unwrap(), extra);
+            let at = look["at"].as_f64().unwrap();
+            if looks.look(read_beat(dir.path(), &name).found()) {
+                seen_at = Some(at);
+            }
+            got.push(if at - seen_at.unwrap() < window {
+                "fresh"
+            } else {
+                "stale"
+            });
+        }
+        let want: Vec<&str> = case["expect"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(got, want, "{}", case["name"]);
+    }
+    // A new session's counter starts at 1 again: a change, though the number was seen before.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-end.rank0.jsonl");
+    write_records(&path, "fr-end", 0..1);
+    let name = records_name("fr-end.rank0.jsonl").unwrap();
+    let mut looks = BeatLooks::default();
+    beat_file(&path, 1, 1, json!({}));
+    assert!(looks.look(read_beat(dir.path(), &name).found()));
+    beat_file(&path, 2, 1, json!({}));
+    assert!(looks.look(read_beat(dir.path(), &name).found()));
+    assert!(!looks.look(read_beat(dir.path(), &name).found()));
+    // What it is handed on as: the heartbeat's own fields.
+    beat_file(
+        &path,
+        2,
+        4,
+        json!({"capture_stopped": "sink_error", "capture_stopped_step": 7}),
+    );
+    let body = read_beat(dir.path(), &name).found().unwrap().heartbeat("fr-end", 0);
+    assert_eq!(
+        body,
+        json!({"run_id": "fr-end", "rank": 0, "phase": "train", "interval_seconds": 15.0, "work": 3,
+        "attempt": 2, "capture_stopped": "sink_error", "capture_stopped_step": 7})
+    );
+}
+
+// --- A stand-in sink ----------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Open(RankKey),
+    Batch {
+        key: RankKey,
+        steps: Vec<i64>,
+        metadata: Value,
+    },
+    Close(RankKey),
+    Beat(RankKey, Value),
+    End(RankKey, Option<Value>, Option<i64>),
+    Liveness(RankKey, Option<String>),
+    Counted(RankKey, u64, u64),
+    Writers(RankKey, Vec<String>),
+}
+
+/// Stores every batch at once: each is acknowledged as soon as it is sent, unless `hold` is set.
+#[derive(Default)]
+struct StandIn {
+    events: Arc<Mutex<Vec<Event>>>,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+    /// The open rows fail at their next acknowledgement, as ingest ends a stream it refuses.
+    fail: Arc<std::sync::atomic::AtomicBool>,
+    /// The next put panics.
+    panic_once: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct StandInRows {
+    key: RankKey,
+    events: Arc<Mutex<Vec<Event>>>,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+    panic_once: Arc<std::sync::atomic::AtomicBool>,
+    acknowledged: Option<u64>,
+}
+
+fn steps_of(batch: &RecordBatch) -> Vec<i64> {
+    let steps = batch
+        .column_by_name("step")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    (0..steps.len()).map(|row| steps.value(row)).collect()
+}
+
+impl RankRows for StandInRows {
+    async fn put(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        if self.panic_once.swap(false, Ordering::SeqCst) {
+            panic!("a put that panics, from a lane FR-2 test");
+        }
+        let position = metadata["end_byte_offset"].as_u64().unwrap();
+        self.events.lock().unwrap().push(Event::Batch {
+            key: self.key.clone(),
+            steps: steps_of(&batch),
+            metadata,
+        });
+        if !self.hold.load(Ordering::SeqCst) {
+            self.acknowledged = Some(position);
+        }
+        Ok(())
+    }
+
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err(SinkError::Busy("ResourceExhausted: the buffers are full".to_string()));
+        }
+        Ok(self.acknowledged)
+    }
+
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        self.acknowledged()
+    }
+
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        self.events.lock().unwrap().push(Event::Close(self.key.clone()));
+        Ok(self.acknowledged)
+    }
+}
+
+impl FolderSink for StandIn {
+    type Rows = StandInRows;
+
+    async fn rows(&self, key: &RankKey) -> Result<StandInRows, SinkError> {
+        self.events.lock().unwrap().push(Event::Open(key.clone()));
+        Ok(StandInRows {
+            key: key.clone(),
+            events: self.events.clone(),
+            hold: self.hold.clone(),
+            fail: self.fail.clone(),
+            panic_once: self.panic_once.clone(),
+            acknowledged: None,
+        })
+    }
+
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        let body: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+        self.events.lock().unwrap().push(Event::Beat(key.clone(), body));
+        Ok(true)
+    }
+
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(Event::End(key.clone(), end.cloned(), attempt));
+        Ok(end.is_some())
+    }
+
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(Event::Liveness(key.clone(), not_checked.map(String::from)));
+    }
+
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(Event::Counted(key.clone(), skipped, left_out));
+    }
+
+    fn writers(&self, key: &RankKey, files: &[String]) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(Event::Writers(key.clone(), files.to_vec()));
+    }
+}
+
+impl StandIn {
+    fn events(&self) -> Vec<Event> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn steps(&self) -> Vec<i64> {
+        self.events()
+            .into_iter()
+            .flat_map(|event| match event {
+                Event::Batch { steps, .. } => steps,
+                _ => vec![],
+            })
+            .collect()
+    }
+
+    fn batches(&self) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Batch { metadata, .. } => Some(metadata),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn beats(&self) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Beat(_, body) => Some(body),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Offsets kept in memory, counting the writes asked for, and keeping only the first `allow` of them (a server
+/// killed before it wrote the rest).
+#[derive(Default)]
+struct Memory {
+    saved: Mutex<BTreeMap<String, Saved>>,
+    writes: AtomicUsize,
+    allow: Option<usize>,
+}
+
+impl Offsets for Memory {
+    async fn read(&self, records_file: &str) -> Result<Option<Saved>, String> {
+        Ok(self.saved.lock().unwrap().get(records_file).cloned())
+    }
+
+    async fn write(&self, saved: &Saved) -> Result<(), String> {
+        let done = self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.allow.is_none_or(|allow| done < allow) {
+            self.saved
+                .lock()
+                .unwrap()
+                .insert(saved.records_file.clone(), saved.clone());
+        }
+        Ok(())
+    }
+}
+
+/// Offsets written through an `OffsetStore` as a server writes them until it is killed: the writes after the first
+/// `alive` are dropped (the process died right after the last one it made). Every write is checked against F4 when
+/// it is made, wherever the code makes it: the lines before its offset are never more than the rows stored then.
+struct Checked {
+    inner: OffsetStore,
+    store: PathBuf,
+    run_id: String,
+    text: String,
+    writes: AtomicUsize,
+    alive: usize,
+    past: AtomicUsize,
+}
+
+impl Offsets for Checked {
+    async fn read(&self, records_file: &str) -> Result<Option<Saved>, String> {
+        self.inner.read(records_file).await
+    }
+
+    async fn write(&self, saved: &Saved) -> Result<(), String> {
+        let lines = self.text.as_bytes()[..saved.offset as usize]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        if lines > stored(&self.store, &self.run_id).len() {
+            self.past.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.writes.fetch_add(1, Ordering::SeqCst) < self.alive {
+            self.inner.write(saved).await?;
+        }
+        Ok(())
+    }
+}
+
+fn read_config(batch_lines: usize) -> ReadConfig {
+    ReadConfig {
+        batch_lines,
+        batch_bytes: 1024 * 1024,
+        max_line_bytes: 64 * 1024 * 1024,
+        poll: Duration::ZERO,
+        verify_interval: Duration::from_secs(30),
+    }
+}
+
+/// One follower's share: one conversion, a budget nothing in these tests reaches, 4 I/O threads.
+fn shared() -> Shared {
+    Shared::new(1, u32::MAX as usize, 4)
+}
+
+fn follower<S: FolderSink, O: Offsets>(
+    folder: &Path,
+    run_id: &str,
+    sink: Arc<S>,
+    offsets: Arc<O>,
+    batch_lines: usize,
+    not_checked: Option<String>,
+) -> Follower<S, O> {
+    let file = format!("{run_id}.rank0.jsonl");
+    Follower::new(
+        RankKey {
+            run_id: run_id.into(),
+            rank: 0,
+        },
+        records_name(&file).unwrap(),
+        folder.to_path_buf(),
+        sink,
+        offsets,
+        shared(),
+        read_config(batch_lines),
+        Progress::default(),
+        not_checked,
+    )
+}
+
+/// Passes until the file is read to its end, then reads the files beside it now and passes again until the
+/// file is read to its end (or ended): the look beside the records file runs apart from the rows, and is waited
+/// for here so a test sees what the folder holds now.
+async fn catch_up<S: FolderSink, O: Offsets>(f: &mut Follower<S, O>) -> Step {
+    let mut looked = false;
+    for _ in 0..10_000 {
+        match f.pass().await.unwrap() {
+            Step::Read(_) => continue,
+            other if looked => return other,
+            _ => {
+                f.look_now().await;
+                looked = true;
+            }
+        }
+    }
+    panic!("never caught up");
+}
+
+// --- Files that change under the reader ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_torn_last_line_waits_for_its_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-torn.rank0.jsonl");
+    let line = records_line("fr-torn", 1, 0);
+    std::fs::write(&path, &line[..20]).unwrap();
+    let sink = Arc::new(StandIn::default());
+    let mut f = follower(
+        dir.path(),
+        "fr-torn",
+        sink.clone(),
+        Arc::new(Memory::default()),
+        500,
+        None,
+    );
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert_eq!(f.read_to(), 0);
+    append(&path, &line[20..]);
+    catch_up(&mut f).await;
+    assert_eq!(sink.steps(), vec![0]);
+    assert_eq!(f.read_to(), size(&path));
+}
+
+#[tokio::test]
+async fn killed_job_torn_tail_then_a_new_session() {
+    // Through the real ingest, in this process.
+    let case = named("killed_job_torn_tail_then_a_new_session");
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-torn.rank0.jsonl");
+    std::fs::write(&path, case["file"].as_str().unwrap()).unwrap();
+    let ingest = ingest_on(&store, 500);
+    let sink = Arc::new(Fr4Sink::new(ingest.clone()));
+    let mut f = follower(
+        &records,
+        "fr-torn",
+        sink,
+        Arc::new(OffsetStore::local(&store).unwrap()),
+        500,
+        None,
+    );
+    catch_up(&mut f).await;
+    // The next session's sink gives the fragment its newline before it writes.
+    append(&path, &format!("\n{}\n", case["appended"]));
+    catch_up(&mut f).await;
+    // The session closes: the stream ends cleanly after its end, and what it holds is stored.
+    end_marker(&path, "closed", size(&path));
+    assert_eq!(catch_up(&mut f).await, Step::Ended);
+    let steps: Vec<i64> = stored(&store, "fr-torn").into_iter().map(|(_, step)| step).collect();
+    let want: Vec<i64> = case["expect"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_i64().unwrap())
+        .collect();
+    assert_eq!(steps, want);
+    let saved = OffsetStore::local(&store)
+        .unwrap()
+        .read("fr-torn.rank0.jsonl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.lines_skipped, case["expect"]["skipped"].as_u64().unwrap());
+    assert_eq!(saved.offset, size(&path));
+}
+
+#[tokio::test]
+async fn a_truncated_or_replaced_file_is_read_again_from_its_start_on_the_same_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-cut.rank0.jsonl");
+    write_records(&path, "fr-cut", 0..5);
+    let sink = Arc::new(StandIn::default());
+    let offsets = Arc::new(Memory::default());
+    let mut f = follower(dir.path(), "fr-cut", sink.clone(), offsets.clone(), 2, None);
+    catch_up(&mut f).await;
+    // Truncated, then written again by a new session.
+    write_records(&path, "fr-cut", 0..2);
+    catch_up(&mut f).await;
+    assert_eq!(sink.steps(), vec![0, 1, 2, 3, 4, 0, 1]);
+    // Replaced under its name by a file of other bytes, longer than what was read.
+    let replaced = dir.path().join("new.tmp");
+    let text: String = (10..20).map(|step| records_line("fr-cut", 2, step)).collect();
+    std::fs::write(&replaced, text).unwrap();
+    std::fs::rename(&replaced, &path).unwrap();
+    catch_up(&mut f).await;
+    assert_eq!(&sink.steps()[7..], &(10..20).collect::<Vec<_>>()[..]);
+    // New rows for each read from the start (the truncated file's, the replaced file's), positions only growing.
+    let opens = sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count();
+    assert_eq!(opens, 3);
+    let positions: Vec<u64> = sink
+        .batches()
+        .iter()
+        .map(|m| m["end_byte_offset"].as_u64().unwrap())
+        .collect();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
+    // The offset saved is of the file as it is now.
+    let saved = offsets.read("fr-cut.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!(saved.offset, size(&path));
+    assert_eq!(
+        saved.identity(),
+        read_fingerprint(&path, saved.offset).unwrap().unwrap().identity()
+    );
+    // A copy of the same bytes under the name goes on where it was.
+    let copy = dir.path().join("copy.tmp");
+    std::fs::copy(&path, &copy).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    let before = sink.steps().len();
+    catch_up(&mut f).await;
+    assert_eq!(sink.steps().len(), before);
+}
+
+#[tokio::test]
+async fn a_file_that_vanishes_keeps_its_stream_and_is_taken_up_when_it_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-gone.rank0.jsonl");
+    write_records(&path, "fr-gone", 0..3);
+    let sink = Arc::new(StandIn::default());
+    sink.hold.store(true, Ordering::SeqCst);
+    let mut f = follower(
+        dir.path(),
+        "fr-gone",
+        sink.clone(),
+        Arc::new(Memory::default()),
+        500,
+        None,
+    );
+    catch_up(&mut f).await;
+    let opens = |sink: &StandIn| sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count();
+    // Gone: its rows stay open (nothing they hold is dropped), nothing is closed, and nothing is said as an end.
+    let away = dir.path().join("away.tmp");
+    std::fs::rename(&path, &away).unwrap();
+    assert_eq!(f.pass().await.unwrap(), Step::Vanished);
+    assert_eq!(f.pass().await.unwrap(), Step::Vanished);
+    assert!(f.has_stream(), "a vanished file keeps its rows");
+    assert!(!sink
+        .events()
+        .iter()
+        .any(|e| matches!(e, Event::Close(_) | Event::End(..))));
+    // Back with the same bytes and more: taken up where it was, on the same rows.
+    std::fs::rename(&away, &path).unwrap();
+    append(&path, &records_line("fr-gone", 1, 3));
+    catch_up(&mut f).await;
+    assert_eq!(sink.steps(), vec![0, 1, 2, 3]);
+    assert_eq!(opens(&sink), 1);
+    // Gone, then back with other bytes: read again from its start, on new rows.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(f.pass().await.unwrap(), Step::Vanished);
+    write_records(&path, "fr-gone", 10..15);
+    catch_up(&mut f).await;
+    assert_eq!(&sink.steps()[4..], &[10, 11, 12, 13, 14]);
+    assert_eq!(opens(&sink), 2);
+}
+
+#[tokio::test]
+async fn a_saved_offset_resumes_only_on_the_same_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-resume.rank0.jsonl");
+    write_records(&path, "fr-resume", 0..4);
+    let offsets = Arc::new(Memory::default());
+    let sink = Arc::new(StandIn::default());
+    let mut f = follower(dir.path(), "fr-resume", sink.clone(), offsets.clone(), 500, None);
+    catch_up(&mut f).await;
+    append(&path, &records_line("fr-resume", 1, 4));
+    // A restart resumes at the saved offset.
+    let again = Arc::new(StandIn::default());
+    let mut g = follower(dir.path(), "fr-resume", again.clone(), offsets.clone(), 500, None);
+    catch_up(&mut g).await;
+    assert_eq!(again.steps(), vec![4]);
+    // A file rewritten in place (same size, other bytes) is read again from its start.
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"ts\":1.5", "\"ts\":2.5");
+    std::fs::write(&path, text).unwrap();
+    let third = Arc::new(StandIn::default());
+    let mut h = follower(dir.path(), "fr-resume", third.clone(), offsets, 500, None);
+    catch_up(&mut h).await;
+    assert_eq!(third.steps(), vec![0, 1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn the_offset_waits_for_the_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-wait.rank0.jsonl");
+    write_records(&path, "fr-wait", 0..6);
+    let sink = Arc::new(StandIn::default());
+    sink.hold.store(true, Ordering::SeqCst);
+    let offsets = Arc::new(Memory::default());
+    let mut f = follower(dir.path(), "fr-wait", sink.clone(), offsets.clone(), 2, None);
+    catch_up(&mut f).await;
+    assert_eq!(sink.steps().len(), 6);
+    assert_eq!(
+        offsets.writes.load(Ordering::SeqCst),
+        0,
+        "no offset before its rows are stored"
+    );
+    // The budget of bytes read and not acknowledged spent: the reader waits.
+    let mut tight = Follower::new(
+        f.key.clone(),
+        records_name("fr-wait.rank0.jsonl").unwrap(),
+        dir.path().to_path_buf(),
+        sink.clone(),
+        Arc::new(Memory::default()),
+        Shared::new(1, 1, 4),
+        read_config(1),
+        Progress::default(),
+        None,
+    );
+    assert!(matches!(tight.pass().await.unwrap(), Step::Read(_)));
+    assert!(tokio::time::timeout(Duration::from_millis(300), tight.pass())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_stream_that_fails_is_sent_again_from_the_offset_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-fail.rank0.jsonl");
+    write_records(&path, "fr-fail", 0..6);
+    let sink = Arc::new(StandIn::default());
+    let offsets = Arc::new(Memory::default());
+    let mut f = follower(dir.path(), "fr-fail", sink.clone(), offsets.clone(), 2, None);
+    assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
+    // The next batches are taken and never stored, then the stream is refused.
+    sink.hold.store(true, Ordering::SeqCst);
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert_eq!(f.stored_offset(), Some(size(&path) / 3));
+    sink.fail.store(true, Ordering::SeqCst);
+    assert!(f.pass().await.is_err());
+    assert!(!f.has_stream());
+    sink.hold.store(false, Ordering::SeqCst);
+    catch_up(&mut f).await;
+    // Sent again from the offset stored, on a new stream: nothing skipped, the stored rows not sent again.
+    assert_eq!(sink.steps(), vec![0, 1, 2, 3, 4, 5, 2, 3, 4, 5]);
+    assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count(), 2);
+    let saved = offsets.read("fr-fail.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!(saved.offset, size(&path));
+}
+
+#[tokio::test]
+async fn the_counts_kept_across_a_restart_are_said_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-count.rank0.jsonl");
+    std::fs::write(&path, format!("not json\n{}[1]\n", records_line("fr-count", 1, 0))).unwrap();
+    let offsets = Arc::new(Memory::default());
+    let first = Arc::new(StandIn::default());
+    let mut f = follower(dir.path(), "fr-count", first.clone(), offsets.clone(), 500, None);
+    catch_up(&mut f).await;
+    let key = f.key.clone();
+    assert!(first.events().contains(&Event::Counted(key.clone(), 2, 0)));
+    let again = Arc::new(StandIn::default());
+    let mut g = follower(dir.path(), "fr-count", again.clone(), offsets, 500, None);
+    g.pass().await.unwrap();
+    assert_eq!(again.events().first(), Some(&Event::Counted(key, 2, 0)));
+}
+
+/// A sink that hands everything to the real ingest and keeps what each beat's call returned.
+struct Recording {
+    inner: Fr4Sink,
+    beats: Mutex<Vec<Result<bool, String>>>,
+}
+
+impl FolderSink for Recording {
+    type Rows = tensorquill_server::folder::to_ingest_fr4::Fr4Rows;
+
+    async fn rows(&self, key: &RankKey) -> Result<Self::Rows, SinkError> {
+        self.inner.rows(key).await
+    }
+
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        let result = self.inner.beat(key, bytes).await;
+        self.beats.lock().unwrap().push(result.clone());
+        result
+    }
+
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
+        self.inner.end(key, end, attempt).await
+    }
+
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.inner.liveness(key, not_checked).await
+    }
+
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.inner.lines_counted(key, skipped, left_out).await
+    }
+
+    fn writers(&self, key: &RankKey, files: &[String]) {
+        self.inner.writers(key, files)
+    }
+}
+
+/// A resumed job's file (attempt 1's rows, then attempt 2's) with a beat file naming attempt 2 from the start:
+/// the beat goes through ingest's heartbeat action once the rows are read, and the attempts keep the file's order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_beat_through_ingest_keeps_the_file_s_attempt_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-beat.rank0.jsonl");
+    let text: String = (0..3)
+        .map(|step| records_line("fr-beat", 1, step))
+        .chain((0..3).map(|step| records_line("fr-beat", 2, step)))
+        .collect();
+    std::fs::write(&path, text).unwrap();
+    beat_file(&path, 2, 1, json!({}));
+    let ingest = ingest_on(&store, 500);
+    let sink = Arc::new(Recording {
+        inner: Fr4Sink::new(ingest.clone()),
+        beats: Mutex::new(Vec::new()),
+    });
+    let mut f = follower(
+        &records,
+        "fr-beat",
+        sink.clone(),
+        Arc::new(OffsetStore::local(&store).unwrap()),
+        2,
+        None,
+    );
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    f.pass().await.unwrap();
+    // The first look is a heartbeat through ingest; a look at the same beat is none.
+    let beats = sink.beats.lock().unwrap().clone();
+    assert_eq!(beats[0], Ok(true));
+    assert!(beats.len() == 1, "a look at the same beat is not handed on: {beats:?}");
+    end_marker(&path, "closed", size(&path));
+    assert_eq!(catch_up(&mut f).await, Step::Ended);
+    let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+    let storage = Storage::new(Arc::new(objects), "".into());
+    let order = storage.read_attempts("fr-beat", 0).await.unwrap().unwrap();
+    assert_eq!(order.attempts(), vec![1, 2]);
+    assert_eq!(stored(&store, "fr-beat").len(), 6);
+}
+
+// --- The end, the beats and the liveness handed on ----------------------------------------------------------
+
+#[tokio::test]
+async fn the_end_is_said_once_and_the_rows_close_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-end.rank0.jsonl");
+    write_records(&path, "fr-end", 0..3);
+    let sink = Arc::new(StandIn::default());
+    let mut f = follower(
+        dir.path(),
+        "fr-end",
+        sink.clone(),
+        Arc::new(Memory::default()),
+        500,
+        None,
+    );
+    let key = f.key.clone();
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert!(
+        !sink.events().iter().any(|e| matches!(e, Event::Close(_))),
+        "no close before the folder says the end"
+    );
+    assert!(
+        !sink.events().iter().any(|e| matches!(e, Event::End(..))),
+        "no end said while there is none to say"
+    );
+    stop_notice(&path, size(&path));
+    end_marker(&path, "closed", size(&path));
+    assert_eq!(catch_up(&mut f).await, Step::Ended);
+    let stopped = json!({"state": "capture_stopped", "reason": "sink_error", "step": 7});
+    let events = sink.events();
+    let said = events
+        .iter()
+        .position(|e| *e == Event::End(key.clone(), Some(stopped.clone()), Some(1)))
+        .unwrap();
+    let closed = events.iter().position(|e| *e == Event::Close(key.clone())).unwrap();
+    assert!(said < closed, "the end is said before the rows close");
+    assert!(sink.batches().iter().all(|m| m["end_version"] == 1));
+    assert!(!f.has_stream());
+    // A later look with nothing new says nothing: the end once, the rows closed once.
+    let before = sink.events().len();
+    assert_eq!(f.pass().await.unwrap(), Step::Ended);
+    assert_eq!(sink.events().len(), before);
+    assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::End(..))).count(), 1);
+    assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::Close(_))).count(), 1);
+    // A new session appends: no end, followed again on new rows.
+    append(&path, &records_line("fr-end", 2, 0));
+    catch_up(&mut f).await;
+    assert!(f.has_stream());
+    assert!(sink.events().contains(&Event::End(key.clone(), None, None)));
+    assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count(), 2);
+    assert_eq!(*sink.steps().last().unwrap(), 0);
+    // An end marker of an exception, then removed by a new session that has written nothing yet: none again.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-end.rank0.jsonl");
+    write_records(&path, "fr-end", 0..1);
+    end_marker(&path, "raised", size(&path));
+    let sink = Arc::new(StandIn::default());
+    let mut f = follower(
+        dir.path(),
+        "fr-end",
+        sink.clone(),
+        Arc::new(Memory::default()),
+        500,
+        None,
+    );
+    assert_eq!(catch_up(&mut f).await, Step::Ended);
+    let raised = json!({"state": "closed", "outcome": "raised", "exception": "RuntimeError"});
+    assert!(sink.events().contains(&Event::End(key.clone(), Some(raised), Some(1))));
+    std::fs::remove_file(dir.path().join("fr-end.rank0.end.json")).unwrap();
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert_eq!(
+        sink.events().iter().rev().find(|e| matches!(e, Event::End(..))),
+        Some(&Event::End(key, None, None))
+    );
+}
+
+#[tokio::test]
+async fn beats_are_looked_at_once_the_backlog_is_read_and_liveness_said_when_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-end.rank0.jsonl");
+    write_records(&path, "fr-end", 0..4);
+    beat_file(&path, 1, 1, json!({}));
+    let sink = Arc::new(StandIn::default());
+    let mut f = follower(dir.path(), "fr-end", sink.clone(), Arc::new(Memory::default()), 1, None);
+    let key = f.key.clone();
+    assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
+    assert!(
+        sink.beats().is_empty(),
+        "no look at the beat before the backlog is read"
+    );
+    f.look_now().await;
+    assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
+    assert!(
+        sink.beats().is_empty(),
+        "no look at the beat before the backlog is read"
+    );
+    assert!(
+        sink.events().contains(&Event::Liveness(key.clone(), None)),
+        "liveness is said from the first look"
+    );
+    catch_up(&mut f).await;
+    let events = sink.events();
+    let last_batch = events.iter().rposition(|e| matches!(e, Event::Batch { .. })).unwrap();
+    let first_beat = events.iter().position(|e| matches!(e, Event::Beat(..))).unwrap();
+    assert!(first_beat > last_batch);
+    assert_eq!(sink.beats()[0]["beat"], 1);
+    assert!(events.contains(&Event::Liveness(key.clone(), None)));
+    // A look at every pass (the sink tells a beat from a look that saw none).
+    let looks = sink.beats().len();
+    beat_file(&path, 1, 2, json!({}));
+    catch_up(&mut f).await;
+    assert_eq!(sink.beats().len(), looks + 1);
+    assert_eq!(sink.beats().last().unwrap()["beat"], 2);
+    // The beat file goes: liveness not checked, said once.
+    std::fs::remove_file(dir.path().join("fr-end.rank0.beat.json")).unwrap();
+    catch_up(&mut f).await;
+    catch_up(&mut f).await;
+    let said: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e, Event::Liveness(..)))
+        .collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(matches!(&said[1], Event::Liveness(_, Some(why)) if why.contains("no beat file")));
+    assert_eq!(sink.beats().len(), looks + 1, "no beat file, no look handed on");
+    // On a network filesystem no beat is handed on.
+    let sink = Arc::new(StandIn::default());
+    beat_file(&path, 1, 3, json!({}));
+    let network = folder_not_checked(FsKind::Network);
+    let mut g = follower(
+        dir.path(),
+        "fr-end",
+        sink.clone(),
+        Arc::new(Memory::default()),
+        500,
+        network,
+    );
+    catch_up(&mut g).await;
+    assert!(sink.beats().is_empty());
+    assert!(sink
+        .events()
+        .iter()
+        .any(|e| matches!(e, Event::Liveness(_, Some(why)) if why.contains("network"))));
+}
+
+// --- The listing and the reader as a whole -------------------------------------------------------------------
+
+#[test]
+fn the_listing_reads_ranks_and_lists_what_it_does_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "r.rank0.jsonl",
+        "r.rank1.jsonl",
+        "r.rank1.4242.jsonl",
+        "r.rank100000.jsonl",
+        "r.rank99999.jsonl",
+        "r r.rank0.jsonl",
+        "r.rank0.end.json",
+        "r.rank0.beat.json",
+        "r.run.json",
+        "notes.txt",
+    ] {
+        std::fs::write(dir.path().join(name), b"").unwrap();
+    }
+    std::fs::create_dir_all(dir.path().join("below")).unwrap();
+    std::fs::write(dir.path().join("below/r.rank5.jsonl"), b"").unwrap();
+    std::fs::create_dir_all(dir.path().join("d.rank7.jsonl")).unwrap();
+    let listing = list(dir.path()).unwrap();
+    let ranks: Vec<(String, i32)> = listing.ranks.keys().map(|k| (k.run_id.clone(), k.rank)).collect();
+    assert_eq!(ranks, vec![("r".into(), 0), ("r".into(), 1), ("r".into(), 99999)]);
+    assert_eq!(
+        listing.writers.values().collect::<Vec<_>>(),
+        vec![&vec!["r.rank1.4242.jsonl".to_string()]]
+    );
+    let listed: BTreeSet<&str> = listing.listed.iter().map(|l| l.file.as_str()).collect();
+    assert_eq!(
+        listed,
+        BTreeSet::from([
+            "d.rank7.jsonl",
+            "r r.rank0.jsonl",
+            "r.rank1.4242.jsonl",
+            "r.rank100000.jsonl"
+        ])
+    );
+}
+
+/// The folder's own modification time (a file made and removed in it changes it) and each entry's name, size and
+/// time.
+fn listing_of(folder: &Path) -> (std::time::SystemTime, Vec<(String, u64, std::time::SystemTime)>) {
+    (
+        std::fs::metadata(folder).unwrap().modified().unwrap(),
+        entries_of(folder),
+    )
+}
+
+fn entries_of(folder: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut found: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                m.len(),
+                m.modified().unwrap(),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The reader over the real ingest: every rank stored, a second writer never, and the folder of records the
+/// same, name by name, size and time, before and after (section 1.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_folder_of_records_is_never_written_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    for rank in 0..3 {
+        let text: String = (0..20)
+            .map(|step| records_line("fr-untouched", 1, step).replace("\"rank\":0", &format!("\"rank\":{rank}")))
+            .collect();
+        std::fs::write(records.join(format!("fr-untouched.rank{rank}.jsonl")), text).unwrap();
+    }
+    write_records(&records.join("fr-untouched.rank1.4242.jsonl"), "fr-untouched", 100..110);
+    let first = records.join("fr-untouched.rank0.jsonl");
+    end_marker(&first, "closed", size(&first));
+    beat_file(&records.join("fr-untouched.rank1.jsonl"), 1, 1, json!({}));
+    std::fs::write(
+        records.join("fr-untouched.run.json"),
+        json!({"run_id": "fr-untouched", "project": "p"}).to_string(),
+    )
+    .unwrap();
+    let before = listing_of(&records);
+    let ingest = ingest_on(&store, 10);
+    let flusher = ingest.spawn_flusher();
+    let progress = Progress::default();
+    let mut config = FolderConfig::new(&records);
+    config.list_interval = Duration::from_millis(50);
+    config.poll_interval = Duration::from_millis(50);
+    config.cores = Some(4);
+    config.filesystem = Some(FsKind::Local);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let reader = tokio::spawn(run(
+        config,
+        Arc::new(Fr4Sink::new(ingest.clone())),
+        Arc::new(OffsetStore::local(&store).unwrap()),
+        progress.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let all_stored = |progress: &Progress| {
+        let snapshot = progress.snapshot();
+        snapshot.ranks.len() == 3
+            && snapshot
+                .ranks
+                .iter()
+                .all(|r| r.bytes_stored == r.bytes_present && r.caught_up)
+    };
+    while !(stored(&store, "fr-untouched").len() == 60 && all_stored(&progress)) && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.send(()).unwrap();
+    let left = reader.await.unwrap().unwrap();
+    ingest.stop([flusher]).await.unwrap();
+    drop(left);
+    let rows = stored(&store, "fr-untouched");
+    assert_eq!(
+        rows.len(),
+        60,
+        "every step of the three ranks, none of the second writer's"
+    );
+    assert!(rows.iter().all(|(_, step)| *step < 20));
+    assert_eq!(listing_of(&records), before);
+    let snapshot = progress.snapshot();
+    assert!(snapshot.listings >= 1);
+    assert_eq!(snapshot.ranks.len(), 3);
+    assert!(snapshot
+        .ranks
+        .iter()
+        .all(|r| r.bytes_stored == r.bytes_present && r.caught_up));
+    assert!(snapshot.ranks[0].ended.is_some());
+    assert_eq!(snapshot.listed.len(), 1);
+    assert!(
+        store.join("runs/fr-untouched/run.json").is_file(),
+        "rank 0's stream carried the manifest"
+    );
+    for rank in 0..3 {
+        assert!(store
+            .join(format!("folder/fr-untouched.rank{rank}.jsonl.json"))
+            .is_file());
+    }
+}
+
+// --- Section 10: a server stopped and started again during a run (F4) ----------------------------------------
+
+fn ingest_on(store: &Path, flush_steps: usize) -> Arc<Ingest> {
+    std::fs::create_dir_all(store).unwrap();
+    let objects = object_store::local::LocalFileSystem::new_with_prefix(store).unwrap();
+    Ingest::new(
+        Storage::new(Arc::new(objects), "".into()),
+        IngestConfig {
+            flush_steps,
+            flush_interval: Duration::from_secs(3600),
+            ..IngestConfig::default()
+        },
+    )
+}
+
+/// Every stored (attempt, step) of the run, step parts and scalars objects.
+fn stored(store: &Path, run_id: &str) -> Vec<(i64, i64)> {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|e| e == "parquet") {
+                found.push(path);
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    walk(&store.join("runs").join(run_id), &mut parts);
+    let mut rows = Vec::new();
+    for part in parts {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&part).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let column = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .clone()
+            };
+            let (attempts, steps) = (column("attempt"), column("step"));
+            rows.extend((0..batch.num_rows()).map(|row| (attempts.value(row), steps.value(row))));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+fn restart_lines(case: &Value) -> Vec<(i64, i64)> {
+    match case.get("attempts") {
+        Some(attempts) => attempts
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|a| {
+                let a: Vec<i64> = a.as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+                (a[1]..a[2]).map(move |step| (a[0], step))
+            })
+            .collect(),
+        None => (0..case["lines"].as_i64().unwrap()).map(|step| (1, step)).collect(),
+    }
+}
+
+fn text_of(run_id: &str, lines: &[(i64, i64)]) -> String {
+    lines
+        .iter()
+        .map(|(attempt, step)| records_line(run_id, *attempt, *step))
+        .collect()
+}
+
+/// The first server reads `after_lines` lines one batch each, stores `parts` parts of `flush` lines, writes the
+/// offset of `offset_parts` of them, and is killed; lines may be written while it is down; a second server reads
+/// from the saved offset to the end. With `offset_first`, the first server's offset is written as if it moved
+/// when the lines were sent (the wrong order). Returns what is stored and what was lost.
+/// Stored rows as (attempt, step).
+type Rows = Vec<(i64, i64)>;
+
+fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
+    let run_id = "fr-restart";
+    let lines = restart_lines(case);
+    let flush = case["flush"].as_u64().unwrap() as usize;
+    let kill = &case["kill"];
+    let (after, parts, offset_parts) = (
+        kill["after_lines"].as_u64().unwrap() as usize,
+        kill["parts"].as_u64().unwrap() as usize,
+        kill["offset_parts"].as_u64().unwrap() as usize,
+    );
+    let down = case
+        .get("written_while_down")
+        .map_or(0, |n| n.as_u64().unwrap() as usize);
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join(format!("{run_id}.rank0.jsonl"));
+    std::fs::write(&path, text_of(run_id, &lines[..lines.len() - down])).unwrap();
+
+    let first = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let held = first.block_on(async {
+        let ingest = ingest_on(&store, flush);
+        let offsets = Arc::new(Checked {
+            inner: OffsetStore::local(&store).unwrap(),
+            store: store.clone(),
+            run_id: run_id.to_string(),
+            text: text_of(run_id, &lines),
+            writes: AtomicUsize::new(0),
+            alive: offset_parts,
+            past: AtomicUsize::new(0),
+        });
+        let mut f = follower(
+            &records,
+            run_id,
+            Arc::new(Fr4Sink::new(ingest.clone())),
+            offsets.clone(),
+            1,
+            None,
+        );
+        for _ in 0..after {
+            assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
+        }
+        // Every part stored is acknowledged, however slow the machine: the stored rows stop changing and the
+        // offset acknowledged is theirs.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = (usize::MAX, None);
+        loop {
+            f.settle(Duration::from_millis(100)).await;
+            assert_eq!(
+                offsets.past.load(Ordering::SeqCst),
+                0,
+                "an offset was written past what was stored"
+            );
+            let rows = stored(&store, run_id).len();
+            let acknowledged = f.stored_offset().unwrap_or(0);
+            let now = (rows, Some(acknowledged));
+            let enough = rows
+                >= if case.get("attempts").is_none() {
+                    parts * flush
+                } else {
+                    1
+                };
+            if enough && now == seen && acknowledged == text_of(run_id, &lines[..rows]).len() as u64 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parts were not stored and acknowledged within 30 s: {rows} rows, offset {acknowledged}"
+            );
+            seen = now;
+        }
+        assert_eq!(
+            offsets.past.load(Ordering::SeqCst),
+            0,
+            "an offset was written past what was stored"
+        );
+        if offset_first {
+            let offset = f.read_to();
+            let print = read_fingerprint(&path, offset).unwrap().unwrap().identity();
+            offsets
+                .inner
+                .write(&Saved {
+                    version: OFFSET_VERSION,
+                    records_file: f.file_name().to_string(),
+                    offset,
+                    head: print.head,
+                    tail: print.tail,
+                    lines_skipped: 0,
+                    lines_left_out: 0,
+                })
+                .await
+                .unwrap();
+        }
+        (f, ingest)
+    });
+    // The kill: no task of the first server runs again, so nothing it held unstored is stored.
+    first.shutdown_background();
+    // Never dropped: dropping its stream would end the stream's input, which a killed process never does.
+    std::mem::forget(held);
+    let stored_at_kill = stored(&store, run_id);
+    let one_attempt = case.get("attempts").is_none();
+    if one_attempt {
+        assert_eq!(stored_at_kill.len(), parts * flush);
+    }
+    // What is stored is the file's first lines, in order.
+    assert_eq!(stored_at_kill, {
+        let mut first = lines[..stored_at_kill.len()].to_vec();
+        first.sort();
+        first
+    });
+    if !offset_first {
+        // F4: the saved offset is never past what is stored.
+        let saved = futures::executor::block_on(
+            OffsetStore::local(&store)
+                .unwrap()
+                .read(&format!("{run_id}.rank0.jsonl")),
+        )
+        .unwrap();
+        let saved_lines = saved.map_or(0, |s| {
+            text_of(run_id, &lines).as_bytes()[..s.offset as usize]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+        });
+        assert!(saved_lines <= offset_parts * flush);
+        assert!(saved_lines <= stored_at_kill.len());
+    }
+    append(&path, &text_of(run_id, &lines[lines.len() - down..]));
+
+    let second = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    second.block_on(async {
+        let ingest = ingest_on(&store, flush);
+        let mut f = follower(
+            &records,
+            run_id,
+            Arc::new(Fr4Sink::new(ingest.clone())),
+            Arc::new(OffsetStore::local(&store).unwrap()),
+            500,
+            None,
+        );
+        catch_up(&mut f).await;
+        // The job closes: the stream's end stores what the server holds.
+        end_marker(&path, "closed", size(&path));
+        assert_eq!(catch_up(&mut f).await, Step::Ended);
+    });
+    let rows = stored(&store, run_id);
+    let set: BTreeSet<(i64, i64)> = rows.iter().copied().collect();
+    let lost = lines.iter().copied().filter(|line| !set.contains(line)).collect();
+    (rows, lost)
+}
+
+#[test]
+fn each_restart_case_stores_each_step_once_and_loses_none() {
+    let cases = of_kind("restart");
+    assert_eq!(cases.len(), 5);
+    // Every case is run, and every one that fails is named.
+    let mut failed = Vec::new();
+    for case in cases {
+        let ran = std::panic::catch_unwind(|| {
+            let (rows, lost) = restart(&case, false);
+            let unique: BTreeSet<_> = rows.iter().collect();
+            assert_eq!(unique.len(), rows.len(), "a step stored twice");
+            assert!(lost.is_empty(), "lost {lost:?}");
+            assert_eq!(rows.len(), restart_lines(&case).len());
+        });
+        if ran.is_err() {
+            failed.push(case["name"].as_str().unwrap().to_string());
+        }
+    }
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+#[test]
+fn an_offset_written_before_its_part_would_lose_steps() {
+    let case = named("restart_after_a_part_before_its_offset");
+    let (_, lost) = restart(&case, true);
+    assert_eq!(lost, (10..15).map(|step| (1, step)).collect::<Vec<_>>());
+}
+
+// --- Section 8: the first open, measured (run by hand, in release) ------------------------------------------
+
+/// The first open of a folder at the library level (F1, section 8), measured by hand: the reader over the real
+/// ingest with its defaults (the 10 s timed flush, the detectors on). The lines are a recorded capture's
+/// (`FR2_CAPTURE`, a records file), each given the folder's run ID, its rank and a step of its own, repeated until
+/// each rank's file holds `FR2_MB` megabytes; `FR2_RANKS` ranks. Prints the time to the first listing (what the
+/// read API can show first), to the first offset stored, to every line read and to every rank stored, and the MB of
+/// lines a second read, over all and a worker. Fails past `FR2_DEADLINE` seconds (600). Run with
+/// `cargo test --release --test lane_fr2_folder_test first_open_measured -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn first_open_measured() {
+    let number = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (ranks, megabytes, deadline) = (
+        number("FR2_RANKS", 8),
+        number("FR2_MB", 64),
+        number("FR2_DEADLINE", 600),
+    );
+    let capture = std::env::var("FR2_CAPTURE").expect("FR2_CAPTURE names a recorded capture's records file");
+    let source: Vec<serde_json::Map<String, Value>> = std::fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|value| match value {
+            Value::Object(object) if object.get("step").is_some() && object.get("record").is_none() => Some(object),
+            _ => None,
+        })
+        .collect();
+    assert!(!source.is_empty(), "no step record in {capture}");
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    let mut total = 0u64;
+    let mut steps_each = 0usize;
+    for rank in 0..ranks {
+        let path = records.join(format!("fr-open.rank{rank}.jsonl"));
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let (mut written, mut step) = (0usize, 0i64);
+        while written < megabytes * 1024 * 1024 {
+            let mut record = source[step as usize % source.len()].clone();
+            record.insert("run_id".into(), json!("fr-open"));
+            record.insert("rank".into(), json!(rank));
+            record.insert("step".into(), json!(step));
+            let line = serde_json::to_string(&record).unwrap() + "\n";
+            file.write_all(line.as_bytes()).unwrap();
+            written += line.len();
+            step += 1;
+        }
+        total += written as u64;
+        steps_each = step as usize;
+    }
+    let line_bytes = total as f64 / (steps_each * ranks) as f64;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let cores = tensorquill_server::folder::cores_available();
+    let workers_used = workers(cores, ranks);
+    let (listed, first, read, all) = runtime.block_on(async {
+        let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+        let ingest = Ingest::new(Storage::new(Arc::new(objects), "".into()), IngestConfig::default());
+        let flusher = ingest.spawn_flusher();
+        let config = FolderConfig {
+            filesystem: Some(FsKind::Local),
+            ..FolderConfig::new(&records)
+        };
+        let progress = Progress::default();
+        let started = std::time::Instant::now();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let reader = tokio::spawn(run(
+            config,
+            Arc::new(Fr4Sink::new(ingest.clone())),
+            Arc::new(OffsetStore::local(&store).unwrap()),
+            progress.clone(),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let (mut listed, mut first, mut read) = (None, None, None);
+        loop {
+            let snapshot = progress.snapshot();
+            if listed.is_none() && snapshot.listings > 0 {
+                listed = Some(started.elapsed());
+            }
+            if first.is_none() && snapshot.ranks.iter().any(|r| r.bytes_stored > 0) {
+                first = Some(started.elapsed());
+            }
+            let full = snapshot.ranks.len() == ranks && snapshot.ranks.iter().all(|r| r.bytes_present > 0);
+            if read.is_none() && full && snapshot.ranks.iter().all(|r| r.bytes_read == r.bytes_present) {
+                read = Some(started.elapsed());
+            }
+            if full && snapshot.ranks.iter().all(|r| r.bytes_stored == r.bytes_present) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(deadline as u64),
+                "not stored within {deadline} s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let all = started.elapsed();
+        stop.send(()).unwrap();
+        drop(reader.await.unwrap().unwrap());
+        ingest.stop([flusher]).await.unwrap();
+        (listed.unwrap(), first.unwrap(), read.unwrap(), all)
+    });
+    let mb = total as f64 / 1e6;
+    println!(
+        "first open: {ranks} ranks of {megabytes} MiB of {capture}'s lines ({steps_each} lines a rank of {line_bytes:.0} \
+         bytes on average, {mb:.0} MB in all), {cores} cores, {workers_used} workers, detectors on, 10 s timed flush: \
+         listed in {listed:?}, first offset stored in {first:?}, every line read in {:.2} s ({:.0} MB/s, {:.0} MB/s a \
+         worker), every rank stored in {:.2} s",
+        read.as_secs_f64(),
+        mb / read.as_secs_f64(),
+        mb / read.as_secs_f64() / workers_used as f64,
+        all.as_secs_f64()
+    );
+}
+
+// --- Round 2: what the review found, through the reader as a whole -------------------------------------------
+
+/// An ingest that stores a part every 100 ms (the timed flush), so the reader's offsets move promptly.
+fn ingest_live(store: &Path) -> Arc<Ingest> {
+    std::fs::create_dir_all(store).unwrap();
+    let objects = object_store::local::LocalFileSystem::new_with_prefix(store).unwrap();
+    Ingest::new(
+        Storage::new(Arc::new(objects), "".into()),
+        IngestConfig {
+            flush_interval: Duration::from_millis(100),
+            ..IngestConfig::default()
+        },
+    )
+}
+
+/// The reader over a sink, running until stopped.
+struct Reader {
+    progress: Progress,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<Result<tensorquill_server::folder::Stopped<Fr4Sink>, String>>,
+}
+
+fn quick_config(records: &Path) -> FolderConfig {
+    let mut config = FolderConfig::new(records);
+    config.list_interval = Duration::from_millis(50);
+    config.poll_interval = Duration::from_millis(50);
+    config.cores = Some(4);
+    config.filesystem = Some(FsKind::Local);
+    config
+}
+
+fn start_reader(config: FolderConfig, ingest: &Arc<Ingest>, store: &Path) -> Reader {
+    let progress = Progress::default();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run(
+        config,
+        Arc::new(Fr4Sink::new(ingest.clone())),
+        Arc::new(OffsetStore::local(store).unwrap()),
+        progress.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    Reader {
+        progress,
+        stop: Some(stop),
+        task,
+    }
+}
+
+impl Reader {
+    /// Stops the reader; how long it took to return (none past `within`).
+    async fn stop(mut self, within: Duration) -> Option<Duration> {
+        let started = std::time::Instant::now();
+        let _ = self.stop.take().unwrap().send(());
+        match tokio::time::timeout(within, &mut self.task).await {
+            Ok(done) => {
+                drop(done.unwrap().unwrap());
+                Some(started.elapsed())
+            }
+            Err(_) => {
+                self.task.abort();
+                None
+            }
+        }
+    }
+
+    fn caught_up(&self, ranks: usize) -> bool {
+        let snapshot = self.progress.snapshot();
+        snapshot.ranks.len() == ranks
+            && snapshot
+                .ranks
+                .iter()
+                .all(|r| r.present && r.caught_up && r.bytes_stored == r.bytes_present)
+    }
+}
+
+async fn wait_for(what: &str, within: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + within;
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "not within {within:?}: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn line_of(run_id: &str, rank: i32, attempt: i64, step: i64) -> String {
+    format!(
+        "{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":{rank},\"attempt\":{attempt},\"step\":{step},\"ts\":1.5,\"grad_norm\":0.25}}\n"
+    )
+}
+
+/// Review finding 1 (F4): the file moved away, rewritten in place with a new session's steps (the same inode,
+/// larger), and moved back between two looks. Every step of the new attempt is stored once, also after a
+/// restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_a_file_swapped_under_its_name_loses_no_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-swap.rank0.jsonl");
+    std::fs::write(&path, (0..10).map(|s| line_of("fr-swap", 0, 1, s)).collect::<String>()).unwrap();
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let reader = start_reader(quick_config(&records), &ingest, &store);
+    wait_for("the first session stored", Duration::from_secs(20), || {
+        reader.caught_up(1)
+    })
+    .await;
+    let moved = records.join("away.tmp");
+    std::fs::rename(&path, &moved).unwrap();
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&moved)
+            .unwrap();
+        let text: String = (100..130).map(|s| line_of("fr-swap", 0, 2, s)).collect();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+    std::fs::rename(&moved, &path).unwrap();
+    wait_for("the second session read", Duration::from_secs(20), || {
+        reader.caught_up(1) && reader.progress.snapshot().ranks[0].bytes_present == size(&path)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    reader.stop(Duration::from_secs(5)).await.unwrap();
+    ingest.stop([flusher]).await.unwrap();
+    // A restart reads what the offset object says, and stores nothing twice.
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let reader = start_reader(quick_config(&records), &ingest, &store);
+    wait_for("the restart caught up", Duration::from_secs(20), || reader.caught_up(1)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    reader.stop(Duration::from_secs(5)).await.unwrap();
+    ingest.stop([flusher]).await.unwrap();
+    let rows = stored(&store, "fr-swap");
+    let second: Vec<i64> = rows.iter().filter(|(a, _)| *a == 2).map(|(_, s)| *s).collect();
+    assert_eq!(second, (100..130).collect::<Vec<_>>(), "every step of attempt 2, once");
+    let first: Vec<i64> = rows.iter().filter(|(a, _)| *a == 1).map(|(_, s)| *s).collect();
+    assert_eq!(first, (0..10).collect::<Vec<_>>());
+}
+
+/// Review finding 2: one line naming another rank, among good lines. It is left out and counted, and every
+/// good line is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_a_line_of_another_rank_is_left_out_and_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-other.rank0.jsonl");
+    let mut text: String = (0..10).map(|s| line_of("fr-other", 0, 1, s)).collect();
+    text.push_str(&line_of("fr-other", 3, 1, 10));
+    text.extend((11..1200).map(|s| line_of("fr-other", 0, 1, s)));
+    std::fs::write(&path, text).unwrap();
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let reader = start_reader(quick_config(&records), &ingest, &store);
+    let wait = wait_for("every good line stored", Duration::from_secs(20), || {
+        stored(&store, "fr-other").len() == 1199 && reader.caught_up(1)
+    });
+    let waited = std::panic::AssertUnwindSafe(wait).catch_unwind().await;
+    let snapshot = reader.progress.snapshot();
+    reader.stop(Duration::from_secs(5)).await;
+    ingest.stop([flusher]).await.unwrap();
+    assert!(waited.is_ok(), "stored {} of 1199", stored(&store, "fr-other").len());
+    assert_eq!(snapshot.ranks[0].lines_left_out, 1);
+    let saved = OffsetStore::local(&store)
+        .unwrap()
+        .read("fr-other.rank0.jsonl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 1));
+}
+
+/// Review finding 3: a FIFO where the beat file goes never holds the rank's rows, and the reader stops within
+/// 2 s whatever is hung.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_a_hung_beat_file_holds_neither_the_rows_nor_the_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(
+        records.join("fr-fifo.rank0.jsonl"),
+        (0..5).map(|s| line_of("fr-fifo", 0, 1, s)).collect::<String>(),
+    )
+    .unwrap();
+    let fifo = std::ffi::CString::new(records.join("fr-fifo.rank0.beat.json").to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let reader = start_reader(quick_config(&records), &ingest, &store);
+    let stored_in_time = std::panic::AssertUnwindSafe(wait_for("the rows stored", Duration::from_secs(10), || {
+        stored(&store, "fr-fifo").len() == 5
+    }))
+    .catch_unwind()
+    .await
+    .is_ok();
+    let took = reader.stop(Duration::from_secs(5)).await;
+    ingest.stop([flusher]).await.unwrap();
+    // A writer opened and closed lets a read blocked on the FIFO end, so the runtime can shut down.
+    let path = records.join("fr-fifo.rank0.beat.json");
+    // A detached thread: if no read is blocked on the FIFO, its own open waits, and the process's exit ends it.
+    std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(&path)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(stored_in_time, "the rows waited for the beat file");
+    assert!(
+        took.is_some_and(|took| took < Duration::from_secs(2)),
+        "stop took {took:?}"
+    );
+}
+
+/// Review finding 5: the read-ahead is one budget over every rank. With ingest storing nothing, what is read and
+/// not acknowledged over 8 ranks stays within it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_the_read_ahead_is_one_budget_over_every_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let pad = "x".repeat(1000);
+    for rank in 0..8 {
+        let text: String = (0..4000)
+            .map(|s| line_of("fr-budget", rank, 1, s).replace("\"ts\"", &format!("\"note\":\"{pad}\",\"ts\"")))
+            .collect();
+        std::fs::write(records.join(format!("fr-budget.rank{rank}.jsonl")), text).unwrap();
+    }
+    std::fs::create_dir_all(&store).unwrap();
+    let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+    let ingest = Ingest::new(
+        Storage::new(Arc::new(objects), "".into()),
+        IngestConfig {
+            flush_steps: usize::MAX,
+            flush_interval: Duration::from_secs(3600),
+            ..IngestConfig::default()
+        },
+    );
+    let mut config = quick_config(&records);
+    config.batch_bytes = 256 * 1024;
+    config.max_unacked_bytes = 1024 * 1024;
+    let reader = start_reader(config, &ingest, &store);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let snapshot = reader.progress.snapshot();
+    reader.stop(Duration::from_secs(5)).await;
+    let held: u64 = snapshot.ranks.iter().map(|r| r.bytes_read - r.bytes_stored).sum();
+    assert!(
+        snapshot.ranks.iter().filter(|r| r.bytes_read > 0).count() >= 2,
+        "{snapshot:?}"
+    );
+    assert!(
+        held <= 1024 * 1024 + 256 * 1024,
+        "{held} bytes read and not stored over every rank"
+    );
+}
+
+/// Review finding 6: a beat file this server cannot read (another version) is no beat file for liveness: the
+/// rank reads not checked, so the stall kinds say why, until one is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_a_beat_file_that_gives_no_beat_is_not_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-badbeat.rank0.jsonl");
+    std::fs::write(
+        &path,
+        (0..5).map(|s| line_of("fr-badbeat", 0, 1, s)).collect::<String>(),
+    )
+    .unwrap();
+    beat_file(&path, 1, 1, json!({"version": 2}));
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let reader = start_reader(quick_config(&records), &ingest, &store);
+    wait_for("caught up", Duration::from_secs(20), || reader.caught_up(1)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let liveness = |ingest: &Arc<Ingest>| ingest.watchdog_statuses()["fr-badbeat"]["ranks"][0]["liveness"].clone();
+    let refused = liveness(&ingest);
+    beat_file(&path, 1, 2, json!({}));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let read = liveness(&ingest);
+    reader.stop(Duration::from_secs(5)).await;
+    ingest.stop([flusher]).await.unwrap();
+    assert_eq!(refused, json!("not_checked"));
+    assert_eq!(read, Value::Null, "judged once a beat is read");
+}
+
+/// Review finding 9: a rank written with leading zeros is read under its own file name, as Python's int() reads
+/// it (rank 7); a symbolic link that loops is listed with a reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_a_rank_with_leading_zeros_is_read_and_a_loop_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(
+        records.join("fr-zero.rank007.jsonl"),
+        (0..5).map(|s| line_of("fr-zero", 7, 1, s)).collect::<String>(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(records.join("fr-loop.rank0.jsonl"), records.join("fr-loop.rank0.jsonl")).unwrap();
+    let listing = list(&records).unwrap();
+    assert!(
+        listing.listed.iter().any(|l| l.file == "fr-loop.rank0.jsonl"),
+        "{:?}",
+        listing.listed
+    );
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let reader = start_reader(quick_config(&records), &ingest, &store);
+    let read = std::panic::AssertUnwindSafe(wait_for("rank 7 stored", Duration::from_secs(10), || {
+        stored(&store, "fr-zero").len() == 5
+    }))
+    .catch_unwind()
+    .await
+    .is_ok();
+    reader.stop(Duration::from_secs(5)).await;
+    ingest.stop([flusher]).await.unwrap();
+    assert!(read);
+}
+
+/// A sink over FR-4's that counts the calls the reader makes.
+struct Counting {
+    inner: Fr4Sink,
+    calls: Mutex<BTreeMap<&'static str, usize>>,
+}
+
+impl Counting {
+    fn count(&self, what: &'static str) {
+        *self.calls.lock().unwrap().entry(what).or_default() += 1;
+    }
+}
+
+impl FolderSink for Counting {
+    type Rows = tensorquill_server::folder::to_ingest_fr4::Fr4Rows;
+
+    async fn rows(&self, key: &RankKey) -> Result<Self::Rows, SinkError> {
+        self.count("rows");
+        self.inner.rows(key).await
+    }
+
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        self.count("beat");
+        self.inner.beat(key, bytes).await
+    }
+
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
+        self.count("end");
+        self.inner.end(key, end, attempt).await
+    }
+
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.count("liveness");
+        self.inner.liveness(key, not_checked).await
+    }
+
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.count("lines");
+        self.inner.lines_counted(key, skipped, left_out).await
+    }
+
+    fn writers(&self, key: &RankKey, files: &[String]) {
+        self.inner.writers(key, files)
+    }
+}
+
+/// Review finding 7: a rank whose files do not change is quiet: no beat, end, lines or liveness call while
+/// nothing changed since the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_a_rank_whose_files_do_not_change_is_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-quiet.rank0.jsonl");
+    std::fs::write(&path, (0..5).map(|s| line_of("fr-quiet", 0, 1, s)).collect::<String>()).unwrap();
+    beat_file(&path, 1, 1, json!({}));
+    end_marker(&path, "closed", size(&path));
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let sink = Arc::new(Counting {
+        inner: Fr4Sink::new(ingest.clone()),
+        calls: Mutex::new(BTreeMap::new()),
+    });
+    let progress = Progress::default();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run(
+        quick_config(&records),
+        sink.clone(),
+        Arc::new(OffsetStore::local(&store).unwrap()),
+        progress.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    wait_for("ended", Duration::from_secs(20), || {
+        progress.snapshot().ranks.first().is_some_and(|r| r.ended.is_some())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = sink.calls.lock().unwrap().clone();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = sink.calls.lock().unwrap().clone();
+    stop.send(()).unwrap();
+    drop(task.await.unwrap().unwrap());
+    ingest.stop([flusher]).await.unwrap();
+    assert_eq!(before, after, "calls made while nothing changed");
+}
+
+/// Review finding 7: a panic inside the sink's put does not end the rank's follower: it is said, and the rank is
+/// followed again after a pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_a_panic_in_a_put_does_not_end_the_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("fr-panic.rank0.jsonl"),
+        (0..5).map(|s| line_of("fr-panic", 0, 1, s)).collect::<String>(),
+    )
+    .unwrap();
+    let sink = Arc::new(StandIn::default());
+    sink.panic_once.store(true, Ordering::SeqCst);
+    let progress = Progress::default();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut config = quick_config(dir.path());
+    config.poll_interval = Duration::from_millis(20);
+    let task = tokio::spawn(run(
+        config,
+        sink.clone(),
+        Arc::new(Memory::default()),
+        progress.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let followed = std::panic::AssertUnwindSafe(wait_for("followed again", Duration::from_secs(10), || {
+        sink.steps().len() >= 5
+    }))
+    .catch_unwind()
+    .await
+    .is_ok();
+    stop.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    assert!(followed, "steps sent: {:?}", sink.steps());
+}
+
+/// The never-written check sees a file made and removed in the records folder, by the folder's own time.
+#[test]
+fn the_folder_listing_sees_a_file_made_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("r.rank0.jsonl"), b"").unwrap();
+    let before = listing_of(dir.path());
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(dir.path().join("scratch"), b"x").unwrap();
+    std::fs::remove_file(dir.path().join("scratch")).unwrap();
+    assert_ne!(listing_of(dir.path()), before);
+}
+
+/// Review finding 4: a last line with no newline is searched once, and a look with nothing new reads nothing; a
+/// line longer than the cap is left out and counted once its newline comes, and never held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_a_torn_tail_is_searched_once_and_a_line_past_the_cap_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-tail.rank0.jsonl");
+    write_records(&path, "fr-tail", 0..3);
+    {
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let block = vec![b'x'; 1024 * 1024];
+        for _ in 0..128 {
+            file.write_all(&block).unwrap();
+        }
+    }
+    let sink = Arc::new(StandIn::default());
+    let offsets = Arc::new(Memory::default());
+    let progress = Progress::default();
+    let mut config = read_config(500);
+    config.max_line_bytes = 8 * 1024 * 1024;
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-tail".into(),
+            rank: 0,
+        },
+        records_name("fr-tail.rank0.jsonl").unwrap(),
+        dir.path().to_path_buf(),
+        sink.clone(),
+        offsets.clone(),
+        shared(),
+        config,
+        progress.clone(),
+        None,
+    );
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert_eq!(sink.steps(), vec![0, 1, 2]);
+    assert!(progress.snapshot().ranks[0]
+        .problem
+        .as_deref()
+        .is_some_and(|p| p.contains("being written")));
+    // Nothing new: nothing read. One byte more: only it is searched.
+    let started = std::time::Instant::now();
+    assert_eq!(f.pass().await.unwrap(), Step::CaughtUp);
+    let unchanged = started.elapsed();
+    append(&path, "x");
+    let started = std::time::Instant::now();
+    assert_eq!(f.pass().await.unwrap(), Step::CaughtUp);
+    let one_more = started.elapsed();
+    assert!(
+        unchanged < Duration::from_millis(50) && one_more < Duration::from_millis(50),
+        "{unchanged:?} {one_more:?}"
+    );
+    // Its newline comes: the line is left out and counted, and the next is read.
+    append(&path, &format!("\n{}", records_line("fr-tail", 1, 3)));
+    catch_up(&mut f).await;
+    assert_eq!(sink.steps(), vec![0, 1, 2, 3]);
+    let saved = offsets.read("fr-tail.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 1));
+}
+
+/// Review finding 8: a lock file removed while its server holds it is seen, at once and by the watch; a store on a
+/// network filesystem given with --store reads not enforced whatever flock answers.
+#[tokio::test]
+async fn r2_a_lock_file_removed_under_its_server_is_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let first = store_lock::take(store.to_str().unwrap(), Chosen::Flag).unwrap();
+    let lock = Arc::new(first.lock.unwrap());
+    assert!(lock.check().is_ok());
+    let watching = tokio::spawn(store_lock::watch(lock.clone(), Duration::from_millis(20)));
+    std::fs::remove_file(store.join(store_lock::LOCK_FILE)).unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(5), watching)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(line.contains("removed or replaced"), "{line}");
+    assert!(lock.check().is_err());
+    // The next server takes the new file: the first is the one that stops.
+    assert_eq!(
+        store_lock::take(store.to_str().unwrap(), Chosen::Flag).unwrap().mode,
+        Mode::Ingest
+    );
+    let network = LockGot::TakenNetwork("network".into());
+    assert_eq!(
+        decide(Chosen::Flag, &network),
+        (Mode::Ingest, Some(store_lock::Says::NotEnforced))
+    );
+    assert_eq!(decide(Chosen::Default, &network), (Mode::Ingest, None));
+    let said = store_lock::start(Chosen::Flag, &network, "/s", None);
+    assert!(said.line.unwrap().contains("not enforced across machines"));
+}
+
+/// For the seam: --store at or inside --records is refused, through links too.
+#[test]
+fn a_store_inside_the_records_folder_is_refused() {
+    use tensorquill_server::folder::store::store_inside_records;
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    std::os::unix::fs::symlink(&records, dir.path().join("alias")).unwrap();
+    assert!(store_inside_records(&records, &records).is_err());
+    assert!(store_inside_records(&records.join("store"), &records).is_err());
+    assert!(store_inside_records(&dir.path().join("alias/store"), &records).is_err());
+    assert!(store_inside_records(&dir.path().join("store"), &records).is_ok());
+    assert!(store_inside_records(&dir.path().join("records-store"), &records).is_ok());
+}
+
+/// The hand check of round 2 (F7): a real session of this tree's SDK writes a folder for a few hundred steps and
+/// closes; another is killed with SIGKILL. Read by the reader through FR-4's entries, the first reads finished
+/// with its end closed, and the second lost within the floor plus the beat file's stale window after its last beat,
+/// never finished. Needs Python with PyTorch: `FR2_PYTHON` names it. The floor is set to 5 s here (the default is
+/// 300 s) and the session's beat interval to 1 s, so the watchdog's stale window is the larger of three intervals
+/// and the smaller of 30 s and half the floor: 3 s.
+#[test]
+#[ignore]
+fn hand_check_real_sessions_finished_and_killed() {
+    let python = std::env::var("FR2_PYTHON").expect("FR2_PYTHON names a Python with PyTorch");
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/src");
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let script = |run_id: &str, steps: usize, then: &str| {
+        let path = records.join(format!("{run_id}.rank0.jsonl"));
+        [
+            "import time, torch, tensorquill".to_string(),
+            "model = torch.nn.Linear(4, 4)".to_string(),
+            "opt = torch.optim.SGD(model.parameters(), lr=0.1)".to_string(),
+            format!(
+                "session = tensorquill.init(model, run_id={run_id:?}, every=1, heartbeat_seconds=1.0, sink=tensorquill.JsonlSink({:?}))",
+                path.to_str().unwrap()
+            ),
+            format!("for _ in range({steps}):"),
+            "    opt.zero_grad(); model(torch.ones(2, 4)).sum().backward(); opt.step()".to_string(),
+            then.to_string(),
+        ]
+        .join("\n")
+    };
+    let spawn = |code: String| {
+        std::process::Command::new(&python)
+            .arg("-c")
+            .arg(code)
+            .env("PYTHONPATH", &sdk)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap()
+    };
+    let closed = spawn(script("fr-hand-closed", 300, "session.close()")).wait().unwrap();
+    assert!(closed.success());
+    let mut killed = spawn(script(
+        "fr-hand-killed",
+        300,
+        "print('ready', flush=True)\nwhile True: time.sleep(0.2)",
+    ));
+    // Its 300 steps and some beats written, then the kill.
+    let path = records.join("fr-hand-killed.rank0.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !(path.exists() && std::fs::read_to_string(&path).unwrap().lines().count() >= 290) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session did not write its steps"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let killed_at = std::time::Instant::now();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        std::fs::create_dir_all(&store).unwrap();
+        let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+        let ingest = Ingest::new(
+            Storage::new(Arc::new(objects), "".into()),
+            IngestConfig {
+                silent_floor: Duration::from_secs(5),
+                watchdog_interval: Duration::from_secs(1),
+                ..IngestConfig::default()
+            },
+        );
+        let (flusher, watchdog) = (ingest.spawn_flusher(), ingest.spawn_watchdog());
+        let reader = start_reader(quick_config(&records), &ingest, &store);
+        let entry = |run: &str| {
+            ingest
+                .watchdog_statuses()
+                .get(run)
+                .map(|status| status["ranks"][0].clone())
+        };
+        let mut killed_states = Vec::new();
+        let (mut finished, mut lost_after) = (None, None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while (finished.is_none() || lost_after.is_none()) && std::time::Instant::now() < deadline {
+            if let Some(closed) = entry("fr-hand-closed") {
+                if closed["state"] == "finished" {
+                    finished = Some(closed);
+                }
+            }
+            if let Some(killed) = entry("fr-hand-killed") {
+                let state = killed["state"].as_str().unwrap_or("").to_string();
+                if killed_states.last() != Some(&state) {
+                    killed_states.push(state.clone());
+                }
+                if state == "lost" {
+                    lost_after = Some(killed_at.elapsed());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        reader.stop(Duration::from_secs(5)).await.unwrap();
+        ingest.stop([flusher, watchdog]).await.unwrap();
+        println!("closed session's entry: {finished:?}");
+        println!("killed session's states in order: {killed_states:?}; lost {lost_after:?} after the kill");
+        let finished = finished.expect("the closed session read finished");
+        assert_eq!(finished["ended"], json!({"state": "closed", "outcome": "closed"}));
+        assert!(stored(&store, "fr-hand-closed").len() >= 290);
+        let lost_after = lost_after.expect("the killed session read lost");
+        assert!(
+            !killed_states.iter().any(|state| state == "finished"),
+            "{killed_states:?}"
+        );
+        assert!(lost_after < Duration::from_secs(5 + 30 + 5), "{lost_after:?}");
+    });
+}
+
+// --- The --records seam, through the binary ------------------------------------------------------------------
+
+/// The server binary in a child, with a state and a cache folder of its own (so no default store or catalog lands
+/// in the user's folders), its standard error kept.
+struct ServerProcess {
+    child: std::process::Child,
+    said: Arc<Mutex<Vec<String>>>,
+}
+
+fn server_process(args: &[&str], homes: &Path) -> ServerProcess {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .args(args)
+        .env("XDG_STATE_HOME", homes.join("state"))
+        .env("XDG_CACHE_HOME", homes.join("cache"))
+        // The test's folders are under the system's temporary folder, where a default store is never made
+        // (section 3.2): the child is given another temporary folder, so its cache folder is not under it.
+        .env("TMPDIR", homes.join("tmp"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let lines = said.clone();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            lines.lock().unwrap().push(line);
+        }
+    });
+    ServerProcess { child, said }
+}
+
+impl ServerProcess {
+    fn said(&self) -> String {
+        self.said.lock().unwrap().join("\n")
+    }
+
+    fn wait_said(&self, what: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !self.said().contains(what) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never said {what:?}: {}",
+                self.said()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.said()
+    }
+
+    /// SIGTERM, and the exit's code.
+    fn stop(mut self) -> (Option<i32>, String) {
+        // SAFETY: a signal sent to the child this test started.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let status = self.child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        (status.code(), self.said())
+    }
+}
+
+fn user_caches() -> Vec<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    [home.join("Library/Caches/tensorquill"), home.join(".cache/tensorquill")]
+        .iter()
+        .map(|folder| format!("{:?}", std::fs::read_dir(folder).map(|entries| entries.count()).ok()))
+        .collect()
+}
+
+/// --records with no --store: the default store in the cache folder the server is given, its start line, its
+/// source.json, the folder's steps stored; a second server of the same folder is read-only; the user's own cache
+/// folders are the same before and after.
+#[test]
+fn seam_records_with_the_default_store_and_a_second_server_read_only() {
+    let before = user_caches();
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("exp1");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-seam.rank0.jsonl");
+    write_records(&path, "fr-seam", 0..20);
+    end_marker(&path, "closed", size(&path));
+    let args = [
+        "--records",
+        records.to_str().unwrap(),
+        "--flush-seconds",
+        "0.2",
+        "--watchdog-seconds",
+        "0.5",
+    ];
+    let first = server_process(&args, dir.path());
+    let said = first.wait_said("tensorquill-server: records ");
+    let stores = dir.path().join("cache/tensorquill/stores");
+    let folder = std::fs::read_dir(&stores)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .canonicalize()
+        .unwrap();
+    let real = records.canonicalize().unwrap();
+    assert!(
+        said.contains(&format!("records {}, store {}", real.display(), folder.display())),
+        "{said}"
+    );
+    assert!(folder.file_name().unwrap().to_str().unwrap().starts_with("exp1-"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while stored(&folder, "fr-seam").len() < 20 {
+        assert!(std::time::Instant::now() < deadline, "not stored: {}", first.said());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(folder.join("source.json").is_file());
+    assert!(folder.join("folder/fr-seam.rank0.jsonl.json").is_file());
+    let second = server_process(&args, dir.path());
+    second.wait_said("read-only");
+    let (code, said) = second.stop();
+    assert_eq!(code, Some(0), "{said}");
+    let (code, said) = first.stop();
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(stored(&folder, "fr-seam").len(), 20);
+    assert_eq!(user_caches(), before, "the user's cache folders changed");
+}
+
+/// The seam's refusals at start: --records with --listen, a --store inside the records folder, a records folder
+/// that is not there. Each stops with a line that says why, before anything is written.
+#[test]
+fn seam_refusals_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let r = records.to_str().unwrap();
+    let inside = records.join("store");
+    let none = dir.path().join("none");
+    for (args, says) in [
+        (vec!["--records", r, "--listen", "127.0.0.1:0"], "--listen"),
+        (vec!["--records", r, "--store", inside.to_str().unwrap()], "inside"),
+        (vec!["--records", none.to_str().unwrap()], "--records"),
+    ] {
+        let mut process = server_process(&args, dir.path());
+        let status = process.child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(status.code(), Some(1), "{args:?}: {}", process.said());
+        assert!(process.said().contains(says), "{args:?}: {}", process.said());
+    }
+    assert!(!inside.exists(), "a refused start wrote its store");
+    assert_eq!(
+        std::fs::read_dir(&records).unwrap().count(),
+        0,
+        "the records folder was written into"
+    );
+}

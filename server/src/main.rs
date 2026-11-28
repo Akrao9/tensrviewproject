@@ -4,11 +4,20 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use tensorquill_server::catalog::{self, Catalog, CatalogConfig, CatalogSetting, CatalogStart};
 use tensorquill_server::detect::Thresholds;
+use tensorquill_server::folder::offset::OffsetStore;
+use tensorquill_server::folder::store::{default_store, records_real_path, store_inside_records, write_source};
+use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
+use tensorquill_server::folder::{self, FolderConfig, Progress};
+use tensorquill_server::http::{self, Api, HttpConfig};
 use tensorquill_server::ingest::{Ingest, IngestConfig, DEFAULT_FLUSH_STEPS, DEFAULT_QUOTA_BYTES};
+use tensorquill_server::read::{CatalogIndex, Index, NoIndex};
 use tensorquill_server::server::{check_bind, serve, Tls};
 use tensorquill_server::storage::{Error, Storage, StoreOptions};
+use tensorquill_server::store_lock::{self, Chosen, Mode};
 use tensorquill_server::watchdog::check_silent_factor;
 use tokio::net::TcpListener;
 
@@ -42,10 +51,34 @@ struct Args {
     #[command(subcommand)]
     command: Option<Command>,
     /// Address to listen on. Anything but loopback needs TENSORQUILL_TOKEN or --allow-unauthenticated.
+    /// Not with --records, which has no Flight listener in this version.
     #[arg(long, default_value = "127.0.0.1:50051")]
     listen: SocketAddr,
+    /// A folder of the SDK's rank files (tensorquill-out/<run_id>.rank<N>.jsonl) to read and store, as a
+    /// sender would send them; the folder is never written into. Without --store the parts go to a store
+    /// in your cache folder, one per records folder, printed at start. No Flight listener: a job that
+    /// streams live (endpoint=) and a folder read cannot feed one server in this version.
+    #[arg(long, value_name = "DIR")]
+    records: Option<PathBuf>,
+    /// Serve the read API (HTTP/1.1, JSON, GET only) on this address, beside the Flight listener: the
+    /// runs, their reports and status, a bounded series and a paged scan of a rank's stored rows. Off
+    /// unless given. Loopback only (127.0.0.0/8 or ::1) until reads have a token; a store on local disk
+    /// only. 127.0.0.1:0 takes a free port; the address taken is printed.
+    #[arg(long, value_name = "ADDR")]
+    http_listen: Option<SocketAddr>,
+    /// A Host name the read API answers besides localhost, 127.0.0.1 and [::1] (with any port), such
+    /// as the name a proxy or a tunnel sends; give it once a name, without a port.
+    #[arg(long = "allow-host", value_name = "NAME")]
+    allow_host: Vec<String>,
+    /// The catalog, a SQLite index of the store on this machine's own disk that the read API answers
+    /// from: a file to keep it in, or off. By default it is kept in the state folder
+    /// ($XDG_STATE_HOME/tensorquill, or ~/.local/state/tensorquill) when that is on a local disk, else
+    /// in a per-user folder under the temporary folder, else off, and said. Never under the store.
+    #[arg(long, value_name = "PATH|off")]
+    catalog: Option<String>,
     /// Where Parquet parts go: file:///var/lib/tensorquill, s3://bucket/prefix, gs://bucket/prefix, or a directory.
-    #[arg(long, required = true)]
+    /// Optional with --records (a store in your cache folder), required without it.
+    #[arg(long, required_unless_present = "records")]
     store: Option<String>,
     /// PEM certificate chain; with --tls-key, serve TLS (senders then use grpcs://).
     #[arg(long, requires = "tls_key")]
@@ -308,10 +341,46 @@ fn store_name(store: &str) -> String {
     }
 }
 
-async fn run(args: Args) -> Result<(), Error> {
-    let store = args.store.ok_or("--store is required")?;
+async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
+    // --records (folder route section 1.3, Q3 a): no Flight listener, and --listen with it refused in 0.1.0.
+    if args.records.is_some() && listen_given {
+        return Err(
+            "--records and --listen together: with --records there is no Flight listener in this version \
+                    (a job streaming live and a folder read cannot feed one store); leave out --listen"
+                .into(),
+        );
+    }
+    // The store: given, or the records folder's default store (section 3).
+    let (store, chosen, made, records) = match (&args.records, args.store.clone()) {
+        (Some(records), None) => {
+            let made = default_store(records)?;
+            let location = made.folder.to_string_lossy().into_owned();
+            let real = made.records.clone();
+            (location, Chosen::Default, Some(made), Some(real))
+        }
+        (Some(records), Some(store)) => {
+            let real = records_real_path(records)?;
+            if let Some(root) = catalog::place::local_store_root(&store) {
+                store_inside_records(&root, &real)?;
+            }
+            (store, Chosen::Flag, None, Some(real))
+        }
+        (None, Some(store)) => (store, Chosen::Flag, None, None),
+        (None, None) => return Err("--store is required (or --records)".into()),
+    };
     let token = args.token.filter(|token| !token.is_empty());
-    check_bind(&args.listen, token.is_some(), args.allow_unauthenticated)?;
+    if records.is_none() {
+        check_bind(&args.listen, token.is_some(), args.allow_unauthenticated)?;
+    }
+    // The read API's address and names are refused before anything is opened (section 2.1, Q26).
+    if let Some(address) = &args.http_listen {
+        http::check_loopback(address)?;
+    }
+    let allow_hosts = args
+        .allow_host
+        .iter()
+        .map(|name| http::allow_host_name(name))
+        .collect::<Result<Vec<_>, _>>()?;
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(certificate), Some(key)) => Some(Tls {
             certificate_pem: std::fs::read(certificate)?,
@@ -343,8 +412,64 @@ async fn run(args: Args) -> Result<(), Error> {
     let options = StoreOptions {
         retry_timeout: flag("--store-retry-seconds", args.store_retry_seconds)?,
     };
-    let ingest = Ingest::new(Storage::open(&store, std::env::vars(), &options)?, config);
-    let listener = TcpListener::bind(args.listen).await?;
+    let catalog_config = CatalogConfig {
+        setting: args
+            .catalog
+            .as_deref()
+            .map_or(CatalogSetting::Default, CatalogSetting::parse),
+        ..CatalogConfig::default()
+    };
+    // The store's folder on a local store; none for s3:// and gs://. The read API reads a store on local
+    // disk in this version (D15: cloud reads through it are 0.2.0's).
+    let store_root = catalog::place::local_store_root(&store);
+    if args.http_listen.is_some() && store_root.is_none() {
+        return Err("--http-listen: the read API reads a store on local disk in this version; s3:// and gs:// stores are read through it from 0.2.0".into());
+    }
+    // Every refusal that needs no store read comes before the store is opened (a local store's folder is
+    // made at its opening) and before its first put (store.json): --catalog PATH under the store root, on
+    // a network filesystem, or naming a folder or another program's file. The catalog's own refusal at its
+    // start (Catalog::start) is left only for a path that changed between this look and that one.
+    Catalog::check_flag(&catalog_config, store_root.as_deref())?;
+    // One ingest server a store (section 4): the lock, before anything is written to the store. Held by
+    // another server: read-only. No locks where the default store is: stopped, naming --store.
+    let lock = store_lock::take(&store, chosen)?;
+    if lock.mode == Mode::Stopped {
+        return Err(lock.line.unwrap_or_default().into());
+    }
+    if let Some(line) = &lock.line {
+        eprintln!("{line}");
+    }
+    let read_only = lock.mode == Mode::ReadOnly;
+    if let Some(real) = &records {
+        eprintln!(
+            "tensorquill-server: records {}, store {}",
+            real.display(),
+            store_name(&store)
+        );
+    }
+    if let (Some(made), false) = (&made, read_only) {
+        write_source(made)?;
+    }
+    // Flight's listener, and the read API's beside it, before the store is opened or read, so a port in
+    // use stops the server before any other work, with a line that names the address and
+    // --http-listen 127.0.0.1:0 (D20). None with --records, and none for a read-only server.
+    let listener = match (records.is_some() || read_only, args.listen) {
+        (true, _) => None,
+        (false, address) => Some(TcpListener::bind(address).await?),
+    };
+    let http_listener = match args.http_listen {
+        Some(address) => Some(http::bind(address)?),
+        None => None,
+    };
+    if read_only {
+        return run_read_only(http_listener, allow_hosts, &store, &options).await;
+    }
+    let held_lock = lock.lock.map(Arc::new);
+    // The catalog's channel, before the first put: every put of the store offers its event on it
+    // (section 1.4).
+    let (events, inbox) = catalog::channel(catalog_config.queue);
+    let storage = Storage::open(&store, std::env::vars(), &options)?;
+    let ingest = Ingest::new(storage.clone().with_events(events), config);
     // Take up the runs the last server left unfinished before any stream is served: a rank
     // that connects first would otherwise be watched from nothing. This is also the first
     // read of the store, so a wrong bucket or bad credentials stop the server here, with the
@@ -363,27 +488,202 @@ async fn run(args: Args) -> Result<(), Error> {
         .await
         .map_err(|error| format!("cannot read or write the store ID of {}: {error}", store_name(&store)))?;
     eprintln!("tensorquill-server: store ID {store_id}");
+    // The catalog, named by the store's ID (section 1.2): on, off and said, or --catalog PATH refused,
+    // which stops the server.
+    let catalog = match Catalog::start(
+        &catalog_config,
+        inbox,
+        storage.clone(),
+        &store_id,
+        store_root.as_deref(),
+    )
+    .await?
+    {
+        CatalogStart::Off { line, .. } => {
+            eprintln!("{line}");
+            None
+        }
+        CatalogStart::On(catalog) => {
+            eprintln!("{}", catalog.start_line());
+            Some(catalog)
+        }
+    };
     // Before the listening line, so that a SIGTERM sent as soon as that line is read takes the
     // ordinary stop below.
     let mut stop = StopSignals::register().map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
     // Scripts and tests that ask for port 0 read the real address from this line.
-    println!("tensorquill-server listening on {}", listener.local_addr()?);
+    if let Some(listener) = &listener {
+        println!("tensorquill-server listening on {}", listener.local_addr()?);
+    }
+    // The read API's start lines, after Flight's (section 2.1): its bound address for scripts that ask
+    // for port 0, its URL, and the SSH tunnel hint when started over SSH.
+    let http_server = match http_listener {
+        Some(http_listener) => {
+            for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
+                println!("{line}");
+            }
+            let config = HttpConfig {
+                listen: http_listener.local_addr()?,
+                allow_hosts,
+                store_retry: options.retry_timeout,
+                store_id: Some(store_id.clone()),
+                protocol: PROTOCOL,
+                ..HttpConfig::default()
+            };
+            let index: Arc<dyn Index> = match &catalog {
+                Some(catalog) => Arc::new(CatalogIndex::new(catalog.reader())),
+                None => Arc::new(NoIndex),
+            };
+            let (read_store, root) = storage.object_store();
+            // The rows each rank's stream holds and has not stored (section 4), from the ingest's counters.
+            let held: Arc<dyn tensorquill_server::read::HeldRows> = ingest.clone();
+            let api = Arc::new(Api::new(config, read_store, root).with_index(index).with_held(held));
+            Some(http::start(http_listener, api)?)
+        }
+        None => None,
+    };
     let flusher = ingest.spawn_flusher();
     let watchdog = ingest.spawn_watchdog();
+    // The folder reader (folder route sections 1 to 8), through FR-4's entries, its offsets beside the store's
+    // parts: folder/<records file name>.json.
+    let (folder_stop, mut folder_task) = match &records {
+        Some(real) => {
+            let (read_store, root) = storage.object_store();
+            let (stop_folder, folder_stopped) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(folder::run(
+                FolderConfig::new(real),
+                Arc::new(Fr4Sink::new(ingest.clone())),
+                Arc::new(OffsetStore::new(read_store, root)),
+                Progress::default(),
+                async {
+                    let _ = folder_stopped.await;
+                },
+            ));
+            (Some(stop_folder), Some(task))
+        }
+        None => (None, None),
+    };
     // Open streams never end on their own, so do not wait for them: on a signal, stop
     // taking batches, let a flush in progress finish, write and judge what is buffered, then
     // write each status to say the server stopped (not a stale verdict), and exit.
-    tokio::select! {
-        result = serve(listener, ingest.clone(), token, tls, std::future::pending()) => result?,
-        _ = stop.received() => {}
+    let mut failure: Option<String> = None;
+    {
+        let serving = async {
+            match listener {
+                Some(listener) => serve(listener, ingest.clone(), token, tls, std::future::pending()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let lock_lost = async {
+            match &held_lock {
+                Some(held) => store_lock::watch(held.clone(), store_lock::WATCH_EVERY).await,
+                None => std::future::pending().await,
+            }
+        };
+        let folder_ended = async {
+            match folder_task.as_mut() {
+                Some(task) => match task.await {
+                    Ok(Ok(_)) => "the folder reader ended".to_string(),
+                    Ok(Err(error)) => error,
+                    Err(error) => format!("the folder reader failed: {error}"),
+                },
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            result = serving => result?,
+            _ = stop.received() => {}
+            line = lock_lost => {
+                eprintln!("{line}");
+                failure = Some("the store's lock was lost".to_string());
+            }
+            error = folder_ended => {
+                failure = Some(error);
+                folder_task = None;
+            }
+        }
     }
-    ingest.stop([flusher, watchdog]).await?;
+    // The read API stops taking connections at once; the reads in progress have their grace beside the
+    // ingest's stop, not before it, so the last flush is not delayed by a slow reader (a read writes
+    // nothing, so dropping one at its grace loses nothing). Then the folder reader, which returns within
+    // its bound whatever is hung, so no batch of it comes after ingest's stop; then ingest with its last
+    // flush; then the catalog, after the last put, so its clean stop is not ahead of the store.
+    let reads_stopped = http_server.map(|http_server| tokio::spawn(http_server.stop()));
+    let mut folder_rows = None;
+    if let (Some(stop_folder), Some(task)) = (folder_stop, folder_task) {
+        let _ = stop_folder.send(());
+        match tokio::time::timeout(Duration::from_secs(10), task).await {
+            Ok(Ok(Ok(stopped))) => folder_rows = Some(stopped),
+            Ok(Ok(Err(error))) => eprintln!("tensorquill-server: --records: {error}"),
+            Ok(Err(error)) => eprintln!("tensorquill-server: --records: the folder reader failed: {error}"),
+            Err(_) => eprintln!("tensorquill-server: --records: the folder reader did not stop within 10 s"),
+        }
+    }
+    let stopped = ingest.stop([flusher, watchdog]).await;
+    drop(folder_rows);
+    if let Some(reads_stopped) = reads_stopped {
+        if !reads_stopped.await.unwrap_or(false) {
+            eprintln!("tensorquill-server: the read API's last reads were dropped at its grace");
+        }
+    }
+    stopped?;
+    if let Some(catalog) = catalog {
+        catalog.stop().await;
+    }
+    match failure {
+        Some(failure) => Err(failure.into()),
+        None => Ok(()),
+    }
+}
+
+/// A server that found the store's lock held by another (section 4): it serves the read API, when asked for,
+/// and takes no stream, no heartbeat and no folder, and writes nothing to the store (not even its store.json);
+/// its catalog is off, and reads are answered from the store.
+async fn run_read_only(
+    http_listener: Option<std::net::TcpListener>,
+    allow_hosts: Vec<String>,
+    store: &str,
+    options: &StoreOptions,
+) -> Result<(), Error> {
+    let mut stop = StopSignals::register().map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
+    let http_server = match http_listener {
+        Some(http_listener) => {
+            for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
+                println!("{line}");
+            }
+            eprintln!(
+                "tensorquill-server: the catalog is off: this server is read-only; reads are answered from the store"
+            );
+            let config = HttpConfig {
+                listen: http_listener.local_addr()?,
+                allow_hosts,
+                store_retry: options.retry_timeout,
+                store_id: None,
+                protocol: PROTOCOL,
+                ..HttpConfig::default()
+            };
+            let storage = Storage::open(store, std::env::vars(), options)?;
+            let (read_store, root) = storage.object_store();
+            let api = Arc::new(Api::new(config, read_store, root).with_index(Arc::new(NoIndex)));
+            Some(http::start(http_listener, api)?)
+        }
+        None => None,
+    };
+    stop.received().await;
+    if let Some(http_server) = http_server {
+        http_server.stop().await;
+    }
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut args = Args::parse();
+    let matches = Args::command().get_matches();
+    let listen_given = matches.value_source("listen") == Some(ValueSource::CommandLine);
+    let mut args = match Args::from_arg_matches(&matches) {
+        Ok(args) => args,
+        Err(error) => error.exit(),
+    };
     let outcome = match args.command.take() {
         Some(Command::Detect {
             input,
@@ -406,7 +706,7 @@ async fn main() -> ExitCode {
             println!("{PROTOCOL}");
             Ok(())
         }
-        None => run(args).await,
+        None => run(args, listen_given).await,
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

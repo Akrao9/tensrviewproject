@@ -728,7 +728,10 @@ async fn sigterm_flushes_buffered_rows_before_exit() {
 
     let dir = tempfile::tempdir().unwrap();
     // A part only at the end of a stream or at shutdown; the status rewritten every 0.1 s.
+    // A state folder of the test's own: no catalog in the user's state folder.
+    let state_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", state_home.path())
         .args([
             "--listen",
             "127.0.0.1:0",
@@ -801,7 +804,10 @@ async fn sigterm_flushes_buffered_rows_before_exit() {
 #[test]
 fn the_binary_refuses_an_unauthenticated_public_bind() {
     let dir = tempfile::tempdir().unwrap();
+    // A state folder of the test's own: no catalog in the user's state folder.
+    let state_home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", state_home.path())
         .args(["--listen", "0.0.0.0:0", "--store"])
         .arg(dir.path())
         .env_remove("TENSORQUILL_TOKEN")
@@ -2059,7 +2065,10 @@ async fn the_binary_killed_with_sigkill_takes_its_run_up_with_a_fresh_window() {
     use std::io::{BufRead, BufReader};
     let dir = tempfile::tempdir().unwrap();
     let launch = || {
+        // A state folder of the test's own: no catalog in the user's state folder.
+        let state_home = tempfile::tempdir().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+            .env("XDG_STATE_HOME", state_home.path())
             .args([
                 "--listen",
                 "127.0.0.1:0",
@@ -2711,7 +2720,10 @@ fn a_duration_flag_out_of_range_is_refused_with_its_name() {
         ("--abandon-hours=1e300", "--abandon-hours"),
         ("--quota-mib=18446744073709551615", "--quota-mib"),
     ] {
+        // A state folder of the test's own: no catalog in the user's state folder.
+        let state_home = tempfile::tempdir().unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+            .env("XDG_STATE_HOME", state_home.path())
             .args(["--listen", "127.0.0.1:0", flag, "--store"])
             .arg(dir.path())
             .env_remove("TENSORQUILL_TOKEN")
@@ -2736,7 +2748,10 @@ fn a_duration_flag_out_of_range_is_refused_with_its_name() {
 async fn zero_is_a_valid_duration_for_every_flag() {
     use std::io::{BufRead, BufReader};
     let dir = tempfile::tempdir().unwrap();
+    // A state folder of the test's own: no catalog in the user's state folder.
+    let state_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", state_home.path())
         .args(["--listen", "127.0.0.1:0"])
         .args([
             "--flush-seconds=0",
@@ -2866,7 +2881,10 @@ async fn a_stream_error_is_counted_and_logged_without_its_payload() {
     assert_eq!(put.ack().await, Err(Code::InvalidArgument));
     assert_eq!(server.ingest.stream_errors(), 1);
 
+    // A state folder of the test's own: no catalog in the user's state folder.
+    let state_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", state_home.path())
         .args(["--listen", "127.0.0.1:0", "--watchdog-seconds", "0", "--store"])
         .arg(dir.path())
         .env_remove("TENSORQUILL_TOKEN")
@@ -3356,7 +3374,10 @@ fn put_schema_of_mistyped_attempt() -> Arc<Schema> {
 fn exit_of_the_binary_with(flags: &[&str]) -> Option<(Option<i32>, String)> {
     use std::io::{BufRead, BufReader, Read};
     let dir = tempfile::tempdir().unwrap();
+    // A state folder of the test's own: no catalog in the user's state folder.
+    let state_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", state_home.path())
         .args(["--listen", "127.0.0.1:0", "--watchdog-seconds", "0"])
         .args(flags)
         .arg("--store")
@@ -3609,7 +3630,10 @@ async fn a_report_whose_write_failed_is_written_again_without_a_later_part() {
 async fn each_rank_gets_its_own_dropped_row_line_on_stderr() {
     use std::io::{BufRead, BufReader, Read};
     let dir = tempfile::tempdir().unwrap();
+    // A state folder of the test's own: no catalog in the user's state folder.
+    let state_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", state_home.path())
         .args(["--listen", "127.0.0.1:0", "--watchdog-seconds", "0", "--no-detect"])
         .arg("--store")
         .arg(dir.path())

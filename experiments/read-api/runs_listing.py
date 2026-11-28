@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -95,7 +96,20 @@ def get(url: str) -> tuple[float, bytes]:
     return time.perf_counter() - began, body
 
 
-def lists(metrics: bytes) -> float | None:
+def metrics(url: str) -> bytes | None:
+    """`/metrics`, or None from a server that has none: a 0.1.0 server answers 404 there, since the metrics
+    endpoint is 0.2.0's (WAVE_AN_CONTRACT.md section 6.3)."""
+    try:
+        return get(url)[1]
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+
+
+def lists(metrics: bytes | None) -> float | None:
+    if metrics is None:
+        return None
     found = re.findall(rb'store_requests_total\{[^}]*op="list"[^}]*\} ([0-9.e+]+)', metrics)
     return sum(float(x) for x in found) if found else None
 
@@ -125,9 +139,9 @@ def main() -> None:
                 entry["api"] = {"not_available": str(error)[:300]}
             else:
                 try:
-                    _, before = get(server.http + "/metrics")
+                    before = metrics(server.http + "/metrics")
                     first, body = get(server.http + "/v1/runs?limit=100")
-                    _, after = get(server.http + "/metrics")
+                    after = metrics(server.http + "/metrics")
                     pages, token, seconds = 1, json.loads(body).get("next_page_token"), first
                     while token:
                         took, body = get(server.http + f"/v1/runs?limit=1000&page_token={token}")

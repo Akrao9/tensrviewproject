@@ -1825,10 +1825,17 @@ def _local_end(files: Mapping[int, Path], missing: Mapping[int, str] | None = No
             for number, path in files.items()}
     closed = sorted(n for n, end in ends.items() if end["state"] == "closed")
     raised = sorted(n for n, end in ends.items() if end["state"] == "closed" and end.get("outcome") == "raised")
+    # A rank whose file has a stop notice beside it (`sink.read_end_marker`, WAVE_AS_CONTRACT.md 5.1): not
+    # closed, and named with its reason and step, so the listing does not read it as merely cut off.
+    stopped = {n: end for n, end in ends.items() if end["state"] == "capture_stopped"}
     other = sorted({n for n in ends if n not in closed} | set(missing or ()))
     found: dict[str, Any] = {"state": "closed" if not other and not beyond else "not_closed", "closed_ranks": closed}
     if raised:
         found["raised_ranks"] = raised
+    if stopped:
+        found["capture_stopped_ranks"] = sorted(stopped)
+        found["capture_stopped"] = {str(n): {"reason": stopped[n].get("reason"), "step": stopped[n].get("step")}
+                                    for n in sorted(stopped)}
     if other:
         found["not_closed_ranks"] = other
         found["detail"] = (ends[other[0]]["detail"] if other[0] in ends
@@ -1908,11 +1915,18 @@ def _cells(row: Mapping[str, Any]) -> list[str]:
 
 def _end_text(end: Any) -> str:
     """`closed`, `closed, raised` (closed by an exception), `not closed` (running, killed or
-    never closed: the files cannot tell which), or `-` for a store's run (see its state)."""
+    never closed: the files cannot tell which), `capture stopped (rank N: reason, ...)` when a rank's
+    file has a stop notice beside it (followed by `; not closed` when another rank is neither), or
+    `-` for a store's run (see its state)."""
     if not isinstance(end, Mapping):
         return "-"
     if end.get("state") == "closed":
         return "closed, raised" if end.get("raised_ranks") else "closed"
+    stopped = end.get("capture_stopped") if isinstance(end.get("capture_stopped"), Mapping) else {}
+    if stopped:
+        said = ", ".join(f"rank {rank}: {(why or {}).get('reason') or 'unknown'}" for rank, why in stopped.items())
+        others = set(end.get("not_closed_ranks") or ()) - {int(rank) for rank in stopped if str(rank).isdigit()}
+        return f"capture stopped ({said})" + ("; not closed" if others or end.get("ranks_not_counted") else "")
     return "not closed"
 
 

@@ -111,6 +111,26 @@ impl Catalog {
         Self::start_at(config, inbox, storage, store_id, place).await
     }
 
+    /// The refusals of `--catalog PATH` that need no store read, made before the server has put anything
+    /// in the store (round 3, item 4): a path under the store root or on a network filesystem
+    /// ([`place::decide`]), and a path that holds something not a TensorQuill catalog (a folder, another
+    /// program's file: [`schema::inspect`]). Nothing is made or changed. Ok for every other setting, and
+    /// for a path [`Catalog::start`] then opens.
+    pub fn check_flag(config: &CatalogConfig, store_root: Option<&Path>) -> Result<(), String> {
+        let CatalogSetting::Path(_) = &config.setting else {
+            return Ok(());
+        };
+        // The store's ID only names a default place; a path given by the flag does not use it.
+        match place::resolve(&config.setting, "", SCHEMA, store_root) {
+            Place::Refused { line, .. } => Err(line),
+            Place::File { path, from } => match not_ours(&path) {
+                Some(why) if from == PlaceFrom::Flag => Err(refused_flag(&path, &why)),
+                _ => Ok(()),
+            },
+            Place::Off { .. } => Ok(()),
+        }
+    }
+
     /// [`Catalog::start`] at a place already decided.
     pub async fn start_at(
         config: &CatalogConfig,
@@ -132,6 +152,20 @@ impl Catalog {
             Place::Off { reason, line } => return off(&inbox, reason, line),
             Place::File { path, from } => (path, from),
         };
+        // Something at the path that is not a catalog of ours is refused, or passed over, before anything
+        // is made beside it: no `<path>.lock` is left beside a folder or another program's file.
+        if let Some(why) = not_ours(&path) {
+            if from == PlaceFrom::Flag {
+                inbox.shared.set_state(CatalogState::Off);
+                inbox.shared.disabled.store(true, std::sync::atomic::Ordering::Release);
+                return Err(refused_flag(&path, &why));
+            }
+            return off(
+                &inbox,
+                OffReason::NotOurs,
+                format!("tensorquill-server: the catalog is off: {why}; reads are answered from the store"),
+            );
+        }
         let unusable = |what: &str, error: &dyn std::fmt::Display| {
             format!(
                 "tensorquill-server: the catalog is off: {what} {}: {error}; reads are answered from the store",
@@ -150,6 +184,7 @@ impl Catalog {
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
+        let lock_was_there = lock_path.exists();
         let lock = match std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -215,13 +250,15 @@ impl Catalog {
             Ok(Ok(opened)) => opened,
             Ok(Err(writer::OpenError::NotOurs(why))) => {
                 let _ = thread.join();
+                // Something not a catalog took the path between the look above and the open: the lock this
+                // start made beside it goes, so nothing new is left there.
+                if !lock_was_there {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
                 if from == PlaceFrom::Flag {
                     inbox.shared.set_state(CatalogState::Off);
                     inbox.shared.disabled.store(true, std::sync::atomic::Ordering::Release);
-                    return Err(format!(
-                        "--catalog {}: {why}; name a new file or one of TensorQuill's catalogs, or --catalog off",
-                        path.display()
-                    ));
+                    return Err(refused_flag(&path, &why));
                 }
                 return off(
                     &inbox,
@@ -349,6 +386,26 @@ impl Catalog {
         }
         self.shared.set_state(CatalogState::Off);
     }
+}
+
+/// What is at `path` when it is not a catalog of ours (a folder, another program's file), named as the
+/// writer's open names it; none when the path is free, empty or one of ours, or cannot be looked at now.
+fn not_ours(path: &Path) -> Option<String> {
+    match schema::inspect(path) {
+        schema::Found::NotOurs(what) => Some(format!(
+            "{} is {what}, not a TensorQuill catalog; it is left as it is",
+            path.display()
+        )),
+        _ => None,
+    }
+}
+
+/// The line that stops a server whose `--catalog PATH` holds something not a catalog of ours.
+fn refused_flag(path: &Path, why: &str) -> String {
+    format!(
+        "--catalog {}: {why}; name a new file or one of TensorQuill's catalogs, or --catalog off",
+        path.display()
+    )
 }
 
 impl Drop for Catalog {

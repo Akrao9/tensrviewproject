@@ -53,6 +53,7 @@ from . import runs as _runs
 from .identity import MalformedRecordError, check as check_identity, in_file, is_scalar_record
 from .sink import read_end_marker, writers_block
 from .evidence import (
+    with_run_end,
     with_writers,
     ALL_RANKS_VIEW,
     ATTN_KINDS,
@@ -361,7 +362,10 @@ class Source:
             return evidence
         # Another process's file of the same run ID and rank beside it (`sink.writers_block`), read at
         # every call as the marker is: this file is then one of the rank's writers, not its whole.
-        return with_writers({**evidence, "run_end": read_end_marker(path)}, writers_block(path))
+        # The stop notice is read the same way (`read_end_marker`), and gives the run state the reason
+        # `build_evidence` of the file gives (`with_run_end`, WAVE_AS_CONTRACT.md 5.1), also when it was
+        # written after this evidence was kept.
+        return with_writers(with_run_end(evidence, read_end_marker(path)), writers_block(path))
 
     # One rank's step records, for series ------------------------------------------------
 
