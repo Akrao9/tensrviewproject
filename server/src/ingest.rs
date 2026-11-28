@@ -2635,8 +2635,9 @@ impl Ingest {
     /// News of `key`, a rank of a settled run this server remembers letting go of, brings the run back
     /// before it is applied: the run's status is read from the store (one read, only at such a news) and
     /// every rank it names that the watchdog does not hold is taken up again ([`Watchdog::take_up`]), as a
-    /// resume when `how` says the news is of a newer attempt than the rank last showed (or of none known)
-    /// and in their settled states when it is of the same attempt. The run's digest goes: it is held again,
+    /// resume when `how` says the news is of a newer attempt than the rank last showed (or of none known),
+    /// the rank whose news it is then watched afresh as on the base, and in their settled states, that rank
+    /// with them, when it is of the same attempt. The run's digest goes: it is held again,
     /// and remembered anew when it is let go of again. Nothing for a run not remembered (it is taken as news
     /// with no memory, as before the memory), and nothing taken up when the read fails (said once on
     /// stderr: the run's status then names the ranks that come back, as before).
@@ -2651,7 +2652,10 @@ impl Ingest {
         };
         match self.storage.read_status(&key.0).await {
             Ok(Some(status)) if crate::watchdog::let_go_ranks(&status).is_some() => {
-                self.watchdog.take_up(&key.0, &status, resume, Instant::now());
+                // On a resume the rank whose news it is is watched afresh from the news, as before the
+                // memory; on news of the same attempt it is taken up with the others.
+                let except = resume.then_some(key.1);
+                self.watchdog.take_up(&key.0, &status, resume, except, Instant::now());
             }
             Ok(_) => {}
             Err(error) => eprintln!(

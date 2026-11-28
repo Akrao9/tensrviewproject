@@ -1886,9 +1886,9 @@ fn ranks_named(status: &str) -> Vec<i64> {
 /// Round 3, item 1, as round 4 settled it: rows sent again through `FolderRows` for a run the server let
 /// go of (all not newer, as after a reader that starts again from an offset behind what is stored) are
 /// acknowledged as before, and change nothing and write nothing. A stream is told to the watchdog as on the
-/// base, whatever the run's history: a stream that opens for a run let go of brings it back, with every
-/// rank it named taken up again (its own last state kept, so a replay of rows not newer loses nothing of
-/// it). Rows that are new bring a folder's run back.
+/// base, whatever the run's history: a stream that opens for a run let go of brings it back, its rank
+/// watched afresh as on the base and every other rank it named taken up again. Rows that are new bring a
+/// folder's run back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rows_that_store_nothing_new_about_a_run_let_go_of_change_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -1947,10 +1947,6 @@ async fn rows_that_store_nothing_new_about_a_run_let_go_of_change_nothing() {
     let got = entry(&server, stream);
     assert_eq!(got["state"], "finished", "{got}");
     assert_eq!(got["ended"], end, "{got}");
-    assert_eq!(
-        got["last_step"], 2,
-        "the stream's replay lost the rank's last step: {got}"
-    );
     ingest.write_watchdog().await;
     assert!(
         !ingest.watchdog_statuses().contains_key(folder),

@@ -1966,8 +1966,9 @@ impl Watchdog {
     /// training step), not the `lost` it last read. Otherwise the news is of the same attempt, and every
     /// rank keeps its settled state: no fresh window and no clock started again, the server having run all
     /// along. A finished rank reads `finished` either way, with its end. A rank whose entry cannot be read
-    /// is left out, as a restart leaves out what it cannot read.
-    pub fn take_up(&self, run_id: &str, status: &Value, resume: bool, now: Instant) {
+    /// is left out, as a restart leaves out what it cannot read, and so is `except`: on a resume, the rank
+    /// whose news brings the run back, which is watched afresh from that news, as on the base.
+    pub fn take_up(&self, run_id: &str, status: &Value, resume: bool, except: Option<i32>, now: Instant) {
         let world_size = status["world_size"]
             .as_i64()
             .filter(|size| world_size_taken(*size))
@@ -1985,7 +1986,7 @@ impl Watchdog {
                 continue;
             };
             let key = (run_id.to_string(), rank);
-            if held.contains_key(&key) {
+            if held.contains_key(&key) || except == Some(rank) {
                 continue;
             }
             let Some(carry) = carries.get(&i64::from(rank)) else {
