@@ -59,6 +59,15 @@ CLOSE_TIMEOUT = 5.0
 # before the next stream chooses where it starts.
 ACK_DRAIN_SECONDS = 1.0
 POLL_SECONDS = 0.2
+# The end message (`WAVE_AS_CONTRACT.md` section 9, the owner's Q1 a and Q15 a, the sidecar contract's
+# names): a sender that sends its rank's end says `"end_version": 1` on every batch, and at its own close
+# sends the end as `rank_end` on the metadata of an empty last batch, after its last rows and before
+# `done_writing()`. A server built before it ignores both keys (`BatchMetadata` takes unknown keys) and
+# reads the clean close as `finished`, as lane AM-0 showed on its binary.
+END_VERSION = 1
+END_VERSION_KEY = "end_version"
+RANK_END_KEY = "rank_end"
+CLOSED_END: dict[str, Any] = {"state": "closed", "outcome": "closed"}
 ENDPOINT_ENV = "TENSORQUILL_ENDPOINT"
 TOKEN_ENV = "TENSORQUILL_TOKEN"
 TLS_CA_ENV = "TENSORQUILL_TLS_CA"
@@ -1213,6 +1222,7 @@ class FlightSender:
         backoff_cap: float = BACKOFF_CAP,
         hold: threading.Event | None = None,
         await_attempt: bool = False,
+        sends_end: bool = False,
         _said_from: int = 1,
     ) -> None:
         import pyarrow.flight  # noqa: F401  fail here, at init, when pyarrow is missing
@@ -1298,6 +1308,13 @@ class FlightSender:
         self._attempt: int | None = None
         self._named = threading.Event()
         self._await_attempt = await_attempt
+        # The end message (section 9 of the folder route's page): with `sends_end` (`attach`, for a
+        # session) every batch says `end_version`, and the sender's own close sends `rank_end` on an empty
+        # last batch: the one the session set (`rank_end`), or `CLOSED_END` when none was. Without it
+        # (`send_file`, a sender made by hand) neither key is sent, as before: a stream that declared the
+        # version and then closed cleanly with no end would read as a dropped one.
+        self._sends_end = bool(sends_end)
+        self._rank_end: dict[str, Any] | None = None
         # A rank or world size the server refuses (lane AR-7): nothing is sent, so no thread is started
         # and no connection made, said once here, at the call that made the sender (`_said_from`
         # frames above this one). The attempt is on the file's lines, each checked as it is read.
@@ -1324,6 +1341,22 @@ class FlightSender:
             self._named.set()
 
     @property
+    def sends_end(self) -> bool:
+        """Whether this sender declares `end_version` and sends its rank's end at its own close."""
+        return self._sends_end
+
+    @property
+    def rank_end(self) -> dict[str, Any] | None:
+        """The rank's end state the sender's own close sends (`sends_end`): `{"state": "closed", "outcome":
+        "closed" | "raised", "exception"?}` or `{"state": "capture_stopped", "reason", "step"}`; None until
+        the session sets it, when the close sends `CLOSED_END`."""
+        return None if self._rank_end is None else dict(self._rank_end)
+
+    @rank_end.setter
+    def rank_end(self, end: Mapping[str, Any] | None) -> None:
+        self._rank_end = None if end is None else dict(end)
+
+    @property
     def acked_offset(self) -> int:
         """Bytes of the local file that the server has stored."""
         return self._acked
@@ -1348,9 +1381,12 @@ class FlightSender:
         except OSError:
             return None
 
-    def close(self, timeout: float = CLOSE_TIMEOUT) -> bool:
+    def close(self, timeout: float = CLOSE_TIMEOUT, *, end: Mapping[str, Any] | None = None) -> bool:
         """Send the complete lines that are left and wait up to `timeout` seconds for the
-        server to store them. Returns whether the whole file was acknowledged and no line of this
+        server to store them. A sender that `sends_end` then sends the rank's end, `end` when given
+        (it is kept as `rank_end`), on an empty last batch before it ends the stream; a stream that
+        fails during the close and is opened again sends it again after its rows, and one that cannot
+        be opened again before `timeout` sends none, so the server reads that rank as a dropped stream. Returns whether the whole file was acknowledged and no line of this
         run in it was left out (`left_out_lines`, counted across senders of the file; wave AO,
         BUG-24 c); if not, says where the local file is. Call after the local file's writer has
         been closed.
@@ -1362,6 +1398,8 @@ class FlightSender:
             return False
         if self._over is not None:
             return False  # nothing was sent, and that was said when the sender was made
+        if end is not None:
+            self.rank_end = end  # before the stream is told to close: the close reads it once its rows are sent
         self._deadline = time.monotonic() + timeout
         self._closing.set()
         self._thread.join(timeout)
@@ -1877,14 +1915,18 @@ class FlightSender:
             waiting_since: float | None = None
             first_batch = True
 
-            def metadata_for(end: int, steps: list[int], asking: bool = False, start: int | None = None) -> bytes:
+            def metadata_for(end: int, steps: list[int], asking: bool = False, start: int | None = None,
+                             ending: Mapping[str, Any] | None = None) -> bytes:
                 """A batch's metadata. The empty batch that asks for the store (`asking`) carries no
                 manifest: that rides on the stream's first batch of rows, as before the question.
                 A batch of rows states where its bytes begin (`start`, RS10, wave AE): a server that
                 has acknowledged nothing for the rank since it started names a refusal of the batch
                 from there. It is the same number `_starts` holds, so a refusal that names it is one
-                `_refusal` can confirm; the asking batch claims no bytes and states none."""
+                `_refusal` can confirm; the asking batch claims no bytes and states none. The end batch
+                (`ending`, the rank's end) claims none either: it carries no start and no manifest, and
+                `end_byte_offset` is where the rows sent end."""
                 nonlocal first_batch
+                asking = asking or ending is not None
                 metadata = {
                     "schema_version": SCHEMA_VERSION,
                     "run_id": self.run_id,
@@ -1899,6 +1941,9 @@ class FlightSender:
                     **({"sender_attempt": self._attempt} if self._attempt is not None else {}),
                     # Optional, and unknown to a server older than it, which ignores it.
                     **({MANIFEST_KEY: self.manifest} if first_batch and self.manifest and not asking else {}),
+                    # The end message (section 9): declared on every batch, the end on the last one only.
+                    **({END_VERSION_KEY: END_VERSION} if self._sends_end else {}),
+                    **({RANK_END_KEY: dict(ending)} if ending is not None else {}),
                 }
                 first_batch = first_batch and asking
                 return json.dumps(metadata).encode()
@@ -1963,6 +2008,14 @@ class FlightSender:
                     if closing and not lines:
                         break
                     ended.wait(self._poll_seconds) if closing else self._closing.wait(self._poll_seconds)
+                if not ended.is_set() and self._sends_end:
+                    # The sender's own close, every row sent: the rank's end, on an empty last batch before
+                    # `done_writing()` (section 9). Never on the error path, which raised before this line and
+                    # opens the stream again; nor on a stream the server ended (`ended`).
+                    life["end_sent"] = True
+                    empty = pa.RecordBatch.from_pylist([], schema=schema)
+                    ending = self._rank_end if self._rank_end is not None else CLOSED_END
+                    writer.write_with_metadata(empty, pa.py_buffer(metadata_for(sent, [], ending=ending)))
                 if not ended.is_set():
                     life["done_writing"] = True  # from here an ending is the sender's own close
                     writer.done_writing()  # the server stores what it holds and sends the last ack
@@ -2349,7 +2402,11 @@ class StreamingSink:
         every step it committed to the writer, so the two are the same step. Before, it named none,
         so a run that committed step 0 read as one that committed nothing, and the session's own
         stop after it does nothing once a stop is set. None when no training record was written
-        (a scalar-only record is not a step)."""
+        (a scalar-only record is not a step).
+
+        The stream's end (`FlightSender.rank_end`, section 9 of the folder route's page) is the one the
+        session set before this close; a local file whose close raises makes it `capture_stopped` with
+        `sink_error` and `last_step`, unless the session had set a stop of its own."""
         failure: BaseException | None = None
         try:
             self._sink.close()
@@ -2357,6 +2414,14 @@ class StreamingSink:
             failure = error
             if self.heartbeat is not None:
                 self.heartbeat.stop_capture("sink_error", step=self.last_step)
+            # The end the stream sends says so too (section 9), unless the session set a stop already:
+            # the first stop is the one kept, as the heartbeat keeps it.
+            set_end = getattr(self.sender, "rank_end", None)
+            if not (isinstance(set_end, Mapping) and set_end.get("state") == "capture_stopped"):
+                try:
+                    self.sender.rank_end = {"state": "capture_stopped", "reason": "sink_error", "step": self.last_step}
+                except Exception:  # noqa: BLE001  a sender of another kind: the stream ends as it did
+                    pass
         if self.heartbeat is not None:
             self.heartbeat.close()
         self.sender.close()
@@ -2455,7 +2520,7 @@ def attach(
         sender = FlightSender(
             path, endpoint, run_id, rank, token=token, tls_root_certs=tls_root_certs,
             world_size=world_size, manifest=manifest, hold=heartbeat.first_sent if heartbeat else None,
-            await_attempt=True,
+            await_attempt=True, sends_end=True,
         )
     except ImportError as error:
         if heartbeat is not None:

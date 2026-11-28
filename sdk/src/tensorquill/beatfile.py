@@ -1,0 +1,165 @@
+"""The beat file: `<stem>.beat.json` beside a rank's records file, rewritten from a thread of the
+session's own, so a reader of the folder alone (`tensorquill-server --records`) can tell a rank
+whose process is alive from one whose process is gone (`WAVE_AS_CONTRACT.md` section 5.2, the
+owner's Q8 a).
+
+What a beat holds: `{"marker": "tensorquill_beat", "version": 1, "run_id", "rank", "attempt",
+"phase", "work", "beat", "interval_seconds"}`, and `capture_stopped` with `capture_stopped_step`
+once capture has stopped, as the heartbeat carries them (`flight.Heartbeat`). `beat` counts the
+writes from 1, so a reader sees a write even when nothing else changed. No wall time is written:
+the server judges silence by its own clock, never by a time from another machine (D6). No stack.
+
+The writer: a daemon thread named `tensorquill-beatfile-rank<N>` (`flight.thread_stacks` leaves
+TensorQuill's own threads out), never the training thread. One write as it starts, one every
+`interval` seconds (`init(heartbeat_seconds=...)`, 15 by default), one at once after a phase
+change or a stop, each by a temporary file and a rename. A write that fails is said once on
+stderr, never raised and never a warning: a warning from this thread would land in whatever
+`warnings.catch_warnings` the training thread has open, and under `python -W error` it would be
+an exception. The folder is never made: a folder that is gone is a failure of the write.
+
+The calls the training thread makes (`set_phase`, `stop_capture`) only set a value and wake the
+thread. `close()` stops the thread, bounded by `CLOSE_JOIN_SECONDS`; a beat still owed (a phase
+change or a stop not yet written) is written once more first. The file stays with its last beat:
+the end marker or the stop notice says how the session ended. In a process forked from the one
+that made it, every call does nothing: the thread is the parent's, and so is the file.
+
+Not measured: the cost of a rename every 15 s on a network filesystem, where the server does not
+judge the beat file (D6) and it is written all the same.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+from .sink import _stem, _write_beside
+
+BEAT_SUFFIX = ".beat.json"
+BEAT_MARKER = "tensorquill_beat"
+# How long `close()` waits for the thread, as `flight.Heartbeat.close` does: the thread is a daemon
+# and holds nothing, so a write stuck on a hung disk does not hold the process either.
+CLOSE_JOIN_SECONDS = 2.0
+
+
+def beat_file_path(records_file: str | Path) -> Path:
+    """`<name>.beat.json` beside `<name>.jsonl`; `<run_id>.rank<N>.<pid>.beat.json` for a second writer's."""
+    path = Path(records_file)
+    return path.with_name(_stem(path) + BEAT_SUFFIX)
+
+
+class BeatFile:
+    """The beat file of one session (see the module's text). `counter` returns the work done so far
+    (the session's steps committed and ticks); it is read on this thread only."""
+
+    def __init__(
+        self,
+        records_file: str | Path,
+        *,
+        run_id: Any,
+        rank: Any,
+        attempt: Any,
+        counter: Callable[[], Any],
+        interval: float,
+        phase: str = "train",
+    ) -> None:
+        self.path = beat_file_path(records_file)
+        self.interval = float(interval)
+        self.phase = str(phase)[:40] or "train"
+        self.capture_stopped: str | None = None
+        # Set before `capture_stopped`, so a write that reads the reason reads the step that goes with it.
+        self.capture_stopped_step: int | None = None
+        self.beats = 0  # writes made; the next write's `beat` is one more
+        self.failed: BaseException | None = None  # the last write's failure, None after a write that worked
+        self._said = False
+        self._fixed = {"run_id": run_id, "rank": rank, "attempt": attempt}
+        self._counter = counter
+        self._pid = os.getpid()
+        self._changed = threading.Event()
+        self._stopping = threading.Event()
+        self._owed = True  # a change not yet written: the first write is owed from the start
+        self._thread = threading.Thread(target=self._run, name=f"tensorquill-beatfile-rank{rank}", daemon=True)
+
+    def start(self) -> None:
+        """Start the thread, which writes the first beat at once."""
+        if os.getpid() == self._pid:
+            self._thread.start()
+
+    def set_phase(self, phase: str) -> None:
+        """What the process is doing (`Session.set_phase`); written at once, off this thread."""
+        if os.getpid() != self._pid:
+            return
+        self.phase = str(phase)[:40] or "train"
+        self._owed = True
+        self._changed.set()
+
+    def stop_capture(self, reason: str, step: int | None = None) -> None:
+        """The session stopped capture (`Session._stop`): from now on every beat says so, with `reason`
+        and `step` (the last step committed, None when none was; a value that is not a whole number of
+        0 or more is written as None). The first stop is kept; written at once, off this thread."""
+        if os.getpid() != self._pid or self.capture_stopped is not None:
+            return
+        ok = isinstance(step, int) and not isinstance(step, bool) and step >= 0
+        self.capture_stopped_step = int(step) if ok else None
+        self.capture_stopped = str(reason)[:40] or "unknown"
+        self._owed = True
+        self._changed.set()
+
+    def close(self) -> None:
+        """Stop the thread, bounded by `CLOSE_JOIN_SECONDS`, after one last write when a beat is owed.
+        Never raises; nothing in a forked child."""
+        if os.getpid() != self._pid:
+            return
+        self._stopping.set()
+        self._changed.set()
+        try:
+            if self._thread.is_alive():
+                self._thread.join(CLOSE_JOIN_SECONDS)
+        except Exception:  # noqa: BLE001  a thread that cannot be joined is a daemon: it does not hold the process
+            pass
+
+    def document(self) -> dict[str, Any]:
+        """The next beat as it would be written (the counter read now), `beat` one more than the last."""
+        stopped, stopped_step = self.capture_stopped, self.capture_stopped_step
+        try:
+            work = int(self._counter())
+        except Exception:  # noqa: BLE001  a beat with no work counted still says the process is alive
+            work = None
+        found: dict[str, Any] = {"marker": BEAT_MARKER, "version": 1, **self._fixed, "phase": self.phase,
+                                 "work": work, "beat": self.beats + 1, "interval_seconds": self.interval}
+        if stopped is not None:
+            found["capture_stopped"] = stopped
+            found["capture_stopped_step"] = stopped_step
+        return found
+
+    # Everything below runs on the beat file's thread.
+
+    def _run(self) -> None:
+        try:
+            while not self._stopping.is_set():
+                self._changed.clear()  # first, so a change made during this write wakes the next wait
+                self._owed = False
+                self._write()
+                self._changed.wait(self.interval)
+            if self._owed:
+                self._write()  # a phase change or a stop made just before close()
+        except BaseException:  # noqa: BLE001  never into training, and a daemon thread has no one to tell
+            pass
+
+    def _write(self) -> None:
+        try:
+            _write_beside(self.path, self.document())
+            self.beats += 1
+            self.failed = None
+        except Exception as error:  # noqa: BLE001  a missed beat is the reader's to notice
+            self.failed = error
+            if not self._said:
+                self._said = True
+                try:
+                    print(f"tensorquill: the beat file {self.path} could not be written ({type(error).__name__}: "
+                          f"{error}); training goes on, and a reader of the folder may take this rank for gone while "
+                          "it fails. Said once.", file=sys.stderr)
+                except Exception:  # noqa: BLE001  a closed stderr is not training's failure
+                    pass

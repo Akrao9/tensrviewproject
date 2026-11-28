@@ -381,12 +381,14 @@ def end_marker_path(records_file: str | Path) -> Path:
 
 
 def clear_end_marker(records_file: str | Path) -> None:
-    """Called as a session opens the file: from now on the file is being written again. Never
-    raises: a `records_file` that is no file's path (`records_file_of`) has no marker to remove."""
-    try:
-        end_marker_path(records_file).unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001
-        pass  # a marker that cannot be removed is caught by its size: the file grows past it
+    """Called as a session opens the file: from now on the file is being written again. Removes the
+    end marker and the stop notice (`stop_notice_path`), each on its own. Never raises: a
+    `records_file` that is no file's path (`records_file_of`) has neither to remove."""
+    for path_of in (end_marker_path, stop_notice_path):
+        try:
+            path_of(records_file).unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass  # one that cannot be removed is caught by its size: the file grows past it
 
 
 def write_end_marker(
@@ -425,6 +427,103 @@ def write_end_marker(
         return False
 
 
+def _write_beside(path: Path, document: dict[str, Any]) -> None:
+    """`document` as JSON at `path`, by a temporary file beside it and a rename, so a reader finds
+    the old file or the new one and never a part of one. Raises what the write or the rename
+    raised, with the scratch file removed. Never makes a folder: a folder that is gone is a
+    failure here, not something to make again."""
+    scratch = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        os.replace(scratch, path)
+    except BaseException:
+        _remove_scratch(scratch)
+        raise
+
+
+# --- The stop notice (WAVE_AS_CONTRACT.md section 5.1, the owner's Q7 a) -------------------
+#
+# A session whose capture stopped (`capture.Session._stop`: the sink failed, the writer fell a
+# full queue behind, a flush raised, or the writer had not finished at close) leaves no end
+# marker, so a reader cannot tell its file from a killed job's. At `close()` it leaves
+# `<stem>.stop.json` beside the records file instead, with the stop's reason and step, written
+# as the end marker is. It is written by `Session.close`, never at the stop itself, which runs on
+# the training thread. A session that opens the file removes it (`clear_end_marker`), and it
+# holds the file's size, so a notice that the file has grown past is no notice.
+
+STOP_SUFFIX = ".stop.json"
+STOP_MARKER = "tensorquill_capture_stopped"
+# The stop's short words (`Session._stop`), as the heartbeat and the beat file say them.
+STOP_REASONS = ("sink_error", "writer_behind", "close_timeout", "flush_error")
+
+
+def _stem(path: Path) -> str:
+    return path.name[: -len(RECORDS_SUFFIX)] if path.name.endswith(RECORDS_SUFFIX) else path.name
+
+
+def stop_notice_path(records_file: str | Path) -> Path:
+    """`<name>.stop.json` beside `<name>.jsonl`; `<run_id>.rank<N>.<pid>.stop.json` for a second writer's."""
+    path = Path(records_file)
+    return path.with_name(_stem(path) + STOP_SUFFIX)
+
+
+def write_stop_notice(
+    records_file: str | Path, *, run_id: Any, rank: Any, attempt: Any, reason: Any, step: Any,
+) -> bool:
+    """Leave the stop notice beside `records_file`: `{"marker", "version", "run_id", "rank",
+    "attempt", "reason", "step", "records_bytes"}`, with `reason` the stop's short word and `step`
+    the last step committed before it, or None when none was (step 0 is a step). Whether it was
+    written. Never raises: a failure is said once by `manifest._say` (logged under `python -W
+    error`), and the file then reads as cut off, which is less than it is, never more."""
+    path: Any = records_file
+    try:
+        records = Path(records_file)
+        path = stop_notice_path(records)
+        whole = isinstance(step, int) and not isinstance(step, bool) and step >= 0
+        document = {
+            "marker": STOP_MARKER,
+            "version": 1,
+            "run_id": run_id,
+            "rank": rank,
+            "attempt": attempt,
+            "reason": str(reason)[:40] if reason else "unknown",
+            "step": int(step) if whole else None,
+            "records_bytes": records.stat().st_size,
+        }
+        _write_beside(path, document)
+        return True
+    except Exception as error:  # noqa: BLE001  nothing here may fail a run
+        _say(f"tensorquill could not write the stop notice {path} ({error}); the run reads as cut off.", stacklevel=3)
+        return False
+
+
+def _read_stop_notice(records: Path) -> dict[str, Any] | None:
+    """The stop notice beside `records` as `read_end_marker` gives it, or None when there is none
+    that holds: no file, one that cannot be read or is not one TensorQuill wrote, or one whose
+    `records_bytes` is not the file's size now (the file was written after it). Never raises."""
+    try:
+        document = json.loads(stop_notice_path(records).read_text(encoding="utf-8"))
+        size = document.get("records_bytes") if isinstance(document, dict) else None
+        if (not isinstance(document, dict) or document.get("marker") != STOP_MARKER
+                or not isinstance(size, int) or isinstance(size, bool) or records.stat().st_size != size):
+            return None
+    except Exception:  # noqa: BLE001  no notice that holds: the end marker decides, as before
+        return None
+    reason = document.get("reason")
+    reason = reason if isinstance(reason, str) and reason else "unknown"
+    step = document.get("step")
+    step = step if isinstance(step, int) and not isinstance(step, bool) and step >= 0 else None
+    at = f"after step {step}" if step is not None else "before any step was committed"
+    found: dict[str, Any] = {
+        "state": "capture_stopped", "reason": reason, "step": step,
+        "detail": (f"capture stopped while training went on ({reason}, {at}): {records.name} holds the steps before "
+                   "the stop, and the run is not known to have finished"),
+    }
+    if document.get("attempt") is not None:
+        found["attempt"] = document["attempt"]
+    return found
+
+
 def _remove_scratch(scratch: Path | None) -> None:
     """Remove a scratch file a failed write or rename left behind. Never raises."""
     if scratch is None:
@@ -445,9 +544,17 @@ def read_end_marker(records_file: str | Path) -> dict[str, Any]:
     - `written_after_close`: a marker is there and the file is larger than when it was written,
       so something wrote to it after the close (a process that did not remove the marker);
     - `unreadable`: a marker that is not one, read as no marker; or a marker whose records file
-      cannot be read (it was deleted or moved), so nothing says the file is the one that closed.
-    Every state but `closed` means "not known to have finished"."""
+      cannot be read (it was deleted or moved), so nothing says the file is the one that closed;
+    - `capture_stopped`: a stop notice (`write_stop_notice`) matches the file, with `reason`, `step`
+      (None: stopped before any step was committed) and `attempt`. Read before the end marker: a
+      file with both reads `capture_stopped`, less than the run may be, never more. A notice the
+      file has grown past, or one that is not one TensorQuill wrote, is no notice, and the end
+      marker is read as if it were not there.
+    Every state but `closed` means "not known to have finished"; each has a `detail`."""
     records = Path(records_file)
+    stopped = _read_stop_notice(records)
+    if stopped is not None:
+        return stopped
     path = end_marker_path(records)
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
