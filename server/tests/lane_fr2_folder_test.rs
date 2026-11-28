@@ -3823,8 +3823,9 @@ async fn r4_a_refusal_of_everything_for_a_while_leaves_nothing_out() {
 
 /// Every line refused for good on a finished folder: nothing is left out, ever, and the rank never reads its end.
 /// The first line is found by halving and refused alone; the line after it is refused too, so the rank waits on the
-/// first, says so in Progress, and tries it (and the next) again 1 s, 2 s, 4 s ... apart: a handful of puts over the
-/// time given (`FR2_REFUSE_SECONDS`, 40 s as the review asked).
+/// first, says so in Progress, and tries it again 1 s, 2 s, 4 s ... apart, each try reaching as many lines after it
+/// as the wait has seconds (no row is held at byte 0 to put again): 36 puts over the 40 s the review asked for
+/// (`FR2_REFUSE_SECONDS`), then 31 every 30 s.
 #[tokio::test]
 async fn r4_a_refusal_of_everything_for_good_waits_and_leaves_nothing_out() {
     let seconds: u64 = std::env::var("FR2_REFUSE_SECONDS")
@@ -3865,7 +3866,16 @@ async fn r4_a_refusal_of_everything_for_good_waits_and_leaves_nothing_out() {
         "a rank whose lines are all refused never reads its end"
     );
     assert!(waits(&progress), "{:?}", rank.problem);
-    let most = 2 * ((seconds as f64 + 1.0).log2().ceil() as usize + 1);
+    // Each try puts the line and as many lines after it as the wait has seconds (no row is held at byte 0).
+    let (mut at, mut wait, mut most) = (0u64, 1u64, 2usize);
+    loop {
+        at += wait;
+        if at > seconds {
+            break;
+        }
+        most += 1 + wait.min(30) as usize;
+        wait = (wait * 2).min(30);
+    }
     assert!(puts <= most, "{puts} puts in {seconds} s of waiting (at most {most})");
     assert!(watermarked(&sink).is_empty());
 }
@@ -4102,4 +4112,127 @@ async fn r4_refused_lines_through_real_ingest() {
     assert_eq!(saved.offset, size(&path));
     let steps: Vec<i64> = stored(&store, "fr-real").into_iter().map(|(_, step)| step).collect();
     assert_eq!(steps, (0..300).filter(|s| !(100..104).contains(s)).collect::<Vec<_>>());
+}
+
+/// Round 4, the witnesses: two adjacent lines refused at the very start of a file (no row held to put again) are
+/// left out once the try reaches the line after them, and the rank reads its end.
+#[tokio::test]
+async fn r4_two_refused_lines_at_the_start_of_a_file_are_left_out() {
+    let (dir, sink, offsets, progress, mut f) = refusing(50, [0, 1], true);
+    drive_until(
+        &mut f,
+        Duration::from_secs(30),
+        size(&dir.path().join("fr-refuse.rank0.jsonl")),
+    )
+    .await;
+    assert_eq!(watermarked(&sink), (2..50).collect::<Vec<_>>());
+    let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!(saved.lines_left_out, 2);
+    assert!(progress.snapshot().ranks[0].ended.is_some());
+}
+
+/// Round 4, the witnesses after a restart: a refused last line is stored left out; after a restart two more refused
+/// lines and a good one are written, and the restarted reader, holding no row of its own, puts one of the lines
+/// before them again (passing over the one that was left out), leaves both out and stores the good one.
+#[tokio::test]
+async fn r4_refused_lines_after_a_restart_behind_a_line_left_out() {
+    let (dir, sink, offsets, _, mut f) = refusing(100, [99, 100, 101], false);
+    let path = dir.path().join("fr-refuse.rank0.jsonl");
+    drive_until(&mut f, Duration::from_secs(30), size(&path)).await;
+    let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 1));
+    drop(f);
+    for step in 100..103 {
+        append(&path, &line_of("fr-refuse", 0, 1, step));
+    }
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-refuse".into(),
+            rank: 0,
+        },
+        records_name("fr-refuse.rank0.jsonl").unwrap(),
+        dir.path().to_path_buf(),
+        sink.clone(),
+        offsets.clone(),
+        shared(),
+        read_config(500),
+        Progress::default(),
+        None,
+    );
+    drive_until(&mut f, Duration::from_secs(30), size(&path)).await;
+    assert_eq!(watermarked(&sink), (0..99).chain([102]).collect::<Vec<_>>());
+    let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 3));
+}
+
+/// Round 4, the witnesses across ranks: a rank whose one line is refused, with no row of its own to put again and
+/// no line after it, waits; once another rank of the folder has a row taken between two of its refusals, ingest is
+/// known to take rows, and the line is left out and the rank reads its end.
+#[tokio::test]
+async fn r4_a_row_of_another_rank_shows_that_ingest_takes_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-ranks.rank0.jsonl");
+    write_records(&path, "fr-ranks", 0..1);
+    end_marker(&path, "closed", size(&path));
+    let other = dir.path().join("fr-ranks.rank1.jsonl");
+    std::fs::write(&other, "").unwrap();
+    let both = shared();
+    let refusing = Arc::new(StandIn::default());
+    refusing.refuse_all.store(true, Ordering::SeqCst);
+    let taking = Arc::new(StandIn::default());
+    let offsets = Arc::new(Memory::default());
+    let progress = Progress::default();
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-ranks".into(),
+            rank: 0,
+        },
+        records_name("fr-ranks.rank0.jsonl").unwrap(),
+        dir.path().to_path_buf(),
+        refusing.clone(),
+        offsets.clone(),
+        both.clone(),
+        read_config(500),
+        progress.clone(),
+        None,
+    );
+    let mut g = Follower::new(
+        RankKey {
+            run_id: "fr-ranks".into(),
+            rank: 1,
+        },
+        records_name("fr-ranks.rank1.jsonl").unwrap(),
+        dir.path().to_path_buf(),
+        taking.clone(),
+        offsets.clone(),
+        both,
+        read_config(500),
+        Progress::default(),
+        None,
+    );
+    let waits = |progress: &Progress| {
+        progress
+            .snapshot()
+            .ranks
+            .first()
+            .and_then(|rank| rank.problem.clone())
+            .is_some_and(|problem| problem.contains("waits on"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !waits(&progress) {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = f.pass().await;
+    }
+    // Rank 0 waits; rank 1 has a row taken, then rank 0's next try sees it.
+    let _ = f.pass().await;
+    let _ = f.pass().await;
+    assert!(waits(&progress) && progress.snapshot().ranks[0].ended.is_none());
+    for step in 0..3 {
+        append(&other, &line_of("fr-ranks", 1, 1, step));
+    }
+    drive_until(&mut g, Duration::from_secs(10), size(&other)).await;
+    drive_until(&mut f, Duration::from_secs(10), size(&path)).await;
+    let saved = offsets.read("fr-ranks.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 1));
+    assert!(progress.snapshot().ranks[0].ended.is_some());
 }
