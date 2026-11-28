@@ -26,27 +26,28 @@
 //! used (no inotify or kqueue), which also sees a file written on another machine of a network filesystem.
 //!
 //! **The end.** Once every complete line is sent, the end marker and the stop notice are read against the
-//! file's size; an end goes as the stream's last batch, of no row, with `rank_end`, every batch of the stream
-//! carrying `end_version: 1` (section 9), and the stream is then closed cleanly. A file that grows past the size
-//! its end was read at, or whose end is gone (a new session removes it), is followed again on a new stream.
+//! file's size at every look and handed on (`FolderSink::end`: the end, or none once neither matches); the
+//! first look that finds one closes the rank's rows, which stores what they hold, and moves the offset to the
+//! last position acknowledged. Every batch carries `end_version: 1` (section 9). A file that grows past the size
+//! its end was read at, or whose end is gone (a new session removes it), says none and is followed again.
 //!
-//! **Beats.** After the rank's backlog has first been read to its end, the beat file is looked at once a poll
-//! and each change handed on as a heartbeat (`beside`). Not before: a beat names its session's attempt, and
-//! that attempt placed before the file's older attempts' rows had been read would be placed ahead of them.
+//! **Beats.** After the rank's backlog has first been read to its end, the beat file's bytes are handed on at
+//! every look, once a poll (`FolderSink::beat`; the sink tells a beat from a look that saw none). Not before: a
+//! beat names its session's attempt, and that attempt placed before the file's older attempts' rows had been
+//! read would be placed ahead of them. Whether liveness is judged is said at the first look and when it changes.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::FutureExt;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 
-use super::beside::{read_beat, read_end, BeatLooks, BeatRead};
+use super::beside::{read_beat_bytes, read_end, FolderEnd};
 use super::names::{RecordsName, MANIFEST_SUFFIX};
 use super::offset::{self, read_full, Fingerprint, Identity, Offsets, Resume, Saved, OFFSET_VERSION};
-use super::sink::{Ack, FolderSink, Liveness, RankKey, RankStream};
+use super::sink::{FolderSink, RankKey, RankRows};
 use super::Progress;
 use crate::convert::{convert_chunk, Chunk, BATCH_SCHEMA_VERSION};
 
@@ -110,7 +111,7 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     /// Why liveness cannot be judged on this folder, when it cannot (its filesystem's type).
     folder_not_checked: Option<String>,
     started: bool,
-    stream: Option<S::Stream>,
+    stream: Option<S::Rows>,
     stream_fresh: bool,
     epoch: u64,
     base: u64,
@@ -125,19 +126,11 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     file_id: Option<(u64, u64)>,
     ended: Option<u64>,
     caught_up_once: bool,
-    beats: BeatLooks,
     last_look: Option<Instant>,
-    liveness: Option<Liveness>,
+    /// What was said of the rank's liveness: `Some(None)` judged, `Some(Some(why))` not.
+    liveness: Option<Option<String>>,
     vanished: bool,
     said: HashSet<String>,
-}
-
-/// The next acknowledgement of a stream, or never when there is none.
-pub async fn next_ack<T: RankStream>(stream: &mut Option<T>) -> Option<Result<Ack, String>> {
-    match stream {
-        Some(stream) => stream.next_ack().await,
-        None => std::future::pending().await,
-    }
 }
 
 #[cfg(unix)]
@@ -251,7 +244,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             file_id: None,
             ended: None,
             caught_up_once: false,
-            beats: BeatLooks::default(),
             last_look: None,
             liveness: None,
             vanished: false,
@@ -283,7 +275,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     /// The open stream, given up (at shutdown: kept open until ingest has stopped, so its end is never read
     /// as the rank's).
-    pub fn into_stream(self) -> Option<S::Stream> {
+    pub fn into_stream(self) -> Option<S::Rows> {
         self.stream
     }
 
@@ -344,6 +336,11 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             rank.lines_skipped = resume.lines_skipped;
             rank.lines_left_out = resume.lines_left_out;
         });
+        // The counts kept across a restart (Q13 a) are said at once, not only at the next line counted.
+        if resume.lines_skipped > 0 || resume.lines_left_out > 0 {
+            self.sink
+                .lines_counted(&self.key, resume.lines_skipped, resume.lines_left_out);
+        }
     }
 
     /// Reads the file again from byte 0 on the same stream (see the module).
@@ -384,7 +381,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     async fn ensure_stream(&mut self) -> Result<(), String> {
         if self.stream.is_none() {
-            self.stream = Some(self.sink.open(&self.key).await?);
+            self.stream = Some(self.sink.rows(&self.key).await?);
             self.stream_fresh = true;
         }
         Ok(())
@@ -402,7 +399,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             }
         }
         let stream = self.stream.as_mut().expect("opened above");
-        if let Err(error) = stream.send(batch, metadata).await {
+        if let Err(error) = stream.put(batch, metadata).await {
             self.stream_failed(&error);
             return Err(error);
         }
@@ -436,13 +433,9 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     /// An acknowledgement: the offset of the last batch it covers is stored, when it is of the file as it is read
     /// now.
-    pub async fn take_ack(&mut self, ack: Ack) {
+    pub async fn take_ack(&mut self, position: u64) {
         let mut last = None;
-        while self
-            .pending
-            .front()
-            .is_some_and(|pending| pending.position <= ack.position)
-        {
+        while self.pending.front().is_some_and(|pending| pending.position <= position) {
             last = self.pending.pop_front();
         }
         let Some(done) = last.filter(|done| done.epoch == self.epoch) else {
@@ -486,29 +479,25 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.stored = Some((self.epoch, saved));
     }
 
-    /// Takes every acknowledgement already there, without waiting.
+    /// Takes the acknowledgement already there, without waiting.
     pub async fn take_acks(&mut self) {
-        loop {
-            let Some(stream) = self.stream.as_mut() else { return };
-            match stream.next_ack().now_or_never() {
-                None => return,
-                Some(Some(Ok(ack))) => self.take_ack(ack).await,
-                Some(Some(Err(error))) => return self.stream_failed(&error),
-                Some(None) => return self.stream_failed("it ended"),
-            }
+        let Some(rows) = self.stream.as_mut() else { return };
+        match rows.acknowledged() {
+            Ok(Some(position)) => self.take_ack(position).await,
+            Ok(None) => {}
+            Err(error) => self.stream_failed(&error),
         }
     }
 
     /// Waits for acknowledgements until everything sent is acknowledged or `within` has passed.
     pub async fn settle(&mut self, within: Duration) {
-        let deadline = tokio::time::Instant::now() + within;
-        while !self.pending.is_empty() && self.stream.is_some() {
-            match tokio::time::timeout_at(deadline, next_ack(&mut self.stream)).await {
-                Err(_) => return,
-                Ok(Some(Ok(ack))) => self.take_ack(ack).await,
-                Ok(Some(Err(error))) => self.stream_failed(&error),
-                Ok(None) => self.stream_failed("it ended"),
+        let deadline = Instant::now() + within;
+        loop {
+            self.take_acks().await;
+            if self.pending.is_empty() || self.stream.is_none() || Instant::now() >= deadline {
+                return;
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -525,7 +514,13 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if !self.started {
             return Err("its stream failed".to_string());
         }
-        let metadata = match std::fs::metadata(&self.path) {
+        // Every look at the folder is made off the async threads, which the read API shares: a network
+        // filesystem that hangs holds a blocking thread, never the runtime.
+        let path = self.path.clone();
+        let metadata = tokio::task::spawn_blocking(move || std::fs::metadata(path))
+            .await
+            .map_err(|error| error.to_string())?;
+        let metadata = match metadata {
             Ok(metadata) => metadata,
             Err(error) => {
                 if !self.vanished {
@@ -566,20 +561,35 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
         self.file_id = id;
         if let Some(at) = self.ended {
-            let end = read_end(&self.folder, &self.name, size);
-            if size == at && end.is_some() {
+            let (folder, name) = (self.folder.clone(), self.name.clone());
+            let end = tokio::task::spawn_blocking(move || read_end(&folder, &name, size))
+                .await
+                .map_err(|error| error.to_string())?;
+            if let (true, Some(end)) = (size == at, &end) {
+                // Said at every look (the sink takes the same end again as nothing new).
+                self.say_end(Some(end)).await;
                 return Ok(Step::Ended);
             }
-            // Grown past its end, or its end is gone: a new session writes it. Followed again, on a new stream,
-            // which tells ingest the rank is no longer ended.
+            // Grown past its end, or its end is gone: a new session writes it, and it is followed again.
             self.ended = None;
             self.progress.rank(&self.key, &self.file_name, |rank| rank.ended = None);
-            self.ensure_stream()
-                .await
-                .map_err(|error| format!("its stream cannot be opened: {error}"))?;
+            self.say_end(None).await;
         }
         if self.unacknowledged() >= self.config.max_unacked_bytes {
-            return Ok(Step::Waiting);
+            // Too much held and not stored: asked for now, so the reader goes on once it is.
+            if let Some(rows) = self.stream.as_mut() {
+                match rows.flush().await {
+                    Ok(Some(position)) => self.take_ack(position).await,
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.stream_failed(&error);
+                        return Err(error);
+                    }
+                }
+            }
+            if self.unacknowledged() >= self.config.max_unacked_bytes {
+                return Ok(Step::Waiting);
+            }
         }
         if size > self.read_to {
             let permit = self
@@ -624,24 +634,29 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if let Some(end) = end {
             return self.end(end, size).await;
         }
+        self.say_end(None).await;
         self.look_at_beat().await;
         Ok(Step::CaughtUp)
     }
 
-    /// The folder says the rank ended: the end batch, then a clean close and its acknowledgements.
-    async fn end(&mut self, end: Value, size: u64) -> Result<Step, String> {
-        let mut metadata = self.metadata(self.read_to, self.read_to, &[]);
-        metadata["rank_end"] = end.clone();
-        let empty = arrow::record_batch::RecordBatch::new_empty(crate::convert::schema());
-        self.send(empty, metadata).await?;
-        self.push_pending(self.position(self.read_to));
-        let stream = self.stream.take().expect("sent on it above");
-        match stream.finish().await {
-            Ok(acks) => {
-                for ack in acks {
-                    self.take_ack(ack).await;
-                }
-            }
+    /// The end the folder says (or none), handed on; a failure is said once and the next look says it again.
+    async fn say_end(&mut self, end: Option<&FolderEnd>) {
+        let (value, attempt) = (end.map(|end| &end.end), end.and_then(|end| end.attempt));
+        if let Err(error) = self.sink.end(&self.key, value, attempt).await {
+            self.say("end", format!("its end could not be handed on ({error})"));
+        }
+    }
+
+    /// The folder says the rank ended: the end handed on, then the rows closed, which stores what they hold.
+    async fn end(&mut self, end: FolderEnd, size: u64) -> Result<Step, String> {
+        self.say_end(Some(&end)).await;
+        self.ensure_stream()
+            .await
+            .map_err(|error| format!("its stream cannot be opened: {error}"))?;
+        let rows = self.stream.take().expect("opened above");
+        match rows.close().await {
+            Ok(Some(position)) => self.take_ack(position).await,
+            Ok(None) => {}
             Err(error) => {
                 self.stream_failed(&error);
                 return Err(error);
@@ -650,52 +665,41 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.pending.clear();
         self.ended = Some(size);
         self.progress
-            .rank(&self.key, &self.file_name, |rank| rank.ended = Some(end.clone()));
+            .rank(&self.key, &self.file_name, |rank| rank.ended = Some(end.end.clone()));
         Ok(Step::Ended)
     }
 
-    /// Whether the rank's liveness is judged, said when it changes; and a beat handed on when one is seen.
+    /// Whether the rank's liveness is judged, said when it changes; and the beat file's look handed on.
     async fn look_at_beat(&mut self) {
         if !self.caught_up_once || self.last_look.is_some_and(|at| at.elapsed() < self.config.poll) {
             return;
         }
         self.last_look = Some(Instant::now());
         let (folder, name) = (self.folder.clone(), self.name.clone());
-        let found = tokio::task::spawn_blocking(move || read_beat(&folder, &name))
+        let bytes = tokio::task::spawn_blocking(move || read_beat_bytes(&folder, &name))
             .await
-            .unwrap_or(BeatRead::NotOurs);
-        let liveness = match (&self.folder_not_checked, &found) {
-            (Some(why), _) => Liveness::NotChecked(why.clone()),
-            (None, BeatRead::None) => Liveness::NotChecked("no beat file beside the records file".to_string()),
-            (None, BeatRead::Found(_)) => Liveness::Beats,
-            (None, BeatRead::NotOurs) => self.liveness.clone().unwrap_or(Liveness::NotChecked(
-                "the beat file beside the records file is not one TensorQuill writes".to_string(),
-            )),
+            .unwrap_or_default();
+        let not_checked = match (&self.folder_not_checked, &bytes) {
+            (Some(why), _) => Some(why.clone()),
+            (None, None) => Some("no beat file beside the records file".to_string()),
+            (None, Some(_)) => None,
         };
-        if self.liveness.as_ref() != Some(&liveness) {
-            self.sink.liveness(&self.key, &liveness);
-            self.progress.rank(&self.key, &self.file_name, |rank| {
-                rank.liveness = match &liveness {
-                    Liveness::Beats => None,
-                    Liveness::NotChecked(why) => Some(why.clone()),
-                }
-            });
-            self.liveness = Some(liveness.clone());
+        if self.liveness.as_ref() != Some(&not_checked) {
+            self.sink.liveness(&self.key, not_checked.as_deref());
+            self.progress
+                .rank(&self.key, &self.file_name, |rank| rank.liveness = not_checked.clone());
+            self.liveness = Some(not_checked.clone());
         }
-        if liveness != Liveness::Beats {
+        let (None, Some(bytes)) = (not_checked, bytes) else {
             return;
-        }
-        let BeatRead::Found(beat) = found else { return };
-        if self.beats.look(Some(&beat)) {
-            let body = beat.heartbeat(&self.key.run_id, self.key.rank);
-            if let Err(error) = self.sink.beat(&self.key, &body).await {
-                self.say("beat", format!("a beat could not be handed on ({error})"));
-            }
+        };
+        if let Err(error) = self.sink.beat(&self.key, &bytes).await {
+            self.say("beat", format!("a beat could not be handed on ({error})"));
         }
     }
 
-    /// Follows the file until `stop` is set, and gives back the stream still open (see [`Self::into_stream`]).
-    pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> Option<S::Stream> {
+    /// Follows the file until `stop` is set, and gives back the rows still open (see [`Self::into_stream`]).
+    pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> Option<S::Rows> {
         let mut backoff = self.config.poll;
         loop {
             if *stop.borrow() {
@@ -719,11 +723,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             tokio::select! {
                 _ = stop.changed() => {}
                 _ = tokio::time::sleep(wait) => {}
-                ack = next_ack(&mut self.stream) => match ack {
-                    Some(Ok(ack)) => self.take_ack(ack).await,
-                    Some(Err(error)) => self.stream_failed(&error),
-                    None => self.stream_failed("it ended"),
-                },
             }
         }
         self.stream

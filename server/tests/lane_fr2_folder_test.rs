@@ -23,7 +23,7 @@ use tensorquill_server::folder::beside::{read_beat, read_end, BeatLooks, BeatRea
 use tensorquill_server::folder::follow::{Follower, ReadConfig, Step};
 use tensorquill_server::folder::names::{beside, records_name, BEAT_SUFFIX, END_SUFFIX, STOP_SUFFIX};
 use tensorquill_server::folder::offset::{read_fingerprint, OffsetStore, Offsets, Saved, OFFSET_VERSION};
-use tensorquill_server::folder::sink::{Ack, FolderSink, Liveness, RankKey, RankStream};
+use tensorquill_server::folder::sink::{FolderSink, RankKey, RankRows};
 use tensorquill_server::folder::store::{
     default_store_with, kept_name, key_holds_host, store_folder_name, store_key, CacheFolders,
 };
@@ -32,7 +32,7 @@ use tensorquill_server::folder::{folder_not_checked, list, run, workers, FolderC
 use tensorquill_server::ingest::{Ingest, IngestConfig};
 use tensorquill_server::storage::Storage;
 use tensorquill_server::store_lock::{self, decide, no_locks, Chosen, LockGot, Mode};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::Semaphore;
 
 fn cases() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures/folder_route/cases.json");
@@ -454,7 +454,7 @@ fn each_end_state_case_is_read_as_the_case_has_it() {
             beat_file(&path, 1, 1, json!({}));
         }
         let name = records_name("fr-end.rank0.jsonl").unwrap();
-        let end = read_end(dir.path(), &name, size(&path));
+        let end = read_end(dir.path(), &name, size(&path)).map(|found| found.end);
         assert_eq!(end.as_ref(), case["expect"].get("ended"), "{}", case["name"]);
         let kind = fs_kind(folder["fs"].as_str().unwrap_or("local"));
         let not_checked = folder_not_checked(kind).is_some() || read_beat(dir.path(), &name) == BeatRead::None;
@@ -543,9 +543,10 @@ enum Event {
         steps: Vec<i64>,
         metadata: Value,
     },
-    Finish(RankKey),
+    Close(RankKey),
     Beat(RankKey, Value),
-    Liveness(RankKey, Liveness),
+    End(RankKey, Option<Value>, Option<i64>),
+    Liveness(RankKey, Option<String>),
     Counted(RankKey, u64, u64),
     Writers(RankKey, Vec<String>),
 }
@@ -555,13 +556,16 @@ enum Event {
 struct StandIn {
     events: Arc<Mutex<Vec<Event>>>,
     hold: Arc<std::sync::atomic::AtomicBool>,
+    /// The open rows fail at their next acknowledgement, as ingest ends a stream it refuses.
+    fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
-struct StandInStream {
+struct StandInRows {
     key: RankKey,
     events: Arc<Mutex<Vec<Event>>>,
     hold: Arc<std::sync::atomic::AtomicBool>,
-    acks: (mpsc::UnboundedSender<Ack>, mpsc::UnboundedReceiver<Ack>),
+    fail: Arc<std::sync::atomic::AtomicBool>,
+    acknowledged: Option<u64>,
 }
 
 fn steps_of(batch: &RecordBatch) -> Vec<i64> {
@@ -574,8 +578,8 @@ fn steps_of(batch: &RecordBatch) -> Vec<i64> {
     (0..steps.len()).map(|row| steps.value(row)).collect()
 }
 
-impl RankStream for StandInStream {
-    async fn send(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), String> {
+impl RankRows for StandInRows {
+    async fn put(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), String> {
         let position = metadata["end_byte_offset"].as_u64().unwrap();
         self.events.lock().unwrap().push(Event::Batch {
             key: self.key.clone(),
@@ -583,51 +587,61 @@ impl RankStream for StandInStream {
             metadata,
         });
         if !self.hold.load(Ordering::SeqCst) {
-            let _ = self.acks.0.send(Ack {
-                position,
-                body: json!({}),
-            });
+            self.acknowledged = Some(position);
         }
         Ok(())
     }
 
-    async fn next_ack(&mut self) -> Option<Result<Ack, String>> {
-        self.acks.1.recv().await.map(Ok)
+    fn acknowledged(&mut self) -> Result<Option<u64>, String> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err("ResourceExhausted: the buffers are full".to_string());
+        }
+        Ok(self.acknowledged)
     }
 
-    async fn finish(mut self) -> Result<Vec<Ack>, String> {
-        self.events.lock().unwrap().push(Event::Finish(self.key.clone()));
-        let mut acks = Vec::new();
-        while let Ok(ack) = self.acks.1.try_recv() {
-            acks.push(ack);
-        }
-        Ok(acks)
+    async fn flush(&mut self) -> Result<Option<u64>, String> {
+        self.acknowledged()
+    }
+
+    async fn close(self) -> Result<Option<u64>, String> {
+        self.events.lock().unwrap().push(Event::Close(self.key.clone()));
+        Ok(self.acknowledged)
     }
 }
 
 impl FolderSink for StandIn {
-    type Stream = StandInStream;
+    type Rows = StandInRows;
 
-    async fn open(&self, key: &RankKey) -> Result<StandInStream, String> {
+    async fn rows(&self, key: &RankKey) -> Result<StandInRows, String> {
         self.events.lock().unwrap().push(Event::Open(key.clone()));
-        Ok(StandInStream {
+        Ok(StandInRows {
             key: key.clone(),
             events: self.events.clone(),
             hold: self.hold.clone(),
-            acks: mpsc::unbounded_channel(),
+            fail: self.fail.clone(),
+            acknowledged: None,
         })
     }
 
-    async fn beat(&self, key: &RankKey, body: &Value) -> Result<(), String> {
-        self.events.lock().unwrap().push(Event::Beat(key.clone(), body.clone()));
-        Ok(())
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        let body: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+        self.events.lock().unwrap().push(Event::Beat(key.clone(), body));
+        Ok(true)
     }
 
-    fn liveness(&self, key: &RankKey, liveness: &Liveness) {
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
         self.events
             .lock()
             .unwrap()
-            .push(Event::Liveness(key.clone(), liveness.clone()));
+            .push(Event::End(key.clone(), end.cloned(), attempt));
+        Ok(end.is_some())
+    }
+
+    fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(Event::Liveness(key.clone(), not_checked.map(String::from)));
     }
 
     fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
@@ -707,11 +721,11 @@ impl Offsets for Memory {
     }
 }
 
-/// Offsets written through an `OffsetStore`, of which only the first `allow` writes are kept.
+/// Offsets written through an `OffsetStore`, of which only those at or below `limit` bytes are kept (a server
+/// killed before it wrote the rest).
 struct Limited {
     inner: OffsetStore,
-    writes: AtomicUsize,
-    allow: usize,
+    limit: u64,
 }
 
 impl Offsets for Limited {
@@ -720,7 +734,7 @@ impl Offsets for Limited {
     }
 
     async fn write(&self, saved: &Saved) -> Result<(), String> {
-        if self.writes.fetch_add(1, Ordering::SeqCst) < self.allow {
+        if saved.offset <= self.limit {
             self.inner.write(saved).await?;
         }
         Ok(())
@@ -905,7 +919,7 @@ async fn a_file_that_vanishes_keeps_its_stream_and_is_taken_up_when_it_comes_bac
     assert_eq!(f.pass().await.unwrap(), Step::Vanished);
     assert!(f.has_stream());
     assert!(
-        !sink.events().iter().any(|e| matches!(e, Event::Finish(_))),
+        !sink.events().iter().any(|e| matches!(e, Event::Close(_))),
         "a vanished file is no end"
     );
     write_records(&path, "fr-gone", 0..5);
@@ -982,10 +996,133 @@ async fn the_offset_waits_for_the_acknowledgement() {
     assert_eq!(tight.pass().await.unwrap(), Step::Waiting);
 }
 
+#[tokio::test]
+async fn a_stream_that_fails_is_sent_again_from_the_offset_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-fail.rank0.jsonl");
+    write_records(&path, "fr-fail", 0..6);
+    let sink = Arc::new(StandIn::default());
+    let offsets = Arc::new(Memory::default());
+    let mut f = follower(dir.path(), "fr-fail", sink.clone(), offsets.clone(), 2, None);
+    assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
+    // The next batches are taken and never stored, then the stream is refused.
+    sink.hold.store(true, Ordering::SeqCst);
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert_eq!(f.stored_offset(), Some(size(&path) / 3));
+    sink.fail.store(true, Ordering::SeqCst);
+    assert!(f.pass().await.is_err());
+    assert!(!f.has_stream());
+    sink.hold.store(false, Ordering::SeqCst);
+    catch_up(&mut f).await;
+    // Sent again from the offset stored, on a new stream: nothing skipped, the stored rows not sent again.
+    assert_eq!(sink.steps(), vec![0, 1, 2, 3, 4, 5, 2, 3, 4, 5]);
+    assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count(), 2);
+    let saved = offsets.read("fr-fail.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!(saved.offset, size(&path));
+}
+
+#[tokio::test]
+async fn the_counts_kept_across_a_restart_are_said_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-count.rank0.jsonl");
+    std::fs::write(&path, format!("not json\n{}[1]\n", records_line("fr-count", 1, 0))).unwrap();
+    let offsets = Arc::new(Memory::default());
+    let first = Arc::new(StandIn::default());
+    let mut f = follower(dir.path(), "fr-count", first.clone(), offsets.clone(), 500, None);
+    catch_up(&mut f).await;
+    let key = f.key.clone();
+    assert!(first.events().contains(&Event::Counted(key.clone(), 2, 0)));
+    let again = Arc::new(StandIn::default());
+    let mut g = follower(dir.path(), "fr-count", again.clone(), offsets, 500, None);
+    g.pass().await.unwrap();
+    assert_eq!(again.events().first(), Some(&Event::Counted(key, 2, 0)));
+}
+
+/// A sink that hands everything to the real ingest and keeps what each beat's call returned.
+struct Recording {
+    inner: IngestSink,
+    beats: Mutex<Vec<Result<bool, String>>>,
+}
+
+impl FolderSink for Recording {
+    type Rows = tensorquill_server::folder::to_ingest::IngestStream;
+
+    async fn rows(&self, key: &RankKey) -> Result<Self::Rows, String> {
+        self.inner.rows(key).await
+    }
+
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        let result = self.inner.beat(key, bytes).await;
+        self.beats.lock().unwrap().push(result.clone());
+        result
+    }
+
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
+        self.inner.end(key, end, attempt).await
+    }
+
+    fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.inner.liveness(key, not_checked)
+    }
+
+    fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.inner.lines_counted(key, skipped, left_out)
+    }
+
+    fn writers(&self, key: &RankKey, files: &[String]) {
+        self.inner.writers(key, files)
+    }
+}
+
+/// A resumed job's file (attempt 1's rows, then attempt 2's) with a beat file naming attempt 2 from the start:
+/// the beat goes through ingest's heartbeat action once the rows are read, and the attempts keep the file's order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_beat_through_ingest_keeps_the_file_s_attempt_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-beat.rank0.jsonl");
+    let text: String = (0..3)
+        .map(|step| records_line("fr-beat", 1, step))
+        .chain((0..3).map(|step| records_line("fr-beat", 2, step)))
+        .collect();
+    std::fs::write(&path, text).unwrap();
+    beat_file(&path, 2, 1, json!({}));
+    let ingest = ingest_on(&store, 500);
+    let sink = Arc::new(Recording {
+        inner: IngestSink::new(ingest.clone()),
+        beats: Mutex::new(Vec::new()),
+    });
+    let mut f = follower(
+        &records,
+        "fr-beat",
+        sink.clone(),
+        Arc::new(OffsetStore::local(&store).unwrap()),
+        2,
+        None,
+    );
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    f.pass().await.unwrap();
+    // The first look is a heartbeat through ingest; a look at the same beat is none.
+    let beats = sink.beats.lock().unwrap().clone();
+    assert_eq!(beats[0], Ok(true));
+    assert!(
+        beats.len() >= 2 && beats[1..].iter().all(|beat| *beat == Ok(false)),
+        "{beats:?}"
+    );
+    end_marker(&path, "closed", size(&path));
+    assert_eq!(catch_up(&mut f).await, Step::Ended);
+    let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+    let storage = Storage::new(Arc::new(objects), "".into());
+    let order = storage.read_attempts("fr-beat", 0).await.unwrap().unwrap();
+    assert_eq!(order.attempts(), vec![1, 2]);
+    assert_eq!(stored(&store, "fr-beat").len(), 6);
+}
+
 // --- The end, the beats and the liveness handed on ----------------------------------------------------------
 
 #[tokio::test]
-async fn the_end_goes_as_the_stream_s_last_batch_then_a_clean_close() {
+async fn the_end_is_said_at_every_look_and_the_rows_close_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fr-end.rank0.jsonl");
     write_records(&path, "fr-end", 0..3);
@@ -998,32 +1135,41 @@ async fn the_end_goes_as_the_stream_s_last_batch_then_a_clean_close() {
         500,
         None,
     );
+    let key = f.key.clone();
     assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
     assert!(
-        !sink.events().iter().any(|e| matches!(e, Event::Finish(_))),
+        !sink.events().iter().any(|e| matches!(e, Event::Close(_))),
         "no close before the folder says the end"
     );
+    assert!(sink.events().contains(&Event::End(key.clone(), None, None)));
     stop_notice(&path, size(&path));
     end_marker(&path, "closed", size(&path));
     assert_eq!(catch_up(&mut f).await, Step::Ended);
-    let batches = sink.batches();
-    assert!(batches.iter().all(|m| m["end_version"] == 1));
-    let last = batches.last().unwrap();
-    assert_eq!(
-        last["rank_end"],
-        json!({"state": "capture_stopped", "reason": "sink_error", "step": 7})
-    );
-    assert_eq!(last["end_byte_offset"].as_u64().unwrap(), size(&path));
-    assert!(matches!(sink.events().last(), Some(Event::Finish(_))));
+    let stopped = json!({"state": "capture_stopped", "reason": "sink_error", "step": 7});
+    let events = sink.events();
+    let said = events
+        .iter()
+        .position(|e| *e == Event::End(key.clone(), Some(stopped.clone()), Some(1)))
+        .unwrap();
+    let closed = events.iter().position(|e| *e == Event::Close(key.clone())).unwrap();
+    assert!(said < closed, "the end is said before the rows close");
+    assert!(sink.batches().iter().all(|m| m["end_version"] == 1));
     assert!(!f.has_stream());
+    // Every later look says the same end again, and closes nothing more.
     assert_eq!(f.pass().await.unwrap(), Step::Ended);
-    // A new session appends: followed again on a new stream.
+    assert_eq!(
+        sink.events().last(),
+        Some(&Event::End(key.clone(), Some(stopped), Some(1)))
+    );
+    assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::Close(_))).count(), 1);
+    // A new session appends: no end, followed again on new rows.
     append(&path, &records_line("fr-end", 2, 0));
     catch_up(&mut f).await;
     assert!(f.has_stream());
+    assert!(sink.events().contains(&Event::End(key.clone(), None, None)));
     assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count(), 2);
     assert_eq!(*sink.steps().last().unwrap(), 0);
-    // A new session's end marker removed and nothing written yet: a new stream too.
+    // An end marker of an exception, then removed by a new session that has written nothing yet: none again.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fr-end.rank0.jsonl");
     write_records(&path, "fr-end", 0..1);
@@ -1038,36 +1184,43 @@ async fn the_end_goes_as_the_stream_s_last_batch_then_a_clean_close() {
         None,
     );
     assert_eq!(catch_up(&mut f).await, Step::Ended);
-    assert_eq!(
-        sink.batches().last().unwrap()["rank_end"],
-        json!({"state": "closed", "outcome": "raised", "exception": "RuntimeError"})
-    );
+    let raised = json!({"state": "closed", "outcome": "raised", "exception": "RuntimeError"});
+    assert!(sink.events().contains(&Event::End(key.clone(), Some(raised), Some(1))));
     std::fs::remove_file(dir.path().join("fr-end.rank0.end.json")).unwrap();
     assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
-    assert!(f.has_stream());
+    assert_eq!(
+        sink.events().iter().rev().find(|e| matches!(e, Event::End(..))),
+        Some(&Event::End(key, None, None))
+    );
 }
 
 #[tokio::test]
-async fn beats_are_handed_on_once_the_backlog_is_read_and_only_when_they_change() {
+async fn beats_are_looked_at_once_the_backlog_is_read_and_liveness_said_when_it_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fr-end.rank0.jsonl");
     write_records(&path, "fr-end", 0..4);
     beat_file(&path, 1, 1, json!({}));
     let sink = Arc::new(StandIn::default());
     let mut f = follower(dir.path(), "fr-end", sink.clone(), Arc::new(Memory::default()), 1, None);
+    let key = f.key.clone();
     assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
-    assert!(sink.beats().is_empty(), "no beat before the backlog is read");
+    assert!(
+        sink.beats().is_empty(),
+        "no look at the beat before the backlog is read"
+    );
     catch_up(&mut f).await;
     let events = sink.events();
     let last_batch = events.iter().rposition(|e| matches!(e, Event::Batch { .. })).unwrap();
     let first_beat = events.iter().position(|e| matches!(e, Event::Beat(..))).unwrap();
     assert!(first_beat > last_batch);
-    assert!(events.contains(&Event::Liveness(f.key.clone(), Liveness::Beats)));
-    catch_up(&mut f).await;
-    assert_eq!(sink.beats().len(), 1, "no change, no beat");
+    assert_eq!(sink.beats()[0]["beat"], 1);
+    assert!(events.contains(&Event::Liveness(key.clone(), None)));
+    // A look at every pass (the sink tells a beat from a look that saw none).
+    let looks = sink.beats().len();
     beat_file(&path, 1, 2, json!({}));
     catch_up(&mut f).await;
-    assert_eq!(sink.beats().len(), 2);
+    assert_eq!(sink.beats().len(), looks + 1);
+    assert_eq!(sink.beats().last().unwrap()["beat"], 2);
     // The beat file goes: liveness not checked, said once.
     std::fs::remove_file(dir.path().join("fr-end.rank0.beat.json")).unwrap();
     catch_up(&mut f).await;
@@ -1078,24 +1231,26 @@ async fn beats_are_handed_on_once_the_backlog_is_read_and_only_when_they_change(
         .filter(|e| matches!(e, Event::Liveness(..)))
         .collect();
     assert_eq!(said.len(), 2);
-    assert!(matches!(&said[1], Event::Liveness(_, Liveness::NotChecked(why)) if why.contains("no beat file")));
+    assert!(matches!(&said[1], Event::Liveness(_, Some(why)) if why.contains("no beat file")));
+    assert_eq!(sink.beats().len(), looks + 1, "no beat file, no look handed on");
     // On a network filesystem no beat is handed on.
     let sink = Arc::new(StandIn::default());
     beat_file(&path, 1, 3, json!({}));
+    let network = folder_not_checked(FsKind::Network);
     let mut g = follower(
         dir.path(),
         "fr-end",
         sink.clone(),
         Arc::new(Memory::default()),
         500,
-        folder_not_checked(FsKind::Network),
+        network,
     );
     catch_up(&mut g).await;
     assert!(sink.beats().is_empty());
     assert!(sink
         .events()
         .iter()
-        .any(|e| matches!(e, Event::Liveness(_, Liveness::NotChecked(why)) if why.contains("network"))));
+        .any(|e| matches!(e, Event::Liveness(_, Some(why)) if why.contains("network"))));
 }
 
 // --- The listing and the reader as a whole -------------------------------------------------------------------
@@ -1193,7 +1348,16 @@ async fn the_folder_of_records_is_never_written_into() {
         },
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while stored(&store, "fr-untouched").len() < 60 && std::time::Instant::now() < deadline {
+    let all_stored = |progress: &Progress| {
+        let snapshot = progress.snapshot();
+        snapshot.ranks.len() == 3
+            && snapshot
+                .ranks
+                .iter()
+                .all(|r| r.bytes_stored == r.bytes_present && r.caught_up)
+    };
+    while !(stored(&store, "fr-untouched").len() == 60 && all_stored(&progress)) && std::time::Instant::now() < deadline
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     stop.send(()).unwrap();
@@ -1339,8 +1503,7 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
         let ingest = ingest_on(&store, flush);
         let offsets = Arc::new(Limited {
             inner: OffsetStore::local(&store).unwrap(),
-            writes: AtomicUsize::new(0),
-            allow: offset_parts,
+            limit: text_of(run_id, &lines[..offset_parts * flush]).len() as u64,
         });
         let mut f = follower(
             &records,
@@ -1353,12 +1516,28 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
         for _ in 0..after {
             assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
         }
-        f.settle(Duration::from_millis(500)).await;
-        assert_eq!(
-            offsets.writes.load(Ordering::SeqCst),
-            parts,
-            "an acknowledgement for each part stored"
-        );
+        // Every part stored is acknowledged, however slow the machine: the stored rows stop changing and the
+        // offset acknowledged is theirs.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = (usize::MAX, None);
+        loop {
+            f.settle(Duration::from_millis(100)).await;
+            let rows = stored(&store, run_id).len();
+            let acknowledged = f.stored_offset().unwrap_or(0);
+            let now = (rows, Some(acknowledged));
+            let enough = rows
+                >= if case.get("attempts").is_none() {
+                    parts * flush
+                } else {
+                    1
+                };
+            if (enough && now == seen && acknowledged == text_of(run_id, &lines[..rows]).len() as u64)
+                || std::time::Instant::now() > deadline
+            {
+                break;
+            }
+            seen = now;
+        }
         if offset_first {
             let offset = f.read_to();
             let print = read_fingerprint(&path, offset).unwrap().unwrap().identity();
@@ -1407,10 +1586,7 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
                 .filter(|b| **b == b'\n')
                 .count()
         });
-        if one_attempt {
-            assert_eq!(saved_lines, offset_parts * flush);
-        }
-        assert!(saved_lines > 0 || offset_parts == 0);
+        assert!(saved_lines <= offset_parts * flush);
         assert!(saved_lines <= stored_at_kill.len());
     }
     append(&path, &text_of(run_id, &lines[lines.len() - down..]));

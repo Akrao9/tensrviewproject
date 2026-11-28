@@ -20,8 +20,9 @@
 //!   cannot be read, no rank's beat is judged (D6, Q10 a): each rank is said `not_checked` with the reason. On a
 //!   local one a rank with no beat file is said so too, and a beat file's changes are handed on as heartbeats.
 //!
-//! [`run`] runs the reader until a stop and gives back the streams still open; `main.rs` keeps them until
-//! ingest has stopped, so that a stop of the server is never read as the ranks' clean end.
+//! [`run`] runs the reader until a stop and gives back the rows still open; `main.rs` keeps them until ingest
+//! has stopped, so that a stop of the server is never read as the ranks' clean end (over today's ingest, rows
+//! are a `DoPut` stream, whose input ending is a clean end).
 
 pub mod beside;
 pub mod follow;
@@ -263,6 +264,15 @@ pub fn list(folder: &Path) -> std::io::Result<Listing> {
     Ok(listing)
 }
 
+/// [`list`] on a blocking thread: a listing of a network filesystem that hangs holds that thread, never the
+/// async threads the read API shares.
+async fn list_off_the_runtime(folder: &Path) -> std::io::Result<Listing> {
+    let folder = folder.to_path_buf();
+    tokio::task::spawn_blocking(move || list(&folder))
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())))
+}
+
 /// Why no rank of a folder on this filesystem has its liveness judged, when none does (D6, Q10 a).
 pub fn folder_not_checked(kind: FsKind) -> Option<String> {
     match kind {
@@ -275,9 +285,9 @@ pub fn folder_not_checked(kind: FsKind) -> Option<String> {
     }
 }
 
-/// What the reader gives back at its stop: the streams still open, to be dropped once ingest has stopped.
+/// What the reader gives back at its stop: the rows still open, to be dropped once ingest has stopped.
 pub struct Stopped<S: FolderSink> {
-    pub streams: Vec<S::Stream>,
+    pub rows: Vec<S::Rows>,
 }
 
 /// Runs the folder reader until `stop` resolves: lists the folder, follows each rank's file, hands rows, ends
@@ -291,8 +301,18 @@ pub async fn run<S: FolderSink, O: Offsets>(
     stop: impl Future<Output = ()>,
 ) -> Result<Stopped<S>, String> {
     let folder = config.records.clone();
-    let first = list(&folder).map_err(|error| format!("--records {}: {error}", folder.display()))?;
-    let kind = config.filesystem.unwrap_or_else(|| filesystem_kind(&folder).0);
+    let first = list_off_the_runtime(&folder)
+        .await
+        .map_err(|error| format!("--records {}: {error}", folder.display()))?;
+    let kind = match config.filesystem {
+        Some(kind) => kind,
+        None => {
+            let at = folder.clone();
+            tokio::task::spawn_blocking(move || filesystem_kind(&at).0)
+                .await
+                .unwrap_or(FsKind::Unknown)
+        }
+    };
     let not_checked = folder_not_checked(kind);
     let permits = Arc::new(Semaphore::new(workers(
         config.cores.unwrap_or_else(cores_available),
@@ -303,7 +323,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
     let mut followed: BTreeSet<RankKey> = BTreeSet::new();
     let mut writers: BTreeMap<RankKey, Vec<String>> = BTreeMap::new();
     let mut said_listing = false;
-    let mut take = |listing: Listing, tasks: &mut tokio::task::JoinSet<Option<S::Stream>>| {
+    let mut take = |listing: Listing, tasks: &mut tokio::task::JoinSet<Option<S::Rows>>| {
         for listed in &listing.listed {
             progress.listed(&listed.file, listed.reason.clone());
         }
@@ -343,7 +363,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
             _ = &mut stop => break,
             _ = tokio::time::sleep(config.list_interval) => {}
         }
-        match list(&folder) {
+        match list_off_the_runtime(&folder).await {
             Ok(listing) => {
                 said_listing = false;
                 take(listing, &mut tasks);
@@ -359,11 +379,11 @@ pub async fn run<S: FolderSink, O: Offsets>(
         }
     }
     let _ = stopping.send(true);
-    let mut streams = Vec::new();
+    let mut rows = Vec::new();
     while let Some(done) = tasks.join_next().await {
         if let Ok(Some(stream)) = done {
-            streams.push(stream);
+            rows.push(stream);
         }
     }
-    Ok(Stopped { streams })
+    Ok(Stopped { rows })
 }

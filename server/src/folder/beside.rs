@@ -65,17 +65,29 @@ fn word(value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// An end the folder says: the object the stream's end batch carries as `rank_end`, and the attempt the marker
+/// or the notice names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderEnd {
+    pub end: Value,
+    pub attempt: Option<i64>,
+}
+
 /// The end the folder says for the records file `name` in `folder`, whose size is `size` now; none when it
 /// says none (see the module).
-pub fn read_end(folder: &Path, name: &RecordsName, size: u64) -> Option<Value> {
+pub fn read_end(folder: &Path, name: &RecordsName, size: u64) -> Option<FolderEnd> {
     if let Some(notice) = read_object(&folder.join(beside(name, STOP_SUFFIX))) {
         if notice.get("marker").and_then(Value::as_str) == Some(STOP_MARKER) && records_bytes(&notice) == Some(size) {
             let step = whole(&notice, "step").filter(|step| *step >= 0);
-            return Some(json!({
+            let end = json!({
                 "state": "capture_stopped",
                 "reason": word(notice.get("reason")).unwrap_or_else(|| "unknown".to_string()),
                 "step": step,
-            }));
+            });
+            return Some(FolderEnd {
+                end,
+                attempt: whole(&notice, "attempt"),
+            });
         }
     }
     let marker = read_object(&folder.join(beside(name, END_SUFFIX)))?;
@@ -87,7 +99,10 @@ pub fn read_end(folder: &Path, name: &RecordsName, size: u64) -> Option<Value> {
     if let Some(exception) = word(marker.get("exception")) {
         end["exception"] = Value::String(exception);
     }
-    Some(end)
+    Some(FolderEnd {
+        end,
+        attempt: whole(&marker, "attempt"),
+    })
 }
 
 /// One reading of a beat file, of ours (its `marker` and a whole `beat`).
@@ -117,13 +132,28 @@ impl BeatRead {
     }
 }
 
+/// The beat file's bytes beside `name`; none when there is no such file. A file too large to be one, or one that
+/// cannot be read, gives no bytes (as a beat file that says nothing).
+pub fn read_beat_bytes(folder: &Path, name: &RecordsName) -> Option<Vec<u8>> {
+    let path = folder.join(beside(name, BEAT_SUFFIX));
+    let size = std::fs::metadata(&path).ok()?.len();
+    if size > MAX_BESIDE_BYTES {
+        return Some(Vec::new());
+    }
+    Some(std::fs::read(&path).unwrap_or_default())
+}
+
 /// The beat file beside `name` (see [`BeatRead`]).
 pub fn read_beat(folder: &Path, name: &RecordsName) -> BeatRead {
-    let path = folder.join(beside(name, BEAT_SUFFIX));
-    if !path.exists() {
-        return BeatRead::None;
+    match read_beat_bytes(folder, name) {
+        None => BeatRead::None,
+        Some(bytes) => parse_beat(&bytes),
     }
-    let Some(document) = read_object(&path) else {
+}
+
+/// A beat file's bytes, read (see [`BeatRead`]: never [`BeatRead::None`]).
+pub fn parse_beat(bytes: &[u8]) -> BeatRead {
+    let Ok(Value::Object(document)) = serde_json::from_slice::<Value>(bytes) else {
         return BeatRead::NotOurs;
     };
     let beat = whole(&document, "beat");
