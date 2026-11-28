@@ -3,6 +3,7 @@
 //! through `object_store`.
 
 pub mod catalog;
+pub mod convert;
 pub mod decode_guard;
 pub mod detect;
 pub mod ingest;
