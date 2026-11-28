@@ -815,12 +815,10 @@ def _as_values(row):
     return out
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_FOLDER)
 def test_the_server_reads_a_folder_with_records():
     _has_records_flag(_binary())
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_CONVERT)
 def test_the_server_stores_each_conversion_case_from_a_folder(tmp_path):
     pytest.importorskip("pyarrow")
     binary = _binary()
@@ -840,7 +838,6 @@ def test_the_server_stores_each_conversion_case_from_a_folder(tmp_path):
         server.stop()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_FOLDER)
 def test_the_folder_of_records_is_never_written_into(tmp_path):
     pytest.importorskip("pyarrow")
     binary = _binary()
@@ -857,7 +854,6 @@ def test_the_folder_of_records_is_never_written_into(tmp_path):
     assert _listing(records) == before
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_FOLDER)
 def test_a_server_restarted_during_a_run_stores_each_step_once(tmp_path):
     """The step's exit check (section 10, F4), and F5's time printed, not judged."""
     pytest.importorskip("pyarrow")

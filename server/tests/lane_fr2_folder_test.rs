@@ -211,6 +211,15 @@ fn a_folder_by_two_paths_is_one_default_store_and_two_folders_are_two() {
         ..folders.clone()
     };
     assert_eq!(xdg.stores_folder().unwrap(), dir.path().join("xdg/tensorquill/stores"));
+    // An XDG_CACHE_HOME given is taken on macOS too.
+    let mac_xdg = CacheFolders {
+        macos: true,
+        ..xdg.clone()
+    };
+    assert_eq!(
+        mac_xdg.stores_folder().unwrap(),
+        dir.path().join("xdg/tensorquill/stores")
+    );
 }
 
 #[test]
@@ -2523,4 +2532,156 @@ fn hand_check_real_sessions_finished_and_killed() {
         );
         assert!(lost_after < Duration::from_secs(5 + 30 + 5), "{lost_after:?}");
     });
+}
+
+// --- The --records seam, through the binary ------------------------------------------------------------------
+
+/// The server binary in a child, with a state and a cache folder of its own (so no default store or catalog lands
+/// in the user's folders), its standard error kept.
+struct ServerProcess {
+    child: std::process::Child,
+    said: Arc<Mutex<Vec<String>>>,
+}
+
+fn server_process(args: &[&str], homes: &Path) -> ServerProcess {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .args(args)
+        .env("XDG_STATE_HOME", homes.join("state"))
+        .env("XDG_CACHE_HOME", homes.join("cache"))
+        // The test's folders are under the system's temporary folder, where a default store is never made
+        // (section 3.2): the child is given another temporary folder, so its cache folder is not under it.
+        .env("TMPDIR", homes.join("tmp"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let lines = said.clone();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            lines.lock().unwrap().push(line);
+        }
+    });
+    ServerProcess { child, said }
+}
+
+impl ServerProcess {
+    fn said(&self) -> String {
+        self.said.lock().unwrap().join("\n")
+    }
+
+    fn wait_said(&self, what: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !self.said().contains(what) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never said {what:?}: {}",
+                self.said()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.said()
+    }
+
+    /// SIGTERM, and the exit's code.
+    fn stop(mut self) -> (Option<i32>, String) {
+        // SAFETY: a signal sent to the child this test started.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let status = self.child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        (status.code(), self.said())
+    }
+}
+
+fn user_caches() -> Vec<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    [home.join("Library/Caches/tensorquill"), home.join(".cache/tensorquill")]
+        .iter()
+        .map(|folder| format!("{:?}", std::fs::read_dir(folder).map(|entries| entries.count()).ok()))
+        .collect()
+}
+
+/// --records with no --store: the default store in the cache folder the server is given, its start line, its
+/// source.json, the folder's steps stored; a second server of the same folder is read-only; the user's own cache
+/// folders are the same before and after.
+#[test]
+fn seam_records_with_the_default_store_and_a_second_server_read_only() {
+    let before = user_caches();
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("exp1");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-seam.rank0.jsonl");
+    write_records(&path, "fr-seam", 0..20);
+    end_marker(&path, "closed", size(&path));
+    let args = [
+        "--records",
+        records.to_str().unwrap(),
+        "--flush-seconds",
+        "0.2",
+        "--watchdog-seconds",
+        "0.5",
+    ];
+    let first = server_process(&args, dir.path());
+    let said = first.wait_said("tensorquill-server: records ");
+    let stores = dir.path().join("cache/tensorquill/stores");
+    let folder = std::fs::read_dir(&stores)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .canonicalize()
+        .unwrap();
+    let real = records.canonicalize().unwrap();
+    assert!(
+        said.contains(&format!("records {}, store {}", real.display(), folder.display())),
+        "{said}"
+    );
+    assert!(folder.file_name().unwrap().to_str().unwrap().starts_with("exp1-"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while stored(&folder, "fr-seam").len() < 20 {
+        assert!(std::time::Instant::now() < deadline, "not stored: {}", first.said());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(folder.join("source.json").is_file());
+    assert!(folder.join("folder/fr-seam.rank0.jsonl.json").is_file());
+    let second = server_process(&args, dir.path());
+    second.wait_said("read-only");
+    let (code, said) = second.stop();
+    assert_eq!(code, Some(0), "{said}");
+    let (code, said) = first.stop();
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(stored(&folder, "fr-seam").len(), 20);
+    assert_eq!(user_caches(), before, "the user's cache folders changed");
+}
+
+/// The seam's refusals at start: --records with --listen, a --store inside the records folder, a records folder
+/// that is not there. Each stops with a line that says why, before anything is written.
+#[test]
+fn seam_refusals_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let r = records.to_str().unwrap();
+    let inside = records.join("store");
+    let none = dir.path().join("none");
+    for (args, says) in [
+        (vec!["--records", r, "--listen", "127.0.0.1:0"], "--listen"),
+        (vec!["--records", r, "--store", inside.to_str().unwrap()], "inside"),
+        (vec!["--records", none.to_str().unwrap()], "--records"),
+    ] {
+        let mut process = server_process(&args, dir.path());
+        let status = process.child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(status.code(), Some(1), "{args:?}: {}", process.said());
+        assert!(process.said().contains(says), "{args:?}: {}", process.said());
+    }
+    assert!(!inside.exists(), "a refused start wrote its store");
+    assert_eq!(
+        std::fs::read_dir(&records).unwrap().count(),
+        0,
+        "the records folder was written into"
+    );
 }

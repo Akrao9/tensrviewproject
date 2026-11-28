@@ -1,9 +1,8 @@
 //! The default derived store (section 3, D3; Q5 a with the owner's addition): where the parts of a records
 //! folder go when no `--store` is given.
 //!
-//! - **The folder:** `<cache>/tensorquill/stores/<name>-<key>`, `<cache>` being `$XDG_CACHE_HOME` (when it is
-//!   set and absolute) or `~/.cache` on Linux and every other platform but macOS, and `~/Library/Caches` on
-//!   macOS. `<name>` is the records folder's own name, so a user can tell the stores apart by eye.
+//! - **The folder:** `<cache>/tensorquill/stores/<name>-<key>`, `<cache>` being `$XDG_CACHE_HOME` when it is
+//!   set and absolute (on every platform, macOS too), else `~/Library/Caches` on macOS and `~/.cache` elsewhere. `<name>` is the records folder's own name, so a user can tell the stores apart by eye.
 //! - **The key:** the first 16 hex digits of the SHA-256 of the records folder's real path (every link
 //!   resolved), followed by a newline and the machine's name when the cache folder is on a network filesystem
 //!   or one whose type could not be read (`catalog::place::filesystem_kind`, the read API contract's reading),
@@ -122,12 +121,11 @@ impl CacheFolders {
 
     /// `<cache>/tensorquill/stores`, or why there is none.
     pub fn stores_folder(&self) -> Result<PathBuf, String> {
-        let cache = if self.macos {
-            self.home.as_ref().map(|home| home.join("Library").join("Caches"))
-        } else {
-            self.xdg_cache
-                .clone()
-                .or_else(|| self.home.as_ref().map(|home| home.join(".cache")))
+        // An absolute XDG_CACHE_HOME is taken on macOS too: the user (or a test) named a cache folder.
+        let cache = match (&self.xdg_cache, self.macos) {
+            (Some(cache), _) => Some(cache.clone()),
+            (None, true) => self.home.as_ref().map(|home| home.join("Library").join("Caches")),
+            (None, false) => self.home.as_ref().map(|home| home.join(".cache")),
         };
         let cache = cache.ok_or("no home folder is named (HOME is not set to an absolute path)")?;
         Ok(cache.join("tensorquill").join("stores"))
