@@ -174,7 +174,7 @@ pub fn records_real_path(records: &Path) -> Result<PathBuf, String> {
 }
 
 /// The default store of `records` as this process finds it: [`default_store_with`] over the environment, the
-/// filesystem's type and the machine's name. The folder is made; nothing is written in it.
+/// filesystem's type and the machine's name. Nothing is made or written: [`make`] makes the folder.
 pub fn default_store(records: &Path) -> Result<DefaultStore, String> {
     default_store_with(
         records,
@@ -195,13 +195,15 @@ pub fn default_store_with(
 ) -> Result<DefaultStore, String> {
     let real = records_real_path(records)?;
     let stores = folders.stores_folder().map_err(|why| no_default_store(&why))?;
-    std::fs::create_dir_all(&stores).map_err(|error| {
-        no_default_store(&format!(
-            "the cache folder {} cannot be made: {error}",
-            stores.display()
-        ))
-    })?;
+    // Nothing is made here: the folder is made by [`make`], once every check of the start is passed. Its real path
+    // is read by its existing part, and its filesystem's type on its nearest existing parent.
     let stores_real = real_path(&stores);
+    if stores_real.starts_with(&real) {
+        return Err(no_default_store(&format!(
+            "the cache folder {} is inside the records folder, which is never written into",
+            stores_real.display()
+        )));
+    }
     for tmp in &folders.tmp {
         let tmp_real = real_path(tmp);
         if stores_real.starts_with(&tmp_real) {
@@ -225,12 +227,6 @@ pub fn default_store_with(
     };
     let key = store_key(&real, host.as_deref());
     let folder = stores_real.join(store_folder_name(&real, &key));
-    std::fs::create_dir_all(&folder).map_err(|error| {
-        no_default_store(&format!(
-            "the store folder {} cannot be made: {error}",
-            folder.display()
-        ))
-    })?;
     Ok(DefaultStore {
         records: real,
         folder,
@@ -238,6 +234,30 @@ pub fn default_store_with(
         cache,
         host,
     })
+}
+
+/// Makes the default store's folder (with its parents), once the start's checks are passed.
+pub fn make(store: &DefaultStore) -> Result<(), String> {
+    std::fs::create_dir_all(&store.folder).map_err(|error| {
+        no_default_store(&format!(
+            "the store folder {} cannot be made: {error}",
+            store.folder.display()
+        ))
+    })
+}
+
+/// Refuses a folder the server would write (`what`: a catalog, a store) at or inside the records folder, both paths
+/// real (every link resolved; a path not made yet by its nearest existing part).
+pub fn not_inside_records(path: &Path, records: &Path, what: &str) -> Result<(), String> {
+    let (inside, records_real) = (real_path(path), real_path(records));
+    if inside.starts_with(&records_real) {
+        return Err(format!(
+            "{what} {} is the records folder or inside it ({}); the folder of records is never written into",
+            path.display(),
+            records_real.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Writes `source.json` in the store's folder, naming the records folder (by a scratch file and a rename). For
