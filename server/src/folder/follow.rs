@@ -40,7 +40,8 @@
 //! same refusal). Such a refusal of several lines is halved to the line(s) at fault: its first half is sent, then the
 //! half that holds the line, each probe's refusal itself typed to count, and a stretch of one line is put alone; the
 //! line is then left out and counted, and its offset stored at once (a batch of no row and a flush), in the same pass.
-//! A bad line in a batch of B lines costs about log2(B) + 2 puts and one flush; k of them at most k times that. Every
+//! A bad line in a batch of B lines costs about log2(B) + 2 puts and one flush (measured: 50 adjacent bad lines in
+//! 5,000, B = 500, 510 puts in all, 10 a line); k of them at most k times that. Every
 //! other refusal, of any code and for any reason (a busy or failed ingest, a refusal not marked, rows that cannot be
 //! opened, an untyped refusal in the middle of a halving, which abandons it), is ingest not taking rows now: nothing
 //! is left out, ever, however long; the rank waits, says "waits: ingest refuses rows (since T, n tries)" in
@@ -414,6 +415,40 @@ fn feed_range(file: &mut std::fs::File, from: u64, to: u64, fingerprint: &mut Fi
     Ok(())
 }
 
+/// The bytes from `from` through the end of its `lines`-th line, or of its last line before `to` when fewer
+/// end there: read a block at a time from 64 KiB, doubling, so that a batch of short lines reads about what it
+/// sends. (Until round 5 the whole window of `batch_bytes`, 16 MiB, was read and split at every pass: for lines of
+/// 138 bytes, 240 times what a batch of 500 lines sends.)
+fn read_lines_from(file: &mut std::fs::File, from: u64, to: u64, lines: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(from))?;
+    let mut data = Vec::new();
+    let (mut block, mut seen, mut last_end) = (64 * 1024usize, 0usize, 0usize);
+    while (data.len() as u64) < to - from {
+        let want = ((to - from) as usize - data.len()).min(block);
+        let start = data.len();
+        data.resize(start + want, 0);
+        let got = read_full(file, &mut data[start..])?;
+        data.truncate(start + got);
+        if got == 0 {
+            break;
+        }
+        for (at, byte) in data[start..].iter().enumerate() {
+            if *byte == b'\n' {
+                seen += 1;
+                last_end = start + at + 1;
+                if seen == lines.max(1) {
+                    data.truncate(last_end);
+                    return Ok(data);
+                }
+            }
+        }
+        block = block.saturating_mul(2);
+    }
+    data.truncate(last_end);
+    Ok(data)
+}
+
 /// One read through the pass's handle (see the module's "Lines").
 #[allow(clippy::too_many_arguments)]
 fn read_from(
@@ -422,6 +457,7 @@ fn read_from(
     size: u64,
     no_newline_until: u64,
     batch_bytes: u64,
+    batch_lines: usize,
     max_line: u64,
     mut fingerprint: Fingerprint,
 ) -> std::io::Result<Read> {
@@ -429,7 +465,7 @@ fn read_from(
     let mut search = no_newline_until.max(offset);
     if search < window_end {
         if find_newline(file, search, window_end)?.is_some() {
-            return Ok(Read::Lines(read_range(file, offset, window_end)?));
+            return Ok(Read::Lines(read_lines_from(file, offset, window_end, batch_lines)?));
         }
         search = window_end;
     }
@@ -1272,8 +1308,14 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         };
         let (offset, nl, fingerprint) = (self.read_to, self.no_newline_until, self.fingerprint.clone());
         let (batch_bytes, max_line) = (self.config.batch_bytes as u64, self.config.max_line_bytes);
+        // While ingest is waited on, a try is one line.
+        let lines = if self.wait.is_some() {
+            1
+        } else {
+            self.config.batch_lines
+        };
         let read = self
-            .blocking(move || read_from(&mut file, offset, limit, nl, batch_bytes, max_line, fingerprint))
+            .blocking(move || read_from(&mut file, offset, limit, nl, batch_bytes, lines, max_line, fingerprint))
             .await?
             .map_err(|error| format!("{}: {error}", self.name.file))?;
         let data = match read {
@@ -1298,12 +1340,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                     .await;
             }
             Read::Lines(data) => data,
-        };
-        // While ingest is waited on, a try is one line.
-        let lines = if self.wait.is_some() {
-            1
-        } else {
-            self.config.batch_lines
         };
         let (chunk, data) = self.convert(data, lines).await?;
         if chunk.consumed == 0 {
