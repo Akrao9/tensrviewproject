@@ -135,12 +135,98 @@ pub struct StartFacts {
     pub clean_stop: bool,
 }
 
+impl StartFacts {
+    /// A file that is ours by its header and that SQLite calls corrupt or not a database: section 1.5's
+    /// file that "cannot be opened", which is damaged.
+    pub fn damaged() -> Self {
+        Self {
+            file: true,
+            user_version_ok: true,
+            quick_check_ok: false,
+            store_id_ok: false,
+            clean_stop: false,
+        }
+    }
+}
+
+/// The catalog's mark in its SQLite header (`PRAGMA application_id`, bytes 68 to 71, big-endian): "TQC1".
+/// Written into a new file first, before WAL journaling is turned on, so it is in the main file itself
+/// and not only in a WAL a crash could leave behind.
+pub const APPLICATION_ID: i32 = 0x5451_4331;
+
+/// What is at the catalog's path before anything opens it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    Missing,
+    /// A file of no bytes: what a crash just after SQLite made the file leaves; nothing to lose.
+    Empty,
+    /// A SQLite file whose header carries [`APPLICATION_ID`]: the only kind ever moved aside or rebuilt.
+    Ours,
+    /// Something else (a folder, a file that is not SQLite, a SQLite file without the mark), named.
+    NotOurs(String),
+    /// It could not be looked at this time (permissions, too many open files).
+    Unreadable(String),
+}
+
+/// Looks at `path` without SQLite: its kind, its size and its first 100 bytes, the SQLite header.
+pub fn inspect(path: &Path) -> Found {
+    use std::io::Read;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Found::Missing,
+        Err(error) => return Found::Unreadable(error.to_string()),
+    };
+    if meta.is_dir() {
+        return Found::NotOurs("a folder".to_string());
+    }
+    if !meta.is_file() {
+        return Found::NotOurs("not a regular file".to_string());
+    }
+    if meta.len() == 0 {
+        return Found::Empty;
+    }
+    let mut header = [0u8; 100];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+    match read {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Found::NotOurs("a file too short to be a SQLite database".to_string())
+        }
+        Err(error) => return Found::Unreadable(error.to_string()),
+    }
+    if &header[..16] != b"SQLite format 3\0" {
+        return Found::NotOurs("a file that is not a SQLite database".to_string());
+    }
+    let id = i32::from_be_bytes([header[68], header[69], header[70], header[71]]);
+    if id != APPLICATION_ID {
+        return Found::NotOurs(format!("a SQLite database of another program (application ID {id:#x})"));
+    }
+    Found::Ours
+}
+
+/// Whether SQLite's error says the file is damaged (corrupt, or not a database), as against an error
+/// that may pass (busy, locked, permissions, out of memory or handles, an I/O error).
+pub(crate) fn is_damage(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase,
+                ..
+            },
+            _
+        )
+    )
+}
+
 /// What the server does with the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartAction {
     /// Build every run from the store, for the reason given.
     Build(BuildWhy),
-    /// Resync every run that was not finished (the last server did not stop cleanly).
+    /// The last server did not stop cleanly: every run is read again from the store, finished ones too
+    /// (section 1.5 says every run not finished or abandoned; an event lost in the channel at a crash is
+    /// on no list, and a finished run can still be written to, so none is passed over).
     Resync,
     /// Open the file as it is.
     Open,
@@ -240,11 +326,12 @@ pub(crate) fn settle(connection: &Connection) -> Result<(), String> {
         .map_err(|error| format!("cannot set the catalog's pragmas: {error}"))
 }
 
-/// The facts of an opened file, beyond whether it existed: its schema number, its `quick_check`, its
-/// store ID and its clean stop, each read only when the ones before it hold. A file whose schema number
-/// cannot be read at all (not a SQLite file, or one SQLite cannot open) reads as damaged, as section 1.5
-/// has a file that cannot be opened; an unreadable key counts as not holding.
-pub(crate) fn read_facts(connection: &Connection, file: bool, store_id: &str) -> StartFacts {
+/// The facts of an opened file of ours, beyond whether it existed: its schema number, its
+/// `quick_check`, its store ID and its clean stop, each read only when the ones before it hold. SQLite
+/// calling the file corrupt or not a database, or `quick_check` reporting a fault, is damage; any other
+/// error (busy, locked, an I/O error) is returned, and the caller leaves the file as it is. A key that is
+/// missing, or a `catalog` table that is, counts as not holding.
+pub(crate) fn read_facts(connection: &Connection, file: bool, store_id: &str) -> rusqlite::Result<StartFacts> {
     let mut facts = StartFacts {
         file,
         user_version_ok: false,
@@ -253,32 +340,78 @@ pub(crate) fn read_facts(connection: &Connection, file: bool, store_id: &str) ->
         clean_stop: false,
     };
     if !file {
-        return facts;
+        return Ok(facts);
     }
-    let version: Option<i64> = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).ok();
-    let Some(version) = version else {
-        facts.user_version_ok = true;
-        return facts;
+    let version: i64 = match connection.query_row("PRAGMA user_version", [], |row| row.get(0)) {
+        Ok(version) => version,
+        Err(error) if is_damage(&error) => return Ok(StartFacts::damaged()),
+        Err(error) => return Err(error),
     };
     facts.user_version_ok = version == i64::from(SCHEMA);
     if !facts.user_version_ok {
-        return facts;
+        return Ok(facts);
     }
-    let check: Option<String> = connection.query_row("PRAGMA quick_check", [], |row| row.get(0)).ok();
-    facts.quick_check_ok = check.as_deref() == Some("ok");
+    let check: String = match connection.query_row("PRAGMA quick_check", [], |row| row.get(0)) {
+        Ok(check) => check,
+        Err(error) if is_damage(&error) => return Ok(StartFacts::damaged()),
+        Err(error) => return Err(error),
+    };
+    facts.quick_check_ok = check == "ok";
     if !facts.quick_check_ok {
-        return facts;
+        return Ok(facts);
     }
-    let key = |name: &str| -> Option<String> {
-        connection
+    let key = |name: &str| -> rusqlite::Result<Option<String>> {
+        match connection
             .query_row("SELECT value FROM catalog WHERE key = ?1", [name], |row| row.get(0))
             .optional()
-            .ok()
-            .flatten()
+        {
+            Ok(value) => Ok(value),
+            // No `catalog` table: not our schema, which a build remakes.
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::Unknown,
+                    ..
+                },
+                _,
+            )) => Ok(None),
+            Err(error) => Err(error),
+        }
     };
-    facts.store_id_ok = key("store_id").as_deref() == Some(store_id);
-    facts.clean_stop = key("clean_stop").as_deref() == Some("1");
-    facts
+    facts.store_id_ok = key("store_id")?.as_deref() == Some(store_id);
+    facts.clean_stop = key("clean_stop")?.as_deref() == Some("1");
+    Ok(facts)
+}
+
+/// Writes the catalog's mark into a new file's header, before WAL journaling is turned on, so the mark
+/// is in the main file at once.
+pub(crate) fn mark_new(connection: &Connection) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "application_id", APPLICATION_ID)
+}
+
+/// `write` in one transaction committed with `synchronous = FULL`, which in WAL mode syncs the WAL at
+/// the commit, then `synchronous = NORMAL` again. For the one write that must survive a power cut.
+pub(crate) fn durably(
+    connection: &Connection,
+    write: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    let written = connection.unchecked_transaction().and_then(|transaction| {
+        write(&transaction)?;
+        transaction.commit()
+    });
+    let back = connection.pragma_update(None, "synchronous", "NORMAL");
+    written.and(back)
+}
+
+/// `clean_stop = 0` at the open of a file that is not built again, durably: under `synchronous =
+/// NORMAL` a power cut could roll it back to the last server's 1, and the next start would then open the
+/// file with no resync and miss this whole session. (A build's own `clean_stop = 0` needs no such care:
+/// rolled back, the file is as it was, and the next start builds it again.)
+pub(crate) fn mark_running(connection: &Connection, why: &str) -> rusqlite::Result<()> {
+    durably(connection, |connection| {
+        set_key(connection, "clean_stop", "0")?;
+        set_key(connection, "last_rebuild", why)
+    })
 }
 
 /// Every table of the file dropped and schema 1 made, in one transaction, with the catalog's keys.
@@ -296,6 +429,7 @@ pub(crate) fn make_schema(connection: &mut Connection, store_id: &str, why: &str
     }
     transaction.execute_batch(TABLES)?;
     transaction.pragma_update(None, "user_version", i64::from(SCHEMA))?;
+    transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
     for (key, value) in [
         ("store_id", store_id.to_string()),
         ("built_by", env!("CARGO_PKG_VERSION").to_string()),
@@ -391,25 +525,31 @@ mod tests {
         let path = dir.path().join("c.sqlite3");
         let mut connection = open_writer(&path).unwrap();
         assert_eq!(
-            start_action(&read_facts(&connection, false, "s")),
+            start_action(&read_facts(&connection, false, "s").unwrap()),
             StartAction::Build(BuildWhy::Missing)
         );
         assert_eq!(
-            start_action(&read_facts(&connection, true, "s")),
+            start_action(&read_facts(&connection, true, "s").unwrap()),
             StartAction::Build(BuildWhy::Version)
         );
         settle(&connection).unwrap();
         make_schema(&mut connection, "s", "missing").unwrap();
-        assert_eq!(start_action(&read_facts(&connection, true, "s")), StartAction::Resync);
         assert_eq!(
-            start_action(&read_facts(&connection, true, "t")),
+            start_action(&read_facts(&connection, true, "s").unwrap()),
+            StartAction::Resync
+        );
+        assert_eq!(
+            start_action(&read_facts(&connection, true, "t").unwrap()),
             StartAction::Build(BuildWhy::StoreReplaced)
         );
         set_key(&connection, "clean_stop", "1").unwrap();
-        assert_eq!(start_action(&read_facts(&connection, true, "s")), StartAction::Open);
+        assert_eq!(
+            start_action(&read_facts(&connection, true, "s").unwrap()),
+            StartAction::Open
+        );
         connection.pragma_update(None, "user_version", 2).unwrap();
         assert_eq!(
-            start_action(&read_facts(&connection, true, "s")),
+            start_action(&read_facts(&connection, true, "s").unwrap()),
             StartAction::Build(BuildWhy::Version)
         );
         make_schema(&mut connection, "s", "version").unwrap();
@@ -429,8 +569,86 @@ mod tests {
         let junk = dir.path().join("junk.sqlite3");
         std::fs::write(&junk, b"this is not a SQLite file, and is longer than a header would be: 0123456789 0123456789 0123456789 0123456789").unwrap();
         let connection = open_writer(&junk).unwrap();
-        let facts = read_facts(&connection, true, "s");
+        let facts = read_facts(&connection, true, "s").unwrap();
         assert_eq!(start_action(&facts), StartAction::Build(BuildWhy::Damaged), "{facts:?}");
+    }
+
+    /// Only a SQLite file with the catalog's mark is ours; a folder, a file that is not SQLite and
+    /// another program's SQLite file are not, and an unreadable one is not judged.
+    #[test]
+    fn only_a_file_with_the_catalogs_mark_is_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        assert_eq!(inspect(&at("none")), Found::Missing);
+        std::fs::write(at("empty"), b"").unwrap();
+        assert_eq!(inspect(&at("empty")), Found::Empty);
+        assert!(matches!(inspect(dir.path()), Found::NotOurs(what) if what == "a folder"));
+        std::fs::write(at("text"), vec![b'x'; 4096]).unwrap();
+        assert!(matches!(inspect(&at("text")), Found::NotOurs(what) if what.contains("not a SQLite")));
+        std::fs::write(at("short"), b"SQLite format 3").unwrap();
+        assert!(matches!(inspect(&at("short")), Found::NotOurs(_)));
+        let other = Connection::open(at("other")).unwrap();
+        other
+            .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        drop(other);
+        assert!(matches!(inspect(&at("other")), Found::NotOurs(what) if what.contains("another program")));
+        let mut ours = open_writer(&at("ours")).unwrap();
+        mark_new(&ours).unwrap();
+        settle(&ours).unwrap();
+        assert_eq!(
+            inspect(&at("ours")),
+            Found::Ours,
+            "the mark is in the main file before any WAL commit"
+        );
+        make_schema(&mut ours, "s", "missing").unwrap();
+        assert_eq!(inspect(&at("ours")), Found::Ours);
+        drop(ours);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(at("ours"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(matches!(inspect(&at("ours")), Found::Unreadable(_)));
+            std::fs::set_permissions(at("ours"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// The open's `clean_stop = 0` is committed with `synchronous = FULL` (2), and NORMAL (1) holds
+    /// again after it.
+    #[test]
+    fn clean_stop_zero_is_committed_with_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut connection = open_writer(&dir.path().join("c.sqlite3")).unwrap();
+        mark_new(&connection).unwrap();
+        settle(&connection).unwrap();
+        make_schema(&mut connection, "s", "missing").unwrap();
+        set_key(&connection, "clean_stop", "1").unwrap();
+        let level = |connection: &Connection| -> i64 {
+            connection
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(level(&connection), 1);
+        let mut inside = None;
+        durably(&connection, |connection| {
+            inside = Some(level(connection));
+            set_key(connection, "clean_stop", "0")
+        })
+        .unwrap();
+        assert_eq!(inside, Some(2), "FULL while the write is made and committed");
+        assert_eq!(level(&connection), 1, "NORMAL again after it");
+        set_key(&connection, "clean_stop", "1").unwrap();
+        mark_running(&connection, "unclean_stop").unwrap();
+        let key = |name: &str| -> String {
+            connection
+                .query_row("SELECT value FROM catalog WHERE key = ?1", [name], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            (key("clean_stop"), key("last_rebuild")),
+            ("0".to_string(), "unclean_stop".to_string())
+        );
+        assert_eq!(level(&connection), 1);
     }
 
     #[test]

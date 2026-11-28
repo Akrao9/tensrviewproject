@@ -9,7 +9,6 @@
 //! the steps or `seq` its name gives, and no row count or layout. Runs are read newest status first.
 //! A resync of some runs reads the same objects for those runs only.
 
-use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -28,11 +27,16 @@ pub(crate) struct RankSnapshot {
     pub objects: Vec<RankObject>,
 }
 
-/// One run as read from the store. `read_ms` is when its reads began: a row from the store replaces
-/// one made by an event only when it was read after the event's put returned.
+/// One run as read from the store. A snapshot is ordered against live events by numbers from the same
+/// counter (`Shared::next_seq`): `status_seq` is taken before its status was read and `read_seq` before
+/// its other objects were. An event whose number is lower was offered after its put had returned, so
+/// before the read began, and the read saw that put or a later one; an event whose number is higher may
+/// hold a put the read did not see, and wins. `read_ms` is the wall time of the read, kept only as data.
 #[derive(Debug)]
 pub(crate) struct RunSnapshot {
     pub run_id: String,
+    pub status_seq: u64,
+    pub read_seq: u64,
     pub read_ms: i64,
     pub manifest: Option<Value>,
     pub status: Option<Value>,
@@ -46,9 +50,6 @@ pub(crate) struct RunSnapshot {
 pub(crate) enum Sweep {
     /// Every run under `runs/`: a build.
     All,
-    /// Every run under `runs/` but these, which the catalog holds as finished: the resync after a
-    /// server that did not stop cleanly.
-    Unfinished(HashSet<String>),
     /// These runs: the resync of runs whose messages were not applied.
     Runs(Vec<String>),
 }
@@ -60,13 +61,8 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
     let full = !matches!(plan, Sweep::Runs(_));
     let runs = match plan {
         Sweep::Runs(runs) => runs,
-        Sweep::All | Sweep::Unfinished(_) => match storage.list_runs().await {
-            Ok(mut runs) => {
-                if let Sweep::Unfinished(finished) = &plan {
-                    runs.retain(|run| !finished.contains(run));
-                }
-                runs
-            }
+        Sweep::All => match storage.list_runs().await {
+            Ok(runs) => runs,
             Err(error) => {
                 let _ = sender
                     .send(Message::Failed {
@@ -84,11 +80,12 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
             }
         },
     };
-    let mut statuses: Vec<(String, Option<Value>)> = Vec::with_capacity(runs.len());
+    let mut statuses: Vec<(String, Option<Value>, u64)> = Vec::with_capacity(runs.len());
     let mut failed: Vec<String> = Vec::new();
     for run in runs {
+        let status_seq = shared.next_seq();
         match storage.read_status(&run).await {
-            Ok(status) => statuses.push((run, status)),
+            Ok(status) => statuses.push((run, status, status_seq)),
             Err(error) => {
                 eprintln!("tensorquill-server: the catalog cannot read the status of {run}: {error}");
                 failed.push(run);
@@ -96,19 +93,21 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
         }
     }
     // Newest status first, then by run ID; a run with no status last.
-    statuses.sort_by(|(a, a_status), (b, b_status)| {
+    statuses.sort_by(|(a, a_status, _), (b, b_status, _)| {
         let written = |status: &Option<Value>| status.as_ref().and_then(|status| status["written_at_ms"].as_i64());
         (written(b_status), a).cmp(&(written(a_status), b))
     });
     if sender
-        .send(Message::Listed(statuses.iter().map(|(run, _)| run.clone()).collect()))
+        .send(Message::Listed(
+            statuses.iter().map(|(run, _, _)| run.clone()).collect(),
+        ))
         .await
         .is_err()
     {
         return;
     }
-    for (run, status) in statuses {
-        match read_run(&storage, &run, status, drops_through).await {
+    for (run, status, status_seq) in statuses {
+        match read_run(&storage, &shared, &run, status, status_seq, drops_through).await {
             Ok(snapshot) => {
                 if sender.send(Message::Run(Box::new(snapshot))).await.is_err() {
                     return;
@@ -134,10 +133,13 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
 /// One run's objects, its status already read.
 async fn read_run(
     storage: &Storage,
+    shared: &Shared,
     run_id: &str,
     status: Option<Value>,
+    status_seq: u64,
     drops_through: u64,
 ) -> Result<RunSnapshot, crate::storage::Error> {
+    let read_seq = shared.next_seq();
     let read_ms = now_ms();
     let manifest = storage.read_manifest(run_id).await?;
     let mut ranks = Vec::new();
@@ -151,6 +153,8 @@ async fn read_run(
     }
     Ok(RunSnapshot {
         run_id: run_id.to_string(),
+        status_seq,
+        read_seq,
         read_ms,
         manifest,
         status,

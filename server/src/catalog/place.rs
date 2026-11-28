@@ -289,8 +289,10 @@ pub enum OffReason {
     NoLocalFolder,
     /// Another server holds the lock beside the file (section 1.7, Q29's answer).
     Locked,
-    /// The file could not be opened, made or set up (the line says why).
+    /// The file could not be opened, made or set up this time (the line says why); it is left as it is.
     Unusable,
+    /// The default place holds something that is not a catalog of ours; it is left as it is.
+    NotOurs,
 }
 
 impl OffReason {
@@ -300,6 +302,7 @@ impl OffReason {
             OffReason::NoLocalFolder => "no_local_folder",
             OffReason::Locked => "locked",
             OffReason::Unusable => "unusable",
+            OffReason::NotOurs => "not_ours",
         }
     }
 }
@@ -521,10 +524,27 @@ pub fn local_store_root(location: &str) -> Option<PathBuf> {
     }
 }
 
-/// The place as this process finds it: [`decide`] over [`Folders::from_env`], [`filesystem_kind`]
-/// and [`prepare_tmp_folder`], with the flag's path and the store root resolved ([`real_path`]).
+/// The place as this process finds it: [`resolve_with`] over [`Folders::from_env`].
 pub fn resolve(setting: &CatalogSetting, store_id: &str, schema: u32, store_root: Option<&Path>) -> Place {
-    let folders = Folders::from_env();
+    resolve_with(setting, store_id, schema, Folders::from_env(), store_root)
+}
+
+/// [`decide`] over `folders`, [`filesystem_kind`] and [`prepare_tmp_folder`], with every path compared
+/// resolved ([`real_path`]): the flag's path, the state and temporary folders, and the store root, so
+/// that on macOS `/tmp/tensorquill-<uid>` is seen under a store at `/tmp`, which resolves to
+/// `/private/tmp`.
+pub fn resolve_with(
+    setting: &CatalogSetting,
+    store_id: &str,
+    schema: u32,
+    folders: Folders,
+    store_root: Option<&Path>,
+) -> Place {
+    let folders = Folders {
+        state: folders.state.as_deref().map(real_path),
+        tmp: real_path(&folders.tmp),
+        uid: folders.uid,
+    };
     let setting = match setting {
         CatalogSetting::Path(path) => CatalogSetting::Path(real_path(path)),
         other => other.clone(),
@@ -732,6 +752,40 @@ mod tests {
             };
             assert_eq!(&got, expect, "{row}: {place:?}");
         }
+    }
+
+    /// The folders are resolved as the store root is: a state folder and a temporary folder reached
+    /// through a link to the store's own folder are under the store root, and passed over.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_folders_are_resolved_before_they_are_held_to_the_store_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&store, &link).unwrap();
+        let folders = Folders {
+            state: Some(link.join("state")),
+            tmp: link.clone(),
+            uid: current_uid(),
+        };
+        let place = resolve_with(&CatalogSetting::Default, "s", 1, folders.clone(), Some(&store));
+        assert!(
+            matches!(&place, Place::Off { reason: OffReason::NoLocalFolder, line } if line.contains("under the store root")),
+            "{place:?}"
+        );
+        let elsewhere = dir.path().join("elsewhere");
+        let place = resolve_with(&CatalogSetting::Default, "s", 1, folders, Some(&elsewhere));
+        assert!(
+            matches!(
+                &place,
+                Place::File {
+                    from: PlaceFrom::State,
+                    ..
+                }
+            ),
+            "{place:?}"
+        );
     }
 
     #[test]

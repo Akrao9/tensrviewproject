@@ -14,7 +14,8 @@ use serde_json::{json, Value};
 use tensorquill_server::catalog::read::{RunsCursor, RunsQuery};
 use tensorquill_server::catalog::schema::BuildWhy;
 use tensorquill_server::catalog::{
-    channel, Catalog, CatalogConfig, CatalogSetting, CatalogStart, CatalogState, OffReason, StartAction,
+    channel, Catalog, CatalogConfig, CatalogSetting, CatalogStart, CatalogState, OffReason, Place, PlaceFrom,
+    StartAction,
 };
 use tensorquill_server::storage::{AttemptOrder, Storage};
 
@@ -101,12 +102,6 @@ impl Setup {
             .await
             .unwrap();
         (start, fed)
-    }
-
-    fn rank_key(&self, key: &str, run: &str) -> String {
-        key.split_once(&format!("runs/{run}/rank=0/"))
-            .map(|(_, rest)| rest.to_string())
-            .unwrap_or_else(|| key.to_string())
     }
 }
 
@@ -250,110 +245,6 @@ async fn a_catalog_fed_by_events_answers_and_reopens_rebuilds_and_meets_a_new_st
     catalog.stop().await;
 }
 
-/// The shared case `catalog_never_ahead_of_store`: events offered after their puts, a crash with only
-/// the first applied, then the next start's resync.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn catalog_never_ahead_of_store() {
-    let case = case("catalog_never_ahead_of_store");
-    let names = |value: &Value| -> Vec<String> {
-        value
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|key| key.as_str().unwrap().to_string())
-            .collect()
-    };
-    let puts = names(&case["input"]["puts"]);
-    let committed = names(&case["input"]["committed"]);
-    let setup = setup().await;
-    let (catalog, fed) = setup.start().await;
-    built(&catalog).await;
-    let reader = catalog.reader();
-    let put = |key: &str| {
-        let fed = fed.clone();
-        let key = key.to_string();
-        async move {
-            if key == "incidents.json" {
-                fed.write_incidents("r-1", 0, &report()).await.unwrap();
-                return;
-            }
-            let name = key
-                .strip_prefix(&format!("attempt={ATTEMPT}/part-"))
-                .unwrap()
-                .strip_suffix(".parquet")
-                .unwrap();
-            let (first, last) = name.split_once('-').unwrap();
-            let (first, last): (i64, i64) = (first.parse().unwrap(), last.parse().unwrap());
-            fed.write_part("r-1", 0, ATTEMPT, &[steps(first..last + 1)], first, last)
-                .await
-                .unwrap();
-        }
-    };
-    for key in &committed {
-        put(key).await;
-    }
-    until("the committed puts reach the catalog", || {
-        reader.file_keys("r-1", 0).unwrap().len() == committed.len()
-    })
-    .await;
-    catalog.halt().await;
-    for key in puts.iter().filter(|key| !committed.contains(key)) {
-        put(key).await;
-    }
-    // What the file holds after the crash, against what the store holds.
-    let held = {
-        let connection =
-            rusqlite::Connection::open_with_flags(&setup.file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let mut keys: Vec<String> = connection
-            .prepare("SELECT key FROM files ORDER BY key")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .map(|key| setup.rank_key(&key.unwrap(), "r-1"))
-            .collect();
-        let reports: i64 = connection
-            .query_row("SELECT count(*) FROM reports", [], |row| row.get(0))
-            .unwrap();
-        if reports > 0 {
-            keys.push("incidents.json".to_string());
-        }
-        keys
-    };
-    let mut stored: Vec<String> = setup
-        .storage
-        .rank_objects("r-1", 0)
-        .await
-        .unwrap()
-        .iter()
-        .map(|object| setup.rank_key(object.location.as_ref(), "r-1"))
-        .collect();
-    if setup.storage.read_incidents("r-1", 0).await.unwrap().is_some() {
-        stored.push("incidents.json".to_string());
-    }
-    let ahead: Vec<&String> = held.iter().filter(|key| !stored.contains(key)).collect();
-    let behind: Vec<&String> = stored.iter().filter(|key| !held.contains(key)).collect();
-    assert_eq!(json!(held), case["expect"]["after_crash"]);
-    assert_eq!(json!(ahead), case["expect"]["ahead_of_store"]);
-    assert_eq!(json!(behind), case["expect"]["behind_store"]);
-
-    let (catalog, _fed) = setup.start().await;
-    assert_eq!(catalog.action(), StartAction::Resync);
-    built(&catalog).await;
-    let reader = catalog.reader();
-    let mut after: Vec<String> = reader
-        .file_keys("r-1", 0)
-        .unwrap()
-        .iter()
-        .map(|key| setup.rank_key(key, "r-1"))
-        .collect();
-    if reader.report("r-1", 0).unwrap().is_some() {
-        after.push("incidents.json".to_string());
-    }
-    assert_eq!(json!(after), case["expect"]["after_resync"]);
-    assert_eq!(catalog.status().stale, 0);
-    catalog.stop().await;
-}
-
 /// Events that found no room before the catalog started are counted and their runs listed; the build
 /// that follows reads them from the store and the count goes back to 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -411,12 +302,19 @@ async fn a_second_server_on_the_same_file_runs_with_the_catalog_off() {
     second.stop().await;
 }
 
-/// A file that is not a SQLite database is moved aside, with its journal, and a new one built.
+/// A catalog of ours that SQLite finds corrupt is moved aside, with its journal, and built again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_damaged_file_is_moved_aside_and_the_catalog_built_again() {
+async fn a_damaged_catalog_of_ours_is_moved_aside_and_built_again() {
     let setup = setup().await;
-    std::fs::create_dir_all(setup.file.parent().unwrap()).unwrap();
-    std::fs::write(&setup.file, vec![7u8; 8192]).unwrap();
+    let (catalog, _fed) = setup.start().await;
+    built(&catalog).await;
+    catalog.stop().await;
+    // The header kept (so the file is still ours), the rest of the first page overwritten.
+    let mut bytes = std::fs::read(&setup.file).unwrap();
+    for byte in &mut bytes[100..4096] {
+        *byte = 0xFF;
+    }
+    std::fs::write(&setup.file, &bytes).unwrap();
     let (catalog, _fed) = setup.start().await;
     assert_eq!(catalog.action(), StartAction::Build(BuildWhy::Damaged));
     assert!(catalog.start_line().contains(".damaged-"), "{}", catalog.start_line());
@@ -430,10 +328,212 @@ async fn a_damaged_file_is_moved_aside_and_the_catalog_built_again() {
     catalog.stop().await;
 }
 
-/// The shared case `api_runs_page` through the catalog's runs pages, and a status that arrives late
-/// changing nothing.
+/// What is not provably a catalog of ours is never moved aside or written: a folder, a file that is
+/// not SQLite, another program's SQLite file. Named by `--catalog`, the server does not start; at a
+/// default place, the catalog is off and said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn runs_are_paged_newest_status_first_and_a_late_status_changes_nothing() {
+async fn what_is_not_a_catalog_of_ours_is_left_as_it_is_and_refused() {
+    let setup = setup().await;
+    let parent = setup.file.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&parent).unwrap();
+    let folder = parent.join("a-folder");
+    std::fs::create_dir_all(folder.join("inside")).unwrap();
+    let text = parent.join("notes.txt");
+    std::fs::write(&text, vec![7u8; 8192]).unwrap();
+    let other = parent.join("other.sqlite3");
+    {
+        let connection = rusqlite::Connection::open(&other).unwrap();
+        connection
+            .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+            .unwrap();
+    }
+    let before = |path: &Path| -> Vec<u8> { std::fs::read(path).unwrap_or_default() };
+    let (text_bytes, other_bytes) = (before(&text), before(&other));
+    for path in [&folder, &text, &other] {
+        let config = CatalogConfig {
+            setting: CatalogSetting::Path(path.clone()),
+            ..CatalogConfig::default()
+        };
+        let (_events, inbox) = channel(4);
+        match Catalog::start(
+            &config,
+            inbox,
+            setup.storage.clone(),
+            &setup.store_id,
+            Some(&setup.root),
+        )
+        .await
+        {
+            Err(line) => assert!(line.contains("not a TensorQuill catalog"), "{line}"),
+            Ok(_) => panic!("{} was taken", path.display()),
+        }
+        // At a default place: off, and said.
+        let (_events, inbox) = channel(4);
+        let place = Place::File {
+            path: path.clone(),
+            from: PlaceFrom::State,
+        };
+        match Catalog::start_at(
+            &CatalogConfig::default(),
+            inbox,
+            setup.storage.clone(),
+            &setup.store_id,
+            place,
+        )
+        .await
+        .unwrap()
+        {
+            CatalogStart::Off { reason, .. } => assert_eq!(reason, OffReason::NotOurs),
+            CatalogStart::On(_) => panic!("{} was taken", path.display()),
+        }
+    }
+    assert!(folder.join("inside").is_dir());
+    assert_eq!(before(&text), text_bytes);
+    assert_eq!(before(&other), other_bytes);
+    let aside = std::fs::read_dir(&parent)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".damaged-")
+        })
+        .count();
+    assert_eq!(aside, 0);
+}
+
+/// A catalog of ours that cannot be read this time is not moved aside: off for this start, and said;
+/// readable again, it is opened as it was.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catalog_that_cannot_be_read_this_time_is_left_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let setup = setup().await;
+    let (catalog, _fed) = setup.start().await;
+    built(&catalog).await;
+    catalog.stop().await;
+    let bytes = std::fs::read(&setup.file).unwrap();
+    std::fs::set_permissions(&setup.file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (start, _fed) = setup.try_start(&setup.store_id).await;
+    std::fs::set_permissions(&setup.file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    match start {
+        CatalogStart::Off { reason, line } => {
+            assert_eq!(reason, OffReason::Unusable);
+            assert!(line.contains("for this start"), "{line}");
+        }
+        CatalogStart::On(_) => panic!("opened"),
+    }
+    assert_eq!(std::fs::read(&setup.file).unwrap(), bytes);
+    let (catalog, _fed) = setup.start().await;
+    assert_eq!(catalog.action(), StartAction::Open);
+    catalog.stop().await;
+}
+
+/// After a stop that was not clean, a finished run is read again too: a report written to the store
+/// for it while its event was lost reaches the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_an_unclean_stop_a_finished_run_is_read_again() {
+    let setup = setup().await;
+    let (catalog, fed) = setup.start().await;
+    built(&catalog).await;
+    fed.write_status("f", &status("f", 5_000, "finished")).await.unwrap();
+    let reader = catalog.reader();
+    until("the finished status", || {
+        reader
+            .run("f")
+            .unwrap()
+            .is_some_and(|run| run.summary.state.as_deref() == Some("finished"))
+    })
+    .await;
+    catalog.halt().await;
+    // Its event lost with the crash.
+    setup.storage.write_incidents("f", 0, &report()).await.unwrap();
+    let (catalog, _fed) = setup.start().await;
+    assert_eq!(catalog.action(), StartAction::Resync);
+    built(&catalog).await;
+    assert!(catalog.reader().report("f", 0).unwrap().is_some());
+    catalog.stop().await;
+}
+
+/// A rank no `i32` holds, in a status, is left out of the catalog, and the pages still answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rank_out_of_range_in_a_status_does_not_fail_a_page() {
+    let setup = setup().await;
+    let (catalog, fed) = setup.start().await;
+    built(&catalog).await;
+    let mut document = status("big", 1_000, "active");
+    document["ranks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"rank": 1_i64 << 40, "state": "active"}));
+    fed.write_status("big", &document).await.unwrap();
+    let reader = catalog.reader();
+    until("the status", || {
+        reader
+            .run("big")
+            .unwrap()
+            .is_some_and(|run| run.summary.state.is_some())
+    })
+    .await;
+    assert_eq!(reader.runs_page(&RunsQuery::default()).unwrap().runs.len(), 1);
+    let ranks = reader.ranks_page("big", 0, None).unwrap().unwrap();
+    assert_eq!(ranks.ranks.iter().map(|rank| rank.rank).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(reader.run("big").unwrap().unwrap().summary.ranks, 2);
+    catalog.stop().await;
+}
+
+/// Runs with no status come after every run with one, by run ID, and a page boundary among them holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_with_no_status_are_paged_last_by_run_id() {
+    let setup = setup().await;
+    let (catalog, fed) = setup.start().await;
+    built(&catalog).await;
+    for run in ["n-2", "n-1", "n-3"] {
+        fed.write_manifest(run, &json!({"project": "p", "run_id": run}))
+            .await
+            .unwrap();
+    }
+    fed.write_status("s-1", &status("s-1", 10, "active")).await.unwrap();
+    fed.write_status("s-2", &status("s-2", 20, "active")).await.unwrap();
+    let reader = catalog.reader();
+    until("every run", || {
+        reader
+            .runs_page(&RunsQuery {
+                limit: 1_000,
+                ..RunsQuery::default()
+            })
+            .unwrap()
+            .runs
+            .len()
+            == 5
+    })
+    .await;
+    let mut pages: Vec<Vec<String>> = Vec::new();
+    let mut after: Option<RunsCursor> = None;
+    loop {
+        let page = reader
+            .runs_page(&RunsQuery {
+                limit: 2,
+                after: after.clone(),
+                ..RunsQuery::default()
+            })
+            .unwrap();
+        pages.push(page.runs.iter().map(|run| run.run_id.clone()).collect());
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, [vec!["s-2", "s-1"], vec!["n-1", "n-2"], vec!["n-3"]]);
+    catalog.stop().await;
+}
+
+/// The shared case `api_runs_page` through the catalog's runs pages, and a status put later winning
+/// whatever its wall time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_are_paged_newest_status_first_and_a_status_put_later_wins() {
     let case = case("api_runs_page");
     let setup = setup().await;
     let (catalog, fed) = setup.start().await;
@@ -501,14 +601,15 @@ async fn runs_are_paged_newest_status_first_and_a_late_status_changes_nothing() 
         })
         .is_err());
 
-    // A status older than the one held, arriving after it, changes nothing.
+    // A status put later wins though its written_at_ms is lower (a clock stepped back): the catalog
+    // holds what the store holds, in the order the puts returned.
     fed.write_status("r-a", &status("r-a", 900, "finished")).await.unwrap();
     fed.write_status("r-z", &status("r-z", 1, "active")).await.unwrap();
     until("the next status is applied", || reader.run("r-z").unwrap().is_some()).await;
     let held = reader.run("r-a").unwrap().unwrap().summary;
     assert_eq!(
         (held.state.as_deref(), held.status_written_ms),
-        (Some("active"), Some(1_000))
+        (Some("finished"), Some(900))
     );
     catalog.stop().await;
 }

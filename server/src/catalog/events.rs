@@ -89,25 +89,18 @@ pub fn layout_of(schema: &arrow::datatypes::Schema) -> Option<u8> {
 
 /// What the catalog's thread is sent: events from the puts, and what its own tasks read from the store.
 pub(crate) enum Message {
-    Event {
-        event: CatalogEvent,
-        at_ms: i64,
-    },
+    /// An event, with its place in the order of everything the catalog applies (`seq`, taken when it
+    /// was offered, after its put returned) and the wall time then, kept only as data.
+    Event { event: CatalogEvent, seq: u64, at_ms: i64 },
     /// The runs a build or resync will read, so readers say `building` for them until each is applied.
     Listed(Vec<String>),
     /// One run as read from the store, with the drop count it covers.
     Run(Box<super::build::RunSnapshot>),
     /// A build or resync has read every run it listed. `full` for a sweep of every run under `runs/`;
     /// `drops_through` is the drop count when it began.
-    Done {
-        full: bool,
-        drops_through: u64,
-    },
+    Done { full: bool, drops_through: u64 },
     /// A build or resync could not list or read the store: the runs to try again at the next tick.
-    Failed {
-        runs: Option<Vec<String>>,
-        error: String,
-    },
+    Failed { runs: Option<Vec<String>>, error: String },
     /// Time to look at the list of runs to resync.
     Tick,
     /// Write `clean_stop = 1` and end.
@@ -143,6 +136,12 @@ pub(crate) struct Shared {
     pub state: AtomicU8,
     /// Messages not applied since their run was last resynced.
     pub stale: AtomicU64,
+    /// The order of what the catalog applies: each event takes the next number when it is offered, and a
+    /// build or resync takes one before each read, so a row is replaced only by a message whose number
+    /// is higher. Monotonic within one process, whatever the wall clock does.
+    pub seq: AtomicU64,
+    /// The catalog was dropped without `Catalog::stop`: the thread ends after the handful it holds.
+    pub halt: AtomicBool,
     /// Numbers each drop, so a resync clears only the drops it read after.
     pub drops: AtomicU64,
     /// When the last build or resync of every run ended, in Unix milliseconds; 0 for never.
@@ -160,6 +159,11 @@ impl Shared {
             1 => CatalogState::Building,
             _ => CatalogState::Off,
         }
+    }
+
+    /// The next number in the order of what the catalog applies.
+    pub fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn set_state(&self, state: CatalogState) {
@@ -251,7 +255,11 @@ impl CatalogEvents {
         if self.shared.disabled.load(Ordering::Acquire) {
             return;
         }
-        let message = Message::Event { event, at_ms: now_ms() };
+        let message = Message::Event {
+            event,
+            seq: self.shared.next_seq(),
+            at_ms: now_ms(),
+        };
         if let Err(error) = self.sender.try_send(message) {
             let (mpsc::error::TrySendError::Full(Message::Event { event, .. })
             | mpsc::error::TrySendError::Closed(Message::Event { event, .. })) = error

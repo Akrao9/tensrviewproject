@@ -311,6 +311,10 @@ impl CatalogReader {
             if now >= deadline {
                 return Err(ReadError::Busy);
             }
+            // Not through `lock::locked`: that takes a mutex, and a condvar's wait hands back the guard it
+            // was given, re-taken, as a `LockResult` of its own. Taking it out of a `PoisonError` here is
+            // what `locked` does, for the same reason: a reader that panicked holding this lock left only
+            // counts behind, which the guard's drop keeps right.
             state = pool
                 .ready
                 .wait_timeout(state, deadline - now)

@@ -10,7 +10,7 @@
 //! ([`build`]); readers take read-only connections through a guard ([`read`]).
 //!
 //! Two servers on one machine and one store would name the same file, so a server opens it only after
-//! it takes an exclusive lock on `<file>.lock` beside it, held while it runs; a server that cannot take
+//! it takes an exclusive lock on `<file>.lock` beside it, held by the writer thread until its last write; a server that cannot take
 //! the lock runs with the catalog off and says so (section 1.7, Q29's answer).
 //!
 //! How a server uses it, in order:
@@ -90,7 +90,6 @@ pub struct Catalog {
     writer: Option<std::thread::JoinHandle<()>>,
     ticker: tokio::task::JoinHandle<()>,
     reader: CatalogReader,
-    _lock: std::fs::File,
 }
 
 impl Catalog {
@@ -200,6 +199,7 @@ impl Catalog {
             storage,
             runtime: tokio::runtime::Handle::current(),
             batch: config.batch.max(1),
+            lock,
         });
         let (thread, opened) = match spawned {
             Ok(spawned) => spawned,
@@ -213,12 +213,28 @@ impl Catalog {
         };
         let opened = match opened.await {
             Ok(Ok(opened)) => opened,
-            Ok(Err(error)) => {
+            Ok(Err(writer::OpenError::NotOurs(why))) => {
+                let _ = thread.join();
+                if from == PlaceFrom::Flag {
+                    inbox.shared.set_state(CatalogState::Off);
+                    inbox.shared.disabled.store(true, std::sync::atomic::Ordering::Release);
+                    return Err(format!(
+                        "--catalog {}: {why}; name a new file or one of TensorQuill's catalogs, or --catalog off",
+                        path.display()
+                    ));
+                }
+                return off(
+                    &inbox,
+                    OffReason::NotOurs,
+                    format!("tensorquill-server: the catalog is off: {why}; reads are answered from the store"),
+                );
+            }
+            Ok(Err(writer::OpenError::Passing(why))) => {
                 let _ = thread.join();
                 return off(
                     &inbox,
                     OffReason::Unusable,
-                    format!("tensorquill-server: the catalog is off: {error}; reads are answered from the store"),
+                    format!("tensorquill-server: the catalog is off for this start: {why}; the file is left as it is, and reads are answered from the store"),
                 );
             }
             Err(_) => {
@@ -258,7 +274,6 @@ impl Catalog {
             writer: Some(thread),
             ticker,
             reader,
-            _lock: lock,
         }))
     }
 
@@ -281,7 +296,9 @@ impl Catalog {
         };
         let done = match self.action {
             StartAction::Build(why) => format!("building it from the store ({})", why.as_str()),
-            StartAction::Resync => "resyncing the runs not finished (the last server did not stop cleanly)".to_string(),
+            StartAction::Resync => {
+                "reading every run again from the store (the last server did not stop cleanly)".to_string()
+            }
             StartAction::Open => "opened".to_string(),
         };
         let aside = self
@@ -336,10 +353,14 @@ impl Catalog {
 
 impl Drop for Catalog {
     /// A catalog dropped without [`Catalog::stop`] ends its thread as a crash would (no clean stop
-    /// written), without waiting for it.
+    /// written), without waiting for it: the halt flag is set, which the thread reads after the handful
+    /// it holds, and a `Halt` is offered to wake it if it waits on an empty channel (when the channel is
+    /// full the offer is lost, but then the thread is not waiting). The thread owns the lock beside the
+    /// file, so it holds the lock until its last write.
     fn drop(&mut self) {
         self.ticker.abort();
         if self.writer.is_some() {
+            self.shared.halt.store(true, std::sync::atomic::Ordering::Release);
             let _ = self.sender.try_send(Message::Halt);
         }
     }
