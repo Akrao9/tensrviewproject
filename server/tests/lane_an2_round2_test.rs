@@ -371,7 +371,9 @@ async fn half_open_connections_do_not_starve_flight_or_health() {
         env!("CARGO_BIN_EXE_tensorquill-server"),
         store.dir.path().display()
     );
+    let state_home = tempfile::tempdir().unwrap();
     let mut child = std::process::Command::new("sh")
+        .env("XDG_STATE_HOME", state_home.path())
         .arg("-c")
         .arg(command)
         .stdout(std::process::Stdio::piped())

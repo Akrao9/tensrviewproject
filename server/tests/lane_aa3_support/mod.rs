@@ -154,6 +154,8 @@ impl Put {
 pub struct Binary {
     child: Child,
     pub address: String,
+    /// The server's own state folder (`XDG_STATE_HOME`), kept while it runs.
+    _state_home: tempfile::TempDir,
 }
 
 impl Binary {
@@ -161,7 +163,10 @@ impl Binary {
     /// and waits for the line that names its address.
     pub fn start(store: &Path, listen: &str) -> Binary {
         use std::io::{BufRead, BufReader};
+        // A state folder of the test's own: no catalog in the user's state folder.
+        let state_home = tempfile::tempdir().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+            .env("XDG_STATE_HOME", state_home.path())
             .args(["--listen", listen, "--watchdog-seconds", "0", "--store"])
             .arg(store)
             .stdout(Stdio::piped())
@@ -177,7 +182,11 @@ impl Binary {
             .strip_prefix("tensorquill-server listening on ")
             .unwrap_or_else(|| panic!("the binary did not start: {line:?}"))
             .to_string();
-        Binary { child, address }
+        Binary {
+            child,
+            address,
+            _state_home: state_home,
+        }
     }
 
     pub fn url(&self) -> String {

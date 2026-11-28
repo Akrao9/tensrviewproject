@@ -362,10 +362,15 @@ struct Binary {
     child: std::process::Child,
     address: String,
     stderr: std::thread::JoinHandle<String>,
+    /// The server's own state folder (`XDG_STATE_HOME`), kept while it runs.
+    _state_home: tempfile::TempDir,
 }
 
 fn spawn_binary(store: &Path) -> Binary {
+    // A state folder of the test's own: no catalog in the user's state folder.
+    let state_home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", state_home.path())
         .args(["--listen", "127.0.0.1:0", "--store"])
         .arg(store)
         .args([
@@ -399,6 +404,7 @@ fn spawn_binary(store: &Path) -> Binary {
         child,
         address: format!("http://{address}"),
         stderr,
+        _state_home: state_home,
     }
 }
 
