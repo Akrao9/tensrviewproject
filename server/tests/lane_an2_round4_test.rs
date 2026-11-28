@@ -478,7 +478,13 @@ async fn clients_that_do_not_take_wide_pages_leave_small_answers_free() {
             .unwrap();
         stalled.push(stream);
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Round six: each stalled page is built, or refused, before the small answers are asked for (its
+    // first bytes are on its socket): under a build beside the test a debug build of a page outlasted
+    // the 2 s this waited, and held the one read permit.
+    for stream in &mut stalled {
+        let mut first = [0u8; 1];
+        let _ = tokio::time::timeout(Duration::from_secs(30), stream.peek(&mut first)).await;
+    }
     for path in ["/v1/runs", "/v1/runs/an-run", "/v1/runs/an-run/status"] {
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream

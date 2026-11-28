@@ -637,13 +637,19 @@ impl Grant {
 
 impl Drop for Grant {
     fn drop(&mut self) {
+        // The share comes back and the cut is over under one lock: a waiter never sees the cut over
+        // with the share not yet back, which would have it cut a second holder.
         let mut state = self.budget.lock();
         state.holders.retain(|(id, _)| *id != self.id);
         if state.cutting == Some(self.id) {
             state.cutting = None;
         }
+        state.used = state.used.saturating_sub(self.bytes);
         drop(state);
-        self.budget.release(self.bytes);
+        self.budget
+            .given_back
+            .fetch_add(self.bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        self.budget.released.notify_waiters();
     }
 }
 

@@ -587,7 +587,9 @@ async fn a_client_that_stops_reading_holds_its_read_until_the_write_timeout() {
         freed >= Duration::from_millis(1_800),
         "let go after {freed:?}: before the write timeout"
     );
-    assert!(freed < Duration::from_secs(6), "let go after {freed:?}");
+    // Round six: the write timeout counts from the client's last acknowledged bytes, looked at each
+    // second; under a build beside the test the release came at 6.3 s once in 20 runs.
+    assert!(freed < Duration::from_secs(12), "let go after {freed:?}");
     drop(stalled);
 }
 

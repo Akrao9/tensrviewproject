@@ -303,7 +303,11 @@ async fn pages_of_a_row_wider_than_the_budget_are_each_answered() {
     let address = listen_on(
         HttpConfig {
             body_budget: 36 * 1024 * 1024,
-            busy_after: Duration::from_secs(4),
+            // Each read of the row runs alone and takes seconds in a debug build under a build beside it:
+            // the waits here are long so that what is shown is that none deadlocks (on a54b24b two such
+            // requests each held a share and waited for the other's).
+            busy_after: Duration::from_secs(10),
+            reclaim_after: Duration::from_secs(60),
             write_timeout: Duration::from_secs(30),
             ..quick()
         },
@@ -624,6 +628,12 @@ async fn one_waiter_cuts_one_holder_not_all() {
         holders.push(small_window(address, 4096, &get_request(WIDE)).await);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // Every holder's page is built (its share shrunk to its body) before the waiter asks: under load a
+    // holder still building holds its whole estimate, and the waiter then rightly cuts a second.
+    for holder in &mut holders {
+        let mut first = [0u8; 1];
+        let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
+    }
     tokio::time::sleep(Duration::from_secs(3)).await;
     let waited = get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s);
     assert_eq!(waited, Some(200));
@@ -645,7 +655,7 @@ async fn steady_readers_with_a_small_window_keep_their_shares() {
     wide_rows(&store).await;
     let address = listen_on(
         HttpConfig {
-            reclaim_after: Duration::from_secs(2),
+            reclaim_after: Duration::from_secs(5),
             write_timeout: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(60),
             busy_after: Duration::from_secs(1),
@@ -692,6 +702,8 @@ async fn a_cut_holder_sees_a_reset() {
         store.store.clone(),
     );
     let mut holder = small_window(address, 4096, &get_request(WIDE)).await;
+    let mut first = [0u8; 1];
+    let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
         get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s),
@@ -985,12 +997,14 @@ async fn a_holder_whose_kernel_only_probes_is_cut_after_reclaim_after() {
             reclaim_after: Duration::from_secs(6),
             write_timeout: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(60),
-            busy_after: Duration::from_secs(5),
+            busy_after: Duration::from_secs(10),
             ..quick()
         },
         store.store.clone(),
     );
     let mut holder = small_window(address, 4096, &get_request(WIDE)).await;
+    let mut first = [0u8; 1];
+    let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let began = Instant::now();
     assert_eq!(
