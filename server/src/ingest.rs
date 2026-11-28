@@ -66,6 +66,27 @@
 //! batch's metadata may also claim where it begins, `start_byte_offset` (senders from wave AE on):
 //! a server that has acknowledged nothing for the rank since it started names the refused range
 //! from there, and acknowledges 0, as it does without the claim.
+//!
+//! A batch's metadata may also carry the end message (the folder route's page, section 9, senders from
+//! lane FR-3 on): `end_version` on every batch of a stream that sends its rank's end, and `rank_end` on
+//! the empty last batch of the sender's own close. That batch is taken as any batch of no rows is (at
+//! offset 0 it is the store question, after rows it is acknowledged to the rows' end), and the end counts
+//! only once the request has ended without error and the rank's rows are stored: then the watchdog is
+//! told the stream closed with its end, or, for a stream that declared it and sent none, as a dropped
+//! stream (`watchdog::StreamClose`). A sender older than the keys is read as before. Neither key ever
+//! refuses a batch: the metadata is read and checked as the base reads it, with neither key known to that
+//! pass, and the two keys are read after in passes of their own whose failure refuses nothing
+//! ([`end_keys`]: an `end_version` that cannot be read declares the end message, a `rank_end` that cannot be
+//! read is no end).
+//!
+//! The folder route's reader (`--records`, lane FR-2) hands the server what it reads from a records
+//! folder through entries that do what a stream's do: [`FolderRows`] for a rank's rows, and
+//! [`Ingest::folder_beat`], [`Ingest::folder_end`], [`Ingest::folder_liveness`] and
+//! [`Ingest::folder_lines`] for its beat file, its end marker or stop notice, whether its liveness can be
+//! judged, and the lines it skipped and left out; a look that shows nothing new about a rank of a settled
+//! run the server let go of, or did not take up at a restart, changes nothing and writes nothing
+//! (`Ingest::nothing_new`). [`Ingest::held`] gives the read API what a rank holds
+//! and has not stored (`WAVE_AN_CONTRACT.md` section 4), from a copy kept beside the rank's buffer.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -96,7 +117,9 @@ use crate::lock::locked;
 /// A rank's last batch hashes: step -> (data rank, hash).
 type DataWindow = BTreeMap<i64, (Option<i64>, String)>;
 use crate::storage::{AttemptOrder, Storage};
-use crate::watchdog::{RankReport, Watchdog, WatchdogConfig, DEFAULT_WATCHDOG_INTERVAL};
+use crate::watchdog::{
+    FolderBeat, RankEnd, RankReport, StreamClose, Watchdog, WatchdogConfig, DEFAULT_WATCHDOG_INTERVAL,
+};
 
 /// The batch metadata versions this server takes: 1, a protocol 4 sender's, and 2, protocol 5's
 /// layout (`WAVE_AL_CONTRACT.md` section 3, D6). Any other refuses the stream.
@@ -365,6 +388,179 @@ struct BatchMetadata {
     /// `Ingest::confirm_refusal`); never an acknowledgement and never a position the server keeps.
     #[serde(default)]
     start_byte_offset: Option<i64>,
+    // The end message's keys (`end_version`, `rank_end`) are not read here: this pass reads the metadata
+    // as a server older than them does, so nothing in them can refuse a batch. [`end_keys`] reads them.
+}
+
+/// The end message's keys of one batch's metadata (the folder route's page, section 9; senders from lane
+/// FR-3 on): whether it declares the end message (`end_version`, on every batch of a stream that sends its
+/// rank's end at its close), and the rank's end it carries (`rank_end`, on the empty last batch of the
+/// sender's own close, [`RankEnd::from_end_message`]).
+///
+/// Read in passes of their own, after the metadata was read and checked as the base reads it
+/// (`batch_metadata`, which knows neither key), so that no value of either refuses a batch the base takes:
+/// a failure here refuses nothing. First both keys at once; when that fails (a lone surrogate escape or
+/// bytes that are not UTF-8 in a string, a number past the float range, a key given twice: anything in
+/// them serde_json refuses to read, which the base passes over under an unknown key), each key alone:
+/// - an `end_version` that cannot be read declares the end message: the key is there and not null, and
+///   only a sender of the end message writes it. So that stream's clean close with no end that can be
+///   read is a dropped stream (`without_notice`), never `finished`: less than the run may be, never more.
+/// - a `rank_end` that cannot be read is no end, as one that can be read and is not an end.
+///
+/// An `end_version` of any value but null declares it; null and an absent key do not.
+fn end_keys(app_metadata: &[u8]) -> (bool, Option<RankEnd>) {
+    #[derive(Deserialize)]
+    struct Both {
+        #[serde(default)]
+        end_version: Option<Lenient>,
+        #[serde(default)]
+        rank_end: Option<EndObject>,
+    }
+    #[derive(Deserialize)]
+    struct Version {
+        #[serde(default)]
+        end_version: Option<Lenient>,
+    }
+    #[derive(Deserialize)]
+    struct End {
+        #[serde(default)]
+        rank_end: Option<EndObject>,
+    }
+    let end = |object: Option<EndObject>| match object {
+        Some(EndObject(Some(fields))) => RankEnd::from_end_message(&serde_json::Value::Object(fields)),
+        _ => None,
+    };
+    if let Ok(both) = serde_json::from_slice::<Both>(app_metadata) {
+        return (both.end_version.is_some(), end(both.rank_end));
+    }
+    let declared = serde_json::from_slice::<Version>(app_metadata).map_or(true, |keys| keys.end_version.is_some());
+    let rank_end = serde_json::from_slice::<End>(app_metadata)
+        .ok()
+        .and_then(|keys| end(keys.rank_end));
+    (declared, rank_end)
+}
+
+/// A value of a batch's end keys, read whatever it is: a scalar kept, an array or object consumed
+/// without being kept (as an unknown key is, with no nesting limit), so no value refuses a batch that
+/// a server older than the key takes. A `Value` would refuse one nested past serde_json's limit of 128.
+enum Lenient {
+    Scalar(serde_json::Value),
+    Other,
+}
+
+impl Lenient {
+    fn into_json(self) -> serde_json::Value {
+        match self {
+            Lenient::Scalar(value) => value,
+            // Not a word and not a number: read as no reason, no outcome and no step.
+            Lenient::Other => serde_json::Value::Array(Vec::new()),
+        }
+    }
+}
+
+struct LenientVisitor;
+
+impl<'de> serde::de::Visitor<'de> for LenientVisitor {
+    type Value = Lenient;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Lenient, E> {
+        Ok(Lenient::Scalar(serde_json::Value::Null))
+    }
+    fn visit_none<E>(self) -> Result<Lenient, E> {
+        Ok(Lenient::Scalar(serde_json::Value::Null))
+    }
+    fn visit_bool<E>(self, value: bool) -> Result<Lenient, E> {
+        Ok(Lenient::Scalar(value.into()))
+    }
+    fn visit_i64<E>(self, value: i64) -> Result<Lenient, E> {
+        Ok(Lenient::Scalar(value.into()))
+    }
+    fn visit_u64<E>(self, value: u64) -> Result<Lenient, E> {
+        Ok(Lenient::Scalar(value.into()))
+    }
+    fn visit_f64<E>(self, value: f64) -> Result<Lenient, E> {
+        Ok(Lenient::Scalar(value.into()))
+    }
+    fn visit_str<E>(self, value: &str) -> Result<Lenient, E> {
+        Ok(Lenient::Scalar(value.into()))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Lenient, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(Lenient::Other)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Lenient, A::Error> {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(Lenient::Other)
+    }
+}
+
+impl<'de> Deserialize<'de> for Lenient {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(LenientVisitor)
+    }
+}
+
+/// `rank_end` read whatever it is: an object's keys that an end has (`state`, `outcome`, `exception`,
+/// `reason`, `step`), each read as [`Lenient`], and none for any other value. The other keys are consumed
+/// and not kept.
+struct EndObject(Option<serde_json::Map<String, serde_json::Value>>);
+
+const END_KEYS: [&str; 5] = ["state", "outcome", "exception", "reason", "step"];
+
+impl<'de> Deserialize<'de> for EndObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = EndObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<EndObject, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if END_KEYS.contains(&key.as_str()) {
+                        let value = map.next_value::<Lenient>()?.into_json();
+                        fields.insert(key, value);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(EndObject(Some(fields)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<EndObject, A::Error> {
+                LenientVisitor.visit_seq(seq).map(|_| EndObject(None))
+            }
+            fn visit_unit<E>(self) -> Result<EndObject, E> {
+                Ok(EndObject(None))
+            }
+            fn visit_none<E>(self) -> Result<EndObject, E> {
+                Ok(EndObject(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<EndObject, E> {
+                Ok(EndObject(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<EndObject, E> {
+                Ok(EndObject(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<EndObject, E> {
+                Ok(EndObject(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<EndObject, E> {
+                Ok(EndObject(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<EndObject, E> {
+                Ok(EndObject(None))
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
 }
 
 /// One `DoPut` stream of a rank: the attempt its first batch named, and whether it counts for the
@@ -480,8 +676,11 @@ impl Drop for HeldBuffer<'_> {
             detect_off: buffer.detect_off,
             replay_failures: buffer.replay_failures,
             replay_after: buffer.replay_after,
+            held: buffer.held.clone(),
             ..RankBuffer::default()
         };
+        // What it held is dropped: nothing is held now.
+        buffer.note_held();
     }
 }
 
@@ -551,6 +750,10 @@ struct RankBuffer {
     /// How many times what this server held of the rank and had not stored was dropped after a panic
     /// while it was held (`HeldBuffer`, lane AR-4).
     faults: u64,
+    /// [`Held`], kept beside the buffer: set as rows are taken and cleared as they are stored, under the
+    /// rank buffer lock, and read without it ([`Ingest::held`]). The same one for the buffer's life, a
+    /// panic's reset included, so the copy `Ingest` keeps per rank is never another's.
+    held: Arc<Mutex<Option<Held>>>,
 }
 
 /// A rank's buffered scalar-only rows: the rows whose `seq` is not null, of one attempt.
@@ -570,6 +773,15 @@ struct ScalarBuffer {
 }
 
 impl RankBuffer {
+    /// Sets [`Held`] to what the buffer holds now.
+    fn note_held(&self) {
+        *locked(&self.held) = (self.rows > 0).then_some(Held {
+            rows: self.rows as u64,
+            first_step: self.min_step,
+            last_step: self.max_step,
+        });
+    }
+
     /// The buffered part holds a row of `attempt` at `step`. Its batches' steps rise from one row to
     /// the next and from one batch to the next, so each batch is searched by its bounds.
     fn holds(&self, attempt: i64, step: i64) -> bool {
@@ -625,6 +837,18 @@ impl RankBuffer {
     fn retries_tried(&self) -> (u32, u32, u64) {
         (self.report_failures, self.replay_failures, self.rebuilds)
     }
+}
+
+/// What a rank's buffer holds and has not stored (`WAVE_AN_CONTRACT.md` section 4): its step rows, and
+/// the first and last of their steps. Scalar-only rows are not counted: they are not steps. The rows are
+/// of the buffered attempt (one part holds one attempt), which is the owner's except while rows of
+/// another attempt (a backlog) wait. Read by the read API through [`Ingest::held`], never under the
+/// rank buffer lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub rows: u64,
+    pub first_step: i64,
+    pub last_step: i64,
 }
 
 /// What the pieces of one batch taken so far were (`Ingest::take_pieces`): the owner attempt's
@@ -717,6 +941,16 @@ pub struct Ingest {
     /// The streams open per rank, with the attempt each named (RS01's open case).
     streams: Mutex<HashMap<Key, Vec<OpenStream>>>,
     next_stream: std::sync::atomic::AtomicU64,
+    /// Each rank buffer's [`Held`], by rank, so the read API reads it without the rank buffer lock
+    /// ([`Ingest::held`]). An entry is made with its buffer and goes with it. Locked after `buffers`,
+    /// never before.
+    held: Mutex<HashMap<Key, Arc<Mutex<Option<Held>>>>>,
+    /// What the folder's looks at a rank of a settled run this server let go of are compared against
+    /// ([`watchdog::LetGo`]), by run: `Some` with each rank's from the status the run was let go of with
+    /// (`evict_run`) or, after a restart, from the store's `watchdog.json`, read once at the first look;
+    /// `None` for a run whose status is not settled or that has none (every look at it is news). A rank's
+    /// goes once a look at it shows something new, and the run's when it is let go of again.
+    let_go: Mutex<HashMap<String, Option<HashMap<i32, crate::watchdog::LetGo>>>>,
 }
 
 impl Ingest {
@@ -749,6 +983,8 @@ impl Ingest {
             order_locks: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             next_stream: std::sync::atomic::AtomicU64::new(0),
+            held: Mutex::new(HashMap::new()),
+            let_go: Mutex::new(HashMap::new()),
             used: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             stopping: tokio::sync::watch::Sender::new(false),
@@ -1038,7 +1274,27 @@ impl Ingest {
     }
 
     fn buffer(&self, key: &Key) -> Arc<tokio::sync::Mutex<RankBuffer>> {
-        locked(&self.buffers).entry(key.clone()).or_default().clone()
+        let mut buffers = locked(&self.buffers);
+        if let Some(buffer) = buffers.get(key) {
+            return buffer.clone();
+        }
+        let buffer = RankBuffer::default();
+        locked(&self.held).insert(key.clone(), buffer.held.clone());
+        let buffer = Arc::new(tokio::sync::Mutex::new(buffer));
+        buffers.insert(key.clone(), buffer.clone());
+        buffer
+    }
+
+    /// What the rank's buffer holds and has not stored (`WAVE_AN_CONTRACT.md` section 4: the rows above
+    /// `stored_through`), for the read API: none when it holds no step row, or this server holds nothing
+    /// of the rank (a read-only server, another server's run, a run let go of). Read from the copy kept
+    /// beside the buffer, so it never waits for the rank buffer lock (a flush, a rebuild of the rank's
+    /// detectors): it takes two standard mutexes, each for one read, and may be a batch behind a flush
+    /// in progress.
+    pub fn held(&self, run_id: &str, rank: i32) -> Option<Held> {
+        let held = locked(&self.held).get(&(run_id.to_string(), rank)).cloned()?;
+        let held = *locked(&held);
+        held
     }
 
     fn all_buffers(&self) -> Vec<(Key, Arc<tokio::sync::Mutex<RankBuffer>>)> {
@@ -1310,6 +1566,7 @@ impl Ingest {
             #[cfg(test)]
             injected::here(&key.0, injected::Point::Accept);
             buffer.batches.push(batch);
+            buffer.note_held();
             return Ok((Some((last, rows)), not_newer));
         }
         // No row kept: a step is confirmed late only behind a row of the open part (`open`).
@@ -1437,6 +1694,7 @@ impl Ingest {
             buffer.rows = 0;
             buffer.bytes = 0;
             buffer.since = None;
+            buffer.note_held();
         }
         // Then the scalar-only rows, in an object of their own (`WAVE_AL_CONTRACT.md` section 4.5),
         // and only then the acknowledgement: an offset is acknowledged once every row before it is
@@ -1883,9 +2141,13 @@ impl Ingest {
         key: &mut Option<Key>,
         stream_id: u64,
         ack: &AckSender,
-    ) -> Result<(), Status> {
+    ) -> Result<StreamClose, Status> {
         let mut decoder = Decoder::new();
         let mut named = false;
+        // The end message (section 9 of the folder route's page): whether a batch declared it, and the
+        // last end sent. It counts only once the request has ended without error and the rank's rows
+        // are stored, below; on any error before that the stream is no end.
+        let (mut declared, mut rank_end) = (false, None);
         let tally = &ack.tally;
         while let Some(data) = stream.next().await {
             // A message is read from the transport first, then decoded on its own, so the guard around
@@ -1922,28 +2184,19 @@ impl Ingest {
             let key = key
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("the first message needs a FlightDescriptor"))?;
-            let metadata = batch_metadata(key, &message.inner.app_metadata)?;
-            if let (false, Some(sender)) = (named, metadata.sender_attempt) {
-                // The first batch names the attempt whose process sends the stream: a claim.
-                self.place(key, Some(sender), &[]).await?;
-                if let Some(open) = locked(&self.streams)
-                    .get_mut(key)
-                    .and_then(|streams| streams.iter_mut().find(|open| open.id == stream_id))
-                {
-                    open.attempt = Some(sender);
-                }
-                named = true;
-                self.reconcile_streams(key);
-            }
-            let question = batch.num_rows() == 0 && metadata.end_byte_offset == 0;
-            self.accept(key, batch, &metadata, ack).await?;
-            if !question {
-                tally.accepted.store(metadata.end_byte_offset, Ordering::SeqCst);
-            }
-            // After the rows, which matter more: a manifest that cannot be stored never
-            // refuses a batch.
-            if let Some(manifest) = metadata.run_manifest {
-                self.store_manifest(&key.0, manifest).await;
+            let (declares, end) = self
+                .take_batch(
+                    key,
+                    Some(stream_id),
+                    &mut named,
+                    batch,
+                    &message.inner.app_metadata,
+                    ack,
+                )
+                .await?;
+            declared |= declares;
+            if let Some(end) = end {
+                rank_end = Some(end);
             }
         }
         tally.half_closed.store(true, Ordering::SeqCst);
@@ -1953,7 +2206,52 @@ impl Ingest {
             }
             self.flush_key(key).await?; // end of stream
         }
-        Ok(())
+        Ok(match (rank_end, declared) {
+            (Some(end), _) => StreamClose::Clean(Some(end)),
+            (None, true) => StreamClose::DeclaredWithoutEnd,
+            (None, false) => StreamClose::Clean(None),
+        })
+    }
+
+    /// One batch of a rank, as a stream takes it: its metadata read and checked against the rank, the
+    /// attempt its first batch names placed as a claim (`named`; `stream_id` is the stream's, none for
+    /// the folder's rows), the rows taken (`accept`), and its run manifest stored. Returns the end
+    /// message's keys (`end_keys`), read once the batch is taken.
+    async fn take_batch(
+        &self,
+        key: &Key,
+        stream_id: Option<u64>,
+        named: &mut bool,
+        batch: RecordBatch,
+        app_metadata: &[u8],
+        ack: &AckSender,
+    ) -> Result<(bool, Option<RankEnd>), Status> {
+        let mut metadata = batch_metadata(key, app_metadata)?;
+        if let (false, Some(sender)) = (*named, metadata.sender_attempt) {
+            // The first batch names the attempt whose process sends the stream: a claim.
+            self.place(key, Some(sender), &[]).await?;
+            if let Some(stream_id) = stream_id {
+                if let Some(open) = locked(&self.streams)
+                    .get_mut(key)
+                    .and_then(|streams| streams.iter_mut().find(|open| open.id == stream_id))
+                {
+                    open.attempt = Some(sender);
+                }
+            }
+            *named = true;
+            self.reconcile_streams(key);
+        }
+        let question = batch.num_rows() == 0 && metadata.end_byte_offset == 0;
+        self.accept(key, batch, &metadata, ack).await?;
+        if !question {
+            ack.tally.accepted.store(metadata.end_byte_offset, Ordering::SeqCst);
+        }
+        // After the rows, which matter more: a manifest that cannot be stored never
+        // refuses a batch.
+        if let Some(manifest) = metadata.run_manifest.take() {
+            self.store_manifest(&key.0, manifest).await;
+        }
+        Ok(end_keys(app_metadata))
     }
 
     /// The rank buffer `buffer`, locked, set back to what a restart leaves if a panic unwinds while it
@@ -2028,10 +2326,10 @@ impl Ingest {
         );
     }
 
-    /// Records how a stream ended: cleanly (the sender closed it) or not (an error or a drop). A
-    /// stream of an attempt that does not own the rank no longer counts, and its end changes
-    /// nothing (contract 1).
-    fn stream_ended(&self, key: &Key, stream_id: u64, clean: bool) {
+    /// Records how a stream ended (`close`): cleanly, with or without its end, or not (an error or a
+    /// drop, or a declared end that did not come). A stream of an attempt that does not own the rank no
+    /// longer counts, and its end changes nothing (contract 1).
+    fn stream_ended(&self, key: &Key, stream_id: u64, close: StreamClose) {
         let counted = {
             let mut streams = locked(&self.streams);
             let open = streams.get_mut(key);
@@ -2048,7 +2346,7 @@ impl Ingest {
             counted
         };
         if counted {
-            self.watchdog.stream_ended(key, clean, Instant::now());
+            self.watchdog.stream_closed(key, close, Instant::now());
         }
     }
 
@@ -2152,6 +2450,168 @@ impl Ingest {
             stack,
         );
         Ok(())
+    }
+
+    /// Whether a folder's look at `key` shows nothing new about a rank of a settled run this server let go
+    /// of (finished or abandoned, written so, and let go of by `evict_run`, or not taken up by a restarted
+    /// server): then the look changes nothing and writes nothing, and the caller returns at once. `unchanged`
+    /// compares the look with what the run's status says of the rank ([`watchdog::LetGo`]). A rank the
+    /// watchdog holds, one of a run whose status is not settled or that has none, and one the status does
+    /// not name, are never so: every look at them is taken. A look that shows something new is taken, and
+    /// the rank is watched afresh from it, as a rank of a let-go run that comes back over a stream is. The
+    /// store's status is read once a run, at its first look since the server started; when it cannot be
+    /// read the look is refused with `UNAVAILABLE` (nothing changed), and the next look tries again.
+    async fn nothing_new(
+        &self,
+        key: &Key,
+        unchanged: impl Fn(&crate::watchdog::LetGo) -> bool,
+    ) -> Result<bool, Status> {
+        if self.watchdog.holds(key) {
+            return Ok(false);
+        }
+        let known = locked(&self.let_go)
+            .get(&key.0)
+            .map(|ranks| ranks.as_ref().and_then(|ranks| ranks.get(&key.1)).map(&unchanged));
+        let verdict = match known {
+            Some(verdict) => verdict,
+            None => {
+                let status = self
+                    .storage
+                    .read_status(&key.0)
+                    .await
+                    .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+                let ranks = status.as_ref().and_then(crate::watchdog::let_go_ranks);
+                let verdict = ranks.as_ref().and_then(|ranks| ranks.get(&key.1)).map(&unchanged);
+                locked(&self.let_go).entry(key.0.clone()).or_insert(ranks);
+                verdict
+            }
+        };
+        if verdict == Some(false) {
+            if let Some(Some(ranks)) = locked(&self.let_go).get_mut(&key.0) {
+                ranks.remove(&key.1);
+            }
+        }
+        Ok(verdict == Some(true))
+    }
+
+    /// One look at a folder's rank's beat file (lane FR-2's folder reader; the folder route's page,
+    /// sections 5.3 and 6), the entry that does for a folder what the `heartbeat` action does for a
+    /// stream. Its attempt is placed in the rank's order first, as a heartbeat's is (refused with
+    /// `UNAVAILABLE` when that cannot be stored, as a heartbeat is); then [`Watchdog::folder_beat`] takes
+    /// it. It may be called at every look, changed or not (a look with the same `(attempt, beat)` is no
+    /// beat, and costs a lookup; one that shows nothing new about a rank of a run this server let go of
+    /// changes nothing, `nothing_new`), and at least once a beat interval, so the rank's freshness is
+    /// judged as the file is seen; never with a time from the file. Returns whether the look was a beat.
+    /// A run ID or rank a stream could not name is refused with `INVALID_ARGUMENT`, as a stream's
+    /// descriptor is.
+    pub async fn folder_beat(&self, run_id: &str, rank: i32, beat: &FolderBeat) -> Result<bool, Status> {
+        let key = folder_key(run_id, rank)?;
+        if self.nothing_new(&key, |rank| rank.beat_unchanged(beat)).await? {
+            return Ok(false);
+        }
+        if let Some(attempt) = beat.attempt {
+            self.place(&key, Some(attempt), &[]).await?;
+        }
+        let taken = self.watchdog.folder_beat(&key, beat, Instant::now());
+        if beat.attempt.is_some() {
+            self.reconcile_streams(&key);
+        }
+        Ok(taken)
+    }
+
+    /// A folder's rank's end (lane FR-2; sections 5.1 and 9 of the folder route's page): `Some` for an
+    /// end marker (`RankEnd::closed` with its `outcome` and `exception`) or a stop notice
+    /// (`RankEnd::capture_stopped` with its `reason` and `step`) that matches the records file's size,
+    /// the notice when there are both; `None` when the reader no longer finds one it gave (see
+    /// [`Watchdog::folder_end`]). The same `ended` a stream's end batch gives. May be given at every look.
+    ///
+    /// `attempt` is the attempt the marker or notice names: placed in the rank's order as a beat's is
+    /// (refused with `UNAVAILABLE` when that cannot be stored), then a claim, so an end of an attempt placed
+    /// before the owner is not taken (`false`). `false` too for a look that shows nothing new about a rank
+    /// of a run this server let go of (`nothing_new`), which changes nothing.
+    pub async fn folder_end(
+        &self,
+        run_id: &str,
+        rank: i32,
+        end: Option<RankEnd>,
+        attempt: Option<i64>,
+    ) -> Result<bool, Status> {
+        let key = folder_key(run_id, rank)?;
+        if self
+            .nothing_new(&key, |rank| rank.end_unchanged(end.as_ref(), attempt))
+            .await?
+        {
+            return Ok(false);
+        }
+        if let (Some(_), Some(attempt)) = (&end, attempt) {
+            self.place(&key, Some(attempt), &[]).await?;
+        }
+        let taken = self.watchdog.folder_end(&key, end, attempt, Instant::now());
+        if attempt.is_some() {
+            self.reconcile_streams(&key);
+        }
+        Ok(taken)
+    }
+
+    /// Whether a folder's rank's liveness can be judged (lane FR-2; section 5.4 of the folder route's
+    /// page): `Some(reason)` for a rank with no beat file, and for every rank of a records folder on a
+    /// network filesystem; `None` once it can be, by its beat file. See [`Watchdog::folder_liveness`]. A
+    /// look that shows nothing new about a rank of a run this server let go of changes nothing.
+    pub async fn folder_liveness(&self, run_id: &str, rank: i32, not_checked: Option<&str>) -> Result<(), Status> {
+        let key = folder_key(run_id, rank)?;
+        if self
+            .nothing_new(&key, |rank| rank.liveness_unchanged(not_checked))
+            .await?
+        {
+            return Ok(());
+        }
+        self.watchdog.folder_liveness(&key, not_checked, Instant::now());
+        Ok(())
+    }
+
+    /// The lines of a folder's rank's records file its reader skipped and left out (lane FR-2; section
+    /// 2.2 of the folder route's page): the totals it keeps in its offset object, written in the rank's
+    /// entry as `lines_skipped` and `lines_left_out` when not zero. A look that shows nothing new about a
+    /// rank of a run this server let go of changes nothing.
+    pub async fn folder_lines(
+        &self,
+        run_id: &str,
+        rank: i32,
+        lines_skipped: u64,
+        lines_left_out: u64,
+    ) -> Result<(), Status> {
+        let key = folder_key(run_id, rank)?;
+        if self
+            .nothing_new(&key, |rank| rank.lines_unchanged(lines_skipped, lines_left_out))
+            .await?
+        {
+            return Ok(());
+        }
+        self.watchdog
+            .folder_lines(&key, lines_skipped, lines_left_out, Instant::now());
+        Ok(())
+    }
+
+    /// The rows of a folder's rank (lane FR-2; the folder route's page, sections 1 and 10), taken as one
+    /// `DoPut` stream of the rank takes them: [`FolderRows`]. A run ID or rank a stream could not name is
+    /// refused with `INVALID_ARGUMENT`, as a stream's descriptor is.
+    pub fn folder_rows(self: &Arc<Self>, run_id: &str, rank: i32) -> Result<FolderRows, Status> {
+        let key = folder_key(run_id, rank)?;
+        let (responses, acks) = mpsc::unbounded_channel();
+        Ok(FolderRows {
+            ingest: self.clone(),
+            key,
+            ack: AckSender {
+                responses,
+                tally: Arc::new(StreamTally {
+                    acknowledged: std::sync::atomic::AtomicI64::new(-1),
+                    accepted: std::sync::atomic::AtomicI64::new(-1),
+                    ..StreamTally::default()
+                }),
+            },
+            acks,
+            named: false,
+        })
     }
 
     /// The progress status of every run, as the server sees it now.
@@ -2335,12 +2795,20 @@ impl Ingest {
                 return false;
             }
         }
-        if !self.watchdog.evict(run_id, now) {
+        let (evicted, remembered) = self.watchdog.evict_remembering(run_id, now);
+        if !evicted {
             return false;
         }
+        // What a look at the run is compared against from now (folder route; the run's status as it was
+        // let go of with), or, when nothing of it was held, the store's status at the next look.
+        match remembered {
+            Some(ranks) => locked(&self.let_go).insert(run_id.to_string(), Some(ranks)),
+            None => locked(&self.let_go).remove(run_id),
+        };
         for key in &keys {
             buffers.remove(key);
         }
+        locked(&self.held).retain(|key, _| key.0 != run_id);
         locked(&self.reports).retain(|key, _| key.0 != run_id);
         locked(&self.stored).retain(|key, _| key.0 != run_id);
         locked(&self.data_windows).remove(run_id);
@@ -2419,7 +2887,7 @@ impl Ingest {
                 "replica": replica_version,
                 "run_state": status["run_state"],
                 "ranks": status["ranks"].as_array().map(|ranks| {
-                    ranks.iter().map(|r| (r["rank"].clone(), r["state"].clone(), r["stream"].clone(), r["last_step"].clone(), r["phase"].clone(), r["severity"].clone(), r["stack"].is_object(), (r["attempt"].clone(), r["attempt_without_steps"].clone(), r["superseded_rows"].clone(), r["capture_stopped"]["reason"].clone()), r["dropped_row_keys"].clone(), (r["refused_batch_keys"].clone(), r["rows_not_newer"].clone(), r["late_steps_confirmed"].clone(), r["scalars_not_newer"].clone()))).collect::<Vec<_>>()
+                    ranks.iter().map(|r| (r["rank"].clone(), r["state"].clone(), r["stream"].clone(), r["last_step"].clone(), r["phase"].clone(), r["severity"].clone(), r["stack"].is_object(), (r["attempt"].clone(), r["attempt_without_steps"].clone(), r["superseded_rows"].clone(), r["capture_stopped"]["reason"].clone()), r["dropped_row_keys"].clone(), (r["refused_batch_keys"].clone(), r["rows_not_newer"].clone(), r["late_steps_confirmed"].clone(), r["scalars_not_newer"].clone()), (r["ended"].clone(), r["liveness"].clone(), r["lines_skipped"].clone(), r["lines_left_out"].clone()))).collect::<Vec<_>>()
                 }),
             })
             .to_string();
@@ -2476,6 +2944,107 @@ impl Ingest {
             }
         })
     }
+}
+
+/// The rows of one rank of a records folder (lane FR-2's folder reader), taken as one `DoPut` stream of
+/// the rank takes them: each batch (one the converter makes, `convert`, with the metadata the sender
+/// would give it, version 2) read and checked as a stream's batch is (`batch_metadata`: the version, the
+/// run and rank, the world size), its attempts placed, its rows past the step and `seq` watermarks kept
+/// and dropped and counted as a stream's are (`accept`), stored in a part every `flush_steps` steps or
+/// `flush_interval` (the timed flush), and only then acknowledged. The rank's liveness and end are not
+/// this one's: they are its beat file's and its end marker's ([`Ingest::folder_beat`],
+/// [`Ingest::folder_end`]), so nothing here opens or ends a stream of the rank for the watchdog.
+///
+/// The reader moves a records file's offset only to an offset acknowledged here ([`FolderRows::acknowledged`]),
+/// so a step is never lost and the watermarks, read again from the store, store none twice (section 10,
+/// F4). After an error, as after a stream's, the reader makes another one and reads again from the
+/// offset last acknowledged. One a rank at a time; [`FolderRows::close`] at the end, which stores what is
+/// held and lets the rank go once nothing more is to be acknowledged.
+pub struct FolderRows {
+    ingest: Arc<Ingest>,
+    key: Key,
+    ack: AckSender,
+    acks: mpsc::UnboundedReceiver<Result<PutResult, Status>>,
+    named: bool,
+}
+
+impl FolderRows {
+    /// One batch, as a stream's batch is taken: `Ok` once its rows are held (stored and acknowledged
+    /// when a part is written, not before), or the status a stream would have ended with (nothing of the
+    /// batch kept but what a stream would have kept).
+    pub async fn put(&mut self, batch: RecordBatch, app_metadata: &[u8]) -> Result<(), Status> {
+        let tally = &self.ack.tally;
+        tally.batches.fetch_add(1, Ordering::SeqCst);
+        tally.rows.fetch_add(batch.num_rows() as u64, Ordering::SeqCst);
+        tally.bytes.fetch_add(app_metadata.len() as u64, Ordering::SeqCst);
+        self.ingest
+            .take_batch(&self.key, None, &mut self.named, batch, app_metadata, &self.ack)
+            .await
+            .map(|_| ())
+    }
+
+    /// The highest offset acknowledged so far (every row before it stored), none before the first. The
+    /// timed flush acknowledges too, between calls.
+    pub fn acknowledged(&mut self) -> Option<i64> {
+        while self.acks.try_recv().is_ok() {}
+        Some(self.ack.tally.acknowledged.load(Ordering::SeqCst)).filter(|offset| *offset >= 0)
+    }
+
+    /// Stores what the rank holds now, as a stream's end does, and returns the offset acknowledged.
+    pub async fn flush(&mut self) -> Result<Option<i64>, Status> {
+        self.ingest.flush_key(&self.key).await?;
+        Ok(self.acknowledged())
+    }
+
+    /// [`FolderRows::flush`], then lets the rank's buffer go of this one (as a stream that ends), so the
+    /// run can be let go of once it is settled.
+    pub async fn close(mut self) -> Result<Option<i64>, Status> {
+        let flushed = self.flush().await;
+        self.ingest.detach(&self.key, &self.ack).await;
+        flushed
+    }
+}
+
+/// A rank's beat file read (the folder route's page, section 5.2): `{"marker": "tensorquill_beat",
+/// "version": 1, "run_id", "rank", "attempt", "phase", "work", "beat", "interval_seconds"}`, with
+/// `capture_stopped` and `capture_stopped_step` once capture has stopped. None for bytes that are not
+/// such a file of `run_id` and `rank` (not JSON, another marker or version, another run or rank, no whole
+/// `beat` counter). The other fields are read as a heartbeat's are: the phase (40 characters, `train`
+/// when absent), the interval, the work counter, the attempt, and the capture stop's reason and step.
+/// Any other key (a time written in it among them) is not read. It reads the bytes it is given whole, with
+/// no limit of its own: the caller bounds the read (the SDK writes a beat file of a few hundred bytes).
+pub fn read_beat_file(bytes: &[u8], run_id: &str, rank: i32) -> Option<FolderBeat> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if value.get("marker")? != "tensorquill_beat" || value.get("version")? != 1 {
+        return None;
+    }
+    let beat = value.get("beat")?.as_i64()?;
+    let read: Heartbeat = serde_json::from_value(value).ok()?;
+    if read.run_id != run_id || read.rank != rank {
+        return None;
+    }
+    let stop = read.stop();
+    Some(FolderBeat {
+        attempt: read.attempt,
+        beat,
+        phase: read.phase.chars().take(40).collect(),
+        interval_seconds: read
+            .interval_seconds
+            .filter(|seconds| seconds.is_finite())
+            .unwrap_or(0.0),
+        work: read.work,
+        capture_stopped_step: stop.as_ref().and_then(|(_, step)| *step),
+        capture_stopped: stop.map(|(reason, _)| reason),
+    })
+}
+
+/// The rank a folder's entry names, checked as a stream's descriptor is (`parse_descriptor`).
+fn folder_key(run_id: &str, rank: i32) -> Result<Key, Status> {
+    parse_descriptor(&FlightDescriptor::new_path(vec![
+        "runs".to_string(),
+        run_id.to_string(),
+        format!("rank={rank}"),
+    ]))
 }
 
 /// A run ID becomes a directory name in the store, so it may hold only these characters.
@@ -3267,7 +3836,8 @@ impl FlightService for IngestService {
                 let _ = ack.responses.send(Err(Status::internal(STREAM_FAULT)));
             }
             if let Some(key) = &end.key {
-                ingest.stream_ended(key, stream_id, result.is_ok());
+                let close = result.as_ref().map_or(StreamClose::Dropped, Clone::clone);
+                ingest.stream_ended(key, stream_id, close);
                 ingest.detach(key, &ack).await;
             }
             end.say(result.as_ref().err());
@@ -3387,6 +3957,9 @@ mod lane_ar4_tests;
 
 #[cfg(test)]
 mod lane_an_t_tests;
+
+#[cfg(test)]
+mod lane_fr4_tests;
 
 /// Returns whether a cached watchdog status older than `elapsed` should be rewritten.
 ///
