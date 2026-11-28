@@ -540,7 +540,13 @@ async fn a_client_that_stops_reading_holds_its_read_until_the_write_timeout() {
         .await
         .unwrap();
     let began = Instant::now();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The stalled page is built (its first bytes are on the socket) before the others ask: under load a
+    // debug build takes longer than `busy_after` to build it, and the one read permit is held meanwhile.
+    let mut first = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(20), stalled.peek(&mut first))
+        .await
+        .expect("the stalled page was never built")
+        .unwrap();
     let (status, body) = get(address, WIDE).await;
     assert_eq!(
         (status, code(&body)),

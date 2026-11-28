@@ -872,6 +872,7 @@ async fn sigterm_flushes_the_ingest_beside_the_reads_grace() {
     };
     let _ = child.wait();
     let ended = began.elapsed();
+    eprintln!("sigterm: stored after {stored:?}, ended after {ended:?}");
     // The grace is 5 s: the flush is held to a quarter of it, the end to at least four fifths.
     assert!(stored < Duration::from_millis(1250), "the last flush waited {stored:?}");
     assert!(
