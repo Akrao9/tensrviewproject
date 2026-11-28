@@ -507,6 +507,8 @@ pub struct Progress {
     /// totals.
     lines_skipped: u64,
     lines_left_out: u64,
+    /// A stream of the rank was opened on this server (`Watchdog::open_with_no_stream`). Not carried.
+    stream_seen: bool,
 }
 
 /// The last step a session committed before its capture stopped, as its heartbeat said it
@@ -691,6 +693,7 @@ impl Progress {
             liveness_not_checked: None,
             lines_skipped: 0,
             lines_left_out: 0,
+            stream_seen: false,
         }
     }
 
@@ -1269,6 +1272,7 @@ impl Progress {
             // entry's.
             lines_skipped: entry["lines_skipped"].as_u64().unwrap_or(0),
             lines_left_out: entry["lines_left_out"].as_u64().unwrap_or(0),
+            stream_seen: false,
         })
         .map(|mut progress| {
             // A fresh window from the restart for every rank that was not finished (decided Nov 17,
@@ -1443,6 +1447,7 @@ impl Watchdog {
     pub fn stream_opened(&self, key: &Key, now: Instant) {
         self.with(key, now, |p| {
             p.open_streams += 1;
+            p.stream_seen = true;
             p.stream = Stream::Open;
             p.last_change = now;
             p.fresh = None;
@@ -1947,30 +1952,83 @@ impl Watchdog {
         (true, remembered)
     }
 
-    /// Takes up again, in their last settled state, the ranks of a run this server let go of (`ranks`, from
-    /// the status it was let go of with) other than `except`, the rank whose news brings the run back, and
-    /// any rank the watchdog holds already: so the run's status goes on naming every rank it named, and the
-    /// run is let go of again, when it settles, remembering them all. Each is read from its entry and its
-    /// `restart` carry as a restart reads it ([`Progress::restored`]), with no fresh window and no clock
-    /// started again: nothing of it changed, and the server was running all along. A finished rank reads
-    /// `finished`, with its end; a rank of an abandoned run reads as it last did, dropped since then. A
-    /// rank whose entry cannot be read is left out, as a restart leaves out a status it cannot read.
-    pub fn take_up_let_go(&self, run_id: &str, ranks: &HashMap<i32, LetGo>, except: i32, now: Instant) {
-        let mut held = locked(&self.ranks);
-        for (rank, let_go) in ranks {
-            let key = (run_id.to_string(), *rank);
-            if *rank == except || held.contains_key(&key) {
-                continue;
+    /// Takes up again a run this server let go of (settled, and its status written), from that status
+    /// (`status`, the store's `watchdog.json`), so that its status goes on naming every rank it named and,
+    /// when it settles again, it is let go of remembering them all: every rank the status names that the
+    /// watchdog does not hold, read from its entry and its `restart` carry as a restart of the server reads
+    /// it ([`Progress::restored`]), and given the order of attempts the store gave the watchdog for it, if
+    /// any, as [`Watchdog::load_order`] gives it. Called before the news that brings the run back is applied
+    /// to its rank.
+    ///
+    /// `resume`: the news is of a newer attempt than the one the rank last showed (or of none known, as a
+    /// stream that opens): the job was started again, and every rank that had not finished gets what a rank
+    /// gets at a restart of the server, a fresh window from now (its start window when it had shown no
+    /// training step), not the `lost` it last read. Otherwise the news is of the same attempt, and every
+    /// rank keeps its settled state: no fresh window and no clock started again, the server having run all
+    /// along. A finished rank reads `finished` either way, with its end. A rank whose entry cannot be read
+    /// is left out, as a restart leaves out what it cannot read, and so is `except`: on a resume, the rank
+    /// whose news brings the run back, which is watched afresh from that news, as on the base.
+    pub fn take_up(&self, run_id: &str, status: &Value, resume: bool, except: Option<i32>, now: Instant) {
+        let world_size = status["world_size"]
+            .as_i64()
+            .filter(|size| world_size_taken(*size))
+            .and_then(|size| i32::try_from(size).ok());
+        let mut carries: HashMap<i64, &Value> = HashMap::new();
+        for carry in status["restart"].as_array().map_or(&[][..], Vec::as_slice) {
+            if let Some(rank) = carry["rank"].as_i64() {
+                carries.entry(rank).or_insert(carry);
             }
-            let Some(mut progress) =
-                Progress::restored(&let_go.entry, &let_go.carry, let_go.world_size, now, &self.config)
-            else {
+        }
+        let window = self.config.start_limit;
+        let mut held = locked(&self.ranks);
+        for entry in status["ranks"].as_array().map_or(&[][..], Vec::as_slice) {
+            let Some(rank) = entry["rank"].as_i64().and_then(|rank| i32::try_from(rank).ok()) else {
                 continue;
             };
-            progress.restarted = None;
-            progress.fresh = None;
+            let key = (run_id.to_string(), rank);
+            if held.contains_key(&key) || except == Some(rank) {
+                continue;
+            }
+            let Some(carry) = carries.get(&i64::from(rank)) else {
+                continue;
+            };
+            let Some(mut progress) = Progress::restored(entry, carry, world_size, now, &self.config) else {
+                continue;
+            };
+            if !resume {
+                progress.restarted = None;
+                progress.fresh = None;
+            }
+            if let Some(order) = locked(&self.pending_orders).remove(&key) {
+                progress.order = order;
+                progress.order_loaded = true;
+                if let Some(newest) = progress.order.newest() {
+                    if newest != progress.attempt && progress.order.on_disk {
+                        progress.take_attempt(newest, now, window);
+                    }
+                }
+            }
             held.insert(key, progress);
         }
+    }
+
+    /// The ranks that read an open stream with no stream of theirs open and no folder's claim on their
+    /// liveness (no beat file seen, liveness not marked not judged), though a stream of theirs was opened on
+    /// this server: none, ever (an invariant of the end message's handling, round 4 of lane FR-4). A rank a
+    /// heartbeat made before its first stream opened is not one: it has had no stream yet. For tests and
+    /// diagnosis.
+    pub fn open_with_no_stream(&self) -> Vec<Key> {
+        locked(&self.ranks)
+            .iter()
+            .filter(|(_, p)| {
+                p.stream_seen
+                    && p.stream == Stream::Open
+                    && p.open_streams == 0
+                    && p.beat_file.is_none()
+                    && p.liveness_not_checked.is_none()
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Whether the watchdog holds the rank: false for one it never saw since it started and for one of
@@ -2035,15 +2093,14 @@ pub struct LetGo {
     beat: Option<(i64, i64)>,
     liveness_not_checked: Option<String>,
     lines: (u64, u64),
-    /// The rank's entry and `restart` carry as the status had them, and the run's world size: the rank's
-    /// last settled state, taken up again when another rank of the run comes back
-    /// ([`Watchdog::take_up_let_go`]), so the run's status goes on naming it.
-    entry: Value,
-    carry: Value,
-    world_size: Option<i32>,
 }
 
 impl LetGo {
+    /// The attempt the rank's entry named.
+    pub fn attempt(&self) -> i64 {
+        self.attempt
+    }
+
     /// The beat file's `(attempt, beat)` is the last one seen.
     pub fn beat_unchanged(&self, beat: &FolderBeat) -> bool {
         self.beat == Some((beat.attempt.unwrap_or(0), beat.beat))
@@ -2078,10 +2135,6 @@ pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
             carries.entry(rank).or_insert(carry);
         }
     }
-    let world_size = status["world_size"]
-        .as_i64()
-        .filter(|size| world_size_taken(*size))
-        .and_then(|size| i32::try_from(size).ok());
     let mut ranks = HashMap::new();
     for entry in status["ranks"].as_array().map_or(&[][..], Vec::as_slice) {
         let Some(rank) = entry["rank"].as_i64().and_then(|rank| i32::try_from(rank).ok()) else {
@@ -2100,9 +2153,6 @@ pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
                 entry["lines_skipped"].as_u64().unwrap_or(0),
                 entry["lines_left_out"].as_u64().unwrap_or(0),
             ),
-            entry: entry.clone(),
-            carry: carry.clone(),
-            world_size,
         });
     }
     Some(ranks)

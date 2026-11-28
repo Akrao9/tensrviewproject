@@ -336,6 +336,7 @@ served_after_a_panic_under! {
     served_after_a_panic_under_streams: streams,
     served_after_a_panic_under_held: held,
     served_after_a_panic_under_let_go: let_go,
+    served_after_a_panic_under_residue: residue,
 }
 
 /// The same requests on a server where nothing was poisoned: the scenario itself passes.
