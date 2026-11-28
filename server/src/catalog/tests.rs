@@ -188,3 +188,59 @@ async fn a_put_with_no_room_for_its_event_still_stores_and_returns() {
     let plain = Storage::new(store, Path::from("root"));
     plain.write_status("e", &json!({})).await.unwrap();
 }
+
+/// A run whose message was not applied is read again from the store at the catalog's next tick, and the
+/// count goes back to 0; a run the store holds only a part of (no status yet) is a run of the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_listed_for_a_resync_is_read_again_at_the_next_tick() {
+    use super::{Catalog, CatalogConfig, CatalogSetting, CatalogStart, CatalogState};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let plain = Storage::from_url(root.to_str().unwrap()).unwrap();
+    let store_id = plain.store_id().await.unwrap();
+    let config = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("c.sqlite3")),
+        tick: std::time::Duration::from_millis(100),
+        ..CatalogConfig::default()
+    };
+    let (events, inbox) = channel(config.queue);
+    let fed = plain.clone().with_events(events);
+    let CatalogStart::On(catalog) = Catalog::start(&config, inbox, plain.clone(), &store_id, Some(&root))
+        .await
+        .unwrap()
+    else {
+        panic!("off")
+    };
+    let reader = catalog.reader();
+    let wait = |what: &'static str, ready: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "not within 20 s: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let ready = || catalog.status().state == CatalogState::Ready;
+    tokio::task::block_in_place(|| wait("built", &ready));
+    fed.write_part("only-a-part", 0, 7, &[steps(0..2)], 0, 1).await.unwrap();
+    tokio::task::block_in_place(|| wait("the part's run", &|| reader.run("only-a-part").unwrap().is_some()));
+    // Written with no event, then counted as an offer that found no room.
+    plain
+        .write_status(
+            "r",
+            &json!({"run_id": "r", "written_at_ms": 5, "summary": "active", "ranks": []}),
+        )
+        .await
+        .unwrap();
+    catalog.shared.dropped("r");
+    assert_eq!(catalog.status().stale, 1);
+    tokio::task::block_in_place(|| {
+        wait("the resync", &|| {
+            catalog.status().stale == 0
+                && reader
+                    .run("r")
+                    .unwrap()
+                    .is_some_and(|run| run.summary.state.as_deref() == Some("active"))
+        })
+    });
+    catalog.stop().await;
+}

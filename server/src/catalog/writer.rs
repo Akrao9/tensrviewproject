@@ -91,6 +91,9 @@ struct Writer {
     attempts: HashMap<(String, i32), i64>,
     /// A sweep is reading the store.
     sweeping: bool,
+    /// A sweep since the last tick could not read the store: the runs it listed wait for the next tick,
+    /// so a read that keeps failing is tried once a tick, not again at once.
+    wait_for_tick: bool,
     /// The thread was told to stop or halt.
     ended: bool,
 }
@@ -124,6 +127,7 @@ fn run(setup: WriterSetup, reply: oneshot::Sender<Result<Opened, String>>) {
         manifests: HashMap::new(),
         attempts: HashMap::new(),
         sweeping: false,
+        wait_for_tick: false,
         ended: false,
     };
     match action {
@@ -284,16 +288,22 @@ impl Writer {
                         self.shared.set_state(CatalogState::Ready);
                     }
                 }
-                self.resync_stale();
+                if !self.wait_for_tick {
+                    self.resync_stale();
+                }
             }
             Message::Failed { runs, error } => {
-                eprintln!("tensorquill-server: the catalog is behind the store ({error}); it reads them again");
+                self.wait_for_tick = true;
+                eprintln!("tensorquill-server: the catalog is behind the store ({error}); it reads them again at its next tick");
                 match runs {
                     Some(runs) => runs.iter().for_each(|run| self.shared.dropped(run)),
                     None => self.shared.dropped(""),
                 }
             }
-            Message::Tick => self.resync_stale(),
+            Message::Tick => {
+                self.wait_for_tick = false;
+                self.resync_stale();
+            }
             Message::Stop => {
                 // What is already queued is applied first, then the clean stop is written.
                 let mut rest: Vec<Message> = Vec::new();
@@ -377,7 +387,7 @@ impl Writer {
             }
         }
         // The next status tick picks up the runs listed for a resync (section 1.4).
-        if status_written {
+        if status_written && !self.wait_for_tick {
             self.resync_stale();
         }
     }
@@ -413,6 +423,13 @@ fn apply_event(
     at_ms: i64,
 ) -> rusqlite::Result<()> {
     let stamp = Stamp { ms: at_ms, event: true };
+    // Every run the store holds an object of is a run of the catalog, as a build lists it, before its
+    // first status or manifest.
+    if let Some(run_id) = event.run_id() {
+        transaction
+            .prepare_cached("INSERT OR IGNORE INTO runs (run_id) VALUES (?1)")?
+            .execute([run_id])?;
+    }
     let parse = |document: &bytes::Bytes| serde_json::from_slice::<Value>(document).ok();
     match event {
         CatalogEvent::Part {

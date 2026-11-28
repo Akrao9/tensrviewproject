@@ -1,5 +1,5 @@
 //! Where the catalog's file goes, by the filesystem's type (`WAVE_AN_CONTRACT.md` section 1.2, Q2's
-//! answer, D24, Q27's answer, and the ledger's additions of Nov 27 to the type list).
+//! answer, D24, Q27's answer, and the owner's additions of Nov 27 to the type list).
 //!
 //! The rule, in order: `--catalog off` turns it off; `--catalog PATH` names the file, refused under
 //! the store root and refused on a network filesystem or one whose type cannot be read; with no flag,
@@ -69,16 +69,18 @@ impl fmt::Display for FsType {
     }
 }
 
-/// The Linux network and cluster filesystems, by `f_type`, with the name each is known by. Each number
-/// was checked on Nov 28, 2026 against at least one of three sources: the `libc` crate 0.2.191's
-/// constants (cargo's registry copy: NFS, SMB, FUSE, AFS, OCFS2, Coda, NCP); the kernel's
-/// `include/uapi/linux/magic.h` on its master branch (all of those, and CIFS, SMB2, Ceph, the kernel AFS
-/// client's `AFS_FS_MAGIC` and 9P's `V9FS_MAGIC`); and GNU coreutils' `src/stat.c` on its master branch,
-/// which marks each of the 17 remote but 9P (Lustre, GPFS, BeeGFS as `fhgfs`, GFS2 as `gfs/gfs2` and PanFS
-/// are in no kernel header and were read there only). 9P stays a network type on purpose (the ledger,
-/// section 38, row 2): it is how a container or a virtual machine sees its host's folder, where locks
-/// and SQLite's journal are no safer than on NFS. FUSE's one number also covers `sshfs` and bucket
-/// mounts.
+/// The Linux network and cluster filesystems, by `f_type`, with the name each is known by: the contract
+/// page's eleven and the six the owner added on Nov 27, 2026. Each number was checked on Nov 28, 2026
+/// against at least one of three sources. The `libc` crate 0.2.191's constants (cargo's registry copy)
+/// hold NFS, SMB, FUSE, AFS, OCFS2, Coda and NCP. The kernel's `include/uapi/linux/magic.h` (master
+/// branch) holds those seven and CIFS, SMB2, Ceph, the kernel AFS client's `AFS_FS_MAGIC` and 9P's
+/// `V9FS_MAGIC`. GNU coreutils' `src/stat.c` (master branch) holds every number but FUSE's
+/// (`0x65735546`, which was not found in what was read there), each marked remote but 9P; Lustre, GPFS,
+/// BeeGFS (`fhgfs` there), GFS2 (`gfs/gfs2`) and PanFS are in no kernel header and were read there only.
+/// The two web pages were read through a fetch that quoted the lines, not as raw files. 9P stays a
+/// network type on purpose (the owner's decision of Nov 27): it is how a container or a virtual machine
+/// sees its host's folder, where locks and SQLite's journal are no safer than on NFS. FUSE's one number
+/// also covers `sshfs` and bucket mounts.
 pub const NETWORK_MAGICS: [(u32, &str); 17] = [
     (0x6969, "nfs"),
     (0x517B, "smb"),
@@ -574,7 +576,7 @@ mod tests {
         ];
         assert_eq!(
             NETWORK_MAGICS, linux,
-            "the list is the page's 11 and the ledger's 6, in that order"
+            "the list is the page's 11 and the owner's 6 of Nov 27, in that order"
         );
         for (magic, _) in linux {
             assert_eq!(classify(&FsType::Magic(magic)), FsKind::Network, "0x{magic:X}");
