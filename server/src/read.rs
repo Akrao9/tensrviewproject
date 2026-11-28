@@ -21,7 +21,7 @@
 //! back sorted (`catalog/writer.rs`, `text`); the same document read from the store keeps its own order.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::ParquetMetaDataReader;
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::catalog::read::{
     FirstIncident, RankIncident, RankSummary, RanksPage, ReportSummary, RunDetail, RunSummary, RunsCursor, StoredReport,
@@ -171,7 +171,7 @@ impl Json {
         out
     }
 
-    pub fn write(&self, out: &mut String) {
+    pub fn write<O: Out + ?Sized>(&self, out: &mut O) {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
@@ -218,10 +218,151 @@ impl Json {
     }
 }
 
+/// Where JSON text is written: a `String`, or a body in pieces (`Pieces`).
+pub trait Out: std::fmt::Write {
+    fn push_str(&mut self, text: &str);
+    fn push(&mut self, c: char);
+}
+
+impl Out for String {
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+    fn push(&mut self, c: char) {
+        String::push(self, c);
+    }
+}
+
+/// A body written in pieces of at most `PIECE` bytes, each allocated whole when it is begun: no body,
+/// however long, is one large allocation. This Mac's allocator keeps a freed large block in a cache
+/// it does not give back (`malloc_zone_pressure_relief` gave back none, Nov 28, 2026), so bodies of
+/// one large block left the process a body larger after each read; blocks of 1 MiB are its medium
+/// blocks, reused by the next body.
+#[derive(Default)]
+pub struct Pieces {
+    done: Vec<String>,
+    current: String,
+    len: usize,
+}
+
+/// A piece of a body.
+pub const PIECE: usize = 1024 * 1024;
+
+impl Pieces {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The pieces, in order.
+    pub fn into_strings(mut self) -> Vec<String> {
+        if !self.current.is_empty() {
+            self.done.push(std::mem::take(&mut self.current));
+        }
+        self.done
+    }
+
+    /// The text from byte `start` to the end, copied.
+    fn tail(&self, start: usize) -> String {
+        let mut out = String::new();
+        let mut at = 0usize;
+        for piece in self.done.iter().chain(std::iter::once(&self.current)) {
+            let end = at + piece.len();
+            if end > start {
+                out.push_str(&piece[start.saturating_sub(at)..]);
+            }
+            at = end;
+        }
+        out
+    }
+
+    /// Cuts the text back to `at` bytes.
+    fn truncate(&mut self, at: usize) {
+        let mut strings = std::mem::take(self).into_strings();
+        let mut kept = 0usize;
+        let mut whole = Vec::new();
+        for mut piece in strings.drain(..) {
+            if kept + piece.len() <= at {
+                kept += piece.len();
+                whole.push(piece);
+            } else {
+                piece.truncate(at - kept);
+                kept = at;
+                if !piece.is_empty() {
+                    whole.push(piece);
+                }
+                break;
+            }
+        }
+        self.len = kept;
+        self.current = whole.pop().unwrap_or_default();
+        self.done = whole;
+    }
+
+    /// Writes `with` in place of the bytes in `range`.
+    fn replace_range(&mut self, range: std::ops::Range<usize>, with: &str) {
+        let tail = self.tail(range.end);
+        self.truncate(range.start);
+        Out::push_str(self, with);
+        Out::push_str(self, &tail);
+    }
+}
+
+impl From<String> for Pieces {
+    fn from(text: String) -> Self {
+        Self {
+            len: text.len(),
+            done: Vec::new(),
+            current: text,
+        }
+    }
+}
+
+impl Out for Pieces {
+    fn push_str(&mut self, mut text: &str) {
+        self.len += text.len();
+        while !text.is_empty() {
+            if self.current.capacity() == 0 {
+                self.current.reserve_exact(PIECE);
+            }
+            let room = PIECE.saturating_sub(self.current.len());
+            if text.len() <= room {
+                self.current.push_str(text);
+                return;
+            }
+            let mut cut = room;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.current.push_str(&text[..cut]);
+            text = &text[cut..];
+            self.done.push(std::mem::take(&mut self.current));
+        }
+    }
+
+    fn push(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        Out::push_str(self, c.encode_utf8(&mut buf));
+    }
+}
+
+impl std::fmt::Write for Pieces {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        Out::push_str(self, text);
+        Ok(())
+    }
+}
+
 /// A finite number in Rust's shortest form that reads back as the same number (`{:?}`: `1.0`, `0.1`,
 /// `1e21`), written in place with no allocation; a non-finite one as the SDK's string.
-fn write_float(out: &mut String, value: f64) {
-    use std::fmt::Write;
+fn write_float<O: Out + ?Sized>(out: &mut O, value: f64) {
     if value.is_nan() {
         out.push_str("\"nan\"");
     } else if value.is_infinite() {
@@ -231,24 +372,30 @@ fn write_float(out: &mut String, value: f64) {
     }
 }
 
-/// A JSON string, escaped in place (`"`, `\\`, and every control character).
-fn write_str(out: &mut String, text: &str) {
-    use std::fmt::Write;
-    out.reserve(text.len() + 2);
+/// A JSON string, escaped in place (`"`, `\\`, and every control character), its runs of plain
+/// characters written whole.
+fn write_str<O: Out + ?Sized>(out: &mut O, text: &str) {
     out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let mut plain = 0usize;
+    for (at, c) in text.char_indices() {
+        let escaped = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            c if (c as u32) < 0x20 => "",
+            _ => continue,
+        };
+        out.push_str(&text[plain..at]);
+        if escaped.is_empty() {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        } else {
+            out.push_str(escaped);
         }
+        plain = at + c.len_utf8();
     }
+    out.push_str(&text[plain..]);
     out.push('"');
 }
 
@@ -388,6 +535,471 @@ impl<'de> Deserialize<'de> for Json {
     }
 }
 
+// --- what a read will hold ----------------------------------------------------------------------
+
+/// The least a read reserves of the budget (`http::RESERVE_FLOOR`).
+const RESERVE_FLOOR_BYTES: usize = 64 * 1024;
+
+/// What a page of rows reserves beyond its rows: brackets, token, `stored_through` and `held`.
+const PAGE_WRAPPER_BYTES: usize = 64 * 1024;
+
+/// A row's identity as JSON (`run_id`, `rank`, `attempt`, `step` and their names).
+const ROW_IDENTITY_BYTES: usize = 96;
+
+/// A part this small is fetched whole by its footer's read (`FOOTER_PREFETCH_BYTES`): a series decodes
+/// it in its first pass and keeps its points for the second.
+pub const SMALL_PART: u64 = FOOTER_PREFETCH_BYTES as u64;
+
+/// What a series' first pass keeps of small parts' points for its second.
+pub const KEEP_BYTES: usize = 16 * 1024 * 1024;
+
+/// A point held in memory (its step, its value and their place in a vector), taken as this many bytes.
+pub const POINT_BYTES: usize = 64;
+
+/// How many bytes of JSON a byte of a column's uncompressed Parquet becomes: a string or bytes column
+/// about its own size (its quotes, few escapes), a number about three times (an 8-byte double is up to
+/// 24 characters). Nested columns are counted by their leaves.
+fn json_width(physical: parquet::basic::Type) -> f64 {
+    match physical {
+        parquet::basic::Type::BYTE_ARRAY | parquet::basic::Type::FIXED_LEN_BYTE_ARRAY => 1.1,
+        _ => 3.0,
+    }
+}
+
+/// What a page of rows read and will hold: the rank's view and its cost in bytes.
+pub struct RowsPrepared {
+    view: RankView,
+    cost: usize,
+}
+
+impl RowsPrepared {
+    pub fn cost(&self) -> usize {
+        self.cost
+    }
+}
+
+/// What a series read and will hold: the rank's view and its cost in bytes.
+pub struct SeriesPrepared {
+    view: RankView,
+    cost: usize,
+}
+
+impl SeriesPrepared {
+    pub fn cost(&self) -> usize {
+        self.cost
+    }
+}
+
+// --- documents read as streams --------------------------------------------------------------------
+
+/// The buffer a document is read through.
+const DOCUMENT_BUFFER: usize = 64 * 1024;
+
+/// Documents of one read digested at once.
+pub const DIGESTS_AT_ONCE: usize = PARTS_AT_ONCE;
+
+/// What the digests of one read hold at once: each its stream's buffer, and what it keeps (a status's
+/// ranks, a report's first incident of each kind), taken as 256 KiB each.
+pub const DIGESTS_AT_ONCE_BYTES: usize = DIGESTS_AT_ONCE * (DOCUMENT_BUFFER + 256 * 1024);
+
+/// The keys of `watchdog.json` a summary reads (`run_summary`, `rank_summary`, `status_ranks`).
+const STATUS_KEYS: &[&str] = &["written_at_ms", "summary", "ranks", "world_size"];
+
+/// The keys of `run.json` a listing reads.
+const MANIFEST_KEYS: &[&str] = &["project", "name"];
+
+/// The keys of `incidents.json` a summary reads (`report_summary`, `incident_rows`, `run_summary`);
+/// of `incidents` only the first entry of each kind is kept, which is all `incident_rows` takes.
+const REPORT_KEYS: &[&str] = &["attempt", "last_step", "steps", "rebuilds", "kind_checks", "incidents"];
+
+/// Runs `work` on the blocking pool and writes the JSON it gives as text there: a body is never written
+/// on a worker of the read API's runtime.
+pub async fn text_off_the_workers(work: impl FnOnce() -> Json + Send + 'static) -> Result<String, ReadError> {
+    blocking(move || work().text()).await
+}
+
+/// An object store's byte stream read as `std::io::Read` on a blocking thread, each piece waited for
+/// with `block_on` (this thread is the blocking pool's, never a worker).
+struct StreamRead {
+    handle: tokio::runtime::Handle,
+    stream: futures::stream::BoxStream<'static, object_store::Result<Bytes>>,
+    buf: Bytes,
+}
+
+impl std::io::Read for StreamRead {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.buf.is_empty() {
+            match self.handle.block_on(self.stream.next()) {
+                None => return Ok(0),
+                Some(Ok(piece)) => self.buf = piece,
+                Some(Err(error)) => return Err(std::io::Error::other(error)),
+            }
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        bytes::Buf::advance(&mut self.buf, n);
+        Ok(n)
+    }
+}
+
+/// A document's digest: an object kept to the top-level keys given (a key named twice: its last value at
+/// its first place, as `Json` reads it), the rest passed over unparsed; a document that is not an object
+/// digests to null.
+struct Digest(&'static [&'static str]);
+
+impl<'de> DeserializeSeed<'de> for Digest {
+    type Value = Json;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Digest {
+    type Value = Json;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON document")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        let mut members: Vec<(String, Json)> = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !self.0.contains(&key.as_str()) {
+                map.next_value_seed(Skip)?;
+                continue;
+            }
+            let value = if key == "incidents" {
+                map.next_value_seed(FirstOfEachKind)?
+            } else {
+                map.next_value::<Json>()?
+            };
+            match members.iter_mut().find(|(name, _)| *name == key) {
+                Some(member) => member.1 = value,
+                None => members.push((key, value)),
+            }
+        }
+        Ok(Json::Obj(members))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        while seq.next_element_seed(Skip)?.is_some() {}
+        Ok(Json::Null)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+    fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+}
+
+/// A value read and dropped, checked as `Json` reads it (a string's UTF-8, a number's range), holding
+/// nothing: a digest takes for unreadable exactly what a whole read does, as the catalog reads it.
+struct Skip;
+
+impl<'de> DeserializeSeed<'de> for Skip {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Skip {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(Skip)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key::<String>()?.is_some() {
+            map.next_value_seed(Skip)?;
+        }
+        Ok(())
+    }
+}
+
+/// A report's `incidents` kept to the first entry of each kind (an entry whose `kind` is a string), in
+/// order; anything that is not an array is kept as it is.
+struct FirstOfEachKind;
+
+impl<'de> DeserializeSeed<'de> for FirstOfEachKind {
+    type Value = Json;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FirstOfEachKind {
+    type Value = Json;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        let mut seen = BTreeSet::new();
+        let mut kept = Vec::new();
+        while let Some(entry) = seq.next_element::<Json>()? {
+            if let Some(kind) = entry.get("kind").and_then(Json::as_str) {
+                if seen.insert(kind.to_string()) {
+                    kept.push(entry);
+                }
+            }
+        }
+        Ok(Json::Arr(kept))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Json, A::Error> {
+        Json::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+    }
+    fn visit_bool<E>(self, value: bool) -> Result<Json, E> {
+        Ok(Json::Bool(value))
+    }
+    fn visit_i64<E>(self, value: i64) -> Result<Json, E> {
+        Ok(Json::Int(value))
+    }
+    fn visit_u64<E>(self, value: u64) -> Result<Json, E> {
+        Ok(i64::try_from(value).map_or(Json::UInt(value), Json::Int))
+    }
+    fn visit_f64<E>(self, value: f64) -> Result<Json, E> {
+        Ok(Json::Float(value))
+    }
+    fn visit_str<E>(self, value: &str) -> Result<Json, E> {
+        Ok(Json::Str(value.to_string()))
+    }
+    fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+}
+
+/// Whether a report is behind, from its own `attempt` and `last_step`.
+type Behind<'a> = &'a dyn Fn(Option<i64>, Option<i64>) -> bool;
+
+/// A stored document written compact as `Json::parse(..).text()` writes it, without a tree of it: each
+/// value written as it is read, an object rebuilt only when it names a key twice (its last value at its
+/// first place). With `behind`, the document must be an object, and `"behind": true` is written at the
+/// place of a stored `behind` or last when `behind` says so of its top-level `attempt` and `last_step`.
+fn transcode(reader: impl std::io::Read, behind: Option<Behind<'_>>) -> Result<Pieces, serde_json::Error> {
+    let mut out = Pieces::new();
+    let mut top = Top::default();
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    DeserializeSeed::deserialize(
+        Transcode {
+            out: &mut out,
+            top: Some(&mut top),
+        },
+        &mut deserializer,
+    )?;
+    deserializer.end()?;
+    if let Some(behind) = behind {
+        if !top.object {
+            return Err(serde::de::Error::custom("a report that is not a JSON object"));
+        }
+        if behind(top.attempt, top.last_step) {
+            match top.behind {
+                Some(range) => out.replace_range(range, "true"),
+                None => {
+                    let at = out.len() - 1;
+                    let with = if out.len() > 2 {
+                        ",\"behind\":true}"
+                    } else {
+                        "\"behind\":true}"
+                    };
+                    out.replace_range(at..at + 1, with);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What the top-level object holds that `behind` reads, and where a stored `behind` value was written.
+#[derive(Default)]
+struct Top {
+    object: bool,
+    attempt: Option<i64>,
+    last_step: Option<i64>,
+    behind: Option<std::ops::Range<usize>>,
+}
+
+struct Transcode<'a> {
+    out: &'a mut Pieces,
+    top: Option<&'a mut Top>,
+}
+
+impl<'de> DeserializeSeed<'de> for Transcode<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Transcode<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
+        Json::Bool(value).write(self.out);
+        Ok(())
+    }
+    fn visit_i64<E>(self, value: i64) -> Result<(), E> {
+        Json::Int(value).write(self.out);
+        Ok(())
+    }
+    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
+        i64::try_from(value)
+            .map_or(Json::UInt(value), Json::Int)
+            .write(self.out);
+        Ok(())
+    }
+    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
+        Json::Float(value).write(self.out);
+        Ok(())
+    }
+    fn visit_str<E>(self, value: &str) -> Result<(), E> {
+        write_str(self.out, value);
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Out::push_str(self.out, "null");
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Out::push_str(self.out, "null");
+        Ok(())
+    }
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let out = self.out;
+        Out::push(out, '[');
+        let mut first = true;
+        loop {
+            let mark = out.len();
+            if !first {
+                Out::push(out, ',');
+            }
+            if seq.next_element_seed(Transcode { out, top: None })?.is_none() {
+                out.truncate(mark);
+                break;
+            }
+            first = false;
+        }
+        Out::push(out, ']');
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let out = self.out;
+        let mut top = self.top;
+        let start = out.len();
+        Out::push(out, '{');
+        let mut keys: HashSet<String> = HashSet::new();
+        let mut twice = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if out.len() > start + 1 {
+                Out::push(out, ',');
+            }
+            write_str(out, &key);
+            Out::push(out, ':');
+            let value_at = out.len();
+            map.next_value_seed(Transcode { out, top: None })?;
+            if let Some(top) = top.as_deref_mut() {
+                match key.as_str() {
+                    "behind" => top.behind = Some(value_at..out.len()),
+                    "attempt" => top.attempt = Json::parse(out.tail(value_at).as_bytes()).and_then(|v| v.as_i64()),
+                    "last_step" => top.last_step = Json::parse(out.tail(value_at).as_bytes()).and_then(|v| v.as_i64()),
+                    _ => {}
+                }
+            }
+            twice |= !keys.insert(key);
+        }
+        Out::push(out, '}');
+        if twice {
+            // Rebuilt by `Json`'s own rule, which keeps each key's last value at its first place.
+            let Some(Json::Obj(members)) = Json::parse(out.tail(start).as_bytes()) else {
+                return Err(serde::de::Error::custom("an object that does not read back"));
+            };
+            out.truncate(start);
+            Out::push(out, '{');
+            if let Some(top) = top.as_deref_mut() {
+                *top = Top::default();
+            }
+            for (at, (key, value)) in members.iter().enumerate() {
+                if at > 0 {
+                    Out::push(out, ',');
+                }
+                write_str(out, key);
+                Out::push(out, ':');
+                let value_at = out.len();
+                value.write(out);
+                if let Some(top) = top.as_deref_mut() {
+                    match key.as_str() {
+                        "behind" => top.behind = Some(value_at..out.len()),
+                        "attempt" => top.attempt = value.as_i64(),
+                        "last_step" => top.last_step = value.as_i64(),
+                        _ => {}
+                    }
+                }
+            }
+            Out::push(out, '}');
+        }
+        if let Some(top) = top {
+            top.object = true;
+        }
+        Ok(())
+    }
+}
+
 // --- errors -------------------------------------------------------------------------------------
 
 /// An error of section 2.5: its HTTP status, its code and a sentence for the client. `cause`, when there
@@ -468,14 +1080,41 @@ impl ReadError {
         Self::new(500, "internal", "the read failed; the server's log has the cause").because(cause)
     }
 
-    /// A stored part of the rank cannot be read (section 2.5's `internal`): the log names it.
-    fn unreadable(location: &Path, cause: impl fmt::Display) -> Self {
+    /// What the store holds cannot be read as what the route needs (a part that is not Parquet or does
+    /// not decode, a document that is not JSON, an object the store refuses to give): `503
+    /// store_unavailable`, the store's failure to give the route what it needs, never `500`, which is
+    /// the server's own. The log names the object and the cause; the body names neither (section 2.5).
+    pub fn unreadable(location: &Path, cause: impl fmt::Display) -> Self {
         Self::new(
-            500,
-            "internal",
-            "a stored part of this rank cannot be read; the server's log names it",
+            503,
+            "store_unavailable",
+            "what the store holds for this read cannot be read as it should be; the server's log names it",
         )
         .because(format!("{location} cannot be read: {cause}"))
+    }
+
+    /// A document whose whole read would cost more than the whole budget is not read: `503
+    /// store_unavailable` saying its size and the most the read API reads whole.
+    pub fn out_of_order(points: usize, cap: usize) -> Self {
+        Self::new(
+            503,
+            "store_unavailable",
+            format!(
+                "the store holds this rank's rows out of step order; ordering them would hold {points} points, \
+                 more than the {cap} bytes the read API holds for a read"
+            ),
+        )
+    }
+
+    pub fn too_large(name: &str, size: u64, most: usize) -> Self {
+        Self::new(
+            503,
+            "store_unavailable",
+            format!(
+                "the store's {name} is {size} bytes; the read API reads a document of at most {most} bytes whole \
+                 (its bodies' budget)"
+            ),
+        )
     }
 
     pub fn busy(waited: std::time::Duration) -> Self {
@@ -741,28 +1380,28 @@ pub trait Index: Send + Sync {
         async { Ok(None) }.boxed()
     }
 
-    /// `GET /v1/runs/{run_id}`.
-    fn run<'a>(&'a self, _run_id: &'a str) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+    /// `GET /v1/runs/{run_id}`: its body.
+    fn run<'a>(&'a self, _run_id: &'a str) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async { Ok(None) }.boxed()
     }
 
-    /// `GET /v1/runs/{run_id}/ranks`, from just after rank `after`.
+    /// `GET /v1/runs/{run_id}/ranks`, from just after rank `after`: its body.
     fn ranks_page<'a>(
         &'a self,
         _run_id: &'a str,
         _limit: usize,
         _after: Option<i32>,
-    ) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+    ) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async { Ok(None) }.boxed()
     }
 
-    /// `GET /v1/runs/{run_id}/ranks/{rank}/report`.
-    fn report<'a>(&'a self, _run_id: &'a str, _rank: i32) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+    /// `GET /v1/runs/{run_id}/ranks/{rank}/report`: its body.
+    fn report<'a>(&'a self, _run_id: &'a str, _rank: i32) -> BoxFuture<'a, Result<Option<Pieces>, ReadError>> {
         async { Ok(None) }.boxed()
     }
 
-    /// `GET /v1/runs/{run_id}/incidents`.
-    fn incidents<'a>(&'a self, _run_id: &'a str) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+    /// `GET /v1/runs/{run_id}/incidents`: its body.
+    fn incidents<'a>(&'a self, _run_id: &'a str) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async { Ok(None) }.boxed()
     }
 
@@ -931,21 +1570,13 @@ fn ranks_json(run_id: &str, page: &RanksPage) -> Json {
 /// `GET .../report`: `incidents.json` as stored, "with `behind` when" it is behind (section 2.2): its
 /// `last_step` below the highest stored step of its attempt's parts (the catalog's `stored_last_step`).
 /// Then `behind: true` is written, at the place of a stored `behind` or last; a report that is not behind
-/// is the document as stored.
-pub fn report_json(report: &StoredReport) -> Result<Json, ReadError> {
-    let Json::Obj(mut members) = document(Some(&report.document_json)) else {
-        return Err(ReadError::internal("a rank's incidents.json is not a JSON object"));
-    };
+/// is the document as stored. Written by `transcode` from the catalog's text, with no tree of it.
+pub fn report_text(report: &StoredReport, location: &Path) -> Result<Pieces, ReadError> {
     let behind = report
         .stored_last_step
         .is_some_and(|stored| report.last_step.is_none_or(|last| last < stored));
-    if behind {
-        match members.iter_mut().find(|(key, _)| key == "behind") {
-            Some((_, value)) => *value = Json::Bool(true),
-            None => members.push(("behind".into(), Json::Bool(true))),
-        }
-    }
-    Ok(Json::Obj(members))
+    let decide = move |_: Option<i64>, _: Option<i64>| behind;
+    transcode(report.document_json.as_bytes(), Some(&decide)).map_err(|error| ReadError::unreadable(location, error))
 }
 
 /// `GET .../incidents`: each rank's incidents, one a kind (the first of the report's entries for it), by
@@ -1233,6 +1864,7 @@ fn under_a_file(error: &object_store::Error) -> bool {
     false
 }
 
+#[derive(Clone)]
 pub struct StoreReader {
     store: Arc<dyn ObjectStore>,
     root: Path,
@@ -1282,9 +1914,78 @@ impl StoreReader {
         }
     }
 
-    /// A stored JSON document in its own order; none when there is none or it is not JSON.
+    /// A stored document read as a stream on the blocking pool by `parse`, never whole in memory: none
+    /// when there is none; `Some(Err)` when it cannot be read as `parse` reads it (not JSON); a failure
+    /// of the store to give its bytes is the store's error.
+    async fn read_document<T: Send + 'static>(
+        &self,
+        location: &Path,
+        parse: impl FnOnce(&mut dyn std::io::Read) -> Result<T, serde_json::Error> + Send + 'static,
+    ) -> Result<Option<Result<T, ReadError>>, ReadError> {
+        let got = match self.store.get(location).await {
+            Err(error) if under_a_file(&error) => return Ok(None),
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(ReadError::store(format!("{location}: {error}"))),
+            Ok(got) => got,
+        };
+        let handle = tokio::runtime::Handle::current();
+        let location = location.clone();
+        blocking(move || {
+            let range = got.range.clone();
+            let parsed = match got.payload {
+                #[cfg(not(target_arch = "wasm32"))]
+                object_store::GetResultPayload::File(mut file, _) => {
+                    use std::io::{Read, Seek};
+                    file.seek(std::io::SeekFrom::Start(range.start))
+                        .map_err(|error| ReadError::store(format!("{location}: {error}")))?;
+                    let mut reader = std::io::BufReader::with_capacity(
+                        DOCUMENT_BUFFER,
+                        file.take(range.end.saturating_sub(range.start)),
+                    );
+                    parse(&mut reader)
+                }
+                object_store::GetResultPayload::Stream(stream) => {
+                    let mut reader = std::io::BufReader::with_capacity(
+                        DOCUMENT_BUFFER,
+                        StreamRead {
+                            handle,
+                            stream,
+                            buf: Bytes::new(),
+                        },
+                    );
+                    parse(&mut reader)
+                }
+            };
+            match parsed {
+                Ok(value) => Ok(Some(Ok(value))),
+                Err(error) if error.is_io() => Err(ReadError::store(format!("{location}: {error}"))),
+                Err(error) => Ok(Some(Err(ReadError::unreadable(&location, error)))),
+            }
+        })
+        .await?
+    }
+
+    /// A document read for a summary, kept to the top-level keys `keys` (`"incidents"` the first entry
+    /// of each kind): none when there is none or it is not JSON, which a summary reads as absent, as the
+    /// catalog does.
+    async fn digest(&self, location: &Path, keys: &'static [&'static str]) -> Result<Option<Json>, ReadError> {
+        Ok(self
+            .read_document(location, move |reader| {
+                let mut deserializer = serde_json::Deserializer::from_reader(reader);
+                let value = serde::de::DeserializeSeed::deserialize(Digest(keys), &mut deserializer)?;
+                deserializer.end()?;
+                Ok(value)
+            })
+            .await?
+            .and_then(Result::ok))
+    }
+
+    /// A document read whole into a tree (a run's `run.json`, which a run's detail gives as it is).
     async fn document(&self, location: &Path) -> Result<Option<Json>, ReadError> {
-        Ok(self.get(location).await?.and_then(|bytes| Json::parse(&bytes)))
+        Ok(self
+            .read_document(location, |reader| serde_json::from_reader(reader))
+            .await?
+            .and_then(Result::ok))
     }
 
     async fn list_dir(&self, prefix: &Path) -> Result<object_store::ListResult, ReadError> {
@@ -1335,16 +2036,26 @@ impl StoreReader {
         ))
     }
 
+    /// A run's `watchdog.json`, to the keys a summary reads.
     pub async fn status(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
-        self.document(&self.run_dir(run_id).join("watchdog.json")).await
+        self.digest(&self.run_dir(run_id).join("watchdog.json"), STATUS_KEYS)
+            .await
     }
 
+    /// A run's `run.json`, whole (a run's detail gives it).
     pub async fn manifest(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
         self.document(&self.run_dir(run_id).join("run.json")).await
     }
 
+    /// A run's `run.json`, to the keys a listing reads.
+    async fn manifest_digest(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
+        self.digest(&self.run_dir(run_id).join("run.json"), MANIFEST_KEYS).await
+    }
+
+    /// A rank's `incidents.json`, to the keys a summary reads and the first incident of each kind.
     pub async fn rank_report(&self, run_id: &str, rank: i32) -> Result<Option<Json>, ReadError> {
-        self.document(&self.rank_dir(run_id, rank).join("incidents.json")).await
+        self.digest(&self.rank_dir(run_id, rank).join("incidents.json"), REPORT_KEYS)
+            .await
     }
 
     /// A run's ranks, as the catalog counts them (its `ranks`, `reports` and `files`): those its status
@@ -1361,13 +2072,18 @@ impl StoreReader {
             .map(|rank| async move {
                 let dir = self.rank_dir(run_id, rank);
                 let objects = self.list_all(&dir).await?;
-                let kept = objects.iter().any(|object| {
-                    let depth = object.location.prefix_match(&dir).map_or(0, |below| below.count());
+                let files = objects.iter().any(|object| {
                     let name = object.location.filename().unwrap_or_default();
-                    (depth == 1 && name == "incidents.json")
-                        || (name.starts_with("part-") && name_steps(&object.location).is_some())
+                    (name.starts_with("part-") && name_steps(&object.location).is_some())
                         || (name.starts_with(SCALARS_PREFIX) && name_seqs(&object.location).is_some())
                 });
+                let report = objects.iter().any(|object| {
+                    let depth = object.location.prefix_match(&dir).map_or(0, |below| below.count());
+                    depth == 1 && object.location.filename() == Some("incidents.json")
+                });
+                // A report counts the rank only when it reads, as the catalog keeps only a report it
+                // could read.
+                let kept = files || (report && self.rank_report(run_id, rank).await?.is_some());
                 Ok::<_, ReadError>((rank, kept))
             })
             .buffered(FAN_OUT)
@@ -1390,7 +2106,7 @@ impl StoreReader {
     async fn reports(&self, run_id: &str, ranks: impl IntoIterator<Item = i32>) -> Result<Vec<(i32, Json)>, ReadError> {
         let found: Vec<(i32, Option<Json>)> = futures::stream::iter(ranks)
             .map(|rank| async move { self.rank_report(run_id, rank).await.map(|report| (rank, report)) })
-            .buffered(FAN_OUT)
+            .buffered(DIGESTS_AT_ONCE)
             .try_collect()
             .await?;
         Ok(found
@@ -1494,15 +2210,52 @@ impl StoreReader {
             .collect())
     }
 
-    /// `GET /v1/runs/{run_id}/status`: `watchdog.json` as stored.
-    pub async fn status_text(&self, run_id: &str) -> Result<String, ReadError> {
-        let bytes = self
-            .get(&self.run_dir(run_id).join("watchdog.json"))
-            .await?
-            .ok_or_else(|| ReadError::not_found(format!("run {run_id:?} has no watchdog.json yet")))?;
-        let document = Json::parse(&bytes)
-            .ok_or_else(|| ReadError::internal(format!("watchdog.json of run {run_id:?} is not JSON")))?;
-        Ok(document.text())
+    /// The size of a run's `watchdog.json`, from one listing of the run's folder: `None` for a run the
+    /// store does not hold, `Some(0)` for one with no status yet.
+    pub async fn status_size(&self, run_id: &str) -> Result<Option<u64>, ReadError> {
+        if !possible_run_id(run_id) {
+            return Ok(None);
+        }
+        let listing = self.list_dir(&self.run_dir(run_id)).await?;
+        if listing.objects.is_empty() && listing.common_prefixes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            listing
+                .objects
+                .iter()
+                .find(|object| object.location.filename() == Some("watchdog.json"))
+                .map_or(0, |object| object.size),
+        ))
+    }
+
+    /// `GET /v1/runs/{run_id}/status`: `watchdog.json` as stored, written compact (a key named twice
+    /// once), by a stream on the blocking pool: the text read and the text written are all it holds.
+    pub async fn status_text(&self, run_id: &str) -> Result<Pieces, ReadError> {
+        self.read_document(&self.run_dir(run_id).join("watchdog.json"), |reader| {
+            transcode(reader, None)
+        })
+        .await?
+        .ok_or_else(|| ReadError::not_found(format!("run {run_id:?} has no watchdog.json yet")))?
+    }
+
+    /// The size of a rank's `incidents.json` (one request for its metadata), none when there is none.
+    pub async fn report_size(&self, run_id: &str, rank: i32) -> Result<Option<u64>, ReadError> {
+        if !possible_run_id(run_id) {
+            return Ok(None);
+        }
+        match self
+            .store
+            .head(&self.rank_dir(run_id, rank).join("incidents.json"))
+            .await
+        {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) if under_a_file(&error) => Ok(None),
+            Err(error) => Err(ReadError::store(format!(
+                "incidents.json of rank {rank} of {run_id}: {error}"
+            ))),
+        }
     }
 
     /// `GET /v1/runs` from the store: one delimited listing of `runs/` and every run's `watchdog.json`
@@ -1516,13 +2269,13 @@ impl StoreReader {
             .map(|run_id| async move {
                 let status = self.status(&run_id).await?;
                 let manifest = if status.is_none() || query.project.is_some() {
-                    self.manifest(&run_id).await?
+                    self.manifest_digest(&run_id).await?
                 } else {
                     None
                 };
                 Ok::<_, ReadError>((run_id, status, manifest))
             })
-            .buffer_unordered(FAN_OUT)
+            .buffer_unordered(DIGESTS_AT_ONCE)
             .try_collect()
             .await?;
         // Every run folder is a run, with or without its run.json and watchdog.json, as the catalog lists
@@ -1558,7 +2311,7 @@ impl StoreReader {
             .map(|(run_id, status, manifest)| async move {
                 let manifest = match manifest {
                     Some(manifest) => Some(manifest),
-                    None => self.manifest(&run_id).await?,
+                    None => self.manifest_digest(&run_id).await?,
                 };
                 let ranks = self.ranks_of(&run_id, status.as_ref()).await?.unwrap_or_default();
                 let reports = self.reports(&run_id, ranks.iter().copied()).await?;
@@ -1570,7 +2323,7 @@ impl StoreReader {
                     &reports,
                 )))
             })
-            .buffered(FAN_OUT)
+            .buffered(DIGESTS_AT_ONCE)
             .try_collect()
             .await?;
         Ok(Page { items, next_page_token })
@@ -1631,19 +2384,32 @@ impl StoreReader {
         Ok(Some(RanksPage { ranks: summaries, next }))
     }
 
-    /// `GET .../report` from the store; none when the rank has no `incidents.json`.
-    pub async fn stored_report(&self, run_id: &str, rank: i32) -> Result<Option<StoredReport>, ReadError> {
-        let Some(report) = self.rank_report(run_id, rank).await? else {
-            return Ok(None);
-        };
+    /// `GET .../report` from the store: `incidents.json` as stored, written compact, with `behind`
+    /// when its `last_step` is below its attempt's stored parts (`report_json`'s rule), by a stream on
+    /// the blocking pool; none when the rank has no `incidents.json`. One that is not a JSON object is
+    /// unreadable (`ReadError::unreadable`).
+    pub async fn report_text(&self, run_id: &str, rank: i32) -> Result<Option<Pieces>, ReadError> {
         let view = self.rank_view(run_id, rank).await?;
-        let attempt = integer_of(Some(&report), "attempt");
-        Ok(Some(StoredReport {
-            attempt,
-            last_step: integer_of(Some(&report), "last_step"),
-            stored_last_step: view.stored_last_step(attempt),
-            document_json: report.text(),
-        }))
+        let last_steps: HashMap<Option<i64>, Option<i64>> = view
+            .order
+            .iter()
+            .map(|attempt| (Some(*attempt), view.stored_last_step(Some(*attempt))))
+            .chain(std::iter::once((None, view.stored_last_step(None))))
+            .collect();
+        let location = self.rank_dir(run_id, rank).join("incidents.json");
+        self.read_document(&location, move |reader| {
+            let behind = move |attempt: Option<i64>, last_step: Option<i64>| {
+                let stored = match last_steps.get(&attempt) {
+                    Some(stored) => *stored,
+                    // An attempt with no part of its own has no stored step.
+                    None => None,
+                };
+                stored.is_some_and(|stored| last_step.is_none_or(|last| last < stored))
+            };
+            transcode(reader, Some(&behind))
+        })
+        .await?
+        .transpose()
     }
 
     /// `GET .../incidents` from the store; none for a run the store does not hold.
@@ -2169,10 +2935,6 @@ impl Scanned {
     fn trim(&mut self, page_size: usize) -> bool {
         trim_rows(&mut self.rows, page_size)
     }
-
-    fn text<'a>(&self, row: &'a ScanRow) -> &'a str {
-        &row.text
-    }
 }
 
 /// What a scan keeps of a part's rows, and in what order (section 3.2).
@@ -2274,8 +3036,8 @@ impl Plan {
                     text,
                 });
                 // Every row of the part is looked at, in whatever order the part holds them (one another
-                // tool wrote need not be in step order); what is held stays within two pages.
-                if rows.len() > 2 * (self.page_size + 1) || size > 2 * PAGE_BYTES {
+                // tool wrote need not be in step order); what is held stays within a page and a quarter.
+                if rows.len() > self.page_size + 1 + self.page_size / 4 + 1 || size > PAGE_BYTES + PAGE_BYTES / 4 {
                     let full = trim_rows(&mut rows, self.page_size);
                     size = rows.iter().map(ScanRow::len).sum();
                     bound = full.then(|| rows.last().map(|row| row.key)).flatten();
@@ -2359,24 +3121,61 @@ fn write_cell(array: &dyn Array, row: usize, out: &mut String) {
 }
 
 impl StoreReader {
-    /// `GET .../series`: one rank's series (section 3.1), or a logged scalar's (section 5), read whole and
-    /// downsampled while it is read, in memory bounded by the points kept (at most `points`), not by the
-    /// series' length:
-    ///
-    /// 1. A logged scalar's scalar-only points are read first and merged by step (section 5's rule: one
-    ///    stands over a training value at its step, the later attempt then the higher `seq` winning); they
-    ///    are held, one a step, so a scalar series holds as many points as values logged with an explicit
-    ///    step in its range (not bounded by `points`).
-    /// 2. A first pass counts the points, `of`: from the parts' footers where a footer gives the count
-    ///    exactly (a column of its own, each row group within the range and below its attempt's cutoff, by
-    ///    its statistics), and otherwise by decoding the part's columns.
-    /// 3. A second pass reads the parts in the series' order, merges the scalar-only points in, and keeps
-    ///    each bucket's lowest, highest and first non-finite point with the first and the last point
-    ///    (`downsample`'s rule over the same positions).
-    ///
-    /// A store whose rows do not come in the series' order (a step twice, or parts whose steps cross,
-    /// which ingest never writes), or that changed between the passes, is read a third time with every
-    /// point held, as before this rule, so the body is the same in every case.
+    /// What a series will hold, read from the rank's listing and the footers of its scalars objects:
+    /// the parts read at once, what the count pass keeps of small parts, each scalars object's largest
+    /// row group (each is read by its row groups, all at once), and the points kept.
+    pub async fn series_estimate(
+        &self,
+        run_id: &str,
+        rank: i32,
+        query: &SeriesQuery,
+    ) -> Result<SeriesPrepared, ReadError> {
+        let view = self.rank_view(run_id, rank).await?;
+        let mut sizes: Vec<u64> = view.parts.iter().map(|part| part.size).collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        let at_once: u64 = sizes.iter().take(PARTS_AT_ONCE).sum();
+        let small: u64 = view
+            .parts
+            .iter()
+            .filter(|part| part.size <= SMALL_PART)
+            .map(|part| part.size * 8)
+            .sum::<u64>()
+            .min(KEEP_BYTES as u64);
+        // A small scalars object is read whole and its points held (about eight times its size); a
+        // larger one is read by its row groups, the largest of them held at once.
+        let mut scalars = 0u64;
+        if matches!(query.kind, Kind::Scalar(_)) {
+            for object in &view.scalars {
+                scalars += if object.size <= SMALL_PART {
+                    object.size * 8
+                } else {
+                    self.largest_row_group(object).await?.unwrap_or(object.size)
+                };
+            }
+        }
+        let cost = (at_once + small + scalars) as usize + query.points * POINT_BYTES + RESERVE_FLOOR_BYTES;
+        Ok(SeriesPrepared { view, cost })
+    }
+
+    /// The compressed bytes of an object's largest row group, from its footer.
+    async fn largest_row_group(&self, object: &RankObject) -> Result<Option<u64>, ReadError> {
+        let metadata = ParquetMetaDataReader::new()
+            .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
+            .load_via_suffix_and_finish(FooterSuffixFetch {
+                store: self.store.as_ref(),
+                path: &object.location,
+                size: object.size,
+            })
+            .await
+            .map_err(|error| ReadError::unreadable(&object.location, error))?;
+        Ok(metadata
+            .row_groups()
+            .iter()
+            .map(|group| group.compressed_size().max(0) as u64)
+            .max())
+    }
+
+    /// `GET .../series` with what `series_estimate` read.
     pub async fn series(
         &self,
         run_id: &str,
@@ -2384,15 +3183,65 @@ impl StoreReader {
         query: &SeriesQuery,
         held: Option<Held>,
     ) -> Result<String, ReadError> {
-        let view = self.rank_view(run_id, rank).await?;
-        let plan = Arc::new(SeriesPlan {
+        let prepared = self.series_estimate(run_id, rank, query).await?;
+        self.series_prepared(run_id, rank, query, held, prepared, usize::MAX)
+            .await
+    }
+
+    /// `GET .../series`: one rank's series (section 3.1), or a logged scalar's (section 5), read whole and
+    /// downsampled while it is read, all of it on one thread of the blocking pool (its store requests
+    /// waited for there), in memory bounded by the points kept, not by the series' length:
+    ///
+    /// 1. A first pass counts the points, `of`: a small part (at most `SMALL_PART` bytes, which its
+    ///    footer's read fetches whole) is decoded and its points kept for the second pass while they fit
+    ///    in `KEEP_BYTES`; a larger one is counted from its footer where the footer gives the count exactly
+    ///    (a column of its own, each row group within the range and below its attempt's cutoff, by its
+    ///    statistics), and otherwise by decoding it. For a logged scalar the pass is the merge below,
+    ///    counted.
+    /// 2. A second pass reads the parts in the series' order and merges in a logged scalar's scalar-only
+    ///    points, streamed from every `scalars-*` object at once by its row groups and merged in step order
+    ///    (section 5's rule: one stands over a training value at its step, the later attempt then the
+    ///    higher `seq` winning); it keeps each bucket's lowest, highest and first non-finite point with the
+    ///    first and the last (`downsample`'s rule over the same positions).
+    ///
+    /// The writer guarantees no step order within a `scalars-*` object (its rows are in `seq` order, each
+    /// step as logged): one whose steps go back is read whole and sorted, its points held. A store whose
+    /// training rows do not come in the series' order (a step twice, parts whose steps cross, which ingest
+    /// never writes), or that changed between the passes, is read once more with every point held. Points
+    /// held past `cap` bytes are refused (`store_unavailable`), so the body is the same in every case
+    /// that is answered.
+    pub async fn series_prepared(
+        &self,
+        run_id: &str,
+        rank: i32,
+        query: &SeriesQuery,
+        held: Option<Held>,
+        prepared: SeriesPrepared,
+        cap: usize,
+    ) -> Result<String, ReadError> {
+        let _ = (run_id, rank);
+        let reader = self.clone();
+        let query = query.clone();
+        let handle = tokio::runtime::Handle::current();
+        blocking(move || reader.series_blocking(&handle, &query, held, prepared.view, cap)).await?
+    }
+
+    fn series_blocking(
+        &self,
+        handle: &tokio::runtime::Handle,
+        query: &SeriesQuery,
+        held: Option<Held>,
+        view: RankView,
+        cap: usize,
+    ) -> Result<String, ReadError> {
+        let plan = SeriesPlan {
             kind: query.kind.clone(),
             from: query.from_step,
             to: query.to_step,
             all: query.all,
             cutoffs: view.cutoffs.clone(),
             positions: view.positions(),
-        });
+        };
         let mut parts: Vec<RankObject> = view
             .parts
             .iter()
@@ -2403,127 +3252,217 @@ impl StoreReader {
             .cloned()
             .collect();
         parts.sort_by_key(|part| plan.key(part.attempt, part.first));
-        // 1. The scalar-only points, merged by key.
-        let mut scalars: BTreeMap<SeriesKey, (i64, i64, Json)> = BTreeMap::new();
-        if matches!(plan.kind, Kind::Scalar(_)) {
-            let mut reads = futures::stream::iter(view.scalars.iter().cloned())
-                .map(|object| {
-                    let plan = Arc::clone(&plan);
-                    async move {
-                        let bytes = self.object_bytes(&object).await?;
-                        let attempt = object.attempt;
-                        blocking(move || {
-                            let mut points = Vec::new();
-                            plan.points(bytes, attempt, true, |step, seq, value| points.push((step, seq, value)))
-                                .map(|_| points)
-                        })
-                        .await?
-                        .map_err(|cause| ReadError::unreadable(&object.location, cause))
-                        .map(|points| (attempt, points))
-                    }
-                })
-                .buffered(PARTS_AT_ONCE);
-            // At one key the point of the later attempt, then of the higher `seq`, stands; of two alike, the
-            // one read later (`merge_scalars`' order).
-            let standing = |attempt: i64, seq: i64| (plan.position(attempt), seq);
-            while let Some(read) = reads.next().await {
-                let (attempt, points) = read?;
-                for (step, seq, value) in points {
-                    let seq = seq.unwrap_or(i64::MIN);
-                    let key = plan.key(attempt, step);
-                    match scalars.get(&key) {
-                        Some((was_attempt, was_seq, _))
-                            if standing(*was_attempt, *was_seq) > standing(attempt, seq) => {}
-                        _ => {
-                            scalars.insert(key, (attempt, seq, value));
-                        }
-                    }
-                }
-            }
-        }
-        let scalars = Arc::new(scalars);
-        // 2. The count.
-        let counts = futures::stream::iter(parts.iter().cloned())
-            .map(|part| {
-                let (plan, scalars) = (Arc::clone(&plan), Arc::clone(&scalars));
-                async move {
-                    if let Some(count) = self.footer_count(&part, &plan).await? {
-                        return Ok::<_, ReadError>((count, 0));
-                    }
-                    let bytes = self.object_bytes(&part).await?;
-                    let attempt = part.attempt;
-                    blocking(move || {
-                        let (mut count, mut over) = (0usize, 0usize);
-                        plan.points(bytes, attempt, false, |step, _, _| {
-                            count += 1;
-                            over += usize::from(scalars.contains_key(&plan.key(attempt, step)));
-                        })
-                        .map(|_| (count, over))
-                    })
-                    .await?
-                    .map_err(|cause| ReadError::unreadable(&part.location, cause))
-                }
-            })
-            .buffered(PARTS_AT_ONCE);
-        let (training, over): (usize, usize) = counts
-            .try_fold((0, 0), |(count, over), (more, more_over)| async move {
-                Ok((count + more, over + more_over))
-            })
-            .await?;
-        let n = (training + scalars.len()).saturating_sub(over);
-        // 3. The points kept.
-        let scalars = Arc::try_unwrap(scalars).unwrap_or_else(|shared| (*shared).clone());
-        let mut kept = Bucketer::new(n, query.points, scalars);
-        let mut reads = futures::stream::iter(parts.iter().cloned())
-            .map(|part| async move { self.object_bytes(&part).await.map(|bytes| (part, bytes)) })
-            .buffered(PARTS_AT_ONCE);
-        while let Some(read) = reads.next().await {
-            let (part, bytes) = read?;
-            let plan = Arc::clone(&plan);
-            let attempt = part.attempt;
-            kept = blocking(move || {
-                plan.points(bytes, attempt, false, |step, _, value| {
-                    kept.training(plan.key(attempt, step), attempt, step, value)
-                })
-                .map(|_| kept)
-            })
-            .await?
-            .map_err(|cause| ReadError::unreadable(&part.location, cause))?;
-            if kept.disorder {
-                break;
-            }
-        }
-        drop(reads);
-        kept.finish();
-        let (points, buckets, n) = if kept.disorder || kept.seen != n {
-            self.series_held(&plan, &parts, &view.scalars, query.points).await?
+        let scalar = matches!(plan.kind, Kind::Scalar(_));
+        let mut scalars: Vec<RankObject> = if scalar { view.scalars.clone() } else { Vec::new() };
+        scalars.sort_by_key(|object| (plan.position(object.attempt), object.first));
+        let mut cache = PartCache::default();
+        let small = if scalar {
+            SmallScalars::read(self, handle, &plan, &scalars)?
         } else {
-            let buckets = kept.buckets;
-            (kept.points(), buckets, n)
+            SmallScalars::default()
         };
-        let (all, stored_through) = (plan.all, view.stored_through());
-        blocking(move || {
-            let written: Vec<Json> = points
-                .into_iter()
-                .map(|(attempt, step, value)| {
-                    let mut point = Vec::with_capacity(3);
-                    if all {
-                        point.push(Json::Int(attempt));
+        // Objects found out of step order are read whole and sorted from then on.
+        let mut sorted_whole: BTreeSet<usize> = BTreeSet::new();
+        let n = loop {
+            let counted = if scalar {
+                let mut counter = Bucketer::counting(Box::new(ScalarMerge::open(
+                    self,
+                    handle,
+                    &plan,
+                    &scalars,
+                    &small,
+                    &sorted_whole,
+                    cap,
+                )?));
+                self.training_pass(
+                    handle,
+                    &plan,
+                    &parts,
+                    &mut cache,
+                    true,
+                    &mut |key, attempt, step, value| counter.training(key, attempt, step, value),
+                )?;
+                counter.finish();
+                counter.feed_result().map(|()| (counter.disorder, counter.seen))
+            } else {
+                let mut total = 0usize;
+                self.count_pass(handle, &plan, &parts, &mut cache, &mut total)?;
+                Ok((false, total))
+            };
+            match counted {
+                Ok((false, n)) => break Some(n),
+                Ok((true, _)) => break None,
+                Err(Disorder::Scalars(object)) => {
+                    sorted_whole.insert(object);
+                }
+                Err(Disorder::Read(error)) => return Err(error),
+            }
+        };
+        let outcome = match n {
+            None => None,
+            Some(n) => loop {
+                let mut kept = Bucketer::with_feed(
+                    n,
+                    query.points,
+                    Box::new(ScalarMerge::open(
+                        self,
+                        handle,
+                        &plan,
+                        &scalars,
+                        &small,
+                        &sorted_whole,
+                        cap,
+                    )?),
+                );
+                self.training_pass(
+                    handle,
+                    &plan,
+                    &parts,
+                    &mut cache,
+                    false,
+                    &mut |key, attempt, step, value| kept.training(key, attempt, step, value),
+                )?;
+                kept.finish();
+                match kept.feed_result() {
+                    Ok(()) if !kept.disorder && kept.seen == n => {
+                        let buckets = kept.buckets;
+                        break Some((kept.points(), buckets, n));
                     }
-                    point.extend([Json::Int(step), value]);
-                    Json::Arr(point)
+                    Ok(()) => break None,
+                    Err(Disorder::Scalars(object)) => {
+                        sorted_whole.insert(object);
+                    }
+                    Err(Disorder::Read(error)) => return Err(error),
+                }
+            },
+        };
+        drop(cache);
+        let (points, buckets, n) = match outcome {
+            Some(outcome) => outcome,
+            None => self.series_held(handle, &plan, &parts, &scalars, query.points, cap)?,
+        };
+        let all = plan.all;
+        let written: Vec<Json> = points
+            .into_iter()
+            .map(|(attempt, step, value)| {
+                let mut point = Vec::with_capacity(3);
+                if all {
+                    point.push(Json::Int(attempt));
+                }
+                point.extend([Json::Int(step), value]);
+                Json::Arr(point)
+            })
+            .collect();
+        Ok(Json::obj()
+            .with("points", Json::Arr(written))
+            .with("downsampled", buckets.is_some())
+            .with("of", n)
+            .with("buckets", buckets)
+            .with("stored_through", view.stored_through())
+            .with("held", held_json(held))
+            .text())
+    }
+
+    /// The first pass of a series of a kind that is not a logged scalar: its points counted into
+    /// `total`, a small part's points kept in `cache`.
+    fn count_pass(
+        &self,
+        handle: &tokio::runtime::Handle,
+        plan: &SeriesPlan,
+        parts: &[RankObject],
+        cache: &mut PartCache,
+        total: &mut usize,
+    ) -> Result<(), ReadError> {
+        // A small part is fetched whole and decoded on a thread of its own, several at once (the cost
+        // of a store of many small parts is theirs); a larger one is counted from its footer.
+        let counted = futures::stream::iter(parts.iter().enumerate())
+            .map(|(at, part)| async move {
+                if part.size > SMALL_PART {
+                    if let Some(count) = self.footer_count(part, plan).await? {
+                        return Ok::<_, ReadError>((at, Counted::Count(count)));
+                    }
+                    return Ok((at, Counted::Bytes(self.object_bytes(part).await?)));
+                }
+                let bytes = self.object_bytes(part).await?;
+                let decoder = plan.decoder();
+                let attempt = part.attempt;
+                let points = blocking(move || {
+                    let mut points = Vec::new();
+                    decoder
+                        .points(bytes, attempt, false, |step, _, value| points.push((step, value)))
+                        .map(|_| points)
                 })
-                .collect();
-            Json::obj()
-                .with("points", Json::Arr(written))
-                .with("downsampled", buckets.is_some())
-                .with("of", n)
-                .with("buckets", buckets)
-                .with("stored_through", stored_through)
-                .with("held", held_json(held))
-                .text()
-        })
-        .await
+                .await?
+                .map_err(|cause| ReadError::unreadable(&part.location, cause))?;
+                Ok((at, Counted::Points(points)))
+            })
+            .buffered(PARTS_AT_ONCE);
+        let mut counted = counted;
+        while let Some(read) = handle.block_on(counted.next()) {
+            let (at, counted) = read?;
+            let part = &parts[at];
+            match counted {
+                Counted::Count(count) => *total += count,
+                Counted::Points(points) => {
+                    *total += points.len();
+                    cache.keep(at, part, points);
+                }
+                Counted::Bytes(bytes) => {
+                    let mut count = 0usize;
+                    plan.points(bytes, part.attempt, false, |_, _, _| count += 1)
+                        .map_err(|cause| ReadError::unreadable(&part.location, cause))?;
+                    *total += count;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One pass over the training parts in the series' order, each point handed to `each` with its key;
+    /// a part kept in `cache` is not fetched again. `keep`: the pass may keep small parts' points.
+    fn training_pass(
+        &self,
+        handle: &tokio::runtime::Handle,
+        plan: &SeriesPlan,
+        parts: &[RankObject],
+        cache: &mut PartCache,
+        keep: bool,
+        each: &mut dyn FnMut(SeriesKey, i64, i64, Json),
+    ) -> Result<(), ReadError> {
+        // The parts not kept, fetched in their order, several at once.
+        let wanted: Vec<usize> = (0..parts.len()).filter(|at| !cache.has(*at)).collect();
+        let mut fetched = futures::stream::iter(wanted)
+            .map(|at| async move { self.object_bytes(&parts[at]).await.map(|bytes| (at, bytes)) })
+            .buffered(PARTS_AT_ONCE);
+        for (at, part) in parts.iter().enumerate() {
+            let attempt = part.attempt;
+            if let Some(points) = cache.get(at) {
+                for (step, value) in points {
+                    each(plan.key(attempt, *step), attempt, *step, value.clone());
+                }
+                continue;
+            }
+            let bytes = match handle.block_on(fetched.next()) {
+                Some(Ok((fetched_at, bytes))) if fetched_at == at => bytes,
+                Some(Err(error)) => return Err(error),
+                _ => return Err(ReadError::internal("a part was fetched out of its turn")),
+            };
+            if keep && part.size <= SMALL_PART {
+                let mut points = Vec::new();
+                plan.points(bytes, attempt, false, |step, _, value| points.push((step, value)))
+                    .map_err(|cause| ReadError::unreadable(&part.location, cause))?;
+                for (step, value) in &points {
+                    each(plan.key(attempt, *step), attempt, *step, value.clone());
+                }
+                cache.keep(at, part, points);
+            } else {
+                plan.points(bytes, attempt, false, |step, _, value| {
+                    each(plan.key(attempt, step), attempt, step, value)
+                })
+                .map_err(|cause| ReadError::unreadable(&part.location, cause))?;
+            }
+        }
+        Ok(())
     }
 
     /// A part's count of points from its footer alone, when the footer gives it exactly: a kind that is
@@ -2548,67 +3487,60 @@ impl StoreReader {
 
     /// Every point of the series held, then merged and downsampled: the series as it was read before the
     /// streaming rule, for a store whose rows do not come in the series' order. Gives the points kept,
-    /// the buckets and `of`, the points held. Its memory is the whole series' (about 100 bytes a point),
-    /// with no cap: the price of a store ingest does not write.
-    async fn series_held(
+    /// the buckets and `of`, the points held. Refused past `cap` bytes of points held (about
+    /// `POINT_BYTES` a point).
+    fn series_held(
         &self,
-        plan: &Arc<SeriesPlan>,
+        handle: &tokio::runtime::Handle,
+        plan: &SeriesPlan,
         parts: &[RankObject],
         scalars: &[RankObject],
         wanted: usize,
-    ) -> Result<(Vec<(i64, i64, Json)>, Option<usize>, usize), ReadError> {
+        cap: usize,
+    ) -> Result<SeriesHeld, ReadError> {
         let scalar = matches!(plan.kind, Kind::Scalar(_));
-        let objects: Vec<(RankObject, bool)> = parts
+        let objects: Vec<(&RankObject, bool)> = parts
             .iter()
-            .map(|part| (part.clone(), false))
-            .chain(scalars.iter().filter(|_| scalar).map(|object| (object.clone(), true)))
+            .map(|part| (part, false))
+            .chain(scalars.iter().filter(|_| scalar).map(|object| (object, true)))
             .collect();
-        let reads = futures::stream::iter(objects)
-            .map(|(object, scalar_only)| {
-                let plan = Arc::clone(plan);
-                async move {
-                    let bytes = self.object_bytes(&object).await?;
-                    let attempt = object.attempt;
-                    blocking(move || {
-                        let mut points: Vec<Point> = Vec::new();
-                        plan.points(bytes, attempt, scalar_only, |step, seq, value| {
-                            points.push((attempt, step, seq, value))
-                        })
-                        .map(|_| points)
-                    })
-                    .await?
-                    .map_err(|cause| ReadError::unreadable(&object.location, cause))
-                }
+        let mut fetched = futures::stream::iter(objects.iter())
+            .map(|(object, scalar_only)| async move {
+                self.object_bytes(object)
+                    .await
+                    .map(|bytes| (*object, *scalar_only, bytes))
             })
             .buffered(PARTS_AT_ONCE);
-        let points: Vec<Point> = reads
-            .try_fold(Vec::new(), |mut all, more| async move {
-                all.extend(more);
-                Ok(all)
+        let mut points: Vec<Point> = Vec::new();
+        while let Some(read) = handle.block_on(fetched.next()) {
+            let (object, scalar_only, bytes) = read?;
+            let attempt = object.attempt;
+            plan.points(bytes, attempt, scalar_only, |step, seq, value| {
+                points.push((attempt, step, seq, value))
             })
-            .await?;
-        let plan = Arc::clone(plan);
-        blocking(move || {
-            let position = |attempt: i64| plan.position(attempt);
-            let keep = |_: i64, _: i64| true;
-            let points: Vec<(i64, i64, Json)> = if scalar {
-                merge_scalars(points, plan.all, &position, &keep)
-            } else {
-                let mut kept: Vec<(i64, i64, Json)> = points.into_iter().map(|(a, s, _, v)| (a, s, v)).collect();
-                kept.sort_by_key(|(attempt, step, _)| plan.key(*attempt, *step));
-                kept
-            };
-            let numbers: Vec<f64> = points.iter().map(|(_, _, value)| point_number(value)).collect();
-            let (chosen, buckets) = downsample(&numbers, wanted);
-            let of = points.len();
-            let mut points: Vec<Option<(i64, i64, Json)>> = points.into_iter().map(Some).collect();
-            (
-                chosen.into_iter().filter_map(|at| points[at].take()).collect(),
-                buckets,
-                of,
-            )
-        })
-        .await
+            .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
+            if points.len().saturating_mul(POINT_BYTES) > cap {
+                return Err(ReadError::out_of_order(points.len(), cap));
+            }
+        }
+        let position = |attempt: i64| plan.position(attempt);
+        let keep = |_: i64, _: i64| true;
+        let points: Vec<(i64, i64, Json)> = if scalar {
+            merge_scalars(points, plan.all, &position, &keep)
+        } else {
+            let mut kept: Vec<(i64, i64, Json)> = points.into_iter().map(|(a, s, _, v)| (a, s, v)).collect();
+            kept.sort_by_key(|(attempt, step, _)| plan.key(*attempt, *step));
+            kept
+        };
+        let numbers: Vec<f64> = points.iter().map(|(_, _, value)| point_number(value)).collect();
+        let (chosen, buckets) = downsample(&numbers, wanted);
+        let of = points.len();
+        let mut points: Vec<Option<(i64, i64, Json)>> = points.into_iter().map(Some).collect();
+        Ok((
+            chosen.into_iter().filter_map(|at| points[at].take()).collect(),
+            buckets,
+            of,
+        ))
     }
 
     /// `GET .../rows`: a page of a complete scan by step range with named columns (section 3.2). The
@@ -2621,7 +3553,110 @@ impl StoreReader {
         query: &RowsQuery,
         held: Option<Held>,
     ) -> Result<String, ReadError> {
+        let prepared = self.rows_estimate(run_id, rank, query).await?;
+        Ok(self
+            .rows_prepared(run_id, rank, query, held, prepared)
+            .await?
+            .into_strings()
+            .concat())
+    }
+
+    /// What a page of rows will hold, from the rank's listing and the footers of the first parts it
+    /// reads, before any value is decoded: the rows it can take (`page_size` and one, at most the rows
+    /// the parts' names give in range), each as wide as those footers' uncompressed bytes a row of the
+    /// columns asked, written as JSON (`json_width`); a page and a quarter of that (the rows a scan
+    /// holds, the body written from them as they are given back), the largest part it may read (a part
+    /// is read whole) and a decoded batch.
+    pub async fn rows_estimate(&self, run_id: &str, rank: i32, query: &RowsQuery) -> Result<RowsPrepared, ReadError> {
         let view = self.rank_view(run_id, rank).await?;
+        let mut parts: Vec<&RankObject> = view
+            .parts
+            .iter()
+            .filter(|part| meets(part, query.from_step, query.to_step))
+            .filter(|part| {
+                query.all
+                    || view
+                        .cutoffs
+                        .get(&part.attempt)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|cut| part.first < cut)
+            })
+            .collect();
+        let positions = view.positions();
+        parts.sort_by_key(|part| {
+            (
+                if query.all {
+                    positions.get(&part.attempt).copied().unwrap_or(usize::MAX)
+                } else {
+                    0
+                },
+                part.first,
+            )
+        });
+        let in_range: u64 = parts
+            .iter()
+            .map(|part| {
+                let first = query.from_step.map_or(part.first, |from| part.first.max(from));
+                let last = query.to_step.map_or(part.last, |to| part.last.min(to - 1));
+                (last - first + 1).max(0) as u64
+            })
+            .sum();
+        let rows = (query.page_size as u64 + 1).min(in_range) as usize;
+        let mut width = 0usize;
+        for part in parts.iter().take(2) {
+            width = width.max(self.row_width(part, &query.columns).await?);
+        }
+        let page = (rows.saturating_mul(width)).min(PAGE_BYTES + width) + PAGE_WRAPPER_BYTES;
+        let largest = parts.iter().map(|part| part.size as usize).max().unwrap_or(0);
+        let cost = page + page / 4 + largest + SCAN_BATCH_ROWS * width + RESERVE_FLOOR_BYTES;
+        Ok(RowsPrepared { view, cost })
+    }
+
+    /// A row's JSON width in a part, from its footer: the columns asked (with the identity) by their
+    /// uncompressed bytes a row, each `json_width` times, and their names.
+    async fn row_width(&self, part: &RankObject, columns: &[String]) -> Result<usize, ReadError> {
+        let metadata = ParquetMetaDataReader::new()
+            .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
+            .load_via_suffix_and_finish(FooterSuffixFetch {
+                store: self.store.as_ref(),
+                path: &part.location,
+                size: part.size,
+            })
+            .await
+            .map_err(|error| ReadError::unreadable(&part.location, error))?;
+        let rows = metadata.file_metadata().num_rows().max(1) as f64;
+        let schema = metadata.file_metadata().schema_descr();
+        let mut bytes = 0f64;
+        for at in 0..schema.num_columns() {
+            let column = schema.column(at);
+            let Some(root) = column.path().parts().first() else {
+                continue;
+            };
+            if !columns.iter().any(|name| name == root) {
+                continue;
+            }
+            let uncompressed: i64 = metadata
+                .row_groups()
+                .iter()
+                .map(|group| group.column(at).uncompressed_size())
+                .sum();
+            bytes += uncompressed.max(0) as f64 * json_width(column.physical_type());
+        }
+        let names: usize = columns.iter().map(|name| name.len() + 4).sum();
+        Ok((bytes / rows) as usize + names + ROW_IDENTITY_BYTES)
+    }
+
+    /// `GET .../rows` with what `rows_estimate` read.
+    pub async fn rows_prepared(
+        &self,
+        run_id: &str,
+        rank: i32,
+        query: &RowsQuery,
+        held: Option<Held>,
+        prepared: RowsPrepared,
+    ) -> Result<Pieces, ReadError> {
+        let view = prepared.view;
         let fingerprint = query.fingerprint(run_id, rank);
         let positions = view.positions();
         let key_of = |attempt: i64, step: i64| {
@@ -2725,33 +3760,28 @@ impl StoreReader {
         let all = query.all;
         let stored_through = view.stored_through();
         blocking(move || {
-            let capacity = scanned
-                .rows
-                .iter()
-                .take(page_size)
-                .map(ScanRow::len)
-                .sum::<usize>()
-                .min(PAGE_BYTES)
-                + 4096;
-            let mut body = String::with_capacity(capacity);
+            // Written in pieces, each row's own string given back once written: the rows and the body
+            // together hold about a page.
+            let mut body = Pieces::new();
+            let total = scanned.rows.len();
             body.push_str("{\"rows\":[");
             let mut size = 0usize;
             let mut written = 0usize;
             let mut last: Option<(i64, i64)> = None;
-            for row in &scanned.rows {
+            for row in scanned.rows.iter_mut() {
                 if written >= page_size || (written > 0 && size + row.len() > PAGE_BYTES) {
                     break;
                 }
                 if written > 0 {
                     body.push(',');
                 }
-                body.push_str(scanned.text(row));
                 size += row.len();
+                body.push_str(&std::mem::take(&mut row.text));
                 written += 1;
                 last = Some((row.attempt, row.step));
             }
             body.push(']');
-            if let (true, Some((attempt, step))) = (scanned.rows.len() > written, last) {
+            if let (true, Some((attempt, step))) = (total > written, last) {
                 let view_now = if all {
                     view.view_all(attempt).unwrap_or(Json::Null)
                 } else {
@@ -2784,6 +3814,7 @@ impl StoreReader {
 type SeriesKey = (usize, i64);
 
 /// What a series reads, shared by its passes.
+#[derive(Clone)]
 struct SeriesPlan {
     kind: Kind,
     from: Option<i64>,
@@ -2794,6 +3825,11 @@ struct SeriesPlan {
 }
 
 impl SeriesPlan {
+    /// A copy for a decoding thread of its own.
+    fn decoder(&self) -> SeriesPlan {
+        self.clone()
+    }
+
     fn cut(&self, attempt: i64) -> Option<i64> {
         self.cutoffs.get(&attempt).copied().flatten()
     }
@@ -2823,30 +3859,41 @@ impl SeriesPlan {
     ) -> Result<(), String> {
         let mut columns = self.kind.columns();
         columns.push("seq".into());
-        let cut = if self.all { None } else { self.cut(attempt) };
         decode(bytes, &columns, |batch| {
-            let Some(steps) = batch.column_by_name("step") else {
-                return true;
-            };
-            let seqs = batch.column_by_name("seq");
-            for row in 0..batch.num_rows() {
-                let seq = seqs.and_then(|seqs| integer(seqs.as_ref(), row));
-                if scalar_only && seq.is_none() {
-                    continue;
-                }
-                let Some(step) = integer(steps.as_ref(), row) else {
-                    continue;
-                };
-                if !in_range(step, self.from, self.to) || cut.is_some_and(|cut| step >= cut) {
-                    continue;
-                }
-                if let Some(value) = self.kind.value(batch, row) {
-                    each(step, if scalar_only { seq } else { None }, value);
-                }
-            }
+            self.batch_points(batch, attempt, scalar_only, &mut each);
             true
         })
         .map(|_| ())
+    }
+
+    /// One decoded batch's points, as `points` gives them.
+    fn batch_points(
+        &self,
+        batch: &RecordBatch,
+        attempt: i64,
+        scalar_only: bool,
+        each: &mut dyn FnMut(i64, Option<i64>, Json),
+    ) {
+        let cut = if self.all { None } else { self.cut(attempt) };
+        let Some(steps) = batch.column_by_name("step") else {
+            return;
+        };
+        let seqs = batch.column_by_name("seq");
+        for row in 0..batch.num_rows() {
+            let seq = seqs.and_then(|seqs| integer(seqs.as_ref(), row));
+            if scalar_only && seq.is_none() {
+                continue;
+            }
+            let Some(step) = integer(steps.as_ref(), row) else {
+                continue;
+            };
+            if !in_range(step, self.from, self.to) || cut.is_some_and(|cut| step >= cut) {
+                continue;
+            }
+            if let Some(value) = self.kind.value(batch, row) {
+                each(step, if scalar_only { seq } else { None }, value);
+            }
+        }
     }
 }
 
@@ -2906,21 +3953,89 @@ fn footer_count(
     Some(count)
 }
 
+/// A series read with every point held: the points kept, the buckets and `of`.
+type SeriesHeld = (Vec<(i64, i64, Json)>, Option<usize>, usize);
+
 /// A point a bucket keeps: its position, its number, its attempt, its step and its value.
 type Kept = (usize, f64, i64, i64, Json);
 
-/// The second pass of a series: the training points in the series' order with the scalar-only points
-/// merged in, downsampled as they come by `downsample`'s rule over the `n` positions the first pass
-/// counted. Holds the points kept and one bucket's three candidates.
-struct Bucketer {
+/// What a series' first pass got of one part.
+enum Counted {
+    Count(usize),
+    Points(Vec<(i64, Json)>),
+    Bytes(Bytes),
+}
+
+/// Why a pass of a series stopped: a scalars object whose steps go back (it is then read whole and
+/// sorted), or a read that failed.
+enum Disorder {
+    Scalars(usize),
+    Read(ReadError),
+}
+
+/// The scalar-only points of a series in key order, each key's standing point once (section 5's rule).
+trait ScalarFeed {
+    fn peek(&mut self) -> Option<SeriesKey>;
+    fn take(&mut self) -> Option<(SeriesKey, i64, Json)>;
+    /// What stopped the feed early, if anything did.
+    fn stopped(&mut self) -> Option<Disorder> {
+        None
+    }
+}
+
+/// Scalar-only points already merged in a map (the tests' feed).
+#[cfg(test)]
+struct MapFeed(std::iter::Peekable<std::collections::btree_map::IntoIter<SeriesKey, (i64, i64, Json)>>);
+
+#[cfg(test)]
+impl ScalarFeed for MapFeed {
+    fn peek(&mut self) -> Option<SeriesKey> {
+        self.0.peek().map(|(key, _)| *key)
+    }
+    fn take(&mut self) -> Option<(SeriesKey, i64, Json)> {
+        self.0.next().map(|(key, (attempt, _, value))| (key, attempt, value))
+    }
+}
+
+/// The parts' points a first pass kept for the second (small parts, fetched whole by their footer's
+/// read), at most `KEEP_BYTES` of them, about `POINT_BYTES` a point.
+#[derive(Default)]
+struct PartCache {
+    points: HashMap<usize, Vec<(i64, Json)>>,
+    bytes: usize,
+}
+
+impl PartCache {
+    fn keep(&mut self, at: usize, part: &RankObject, points: Vec<(i64, Json)>) {
+        let cost = points.len() * POINT_BYTES + 64;
+        if part.size <= SMALL_PART && self.bytes + cost <= KEEP_BYTES && !self.points.contains_key(&at) {
+            self.bytes += cost;
+            self.points.insert(at, points);
+        }
+    }
+
+    fn has(&self, at: usize) -> bool {
+        self.points.contains_key(&at)
+    }
+
+    fn get(&self, at: usize) -> Option<&Vec<(i64, Json)>> {
+        self.points.get(&at)
+    }
+}
+
+/// A pass of a series: the training points in the series' order with the scalar-only points merged in,
+/// downsampled as they come by `downsample`'s rule over the `n` positions the first pass counted (or,
+/// counting, only counted). Holds the points kept and one bucket's three candidates.
+struct Bucketer<'a> {
     n: usize,
+    counting: bool,
     buckets: Option<usize>,
     /// Points given so far, the next one's position.
     seen: usize,
     last: Option<SeriesKey>,
     /// A training point came at or before the one before it: the series is read again, held.
     disorder: bool,
-    scalars: std::iter::Peekable<std::collections::btree_map::IntoIter<SeriesKey, (i64, i64, Json)>>,
+    scalars: Box<dyn ScalarFeed + 'a>,
     bucket: usize,
     bucket_end: usize,
     low: Option<Kept>,
@@ -2929,16 +4044,22 @@ struct Bucketer {
     kept: BTreeMap<usize, (i64, i64, Json)>,
 }
 
-impl Bucketer {
-    fn new(n: usize, limit: usize, scalars: BTreeMap<SeriesKey, (i64, i64, Json)>) -> Self {
+impl<'a> Bucketer<'a> {
+    #[cfg(test)]
+    fn new(n: usize, limit: usize, scalars: BTreeMap<SeriesKey, (i64, i64, Json)>) -> Bucketer<'static> {
+        Bucketer::with_feed(n, limit, Box::new(MapFeed(scalars.into_iter().peekable())))
+    }
+
+    fn with_feed(n: usize, limit: usize, scalars: Box<dyn ScalarFeed + 'a>) -> Self {
         let buckets = (n > limit).then(|| (limit.saturating_sub(2) / 3).max(1));
         let mut bucketer = Self {
             n,
+            counting: false,
             buckets,
             seen: 0,
             last: None,
             disorder: false,
-            scalars: scalars.into_iter().peekable(),
+            scalars,
             bucket: 0,
             bucket_end: 0,
             low: None,
@@ -2948,6 +4069,21 @@ impl Bucketer {
         };
         bucketer.bucket_end = bucketer.end_of(0);
         bucketer
+    }
+
+    /// A pass that only counts the merged points.
+    fn counting(scalars: Box<dyn ScalarFeed + 'a>) -> Self {
+        let mut bucketer = Self::with_feed(usize::MAX, usize::MAX, scalars);
+        bucketer.counting = true;
+        bucketer
+    }
+
+    /// The feed's own failure, after `finish`.
+    fn feed_result(&mut self) -> Result<(), Disorder> {
+        match self.scalars.stopped() {
+            Some(disorder) => Err(disorder),
+            None => Ok(()),
+        }
     }
 
     /// The position after bucket `bucket`'s last: `(bucket + 1) * n / B`.
@@ -2966,13 +4102,13 @@ impl Bucketer {
             return;
         }
         self.last = Some(key);
-        while self.scalars.peek().is_some_and(|(at, _)| *at < key) {
-            if let Some(((_, step), (attempt, _, value))) = self.scalars.next() {
+        while self.scalars.peek().is_some_and(|at| at < key) {
+            if let Some(((_, step), attempt, value)) = self.scalars.take() {
                 self.emit(attempt, step, value);
             }
         }
-        if self.scalars.peek().is_some_and(|(at, _)| *at == key) {
-            if let Some((_, (attempt, _, value))) = self.scalars.next() {
+        if self.scalars.peek() == Some(key) {
+            if let Some((_, attempt, value)) = self.scalars.take() {
                 self.emit(attempt, step, value);
             }
         } else {
@@ -2985,7 +4121,7 @@ impl Bucketer {
         if self.disorder {
             return;
         }
-        while let Some(((_, step), (attempt, _, value))) = self.scalars.next() {
+        while let Some(((_, step), attempt, value)) = self.scalars.take() {
             self.emit(attempt, step, value);
         }
         self.close();
@@ -2994,6 +4130,9 @@ impl Bucketer {
     fn emit(&mut self, attempt: i64, step: i64, value: Json) {
         let at = self.seen;
         self.seen += 1;
+        if self.counting {
+            return;
+        }
         if at >= self.n {
             // More points than counted (the store changed between the passes): read again, held.
             return;
@@ -3036,6 +4175,301 @@ impl Bucketer {
 
     fn points(self) -> Vec<(i64, i64, Json)> {
         self.kept.into_values().collect()
+    }
+}
+
+/// A scalar-only point of one `scalars-*` object: its key, attempt, `seq` and value.
+struct ScalarPoint {
+    key: SeriesKey,
+    attempt: i64,
+    seq: i64,
+    value: Json,
+}
+
+/// One `scalars-*` object's points in its row order: streamed by its row groups, or (one whose steps go
+/// back) read whole and sorted.
+enum ObjectPoints {
+    Streamed {
+        stream: parquet::arrow::async_reader::ParquetRecordBatchStream<StoreFile>,
+        batch: std::collections::VecDeque<ScalarPoint>,
+        attempt: i64,
+    },
+    Sorted(std::collections::VecDeque<ScalarPoint>),
+    /// A small object's points, read once for both passes, sorted.
+    Kept(Arc<Vec<ScalarPoint>>, usize),
+}
+
+/// The points of a rank's small `scalars-*` objects (at most `SMALL_PART` bytes each, the shape the
+/// writer gives a flush's few values), each read whole once, decoded several at once on threads of
+/// their own and sorted, for both passes of a series.
+#[derive(Default)]
+struct SmallScalars(HashMap<usize, Arc<Vec<ScalarPoint>>>);
+
+impl SmallScalars {
+    fn read(
+        reader: &StoreReader,
+        handle: &tokio::runtime::Handle,
+        plan: &SeriesPlan,
+        objects: &[RankObject],
+    ) -> Result<Self, ReadError> {
+        let mut kept = HashMap::new();
+        let mut reads = futures::stream::iter(
+            objects
+                .iter()
+                .enumerate()
+                .filter(|(_, object)| object.size <= SMALL_PART),
+        )
+        .map(|(at, object)| async move {
+            let bytes = reader.object_bytes(object).await?;
+            let decoder = plan.decoder();
+            let attempt = object.attempt;
+            let points = blocking(move || {
+                let mut points = Vec::new();
+                decoder
+                    .points(bytes, attempt, true, |step, seq, value| {
+                        points.push(ScalarPoint {
+                            key: decoder.key(attempt, step),
+                            attempt,
+                            seq: seq.unwrap_or(i64::MIN),
+                            value,
+                        })
+                    })
+                    .map(|_| {
+                        points.sort_by_key(|point| (point.key, point.seq));
+                        points
+                    })
+            })
+            .await?
+            .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
+            Ok::<_, ReadError>((at, points))
+        })
+        .buffered(PARTS_AT_ONCE);
+        while let Some(read) = handle.block_on(reads.next()) {
+            let (at, points) = read?;
+            kept.insert(at, Arc::new(points));
+        }
+        Ok(Self(kept))
+    }
+}
+
+/// The scalar-only points of every `scalars-*` object of a rank merged in key order, all objects read at
+/// once by their row groups (each holds one row group's columns of the kind and a batch): at one key the
+/// point of the later attempt, then of the higher `seq`, stands (`merge_scalars`' rule); of two alike,
+/// the one of the object read later.
+struct ScalarMerge<'a> {
+    handle: &'a tokio::runtime::Handle,
+    plan: &'a SeriesPlan,
+    objects: Vec<ObjectPoints>,
+    heads: Vec<Option<ScalarPoint>>,
+    last: Vec<Option<SeriesKey>>,
+    locations: Vec<Path>,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<(SeriesKey, usize)>>,
+    stopped: Option<Disorder>,
+}
+
+impl<'a> ScalarMerge<'a> {
+    fn open(
+        reader: &StoreReader,
+        handle: &'a tokio::runtime::Handle,
+        plan: &'a SeriesPlan,
+        objects: &[RankObject],
+        small: &SmallScalars,
+        sorted_whole: &BTreeSet<usize>,
+        cap: usize,
+    ) -> Result<Self, ReadError> {
+        let mut opened = Vec::with_capacity(objects.len());
+        for (at, object) in objects.iter().enumerate() {
+            if let Some(points) = small.0.get(&at) {
+                opened.push(ObjectPoints::Kept(Arc::clone(points), 0));
+                continue;
+            }
+            if sorted_whole.contains(&at) {
+                let bytes = handle.block_on(reader.object_bytes(object))?;
+                let mut points = Vec::new();
+                plan.points(bytes, object.attempt, true, |step, seq, value| {
+                    points.push(ScalarPoint {
+                        key: plan.key(object.attempt, step),
+                        attempt: object.attempt,
+                        seq: seq.unwrap_or(i64::MIN),
+                        value,
+                    })
+                })
+                .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
+                if points.len().saturating_mul(POINT_BYTES) > cap {
+                    return Err(ReadError::out_of_order(points.len(), cap));
+                }
+                points.sort_by_key(|point| (point.key, point.seq));
+                opened.push(ObjectPoints::Sorted(points.into()));
+                continue;
+            }
+            let file = StoreFile {
+                store: Arc::clone(&reader.store),
+                path: object.location.clone(),
+                size: object.size,
+            };
+            let builder = handle
+                .block_on(parquet::arrow::ParquetRecordBatchStreamBuilder::new(file))
+                .map_err(|error| ReadError::unreadable(&object.location, error))?;
+            let wanted: Vec<String> = plan.kind.columns().into_iter().chain(["seq".to_string()]).collect();
+            let kept: Vec<usize> = builder
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| wanted.iter().any(|name| name == field.name()))
+                .map(|(at, _)| at)
+                .collect();
+            let mask = ProjectionMask::roots(builder.parquet_schema(), kept);
+            let stream = builder
+                .with_projection(mask)
+                .with_batch_size(SCAN_BATCH_ROWS)
+                .build()
+                .map_err(|error| ReadError::unreadable(&object.location, error))?;
+            opened.push(ObjectPoints::Streamed {
+                stream,
+                batch: std::collections::VecDeque::new(),
+                attempt: object.attempt,
+            });
+        }
+        let mut merge = Self {
+            handle,
+            plan,
+            heads: (0..opened.len()).map(|_| None).collect(),
+            last: vec![None; opened.len()],
+            objects: opened,
+            locations: objects.iter().map(|object| object.location.clone()).collect(),
+            heap: std::collections::BinaryHeap::new(),
+            stopped: None,
+        };
+        for at in 0..merge.objects.len() {
+            merge.advance(at);
+        }
+        Ok(merge)
+    }
+
+    /// The next point of object `at` into its head and the heap; a key below the object's last stops the
+    /// merge (`Disorder::Scalars`), as does a read that fails.
+    fn advance(&mut self, at: usize) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let (handle, plan) = (self.handle, self.plan);
+        let next = match &mut self.objects[at] {
+            ObjectPoints::Sorted(points) => points.pop_front(),
+            ObjectPoints::Kept(points, next) => {
+                let point = points.get(*next).map(|point| ScalarPoint {
+                    key: point.key,
+                    attempt: point.attempt,
+                    seq: point.seq,
+                    value: point.value.clone(),
+                });
+                *next += 1;
+                point
+            }
+            ObjectPoints::Streamed { stream, batch, attempt } => loop {
+                if let Some(point) = batch.pop_front() {
+                    break Some(point);
+                }
+                match handle.block_on(stream.next()) {
+                    None => break None,
+                    Some(Err(error)) => {
+                        self.stopped = Some(Disorder::Read(ReadError::unreadable(&self.locations[at], error)));
+                        break None;
+                    }
+                    Some(Ok(record)) => {
+                        let attempt = *attempt;
+                        plan.batch_points(&record, attempt, true, &mut |step, seq, value| {
+                            batch.push_back(ScalarPoint {
+                                key: plan.key(attempt, step),
+                                attempt,
+                                seq: seq.unwrap_or(i64::MIN),
+                                value,
+                            })
+                        });
+                    }
+                }
+            },
+        };
+        if let Some(point) = next {
+            if self.last[at].is_some_and(|last| point.key < last) {
+                self.stopped = Some(Disorder::Scalars(at));
+                return;
+            }
+            self.last[at] = Some(point.key);
+            self.heap.push(std::cmp::Reverse((point.key, at)));
+            self.heads[at] = Some(point);
+        }
+    }
+}
+
+impl ScalarFeed for ScalarMerge<'_> {
+    fn peek(&mut self) -> Option<SeriesKey> {
+        if self.stopped.is_some() {
+            return None;
+        }
+        self.heap.peek().map(|std::cmp::Reverse((key, _))| *key)
+    }
+
+    fn take(&mut self) -> Option<(SeriesKey, i64, Json)> {
+        if self.stopped.is_some() {
+            return None;
+        }
+        let std::cmp::Reverse((key, first)) = self.heap.pop()?;
+        let mut best = self.heads[first].take()?;
+        self.advance(first);
+        while let Some(std::cmp::Reverse((next, at))) = self.heap.peek().copied() {
+            if next != key {
+                break;
+            }
+            self.heap.pop();
+            let point = self.heads[at].take()?;
+            self.advance(at);
+            if (self.plan.position(point.attempt), point.seq) >= (self.plan.position(best.attempt), best.seq) {
+                best = point;
+            }
+        }
+        Some((key, best.attempt, best.value))
+    }
+
+    fn stopped(&mut self) -> Option<Disorder> {
+        self.stopped.take()
+    }
+}
+
+/// An object of the store read by ranges, for Parquet's stream reader (a row group's columns at a time).
+struct StoreFile {
+    store: Arc<dyn ObjectStore>,
+    path: Path,
+    size: u64,
+}
+
+impl parquet::arrow::async_reader::AsyncFileReader for StoreFile {
+    fn get_bytes(&mut self, range: std::ops::Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        async move {
+            self.store
+                .get_range(&self.path, range)
+                .await
+                .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))
+        }
+        .boxed()
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        _options: Option<&'a parquet::arrow::arrow_reader::ArrowReaderOptions>,
+    ) -> BoxFuture<'a, parquet::errors::Result<Arc<parquet::file::metadata::ParquetMetaData>>> {
+        async move {
+            let metadata = ParquetMetaDataReader::new()
+                .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
+                .load_via_suffix_and_finish(FooterSuffixFetch {
+                    store: self.store.as_ref(),
+                    path: &self.path,
+                    size: self.size,
+                })
+                .await?;
+            Ok(Arc::new(metadata))
+        }
+        .boxed()
     }
 }
 
@@ -3144,22 +4578,28 @@ impl Index for CatalogIndex {
                 limit: query.limit,
                 after: query.cursor()?,
             };
-            let page = self.read(move |reader| reader.runs_page(&asked)).await?;
+            // The page's runs are rendered in the catalog read's own blocking task, not on a worker.
+            let (items, next) = self
+                .read(move |reader| {
+                    let page = reader.runs_page(&asked)?;
+                    Ok((page.runs.iter().map(run_json).collect::<Vec<Json>>(), page.next))
+                })
+                .await?;
             Ok(Some(Page {
-                items: page.runs.iter().map(run_json).collect(),
-                next_page_token: page.next.as_ref().map(|cursor| query.token(cursor)),
+                items,
+                next_page_token: next.as_ref().map(|cursor| query.token(cursor)),
             }))
         }
         .boxed()
     }
 
-    fn run<'a>(&'a self, run_id: &'a str) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+    // Each body is written in the catalog read's own blocking task, never on a worker.
+    fn run<'a>(&'a self, run_id: &'a str) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async move {
-            Ok(self
-                .of_run(run_id, |reader, run_id| reader.run(run_id))
-                .await?
-                .as_ref()
-                .map(detail_json))
+            self.of_run(run_id, |reader, run_id| {
+                Ok(reader.run(run_id)?.as_ref().map(|detail| detail_json(detail).text()))
+            })
+            .await
         }
         .boxed()
     }
@@ -3169,31 +4609,44 @@ impl Index for CatalogIndex {
         run_id: &'a str,
         limit: usize,
         after: Option<i32>,
-    ) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+    ) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async move {
-            let page = self
-                .of_run(run_id, move |reader, run_id| reader.ranks_page(run_id, limit, after))
+            self.of_run(run_id, move |reader, run_id| {
+                Ok(reader
+                    .ranks_page(run_id, limit, after)?
+                    .as_ref()
+                    .map(|page| ranks_json(run_id, page).text()))
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn report<'a>(&'a self, run_id: &'a str, rank: i32) -> BoxFuture<'a, Result<Option<Pieces>, ReadError>> {
+        async move {
+            let written = self
+                .of_run(run_id, move |reader, run_id| {
+                    let location = Path::from(format!("runs/{run_id}/rank={rank}/incidents.json"));
+                    Ok(reader
+                        .report(run_id, rank)?
+                        .as_ref()
+                        .map(|report| report_text(report, &location)))
+                })
                 .await?;
-            Ok(page.as_ref().map(|page| ranks_json(run_id, page)))
+            written.transpose()
         }
         .boxed()
     }
 
-    fn report<'a>(&'a self, run_id: &'a str, rank: i32) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+    fn incidents<'a>(&'a self, run_id: &'a str) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async move {
-            self.of_run(run_id, move |reader, run_id| reader.report(run_id, rank))
-                .await?
-                .as_ref()
-                .map(report_json)
-                .transpose()
-        }
-        .boxed()
-    }
-
-    fn incidents<'a>(&'a self, run_id: &'a str) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
-        async move {
-            let incidents = self.of_run(run_id, |reader, run_id| reader.incidents(run_id)).await?;
-            Ok(incidents.as_deref().map(|incidents| incidents_json(run_id, incidents)))
+            self.of_run(run_id, |reader, run_id| {
+                Ok(reader
+                    .incidents(run_id)?
+                    .as_deref()
+                    .map(|incidents| incidents_json(run_id, incidents).text()))
+            })
+            .await
         }
         .boxed()
     }
@@ -3207,34 +4660,34 @@ impl Index for CatalogIndex {
     }
 }
 
-/// The store path's answers to the reads an index can serve, with the bodies the catalog's give.
+/// The store path's answers to the reads an index can serve, with the bodies the catalog's give, each
+/// written on the blocking pool.
 impl StoreReader {
-    pub async fn run_json(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
-        Ok(self.run_detail(run_id).await?.as_ref().map(detail_json))
+    pub async fn run_json(&self, run_id: &str) -> Result<Option<String>, ReadError> {
+        let detail = self.run_detail(run_id).await?;
+        blocking(move || detail.as_ref().map(|detail| detail_json(detail).text())).await
     }
 
-    pub async fn ranks_json(&self, run_id: &str, limit: usize, after: Option<i32>) -> Result<Option<Json>, ReadError> {
-        Ok(self
-            .ranks_page(run_id, limit, after)
-            .await?
-            .as_ref()
-            .map(|page| ranks_json(run_id, page)))
+    pub async fn ranks_json(
+        &self,
+        run_id: &str,
+        limit: usize,
+        after: Option<i32>,
+    ) -> Result<Option<String>, ReadError> {
+        let page = self.ranks_page(run_id, limit, after).await?;
+        let run_id = run_id.to_string();
+        blocking(move || page.as_ref().map(|page| ranks_json(&run_id, page).text())).await
     }
 
-    pub async fn report_json(&self, run_id: &str, rank: i32) -> Result<Option<Json>, ReadError> {
-        self.stored_report(run_id, rank)
-            .await?
-            .as_ref()
-            .map(report_json)
-            .transpose()
-    }
-
-    pub async fn incidents_json(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
-        Ok(self
-            .rank_incidents(run_id)
-            .await?
-            .as_deref()
-            .map(|incidents| incidents_json(run_id, incidents)))
+    pub async fn incidents_json(&self, run_id: &str) -> Result<Option<String>, ReadError> {
+        let incidents = self.rank_incidents(run_id).await?;
+        let run_id = run_id.to_string();
+        blocking(move || {
+            incidents
+                .as_deref()
+                .map(|incidents| incidents_json(&run_id, incidents).text())
+        })
+        .await
     }
 }
 
