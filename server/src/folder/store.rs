@@ -295,6 +295,21 @@ pub fn store_inside_records(store: &Path, records: &Path) -> Result<(), String> 
     Ok(())
 }
 
+/// The records folder inside the store, or the store itself (section 1.1, both ways): the reader would read what
+/// the server writes there. Compared by real paths, as [`store_inside_records`].
+pub fn records_inside_store(records: &Path, store: &Path) -> Result<(), String> {
+    let (records_real, store_real) = (real_path(records), real_path(store));
+    if records_real.starts_with(&store_real) {
+        return Err(format!(
+            "--records {} is the store or inside it ({}); the server would read what it writes: give a records \
+             folder outside the store",
+            records.display(),
+            store_real.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The machine's name, from `gethostname`.
 #[cfg(unix)]
 pub fn host_name() -> Result<String, String> {

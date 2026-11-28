@@ -15,9 +15,11 @@
 //!
 //! A network filesystem's `flock` may answer every machine's lock as taken (NFS mounted `nolock` or
 //! `local_lock=flock`), so a lock taken there is not trusted across machines: the filesystem's type is read as for
-//! the catalog and the stall rule (`catalog::place::filesystem_kind`). Once taken, the lock is held on the file
-//! at the path: [`StoreLock::check`] says when that file was removed or replaced, and [`watch`] checks it every
-//! [`WATCH_EVERY`] for `main.rs` to stop ingesting with its line.
+//! the catalog and the stall rule (`catalog::place::filesystem_kind`; [`take_with`] is given the kind's reader, which a
+//! debug build's test can replace). A lock taken is held for the server's life wherever it was taken, network or
+//! not. Once taken on a filesystem read as local, the lock is held on the file at the path: [`StoreLock::check`] says
+//! when that file was removed or replaced, and [`watch`] checks it every [`WATCH_EVERY`], and every
+//! [`LOOK_AGAIN_AFTER`] once a look found it gone or replaced, for `main.rs` to stop ingesting with its line.
 //!
 //! Read-only is for a lock another server holds and for nothing else. A read-only server serves reads and takes
 //! no stream, no heartbeat and no folder conversion, and writes no status, no part and no offset; that mode is
@@ -37,7 +39,15 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::catalog::place::local_store_root;
+use crate::catalog::place::{local_store_root, FsKind};
+
+/// How the kind of the store's filesystem is read ([`take_with`]).
+pub type KindFn = fn(&Path) -> FsKind;
+
+/// The kind as the platform reports it (`catalog::place::filesystem_kind`).
+pub fn platform_kind(path: &Path) -> FsKind {
+    crate::catalog::place::filesystem_kind(path).0
+}
 
 /// The lock file at the store's root.
 pub const LOCK_FILE: &str = "ingest.lock";
@@ -139,6 +149,8 @@ pub fn no_locks(error: &io::Error) -> bool {
 pub struct StoreLock {
     file: File,
     pub path: PathBuf,
+    /// This start made the lock file (none was there).
+    pub created: bool,
 }
 
 #[cfg(unix)]
@@ -181,6 +193,14 @@ impl StoreLock {
         }
     }
 
+    /// Lets the lock go at a start that stops after taking it, leaving nothing it made: a lock file this start
+    /// created is removed while it is still held (a server waiting for it then finds it gone and takes the new one).
+    pub fn release(self) {
+        if self.created && self.look() == Evidence::Same {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     /// Whether the locked file is still the file at the lock's path ([`StoreLock::look`]): an error says nothing,
     /// and is no failure here.
     pub fn check(&self) -> Result<(), String> {
@@ -204,6 +224,9 @@ pub const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// How many looks in a row must show the lock's file gone or replaced before the server stops ingesting: a false
 /// stop of a healthy server is worse than a rare second holder.
 pub const LOST_AFTER: u32 = 3;
+/// The time between looks once one found the lock's file gone or replaced: the stop comes [`LOST_AFTER`] - 1 of
+/// these after the first evidence (2 s), so within [`WATCH_EVERY`] + 2 s of the removal.
+pub const LOOK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What the watch makes of the looks so far: the line to stop with once [`LOST_AFTER`] looks in a row show the
 /// file gone or replaced; an error is said once (the line returned in `said`) and changes nothing.
@@ -243,14 +266,15 @@ impl Watch {
     }
 }
 
-/// Resolves with the line to stop ingesting with once [`LOST_AFTER`] looks in a row, `every` apart, show the lock's
-/// file gone or replaced. Each look is on a blocking thread (a store on a hung filesystem holds that thread, never
+/// Resolves with the line to stop ingesting with once [`LOST_AFTER`] looks in a row show the lock's file gone or
+/// replaced: looks `every` apart, and [`LOOK_AGAIN_AFTER`] apart after one that found it so. Each look is on a blocking thread (a store on a hung filesystem holds that thread, never
 /// the runtime); an error is said once and the watch goes on. Run only where the lock is enforced
 /// ([`Start::watched`]).
 pub async fn watch(lock: std::sync::Arc<StoreLock>, every: std::time::Duration) -> String {
     let mut seen = Watch::default();
     loop {
-        tokio::time::sleep(every).await;
+        let wait = if seen.positive > 0 { LOOK_AGAIN_AFTER } else { every };
+        tokio::time::sleep(wait).await;
         let held = lock.clone();
         let evidence = tokio::task::spawn_blocking(move || held.look())
             .await
@@ -264,7 +288,7 @@ pub async fn watch(lock: std::sync::Arc<StoreLock>, every: std::time::Duration) 
 }
 
 /// How the start went: the mode, the line to say (none when there is nothing to say), and the lock to hold for
-/// the server's life when it was taken.
+/// the server's life when it was taken (on any filesystem: [`Start::watched`] says only whether it is watched).
 #[derive(Debug)]
 pub struct Start {
     pub mode: Mode,
@@ -276,19 +300,33 @@ pub struct Start {
     pub watched: bool,
 }
 
+impl Start {
+    /// Lets the lock go, as [`StoreLock::release`], at a start that stops after taking it.
+    pub fn release(self) {
+        if let Some(lock) = self.lock {
+            lock.release();
+        }
+    }
+}
+
 /// How long a server asked to ingest waits at start for a lock another server holds (an overlapping restart: the
 /// old process still stopping), and how often it tries.
 pub const WAIT_AT_START: std::time::Duration = std::time::Duration::from_secs(10);
 pub const WAIT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// [`take`], tried again every [`WAIT_EVERY`] while another server holds the lock, for at most `wait`; says once
+/// [`take_with`], tried again every [`WAIT_EVERY`] while another server holds the lock, until `until`; says once
 /// that it waits.
-pub async fn take_waiting(location: &str, chosen: Chosen, wait: std::time::Duration) -> Result<Start, String> {
-    let until = tokio::time::Instant::now() + wait;
+pub async fn take_waiting(
+    location: &str,
+    chosen: Chosen,
+    until: tokio::time::Instant,
+    kind: KindFn,
+) -> Result<Start, String> {
     let mut said = false;
     loop {
-        let start = take(location, chosen)?;
-        if start.mode != Mode::ReadOnly || tokio::time::Instant::now() >= until {
+        let start = take_with(location, chosen, kind)?;
+        let now = tokio::time::Instant::now();
+        if start.mode != Mode::ReadOnly || now >= until {
             return Ok(start);
         }
         if !std::mem::replace(&mut said, true) {
@@ -296,7 +334,7 @@ pub async fn take_waiting(location: &str, chosen: Chosen, wait: std::time::Durat
                 "tensorquill-server: another ingest server holds the store's lock ({LOCK_FILE} in {}); waiting up to \
                  {} s for it to stop",
                 shown(location),
-                wait.as_secs()
+                until.duration_since(now).as_secs_f64().ceil() as u64
             );
         }
         tokio::time::sleep(WAIT_EVERY).await;
@@ -318,6 +356,11 @@ pub fn nothing_to_serve(location: &str) -> String {
 /// `--records`. An error is a start that stops (see the module): the lock file cannot be opened, or the lock
 /// call failed for a reason that is not a filesystem without locks.
 pub fn take(location: &str, chosen: Chosen) -> Result<Start, String> {
+    take_with(location, chosen, platform_kind)
+}
+
+/// [`take`], the kind of the store's filesystem read by `kind`.
+pub fn take_with(location: &str, chosen: Chosen, kind: KindFn) -> Result<Start, String> {
     let got = match local_store_root(location) {
         None => (LockGot::ObjectStore, None),
         Some(root) => {
@@ -338,7 +381,7 @@ pub fn take(location: &str, chosen: Chosen) -> Result<Start, String> {
                     return Err(lost_line(&path));
                 }
             }
-            let kind = crate::catalog::place::filesystem_kind(&root).0;
+            let kind = kind(&root);
             if got == LockGot::Taken && !kind.is_local() {
                 got = LockGot::TakenNetwork(kind.as_str().to_string());
             }
@@ -350,12 +393,14 @@ pub fn take(location: &str, chosen: Chosen) -> Result<Start, String> {
 }
 
 fn taken(path: &Path) -> Result<(LockGot, Option<StoreLock>), String> {
+    let existed = std::fs::symlink_metadata(path).is_ok();
     let (got, file) = try_lock(path)?;
     Ok((
         got,
         file.map(|file| StoreLock {
             file,
             path: path.to_path_buf(),
+            created: !existed,
         }),
     ))
 }
@@ -402,8 +447,13 @@ pub fn start(chosen: Chosen, got: &LockGot, location: &str, lock: Option<StoreLo
              store cannot be enforced there; give --store DIR, a folder on a local disk"
         )),
         (Some(Says::NotEnforced), LockGot::TakenNetwork(kind)) => Some(format!(
-            "tensorquill-server: the store {location} is on a {kind} filesystem, where a lock taken here may not be seen \
-             from another machine: one ingest server a store is not enforced across machines there, so run only one on it"
+            "tensorquill-server: the store {location} is on {}, where a lock taken here may not be seen from another \
+             machine: one ingest server a store is not enforced across machines there, so run only one on it",
+            if kind == "unknown" {
+                "a filesystem whose type cannot be read".to_string()
+            } else {
+                format!("a {kind} filesystem")
+            }
         )),
         (Some(Says::NotEnforced), LockGot::NoLocks(error)) => Some(format!(
             "tensorquill-server: the store {location} is on a filesystem without file locks ({error}): one ingest \
