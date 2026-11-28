@@ -2919,6 +2919,15 @@ async fn no_sequence_of_replays_with_nothing_new_changes_a_settled_run() {
     server.ingest.write_watchdog().await;
     let all = [runs[0], runs[1], streamed];
     let texts: Vec<String> = all.iter().map(|run| status_text(dir.path(), run)).collect();
+    for (run, text) in all.iter().zip(&texts) {
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        let kept = json!({"world_size": parsed["world_size"], "ranks": parsed["ranks"], "restart": parsed["restart"]});
+        eprintln!(
+            "{run}: status {} bytes, remembered {} bytes for 2 ranks",
+            text.len(),
+            kept.to_string().len()
+        );
+    }
     let states: Vec<Value> = texts
         .iter()
         .map(|text| serde_json::from_str::<Value>(text).unwrap()["run_state"]["state"].clone())
@@ -3019,6 +3028,10 @@ async fn letting_go_of_many_runs_in_one_pass_is_linear() {
         assert_eq!(ingest.runs_held(), 0, "{n}");
     }
     let ratio = took[1].as_secs_f64() / took[0].as_secs_f64();
+    eprintln!(
+        "letting go of 4,000 runs took {:?}, 8,000 {:?}: ratio {ratio:.2}",
+        took[0], took[1]
+    );
     assert!(
         ratio < 2.6,
         "4,000 runs {:?}, 8,000 runs {:?}: ratio {ratio:.2}",

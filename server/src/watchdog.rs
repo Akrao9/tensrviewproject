@@ -1917,39 +1917,51 @@ impl Watchdog {
     /// lock a stream takes to open, so a rank that comes back meanwhile keeps the run. True when
     /// it was let go of, or nothing of it was held.
     pub fn evict(&self, run_id: &str, now: Instant) -> bool {
-        self.evict_remembering(run_id, now).0
+        let runs = std::collections::HashSet::from([run_id.to_string()]);
+        self.evict_many(&runs, now).contains_key(run_id)
     }
 
-    /// [`Watchdog::evict`], and what a folder's look is compared against once the run is let go of
-    /// ([`let_go_ranks`] of the status it was let go of with), none when nothing of it was held.
-    pub fn evict_remembering(&self, run_id: &str, now: Instant) -> (bool, Option<HashMap<i32, LetGo>>) {
+    /// [`Watchdog::evict`] for a set of runs in one sweep over the ranks (round 5 of lane FR-4: one call a
+    /// run walked every rank, so letting go of thousands of runs in one pass was quadratic): the runs let
+    /// go of, each with the status it was let go of with, none when nothing of it was held. Holds the ranks
+    /// lock for the sweep: every beat, batch and stream's opening or end waits for it.
+    pub fn evict_many(&self, runs: &std::collections::HashSet<String>, now: Instant) -> HashMap<String, Option<Value>> {
         let mut ranks = locked(&self.ranks);
         for ((run, _), progress) in ranks.iter_mut() {
-            if run == run_id {
+            if runs.contains(run) {
                 progress.settle(now, &self.config);
             }
         }
-        let mut remembered = None;
-        let settled = {
-            let mut members: Vec<(i32, &Progress)> = ranks
-                .iter()
-                .filter(|((run, _), _)| run == run_id)
-                .map(|((_, rank), progress)| (*rank, progress))
-                .collect();
-            members.sort_by_key(|(rank, _)| *rank);
-            members.is_empty()
-                || members.iter().all(|(_, progress)| progress.open_streams == 0) && {
-                    let status = run_status(run_id, &members, now, 0, &self.config, true);
-                    remembered = let_go_ranks(&status);
-                    remembered.is_some()
-                }
-        };
-        if !settled {
-            return (false, None);
+        let mut members: HashMap<&str, Vec<(i32, &Progress)>> = HashMap::new();
+        for ((run, rank), progress) in ranks.iter() {
+            if runs.contains(run) {
+                members.entry(run.as_str()).or_default().push((*rank, progress));
+            }
         }
-        ranks.retain(|(run, _), _| run != run_id);
-        locked(&self.pending_orders).retain(|(run, _), _| run != run_id);
-        (true, remembered)
+        let mut evicted: HashMap<String, Option<Value>> = HashMap::new();
+        for run_id in runs {
+            match members.get_mut(run_id.as_str()) {
+                None => {
+                    evicted.insert(run_id.clone(), None);
+                }
+                Some(held) => {
+                    if !held.iter().all(|(_, progress)| progress.open_streams == 0) {
+                        continue;
+                    }
+                    held.sort_by_key(|(rank, _)| *rank);
+                    let status = run_status(run_id, held, now, 0, &self.config, true);
+                    if status["summary"] == "finished" || status["abandoned"] == true {
+                        evicted.insert(run_id.clone(), Some(status));
+                    }
+                }
+            }
+        }
+        drop(members);
+        if !evicted.is_empty() {
+            ranks.retain(|(run, _), _| !evicted.contains_key(run));
+            locked(&self.pending_orders).retain(|(run, _), _| !evicted.contains_key(run));
+        }
+        evicted
     }
 
     /// Takes up again a run this server let go of (settled, and its status written), from that status
@@ -1966,8 +1978,10 @@ impl Watchdog {
     /// training step), not the `lost` it last read. Otherwise the news is of the same attempt, and every
     /// rank keeps its settled state: no fresh window and no clock started again, the server having run all
     /// along. A finished rank reads `finished` either way, with its end. A rank whose entry cannot be read
-    /// is left out, as a restart leaves out what it cannot read, and so is `except`: on a resume, the rank
-    /// whose news brings the run back, which is watched afresh from that news, as on the base.
+    /// is left out, as a restart leaves out what it cannot read. `except`, on a resume, is the rank whose news
+    /// brings the run back: it is watched afresh from that news, as on the base, its fresh record made in the
+    /// same change of the ranks as the others' (round 5 of lane FR-4), so no status pass sees the run
+    /// without it. Nothing here is awaited: `Ingest::come_back` calls it under its memory's lock.
     pub fn take_up(&self, run_id: &str, status: &Value, resume: bool, except: Option<i32>, now: Instant) {
         let world_size = status["world_size"]
             .as_i64()
@@ -1986,7 +2000,19 @@ impl Watchdog {
                 continue;
             };
             let key = (run_id.to_string(), rank);
-            if held.contains_key(&key) || except == Some(rank) {
+            if held.contains_key(&key) {
+                continue;
+            }
+            if except == Some(rank) {
+                // Watched afresh, as a rank first seen is, and in the same change as the others, so no
+                // status pass sees the run without it.
+                let mut fresh = Progress::new(now);
+                if let Some(order) = locked(&self.pending_orders).remove(&key) {
+                    fresh.attempt = order.newest().unwrap_or(0);
+                    fresh.order = order;
+                    fresh.order_loaded = true;
+                }
+                held.insert(key, fresh);
                 continue;
             }
             let Some(carry) = carries.get(&i64::from(rank)) else {
@@ -2101,9 +2127,15 @@ impl LetGo {
         self.attempt
     }
 
-    /// The beat file's `(attempt, beat)` is the last one seen.
+    /// The beat file's `(attempt, beat)` is the last one seen; or, for a rank that ended and whose status
+    /// holds no beat (the run settled before its first beat was looked at, or it finished over a stream),
+    /// the beat is of the attempt that ended (or names none): a session never beats again after its close,
+    /// so a beat of it first seen now is nothing new (round 5 of lane FR-4).
     pub fn beat_unchanged(&self, beat: &FolderBeat) -> bool {
-        self.beat == Some((beat.attempt.unwrap_or(0), beat.beat))
+        match self.beat {
+            Some(seen) => seen == (beat.attempt.unwrap_or(0), beat.beat),
+            None => self.ended.is_some() && beat.attempt.is_none_or(|attempt| attempt == self.attempt),
+        }
     }
 
     /// The same end of the same attempt (`Some`), or no end where it had none (`None`).

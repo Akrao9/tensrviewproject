@@ -160,8 +160,12 @@ pub const DEFAULT_REPLAY_BACKOFF: Duration = Duration::from_secs(10);
 /// How long a finished or abandoned run is kept after its status was written so (see
 /// `IngestConfig::evict_after`).
 pub const DEFAULT_EVICT_AFTER: Duration = Duration::from_secs(3600);
-/// `IngestConfig::let_go_runs`: a few hundred bytes a rank, so about 2 MB for 1,024 runs of 8 ranks.
+/// `IngestConfig::let_go_runs`.
 pub const DEFAULT_LET_GO_RUNS: usize = 1024;
+/// `IngestConfig::let_go_bytes`: 64 MiB of remembered statuses. A finished rank's entry and carry take about
+/// 580 bytes of compact JSON (1,161 bytes for a two-rank run in the lane's test, Nov 28, 2026), so the run
+/// cap binds first below about 110 ranks a run.
+pub const DEFAULT_LET_GO_BYTES: usize = 64 * 1024 * 1024;
 /// Parts written at once by the timed flush and at shutdown.
 const FLUSH_CONCURRENCY: usize = 16;
 /// Runs whose status is read at startup at once (see `restore_watchdog`).
@@ -260,6 +264,10 @@ pub struct IngestConfig {
     /// recently asked forgotten first. A folder's look at a run not remembered reads the store's status;
     /// a folder's rows and a stream of it are taken as news, as before the memory.
     pub let_go_runs: usize,
+    /// The most bytes of remembered statuses (`Ingest::let_go`) held in memory, past which the least recently
+    /// asked runs are forgotten as past `let_go_runs`. A forgotten run's status is read from the store again
+    /// when a folder's rows or look need it.
+    pub let_go_bytes: usize,
 }
 
 impl Default for IngestConfig {
@@ -283,6 +291,7 @@ impl Default for IngestConfig {
             evict_after: DEFAULT_EVICT_AFTER,
             replica_bounds: crate::detect::replica::Bounds::default(),
             let_go_runs: DEFAULT_LET_GO_RUNS,
+            let_go_bytes: DEFAULT_LET_GO_BYTES,
         }
     }
 }
@@ -887,17 +896,6 @@ struct BatchNews {
     world_size: Option<i32>,
 }
 
-/// What `Ingest::accept` did with a batch's news for the watchdog.
-enum Accepted {
-    /// Told, as every stream's batch is.
-    Told,
-    /// A folder's rows that store nothing new about a rank of a run let go of: nothing told.
-    Quiet,
-    /// A folder's rows that store something new about such a rank: the run comes back
-    /// (`Ingest::come_back`, outside the rank buffer lock), then the watchdog is told.
-    ComeBack(BatchNews),
-}
-
 /// What brings a run this server let go of back (`Ingest::come_back`), for whether it is a resume.
 #[derive(Clone, Copy)]
 enum Comeback {
@@ -1001,11 +999,16 @@ pub struct Ingest {
     /// those rows made (the rank's buffer, its copy of what is held, its order lock) is let go of at the
     /// next status pass (`evict_settled`).
     residue: Mutex<std::collections::HashSet<String>>,
+    /// The runs whose status is on the store, as far as this server knows: those `restore_watchdog` read,
+    /// and those it let go of. A run neither held nor remembered has its status read from the store at a
+    /// folder's rows or look only when it is here (`recall`), so a records folder's first open reads nothing
+    /// for its new runs. One run ID a run, never let go of.
+    statused: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Ingest {
     pub fn new(storage: Storage, config: IngestConfig) -> Arc<Self> {
-        let let_go_runs = config.let_go_runs;
+        let (let_go_runs, let_go_bytes) = (config.let_go_runs, config.let_go_bytes);
         let watchdog = Watchdog::new(WatchdogConfig {
             silent_floor: config.silent_floor,
             silent_factor: config.silent_factor,
@@ -1035,7 +1038,8 @@ impl Ingest {
             streams: Mutex::new(HashMap::new()),
             next_stream: std::sync::atomic::AtomicU64::new(0),
             held: Mutex::new(HashMap::new()),
-            let_go: Mutex::new(LetGoRuns::new(let_go_runs)),
+            let_go: Mutex::new(LetGoRuns::new(let_go_runs, let_go_bytes)),
+            statused: Mutex::new(std::collections::HashSet::new()),
             residue: Mutex::new(std::collections::HashSet::new()),
             used: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
@@ -1388,7 +1392,7 @@ impl Ingest {
         batch: RecordBatch,
         metadata: &BatchMetadata,
         ack: &AckSender,
-    ) -> Result<Accepted, Status> {
+    ) -> Result<(), Status> {
         let (end_byte_offset, claimed_start) = (metadata.end_byte_offset, metadata.start_byte_offset);
         let (world_size, sender) = (metadata.world_size, metadata.sender_attempt);
         // No batch is taken before the store's ID is known, so every acknowledgement can carry it (L3).
@@ -1432,6 +1436,13 @@ impl Ingest {
         // attempt's scalar-only record placed that attempt after the next one when the lines came in
         // one batch, and a point the next attempt rolled back came back in its series.
         self.place(key, sender, &attempts).await?;
+        // A folder's rows of a run neither held nor remembered whose settled status is on the store: the
+        // status is read first (`recall`), so the cap on what is remembered bounds memory, not what a
+        // replay does (round 5 of lane FR-4). Never for a stream's batch, and only for a run this server
+        // knows has a status there; before the buffer is held.
+        if ack.idle_release {
+            self.recall(key).await?;
+        }
         let buffer = self.buffer(key);
         let mut buffer = self.hold(&buffer).await;
         if self.closed.load(Ordering::SeqCst) {
@@ -1441,9 +1452,10 @@ impl Ingest {
         // A folder's rows (`FolderRows`, never a stream's) for a rank of a settled run this server let go
         // of (round 4 of lane FR-4): rows that store nothing new about it (all not newer: a reader that
         // starts again behind what is stored) are acknowledged as before and tell the watchdog nothing, as a
-        // look with nothing new does; rows that are new bring the run back (`Accepted::ComeBack`). Asked
-        // under the rank buffer lock, of memory alone (no read of the store): a lookup in the watchdog's
-        // ranks and in `let_go`, never for a stream's batch.
+        // look with nothing new does; rows that are new bring the run back (`come_back`, then the watchdog
+        // is told), under the lock, before anything can fail. Asked under the rank buffer lock, of memory
+        // alone (no read of the store): a lookup in the watchdog's ranks and in `let_go`, never for a
+        // stream's batch.
         let let_go = ack.idle_release && self.remembered_let_go(key);
         // The owner attempt's highest step kept is its progress. Rows of any other attempt are
         // stored and counted, never progress (RS05; until Nov 19, 2026 the last attempt of the batch
@@ -1463,8 +1475,14 @@ impl Ingest {
             // null, its new attempt without steps, and the run unknown). The counts of rows not
             // newer and of rows dropped are left to the batch sent again, which counts them as it
             // would have. (A folder's rows of a run let go of tell it only when they kept something, and
-            // then without the run's other ranks: the store is not read under the lock.)
+            // bring the run back first, every rank with it, as every other news does.)
             if !let_go || taken.kept {
+                if let_go {
+                    let attempt = taken
+                        .progressed
+                        .map_or(owner.unwrap_or(buffer.attempt), |(attempt, _)| attempt);
+                    self.come_back(key, Comeback::Attempt(attempt));
+                }
                 let now = Instant::now();
                 self.watchdog.superseded(key, taken.superseded, now);
                 if let Some((attempt, step)) = taken.progressed {
@@ -1494,18 +1512,19 @@ impl Ingest {
             step: progressed.map(|(_, step)| step),
             world_size,
         };
-        let accepted = match (let_go, kept) {
-            (false, _) => {
+        match (let_go, kept) {
+            (false, _) => self.tell(key, &news),
+            (true, true) => {
+                // The run comes back, every rank it named with it, and only then is the watchdog told: both
+                // before the flush below, so a flush that fails cannot lose the news (round 5 of lane FR-4).
+                self.come_back(key, Comeback::Attempt(news.attempt));
                 self.tell(key, &news);
-                Accepted::Told
             }
-            (true, true) => Accepted::ComeBack(news),
             (true, false) => {
                 // What the batch made (the rank's buffer, its order lock) is let go of at the next pass.
                 locked(&self.residue).insert(key.0.clone());
-                Accepted::Quiet
             }
-        };
+        }
         // An offset is acknowledged only on the stream that sent it. One held for another stream
         // (one that ended before its rows were stored, or one of the same rank still open) is not
         // this stream's to be told: its rows are stored all the same, and that sender learns of
@@ -1528,7 +1547,7 @@ impl Ingest {
         if question {
             buffer.acknowledged = held;
         }
-        Ok(accepted)
+        Ok(())
     }
 
     /// Tells the watchdog what a batch of the rank was (`accept`): rows dropped, rows of an attempt that
@@ -2278,7 +2297,7 @@ impl Ingest {
                     // a rank of a run this server let go of brings the run back first, every rank it named
                     // with it (`come_back`, which reads the store only for such a run).
                     if !self.watchdog.holds(&parsed) {
-                        self.come_back(&parsed, Comeback::Unknown).await;
+                        self.come_back(&parsed, Comeback::Unknown);
                     }
                     self.watchdog.stream_opened(&parsed, Instant::now());
                     let mut streams = locked(&self.streams);
@@ -2359,12 +2378,7 @@ impl Ingest {
             self.reconcile_streams(key);
         }
         let question = batch.num_rows() == 0 && metadata.end_byte_offset == 0;
-        if let Accepted::ComeBack(news) = self.accept(key, batch, &metadata, ack).await? {
-            // A folder's rows with something new about a run let go of: the run comes back, every rank
-            // it named with it, and then the watchdog is told of the batch.
-            self.come_back(key, Comeback::Attempt(news.attempt)).await;
-            self.tell(key, &news);
-        }
+        self.accept(key, batch, &metadata, ack).await?;
         if !question {
             ack.tally.accepted.store(metadata.end_byte_offset, Ordering::SeqCst);
         }
@@ -2549,8 +2563,7 @@ impl Ingest {
         let key = (beat.run_id.clone(), beat.rank);
         // A rank of a run this server let go of: the run comes back first, every rank it named with it.
         if !self.watchdog.holds(&key) {
-            self.come_back(&key, beat.attempt.map_or(Comeback::Unknown, Comeback::Attempt))
-                .await;
+            self.come_back(&key, beat.attempt.map_or(Comeback::Unknown, Comeback::Attempt));
         }
         if let Some(attempt) = beat.attempt {
             self.place(&key, Some(attempt), &[]).await?;
@@ -2580,15 +2593,13 @@ impl Ingest {
     }
 
     /// Whether a folder's look at `key` shows nothing new about a rank of a settled run this server let go
-    /// of (finished or abandoned, written so, and let go of by `evict_run`, or found settled at a restart):
-    /// then the look changes nothing and writes nothing, and the caller returns at once. `unchanged`
-    /// compares the look with the rank's digest ([`watchdog::LetGo`]). A rank the watchdog holds, one of a
-    /// run whose status is not settled or that has none, and one the status does not name, are never so:
-    /// every look at them is taken. A look that shows something new brings the run back first, every rank
+    /// of (finished or abandoned, written so, and let go of by `evict_run`, or found settled at a restart or
+    /// on the store): then the look changes nothing and writes nothing, and the caller returns at once.
+    /// `unchanged` compares the look with the rank's digest ([`watchdog::LetGo`]). A rank the watchdog holds,
+    /// one of a run whose status is not settled or that has none, and one the status does not name, are never
+    /// so: every look at them is taken. A look that shows something new brings the run back first, every rank
     /// it named with it (`come_back`, `how` saying whether the news is a resume), and is then taken. A run
-    /// not remembered (none since the server started, or forgotten past `let_go_runs`) has its digest read
-    /// from the store's status at the look; when that read fails the look is refused with `UNAVAILABLE`
-    /// (nothing changed), and the next look tries again.
+    /// neither held nor remembered is first recalled from the store (`recall`).
     async fn nothing_new(
         &self,
         key: &Key,
@@ -2598,71 +2609,88 @@ impl Ingest {
         if self.watchdog.holds(key) {
             return Ok(false);
         }
-        let known = locked(&self.let_go).get(&key.0).map(|ranks| ranks.is_some());
-        let settled = match known {
-            Some(settled) => settled,
-            None => {
-                let status = self
-                    .storage
-                    .read_status(&key.0)
-                    .await
-                    .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
-                let ranks = status.as_ref().and_then(crate::watchdog::let_go_ranks);
-                let settled = ranks.is_some();
-                locked(&self.let_go).insert(key.0.clone(), ranks);
-                settled
+        self.recall(key).await?;
+        let verdict = {
+            let mut let_go = locked(&self.let_go);
+            match let_go.get(&key.0) {
+                Some(Some(remembered)) => remembered.ranks.get(&key.1).map(&unchanged),
+                _ => return Ok(false),
             }
         };
-        if !settled {
-            return Ok(false);
-        }
-        let verdict = locked(&self.let_go)
-            .get(&key.0)
-            .and_then(|ranks| ranks.as_ref()?.get(&key.1).map(&unchanged));
         if verdict == Some(true) {
             return Ok(true);
         }
-        self.come_back(key, how).await;
+        self.come_back(key, how);
         Ok(false)
     }
 
     /// Whether `key` is a rank the watchdog does not hold of a settled run this server remembers letting go
     /// of (`let_go`): memory alone, no read of the store. For a folder's rows, under the rank buffer lock.
     fn remembered_let_go(&self, key: &Key) -> bool {
-        !self.watchdog.holds(key) && locked(&self.let_go).get(&key.0).is_some_and(|ranks| ranks.is_some())
+        !self.watchdog.holds(key) && locked(&self.let_go).get(&key.0).is_some_and(|run| run.is_some())
     }
 
-    /// News of `key`, a rank of a settled run this server remembers letting go of, brings the run back
-    /// before it is applied: the run's status is read from the store (one read, only at such a news) and
-    /// every rank it names that the watchdog does not hold is taken up again ([`Watchdog::take_up`]), as a
+    /// The store is the truth, the memory its cache (round 5 of lane FR-4): before a folder's rows or look
+    /// open fresh a rank of a run neither held nor remembered, the run's status is read from the store,
+    /// once, and remembered again (the least recently asked run forgotten if the memory is full), so that the
+    /// same rules apply to it as to a run remembered all along. Only for a run whose status this server knows
+    /// is on the store (`statused`): a records folder's first open reads nothing for its new runs. The run is
+    /// remembered only when no rank of it is held by then (a stream may have opened one meanwhile: it is
+    /// then the watchdog's, as on the base). A read that fails refuses the look or the batch with
+    /// `UNAVAILABLE`, and the reader tries again; nothing changed.
+    async fn recall(&self, key: &Key) -> Result<(), Status> {
+        if self.watchdog.holds(key) || locked(&self.let_go).contains(&key.0) || !locked(&self.statused).contains(&key.0)
+        {
+            return Ok(());
+        }
+        let status = self
+            .storage
+            .read_status(&key.0)
+            .await
+            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+        let remembered = status.as_ref().and_then(Remembered::of);
+        let mut let_go = locked(&self.let_go);
+        if !let_go.contains(&key.0) && self.watchdog.rank_keys(&key.0).is_empty() {
+            let_go.insert(key.0.clone(), remembered);
+        }
+        Ok(())
+    }
+
+    /// News of `key`, a rank of a settled run this server remembers letting go of, brings the run back before
+    /// it is applied: every rank the remembered status names is taken up again ([`Watchdog::take_up`]), as a
     /// resume when `how` says the news is of a newer attempt than the rank last showed (or of none known),
     /// the rank whose news it is then watched afresh as on the base, and in their settled states, that rank
-    /// with them, when it is of the same attempt. The run's digest goes: it is held again,
-    /// and remembered anew when it is let go of again. Nothing for a run not remembered (it is taken as news
-    /// with no memory, as before the memory), and nothing taken up when the read fails (said once on
-    /// stderr: the run's status then names the ranks that come back, as before).
-    async fn come_back(&self, key: &Key, how: Comeback) {
-        let Some(Some(ranks)) = locked(&self.let_go).remove(&key.0) else {
+    /// with them, when it is of the same attempt. The run's memory goes: it is held again, and remembered
+    /// anew when it is let go of again. Nothing for a run not remembered.
+    ///
+    /// Nothing is awaited (round 5 of lane FR-4): the memory holds what the ranks are taken up from, and the
+    /// run leaves the memory and its ranks enter the watchdog under the memory's one lock, the ranks in one
+    /// change of the watchdog's, so no other entry of the run (a stream's opening, a heartbeat, a folder's
+    /// rows or look) finds it neither remembered nor held, and no status pass sees it in between.
+    fn come_back(&self, key: &Key, how: Comeback) {
+        let mut let_go = locked(&self.let_go);
+        let Some(Some(remembered)) = let_go.remove(&key.0) else {
             return;
         };
         let resume = match how {
             Comeback::Same => false,
             Comeback::Unknown => true,
-            Comeback::Attempt(attempt) => ranks.get(&key.1).is_none_or(|rank| rank.attempt() != attempt),
+            Comeback::Attempt(attempt) => remembered
+                .ranks
+                .get(&key.1)
+                .is_none_or(|rank| rank.attempt() != attempt),
         };
-        match self.storage.read_status(&key.0).await {
-            Ok(Some(status)) if crate::watchdog::let_go_ranks(&status).is_some() => {
-                // On a resume the rank whose news it is is watched afresh from the news, as before the
-                // memory; on news of the same attempt it is taken up with the others.
+        match serde_json::from_str::<serde_json::Value>(&remembered.status) {
+            Ok(status) => {
                 let except = resume.then_some(key.1);
                 self.watchdog.take_up(&key.0, &status, resume, except, Instant::now());
             }
-            Ok(_) => {}
             Err(error) => eprintln!(
-                "tensorquill-server: {} comes back, and its status cannot be read to take its other ranks up: {error}",
+                "tensorquill-server: the remembered status of {} cannot be read: {error}",
                 key.0
             ),
         }
+        drop(let_go);
     }
 
     /// One look at a folder's rank's beat file (lane FR-2's folder reader; the folder route's page,
@@ -2862,6 +2890,10 @@ impl Ingest {
         let mut taken_up = Vec::new();
         let mut settled = Vec::new();
         for (run_id, status) in documents {
+            if let Ok(Some(_)) = &status {
+                // Its status is on the store: a folder's rows or look recall it once forgotten.
+                locked(&self.statused).insert(run_id.clone());
+            }
             match status {
                 Ok(Some(status)) => match self.watchdog.restore(&run_id, &status, now) {
                     Ok(true) => {
@@ -2874,8 +2906,12 @@ impl Ingest {
                     Ok(false) => {
                         // A settled run is let go of from the start: a folder's rows read again before any
                         // look at it (an offset object behind what is stored) change nothing.
-                        if let Some(ranks) = crate::watchdog::let_go_ranks(&status) {
-                            settled.push((status["written_at_ms"].as_i64().unwrap_or(0), run_id, ranks));
+                        if let Some(remembered) = Remembered::of(&status) {
+                            settled.push((
+                                status["written_at_ms"].as_i64().unwrap_or(0),
+                                run_id.clone(),
+                                remembered,
+                            ));
                         }
                     }
                     Err(reason) => eprintln!("tensorquill-server: not resuming the watchdog of {run_id}: {reason}"),
@@ -2888,8 +2924,8 @@ impl Ingest {
         settled.sort_by_key(|(written_at, _, _)| *written_at);
         {
             let mut let_go = locked(&self.let_go);
-            for (_, run_id, ranks) in settled {
-                let_go.insert(run_id, Some(ranks));
+            for (_, run_id, remembered) in settled {
+                let_go.insert(run_id, Some(remembered));
             }
         }
         // Each rank taken up gets its order of attempts from the store's `attempts.json`, one small
@@ -2954,42 +2990,68 @@ impl Ingest {
     /// back are not in its new status.
     fn evict_settled(&self) {
         let now = Instant::now();
-        let due: Vec<String> = locked(&self.settled)
+        let mut due: std::collections::HashSet<String> = locked(&self.settled)
             .iter()
             .filter(|(_, since)| now.saturating_duration_since(**since) >= self.config.evict_after)
             .map(|(run_id, _)| run_id.clone())
             .collect();
-        for run_id in due {
-            if self.evict_run(&run_id, now) {
-                locked(&self.settled).remove(&run_id);
+        // What a folder's rows with nothing new made for a run let go of: such a run is not held, so never
+        // settled again, and is let go of here once it is idle. One that came back since is the watchdog's
+        // again, and let go of when it settles.
+        let residue: Vec<String> = locked(&self.residue).iter().cloned().collect();
+        let mut back = Vec::new();
+        for run_id in residue {
+            if self.watchdog.rank_keys(&run_id).is_empty() {
+                due.insert(run_id);
+            } else {
+                back.push(run_id);
             }
         }
-        // What a folder's rows with nothing new made for a run let go of (`Accepted::Quiet`): such a run is
-        // not held, so never settled again, and is let go of here once it is idle. One that came back since
-        // is the watchdog's again, and let go of when it settles.
-        let residue: Vec<String> = locked(&self.residue).iter().cloned().collect();
-        for run_id in residue {
-            if !self.watchdog.rank_keys(&run_id).is_empty() || self.evict_run(&run_id, now) {
-                locked(&self.residue).remove(&run_id);
-            }
+        if due.is_empty() && back.is_empty() {
+            return;
+        }
+        let evicted = self.evict_runs(&due, now);
+        let mut settled = locked(&self.settled);
+        let mut residue = locked(&self.residue);
+        for run_id in evicted.iter().chain(&back) {
+            settled.remove(run_id);
+            residue.remove(run_id);
         }
     }
 
-    /// Lets go of one run, if every buffer of it is idle and the watchdog finds it still settled;
-    /// false (try again at the next pass) otherwise. A buffer is taken out of the map only while
-    /// the map holds the one handle to it: a stream that holds another could write rows into a
-    /// buffer no flush would ever find. The map stays locked until every trace of the run is gone,
-    /// so a stream of it that starts meanwhile finds nothing and starts afresh.
+    /// Lets go of one run (`evict_runs` of one). For the tests of this crate.
+    #[cfg(test)]
     fn evict_run(&self, run_id: &str, now: Instant) -> bool {
+        let runs = std::collections::HashSet::from([run_id.to_string()]);
+        !self.evict_runs(&runs, now).is_empty()
+    }
+
+    /// Lets go of every run of `runs` whose buffers are all idle and that the watchdog finds still settled
+    /// (the others are tried again at the next pass), in one sweep over each map, so letting go of thousands
+    /// of runs in one pass is linear in what is held (round 5 of lane FR-4; until then each run's eviction
+    /// scanned every buffer and every map, quadratic in the runs let go of together). A buffer is taken out
+    /// of the map only while the map holds the one handle to it: a stream that holds another could write
+    /// rows into a buffer no flush would ever find. The buffers map stays locked until every trace of the
+    /// runs is gone, so a stream of one that starts meanwhile finds nothing and starts afresh: no batch can
+    /// find its rank's buffer for the sweep, nor any stream open, nor the watchdog take any event for the
+    /// part of it spent in [`Watchdog::evict_many`]. Each run let go of is remembered with the status it was
+    /// let go of with, and known to have its status on the store (`statused`). Returns the runs let go of.
+    fn evict_runs(&self, runs: &std::collections::HashSet<String>, now: Instant) -> Vec<String> {
         let mut buffers = locked(&self.buffers);
-        let keys: Vec<Key> = buffers.keys().filter(|key| key.0 == run_id).cloned().collect();
-        for key in &keys {
-            let buffer = &buffers[key];
+        let mut busy: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut keys: Vec<Key> = Vec::new();
+        for (key, buffer) in buffers.iter() {
+            if !runs.contains(&key.0) {
+                continue;
+            }
+            keys.push(key.clone());
             if Arc::strong_count(buffer) > 1 {
-                return false;
+                busy.insert(&key.0);
+                continue;
             }
             let Ok(held) = buffer.try_lock() else {
-                return false;
+                busy.insert(&key.0);
+                continue;
             };
             // Scalar-only rows still buffered (section 4.5) keep the run as step rows do, and so does a
             // rebuild or report waiting to be tried again, which the detectors held go with (wave AP,
@@ -3001,34 +3063,53 @@ impl Ingest {
                 || held.sealed
                 || held.retry_holds_run()
             {
-                return false;
+                busy.insert(&key.0);
             }
         }
-        let (evicted, remembered) = self.watchdog.evict_remembering(run_id, now);
-        if !evicted {
-            return false;
+        let candidates: std::collections::HashSet<String> = runs
+            .iter()
+            .filter(|run| !busy.contains(run.as_str()))
+            .cloned()
+            .collect();
+        let evicted = self.watchdog.evict_many(&candidates, now);
+        if evicted.is_empty() {
+            return Vec::new();
         }
-        // What a look or a folder's rows at the run are compared against from now (the digest of the status
-        // it was let go of with). When nothing of it was held (what rows with nothing new made, let go of
-        // again), what is remembered of it stays.
-        if let Some(ranks) = remembered {
-            locked(&self.let_go).insert(run_id.to_string(), Some(ranks));
+        {
+            // What a look or a folder's rows at a run are compared against from now (its status as it was
+            // let go of with). When nothing of it was held (what rows with nothing new made, let go of again),
+            // what is remembered of it stays.
+            let mut let_go = locked(&self.let_go);
+            let mut statused = locked(&self.statused);
+            for (run_id, status) in &evicted {
+                if let Some(remembered) = status.as_ref().and_then(Remembered::of) {
+                    let_go.insert(run_id.clone(), Some(remembered));
+                    statused.insert(run_id.clone());
+                }
+            }
         }
-        for key in &keys {
+        for key in keys.iter().filter(|key| evicted.contains_key(&key.0)) {
             buffers.remove(key);
         }
-        locked(&self.held).retain(|key, _| key.0 != run_id);
-        locked(&self.reports).retain(|key, _| key.0 != run_id);
-        locked(&self.stored).retain(|key, _| key.0 != run_id);
-        locked(&self.data_windows).remove(run_id);
-        locked(&self.replicas).remove(run_id);
-        locked(&self.manifests).remove(run_id);
-        locked(&self.written).remove(run_id);
-        locked(&self.order_locks).retain(|key, _| key.0 != run_id);
-        locked(&self.dropped_log).retain(|key, _| key.0 != run_id);
-        locked(&self.end_log).retain(|(key, _), _| key.0 != run_id);
+        let gone = |run: &String| evicted.contains_key(run);
+        locked(&self.held).retain(|key, _| !gone(&key.0));
+        locked(&self.reports).retain(|key, _| !gone(&key.0));
+        locked(&self.stored).retain(|key, _| !gone(&key.0));
+        locked(&self.order_locks).retain(|key, _| !gone(&key.0));
+        locked(&self.dropped_log).retain(|key, _| !gone(&key.0));
+        locked(&self.end_log).retain(|(key, _), _| !gone(&key.0));
+        {
+            let (mut data_windows, mut replicas) = (locked(&self.data_windows), locked(&self.replicas));
+            let (mut manifests, mut written) = (locked(&self.manifests), locked(&self.written));
+            for run_id in evicted.keys() {
+                data_windows.remove(run_id);
+                replicas.remove(run_id);
+                manifests.remove(run_id);
+                written.remove(run_id);
+            }
+        }
         drop(buffers);
-        true
+        evicted.into_keys().collect()
     }
 
     /// The last write before the server stops. A finished run keeps its verdict, which does not
@@ -3155,50 +3236,90 @@ impl Ingest {
     }
 }
 
-/// The settled runs a server let go of, or found settled at a restart, and each rank's digest
-/// ([`crate::watchdog::LetGo`]), for at most `cap` runs: inserting past it forgets the run least recently
-/// asked (`get` or `insert`). `None` for a run whose status was read and is not settled.
+/// What is remembered of one settled run let go of (`Ingest::let_go`): each rank's digest, compared against a
+/// folder's look or rows, and the run's settled status cut to what takes its ranks up again (`world_size`,
+/// `ranks`, `restart`) as compact JSON text, so a comeback awaits nothing (round 5 of lane FR-4).
+struct Remembered {
+    ranks: HashMap<i32, crate::watchdog::LetGo>,
+    status: String,
+}
+
+impl Remembered {
+    /// The memory of a settled run from its status; none for a status that is not settled.
+    fn of(status: &serde_json::Value) -> Option<Self> {
+        let ranks = crate::watchdog::let_go_ranks(status)?;
+        let kept = serde_json::json!({
+            "world_size": status["world_size"],
+            "ranks": status["ranks"],
+            "restart": status["restart"],
+        });
+        Some(Self {
+            ranks,
+            status: kept.to_string(),
+        })
+    }
+}
+
+/// The settled runs a server let go of, or found settled at a restart or on the store, for at most `cap`
+/// runs and `max_bytes` bytes of their statuses: inserting past either forgets the run least recently asked
+/// (`get` or `insert`), found in `order` in logarithmic time. `None` for a run whose status was read and is
+/// not settled.
 struct LetGoRuns {
     cap: usize,
+    max_bytes: usize,
+    bytes: usize,
     clock: u64,
-    runs: HashMap<String, (u64, Option<HashMap<i32, crate::watchdog::LetGo>>)>,
+    runs: HashMap<String, (u64, Option<Remembered>)>,
+    order: BTreeMap<u64, String>,
 }
 
 impl LetGoRuns {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, max_bytes: usize) -> Self {
         Self {
             cap,
+            max_bytes,
+            bytes: 0,
             clock: 0,
             runs: HashMap::new(),
+            order: BTreeMap::new(),
         }
     }
 
-    fn get(&mut self, run_id: &str) -> Option<&Option<HashMap<i32, crate::watchdog::LetGo>>> {
+    fn contains(&self, run_id: &str) -> bool {
+        self.runs.contains_key(run_id)
+    }
+
+    fn get(&mut self, run_id: &str) -> Option<&Option<Remembered>> {
         self.clock += 1;
         let clock = self.clock;
-        let (asked, ranks) = self.runs.get_mut(run_id)?;
+        let (asked, remembered) = self.runs.get_mut(run_id)?;
+        self.order.remove(asked);
         *asked = clock;
-        Some(ranks)
+        self.order.insert(clock, run_id.to_string());
+        Some(remembered)
     }
 
-    fn insert(&mut self, run_id: String, ranks: Option<HashMap<i32, crate::watchdog::LetGo>>) {
+    fn insert(&mut self, run_id: String, remembered: Option<Remembered>) {
+        self.remove(&run_id);
         self.clock += 1;
-        self.runs.insert(run_id, (self.clock, ranks));
-        while self.runs.len() > self.cap {
-            let Some(oldest) = self
-                .runs
-                .iter()
-                .min_by_key(|(_, (asked, _))| *asked)
-                .map(|(run_id, _)| run_id.clone())
-            else {
+        self.bytes += remembered.as_ref().map_or(0, |run| run.status.len());
+        self.order.insert(self.clock, run_id.clone());
+        self.runs.insert(run_id, (self.clock, remembered));
+        while self.runs.len() > self.cap || (self.bytes > self.max_bytes && self.runs.len() > 1) {
+            let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
-            self.runs.remove(&oldest);
+            if let Some((_, gone)) = self.runs.remove(&oldest) {
+                self.bytes -= gone.as_ref().map_or(0, |run| run.status.len());
+            }
         }
     }
 
-    fn remove(&mut self, run_id: &str) -> Option<Option<HashMap<i32, crate::watchdog::LetGo>>> {
-        self.runs.remove(run_id).map(|(_, ranks)| ranks)
+    fn remove(&mut self, run_id: &str) -> Option<Option<Remembered>> {
+        let (asked, remembered) = self.runs.remove(run_id)?;
+        self.order.remove(&asked);
+        self.bytes -= remembered.as_ref().map_or(0, |run| run.status.len());
+        Some(remembered)
     }
 
     fn len(&self) -> usize {
