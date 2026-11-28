@@ -18,8 +18,14 @@ stderr, never raised and never a warning: a warning from this thread would land 
 an exception. The folder is never made: a folder that is gone is a failure of the write.
 
 The calls the training thread makes (`set_phase`, `stop_capture`) only set a value and wake the
-thread. `close()` stops the thread, bounded by `CLOSE_JOIN_SECONDS`; a beat still owed (a phase
-change or a stop not yet written) is written once more first. The file stays with its last beat:
+thread; a phase the file already has is not even that. Writes made for phase changes are at least
+`MIN_WRITE_GAP_SECONDS` apart, the latest phase written last; a stop is written at once.
+`close()` stops the thread, bounded by `CLOSE_JOIN_SECONDS` or less; a beat still owed (a phase
+change or a stop not yet written) is written once more first. The work counter is the session's,
+given as a function that holds the session only through a weak reference (`Session._install`), and
+dropped at `close()`, so neither the thread nor this object keeps a closed session alive. A write
+that would land after a newer session of this process has taken the records file is dropped
+(`sink.take_turn`). The file stays with its last beat:
 the end marker or the stop notice says how the session ended. In a process forked from the one
 that made it, every call does nothing: the thread is the parent's, and so is the file.
 
@@ -29,19 +35,27 @@ judge the beat file (D6) and it is written all the same.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .sink import _stem, _write_beside
+from .sink import LateWrite, _stem, _write_beside
 
 BEAT_SUFFIX = ".beat.json"
 BEAT_MARKER = "tensorquill_beat"
-# How long `close()` waits for the thread, as `flight.Heartbeat.close` does: the thread is a daemon
-# and holds nothing, so a write stuck on a hung disk does not hold the process either.
+# How long `close()` waits for the thread at most, as `flight.Heartbeat.close` does (`Session.close`
+# gives it less when its own budget has less left): the thread is a daemon and holds nothing, so a
+# write stuck on a hung disk does not hold the process either.
 CLOSE_JOIN_SECONDS = 2.0
+# The least time between two writes made for a phase change: at most four a second, whatever the
+# training loop does, and the state of the moment written last. A stop and the first write are not
+# held back. Measured on Nov 28, 2026 (arm64 Mac, CPU, a 4x4 linear model, the phase set twice a
+# step): see the lane's report.
+MIN_WRITE_GAP_SECONDS = 0.25
 
 
 def beat_file_path(records_file: str | Path) -> Path:
@@ -77,7 +91,10 @@ class BeatFile:
         self._fixed = {"run_id": run_id, "rank": rank, "attempt": attempt}
         self._counter = counter
         self._pid = os.getpid()
+        self._last_work: int | None = None  # the counter's last reading, kept once the counter is dropped
+        self._records_file = Path(records_file)
         self._changed = threading.Event()
+        self._urgent = threading.Event()  # a stop or the close: written without waiting out the gap
         self._stopping = threading.Event()
         self._owed = True  # a change not yet written: the first write is owed from the start
         self._thread = threading.Thread(target=self._run, name=f"tensorquill-beatfile-rank{rank}", daemon=True)
@@ -91,7 +108,10 @@ class BeatFile:
         """What the process is doing (`Session.set_phase`); written at once, off this thread."""
         if os.getpid() != self._pid:
             return
-        self.phase = str(phase)[:40] or "train"
+        phase = str(phase)[:40] or "train"
+        if phase == self.phase:
+            return  # nothing to say: no write, no wake
+        self.phase = phase
         self._owed = True
         self._changed.set()
 
@@ -105,28 +125,33 @@ class BeatFile:
         self.capture_stopped_step = int(step) if ok else None
         self.capture_stopped = str(reason)[:40] or "unknown"
         self._owed = True
+        self._urgent.set()
         self._changed.set()
 
-    def close(self) -> None:
-        """Stop the thread, bounded by `CLOSE_JOIN_SECONDS`, after one last write when a beat is owed.
-        Never raises; nothing in a forked child."""
+    def close(self, timeout: float = CLOSE_JOIN_SECONDS) -> None:
+        """Stop the thread, waiting `timeout` seconds at most (`CLOSE_JOIN_SECONDS` or less), after one last
+        write when a beat is owed; then drop the counter. Never raises; nothing in a forked child."""
         if os.getpid() != self._pid:
             return
         self._stopping.set()
+        self._urgent.set()
         self._changed.set()
         try:
             if self._thread.is_alive():
-                self._thread.join(CLOSE_JOIN_SECONDS)
+                self._thread.join(max(0.0, min(float(timeout), CLOSE_JOIN_SECONDS)))
         except Exception:  # noqa: BLE001  a thread that cannot be joined is a daemon: it does not hold the process
             pass
+        self._counter = None  # the session's, through a weak reference; nothing of it is needed after this
 
     def document(self) -> dict[str, Any]:
         """The next beat as it would be written (the counter read now), `beat` one more than the last."""
         stopped, stopped_step = self.capture_stopped, self.capture_stopped_step
+        counter = self._counter
         try:
-            work = int(self._counter())
+            work = int(counter()) if counter is not None else self._last_work
         except Exception:  # noqa: BLE001  a beat with no work counted still says the process is alive
-            work = None
+            work = self._last_work
+        self._last_work = work
         found: dict[str, Any] = {"marker": BEAT_MARKER, "version": 1, **self._fixed, "phase": self.phase,
                                  "work": work, "beat": self.beats + 1, "interval_seconds": self.interval}
         if stopped is not None:
@@ -138,11 +163,18 @@ class BeatFile:
 
     def _run(self) -> None:
         try:
+            last = -math.inf
             while not self._stopping.is_set():
-                self._changed.clear()  # first, so a change made during this write wakes the next wait
+                # Cleared first, so a change made during this write wakes the next wait.
+                self._changed.clear()
+                self._urgent.clear()
                 self._owed = False
                 self._write()
-                self._changed.wait(self.interval)
+                last = time.monotonic()
+                if self._changed.wait(self.interval) and not self._urgent.is_set():
+                    # A phase change: held until the gap has passed, unless a stop or the close comes first;
+                    # whatever the phase is then is what is written.
+                    self._urgent.wait(max(0.0, MIN_WRITE_GAP_SECONDS - (time.monotonic() - last)))
             if self._owed:
                 self._write()  # a phase change or a stop made just before close()
         except BaseException:  # noqa: BLE001  never into training, and a daemon thread has no one to tell
@@ -150,9 +182,11 @@ class BeatFile:
 
     def _write(self) -> None:
         try:
-            _write_beside(self.path, self.document())
+            _write_beside(self.path, self.document(), turn=(self._records_file, self._fixed["attempt"]))
             self.beats += 1
             self.failed = None
+        except LateWrite:
+            self._stopping.set()  # a newer session of this process has the file: this one has nothing more to say
         except Exception as error:  # noqa: BLE001  a missed beat is the reader's to notice
             self.failed = error
             if not self._said:

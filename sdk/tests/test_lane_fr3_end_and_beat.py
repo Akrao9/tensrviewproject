@@ -21,6 +21,7 @@ The stream tests need the flight extra, and the ones through the server need its
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import subprocess
@@ -28,6 +29,7 @@ import sys
 import threading
 import time
 import warnings
+import weakref
 from pathlib import Path
 
 import pytest
@@ -45,18 +47,20 @@ DEADLINE = 20.0
 
 
 def _flight():
-    try:
-        import pyarrow  # noqa: F401
-        import pyarrow.flight  # noqa: F401
-    except ImportError:
-        pytest.skip("the flight extra is not installed")
+    """pyarrow's Flight, or the test skipped as every other file that needs it is: CI's server job fails on
+    that skip, so these tests run there."""
+    pytest.importorskip("pyarrow.flight")
 
 
 def _built():
-    chosen = conftest.built_server_binary()
-    if chosen is None:
-        pytest.skip("no server build under server/target")
-    return chosen
+    """The server binary the other server tests use (`test_flight_e2e.BINARY`), or the test skipped with their
+    reason, which CI's server job fails on."""
+    _flight()
+    from test_flight_e2e import BINARY
+
+    if BINARY is None:
+        pytest.skip("tensorquill-server is not built")
+    return BINARY
 
 
 def _steps(model, opt, n=1):
@@ -175,12 +179,16 @@ def test_the_reader_s_order_and_a_notice_that_does_not_hold(tmp_path):
     assert sink.read_end_marker(path)["state"] == "closed"
 
 
-def test_a_stop_notice_that_cannot_be_written_is_said_and_never_raised(tmp_path, caplog):
+def test_a_stop_notice_that_cannot_be_written_is_said_on_stderr_and_never_raised(tmp_path, caplog, capfd):
+    """Said on stderr, never as a warning or a log record: it is written from the writer's thread or one of its
+    own, where a warning would land in whatever `catch_warnings` the training thread has open."""
     gone = tmp_path / "gone" / "fr3-gone.rank0.jsonl"
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # as under python -W error: logged, not raised
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         assert sink.write_stop_notice(gone, run_id="fr3-gone", rank=0, attempt=1, reason="sink_error", step=3) is False
-    assert any("could not write the stop notice" in r.getMessage() for r in caplog.records)
+    assert not caught and not caplog.records
+    said = capfd.readouterr().err
+    assert said.count("could not write the stop notice") == 1, said
     assert not gone.parent.exists(), "no folder is made for it"
 
 
@@ -291,16 +299,35 @@ def test_a_beat_that_cannot_be_written_is_said_once_and_training_goes_on(tmp_pat
     assert said.count("the beat file") == 1, said
 
 
-def test_the_beat_file_does_nothing_in_a_forked_copy(tmp_path):
-    beat = beatfile.BeatFile(tmp_path / "fr3-fork.rank0.jsonl", run_id="fr3-fork", rank=0, attempt=1,
-                             counter=lambda: 0, interval=60.0)
-    beat._pid = -1  # as the copy a fork makes sees it: not the process that made it
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no os.fork here")
+def test_the_beat_file_does_nothing_in_a_forked_child(tmp_path):
+    """A child made by `os.fork` that sets the phase, stops capture and closes the beat file changes nothing:
+    the child reports through its exit code (0 when the copy did nothing), and the parent's file is as it was."""
+    path = tmp_path / "fr3-fork.rank0.jsonl"
+    beat = beatfile.BeatFile(path, run_id="fr3-fork", rank=0, attempt=1, counter=lambda: 0, interval=60.0)
     beat.start()
-    beat.set_phase("eval")
-    beat.stop_capture("sink_error", 3)
-    beat.close()
-    assert not beat._thread.is_alive() and beat.phase == "train" and beat.capture_stopped is None
-    assert not beatfile.beat_file_path(tmp_path / "fr3-fork.rank0.jsonl").exists()
+    try:
+        assert _wait(lambda: beat.beats >= 1)
+        before = beatfile.beat_file_path(path).read_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # "multi-threaded, use of fork()": the point here
+            pid = os.fork()
+        if pid == 0:  # the child: only os._exit leaves it, so nothing of pytest runs here
+            code = 1
+            try:
+                beat.set_phase("eval")
+                beat.stop_capture("sink_error", 3)
+                beat.close()
+                code = 0 if (beat.phase == "train" and beat.capture_stopped is None and not beat._stopping.is_set()) else 2
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        time.sleep(0.3)
+        assert beatfile.beat_file_path(path).read_bytes() == before, "the child wrote the parent's beat file"
+        assert beat._thread.is_alive() and beat.phase == "train"
+    finally:
+        beat.close()
 
 
 # --- Section 9: the end message on the stream --------------------------------------------------------------------
@@ -666,3 +693,293 @@ def test_a_local_file_without_a_stop_notice_reads_as_before(tmp_path):
     found = evidence.build_evidence(path)
     assert found["run_end"]["state"] == "closed"
     assert "capture_stopped" not in {r["code"] for r in found["run_state"]["reasons"]}
+
+
+# --- A closed session is freed; the notice holds once the writer ends; close() keeps its bound -------------------
+
+
+def _no_collector():
+    was = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    return was
+
+
+def test_a_closed_session_with_a_beat_file_is_freed_without_a_collection(tmp_path):
+    """No reference from the beat file's thread or counter to the session outlives `close()`."""
+    was = _no_collector()
+    try:
+        model, opt = _model()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            session = tensorquill.init(model, run_id="fr3-freed", every=1,
+                                       sink=sink.JsonlSink(tmp_path / "fr3-freed.rank0.jsonl"), heartbeat_seconds=0.05)
+            _steps(model, opt, 3)
+            assert _wait(lambda: session._beat_file.beats >= 2)
+            session.close()
+        gone = weakref.ref(session)
+        del session
+        assert gone() is None, "the closed session is held until a collection"
+    finally:
+        if was:
+            gc.enable()
+
+
+class SlowJsonl(sink.JsonlSink):
+    """Each write takes `seconds`: a slow disk that works."""
+
+    def __init__(self, path, seconds=0.05):
+        super().__init__(path)
+        self.seconds = seconds
+
+    def write(self, records):
+        time.sleep(self.seconds)
+        super().write(records)
+
+
+def test_a_slow_writer_s_stop_notice_holds_once_the_writer_has_ended(tmp_path, monkeypatch):
+    """A writer a full queue behind (`writer_behind`) goes on writing the blocks queued before the stop after
+    `close()` has returned. The notice is written by the writer's own last act, after its last write, so the
+    file reads `capture_stopped` once the writer has ended (and `not_closed` while it is still writing)."""
+    monkeypatch.setattr(capture, "QUEUE_STEPS", 60)  # 60 blocks of one step: about 3 s for the writer to drain
+    model, opt = _model()
+    path = tmp_path / "fr3-slow.rank0.jsonl"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        session = tensorquill.init(model, run_id="fr3-slow", every=1, sink=SlowJsonl(path), heartbeat_seconds=None)
+        deadline = time.monotonic() + DEADLINE
+        while not session._stopped and time.monotonic() < deadline:
+            _steps(model, opt)
+        assert session._stop_reason == "writer_behind"
+        started = time.monotonic()
+        session.close()
+        took = time.monotonic() - started
+    assert took < capture.STOPPED_CLOSE_SECONDS + 1.0, took  # close() waits no longer than it did
+    assert session._worker.is_alive(), "the writer had already ended: the case is not shown"
+    assert sink.read_end_marker(path)["state"] == "not_closed"  # while the writer is still writing
+    session._worker.join(DEADLINE)
+    assert not session._worker.is_alive()
+    read = sink.read_end_marker(path)
+    assert (read["state"], read["reason"]) == ("capture_stopped", "writer_behind"), read
+    assert json.loads(sink.stop_notice_path(path).read_text())["records_bytes"] == path.stat().st_size
+
+
+def test_close_keeps_its_bound_when_the_disk_hangs(tmp_path, monkeypatch):
+    """A sink, a beat file and a stop notice that all hang: `close()` returns within `CLOSE_SECONDS` (here 1 s),
+    as it did before the beat file and the notice; their joins share that budget."""
+    hang = threading.Event()
+
+    class Hung(sink.JsonlSink):
+        def write(self, records):
+            if any(r.get("step", 0) >= 2 for r in records if isinstance(r, dict)):
+                hang.wait(60)
+            super().write(records)
+
+    real = sink._write_beside
+    calls = []
+
+    def hung_rename(path, document, **kwargs):
+        calls.append(path.name)
+        if len(calls) > 1:
+            hang.wait(60)
+        return real(path, document, **kwargs)
+
+    monkeypatch.setattr(capture, "CLOSE_SECONDS", 1.0)
+    monkeypatch.setattr(sink, "_write_beside", hung_rename)
+    monkeypatch.setattr(beatfile, "_write_beside", hung_rename)
+    model, opt = _model()
+    path = tmp_path / "fr3-hung.rank0.jsonl"
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            session = tensorquill.init(model, run_id="fr3-hung", every=1, sink=Hung(path), heartbeat_seconds=0.05)
+            assert _wait(lambda: len(calls) >= 2)  # the beat file's second write hangs
+            _steps(model, opt, 4)
+            started = time.monotonic()
+            session.close()
+            took = time.monotonic() - started
+    finally:
+        hang.set()
+    assert session._stop_reason == "close_timeout"
+    assert took < capture.CLOSE_SECONDS + 0.5, f"close() took {took:.2f} s"
+    session._worker.join(10)
+    session._sink.close()
+
+
+def test_a_late_write_lands_nowhere_once_another_session_has_the_file(tmp_path):
+    """A beat or a stop notice of an earlier session, written after a session in this process has taken the
+    file again, is dropped just before its rename."""
+    path = tmp_path / "fr3-late.rank0.jsonl"
+    path.write_text("")
+    sink.take_turn(path, 1)
+    old = beatfile.BeatFile(path, run_id="fr3-late", rank=0, attempt=1, counter=lambda: 0, interval=60.0)
+    old._write()
+    assert json.loads(beatfile.beat_file_path(path).read_text())["attempt"] == 1
+    sink.take_turn(path, 2)  # a new session opens the file
+    new = beatfile.BeatFile(path, run_id="fr3-late", rank=0, attempt=2, counter=lambda: 0, interval=60.0)
+    new._write()
+    old._write()  # late: dropped
+    assert json.loads(beatfile.beat_file_path(path).read_text())["attempt"] == 2
+    assert not sink.write_stop_notice(path, run_id="fr3-late", rank=0, attempt=1, reason="sink_error", step=None)
+    assert not sink.stop_notice_path(path).exists()
+    assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")], "a scratch file was left"
+    assert sink.write_stop_notice(path, run_id="fr3-late", rank=0, attempt=2, reason="sink_error", step=None)
+
+
+def test_setting_the_same_phase_writes_nothing_and_changes_are_throttled(tmp_path):
+    path = tmp_path / "fr3-throttle.rank0.jsonl"
+    beat = beatfile.BeatFile(path, run_id="fr3-throttle", rank=0, attempt=1, counter=lambda: 0, interval=60.0)
+    beat.start()
+    try:
+        assert _wait(lambda: beat.beats >= 1)
+        time.sleep(0.3)
+        first = beat.beats
+        for _ in range(1000):
+            beat.set_phase("train")  # the phase it has: nothing to write
+        time.sleep(0.4)
+        assert beat.beats == first and not beat._changed.is_set()
+        started = time.monotonic()
+        for i in range(2000):
+            beat.set_phase("eval" if i % 2 == 0 else "train")
+        beat.set_phase("checkpoint")  # the latest state, written last
+        time.sleep(0.8)
+        spent = time.monotonic() - started
+        written = beat.beats - first
+        assert 1 <= written <= spent * (1 / beatfile.MIN_WRITE_GAP_SECONDS) + 2, (written, spent)
+        assert json.loads(beatfile.beat_file_path(path).read_text())["phase"] == "checkpoint"
+        before = beat.beats
+        beat.stop_capture("sink_error", 4)  # a stop is written at once, not after the gap
+        assert _wait(lambda: beat.beats > before, beatfile.MIN_WRITE_GAP_SECONDS / 2)
+    finally:
+        beat.close()
+
+
+def test_the_stop_warning_says_the_notice(tmp_path):
+    model, opt = _model()
+    path = tmp_path / "fr3-warn.rank0.jsonl"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, run_id="fr3-warn", every=1, sink=FailingJsonl(path, good=1),
+                                   heartbeat_seconds=None)
+        _stop_by_sink(session, model, opt)
+        session.close()
+    said = [str(w.message) for w in caught if "stopped capturing" in str(w.message)]
+    assert len(said) == 1 and capture.STOP_SAID in said[0], said
+    assert "reads as cut off" not in said[0]
+
+
+# --- The atexit close: its bound, a second Ctrl-C, and child processes ------------------------------------------
+
+
+def test_a_keyboard_interrupt_ends_the_exit_close(monkeypatch):
+    closed = []
+
+    class Fake:
+        _closed = False
+
+        def __init__(self, attempt, interrupt):
+            self.attempt, self._pid, self.interrupt = attempt, os.getpid(), interrupt
+
+        def close(self, **_):
+            closed.append(self.attempt)
+            if self.interrupt:
+                raise KeyboardInterrupt
+
+    fakes = [Fake(2, True), Fake(1, False)]
+    monkeypatch.setattr(capture, "_open_sessions", weakref.WeakSet(fakes))
+    with pytest.raises(KeyboardInterrupt):
+        capture._close_open_sessions()
+    assert closed == [2], "the next session was closed after the interrupt"
+
+
+def test_the_exit_close_on_a_hung_disk_is_bounded(tmp_path):
+    """A script that ends without close() while its sink hangs: the atexit close takes
+    `EXIT_CLOSE_SECONDS` at most (timed from inside the child, by an atexit function that runs after it)."""
+    path = tmp_path / "fr3-exit.rank0.jsonl"
+    head = ("import atexit, threading, time\n"
+            "atexit.register(lambda: print('EXIT_CLOSE', time.monotonic() - ended[0], flush=True))\n"
+            "ended = [0.0]\n"
+            "class Hung(tensorquill.JsonlSink):\n"
+            "    def write(self, records):\n"
+            "        threading.Event().wait()\n")
+    script = _script(path, "ended[0] = time.monotonic()\n", head=head).replace("tensorquill.JsonlSink(", "Hung(")
+    script = script.replace("sink=Hung(", "heartbeat_seconds=None, sink=Hung(")
+    done = _run(script)
+    assert done.returncode == 0, done.stderr[-2000:]
+    took = float(done.stdout.split("EXIT_CLOSE")[1].split()[0])
+    assert took < capture.EXIT_CLOSE_SECONDS + 1.0, took
+    assert sink.read_end_marker(path)["state"] == "not_closed"  # the writer never finished: nothing is claimed
+
+
+def _spawned_target(path, run_id, fail):
+    import torch as _torch
+
+    import tensorquill as _tq
+
+    model = _torch.nn.Linear(4, 4)
+    opt = _torch.optim.SGD(model.parameters(), lr=0.1)
+    _tq.init(model, run_id=run_id, every=1, sink=_tq.JsonlSink(path), heartbeat_seconds=None)
+    for _ in range(2):
+        opt.zero_grad()
+        model(_torch.ones(2, 4)).sum().backward()
+        opt.step()
+    if fail:
+        raise ValueError("the child fails")
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["exits", "raises"])
+def test_the_exit_close_in_a_spawned_child(tmp_path, fail):
+    """A `multiprocessing` child started by spawn, which ends without close(): its interpreter exits normally
+    (`sys.exit` with the target's exit code), so the atexit close runs. multiprocessing catches the target's
+    exception and prints it itself, so neither `sys.last_exc` nor `sys.last_value` is set: the raising child
+    reads `closed`, outcome `closed`, the limit put to the owner (WAVE_AS_CONTRACT.md section 9, Q3 b)."""
+    import multiprocessing
+
+    path = tmp_path / f"fr3-spawn-{int(fail)}.rank0.jsonl"
+    context = multiprocessing.get_context("spawn")
+    child = context.Process(target=_spawned_target, args=(str(path), path.name.split(".rank")[0], fail))
+    child.start()
+    child.join(120)
+    assert child.exitcode == (1 if fail else 0)
+    marker = sink.read_end_marker(path)
+    assert (marker["state"], marker.get("outcome")) == ("closed", "closed"), marker
+
+
+# --- The other readers of a local file: the MCP server and the run listing -------------------------------------
+
+
+def test_the_mcp_reader_gives_build_evidence_s_run_state_also_after_its_cache(tmp_path):
+    from tensorquill import mcp_server
+
+    path = tmp_path / "fr3-mcp.rank0.jsonl"
+    _records(path, "fr3-mcp", range(8))
+    source = mcp_server.Source(path)
+    before = source.capture_evidence(path, 0)  # cached before the notice
+    assert before["run_end"]["state"] == "not_closed"
+    assert before["run_state"] == evidence.build_evidence(path)["run_state"]
+    assert sink.write_stop_notice(path, run_id="fr3-mcp", rank=0, attempt=1, reason="sink_error", step=7)
+    after = source.capture_evidence(path, 0)
+    assert after["run_end"]["state"] == "capture_stopped"
+    assert after["run_state"] == evidence.build_evidence(path)["run_state"]
+    assert "capture_stopped" in {r["code"] for r in after["run_state"]["reasons"]}
+    fresh = mcp_server.Source(path).capture_evidence(path, 0)  # built with the notice already there
+    assert fresh["run_state"] == after["run_state"]
+
+
+def test_the_run_listing_names_a_rank_whose_capture_stopped(tmp_path):
+    from tensorquill import runs
+
+    for rank in (0, 1):
+        path = tmp_path / f"fr3-list.rank{rank}.jsonl"
+        path.write_text("".join(json.dumps({"schema_version": 1, "run_id": "fr3-list", "rank": rank, "attempt": 1,
+                                            "step": s}) + "\n" for s in range(4)))
+        if rank == 0:
+            assert sink.write_end_marker(path, run_id="fr3-list", rank=0, attempt=1)
+        else:
+            assert sink.write_stop_notice(path, run_id="fr3-list", rank=1, attempt=1, reason="writer_behind", step=3)
+    (row,) = [r for r in runs.list_runs(tmp_path) if r["run_id"] == "fr3-list"]
+    end = row["end"]
+    assert end["state"] == "not_closed" and end["capture_stopped_ranks"] == [1]
+    assert end["capture_stopped"] == {"1": {"reason": "writer_behind", "step": 3}}
+    text = runs.listing_text([row], tmp_path)
+    assert "capture stopped (rank 1: writer_behind)" in text, text

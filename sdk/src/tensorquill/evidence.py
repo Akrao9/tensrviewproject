@@ -8395,6 +8395,34 @@ def with_writers(evidence: dict[str, Any], writers: Mapping[str, Any] | None) ->
             "run_state": {**found, "state": state, "reasons": [*(found.get("reasons") or ()), reason]}}
 
 
+# The reasons `run_state` lists after `capture_stopped`, in its order (for `with_run_end`).
+_AFTER_CAPTURE_STOPPED = ("rank_state_unknown", "no_status", "server_stopped", "status_old", "status_summary",
+                          "not_checked", "observations", "several_writers")
+
+
+def with_run_end(evidence: Mapping[str, Any], run_end: Mapping[str, Any]) -> dict[str, Any]:
+    """`evidence` of one local records file that was built from its records rather than from the file
+    (the MCP server's, kept while the records stay the same), with `run_end` read from the file now
+    (`sink.read_end_marker`). Its `run_state` is then what `build_evidence` of the file gives: a stop
+    notice (`run_end` `capture_stopped`, WAVE_AS_CONTRACT.md section 5.1) adds the `capture_stopped`
+    reason at the place `run_state` puts it, and the state is the worst reason's. A `capture_stopped`
+    reason already there (a server's status gave it) is left as it is. Evidence built from records
+    holds no notice's reason, so one kept from before a notice appeared gains it here."""
+    found = dict(evidence.get("run_state") or {})
+    reasons = [r for r in found.get("reasons") or () if isinstance(r, Mapping)]
+    rank = evidence.get("rank", 0)
+    stopped = isinstance(run_end, Mapping) and run_end.get("state") == "capture_stopped"
+    if stopped and not any(r.get("code") == "capture_stopped" for r in reasons):
+        made = run_state(incidents=(), steps_judged=True, status=None, status_expected=False,
+                         stopped_here={rank: {"reason": run_end.get("reason"), "step": run_end.get("step")}})
+        reason = next(r for r in made["reasons"] if r["code"] == "capture_stopped")
+        at = next((i for i, r in enumerate(reasons) if r.get("code") in _AFTER_CAPTURE_STOPPED), len(reasons))
+        reasons.insert(at, reason)
+    state = max((r.get("state") for r in reasons if r.get("state") in RUN_STATES), key=RUN_STATES.index,
+                default="healthy")
+    return {**evidence, "run_end": dict(run_end), "run_state": {**found, "state": state, "reasons": reasons}}
+
+
 def _records_file(source: Any, records_file: Any) -> Path | None:
     """The local `.jsonl` file whose end marker the evidence reports, if there is one."""
     for candidate in (records_file, source):

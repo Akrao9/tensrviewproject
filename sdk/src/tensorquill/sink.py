@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -427,14 +428,62 @@ def write_end_marker(
         return False
 
 
-def _write_beside(path: Path, document: dict[str, Any]) -> None:
+# --- Whose turn a records file is (in this process) ---------------------------------------------
+#
+# The stop notice and the beat file are written from threads that a bounded join can leave behind
+# (`Session.close`, `BeatFile.close`). Such a late write must not land after a newer session of
+# this process has taken the file again: an old stop notice would come back beside the new
+# session's records, an old attempt's beat would overwrite the new one's. A session takes its
+# records file's turn as it opens it (`take_turn`, with its attempt), and each of those writes
+# checks, just before its rename, that the turn is still its attempt's (`_write_beside`); one that
+# is not is dropped, its scratch file removed. What remains: the moment between that check and the
+# rename (no lock is held across the rename, which may hang on the disk that stopped capture, and a
+# new session would then wait on it), and any other process's session, which this one cannot see.
+
+_turns: dict[str, Any] = {}
+_turns_lock = threading.Lock()
+
+
+def _turn_key(records_file: str | Path) -> str | None:
+    try:
+        return os.path.realpath(os.fspath(records_file))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def take_turn(records_file: str | Path, attempt: Any) -> None:
+    """The session of `attempt` writes `records_file` from now on, in this process. Never raises."""
+    key = _turn_key(records_file)
+    if key is not None:
+        with _turns_lock:
+            _turns[key] = attempt
+
+
+def is_turn_of(records_file: str | Path, attempt: Any) -> bool:
+    """Whether a write of `attempt`'s session beside `records_file` may still land: no session of this
+    process took the file (a reader, a test, another tool), or the one that last took it is `attempt`'s."""
+    key = _turn_key(records_file)
+    with _turns_lock:
+        held = _turns.get(key, attempt) if key is not None else attempt
+    return held == attempt
+
+
+class LateWrite(Exception):
+    """A write beside a records file whose turn another session of this process has taken (`take_turn`)."""
+
+
+def _write_beside(path: Path, document: dict[str, Any], *, turn: tuple[Any, Any] | None = None) -> None:
     """`document` as JSON at `path`, by a temporary file beside it and a rename, so a reader finds
-    the old file or the new one and never a part of one. Raises what the write or the rename
-    raised, with the scratch file removed. Never makes a folder: a folder that is gone is a
+    the old file or the new one and never a part of one. With `turn` (the records file and the
+    writer's attempt), the rename is made only while it is that attempt's turn (`is_turn_of`, checked
+    just before it); otherwise `LateWrite` is raised and nothing lands. Raises what the write or the
+    rename raised, with the scratch file removed. Never makes a folder: a folder that is gone is a
     failure here, not something to make again."""
-    scratch = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    scratch = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        if turn is not None and not is_turn_of(*turn):
+            raise LateWrite(f"{path.name}: another session of this process has taken {Path(turn[0]).name}")
         os.replace(scratch, path)
     except BaseException:
         _remove_scratch(scratch)
@@ -473,8 +522,9 @@ def write_stop_notice(
     """Leave the stop notice beside `records_file`: `{"marker", "version", "run_id", "rank",
     "attempt", "reason", "step", "records_bytes"}`, with `reason` the stop's short word and `step`
     the last step committed before it, or None when none was (step 0 is a step). Whether it was
-    written. Never raises: a failure is said once by `manifest._say` (logged under `python -W
-    error`), and the file then reads as cut off, which is less than it is, never more."""
+    written. Never raises: a failure is said on stderr (never as a warning: see below), and the file
+    then reads as cut off, which is less than it is, never more. A notice whose session no longer has
+    the file's turn in this process (`take_turn`) is not written, and False is returned."""
     path: Any = records_file
     try:
         records = Path(records_file)
@@ -490,10 +540,19 @@ def write_stop_notice(
             "step": int(step) if whole else None,
             "records_bytes": records.stat().st_size,
         }
-        _write_beside(path, document)
+        _write_beside(path, document, turn=(records, attempt))
         return True
+    except LateWrite:
+        return False  # a newer session of this process has the file: this notice is not its to write
     except Exception as error:  # noqa: BLE001  nothing here may fail a run
-        _say(f"tensorquill could not write the stop notice {path} ({error}); the run reads as cut off.", stacklevel=3)
+        # On stderr, never a warning: this runs on the writer's thread or one of close()'s own, where a
+        # warning would land in whatever `catch_warnings` the training thread has open. Once: a session
+        # writes its notice once.
+        try:
+            print(f"tensorquill: could not write the stop notice {path} ({type(error).__name__}: {error}); the run "
+                  "reads as cut off.", file=sys.stderr)
+        except Exception:  # noqa: BLE001  a closed stderr is not the run's failure
+            pass
         return False
 
 

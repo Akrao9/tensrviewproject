@@ -69,6 +69,7 @@ from .sink import (
     clear_end_marker,
     records_file_name,
     records_file_of,
+    take_turn,
     write_end_marker,
     write_stop_notice,
 )
@@ -102,6 +103,17 @@ QUEUE_MIN_RINGS = 2
 # `STOPPED_CLOSE_SECONDS` at most for a writer that may be stuck in the sink.
 CLOSE_SECONDS = 60.0
 STOPPED_CLOSE_SECONDS = 1.0
+# The `atexit` close's budget for all the sessions still open at the interpreter's exit together
+# (`_close_open_sessions`), in place of `CLOSE_SECONDS` each: what a session's writer, beat file and
+# stop notice may take there. A stream's own limits (the sender's `flight.CLOSE_TIMEOUT`, the
+# heartbeat's last beat) come on top, as they do in `close()`. Before the `atexit` close a script
+# that ended without `close()` exited at once whatever its disk did; this is the most that exit can
+# now wait on a hung disk. A decision put to the owner (lane FR-3's report has the figures).
+EXIT_CLOSE_SECONDS = 10.0
+# The end of the stop's warning (`_stop`): what the file says once capture has stopped.
+STOP_SAID = ("no later step is written, nor a scalar still pending, and the records file gets no end marker: once "
+             "the writer has ended, <name>.stop.json beside it says capture stopped, with the reason and the step, so "
+             "the file reads as stopped, not as closed. The cause is session.writer_error.")
 FOREIGN_STEPS_WARNING = 10  # optimizer steps on other parameters before warning that none was counted
 # Index tensors kept on the session's device for sets of parameters read together (`Session._index`),
 # the one used least recently dropped first. Routed experts with no gradient when unused
@@ -2101,6 +2113,12 @@ class Session:
         # `heartbeat_seconds=None`, and for a `Session` made without `init`, which passes none.
         self._beat_seconds = _beat_seconds
         self._beat_file: BeatFile | None = None
+        # Who writes the stop notice (section 5.1): `close()` once the writer has ended, else the writer
+        # itself as its last act, after its last write (`_notice_turn`). Flags only, under the lock.
+        self._notice_lock = threading.Lock()
+        self._notice_owed = False
+        self._writer_done = False
+        self._notice_claimed = False
         # While `close()` flushes, the time by which `_put` may wait for room (`close`); None while
         # training, when `_put` never waits.
         self._close_by: float | None = None
@@ -2220,12 +2238,19 @@ class Session:
             undo.append(lambda: datawait.unwatch(self))
         path = records_file_of(self._sink)  # None: a sink with no records file (`sink.records_file_of`)
         if path is not None:
+            # This session's turn first, so a late write of an earlier session here lands nowhere (`sink.take_turn`).
+            take_turn(path, self.attempt)
             clear_end_marker(path)  # the file is being written again (see `sink.write_end_marker`)
         interval = _beat_interval(self._beat_seconds)
         if path is not None and interval is not None:
+            this = weakref.ref(self)  # the beat file's thread keeps no session alive (as `LaunchRead`)
+
+            def work() -> int | None:
+                session = this()
+                return None if session is None else session._steps_committed + session._ticks
+
             beat = BeatFile(path, run_id=self.run.run_id, rank=self.run.rank, attempt=self.attempt,
-                            counter=lambda: self._steps_committed + self._ticks, interval=interval,
-                            phase=self._phase)
+                            counter=work, interval=interval, phase=self._phase)
             undo.append(beat.close)
             beat.start()
             self._beat_file = beat
@@ -4907,8 +4932,7 @@ class Session:
             kept = "the steps already handed to the writer are still written while the sink takes them"
         _warn(
             f"TensorQuill stopped capturing for this session: {what}. Training goes on and does not wait; {kept}, "
-            "no later step is written, nor a scalar still pending, and the records file gets no end marker, so it "
-            "reads as cut off. The cause is session.writer_error.",
+            + STOP_SAID,
             stacklevel=4,
         )
 
@@ -5031,7 +5055,7 @@ class Session:
         if mirror is not None:
             mirror.unwatch(self)
 
-    def close(self, *, _exception: BaseException | None = None) -> None:
+    def close(self, *, _exception: BaseException | None = None, _seconds: float | None = None) -> None:
         """Flush what is left and stop the writer. Forward hooks stay on the model, because
         removing a hook from a compiled module triggers a recompile. Once the records file is
         closed and complete, `<name>.end.json` is left beside it (`sink.write_end_marker`), so a
@@ -5088,7 +5112,10 @@ class Session:
             # copies of the queue and the ring are dropped with the session.
             self._replica_group = None
             return
-        deadline = time.monotonic() + CLOSE_SECONDS
+        # Everything close() waits for shares this one budget: the writer, the beat file's last beat and the
+        # stop notice (`_seconds`: less, from the `atexit` close's own budget).
+        budget = CLOSE_SECONDS if _seconds is None else max(0.0, min(CLOSE_SECONDS, _seconds))
+        deadline = time.monotonic() + budget
         if not self._stopped:
             self._close_by = deadline  # the last block may wait for room, up to the deadline (`_put`)
             self._close_said = []  # a value left out for want of a step is said below, unless capture stops
@@ -5102,13 +5129,15 @@ class Session:
             try:
                 self._queue.put(None, timeout=max(deadline - time.monotonic(), 0.0))
             except queue.Full:
-                self._stop(RuntimeError(f"the writer had not taken what was left within {CLOSE_SECONDS:g} s at close"),
+                self._stop(RuntimeError(f"the writer had not taken what was left within {budget:g} s at close"),
                            reason="close_timeout")
-        wait = STOPPED_CLOSE_SECONDS if self._stopped else max(deadline - time.monotonic(), 0.0)
+        left = max(deadline - time.monotonic(), 0.0)
+        wait = min(STOPPED_CLOSE_SECONDS, left) if self._stopped else left
         self._worker.join(wait)
         self._say_later()  # what the writer found on the pinned path, said here on the caller's thread
         if self._worker.is_alive():
-            self._stop(RuntimeError(f"the writer had not finished within {wait:g} s at close"), reason="close_timeout")
+            self._stop(RuntimeError(f"the writer had not finished within {round(wait, 2):g} s at close"),
+                       reason="close_timeout")
             try:
                 # The stream's threads, not the sink the writer is still in; the stream's end says the stop.
                 _close_stream(self._sink, end=self._end_state(_exception))
@@ -5137,17 +5166,25 @@ class Session:
         if not self._worker.is_alive():
             self._drop_launch_source()
         if self._beat_file is not None:
-            self._beat_file.close()  # bounded; the file stays with its last beat
+            # Inside the budget's rest: on a hung disk the writer has spent it, and the last beat is not waited for.
+            self._beat_file.close(timeout=max(deadline - time.monotonic(), 0.0))
         records_file = records_file_of(self._sink)
         if records_file is None:
             return
         if self._stopped:
             # The stop notice (section 5.1): the stop's reason and step beside the file, where a stopped
-            # session writes no end marker. From a thread of its own, bounded: the disk whose failure
-            # stopped capture may be the one that hangs now.
-            _bounded(lambda: write_stop_notice(records_file, run_id=self.run.run_id, rank=self.run.rank,
-                                               attempt=self.attempt, reason=self._stop_reason, step=self._stop_step),
-                     STOPPED_CLOSE_SECONDS)
+            # session writes no end marker. Written only once the writer has ended, so the size it holds is
+            # the file's last: here when the writer has ended already, from a thread of its own waited for
+            # inside the budget's rest (the disk whose failure stopped capture may be the one that hangs
+            # now); otherwise by the writer itself as its last act (`_drain`), after close() has returned.
+            # Until then a reader finds no notice, and the file reads `not_closed`; a writer that never
+            # ends leaves none.
+            if self._notice_turn(by_writer=False):
+                run_id, rank, attempt = self.run.run_id, self.run.rank, self.attempt
+                reason, step = self._stop_reason, self._stop_step
+                _bounded(lambda: write_stop_notice(records_file, run_id=run_id, rank=rank, attempt=attempt,
+                                                   reason=reason, step=step),
+                         min(STOPPED_CLOSE_SECONDS, max(deadline - time.monotonic(), 0.0)))
             return
         try:
             write_end_marker(records_file, run_id=self.run.run_id, rank=self.run.rank, attempt=self.attempt,
@@ -5222,6 +5259,30 @@ class Session:
         finally:
             if self._system is not None:
                 self._system.close()
+            # The writer's last act: the stop notice, when `close()` has found capture stopped and left it
+            # owed (section 5.1). Written after the last write, so its size is the file's final size.
+            if self._notice_turn(by_writer=True):
+                self._write_stop_notice()
+
+    def _notice_turn(self, *, by_writer: bool) -> bool:
+        """Whether the caller writes the stop notice now: the writer as it ends (`by_writer`), or
+        `close()` once it owes one. Exactly one of them writes it, once both the notice is owed and
+        the writer has ended. Flags only, under a lock that no write is made under."""
+        with self._notice_lock:
+            if by_writer:
+                self._writer_done = True
+            else:
+                self._notice_owed = True
+            if self._notice_owed and self._writer_done and not self._notice_claimed:
+                self._notice_claimed = True
+                return True
+            return False
+
+    def _write_stop_notice(self) -> None:
+        records_file = records_file_of(self._sink)
+        if records_file is not None:
+            write_stop_notice(records_file, run_id=self.run.run_id, rank=self.run.rank, attempt=self.attempt,
+                              reason=self._stop_reason, step=self._stop_step)
 
     def _decode(
         self,
@@ -5935,8 +5996,10 @@ def _bounded(work: Callable[[], Any], seconds: float) -> None:
 #
 # A script that ends without `session.close()` would leave its file without an end marker, reading as
 # cut off. One `atexit` function, registered at the first session, closes every session still open
-# when the interpreter exits, newest first, through `close()` and so within its own limits
-# (`CLOSE_SECONDS`, the sender's `CLOSE_TIMEOUT`). It wraps nothing: not `sys.exit`, not
+# when the interpreter exits, newest first, through `close()` and so within its own limits, with
+# `EXIT_CLOSE_SECONDS` (10 s) for all of them together in place of `CLOSE_SECONDS` each; a stream's
+# own limits (the sender's `CLOSE_TIMEOUT`, the heartbeat's last beat) come on top. A second Ctrl-C
+# ends it. It wraps nothing: not `sys.exit`, not
 # `sys.excepthook`. An exception that ended the script is read from `sys.last_exc` (Python 3.12 and
 # later) or `sys.last_value` (3.10 and 3.11, where `sys.last_exc` does not exist), which the
 # interpreter sets when it prints an uncaught exception, before `atexit` runs; the outcome is then
@@ -5975,19 +6038,23 @@ def _uncaught_exception() -> BaseException | None:
 
 
 def _close_open_sessions() -> None:
-    """The `atexit` close: every session still open and made by this process, newest first. Never raises."""
+    """The `atexit` close: every session still open and made by this process, newest first, all within
+    `EXIT_CLOSE_SECONDS` together (each `close()` given what is left). An error is never raised; a
+    `KeyboardInterrupt` (a second Ctrl-C while the exit waits) or `SystemExit` ends the close there and is
+    raised on, so no later session is closed after it."""
     try:
         me = os.getpid()
         with _exit_lock:
             sessions = [s for s in list(_open_sessions) if not s._closed and s._pid == me]
         exception = _uncaught_exception()
-        for session in sorted(sessions, key=lambda s: s.attempt, reverse=True):
-            try:
-                session.close(_exception=exception)
-            except BaseException:  # noqa: BLE001  one session's close is not another's
-                pass
-    except BaseException:  # noqa: BLE001  nothing here may change how the interpreter exits
-        pass
+        ends = time.monotonic() + EXIT_CLOSE_SECONDS
+    except Exception:  # noqa: BLE001  nothing here may change how the interpreter exits
+        return
+    for session in sorted(sessions, key=lambda s: s.attempt, reverse=True):
+        try:
+            session.close(_exception=exception, _seconds=max(0.0, ends - time.monotonic()))
+        except Exception:  # noqa: BLE001  one session's close is not another's
+            pass
 
 
 @torch.compiler.disable
