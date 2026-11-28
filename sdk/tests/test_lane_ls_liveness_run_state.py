@@ -268,9 +268,9 @@ def test_the_server_s_reason_and_python_s_are_the_same_for_a_folder_with_no_beat
                 status = json.loads(status_file.read_text())
             except (FileNotFoundError, ValueError):
                 pass
-            if status and status["ranks"] and status["ranks"][0].get("last_step") == 39 and any(
-                    r.get("code") == "liveness_not_checked" for r in status["run_state"]["reasons"]) and (
-                    store / "runs" / "liveness" / "rank=0" / "incidents.json").exists():
+            # Once the rank's report is counted: a status written before it reads `unknown` beside `no_steps`.
+            if status and status["ranks"] and status["ranks"][0].get("last_step") == 39 and [
+                    r.get("code") for r in status["run_state"]["reasons"]] == ["liveness_not_checked"]:
                 break
             assert time.monotonic() < deadline, status
             time.sleep(0.1)
