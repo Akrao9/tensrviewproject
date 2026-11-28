@@ -28,52 +28,55 @@
 //!
 //! **Bounded memory.** Every read but a summary takes from the bodies' budget (`body_budget`), in one
 //! acquisition before it decodes anything, an estimate of what it will hold: under a read permit it reads
-//! what sizes it (the rank's listing, a few footers, a document's size) and gives its working memory and
-//! its body. A page of rows: the rows it can take (`page_size` and one, at most the rows in range) as wide
-//! as the first parts' footers say a row of the columns asked is once written as JSON, a page and a
-//! quarter of that (the rows a scan holds, the body written from them as they are given back), the
+//! what sizes it (the rank's listing, a few footers) and gives its working memory and its body. A page of
+//! rows: the rows it can take (`page_size` and one, at most the rows in range) as wide as the first parts'
+//! footers say a row of the columns asked is once written as JSON, a page and a quarter of that, the
 //! largest part it may read and a decoded batch. A series: the parts it reads at once, what its first
-//! pass keeps of small parts, each scalars object's largest row group, its points. A document read whole
-//! (a status, a report): twice its size (the text read, the text written); one whose cost is more than the
-//! whole budget is not read (`store_unavailable` with its size). If the share is free it is taken at
-//! once; else the permit and what was read are given back, the share is waited for holding nothing (at
-//! most `busy_after`, then `503 busy` having built nothing), and the estimate is made again under a new
-//! permit. The invariant (`Holding`, a debug assertion): a request waits for the budget holding neither
-//! a share nor a permit, and a permit's holder never waits for the budget, so no two requests can each
-//! hold what the other waits for. A read that finds it holds more than its estimate (a row wider than its
-//! footer said, a series whose rows are out of order) overdraws the budget without waiting, and no new
-//! share is given until the overdraft is paid back. When the body is built the share is shrunk to it and
-//! travels with it until the connection has taken it. A summary (a listing, a run, its ranks, its
-//! incidents) reserves nothing: it reads each document as a stream into a digest of the keys it needs, a
-//! few at once, under its permit. So the bytes the read API holds are at most (`memory_bound`):
+//! pass keeps of small parts, each scalars object's largest row group, its points. A status and a report
+//! are written as they are read, compact (`read::DocumentStream`): a few pieces of 256 KiB, whatever the
+//! document's size. The budget has two lanes (`Budget`): a read takes at most half of it from the shared
+//! lane, and what is past that half from the overdraft lane, which holds at most `body_budget` in all, or
+//! one read's excess alone when that is larger; so a read wider than the budget runs beside the others and
+//! always leaves them half. A share is waited for holding nothing; if it is not free the permit and what
+//! was read are given back, the share is waited for (at most `busy_after`, longer while shares come back,
+//! then `503 busy` having built nothing), and the estimate is made again. The invariant (`Holding`, a
+//! debug assertion): a request waits for the budget holding neither a share nor a permit, and a permit's
+//! holder never waits for the budget, so no two requests can each hold what the other waits for. A read
+//! that finds it holds more than its estimate (a row wider than its footer said) overdraws the overdraft
+//! lane without waiting. When the body is built the share is shrunk to it and travels with it until the
+//! connection has taken it. A summary (a listing, a run, its ranks, its incidents) reserves nothing: it
+//! reads each document as a stream into a digest of the keys it needs, a few at once, under its permit. So
+//! the bytes the read API holds are at most (`memory_bound`):
 //!
 //! `body_budget + overdraft + max_reads × D + max_connections × (SMALL_BODY + 2 × 408 KiB)`
 //!
 //! where `D` (`read::DIGESTS_AT_ONCE_BYTES`, 2.5 MiB) is a summary's digests at once, 408 KiB hyper's
-//! read and write buffers of a connection (its default `max_buf_size`, 417,792 bytes), and `overdraft`
-//! what estimates fell short by, at most `max_reads` reads' shortfall at once: a part's width beyond its
-//! footers' (dictionary-encoded strings), and a series read with every point held (rows out of step order,
-//! capped at `body_budget` a read). A read whose estimate is more than the whole budget (a row wider than
-//! the budget) takes the whole budget, so it runs alone, and overdraws the rest of its estimate at once:
-//! three clients asking in turn for a page of one 100 MB row held 339 MB at most (release build, this Mac,
-//! Nov 28, 2026, measured with `MallocLargeCache=0`). With the defaults and no overdraft:
-//! 64 + 4 × 2.5 + 128 × 1.8 = 304 MiB.
-//! Bodies are written in pieces of 1 MiB (`read::Pieces`), never as one large allocation: this Mac's
-//! allocator keeps a freed large block in a cache that `malloc_zone_pressure_relief` does not empty
-//! (it gave back 0 bytes, Nov 28, 2026), and a body of one block left the process larger by a body after
-//! each read of a report (18 MB a read of a 19 MB report, flat with `MallocLargeCache=0`).
+//! read and write buffers of a connection (its default `max_buf_size`, 417,792 bytes), and `overdraft` the
+//! overdraft lane: at most `body_budget`, or one read's excess over half the budget when that is larger
+//! (a page of one 100 MB row), and what estimates fell short by (a row wider than its footers', a
+//! dictionary-encoded column, which footers give at its encoded size: a 469 KB part whose strings decode to
+//! 1.8 GB). With the defaults and no overdraft: 64 + 4 × 2.5 + 128 × 1.8 = 304 MiB. These are the bytes the
+//! read API holds, not the process's footprint: this Mac's allocator keeps freed large blocks (the
+//! decoders' among them) in a cache it does not give back, so the process can stand well above them (a
+//! client looping on a 100 MB row: 4.5 GB peak, 3.9 GB 5 s after, against 338 MB and 4.5 MB with
+//! `MallocLargeCache=0`, Nov 28, 2026). Bodies are written in pieces of 1 MiB (`read::Pieces`), so the
+//! bodies themselves do not grow that cache.
 //!
 //! **Fairness, for one user on loopback.** The read API promises that no client keeps the others from
-//! reading for long by not reading. A client is seen to read when its socket accepts a write or its send
-//! queue shrinks (`send_queue`, so a client reading steadily through a small window is seen to); one that
-//! has done neither for `reclaim_after` (5 s) while another request waits for the budget and cannot be
-//! served may be cut: the waiter cuts one holder at a time, the one whose last progress is the oldest, and
-//! cuts another only after that one's share is back and it still cannot be served. A cut, like the write
-//! timeout (30 s with no progress), closes the connection abortively (`SO_LINGER` 0, no FIN), so its client
-//! reads a reset. It does not promise that every request is served at once: a request waits at most
-//! `busy_after` (2 s) and is then `503 busy` with `Retry-After`, so one that comes in the first 3 s of
-//! another's stall is refused and is served when it asks again; a request whose estimate is the whole
-//! budget waits for every share to come back.
+//! reading for long by not reading. A client holding a share may be cut only for bytes it has been given
+//! and not taken: its clock starts when its answer starts (however long its request waited before), and a
+//! connection with nothing queued on its socket and no write waiting is never stale. It is seen to read
+//! when the bytes its TCP acknowledges grow by 4 KiB (`send_queue`); one that has had bytes queued and
+//! taken none for `reclaim_after` (5 s) while another request waits for the budget and cannot be served may
+//! be cut: one at a time, the stalest, and another only after that one's share is back and the waiter
+//! still cannot be served. A cut, like the write timeout (30 s with no progress), closes the connection
+//! abortively (`SO_LINGER` 0, no FIN), and wakes hyper's writer as well as its reader, so its client reads
+//! a reset at once. It does not promise that every request is served at once: a request waits at most
+//! `busy_after` (2 s), longer while shares come back, and is then `503 busy` with a `Retry-After` that
+//! says what the wait stands for (the time the overdraft lane's holder needs at its client's pace, when
+//! that lane is what is not free; else the seconds waited). On this Mac a client that reads steadily but
+//! slowly (1 to 16 KiB/s) is still closed by the write timeout at 30 to 38 s: the kernel grows its small
+//! receive buffer to 200 to 300 KB and acknowledges in bursts, so the server sees no progress between them.
 //!
 //! **Who may read.** Every request but `/healthz` is checked for its host and `Origin` (D23, Q23, Q24):
 //! the host is the request target's authority when the target is in absolute form (RFC 9112, section
@@ -109,8 +112,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::read::{
-    parse_rank, possible_run_id, ranks_token, text_off_the_workers, Held, HeldRows, Index, Json, NoIndex, Pieces,
-    Query, ReadError, RowsQuery, RunsQuery, SeriesQuery, StoreReader, READ_API,
+    parse_rank, possible_run_id, ranks_token, text_off_the_workers, DocumentStream, Held, HeldRows, Index, Json,
+    NoIndex, Pieces, Query, ReadError, RowsQuery, RunsQuery, SeriesQuery, StoreReader, READ_API, STREAM_COST,
 };
 
 /// The `Host` names that pass with any port or none, compared without regard to case (Q23).
@@ -161,8 +164,9 @@ pub struct HttpConfig {
     /// `busy_after`, and is then `503 busy`. 4.
     pub max_reads: usize,
     /// The bytes the reads hold at once (the module's "Bounded memory"): each read but a summary takes
-    /// its estimate before it decodes, and a body above [`SMALL_BODY`] its size until the connection has
-    /// taken it. 64 MiB.
+    /// its estimate before it decodes (at most half of it from the shared lane, the rest from the
+    /// overdraft lane), and a body above [`SMALL_BODY`] its size until the connection has taken it.
+    /// 64 MiB.
     pub body_budget: usize,
     /// A connection that holds a share of the budget and whose client has taken nothing of its body for
     /// this long may be cut, one at a time, by a request that waits for the budget and cannot be served
@@ -419,8 +423,7 @@ impl Api {
         let mut permit = self.permit(until).await?;
         holding.took(false, true);
         let (need, mut prepared) = estimate().await?;
-        // An estimate past the whole budget takes the whole budget (so the read runs alone) and
-        // overdraws the rest at once: the shortfall is known, and no share is given until it is paid.
+        // An estimate past half the budget takes the rest from the overdraft lane (`Budget::split`).
         let mut grant = match self.budget.try_take(need) {
             Some(grant) => grant,
             None => {
@@ -443,12 +446,12 @@ impl Api {
                 grant
             }
         };
-        if need > grant.bytes() {
-            grant.overdraw(need - grant.bytes());
-        }
         let mut answer = build(prepared, &mut grant).await?;
         let size = answer.body.len();
-        if size > SMALL_BODY {
+        if answer.stream.is_some() {
+            // A body written as it is read holds its share until it ends.
+            answer.budget = Some(grant);
+        } else if size > SMALL_BODY {
             if size > grant.bytes() {
                 grant.overdraw(size - grant.bytes());
             } else {
@@ -465,11 +468,14 @@ impl Api {
 
 // --- the bodies' budget -------------------------------------------------------------------------
 
-/// The budget of bytes the reads hold (`HttpConfig::body_budget`): every read takes its estimate from
-/// it before it builds, and an answer holds its body's share until the connection has taken it. A share
-/// is waited for only by a request that holds nothing; one that finds it needs more than it took
-/// overdraws (`used` above `cap` for a while), and no new share is given until the overdraft is paid
-/// back. While a request waits it may cut one holder that has taken no byte for `reclaim_after`.
+/// The budget of bytes the reads hold (`HttpConfig::body_budget`), in two lanes. A read takes its
+/// estimate in one acquisition before it builds: at most half the budget from the shared lane (`used`,
+/// at most `cap`), and what is past that half from the overdraft lane (`over`), which holds at most
+/// `cap` more in all, or one read's excess alone when that is larger. So a read wider than the budget
+/// runs beside the others, never in their place: half the budget is always left to them. A read that
+/// finds it holds more than its estimate overdraws the overdraft lane without waiting. A share is waited
+/// for only by a request that holds nothing (`Holding`); while it waits it may cut one holder that has
+/// bytes given and not taken for `reclaim_after` (`Shared::stale_since`).
 struct Budget {
     cap: usize,
     reclaim_after: Duration,
@@ -482,17 +488,19 @@ struct Budget {
 #[derive(Default)]
 struct BudgetState {
     used: usize,
+    over: usize,
     next: u64,
-    /// The answers that hold a share, each with its connection.
-    holders: Vec<(u64, std::sync::Weak<Shared>)>,
+    /// The answers that hold a share, each with its connection and whether it holds overdraft.
+    holders: Vec<(u64, std::sync::Weak<Shared>, bool)>,
     /// The holder cut for a waiter whose share is not given back yet: no other is cut meanwhile.
     cutting: Option<u64>,
 }
 
-/// A share of the budget.
+/// A share of the budget: its part of the shared lane and of the overdraft lane.
 pub(crate) struct Grant {
     budget: Arc<Budget>,
-    bytes: usize,
+    within: usize,
+    over: usize,
     id: u64,
 }
 
@@ -515,38 +523,43 @@ impl Budget {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn clamp(&self, bytes: usize) -> usize {
-        bytes.clamp(1, self.cap)
+    /// An estimate's two parts: at most half the budget shared, the rest overdraft.
+    fn split(&self, bytes: usize) -> (usize, usize) {
+        let within = bytes.min((self.cap / 2).max(1));
+        (within, bytes - within)
     }
 
-    fn grant(self: &Arc<Self>, state: &mut BudgetState, bytes: usize) -> Grant {
-        state.used += bytes;
+    fn fits(&self, state: &BudgetState, within: usize, over: usize) -> bool {
+        state.used + within <= self.cap && (over == 0 || state.over == 0 || state.over + over <= self.cap)
+    }
+
+    fn grant(self: &Arc<Self>, state: &mut BudgetState, within: usize, over: usize) -> Grant {
+        state.used += within;
+        state.over += over;
         state.next += 1;
         Grant {
             budget: Arc::clone(self),
-            bytes,
+            within,
+            over,
             id: state.next,
         }
     }
 
-    /// `bytes` (at most the whole budget) if they are free now; nothing at all for none.
+    /// `bytes` in its two lanes if they are free now; nothing at all for none.
     fn try_take(self: &Arc<Self>, bytes: usize) -> Option<Grant> {
-        if bytes == 0 {
-            let mut state = self.lock();
-            return Some(self.grant(&mut state, 0));
-        }
-        let bytes = self.clamp(bytes);
+        let (within, over) = self.split(bytes);
         let mut state = self.lock();
-        (state.used + bytes <= self.cap).then(|| self.grant(&mut state, bytes))
+        self.fits(&state, within, over)
+            .then(|| self.grant(&mut state, within, over))
     }
 
-    /// `bytes` (at most the whole budget), waited for until `until` (then `503 busy`). While it waits, a
-    /// holder that has taken no byte for `reclaim_after` is cut, one at a time: the one whose last
-    /// progress is the oldest, and only while the share still cannot be had.
+    /// `bytes` in its two lanes, waited for until `until` (then `503 busy`, its `Retry-After` what the wait
+    /// stood for: the seconds a holder of the overdraft lane needs at the pace its client reads, when that
+    /// lane is what is not free, else the seconds waited). While shares come back the wait goes on, up to
+    /// four times `busy_after`. While it waits, a holder whose client has bytes given and not taken for
+    /// `reclaim_after` is cut, one at a time: the stalest, and only while the share still cannot be had.
     async fn take(self: &Arc<Self>, bytes: usize, until: Instant, waited: Duration) -> Result<Grant, ReadError> {
-        let bytes = self.clamp(bytes);
-        // While shares come back the wait goes on, up to four times `busy_after`: a read whose share is the
-        // whole budget waits for the reads before it to be written, not for an idle budget.
+        let (within, over) = self.split(bytes);
         let began = Instant::now();
         let hard = began + 4 * waited;
         let mut until = until;
@@ -555,15 +568,17 @@ impl Budget {
             let released = self.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            {
+            let retry = {
                 let mut state = self.lock();
-                if state.used + bytes <= self.cap {
-                    return Ok(self.grant(&mut state, bytes));
+                if self.fits(&state, within, over) {
+                    return Ok(self.grant(&mut state, within, over));
                 }
                 if state.cutting.is_none() {
                     self.cut_one(&mut state);
                 }
-            }
+                let shared_fits = state.used + within <= self.cap;
+                shared_fits.then(|| self.overdraft_wait(&state)).flatten()
+            };
             let now = Instant::now();
             let returned = self.released_bytes();
             if returned != given_back {
@@ -571,7 +586,9 @@ impl Budget {
                 until = until.max((now + waited).min(hard));
             }
             if now >= until {
-                return Err(ReadError::busy(now.saturating_duration_since(began).max(waited)));
+                let waited_for = now.saturating_duration_since(began).max(waited);
+                let seconds = retry.unwrap_or(waited_for).as_secs_f64().ceil().max(1.0) as u64;
+                return Err(ReadError::busy(waited_for).retry_in(seconds));
             }
             let wake = until.min(now + Duration::from_millis(250));
             tokio::select! {
@@ -581,57 +598,79 @@ impl Budget {
         }
     }
 
-    /// Cuts the holder that has made the least progress for the longest, when it has made none for
-    /// `reclaim_after`: its connection is closed abortively, and its share comes back when hyper drops
-    /// its answer.
+    /// How long the overdraft lane's holders need yet, at the pace their clients take their answers.
+    fn overdraft_wait(&self, state: &BudgetState) -> Option<Duration> {
+        state
+            .holders
+            .iter()
+            .filter(|(_, _, over)| *over)
+            .filter_map(|(_, connection, _)| connection.upgrade()?.time_to_finish())
+            .max()
+    }
+
+    /// Cuts the holder that has had bytes given and not taken for the longest, when it has for
+    /// `reclaim_after`: its connection is closed abortively, and its share comes back when hyper drops its
+    /// answer. A holder with nothing queued is never cut, however long its request waited before.
     fn cut_one(&self, state: &mut BudgetState) {
-        state.holders.retain(|(_, connection)| connection.strong_count() > 0);
+        state.holders.retain(|(_, connection, _)| connection.strong_count() > 0);
         let now = Instant::now();
         let stalest = state
             .holders
             .iter()
-            .filter_map(|(id, connection)| Some((*id, connection.upgrade()?)))
-            .map(|(id, connection)| (connection.progress_at(), id, connection))
-            .filter(|(progress, _, _)| now.saturating_duration_since(*progress) >= self.reclaim_after)
-            .min_by_key(|(progress, id, _)| (*progress, *id));
+            .filter_map(|(id, connection, _)| Some((*id, connection.upgrade()?)))
+            .filter_map(|(id, connection)| Some((connection.stale_since()?, id, connection)))
+            .filter(|(since, _, _)| now.saturating_duration_since(*since) >= self.reclaim_after)
+            .min_by_key(|(since, id, _)| (*since, *id));
         if let Some((_, id, connection)) = stalest {
             state.cutting = Some(id);
             connection.expire(true);
         }
     }
 
-    fn release(&self, bytes: usize) {
+    /// Gives back `within` and `over`.
+    fn release(&self, within: usize, over: usize) {
         let mut state = self.lock();
-        state.used = state.used.saturating_sub(bytes);
+        state.used = state.used.saturating_sub(within);
+        state.over = state.over.saturating_sub(over);
         drop(state);
         self.given_back
-            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add((within + over) as u64, std::sync::atomic::Ordering::Relaxed);
         self.released.notify_waiters();
     }
 }
 
 impl Grant {
     fn bytes(&self) -> usize {
-        self.bytes
+        self.within + self.over
     }
 
-    /// Takes `more` without waiting: the budget's `used` may go past its cap until this is given back.
+    /// Takes `more` in the overdraft lane without waiting: it may go past its cap until this is given
+    /// back, and no other overdraft is given meanwhile.
     pub(crate) fn overdraw(&mut self, more: usize) {
-        self.budget.lock().used += more;
-        self.bytes += more;
+        self.budget.lock().over += more;
+        self.over += more;
     }
 
-    /// Gives back what is past `to`.
+    /// Gives back what is past `to`, the overdraft first.
     fn shrink(&mut self, to: usize) {
-        if to < self.bytes {
-            self.budget.release(self.bytes - to);
-            self.bytes = to;
+        let past = self.bytes().saturating_sub(to);
+        let over = past.min(self.over);
+        let within = past - over;
+        if past > 0 {
+            self.budget.release(within, over);
+            self.over -= over;
+            self.within -= within;
         }
     }
 
-    /// The answer holding this share is on `connection`: a waiter may cut it (`Budget::cut_one`).
-    fn hold_on(&self, connection: &Arc<Shared>) {
-        self.budget.lock().holders.push((self.id, Arc::downgrade(connection)));
+    /// The answer holding this share is on `connection`, `length` bytes long (none for a stream): its
+    /// client's clock starts now, and a waiter may cut it (`Budget::cut_one`).
+    fn hold_on(&self, connection: &Arc<Shared>, length: Option<usize>) {
+        connection.answer_starts(length);
+        self.budget
+            .lock()
+            .holders
+            .push((self.id, Arc::downgrade(connection), self.over > 0));
     }
 }
 
@@ -640,15 +679,16 @@ impl Drop for Grant {
         // The share comes back and the cut is over under one lock: a waiter never sees the cut over
         // with the share not yet back, which would have it cut a second holder.
         let mut state = self.budget.lock();
-        state.holders.retain(|(id, _)| *id != self.id);
+        state.holders.retain(|(id, _, _)| *id != self.id);
         if state.cutting == Some(self.id) {
             state.cutting = None;
         }
-        state.used = state.used.saturating_sub(self.bytes);
+        state.used = state.used.saturating_sub(self.within);
+        state.over = state.over.saturating_sub(self.over);
         drop(state);
         self.budget
             .given_back
-            .fetch_add(self.bytes as u64, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(self.bytes() as u64, std::sync::atomic::Ordering::Relaxed);
         self.budget.released.notify_waiters();
     }
 }
@@ -770,17 +810,19 @@ const REFUSALS_AT_ONCE: usize = 32;
 /// How long a connection past the cap is given to send its request head before it is told `503 busy`.
 const REFUSAL_READ: Duration = Duration::from_millis(300);
 
-/// One connection past the cap being answered: whether what it sent can still be `/healthz`'s request,
-/// and its task.
+/// One connection past the cap being answered: what it has sent so far, when it came, and its task.
 struct Refusal {
     health: Arc<std::sync::atomic::AtomicU8>,
+    came: Instant,
     task: tokio::task::AbortHandle,
 }
 
-/// A refused connection's request so far: nothing sent yet, maybe `/healthz`'s, or another's.
+/// A refused connection's request so far: nothing sent yet, maybe `/healthz`'s, another's, or a whole
+/// `/healthz` head being answered (the only one never displaced).
 const SILENT: u8 = 0;
 const MAYBE_HEALTH: u8 = 1;
 const NOT_HEALTH: u8 = 2;
+const HEALTH: u8 = 3;
 
 /// The start of every request `refuse` answers as health.
 const HEALTH_REQUEST: &[u8] = b"GET /healthz";
@@ -854,7 +896,11 @@ async fn refuse(mut stream: TcpStream, api: Arc<Api>, health: Arc<std::sync::ato
     })
     .await;
     let line = seen.split(|byte| *byte == b'\n').next().unwrap_or_default();
-    let health = line.starts_with(b"GET /healthz ") || line.starts_with(b"GET /healthz?");
+    let health_asked = line.starts_with(b"GET /healthz ") || line.starts_with(b"GET /healthz?");
+    if health_asked {
+        health.store(HEALTH, std::sync::atomic::Ordering::Relaxed);
+    }
+    let health = health_asked;
     let answer = if health {
         match health_answer(&api).await {
             Ok(answer) => raw_answer(
@@ -888,11 +934,21 @@ impl Limited {
         let mut refusing = self.refusing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         refusing.retain(|refusal| !refusal.task.is_finished());
         if refusing.len() >= REFUSALS_AT_ONCE {
-            // The oldest that has sent nothing, or whose request is not health's, makes room: a health
-            // check is answered before a connection that is no health check.
-            let place = refusing
-                .iter()
-                .position(|refusal| refusal.health.load(std::sync::atomic::Ordering::Relaxed) != MAYBE_HEALTH);
+            // Room is made by the oldest whose request is not health's; else by the oldest that has sent
+            // nothing or whose head only begins as health's (not whole yet): a new connection, a health
+            // check among them, is the newest and is not the one displaced. A whole `/healthz` head being
+            // answered is never displaced, so a health check gets its place and keeps it.
+            let state = |refusal: &Refusal| refusal.health.load(std::sync::atomic::Ordering::Relaxed);
+            let oldest = |wanted: &dyn Fn(u8) -> bool| {
+                refusing
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, refusal)| wanted(state(refusal)))
+                    .min_by_key(|(_, refusal)| refusal.came)
+                    .map(|(at, _)| at)
+            };
+            let place = oldest(&|state| state == NOT_HEALTH)
+                .or_else(|| oldest(&|state| state == SILENT || state == MAYBE_HEALTH));
             match place {
                 Some(place) => refusing.remove(place).task.abort(),
                 None => return,
@@ -900,7 +956,11 @@ impl Limited {
         }
         let health = Arc::new(std::sync::atomic::AtomicU8::new(SILENT));
         let task = tokio::spawn(refuse(stream, Arc::clone(&self.api), Arc::clone(&health))).abort_handle();
-        refusing.push(Refusal { health, task });
+        refusing.push(Refusal {
+            health,
+            came: Instant::now(),
+            task,
+        });
     }
 }
 
@@ -973,6 +1033,14 @@ struct ConnState {
     progress_at: Instant,
     written: u64,
     acknowledged: u64,
+    /// The send queue when last looked at.
+    queued: usize,
+    /// The answer being written: its length when known, when it began, and the bytes acknowledged then
+    /// (the pace its client takes it, for an honest `Retry-After`).
+    answer_length: Option<u64>,
+    answer_at: Instant,
+    answer_acknowledged: u64,
+    write_waker: Option<std::task::Waker>,
     /// The client closed its side while a request was in progress: told to hyper once it is answered.
     eof_held: bool,
     /// A timer ran out, or the connection was cut: every read and write fails from now on.
@@ -1062,6 +1130,7 @@ impl Shared {
         }
         #[cfg(unix)]
         if let Some(queued) = send_queue(self.fd) {
+            state.queued = queued;
             // Progress is a whole `PROGRESS_BYTES` more acknowledged: a client that reads nothing still
             // has its kernel take a few bytes at a time (zero-window probes: 80 bytes in 5 s, measured on
             // this Mac on Nov 28, 2026), which is not reading.
@@ -1077,11 +1146,49 @@ impl Shared {
         }
     }
 
-    /// When the client last took bytes of this connection's answers, looked at now.
-    fn progress_at(&self) -> Instant {
+    /// Since when the client has had bytes given and not taken, looked at now: none when nothing is
+    /// queued on its socket and no write waits (it has taken all it was given), however long its request
+    /// waited before its answer began.
+    fn stale_since(&self) -> Option<Instant> {
         let mut state = self.lock();
         self.sample(&mut state);
-        state.progress_at
+        #[cfg(unix)]
+        let measured = send_queue(self.fd).is_some();
+        #[cfg(not(unix))]
+        let measured = false;
+        let queued = state.queued > 0 || state.write_waiting.is_some() || !measured;
+        queued.then_some(state.progress_at)
+    }
+
+    /// An answer holding a share begins: its client's clock starts now.
+    fn answer_starts(&self, length: Option<usize>) {
+        let mut state = self.lock();
+        self.sample(&mut state);
+        let now = Instant::now();
+        state.progress_at = now;
+        state.answer_at = now;
+        state.answer_length = length.map(|length| length as u64);
+        state.answer_acknowledged = state.written.saturating_sub(state.queued as u64);
+    }
+
+    /// How long the answer being written needs yet at the pace its client has taken it so far; none when
+    /// its length or its pace is not known.
+    fn time_to_finish(&self) -> Option<Duration> {
+        let mut state = self.lock();
+        self.sample(&mut state);
+        let length = state.answer_length?;
+        let taken = state
+            .written
+            .saturating_sub(state.queued as u64)
+            .saturating_sub(state.answer_acknowledged);
+        let elapsed = state.answer_at.elapsed().as_secs_f64();
+        if taken == 0 || elapsed <= 0.0 {
+            return None;
+        }
+        let pace = taken as f64 / elapsed;
+        Some(Duration::from_secs_f64(
+            (length.saturating_sub(taken) as f64 / pace).min(3600.0),
+        ))
     }
 
     /// When the connection is closed if nothing changes: the idle timeout from its last answer, the header
@@ -1178,10 +1285,12 @@ impl Shared {
                 libc::shutdown(self.fd, libc::SHUT_RDWR);
             }
         }
-        let waker = state.read_waker.take();
+        // Both wakers: hyper may be waiting to write (a client that takes nothing), not to read, and is to
+        // find the connection gone at once rather than when the socket next takes a byte.
+        let wakers = [state.read_waker.take(), state.write_waker.take()];
         drop(state);
         self.changed.notify_one();
-        if let Some(waker) = waker {
+        for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
     }
@@ -1264,6 +1373,11 @@ impl TimedIo {
                 progress_at: now,
                 written: 0,
                 acknowledged: 0,
+                queued: 0,
+                answer_length: None,
+                answer_at: now,
+                answer_acknowledged: 0,
+                write_waker: None,
                 eof_held: false,
                 expired: false,
                 closed: false,
@@ -1346,8 +1460,11 @@ impl AsyncRead for TimedIo {
 }
 
 impl TimedIo {
-    fn wrote<T>(&self, result: &Poll<std::io::Result<T>>, written: usize) {
+    fn wrote<T>(&self, result: &Poll<std::io::Result<T>>, written: usize, cx: &Context<'_>) {
         let mut state = self.shared.lock();
+        if result.is_pending() {
+            state.write_waker = Some(cx.waker().clone());
+        }
         let before = state.write_waiting;
         match result {
             Poll::Ready(Ok(_)) if written > 0 => {
@@ -1389,7 +1506,7 @@ impl AsyncWrite for TimedIo {
             Poll::Ready(Ok(written)) => written,
             _ => 0,
         };
-        self.wrote(&result, written);
+        self.wrote(&result, written, cx);
         result
     }
 
@@ -1398,7 +1515,7 @@ impl AsyncWrite for TimedIo {
             return Poll::Ready(Err(error));
         }
         let result = Pin::new(&mut self.stream).poll_flush(cx);
-        self.wrote(&result, 0);
+        self.wrote(&result, 0, cx);
         if let Poll::Ready(Ok(())) = result {
             self.shared.flushed();
         }
@@ -1422,7 +1539,7 @@ impl AsyncWrite for TimedIo {
             Poll::Ready(Ok(written)) => written,
             _ => 0,
         };
-        self.wrote(&result, written);
+        self.wrote(&result, written, cx);
         result
     }
 
@@ -1471,6 +1588,9 @@ struct Answer {
     status: u16,
     content_type: &'static str,
     body: Pieces,
+    /// A body written as it is read from the store (a status, a report): sent in chunks, with no
+    /// `Content-Length`, its share of the budget a few pieces.
+    stream: Option<(DocumentStream, u64)>,
     budget: Option<Grant>,
 }
 
@@ -1480,11 +1600,36 @@ impl Answer {
             status: 200,
             content_type: "application/json",
             body: body.into(),
+            stream: None,
             budget: None,
         }
     }
 
+    fn streamed(stream: (DocumentStream, u64)) -> Self {
+        Self {
+            stream: Some(stream),
+            ..Self::json(String::new())
+        }
+    }
+
     fn response(self, request: Option<InFlight>) -> Response {
+        if let Some((stream, length)) = self.stream {
+            if let (Some(grant), Some(request)) = (&self.budget, &request) {
+                grant.hold_on(&request.0, Some(length as usize));
+            }
+            let body = Body::from_stream(HeldStream {
+                stream,
+                _budget: self.budget,
+                _request: request,
+            });
+            // The length is the compact text's, counted by the first read of the same version.
+            return Response::builder()
+                .status(self.status)
+                .header(header::CONTENT_TYPE, self.content_type)
+                .header(header::CONTENT_LENGTH, length)
+                .body(body)
+                .unwrap_or_else(|_| Response::new(Body::empty()));
+        }
         let length = self.body.len();
         let mut chunks = VecDeque::new();
         for piece in self.body.into_strings() {
@@ -1494,7 +1639,7 @@ impl Answer {
             }
         }
         if let (Some(grant), Some(request)) = (&self.budget, &request) {
-            grant.hold_on(&request.0);
+            grant.hold_on(&request.0, Some(length));
         }
         let body = Body::from_stream(HeldBody {
             chunks,
@@ -1507,6 +1652,22 @@ impl Answer {
             .header(header::CONTENT_LENGTH, length)
             .body(body)
             .unwrap_or_else(|_| Response::new(Body::empty()))
+    }
+}
+
+/// A body written as it is read, holding its share and its request's place until it ends; a failure
+/// of the store midway ends the body short, and hyper closes the connection.
+struct HeldStream {
+    stream: DocumentStream,
+    _budget: Option<Grant>,
+    _request: Option<InFlight>,
+}
+
+impl futures::Stream for HeldStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.stream.poll_recv(cx)
     }
 }
 
@@ -1540,6 +1701,7 @@ fn error_response(error: &ReadError, request: Option<InFlight>) -> Response {
         status: error.status,
         content_type: "application/json",
         body: error.body().into(),
+        stream: None,
         budget: None,
     }
     .response(request);
@@ -1630,6 +1792,7 @@ async fn health_answer(api: &Api) -> Result<Answer, ReadError> {
             status: 200,
             content_type: "text/plain; charset=utf-8",
             body: Pieces::from("ok".to_string()),
+            stream: None,
             budget: None,
         }),
         Ok(Err(cause)) => {
@@ -1769,17 +1932,17 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
         }
         ["status"] => {
             query.only(&[])?;
-            // The status is written back as it is stored, compact: its cost is its size twice (the text
-            // read and the text written), known from the run folder's listing before it is read.
+            // The status is written as it is stored, compact, as it is read (`read::DocumentStream`): its
+            // cost is a few pieces, whatever its size.
             api.read(
                 || async move {
-                    let size = reader
+                    reader
                         .status_size(run_id)
                         .await?
                         .ok_or_else(|| ReadError::run_not_found(run_id))?;
-                    Ok((document_cost(api, "watchdog.json", size)?, ()))
+                    Ok((STREAM_COST, ()))
                 },
-                |(), _| async move { Ok(Answer::json(reader.status_text(run_id).await?)) },
+                |(), _| async move { Ok(Answer::streamed(reader.status_stream(run_id).await?)) },
             )
             .await
         }
@@ -1796,15 +1959,11 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
         ["ranks", rank, "report"] => {
             let rank = parse_rank(rank)?;
             query.only(&[])?;
+            // A report is written from the store as it is stored, compact, as it is read, on either path
+            // (the catalog's copy is the same document rewritten): its cost is a few pieces.
             api.read(
-                || async move {
-                    let size = reader.report_size(run_id, rank).await?;
-                    Ok((document_cost(api, "incidents.json", size.unwrap_or(0))?, ()))
-                },
+                || async move { Ok((STREAM_COST, ())) },
                 |(), _| async move {
-                    if let Some(body) = api.index.report(run_id, rank).await? {
-                        return Ok(Answer::json(body));
-                    }
                     if reader.run_folders(run_id).await?.is_none() {
                         return Err(ReadError::run_not_found(run_id));
                     }
@@ -1812,9 +1971,9 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
                         return Err(ReadError::rank_not_found(run_id, rank));
                     }
                     reader
-                        .report_text(run_id, rank)
+                        .report_stream(run_id, rank)
                         .await?
-                        .map(Answer::json)
+                        .map(Answer::streamed)
                         .ok_or_else(|| {
                             ReadError::not_found(format!("rank {rank} of run {run_id:?} has no incidents.json yet"))
                         })
@@ -1876,28 +2035,6 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
         )),
     }
 }
-
-/// What reading a document whole costs (its text read and its text written: twice its size and the
-/// floor), or its refusal when that is more than the whole budget: nothing is read then, and the error
-/// says the size (`store_unavailable`, the code of what the store holds that the read API cannot read).
-fn document_cost(api: &Api, name: &str, size: u64) -> Result<usize, ReadError> {
-    let cost = (size as usize)
-        .saturating_mul(DOCUMENT_COST_FACTOR)
-        .saturating_add(RESERVE_FLOOR);
-    if cost > api.budget.cap {
-        return Err(ReadError::too_large(
-            name,
-            size,
-            (api.budget.cap - RESERVE_FLOOR) / DOCUMENT_COST_FACTOR,
-        ));
-    }
-    Ok(cost)
-}
-
-/// A whole document costs its size this many times: the text read (a stream's buffer, or the catalog's
-/// copy) and the text written. Measured on Nov 28, 2026 with a 42 MB report on this Mac: the process held
-/// 2.0 to 2.1 times the document's size during a read, its baseline aside.
-pub const DOCUMENT_COST_FACTOR: usize = 2;
 
 #[cfg(test)]
 mod tests {

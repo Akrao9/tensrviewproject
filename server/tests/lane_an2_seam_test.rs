@@ -976,6 +976,24 @@ async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500(
         "runs/shape/watchdog.json",
         r#"{"written_at_ms": 8, "summary": "active", "ranks": [{"rank": 0}]}"#,
     );
+    // Round seven, finding 8: integers written as floats read as none on both paths, and a run whose status the
+    // store refuses is left out of the listing on both.
+    write(
+        "runs/floaty/watchdog.json",
+        r#"{"written_at_ms": 1E5, "summary": "active", "ranks": [{"rank": 0, "last_step": 9.0}]}"#,
+    );
+    write(
+        "runs/denied/watchdog.json",
+        r#"{"written_at_ms": 9, "summary": "active", "ranks": []}"#,
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            store_dir.join("runs/denied/watchdog.json"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+    }
     write("runs/shape/rank=0/incidents.json", "[]");
     // A part and a run folder that are links to run-a's.
     let source = std::fs::read_dir(store_dir.join("runs/run-a/rank=0/attempt=1"))
@@ -1009,7 +1027,7 @@ async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500(
             .await;
     let plain = listen(Api::new(config(), local.clone(), "".into())).await;
     let mut paths = vec!["/v1/runs".to_string()];
-    for run in ["broken", "linkpart", "linked", "skipped", "shape"] {
+    for run in ["broken", "linkpart", "linked", "skipped", "shape", "floaty"] {
         for rest in [
             "",
             "/status",

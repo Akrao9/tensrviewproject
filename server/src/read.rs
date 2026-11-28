@@ -21,7 +21,7 @@
 //! back sorted (`catalog/writer.rs`, `text`); the same document read from the store keeps its own order.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -42,7 +42,7 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::catalog::read::{
-    FirstIncident, RankIncident, RankSummary, RanksPage, ReportSummary, RunDetail, RunSummary, RunsCursor, StoredReport,
+    FirstIncident, RankIncident, RankSummary, RanksPage, ReportSummary, RunDetail, RunSummary, RunsCursor,
 };
 use crate::catalog::{CatalogReader, CatalogState};
 use crate::storage::{
@@ -267,51 +267,6 @@ impl Pieces {
             self.done.push(std::mem::take(&mut self.current));
         }
         self.done
-    }
-
-    /// The text from byte `start` to the end, copied.
-    fn tail(&self, start: usize) -> String {
-        let mut out = String::new();
-        let mut at = 0usize;
-        for piece in self.done.iter().chain(std::iter::once(&self.current)) {
-            let end = at + piece.len();
-            if end > start {
-                out.push_str(&piece[start.saturating_sub(at)..]);
-            }
-            at = end;
-        }
-        out
-    }
-
-    /// Cuts the text back to `at` bytes.
-    fn truncate(&mut self, at: usize) {
-        let mut strings = std::mem::take(self).into_strings();
-        let mut kept = 0usize;
-        let mut whole = Vec::new();
-        for mut piece in strings.drain(..) {
-            if kept + piece.len() <= at {
-                kept += piece.len();
-                whole.push(piece);
-            } else {
-                piece.truncate(at - kept);
-                kept = at;
-                if !piece.is_empty() {
-                    whole.push(piece);
-                }
-                break;
-            }
-        }
-        self.len = kept;
-        self.current = whole.pop().unwrap_or_default();
-        self.done = whole;
-    }
-
-    /// Writes `with` in place of the bytes in `range`.
-    fn replace_range(&mut self, range: std::ops::Range<usize>, with: &str) {
-        let tail = self.tail(range.end);
-        self.truncate(range.start);
-        Out::push_str(self, with);
-        Out::push_str(self, &tail);
     }
 }
 
@@ -556,6 +511,10 @@ pub const KEEP_BYTES: usize = 16 * 1024 * 1024;
 /// A point held in memory (its step, its value and their place in a vector), taken as this many bytes.
 pub const POINT_BYTES: usize = 64;
 
+/// A point of a scalars object whose steps go back, held to be sorted: its step, its number and its
+/// place (a value that is not a number is held beside, in a map).
+pub const SORTED_POINT_BYTES: usize = 20;
+
 /// How many bytes of JSON a byte of a column's uncompressed Parquet becomes: a string or bytes column
 /// about its own size (its quotes, few escapes), a number about three times (an 8-byte double is up to
 /// 24 characters). Nested columns are counted by their leaves.
@@ -588,6 +547,294 @@ impl SeriesPrepared {
     pub fn cost(&self) -> usize {
         self.cost
     }
+}
+
+// --- documents written as they are read ------------------------------------------------------------
+
+/// A document's bytes as they are read from the store, compact, a piece at a time.
+pub type DocumentStream = tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>;
+
+/// What a document written as it is read holds of the budget: the pieces in the channel, the one being
+/// read and the one being written, and the floor.
+pub const STREAM_COST: usize = 4 * STREAM_PIECE + RESERVE_FLOOR_BYTES;
+
+/// A stored JSON document written compact as it is read: the white space between its tokens left out,
+/// every other byte as stored (a number, a string's escapes, a key named twice), so its text is the
+/// document's own. With `behind`, its top-level `behind` is written `true` at its place, or last.
+struct Compactor {
+    behind: bool,
+    in_string: bool,
+    escape: bool,
+    depth: usize,
+    /// At the top level: a key is next, or being read (its bytes); the last key read; members so far.
+    expect_key: bool,
+    key: Option<Vec<u8>>,
+    last_key: Vec<u8>,
+    members: usize,
+    wrote_behind: bool,
+    /// The top-level value being passed over (a stored `behind` written `true`), and its nesting.
+    skipping: bool,
+    skip_depth: usize,
+}
+
+impl Compactor {
+    fn new(behind: bool) -> Self {
+        Self {
+            behind,
+            in_string: false,
+            escape: false,
+            depth: 0,
+            expect_key: false,
+            key: None,
+            last_key: Vec::new(),
+            members: 0,
+            wrote_behind: false,
+            skipping: false,
+            skip_depth: 0,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        for &byte in bytes {
+            if self.skipping && !self.skip(byte) {
+                continue;
+            }
+            if self.in_string {
+                out.push(byte);
+                if self.escape {
+                    self.escape = false;
+                } else if byte == b'\\' {
+                    self.escape = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                    if let Some(key) = self.key.take() {
+                        self.last_key = key;
+                        self.members += 1;
+                    }
+                    continue;
+                }
+                if let Some(key) = self.key.as_mut() {
+                    key.push(byte);
+                }
+                continue;
+            }
+            match byte {
+                b' ' | b'\t' | b'\n' | b'\r' => {}
+                b'"' => {
+                    self.in_string = true;
+                    if self.depth == 1 && self.expect_key {
+                        self.key = Some(Vec::new());
+                        self.expect_key = false;
+                    }
+                    out.push(byte);
+                }
+                b'{' | b'[' => {
+                    self.depth += 1;
+                    if self.depth == 1 && byte == b'{' {
+                        self.expect_key = true;
+                    }
+                    out.push(byte);
+                }
+                b'}' | b']' => {
+                    if self.depth == 1 && byte == b'}' && self.behind && !self.wrote_behind {
+                        out.extend_from_slice(if self.members > 0 {
+                            b",\"behind\":true".as_slice()
+                        } else {
+                            b"\"behind\":true".as_slice()
+                        });
+                        self.wrote_behind = true;
+                    }
+                    self.depth = self.depth.saturating_sub(1);
+                    out.push(byte);
+                }
+                b':' => {
+                    out.push(byte);
+                    if self.depth == 1 && self.behind && self.last_key == b"behind" {
+                        out.extend_from_slice(b"true");
+                        self.wrote_behind = true;
+                        self.skipping = true;
+                        self.skip_depth = 0;
+                    }
+                    self.last_key.clear();
+                }
+                b',' => {
+                    out.push(byte);
+                    if self.depth == 1 {
+                        self.expect_key = true;
+                    }
+                }
+                _ => out.push(byte),
+            }
+        }
+    }
+
+    /// One byte of the value passed over; true when it ends the value (a `,` or the `}` at the top
+    /// level), and the byte is then written as any other.
+    fn skip(&mut self, byte: u8) -> bool {
+        if self.in_string {
+            if self.escape {
+                self.escape = false;
+            } else if byte == b'\\' {
+                self.escape = true;
+            } else if byte == b'"' {
+                self.in_string = false;
+            }
+            return false;
+        }
+        match byte {
+            b'"' => self.in_string = true,
+            b'{' | b'[' => self.skip_depth += 1,
+            b'}' | b']' if self.skip_depth > 0 => self.skip_depth -= 1,
+            b'}' | b',' if self.skip_depth == 0 => {
+                self.skipping = false;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Where a document checked by `check_document` is read again to be written: the same open file (a file
+/// put again since is a new one, so this is the version checked), or the version the store named.
+enum Checked {
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::fs::File, std::ops::Range<u64>),
+    Version(Option<String>),
+}
+
+/// A document checked before it is written: what its first read found (`keys` of its top level, null for
+/// one that is not an object), the length of its compact text without and with `behind`, and where it is
+/// read again.
+struct CheckedDocument {
+    top: Json,
+    plain_length: u64,
+    behind_length: u64,
+    from: Checked,
+}
+
+/// A reader that counts, as it reads, the compact text of what it reads, without and with `behind`.
+struct Counting<R> {
+    inner: R,
+    plain: Compactor,
+    behind: Compactor,
+    plain_length: u64,
+    behind_length: u64,
+    scratch: Vec<u8>,
+}
+
+impl<R: std::io::Read> std::io::Read for Counting<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(out)?;
+        self.scratch.clear();
+        self.plain.feed(&out[..n], &mut self.scratch);
+        self.plain_length += self.scratch.len() as u64;
+        self.scratch.clear();
+        self.behind.feed(&out[..n], &mut self.scratch);
+        self.behind_length += self.scratch.len() as u64;
+        Ok(n)
+    }
+}
+
+/// What a document stream reads and writes at a time.
+const STREAM_PIECE: usize = 256 * 1024;
+
+/// Writes the document at `location` as it is read, compact (`Compactor`), into a channel of a few
+/// pieces: a file is read a piece at a time on the blocking pool, another store's bytes as they come. A
+/// failure of the store midway is sent as an error, which ends the body short.
+fn stream_document(store: Arc<dyn ObjectStore>, location: Path, behind: bool, from: Checked) -> DocumentStream {
+    let (sender, receiver) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move {
+        let failed = |error: &dyn fmt::Display| std::io::Error::other(format!("{location}: {error}"));
+        let mut compactor = Compactor::new(behind);
+        let (payload, range) = match from {
+            #[cfg(not(target_arch = "wasm32"))]
+            Checked::File(file, range) => (
+                object_store::GetResultPayload::File(file, std::path::PathBuf::new()),
+                range,
+            ),
+            Checked::Version(e_tag) => {
+                // The version that was checked, or a failure: a body never mixes two versions.
+                let options = object_store::GetOptions {
+                    if_match: e_tag,
+                    ..Default::default()
+                };
+                match store.get_opts(&location, options).await {
+                    Ok(got) => {
+                        let range = got.range.clone();
+                        (got.payload, range)
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(failed(&error))).await;
+                        return;
+                    }
+                }
+            }
+        };
+        match payload {
+            #[cfg(not(target_arch = "wasm32"))]
+            object_store::GetResultPayload::File(file, _) => {
+                let mut held = Some((file, compactor));
+                let mut at = range.start;
+                while at < range.end {
+                    let Some((mut file, mut compactor)) = held.take() else {
+                        return;
+                    };
+                    let end = range.end;
+                    let read = tokio::task::spawn_blocking(move || {
+                        use std::io::{Read, Seek};
+                        file.seek(std::io::SeekFrom::Start(at))?;
+                        let mut buf = vec![0u8; STREAM_PIECE.min((end - at) as usize)];
+                        let n = file.read(&mut buf)?;
+                        buf.truncate(n);
+                        let mut out = Vec::with_capacity(n);
+                        compactor.feed(&buf, &mut out);
+                        Ok::<_, std::io::Error>((file, compactor, n, out))
+                    })
+                    .await;
+                    match read {
+                        Ok(Ok((file, compactor, n, out))) if n > 0 => {
+                            at += n as u64;
+                            if !out.is_empty() && sender.send(Ok(Bytes::from(out))).await.is_err() {
+                                return;
+                            }
+                            held = Some((file, compactor));
+                        }
+                        Ok(Ok(_)) => {
+                            let _ = sender.send(Err(failed(&"it ended before its size"))).await;
+                            return;
+                        }
+                        Ok(Err(error)) => {
+                            let _ = sender.send(Err(failed(&error))).await;
+                            return;
+                        }
+                        Err(error) => {
+                            let _ = sender.send(Err(failed(&error))).await;
+                            return;
+                        }
+                    }
+                }
+            }
+            object_store::GetResultPayload::Stream(mut stream) => {
+                while let Some(piece) = stream.next().await {
+                    match piece {
+                        Ok(piece) => {
+                            let mut out = Vec::with_capacity(piece.len());
+                            compactor.feed(&piece, &mut out);
+                            if !out.is_empty() && sender.send(Ok(Bytes::from(out))).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = sender.send(Err(failed(&error))).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    receiver
 }
 
 // --- documents read as streams --------------------------------------------------------------------
@@ -816,190 +1063,6 @@ impl<'de> Visitor<'de> for FirstOfEachKind {
     }
 }
 
-/// Whether a report is behind, from its own `attempt` and `last_step`.
-type Behind<'a> = &'a dyn Fn(Option<i64>, Option<i64>) -> bool;
-
-/// A stored document written compact as `Json::parse(..).text()` writes it, without a tree of it: each
-/// value written as it is read, an object rebuilt only when it names a key twice (its last value at its
-/// first place). With `behind`, the document must be an object, and `"behind": true` is written at the
-/// place of a stored `behind` or last when `behind` says so of its top-level `attempt` and `last_step`.
-fn transcode(reader: impl std::io::Read, behind: Option<Behind<'_>>) -> Result<Pieces, serde_json::Error> {
-    let mut out = Pieces::new();
-    let mut top = Top::default();
-    let mut deserializer = serde_json::Deserializer::from_reader(reader);
-    DeserializeSeed::deserialize(
-        Transcode {
-            out: &mut out,
-            top: Some(&mut top),
-        },
-        &mut deserializer,
-    )?;
-    deserializer.end()?;
-    if let Some(behind) = behind {
-        if !top.object {
-            return Err(serde::de::Error::custom("a report that is not a JSON object"));
-        }
-        if behind(top.attempt, top.last_step) {
-            match top.behind {
-                Some(range) => out.replace_range(range, "true"),
-                None => {
-                    let at = out.len() - 1;
-                    let with = if out.len() > 2 {
-                        ",\"behind\":true}"
-                    } else {
-                        "\"behind\":true}"
-                    };
-                    out.replace_range(at..at + 1, with);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// What the top-level object holds that `behind` reads, and where a stored `behind` value was written.
-#[derive(Default)]
-struct Top {
-    object: bool,
-    attempt: Option<i64>,
-    last_step: Option<i64>,
-    behind: Option<std::ops::Range<usize>>,
-}
-
-struct Transcode<'a> {
-    out: &'a mut Pieces,
-    top: Option<&'a mut Top>,
-}
-
-impl<'de> DeserializeSeed<'de> for Transcode<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Transcode<'_> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("any JSON value")
-    }
-    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
-        Json::Bool(value).write(self.out);
-        Ok(())
-    }
-    fn visit_i64<E>(self, value: i64) -> Result<(), E> {
-        Json::Int(value).write(self.out);
-        Ok(())
-    }
-    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
-        i64::try_from(value)
-            .map_or(Json::UInt(value), Json::Int)
-            .write(self.out);
-        Ok(())
-    }
-    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
-        Json::Float(value).write(self.out);
-        Ok(())
-    }
-    fn visit_str<E>(self, value: &str) -> Result<(), E> {
-        write_str(self.out, value);
-        Ok(())
-    }
-    fn visit_unit<E>(self) -> Result<(), E> {
-        Out::push_str(self.out, "null");
-        Ok(())
-    }
-    fn visit_none<E>(self) -> Result<(), E> {
-        Out::push_str(self.out, "null");
-        Ok(())
-    }
-    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(self)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let out = self.out;
-        Out::push(out, '[');
-        let mut first = true;
-        loop {
-            let mark = out.len();
-            if !first {
-                Out::push(out, ',');
-            }
-            if seq.next_element_seed(Transcode { out, top: None })?.is_none() {
-                out.truncate(mark);
-                break;
-            }
-            first = false;
-        }
-        Out::push(out, ']');
-        Ok(())
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let out = self.out;
-        let mut top = self.top;
-        let start = out.len();
-        Out::push(out, '{');
-        let mut keys: HashSet<String> = HashSet::new();
-        let mut twice = false;
-        while let Some(key) = map.next_key::<String>()? {
-            if out.len() > start + 1 {
-                Out::push(out, ',');
-            }
-            write_str(out, &key);
-            Out::push(out, ':');
-            let value_at = out.len();
-            map.next_value_seed(Transcode { out, top: None })?;
-            if let Some(top) = top.as_deref_mut() {
-                match key.as_str() {
-                    "behind" => top.behind = Some(value_at..out.len()),
-                    "attempt" => top.attempt = Json::parse(out.tail(value_at).as_bytes()).and_then(|v| v.as_i64()),
-                    "last_step" => top.last_step = Json::parse(out.tail(value_at).as_bytes()).and_then(|v| v.as_i64()),
-                    _ => {}
-                }
-            }
-            twice |= !keys.insert(key);
-        }
-        Out::push(out, '}');
-        if twice {
-            // Rebuilt by `Json`'s own rule, which keeps each key's last value at its first place.
-            let Some(Json::Obj(members)) = Json::parse(out.tail(start).as_bytes()) else {
-                return Err(serde::de::Error::custom("an object that does not read back"));
-            };
-            out.truncate(start);
-            Out::push(out, '{');
-            if let Some(top) = top.as_deref_mut() {
-                *top = Top::default();
-            }
-            for (at, (key, value)) in members.iter().enumerate() {
-                if at > 0 {
-                    Out::push(out, ',');
-                }
-                write_str(out, key);
-                Out::push(out, ':');
-                let value_at = out.len();
-                value.write(out);
-                if let Some(top) = top.as_deref_mut() {
-                    match key.as_str() {
-                        "behind" => top.behind = Some(value_at..out.len()),
-                        "attempt" => top.attempt = value.as_i64(),
-                        "last_step" => top.last_step = value.as_i64(),
-                        _ => {}
-                    }
-                }
-            }
-            Out::push(out, '}');
-        }
-        if let Some(top) = top {
-            top.object = true;
-        }
-        Ok(())
-    }
-}
-
 // --- errors -------------------------------------------------------------------------------------
 
 /// An error of section 2.5: its HTTP status, its code and a sentence for the client. `cause`, when there
@@ -1125,6 +1188,12 @@ impl ReadError {
         );
         error.retry_after = Some(1);
         error
+    }
+
+    /// `Retry-After` in `seconds`: what the wait it stands for needs (`http::Budget::take`).
+    pub fn retry_in(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds.max(1));
+        self
     }
 
     /// The error's JSON body.
@@ -1395,11 +1464,6 @@ pub trait Index: Send + Sync {
         async { Ok(None) }.boxed()
     }
 
-    /// `GET /v1/runs/{run_id}/ranks/{rank}/report`: its body.
-    fn report<'a>(&'a self, _run_id: &'a str, _rank: i32) -> BoxFuture<'a, Result<Option<Pieces>, ReadError>> {
-        async { Ok(None) }.boxed()
-    }
-
     /// `GET /v1/runs/{run_id}/incidents`: its body.
     fn incidents<'a>(&'a self, _run_id: &'a str) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async { Ok(None) }.boxed()
@@ -1567,18 +1631,6 @@ fn ranks_json(run_id: &str, page: &RanksPage) -> Json {
     body
 }
 
-/// `GET .../report`: `incidents.json` as stored, "with `behind` when" it is behind (section 2.2): its
-/// `last_step` below the highest stored step of its attempt's parts (the catalog's `stored_last_step`).
-/// Then `behind: true` is written, at the place of a stored `behind` or last; a report that is not behind
-/// is the document as stored. Written by `transcode` from the catalog's text, with no tree of it.
-pub fn report_text(report: &StoredReport, location: &Path) -> Result<Pieces, ReadError> {
-    let behind = report
-        .stored_last_step
-        .is_some_and(|stored| report.last_step.is_none_or(|last| last < stored));
-    let decide = move |_: Option<i64>, _: Option<i64>| behind;
-    transcode(report.document_json.as_bytes(), Some(&decide)).map_err(|error| ReadError::unreadable(location, error))
-}
-
 /// `GET .../incidents`: each rank's incidents, one a kind (the first of the report's entries for it), by
 /// rank, then step (none last), then kind; each with its rank.
 pub fn incidents_json(run_id: &str, incidents: &[RankIncident]) -> Json {
@@ -1714,7 +1766,7 @@ fn status_ranks(status: Option<&Json>) -> BTreeMap<i32, &Json> {
         .and_then(Json::as_array)
         .unwrap_or(&[])
         .iter()
-        .filter_map(|entry| Some((i32::try_from(entry.get("rank")?.as_i64()?).ok()?, entry)))
+        .filter_map(|entry| Some((i32::try_from(strict_integer(entry.get("rank")?)?).ok()?, entry)))
         .collect()
 }
 
@@ -1722,8 +1774,18 @@ fn string_of(document: Option<&Json>, key: &str) -> Option<String> {
     document?.get(key)?.as_str().map(str::to_string)
 }
 
+/// An integer the document holds as an integer: a number written with a fraction or an exponent (`9.0`,
+/// `1E5`) is none, as the catalog reads it (`serde_json`'s `as_i64`).
 fn integer_of(document: Option<&Json>, key: &str) -> Option<i64> {
-    document?.get(key)?.as_i64()
+    strict_integer(document?.get(key)?)
+}
+
+fn strict_integer(value: &Json) -> Option<i64> {
+    match value {
+        Json::Int(value) => Some(*value),
+        Json::UInt(value) => i64::try_from(*value).ok(),
+        _ => None,
+    }
 }
 
 /// The catalog's `as_text`: a string as it is, anything else but null as JSON text.
@@ -1838,6 +1900,30 @@ fn run_summary(
             entry_json: first.entry_json,
         }),
         kind_checks,
+    }
+}
+
+/// A run as a listing reads it: its ID, its status and its manifest's digests.
+type ListedRun = (String, Option<Json>, Option<Json>);
+
+/// The runs a listing read, those the store refused to give left out (each cause logged), as the catalog
+/// leaves out a run its build could not read; the store's error when it refused every one.
+fn left_out_if_refused<T>(read: Vec<Result<T, ReadError>>) -> Result<Vec<T>, ReadError> {
+    let mut kept = Vec::with_capacity(read.len());
+    let mut first: Option<ReadError> = None;
+    for one in read {
+        match one {
+            Ok(one) => kept.push(one),
+            Err(error) if error.code == "store_unavailable" => {
+                eprintln!("tensorquill-server: the read API leaves a run out of a listing: {error}");
+                first.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    match first {
+        Some(error) if kept.is_empty() => Err(error),
+        _ => Ok(kept),
     }
 }
 
@@ -2229,33 +2315,123 @@ impl StoreReader {
         ))
     }
 
-    /// `GET /v1/runs/{run_id}/status`: `watchdog.json` as stored, written compact (a key named twice
-    /// once), by a stream on the blocking pool: the text read and the text written are all it holds.
-    pub async fn status_text(&self, run_id: &str) -> Result<Pieces, ReadError> {
-        self.read_document(&self.run_dir(run_id).join("watchdog.json"), |reader| {
-            transcode(reader, None)
-        })
-        .await?
-        .ok_or_else(|| ReadError::not_found(format!("run {run_id:?} has no watchdog.json yet")))?
+    /// `GET /v1/runs/{run_id}/status`: `watchdog.json` as stored, written compact as it is read
+    /// (`stream_document`), after a first read checks it is JSON (`Skip`, which reads it as the catalog
+    /// does): one that is not is unreadable (`ReadError::unreadable`), one that is not there not found.
+    pub async fn status_stream(&self, run_id: &str) -> Result<(DocumentStream, u64), ReadError> {
+        let location = self.run_dir(run_id).join("watchdog.json");
+        let checked = self
+            .check_document(&location, &[])
+            .await?
+            .ok_or_else(|| ReadError::not_found(format!("run {run_id:?} has no watchdog.json yet")))?;
+        let length = checked.plain_length;
+        Ok((
+            stream_document(Arc::clone(&self.store), location, false, checked.from),
+            length,
+        ))
     }
 
-    /// The size of a rank's `incidents.json` (one request for its metadata), none when there is none.
-    pub async fn report_size(&self, run_id: &str, rank: i32) -> Result<Option<u64>, ReadError> {
-        if !possible_run_id(run_id) {
+    /// A document's first read: checked as JSON as the catalog reads it (`Digest` of `keys`, which
+    /// passes over the rest with `Skip`), the length of its compact text counted, and kept to be read
+    /// again as the same version. None when there is none; an unreadable one is an error.
+    async fn check_document(
+        &self,
+        location: &Path,
+        keys: &'static [&'static str],
+    ) -> Result<Option<CheckedDocument>, ReadError> {
+        let got = match self.store.get(location).await {
+            Err(error) if under_a_file(&error) => return Ok(None),
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(ReadError::store(format!("{location}: {error}"))),
+            Ok(got) => got,
+        };
+        let handle = tokio::runtime::Handle::current();
+        let location = location.clone();
+        let e_tag = got.meta.e_tag.clone();
+        let range = got.range.clone();
+        blocking(move || {
+            let parse = |reader: &mut dyn std::io::Read| -> Result<(Json, u64, u64), serde_json::Error> {
+                let mut counting = Counting {
+                    inner: reader,
+                    plain: Compactor::new(false),
+                    behind: Compactor::new(true),
+                    plain_length: 0,
+                    behind_length: 0,
+                    scratch: Vec::with_capacity(DOCUMENT_BUFFER),
+                };
+                let top = {
+                    let mut buffered = std::io::BufReader::with_capacity(DOCUMENT_BUFFER, &mut counting);
+                    let mut deserializer = serde_json::Deserializer::from_reader(&mut buffered);
+                    let top = serde::de::DeserializeSeed::deserialize(Digest(keys), &mut deserializer)?;
+                    deserializer.end()?;
+                    top
+                };
+                Ok((top, counting.plain_length, counting.behind_length))
+            };
+            let (parsed, from) = match got.payload {
+                #[cfg(not(target_arch = "wasm32"))]
+                object_store::GetResultPayload::File(mut file, _) => {
+                    use std::io::{Read, Seek};
+                    file.seek(std::io::SeekFrom::Start(range.start))
+                        .map_err(|error| ReadError::store(format!("{location}: {error}")))?;
+                    let parsed = {
+                        let mut taken = (&mut file).take(range.end.saturating_sub(range.start));
+                        parse(&mut taken)
+                    };
+                    file.seek(std::io::SeekFrom::Start(range.start))
+                        .map_err(|error| ReadError::store(format!("{location}: {error}")))?;
+                    (parsed, Checked::File(file, range))
+                }
+                object_store::GetResultPayload::Stream(stream) => {
+                    let mut reader = StreamRead {
+                        handle,
+                        stream,
+                        buf: Bytes::new(),
+                    };
+                    (parse(&mut reader), Checked::Version(e_tag))
+                }
+            };
+            match parsed {
+                Ok((top, plain_length, behind_length)) => Ok(Some(CheckedDocument {
+                    top,
+                    plain_length,
+                    behind_length,
+                    from,
+                })),
+                Err(error) if error.is_io() => Err(ReadError::store(format!("{location}: {error}"))),
+                Err(error) => Err(ReadError::unreadable(&location, error)),
+            }
+        })
+        .await?
+    }
+
+    /// `GET .../report`: `incidents.json` as stored, written compact as it is read, with `behind` when
+    /// its `last_step` is below its attempt's stored parts (the catalog's `stored_last_step`): a first
+    /// read checks it is a JSON object and takes its `attempt` and `last_step` (the last of a key named
+    /// twice, as Python reads it). None when the rank has no `incidents.json`.
+    pub async fn report_stream(&self, run_id: &str, rank: i32) -> Result<Option<(DocumentStream, u64)>, ReadError> {
+        let location = self.rank_dir(run_id, rank).join("incidents.json");
+        let Some(checked) = self.check_document(&location, &["attempt", "last_step"]).await? else {
             return Ok(None);
-        }
-        match self
-            .store
-            .head(&self.rank_dir(run_id, rank).join("incidents.json"))
-            .await
-        {
-            Ok(meta) => Ok(Some(meta.size)),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) if under_a_file(&error) => Ok(None),
-            Err(error) => Err(ReadError::store(format!(
-                "incidents.json of rank {rank} of {run_id}: {error}"
-            ))),
-        }
+        };
+        let top = &checked.top;
+        let Json::Obj(_) = top else {
+            return Err(ReadError::unreadable(&location, "a report that is not a JSON object"));
+        };
+        let view = self.rank_view(run_id, rank).await?;
+        let attempt = integer_of(Some(top), "attempt");
+        let last_step = integer_of(Some(top), "last_step");
+        let stored = view.stored_last_step(attempt);
+        let behind = stored.is_some_and(|stored| last_step.is_none_or(|last| last < stored));
+        let length = if behind {
+            checked.behind_length
+        } else {
+            checked.plain_length
+        };
+        Ok(Some((
+            stream_document(Arc::clone(&self.store), location, behind, checked.from),
+            length,
+        )))
     }
 
     /// `GET /v1/runs` from the store: one delimited listing of `runs/` and every run's `watchdog.json`
@@ -2265,7 +2441,10 @@ impl StoreReader {
     pub async fn runs_page(&self, query: &RunsQuery) -> Result<Page, ReadError> {
         let after = query.cursor()?;
         let ids = self.run_ids().await?;
-        let mut runs: Vec<(String, Option<Json>, Option<Json>)> = futures::stream::iter(ids)
+        // A run whose documents the store refuses to give is left out (its cause in the log), as the
+        // catalog leaves out a run its build could not read; a store that refuses every run is the
+        // store's failure.
+        let read: Vec<Result<ListedRun, ReadError>> = futures::stream::iter(ids)
             .map(|run_id| async move {
                 let status = self.status(&run_id).await?;
                 let manifest = if status.is_none() || query.project.is_some() {
@@ -2276,8 +2455,9 @@ impl StoreReader {
                 Ok::<_, ReadError>((run_id, status, manifest))
             })
             .buffer_unordered(DIGESTS_AT_ONCE)
-            .try_collect()
-            .await?;
+            .collect()
+            .await;
+        let mut runs = left_out_if_refused(read)?;
         // Every run folder is a run, with or without its run.json and watchdog.json, as the catalog lists
         // it (a build or an event of the run makes its row).
         runs.retain(|(_, status, manifest)| {
@@ -2307,7 +2487,7 @@ impl StoreReader {
             })),
             _ => None,
         };
-        let items: Vec<Json> = futures::stream::iter(runs)
+        let items: Vec<Result<Json, ReadError>> = futures::stream::iter(runs)
             .map(|(run_id, status, manifest)| async move {
                 let manifest = match manifest {
                     Some(manifest) => Some(manifest),
@@ -2324,9 +2504,12 @@ impl StoreReader {
                 )))
             })
             .buffered(DIGESTS_AT_ONCE)
-            .try_collect()
-            .await?;
-        Ok(Page { items, next_page_token })
+            .collect()
+            .await;
+        Ok(Page {
+            items: left_out_if_refused(items)?,
+            next_page_token,
+        })
     }
 
     /// `GET /v1/runs/{run_id}` from the store; none for a run the store does not hold.
@@ -2382,34 +2565,6 @@ impl StoreReader {
             .collect();
         let next = if more { left.last().copied() } else { None };
         Ok(Some(RanksPage { ranks: summaries, next }))
-    }
-
-    /// `GET .../report` from the store: `incidents.json` as stored, written compact, with `behind`
-    /// when its `last_step` is below its attempt's stored parts (`report_json`'s rule), by a stream on
-    /// the blocking pool; none when the rank has no `incidents.json`. One that is not a JSON object is
-    /// unreadable (`ReadError::unreadable`).
-    pub async fn report_text(&self, run_id: &str, rank: i32) -> Result<Option<Pieces>, ReadError> {
-        let view = self.rank_view(run_id, rank).await?;
-        let last_steps: HashMap<Option<i64>, Option<i64>> = view
-            .order
-            .iter()
-            .map(|attempt| (Some(*attempt), view.stored_last_step(Some(*attempt))))
-            .chain(std::iter::once((None, view.stored_last_step(None))))
-            .collect();
-        let location = self.rank_dir(run_id, rank).join("incidents.json");
-        self.read_document(&location, move |reader| {
-            let behind = move |attempt: Option<i64>, last_step: Option<i64>| {
-                let stored = match last_steps.get(&attempt) {
-                    Some(stored) => *stored,
-                    // An attempt with no part of its own has no stored step.
-                    None => None,
-                };
-                stored.is_some_and(|stored| last_step.is_none_or(|last| last < stored))
-            };
-            transcode(reader, Some(&behind))
-        })
-        .await?
-        .transpose()
     }
 
     /// `GET .../incidents` from the store; none for a run the store does not hold.
@@ -2906,21 +3061,24 @@ impl ScanRow {
     }
 }
 
-/// Sorts rows and keeps what a page can use: at most `page_size + 1` rows, and no row after the first that
-/// takes the page past `PAGE_BYTES`. Gives whether the page is full.
+/// Sorts rows and keeps what a page can use: the rows the page writes (at most `page_size`, and no row
+/// after the first that takes it past `PAGE_BYTES`, the writer's rule in `rows_prepared`) and the one
+/// row after them, which says there is more: a page whose one row is wider than `PAGE_BYTES` still
+/// carries the token for the rest (sections 2.4 and 3.2). Gives whether the page is full (a row is
+/// known past it).
 fn trim_rows(rows: &mut Vec<ScanRow>, page_size: usize) -> bool {
     rows.sort_by_key(|row| row.key);
     let mut size = 0usize;
-    let mut keep = 0usize;
+    let mut written = 0usize;
     for row in rows.iter() {
-        if keep > page_size || size > PAGE_BYTES {
+        if written >= page_size || (written > 0 && size + row.len() > PAGE_BYTES) {
             break;
         }
         size += row.len();
-        keep += 1;
+        written += 1;
     }
-    rows.truncate(keep);
-    rows.len() > page_size || size > PAGE_BYTES
+    rows.truncate((written + 1).min(rows.len()));
+    rows.len() > written
 }
 
 /// What a scan holds between parts: the rows kept.
@@ -4194,7 +4352,16 @@ enum ObjectPoints {
         batch: std::collections::VecDeque<ScalarPoint>,
         attempt: i64,
     },
-    Sorted(std::collections::VecDeque<ScalarPoint>),
+    /// An object whose steps go back, read whole, held compact and sorted.
+    Compact {
+        steps: Vec<i64>,
+        values: Vec<f64>,
+        others: HashMap<u32, Json>,
+        order: Vec<u32>,
+        next: usize,
+        attempt: i64,
+        first: i64,
+    },
     /// A small object's points, read once for both passes, sorted.
     Kept(Arc<Vec<ScalarPoint>>, usize),
 }
@@ -4284,22 +4451,43 @@ impl<'a> ScalarMerge<'a> {
                 continue;
             }
             if sorted_whole.contains(&at) {
+                // Held compact (a step, a number and its place: `SORTED_POINT_BYTES`), sorted by step,
+                // the sort stable: a step's points keep their row order, which is their `seq` order (the
+                // writer's), and each is given `first + its row` as its `seq`, which orders it as its own
+                // `seq` does among this object's and every other object's of the attempt (their ranges
+                // do not meet).
                 let bytes = handle.block_on(reader.object_bytes(object))?;
-                let mut points = Vec::new();
-                plan.points(bytes, object.attempt, true, |step, seq, value| {
-                    points.push(ScalarPoint {
-                        key: plan.key(object.attempt, step),
-                        attempt: object.attempt,
-                        seq: seq.unwrap_or(i64::MIN),
-                        value,
-                    })
+                let (mut steps, mut values, mut others) = (Vec::new(), Vec::new(), HashMap::new());
+                let mut points = 0usize;
+                plan.points(bytes, object.attempt, true, |step, _, value| {
+                    points += 1;
+                    if points.saturating_mul(SORTED_POINT_BYTES) > cap {
+                        return;
+                    }
+                    match value {
+                        Json::Float(number) => values.push(number),
+                        other => {
+                            others.insert(values.len() as u32, other);
+                            values.push(0.0);
+                        }
+                    }
+                    steps.push(step);
                 })
                 .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
-                if points.len().saturating_mul(POINT_BYTES) > cap {
-                    return Err(ReadError::out_of_order(points.len(), cap));
+                if points.saturating_mul(SORTED_POINT_BYTES) > cap {
+                    return Err(ReadError::out_of_order(points, cap));
                 }
-                points.sort_by_key(|point| (point.key, point.seq));
-                opened.push(ObjectPoints::Sorted(points.into()));
+                let mut order: Vec<u32> = (0..steps.len() as u32).collect();
+                order.sort_by_key(|at| steps[*at as usize]);
+                opened.push(ObjectPoints::Compact {
+                    steps,
+                    values,
+                    others,
+                    order,
+                    next: 0,
+                    attempt: object.attempt,
+                    first: object.first,
+                });
                 continue;
             }
             let file = StoreFile {
@@ -4355,7 +4543,24 @@ impl<'a> ScalarMerge<'a> {
         }
         let (handle, plan) = (self.handle, self.plan);
         let next = match &mut self.objects[at] {
-            ObjectPoints::Sorted(points) => points.pop_front(),
+            ObjectPoints::Compact {
+                steps,
+                values,
+                others,
+                order,
+                next,
+                attempt,
+                first,
+            } => order.get(*next).map(|at| {
+                *next += 1;
+                let at = *at as usize;
+                ScalarPoint {
+                    key: plan.key(*attempt, steps[at]),
+                    attempt: *attempt,
+                    seq: *first + at as i64,
+                    value: others.remove(&(at as u32)).unwrap_or(Json::Float(values[at])),
+                }
+            }),
             ObjectPoints::Kept(points, next) => {
                 let point = points.get(*next).map(|point| ScalarPoint {
                     key: point.key,
@@ -4622,22 +4827,6 @@ impl Index for CatalogIndex {
         .boxed()
     }
 
-    fn report<'a>(&'a self, run_id: &'a str, rank: i32) -> BoxFuture<'a, Result<Option<Pieces>, ReadError>> {
-        async move {
-            let written = self
-                .of_run(run_id, move |reader, run_id| {
-                    let location = Path::from(format!("runs/{run_id}/rank={rank}/incidents.json"));
-                    Ok(reader
-                        .report(run_id, rank)?
-                        .as_ref()
-                        .map(|report| report_text(report, &location)))
-                })
-                .await?;
-            written.transpose()
-        }
-        .boxed()
-    }
-
     fn incidents<'a>(&'a self, run_id: &'a str) -> BoxFuture<'a, Result<Option<String>, ReadError>> {
         async move {
             self.of_run(run_id, |reader, run_id| {
@@ -4761,6 +4950,44 @@ mod tests {
         assert_eq!(count(plan(Kind::Column("weight_norm"), None)).await, Some(0));
         assert_eq!(count(plan(Kind::Column("grad_norm"), Some(5))).await, None);
         assert_eq!(count(plan(Kind::Scalar("loss".into()), None)).await, None);
+    }
+
+    /// A document written compact as it is read: white space between tokens out, every other byte as
+    /// stored (numbers, escapes, a key named twice), `behind` written `true` at its place or last, in any
+    /// split of the input.
+    #[test]
+    fn a_document_is_written_compact_as_it_is_read_with_behind_where_it_belongs() {
+        let run = |text: &str, behind: bool| {
+            let bytes = text.as_bytes();
+            let whole = {
+                let mut out = Vec::new();
+                Compactor::new(behind).feed(bytes, &mut out);
+                String::from_utf8(out).unwrap()
+            };
+            for split in 1..bytes.len() {
+                let mut out = Vec::new();
+                let mut compactor = Compactor::new(behind);
+                compactor.feed(&bytes[..split], &mut out);
+                compactor.feed(&bytes[split..], &mut out);
+                assert_eq!(String::from_utf8(out).unwrap(), whole, "{text:?} split at {split}");
+            }
+            whole
+        };
+        let stored = "{ \"a\" : -0, \"b\": [1E5, 18446744073709551616, \"x y \\\" } , \"],\n \"a\": {\"behind\": 1} }";
+        assert_eq!(
+            run(stored, false),
+            "{\"a\":-0,\"b\":[1E5,18446744073709551616,\"x y \\\" } , \"],\"a\":{\"behind\":1}}"
+        );
+        assert_eq!(
+            run(stored, true),
+            "{\"a\":-0,\"b\":[1E5,18446744073709551616,\"x y \\\" } , \"],\"a\":{\"behind\":1},\"behind\":true}"
+        );
+        assert_eq!(
+            run("{\"behind\": {\"x\": [1, 2]}, \"n\": 1}", true),
+            "{\"behind\":true,\"n\":1}"
+        );
+        assert_eq!(run("{\"n\": 1, \"behind\": false}", true), "{\"n\":1,\"behind\":true}");
+        assert_eq!(run("{ }", true), "{\"behind\":true}");
     }
 
     /// The streaming downsampler keeps the points `downsample` keeps over the same values, for lengths
