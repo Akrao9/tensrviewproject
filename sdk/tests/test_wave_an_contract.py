@@ -569,6 +569,27 @@ ALLOWED_HOSTS = ("localhost", "127.0.0.1", "[::1]")  # Q23
 FRAME_HEADERS = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'"}  # D22, Q25
 
 
+# Section 1.2's list (Q27): the Linux `f_type` numbers and the macOS `f_fstypename` names taken as a network
+# or cluster filesystem. A type on neither is local; one that cannot be read is unknown.
+NETWORK_MAGICS = {0x6969, 0x517B, 0xFF534D42, 0xFE534D42, 0x65735546, 0x0BD00BD0, 0x47504653, 0x19830326,
+                  0x00C36400, 0x5346414F, 0x6B414653, 0x01021997, 0x7461636F, 0x73757245, 0x564C, 0x01161970,
+                  0xAAD7AAEA}
+NETWORK_NAMES = {"nfs", "smbfs", "afpfs", "webdav"}
+NETWORK_NAME_PREFIXES = ("macfuse", "osxfuse")
+
+
+def catalog_type_list(given: list[dict]) -> list[str]:
+    def kind(found: dict) -> str:
+        if "linux_magic" in found:
+            return "network" if int(found["linux_magic"], 16) in NETWORK_MAGICS else "local"
+        if "macos_name" in found:
+            name = found["macos_name"]
+            return "network" if name in NETWORK_NAMES or name.startswith(NETWORK_NAME_PREFIXES) else "local"
+        return "unknown"
+
+    return [kind(found) for found in given]
+
+
 def catalog_place(given: dict) -> list[dict]:
     """Section 1.2 (Q2's answer, D24, Q27): a named file, or the state folder on a local disk, or the per-user
     temporary folder, or off and said. A type that cannot be read counts as a network filesystem."""
@@ -705,7 +726,7 @@ RULES = {
     "names": names, "compaction": compaction, "replay_plan": replay_plan, "manifest_race": _each(manifest_race),
     "orphan": _each(orphan), "watermarks": _each(watermarks), "snapshot_usable": snapshot_usable,
     "retired": retired, "globs": globs, "quota": quota, "api_errors": api_errors, "runs_pages": runs_pages,
-    "catalog_place": catalog_place, "http_listen": http_listen, "start_lines": start_lines,
+    "catalog_place": catalog_place, "catalog_type_list": catalog_type_list, "http_listen": http_listen, "start_lines": start_lines,
     "relative_urls": relative_urls, "allowlist": allowlist, "frame_headers": frame_headers,
 }
 

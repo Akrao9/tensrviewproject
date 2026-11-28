@@ -28,9 +28,13 @@
 //! sender's batch of that one line could not be taken either) is never held in memory: its bytes are passed over
 //! once its newline comes, it is left out and counted, and Progress says so while it is being written. A line
 //! naming another rank than the file's is left out and counted before anything is sent (ingest refuses such a
-//! row). Any other batch ingest refuses as one that would be refused again is not sent again as it is: the bytes
-//! from the offset stored to the end of that batch are sent again a line at a time, each acknowledged before the
-//! next, and a line refused alone is left out and counted.
+//! row). A batch ingest refuses (a refusal that would be repeated) is halved to find the line: its first half of
+//! lines is sent, then the half that holds the refused line, so a line is found in about log2 of the batch's lines
+//! puts, with no flush of its own (a half taken is stored with the rest at its part). A line refused alone is passed
+//! over, and left out and counted only once a line after it is taken; more than [`MAX_REFUSED_ALONE`] lines in a row
+//! refused alone is a refusal that is not about a line (ingest refusing everything): those lines are taken back,
+//! nothing is left out, and the rank is tried again after a pause. After a refusal only the rows are made again:
+//! ingest keeps what they took, and its next acknowledgement covers it.
 //!
 //! **What waits, and on what.** Reading bytes holds one of the reader's I/O threads ([`Shared::io`]), never a
 //! conversion permit; converting holds a conversion permit ([`Shared::conversion`]), never an I/O thread; each
@@ -50,6 +54,11 @@
 //!
 //! **Failures.** A panic inside a put is caught and said; a refusal, a busy ingest or a panic shows in Progress
 //! while it lasts, and the rank is followed again after a pause that doubles up to 30 s.
+//!
+//! **Parked.** A follower made by [`crate::folder::run`] is woken by the folder's listing when its records file or a
+//! file beside it changes, and otherwise does nothing at all: no file is opened, no call made and no timer set until
+//! then, but for what it waits for itself (a batch not acknowledged, a look beside the file, a refusal being halved,
+//! a failure to retry). The comparison of the bytes before the offset is so made only for a rank whose files change.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -67,7 +76,7 @@ use super::names::{RecordsName, MANIFEST_SUFFIX};
 use super::offset::{self, read_full, Fingerprint, Identity, Offsets, Resume, Saved, OFFSET_VERSION};
 use super::sink::{FolderSink, RankKey, RankRows, SinkError};
 use super::Progress;
-use crate::convert::{convert_chunk, BATCH_SCHEMA_VERSION};
+use crate::convert::{convert_chunk, Chunk, BATCH_SCHEMA_VERSION};
 
 /// The end message's version on every batch of the folder's rows (section 9, Q15 a).
 pub const END_VERSION: i64 = 1;
@@ -78,6 +87,8 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// The most distinct lines a rank says on standard error; past them, nothing more of that rank is said there
 /// (Progress still shows its state).
 const MAX_SAID: usize = 32;
+/// The most lines in a row refused alone and passed over before the rank stops instead (see `Follower::halve`).
+pub const MAX_REFUSED_ALONE: u32 = 3;
 /// What a pass that was stopped returns.
 pub const STOPPED: &str = "the reader is stopping";
 
@@ -198,8 +209,10 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     verified_at: Instant,
     /// Bytes from `read_to` to here are known to hold no newline.
     no_newline_until: u64,
-    /// Lines from the offset stored to here are sent one at a time (after a refusal).
-    careful_until: Option<u64>,
+    /// A stretch of bytes known to hold a line ingest refuses, halved when the offset reaches it.
+    suspect: Option<(u64, u64)>,
+    /// Lines refused alone and passed over since a line was last taken.
+    refused_alone: u32,
     ended: Option<u64>,
     caught_up_once: bool,
     looking: Option<tokio::task::JoinHandle<Look>>,
@@ -211,6 +224,7 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     said_lines: Option<(u64, u64)>,
     vanished: bool,
     said: HashSet<String>,
+    changes: Option<watch::Receiver<u64>>,
 }
 
 /// Resolves once `stop` is set; never when it cannot be (its sender gone without setting it).
@@ -473,7 +487,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             sig: None,
             verified_at: Instant::now(),
             no_newline_until: 0,
-            careful_until: None,
+            suspect: None,
+            refused_alone: 0,
             ended: None,
             caught_up_once: false,
             looking: None,
@@ -485,6 +500,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             said_lines: None,
             vanished: false,
             said: HashSet::new(),
+            changes: None,
         }
     }
 
@@ -623,7 +639,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.base = self.sent_position + 1;
         self.read_to = 0;
         self.no_newline_until = 0;
-        self.careful_until = None;
+        self.suspect = None;
         self.fingerprint = Fingerprint::default();
         self.skipped = 0;
         self.left_out = 0;
@@ -720,8 +736,13 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 Err(SinkError::Failed(format!("the put panicked: {what}")))
             }
         };
-        if let Err(error) = &result {
-            self.rows_failed(&error.to_string());
+        match &result {
+            // A refusal is of this batch alone: ingest keeps what these rows took before it, and acknowledges it on
+            // the next rows' first part (an acknowledgement covers every row held for the rank), so only the rows
+            // are made again; nothing is read again.
+            Err(SinkError::Refused(_)) => self.rows = None,
+            Err(error) => self.rows_failed(&error.to_string()),
+            Ok(()) => {}
         }
         result
     }
@@ -1003,17 +1024,97 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         Ok(Step::CaughtUp)
     }
 
+    /// Converts `data`, at most `lines` lines, on a conversion permit (never an I/O thread), raced against the stop.
+    async fn convert(&mut self, data: Vec<u8>, lines: usize) -> Result<(Chunk, Vec<u8>), String> {
+        let mut stop = self.stop.clone();
+        let permit = tokio::select! {
+            permit = self.shared.conversion.clone().acquire_owned() => permit.map_err(|error| error.to_string())?,
+            _ = stopped(&mut stop) => return Err(STOPPED.to_string()),
+        };
+        let (run_id, max_bytes) = (self.key.run_id.clone(), self.config.batch_bytes.max(data.len()));
+        let converted = tokio::spawn(async move {
+            let done = tokio::task::spawn_blocking(move || {
+                let chunk = convert_chunk(&data, &run_id, lines, max_bytes);
+                (chunk, data)
+            })
+            .await;
+            drop(permit);
+            done
+        });
+        let (chunk, mut data) = tokio::select! {
+            done = converted => done.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?,
+            _ = stopped(&mut stop) => return Err(STOPPED.to_string()),
+        };
+        let chunk = chunk.map_err(|error| error.to_string())?;
+        data.truncate(chunk.consumed);
+        Ok((chunk, data))
+    }
+
+    /// Sends converted lines that start at the offset: rows of another rank left out and counted, its bytes of the
+    /// budget taken, the put made; once taken, the offset moves past them (to be stored at their acknowledgement).
+    async fn send_lines(&mut self, chunk: Chunk, data: Vec<u8>) -> Result<Result<u64, SinkError>, String> {
+        let start = self.read_to;
+        let end = start + chunk.consumed as u64;
+        let (batch, others) = rows_of_rank(chunk.converted.batch, self.key.rank);
+        if others > 0 {
+            self.say(
+                "other-rank",
+                format!("a line naming another rank than {} is left out", self.key.rank),
+            );
+        }
+        let steps = if others > 0 {
+            training_steps(&batch)
+        } else {
+            chunk.converted.training_steps
+        };
+        let had_rows = batch.num_rows() > 0;
+        let budget = self.budget(data.len()).await?;
+        let metadata = self.metadata(start, end, &steps);
+        if let Err(error) = self.put(batch, metadata).await {
+            return Ok(Err(error));
+        }
+        self.fingerprint.feed(&data);
+        self.read_to = end;
+        self.no_newline_until = end;
+        self.skipped += chunk.converted.lines_skipped;
+        self.left_out += chunk.converted.lines_left_out + others;
+        if had_rows {
+            // A line after the ones refused alone is taken: they are left out for good, counted at this batch's
+            // acknowledgement.
+            self.refused_alone = 0;
+        }
+        self.push_pending(self.position(end), Some(budget));
+        self.progress.rank(&self.key, &self.name.file, |rank| {
+            rank.bytes_read = end;
+            rank.problem = None;
+        });
+        Ok(Ok(end))
+    }
+
+    /// A refusal: the bytes refused are halved to find the line (see the module).
+    fn refused(&mut self, start: u64, end: u64, why: &str) -> Result<Step, String> {
+        self.suspect = Some((start, end));
+        self.note(Some(format!(
+            "ingest refused the lines at bytes {start} to {end} ({why}); halving them to find the line"
+        )));
+        Ok(Step::Read(0))
+    }
+
     /// Reads from the offset through the pass's handle, converts what it read, and sends it.
     async fn read_and_send(&mut self, file: std::fs::File, sig: FileSig) -> Result<Step, String> {
-        let careful = self.careful_until.is_some_and(|until| self.read_to < until);
-        if !careful {
-            self.careful_until = None;
+        let mut file = file;
+        if let Some((start, end)) = self.suspect.filter(|(start, _)| *start == self.read_to) {
+            return self.halve(file, start, end).await;
         }
+        // Never past a stretch known to hold a refused line: it is halved when the offset reaches it.
+        let limit = match self.suspect {
+            Some((start, _)) if self.read_to < start => start,
+            _ => sig.len,
+        };
         let (offset, nl, fingerprint) = (self.read_to, self.no_newline_until, self.fingerprint.clone());
         let (batch_bytes, max_line) = (self.config.batch_bytes as u64, self.config.max_line_bytes);
-        let mut file = file;
         let read = self
-            .blocking(move || read_from(&mut file, offset, sig.len, nl, batch_bytes, max_line, fingerprint))
+            .blocking(move || read_from(&mut file, offset, limit, nl, batch_bytes, max_line, fingerprint))
             .await?
             .map_err(|error| format!("{}: {error}", self.name.file))?;
         let data = match read {
@@ -1039,90 +1140,82 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             }
             Read::Lines(data) => data,
         };
-        // Converting: a permit for it, no I/O thread.
-        let mut stop = self.stop.clone();
-        let permit = tokio::select! {
-            permit = self.shared.conversion.clone().acquire_owned() => permit.map_err(|error| error.to_string())?,
-            _ = stopped(&mut stop) => return Err(STOPPED.to_string()),
-        };
-        let lines = if careful { 1 } else { self.config.batch_lines };
-        let (run_id, max_bytes) = (self.key.run_id.clone(), self.config.batch_bytes);
-        let converted = tokio::spawn(async move {
-            let done = tokio::task::spawn_blocking(move || {
-                let chunk = convert_chunk(&data, &run_id, lines, max_bytes);
-                (chunk, data)
-            })
-            .await;
-            drop(permit);
-            done
-        });
-        let (chunk, mut data) = tokio::select! {
-            done = converted => done.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?,
-            _ = stopped(&mut stop) => return Err(STOPPED.to_string()),
-        };
-        let chunk = chunk.map_err(|error| error.to_string())?;
+        let (chunk, data) = self.convert(data, self.config.batch_lines).await?;
         if chunk.consumed == 0 {
             self.no_newline_until = self.read_to + data.len() as u64;
             return Ok(Step::CaughtUp);
         }
-        data.truncate(chunk.consumed);
         let start = self.read_to;
-        let end = start + chunk.consumed as u64;
-        let (batch, others) = rows_of_rank(chunk.converted.batch, self.key.rank);
-        if others > 0 {
-            self.say(
-                "other-rank",
-                format!("a line naming another rank than {} is left out", self.key.rank),
-            );
-        }
-        let steps = if others > 0 {
-            training_steps(&batch)
-        } else {
-            chunk.converted.training_steps
-        };
-        let budget = self.budget(data.len()).await?;
-        let metadata = self.metadata(start, end, &steps);
-        match self.put(batch, metadata).await {
-            Ok(()) => {}
-            Err(SinkError::Refused(why)) if careful && chunk.lines <= 1 => {
-                // One line, refused alone: left out and counted, and the offset moves past it.
-                self.say("refused-line", format!("a line refused by ingest is left out ({why})"));
-                let mut fingerprint = self.fingerprint.clone();
-                fingerprint.feed(&data);
-                self.left_out += 1 + chunk.converted.lines_left_out;
-                self.skipped += chunk.converted.lines_skipped;
-                drop(budget);
-                return self.pass_over(end, fingerprint, &why).await;
-            }
-            Err(SinkError::Refused(why)) => {
-                // Sent again a line at a time from the offset stored, so the line refused is found.
-                self.careful_until = Some(self.careful_until.unwrap_or(0).max(end));
-                self.note(Some(format!(
-                    "ingest refused a batch ({why}); its lines are sent one at a time"
-                )));
-                return Err(why);
-            }
+        let consumed = chunk.consumed as u64;
+        match self.send_lines(chunk, data).await? {
+            Ok(_) => Ok(Step::Read(consumed)),
+            Err(SinkError::Refused(why)) => self.refused(start, start + consumed, &why),
             Err(error) => {
-                self.note(Some(format!("ingest {error}; tried again")));
-                return Err(error.to_string());
+                self.note(Some(format!("ingest {error}; tried again after a pause")));
+                Err(error.to_string())
             }
         }
-        self.fingerprint.feed(&data);
-        self.read_to = end;
-        self.no_newline_until = end;
-        self.skipped += chunk.converted.lines_skipped;
-        self.left_out += chunk.converted.lines_left_out + others;
-        self.push_pending(self.position(end), Some(budget));
-        self.progress.rank(&self.key, &self.name.file, |rank| {
-            rank.bytes_read = end;
-            rank.problem = None;
-        });
-        if careful {
-            // In the careful stretch each line is stored before the next is sent, so a line refused alone loses
-            // nothing sent before it.
-            self.flush_now().await?;
+    }
+
+    /// The stretch `[start, end)` holds a line ingest refuses: its first half of lines is sent; taken, the line is in
+    /// the second half; refused, in the first. A stretch of one line is that line, refused alone: it is passed over
+    /// and left out, counted once a line after it is taken. More than [`MAX_REFUSED_ALONE`] lines in a row refused
+    /// alone is a refusal that is not about a line: the rank stops, those lines are taken back (nothing is left
+    /// out), and it is tried again after a pause. No probe is flushed: a half taken is stored with the rest.
+    async fn halve(&mut self, mut file: std::fs::File, start: u64, end: u64) -> Result<Step, String> {
+        let data = self
+            .blocking(move || read_range(&mut file, start, end))
+            .await?
+            .map_err(|error| format!("{}: {error}", self.name.file))?;
+        let ends: Vec<usize> = data
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n')
+            .map(|(at, _)| at + 1)
+            .collect();
+        if ends.len() <= 1 {
+            self.suspect = None;
+            if self.refused_alone >= MAX_REFUSED_ALONE {
+                self.refused_alone = 0;
+                self.note(Some(format!(
+                    "ingest refused {} lines in a row one at a time, which is no refusal of a line: nothing is left \
+                     out, and the rank is tried again after a pause",
+                    MAX_REFUSED_ALONE + 1
+                )));
+                // The lines passed over are taken back: the rank is read again from the offset stored.
+                self.rows_failed("refused line after line");
+                return Err("ingest refuses every line".to_string());
+            }
+            self.refused_alone += 1;
+            self.say(
+                "refused-line",
+                format!("a line refused by ingest at byte {start} is left out"),
+            );
+            self.note(Some(format!(
+                "the line at byte {start} is refused by ingest; it is left out once a line after it is taken"
+            )));
+            self.fingerprint.feed(&data);
+            self.left_out += 1;
+            self.read_to = end;
+            self.no_newline_until = end;
+            return Ok(Step::Read(end - start));
         }
-        Ok(Step::Read(chunk.consumed as u64))
+        let mid = ends[ends.len() / 2 - 1];
+        let half = data[..mid].to_vec();
+        let lines = ends.len() / 2;
+        let (chunk, half) = self.convert(half, lines).await?;
+        let consumed = chunk.consumed as u64;
+        match self.send_lines(chunk, half).await? {
+            Ok(_) => {
+                self.suspect = Some((start + consumed, end));
+                Ok(Step::Read(consumed))
+            }
+            Err(SinkError::Refused(why)) => self.refused(start, start + consumed, &why),
+            Err(error) => {
+                self.note(Some(format!("ingest {error}; tried again after a pause")));
+                Err(error.to_string())
+            }
+        }
     }
 
     async fn flush_now(&mut self) -> Result<(), String> {
@@ -1185,6 +1278,20 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         Ok(Step::Ended)
     }
 
+    /// The follower is woken by `changes` (a new value each time the folder's listing shows its records file or a
+    /// file beside it changed) and otherwise parks: with nothing of its own to wait for (no batch unacknowledged, no
+    /// look beside the file in flight, no refusal being halved, no failure to retry) it makes no call, opens no file
+    /// and sets no timer until the listing shows a change or the stop comes.
+    pub fn with_changes(mut self, changes: watch::Receiver<u64>) -> Self {
+        self.changes = Some(changes);
+        self
+    }
+
+    /// Whether the follower has something of its own to come back for at the next poll.
+    fn busy(&self) -> bool {
+        !self.pending.is_empty() || self.looking.is_some() || self.suspect.is_some() || self.refused_alone > 0
+    }
+
     /// Follows the file until `stop` is set, and gives back the rows still open (see [`Self::into_stream`]).
     pub async fn run(mut self) -> Option<S::Rows> {
         let mut backoff = self.config.poll;
@@ -1193,26 +1300,59 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             if *stop.borrow() {
                 break;
             }
-            let wait = match self.pass().await {
+            let (wait, failed) = match self.pass().await {
                 Ok(Step::Read(_)) => {
                     backoff = self.config.poll;
                     continue;
                 }
                 Ok(_) => {
                     backoff = self.config.poll;
-                    self.config.poll
+                    (self.config.poll, false)
                 }
                 Err(error) if error == STOPPED => break,
                 Err(error) => {
                     let short: String = error.chars().take(80).collect();
                     self.say(&format!("error-{short}"), error);
                     backoff = (backoff * 2).clamp(Duration::from_millis(100), MAX_BACKOFF);
-                    backoff
+                    (backoff, true)
                 }
             };
-            tokio::select! {
-                _ = stopped(&mut stop) => break,
-                _ = tokio::time::sleep(wait) => {}
+            // Without a listing's changes (a follower made alone), every poll is a look, as before.
+            let timed = failed || self.busy() || self.changes.is_none();
+            let mut job = self.looking.take();
+            let mut changes = self.changes.take();
+            let mut gone = false;
+            let woke = tokio::select! {
+                _ = stopped(&mut stop) => None,
+                _ = tokio::time::sleep(wait), if timed => Some(None),
+                done = async {
+                    match job.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending().await,
+                    }
+                } => Some(Some(done)),
+                _ = async {
+                    match changes.as_mut() {
+                        Some(changes) => {
+                            if changes.changed().await.is_err() {
+                                gone = true;
+                            }
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => Some(None),
+            };
+            if !gone {
+                self.changes = changes;
+            }
+            match woke {
+                None => break,
+                Some(Some(done)) => {
+                    if let Ok(found) = done {
+                        self.last_look = Some(found);
+                    }
+                }
+                Some(None) => self.looking = job,
             }
         }
         self.rows
