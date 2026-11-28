@@ -565,11 +565,14 @@ impl<'de> Deserialize<'de> for EndObject {
 
 /// One `DoPut` stream of a rank: the attempt its first batch named, and whether it counts for the
 /// rank's stream state (it does until it turns out to be a stream of an attempt that does not own
-/// the rank).
+/// the rank), and whether the watchdog was told it opened: a stream of a rank of a settled run this server
+/// let go of tells the watchdog nothing until it stores something new (round 3 of lane FR-4), and its end
+/// then changes nothing either.
 struct OpenStream {
     id: u64,
     attempt: Option<i64>,
     counted: bool,
+    told: bool,
 }
 
 /// The largest manifest stored, as JSON text. A sender's `config` is a flat dictionary of
@@ -607,6 +610,11 @@ struct StreamTally {
 struct AckSender {
     responses: mpsc::UnboundedSender<Result<PutResult, Status>>,
     tally: Arc<StreamTally>,
+    /// A folder's rows ([`FolderRows`]), which may stay open for the server's life: the rank buffer lets
+    /// it go once everything it sent is stored and acknowledged (`Ingest::flush`), so an idle one does
+    /// not hold its run from being let go of; its next batch is taken as a stream's next batch is. False
+    /// for a stream, whose end lets it go (`Ingest::detach`), as before.
+    idle_release: bool,
 }
 
 impl AckSender {
@@ -853,13 +861,14 @@ pub struct Held {
 
 /// What the pieces of one batch taken so far were (`Ingest::take_pieces`): the owner attempt's
 /// highest step kept, the rows kept of other attempts, and the rows of each kind not kept because
-/// they were not newer.
+/// they were not newer, and whether any row of either kind was kept.
 #[derive(Default)]
 struct Taken {
     progressed: Option<(i64, i64)>,
     superseded: u64,
     not_newer: u64,
     scalars_not_newer: u64,
+    kept: bool,
 }
 
 /// The newest part stored for a rank and since when its report has been behind it.
@@ -1322,7 +1331,7 @@ impl Ingest {
         batch: RecordBatch,
         metadata: &BatchMetadata,
         ack: &AckSender,
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         let (end_byte_offset, claimed_start) = (metadata.end_byte_offset, metadata.start_byte_offset);
         let (world_size, sender) = (metadata.world_size, metadata.sender_attempt);
         // No batch is taken before the store's ID is known, so every acknowledgement can carry it (L3).
@@ -1366,6 +1375,12 @@ impl Ingest {
         // attempt's scalar-only record placed that attempt after the next one when the lines came in
         // one batch, and a point the next attempt rolled back came back in its series.
         self.place(key, sender, &attempts).await?;
+        // A rank of a settled run this server let go of (folder route, round 3 of lane FR-4): rows that
+        // store nothing new about it (all not newer: a reader or a sender that starts again behind what
+        // is stored) are acknowledged as before and tell the watchdog nothing, as a look with nothing new
+        // does; rows that are new bring the run back (`take_up_let_go`). Known before the buffer is held,
+        // so the rank buffer lock waits for no read of the store.
+        let let_go = self.let_go_run(key, false).await.unwrap_or(false);
         let buffer = self.buffer(key);
         let mut buffer = self.hold(&buffer).await;
         if self.closed.load(Ordering::SeqCst) {
@@ -1390,10 +1405,15 @@ impl Ingest {
             // null, its new attempt without steps, and the run unknown). The counts of rows not
             // newer and of rows dropped are left to the batch sent again, which counts them as it
             // would have.
-            let now = Instant::now();
-            self.watchdog.superseded(key, taken.superseded, now);
-            if let Some((attempt, step)) = taken.progressed {
-                self.watchdog.batch(key, attempt, Some(step), world_size, now);
+            if !let_go || taken.kept {
+                if let_go {
+                    self.take_up_let_go(key);
+                }
+                let now = Instant::now();
+                self.watchdog.superseded(key, taken.superseded, now);
+                if let Some((attempt, step)) = taken.progressed {
+                    self.watchdog.batch(key, attempt, Some(step), world_size, now);
+                }
             }
             return Err(status);
         }
@@ -1402,27 +1422,37 @@ impl Ingest {
             superseded,
             not_newer,
             scalars_not_newer,
+            kept,
         } = taken;
+        // The watchdog is told of the batch unless it stores nothing new about a run let go of.
+        let told = !let_go || kept;
+        if let_go && kept {
+            self.take_up_let_go(key);
+        }
         // Counted once the rest of the batch is taken: a batch refused before (the store could not
         // be read) is sent again, and its rows would be counted twice.
         if !dropped.is_empty() {
             self.rows_dropped(key, &dropped);
-            self.watchdog.dropped(key, &dropped, Instant::now());
+            if told {
+                self.watchdog.dropped(key, &dropped, Instant::now());
+            }
         }
-        let now = Instant::now();
-        self.watchdog.superseded(key, superseded, now);
-        // L30: every row not stored for a step that was not newer, on arrival. A row sent again is
-        // counted again; which of them arrived late is counted apart, when their part is stored.
-        self.watchdog.not_newer(key, not_newer, now);
-        // Section 4.5: every scalar row not stored for a `seq` that was not newer, on arrival.
-        self.watchdog.scalars_not_newer(key, scalars_not_newer, now);
-        self.watchdog.batch(
-            key,
-            progressed.map_or(owner.unwrap_or(buffer.attempt), |(attempt, _)| attempt),
-            progressed.map(|(_, step)| step),
-            world_size,
-            now,
-        );
+        if told {
+            let now = Instant::now();
+            self.watchdog.superseded(key, superseded, now);
+            // L30: every row not stored for a step that was not newer, on arrival. A row sent again is
+            // counted again; which of them arrived late is counted apart, when their part is stored.
+            self.watchdog.not_newer(key, not_newer, now);
+            // Section 4.5: every scalar row not stored for a `seq` that was not newer, on arrival.
+            self.watchdog.scalars_not_newer(key, scalars_not_newer, now);
+            self.watchdog.batch(
+                key,
+                progressed.map_or(owner.unwrap_or(buffer.attempt), |(attempt, _)| attempt),
+                progressed.map(|(_, step)| step),
+                world_size,
+                now,
+            );
+        }
         // An offset is acknowledged only on the stream that sent it. One held for another stream
         // (one that ended before its rows were stored, or one of the same rank still open) is not
         // this stream's to be told: its rows are stored all the same, and that sender learns of
@@ -1445,7 +1475,7 @@ impl Ingest {
         if question {
             buffer.acknowledged = held;
         }
-        Ok(())
+        Ok(told)
     }
 
     /// Takes a batch's pieces into the rank's buffer, its step rows' pieces and then its scalar-only
@@ -1463,6 +1493,7 @@ impl Ingest {
         for (attempt, batch) in pieces {
             let (kept, discarded) = self.accept_attempt(key, attempt, batch, buffer).await?;
             taken.not_newer += discarded;
+            taken.kept |= kept.is_some();
             if let Some((last, rows)) = kept {
                 if owner.is_none_or(|owner| owner == attempt) {
                     taken.progressed = Some((attempt, last));
@@ -1474,7 +1505,9 @@ impl Ingest {
         // The scalar-only rows never meet the step watermark and are never progress: not the rank's
         // `last_step`, not the step given to the watchdog, never a step the detectors read.
         for (attempt, batch) in scalar_pieces {
-            taken.scalars_not_newer += self.accept_scalars(key, attempt, batch, buffer).await?;
+            let (discarded, kept) = self.accept_scalars(key, attempt, batch, buffer).await?;
+            taken.scalars_not_newer += discarded;
+            taken.kept |= kept;
         }
         Ok(())
     }
@@ -1586,7 +1619,7 @@ impl Ingest {
         attempt: i64,
         batch: RecordBatch,
         buffer: &mut RankBuffer,
-    ) -> Result<u64, Status> {
+    ) -> Result<(u64, bool), Status> {
         let watermark = match buffer.seq_watermarks.get(&attempt) {
             Some(watermark) => *watermark,
             None => {
@@ -1604,7 +1637,7 @@ impl Ingest {
         };
         let (batch, first, last, discarded) = keep_new_seqs(key, batch, watermark)?;
         if batch.num_rows() == 0 {
-            return Ok(discarded);
+            return Ok((discarded, false));
         }
         // A write of the buffered rows that failed may have stored their object (a timeout after the
         // store committed it): no row is added until it is stored, so the retry is the same object
@@ -1642,7 +1675,7 @@ impl Ingest {
         scalars.rows += batch.num_rows();
         scalars.bytes += bytes;
         scalars.batches.push(batch);
-        Ok(discarded)
+        Ok((discarded, true))
     }
 
     /// Stores what the buffer holds as one part, then acknowledges the offset it covers.
@@ -1720,6 +1753,15 @@ impl Ingest {
             };
             ack.acknowledge(offset, result);
             buffer.acknowledged = Some(offset);
+        }
+        // An idle folder's rows let go of the buffer once nothing they sent waits (round 3 of lane FR-4):
+        // a field cleared under the lock already held, so the acknowledgement path holds it no longer.
+        if buffer.ack.as_ref().is_some_and(|ack| ack.idle_release)
+            && buffer.pending_offset.is_none()
+            && buffer.batches.is_empty()
+            && buffer.scalars.batches.is_empty()
+        {
+            buffer.ack = None;
         }
         if self.config.detect && !stored.is_empty() {
             self.take_replicas(key, &stored).await;
@@ -2163,12 +2205,18 @@ impl Ingest {
             if key.is_none() {
                 if let Some(descriptor) = &message.inner.flight_descriptor {
                     let parsed = parse_descriptor(descriptor)?;
-                    self.watchdog.stream_opened(&parsed, Instant::now());
+                    // A stream of a rank of a run let go of is told to the watchdog once it stores
+                    // something new (`stream_told`): rows sent again bring nothing back.
+                    let told = !self.let_go_run(&parsed, false).await.unwrap_or(false);
+                    if told {
+                        self.watchdog.stream_opened(&parsed, Instant::now());
+                    }
                     let mut streams = locked(&self.streams);
                     streams.entry(parsed.clone()).or_default().push(OpenStream {
                         id: stream_id,
                         attempt: None,
                         counted: true,
+                        told,
                     });
                     *key = Some(parsed);
                     #[cfg(test)]
@@ -2242,7 +2290,10 @@ impl Ingest {
             self.reconcile_streams(key);
         }
         let question = batch.num_rows() == 0 && metadata.end_byte_offset == 0;
-        self.accept(key, batch, &metadata, ack).await?;
+        let told = self.accept(key, batch, &metadata, ack).await?;
+        if let (true, Some(stream_id)) = (told, stream_id) {
+            self.stream_told(key, stream_id);
+        }
         if !question {
             ack.tally.accepted.store(metadata.end_byte_offset, Ordering::SeqCst);
         }
@@ -2336,7 +2387,7 @@ impl Ingest {
             let counted = open
                 .as_ref()
                 .and_then(|open| open.iter().find(|open| open.id == stream_id))
-                .is_none_or(|open| open.counted);
+                .is_none_or(|open| open.counted && open.told);
             if let Some(open) = open {
                 open.retain(|open| open.id != stream_id);
                 if open.is_empty() {
@@ -2350,6 +2401,19 @@ impl Ingest {
         }
     }
 
+    /// The stream `stream_id` of the rank stored something new: a stream the watchdog was not told of (one
+    /// of a rank of a run let go of, `OpenStream::told`) is told of now, as opened.
+    fn stream_told(&self, key: &Key, stream_id: u64) {
+        let mut streams = locked(&self.streams);
+        if let Some(open) = streams
+            .get_mut(key)
+            .and_then(|streams| streams.iter_mut().find(|open| open.id == stream_id && !open.told))
+        {
+            open.told = true;
+            self.watchdog.stream_opened(key, Instant::now());
+        }
+    }
+
     /// Every open stream of the rank that names an attempt other than its owner stops counting.
     fn reconcile_streams(&self, key: &Key) {
         let Some(owner) = self.watchdog.owner(key) else {
@@ -2358,7 +2422,7 @@ impl Ingest {
         let now = Instant::now();
         let mut streams = locked(&self.streams);
         for open in streams.get_mut(key).into_iter().flatten() {
-            if open.counted && open.attempt.is_some_and(|attempt| attempt != owner) {
+            if open.counted && open.told && open.attempt.is_some_and(|attempt| attempt != owner) {
                 open.counted = false;
                 self.watchdog.stream_superseded(key, now);
             }
@@ -2457,8 +2521,9 @@ impl Ingest {
     /// server): then the look changes nothing and writes nothing, and the caller returns at once. `unchanged`
     /// compares the look with what the run's status says of the rank ([`watchdog::LetGo`]). A rank the
     /// watchdog holds, one of a run whose status is not settled or that has none, and one the status does
-    /// not name, are never so: every look at them is taken. A look that shows something new is taken, and
-    /// the rank is watched afresh from it, as a rank of a let-go run that comes back over a stream is. The
+    /// not name, are never so: every look at them is taken. A look that shows something new is taken: the
+    /// rank is watched afresh from it, and the run's other ranks are taken up again in their last settled
+    /// state (`take_up_let_go`). The
     /// store's status is read once a run, at its first look since the server started; when it cannot be
     /// read the look is refused with `UNAVAILABLE` (nothing changed), and the next look tries again.
     async fn nothing_new(
@@ -2466,32 +2531,55 @@ impl Ingest {
         key: &Key,
         unchanged: impl Fn(&crate::watchdog::LetGo) -> bool,
     ) -> Result<bool, Status> {
+        if !self.let_go_run(key, true).await? {
+            return Ok(false);
+        }
+        let verdict = locked(&self.let_go)
+            .get(&key.0)
+            .and_then(|ranks| ranks.as_ref()?.get(&key.1).map(&unchanged));
+        if verdict == Some(true) {
+            return Ok(true);
+        }
+        self.take_up_let_go(key);
+        Ok(false)
+    }
+
+    /// Whether `key` is a rank of a settled run this server let go of (or did not take up at a restart)
+    /// that the watchdog does not hold: what its run's status said is in `let_go`. For a folder's look
+    /// (`look`) it is read from the store's `watchdog.json` at the first need since the server started,
+    /// and when that read fails the look is refused with `UNAVAILABLE` and the next tries again. For rows
+    /// (a stream's or `FolderRows`'), only what is held in memory is asked (a run this server let go of,
+    /// or one a look has read): the row path reads nothing more from the store than before, and no batch
+    /// is refused for want of a read.
+    async fn let_go_run(&self, key: &Key, look: bool) -> Result<bool, Status> {
         if self.watchdog.holds(key) {
             return Ok(false);
         }
-        let known = locked(&self.let_go)
-            .get(&key.0)
-            .map(|ranks| ranks.as_ref().and_then(|ranks| ranks.get(&key.1)).map(&unchanged));
-        let verdict = match known {
-            Some(verdict) => verdict,
-            None => {
-                let status = self
-                    .storage
-                    .read_status(&key.0)
-                    .await
-                    .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
-                let ranks = status.as_ref().and_then(crate::watchdog::let_go_ranks);
-                let verdict = ranks.as_ref().and_then(|ranks| ranks.get(&key.1)).map(&unchanged);
-                locked(&self.let_go).entry(key.0.clone()).or_insert(ranks);
-                verdict
-            }
-        };
-        if verdict == Some(false) {
-            if let Some(Some(ranks)) = locked(&self.let_go).get_mut(&key.0) {
-                ranks.remove(&key.1);
-            }
+        let known = locked(&self.let_go).get(&key.0).map(Option::is_some);
+        if let Some(known) = known {
+            return Ok(known);
         }
-        Ok(verdict == Some(true))
+        if !look {
+            return Ok(false);
+        }
+        let status = self
+            .storage
+            .read_status(&key.0)
+            .await
+            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+        let ranks = status.as_ref().and_then(crate::watchdog::let_go_ranks);
+        let settled = ranks.is_some();
+        locked(&self.let_go).entry(key.0.clone()).or_insert(ranks);
+        Ok(settled)
+    }
+
+    /// News of `key`, a rank of a run this server let go of, brings the run back: its other ranks are taken
+    /// up again in their last settled state ([`Watchdog::take_up_let_go`]), so the run's status goes on
+    /// naming them, and `key` is watched afresh from the news. The run's memory goes: it is held again.
+    fn take_up_let_go(&self, key: &Key) {
+        if let Some(Some(ranks)) = locked(&self.let_go).remove(&key.0) {
+            self.watchdog.take_up_let_go(&key.0, &ranks, key.1, Instant::now());
+        }
     }
 
     /// One look at a folder's rank's beat file (lane FR-2's folder reader; the folder route's page,
@@ -2608,6 +2696,7 @@ impl Ingest {
                     accepted: std::sync::atomic::AtomicI64::new(-1),
                     ..StreamTally::default()
                 }),
+                idle_release: true,
             },
             acks,
             named: false,
@@ -3806,6 +3895,7 @@ impl FlightService for IngestService {
                 accepted: std::sync::atomic::AtomicI64::new(-1),
                 ..StreamTally::default()
             }),
+            idle_release: false,
         };
         tokio::spawn(async move {
             let mut end = StreamEnd {

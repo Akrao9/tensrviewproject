@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use tensorquill_server::catalog::{self, Catalog, CatalogConfig, CatalogSetting, CatalogStart};
 use tensorquill_server::detect::Thresholds;
+use tensorquill_server::http::{self, Api, HttpConfig};
 use tensorquill_server::ingest::{Ingest, IngestConfig, DEFAULT_FLUSH_STEPS, DEFAULT_QUOTA_BYTES};
+use tensorquill_server::read::{CatalogIndex, Index, NoIndex};
 use tensorquill_server::server::{check_bind, serve, Tls};
 use tensorquill_server::storage::{Error, Storage, StoreOptions};
 use tensorquill_server::watchdog::check_silent_factor;
@@ -44,6 +47,22 @@ struct Args {
     /// Address to listen on. Anything but loopback needs TENSORQUILL_TOKEN or --allow-unauthenticated.
     #[arg(long, default_value = "127.0.0.1:50051")]
     listen: SocketAddr,
+    /// Serve the read API (HTTP/1.1, JSON, GET only) on this address, beside the Flight listener: the
+    /// runs, their reports and status, a bounded series and a paged scan of a rank's stored rows. Off
+    /// unless given. Loopback only (127.0.0.0/8 or ::1) until reads have a token; a store on local disk
+    /// only. 127.0.0.1:0 takes a free port; the address taken is printed.
+    #[arg(long, value_name = "ADDR")]
+    http_listen: Option<SocketAddr>,
+    /// A Host name the read API answers besides localhost, 127.0.0.1 and [::1] (with any port), such
+    /// as the name a proxy or a tunnel sends; give it once a name, without a port.
+    #[arg(long = "allow-host", value_name = "NAME")]
+    allow_host: Vec<String>,
+    /// The catalog, a SQLite index of the store on this machine's own disk that the read API answers
+    /// from: a file to keep it in, or off. By default it is kept in the state folder
+    /// ($XDG_STATE_HOME/tensorquill, or ~/.local/state/tensorquill) when that is on a local disk, else
+    /// in a per-user folder under the temporary folder, else off, and said. Never under the store.
+    #[arg(long, value_name = "PATH|off")]
+    catalog: Option<String>,
     /// Where Parquet parts go: file:///var/lib/tensorquill, s3://bucket/prefix, gs://bucket/prefix, or a directory.
     #[arg(long, required = true)]
     store: Option<String>,
@@ -312,6 +331,15 @@ async fn run(args: Args) -> Result<(), Error> {
     let store = args.store.ok_or("--store is required")?;
     let token = args.token.filter(|token| !token.is_empty());
     check_bind(&args.listen, token.is_some(), args.allow_unauthenticated)?;
+    // The read API's address and names are refused before anything is opened (section 2.1, Q26).
+    if let Some(address) = &args.http_listen {
+        http::check_loopback(address)?;
+    }
+    let allow_hosts = args
+        .allow_host
+        .iter()
+        .map(|name| http::allow_host_name(name))
+        .collect::<Result<Vec<_>, _>>()?;
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(certificate), Some(key)) => Some(Tls {
             certificate_pem: std::fs::read(certificate)?,
@@ -343,8 +371,37 @@ async fn run(args: Args) -> Result<(), Error> {
     let options = StoreOptions {
         retry_timeout: flag("--store-retry-seconds", args.store_retry_seconds)?,
     };
-    let ingest = Ingest::new(Storage::open(&store, std::env::vars(), &options)?, config);
+    let catalog_config = CatalogConfig {
+        setting: args
+            .catalog
+            .as_deref()
+            .map_or(CatalogSetting::Default, CatalogSetting::parse),
+        ..CatalogConfig::default()
+    };
+    // The store's folder on a local store; none for s3:// and gs://. The read API reads a store on local
+    // disk in this version (D15: cloud reads through it are 0.2.0's).
+    let store_root = catalog::place::local_store_root(&store);
+    if args.http_listen.is_some() && store_root.is_none() {
+        return Err("--http-listen: the read API reads a store on local disk in this version; s3:// and gs:// stores are read through it from 0.2.0".into());
+    }
+    // Every refusal that needs no store read comes before the store is opened (a local store's folder is
+    // made at its opening) and before its first put (store.json): --catalog PATH under the store root, on
+    // a network filesystem, or naming a folder or another program's file. The catalog's own refusal at its
+    // start (Catalog::start) is left only for a path that changed between this look and that one.
+    Catalog::check_flag(&catalog_config, store_root.as_deref())?;
+    // Flight's listener, and the read API's beside it, before the store is opened or read, so a port in
+    // use stops the server before any other work, with a line that names the address and
+    // --http-listen 127.0.0.1:0 (D20).
     let listener = TcpListener::bind(args.listen).await?;
+    let http_listener = match args.http_listen {
+        Some(address) => Some(http::bind(address)?),
+        None => None,
+    };
+    // The catalog's channel, before the first put: every put of the store offers its event on it
+    // (section 1.4).
+    let (events, inbox) = catalog::channel(catalog_config.queue);
+    let storage = Storage::open(&store, std::env::vars(), &options)?;
+    let ingest = Ingest::new(storage.clone().with_events(events), config);
     // Take up the runs the last server left unfinished before any stream is served: a rank
     // that connects first would otherwise be watched from nothing. This is also the first
     // read of the store, so a wrong bucket or bad credentials stop the server here, with the
@@ -363,11 +420,58 @@ async fn run(args: Args) -> Result<(), Error> {
         .await
         .map_err(|error| format!("cannot read or write the store ID of {}: {error}", store_name(&store)))?;
     eprintln!("tensorquill-server: store ID {store_id}");
+    // The catalog, named by the store's ID (section 1.2): on, off and said, or --catalog PATH refused,
+    // which stops the server.
+    let catalog = match Catalog::start(
+        &catalog_config,
+        inbox,
+        storage.clone(),
+        &store_id,
+        store_root.as_deref(),
+    )
+    .await?
+    {
+        CatalogStart::Off { line, .. } => {
+            eprintln!("{line}");
+            None
+        }
+        CatalogStart::On(catalog) => {
+            eprintln!("{}", catalog.start_line());
+            Some(catalog)
+        }
+    };
     // Before the listening line, so that a SIGTERM sent as soon as that line is read takes the
     // ordinary stop below.
     let mut stop = StopSignals::register().map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
     // Scripts and tests that ask for port 0 read the real address from this line.
     println!("tensorquill-server listening on {}", listener.local_addr()?);
+    // The read API's start lines, after Flight's (section 2.1): its bound address for scripts that ask
+    // for port 0, its URL, and the SSH tunnel hint when started over SSH.
+    let http_server = match http_listener {
+        Some(http_listener) => {
+            for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
+                println!("{line}");
+            }
+            let config = HttpConfig {
+                listen: http_listener.local_addr()?,
+                allow_hosts,
+                store_retry: options.retry_timeout,
+                store_id: Some(store_id.clone()),
+                protocol: PROTOCOL,
+                ..HttpConfig::default()
+            };
+            let index: Arc<dyn Index> = match &catalog {
+                Some(catalog) => Arc::new(CatalogIndex::new(catalog.reader())),
+                None => Arc::new(NoIndex),
+            };
+            let (read_store, root) = storage.object_store();
+            // The rows each rank's stream holds and has not stored (section 4), from the ingest's counters.
+            let held: Arc<dyn tensorquill_server::read::HeldRows> = ingest.clone();
+            let api = Arc::new(Api::new(config, read_store, root).with_index(index).with_held(held));
+            Some(http::start(http_listener, api)?)
+        }
+        None => None,
+    };
     let flusher = ingest.spawn_flusher();
     let watchdog = ingest.spawn_watchdog();
     // Open streams never end on their own, so do not wait for them: on a signal, stop
@@ -377,7 +481,21 @@ async fn run(args: Args) -> Result<(), Error> {
         result = serve(listener, ingest.clone(), token, tls, std::future::pending()) => result?,
         _ = stop.received() => {}
     }
-    ingest.stop([flusher, watchdog]).await?;
+    // The read API stops taking connections at once; the reads in progress have their grace beside the
+    // ingest's stop, not before it, so the last flush is not delayed by a slow reader (a read writes
+    // nothing, so dropping one at its grace loses nothing). Then the catalog, after the last put, so its
+    // clean stop is not ahead of the store.
+    let reads_stopped = http_server.map(|http_server| tokio::spawn(http_server.stop()));
+    let stopped = ingest.stop([flusher, watchdog]).await;
+    if let Some(reads_stopped) = reads_stopped {
+        if !reads_stopped.await.unwrap_or(false) {
+            eprintln!("tensorquill-server: the read API's last reads were dropped at its grace");
+        }
+    }
+    stopped?;
+    if let Some(catalog) = catalog {
+        catalog.stop().await;
+    }
     Ok(())
 }
 
