@@ -31,7 +31,7 @@ pub mod offset;
 pub mod sha256;
 pub mod sink;
 pub mod store;
-pub mod to_ingest;
+pub mod to_ingest_fr4;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

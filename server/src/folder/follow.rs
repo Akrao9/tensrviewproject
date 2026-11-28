@@ -340,7 +340,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         // The counts kept across a restart (Q13 a) are said at once, not only at the next line counted.
         if resume.lines_skipped > 0 || resume.lines_left_out > 0 {
             self.sink
-                .lines_counted(&self.key, resume.lines_skipped, resume.lines_left_out);
+                .lines_counted(&self.key, resume.lines_skipped, resume.lines_left_out)
+                .await;
         }
     }
 
@@ -470,7 +471,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
         if counts_moved {
             self.sink
-                .lines_counted(&self.key, saved.lines_skipped, saved.lines_left_out);
+                .lines_counted(&self.key, saved.lines_skipped, saved.lines_left_out)
+                .await;
         }
         self.progress.rank(&self.key, &self.file_name, |rank| {
             rank.bytes_stored = saved.offset;
@@ -693,7 +695,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             (None, Some(_)) => None,
         };
         if self.liveness.as_ref() != Some(&not_checked) {
-            self.sink.liveness(&self.key, not_checked.as_deref());
+            self.sink.liveness(&self.key, not_checked.as_deref()).await;
             self.progress
                 .rank(&self.key, &self.file_name, |rank| rank.liveness = not_checked.clone());
             self.liveness = Some(not_checked.clone());

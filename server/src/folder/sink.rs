@@ -82,10 +82,10 @@ pub trait FolderSink: Send + Sync + 'static {
 
     /// Whether the rank's liveness is judged from its beat file (section 5.4, Q10 a): `Some(reason)` when it is
     /// not (no beat file, or the records folder on a network filesystem or one whose type could not be read).
-    fn liveness(&self, key: &RankKey, not_checked: Option<&str>);
+    fn liveness(&self, key: &RankKey, not_checked: Option<&str>) -> impl Future<Output = ()> + Send;
 
     /// The rank's lines skipped and left out before the stored offset (section 2.2, Q13 a): the totals.
-    fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64);
+    fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) -> impl Future<Output = ()> + Send;
 
     /// A second writer's records files of the rank (section 7, Q12 a): listed, never stored; an empty list once
     /// there are none.

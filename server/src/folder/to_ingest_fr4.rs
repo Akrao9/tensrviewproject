@@ -82,30 +82,46 @@ impl FolderSink for Fr4Sink {
     type Rows = Fr4Rows;
 
     async fn rows(&self, key: &RankKey) -> Result<Fr4Rows, String> {
-        self.ingest.folder_rows(&key.run_id, key.rank).map(Fr4Rows).map_err(said)
+        self.ingest
+            .folder_rows(&key.run_id, key.rank)
+            .map(Fr4Rows)
+            .map_err(said)
     }
 
     async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
         match read_beat_file(bytes, &key.run_id, key.rank) {
             None => Ok(false),
-            Some(beat) => self.ingest.folder_beat(&key.run_id, key.rank, &beat).await.map_err(said),
+            Some(beat) => self
+                .ingest
+                .folder_beat(&key.run_id, key.rank, &beat)
+                .await
+                .map_err(said),
         }
     }
 
     async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
         let end = end.and_then(rank_end);
-        self.ingest.folder_end(&key.run_id, key.rank, end, attempt).await.map_err(said)
+        self.ingest
+            .folder_end(&key.run_id, key.rank, end, attempt)
+            .await
+            .map_err(said)
     }
 
-    fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
-        if let Err(status) = self.ingest.folder_liveness(&key.run_id, key.rank, not_checked) {
-            eprintln!("tensorquill-server: {key}: its liveness cannot be said ({})", said(status));
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        if let Err(status) = self.ingest.folder_liveness(&key.run_id, key.rank, not_checked).await {
+            eprintln!(
+                "tensorquill-server: {key}: its liveness cannot be said ({})",
+                said(status)
+            );
         }
     }
 
-    fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
-        if let Err(status) = self.ingest.folder_lines(&key.run_id, key.rank, skipped, left_out) {
-            eprintln!("tensorquill-server: {key}: its line counts cannot be said ({})", said(status));
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        if let Err(status) = self.ingest.folder_lines(&key.run_id, key.rank, skipped, left_out).await {
+            eprintln!(
+                "tensorquill-server: {key}: its line counts cannot be said ({})",
+                said(status)
+            );
         }
     }
 

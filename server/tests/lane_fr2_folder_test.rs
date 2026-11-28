@@ -27,7 +27,7 @@ use tensorquill_server::folder::sink::{FolderSink, RankKey, RankRows};
 use tensorquill_server::folder::store::{
     default_store_with, kept_name, key_holds_host, store_folder_name, store_key, CacheFolders,
 };
-use tensorquill_server::folder::to_ingest::IngestSink;
+use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
 use tensorquill_server::folder::{folder_not_checked, list, run, workers, FolderConfig, Progress};
 use tensorquill_server::ingest::{Ingest, IngestConfig};
 use tensorquill_server::storage::Storage;
@@ -639,14 +639,14 @@ impl FolderSink for StandIn {
         Ok(end.is_some())
     }
 
-    fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
         self.events
             .lock()
             .unwrap()
             .push(Event::Liveness(key.clone(), not_checked.map(String::from)));
     }
 
-    fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
         self.events
             .lock()
             .unwrap()
@@ -823,7 +823,7 @@ async fn killed_job_torn_tail_then_a_new_session() {
     let path = records.join("fr-torn.rank0.jsonl");
     std::fs::write(&path, case["file"].as_str().unwrap()).unwrap();
     let ingest = ingest_on(&store, 500);
-    let sink = Arc::new(IngestSink::new(ingest.clone()));
+    let sink = Arc::new(Fr4Sink::new(ingest.clone()));
     let mut f = follower(
         &records,
         "fr-torn",
@@ -1042,12 +1042,12 @@ async fn the_counts_kept_across_a_restart_are_said_at_once() {
 
 /// A sink that hands everything to the real ingest and keeps what each beat's call returned.
 struct Recording {
-    inner: IngestSink,
+    inner: Fr4Sink,
     beats: Mutex<Vec<Result<bool, String>>>,
 }
 
 impl FolderSink for Recording {
-    type Rows = tensorquill_server::folder::to_ingest::IngestStream;
+    type Rows = tensorquill_server::folder::to_ingest_fr4::Fr4Rows;
 
     async fn rows(&self, key: &RankKey) -> Result<Self::Rows, String> {
         self.inner.rows(key).await
@@ -1063,12 +1063,12 @@ impl FolderSink for Recording {
         self.inner.end(key, end, attempt).await
     }
 
-    fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
-        self.inner.liveness(key, not_checked)
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.inner.liveness(key, not_checked).await
     }
 
-    fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
-        self.inner.lines_counted(key, skipped, left_out)
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.inner.lines_counted(key, skipped, left_out).await
     }
 
     fn writers(&self, key: &RankKey, files: &[String]) {
@@ -1092,7 +1092,7 @@ async fn a_beat_through_ingest_keeps_the_file_s_attempt_order() {
     beat_file(&path, 2, 1, json!({}));
     let ingest = ingest_on(&store, 500);
     let sink = Arc::new(Recording {
-        inner: IngestSink::new(ingest.clone()),
+        inner: Fr4Sink::new(ingest.clone()),
         beats: Mutex::new(Vec::new()),
     });
     let mut f = follower(
@@ -1346,7 +1346,7 @@ async fn the_folder_of_records_is_never_written_into() {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let reader = tokio::spawn(run(
         config,
-        Arc::new(IngestSink::new(ingest.clone())),
+        Arc::new(Fr4Sink::new(ingest.clone())),
         Arc::new(OffsetStore::local(&store).unwrap()),
         progress.clone(),
         async {
@@ -1514,7 +1514,7 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
         let mut f = follower(
             &records,
             run_id,
-            Arc::new(IngestSink::new(ingest.clone())),
+            Arc::new(Fr4Sink::new(ingest.clone())),
             offsets.clone(),
             1,
             None,
@@ -1607,7 +1607,7 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
         let mut f = follower(
             &records,
             run_id,
-            Arc::new(IngestSink::new(ingest.clone())),
+            Arc::new(Fr4Sink::new(ingest.clone())),
             Arc::new(OffsetStore::local(&store).unwrap()),
             500,
             None,
@@ -1706,7 +1706,7 @@ fn first_open_measured() {
             };
             let ingest = Ingest::new(Storage::new(Arc::new(objects), "".into()), config_ingest);
             let flusher = ingest.spawn_flusher();
-            let measured = measure(config, Arc::new(IngestSink::new(ingest.clone())), offsets, ranks).await;
+            let measured = measure(config, Arc::new(Fr4Sink::new(ingest.clone())), offsets, ranks).await;
             ingest.stop([flusher]).await.unwrap();
             measured
         }
