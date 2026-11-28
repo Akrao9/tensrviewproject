@@ -167,6 +167,8 @@ impl Binary {
         let state_home = tempfile::tempdir().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
             .env("XDG_STATE_HOME", state_home.path())
+            // And no default store in the user's cache folder, should a start ever make one.
+            .env("XDG_CACHE_HOME", state_home.path().join("cache"))
             .args(["--listen", listen, "--watchdog-seconds", "0", "--store"])
             .arg(store)
             .stdout(Stdio::piped())
