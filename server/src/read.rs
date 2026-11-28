@@ -1,26 +1,28 @@
 //! The read side of the store, for the read API (`WAVE_AN_CONTRACT.md` sections 2 to 5): what each
-//! path of `http.rs` answers, read from the store alone (section 2.6, the store path; no catalog).
+//! path of `http.rs` answers, from the catalog when it serves the path and from the store alone
+//! otherwise (section 2.6, the store path).
 //!
-//! A read never writes: every call here is a `get`, a `list` or a `list_with_delimiter` on the
-//! store, and nothing here holds a lock that `ingest.rs` takes. Parquet is decoded on Tokio's blocking
-//! pool (`spawn_blocking`), so a long read does not hold a worker thread that a stream needs; how many
-//! reads run at once is bounded by `http.rs` (`HttpConfig::max_reads`).
+//! A read never writes: every call here is a `get`, a `head` or a listing of the store, or a read of
+//! the catalog, and nothing here takes a lock that `ingest.rs` takes. Decoding Parquet, building rows
+//! and writing a page's JSON run on the blocking pool of the read API's own runtime (`http.rs`), never
+//! on a worker that serves Flight; how many reads run at once is bounded by `HttpConfig::max_reads`.
 //!
-//! Two seams are left for later lanes, each behind a trait with the store path as its default:
-//! - [`RunsListing`]: the page of runs behind `GET /v1/runs`, which the catalog (lane AN-1) serves at
-//!   the seam without listing the store; [`StoreRuns`] is the store path.
-//! - [`HeldRows`]: the rows a rank's stream holds and has not written (section 4), which lane FR-4
-//!   adds to `ingest.rs`; until then no source is given and every answer carries `held: null`.
+//! Two seams, each behind a trait with the store path as its default:
+//! - [`Index`]: the runs listing, a run, its ranks, a rank's report and a run's incidents. The catalog
+//!   (lane AN-1) serves them through [`CatalogIndex`] once it is level; while it builds a run, and while
+//!   it is off, they are answered from the store, with the same bodies: both sources are turned into the
+//!   catalog's own types (`catalog::read`) and written by one set of functions here.
+//! - [`HeldRows`]: the rows a rank's stream holds and has not written (section 4), which lane FR-4 adds
+//!   to `ingest.rs`; until then no source is given and every answer carries `held: null`.
 //!
-//! JSON is written by hand ([`Json`]): this crate's `serde_json` has no `preserve_order` feature,
-//! so its `Value` sorts the keys of an object, and a document "as stored" or a map "in its stored
-//! order" (`WAVE_AL_CONTRACT.md` D1) would come back reordered. [`Json`] keeps the order it is given
-//! and reads stored documents in their own order.
+//! JSON is written by hand ([`Json`]): this crate's `serde_json` has no `preserve_order` feature, so its
+//! `Value` sorts the keys of an object. [`Json`] keeps the order it is given and reads stored documents
+//! in their own order. A document the catalog holds was written there through `Value`, so its keys come
+//! back sorted (`catalog/writer.rs`, `text`); the same document read from the store keeps its own order.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::ops::Range;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, MapArray, StructArray};
@@ -31,38 +33,48 @@ use arrow::datatypes::{
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
-use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::arrow::async_reader::{MetadataFetch, MetadataSuffixFetch};
 use parquet::arrow::ProjectionMask;
-use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaDataReader;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use crate::storage::{AttemptOrder, ATTEMPTS_FILE, SCALARS_PREFIX};
+use crate::catalog::read::{
+    FirstIncident, RankIncident, RankSummary, RanksPage, ReportSummary, RunDetail, RunSummary, RunsCursor, StoredReport,
+};
+use crate::catalog::{CatalogReader, CatalogState};
+use crate::storage::{
+    attempt_of, name_seqs, name_steps, AttemptOrder, FooterSuffixFetch, ATTEMPTS_FILE, SCALARS_PREFIX, STORE_FILE,
+};
 use crate::watchdog::MAX_RANKS;
 
 /// The read API's path version: `/v1`, and `read_api` in `/v1/status` (section 14: new numbers start at 1).
 pub const READ_API: u32 = 1;
 
 /// A page of JSON is cut here, with a token for the rest, so a page of wide rows stays bounded
-/// (section 2.4).
+/// (section 2.4). The cut is made while the page is built, part by part and batch by batch.
 pub const PAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// `/v1/runs/{run_id}` lists at most this many ranks, the lowest, and counts the rest in
-/// `ranks_omitted` (Q35), as a run's status lists its missing ranks (`watchdog::LISTED_RANKS`).
-pub const LISTED_RANKS: usize = 1_000;
+/// `ranks_omitted` (Q35), as the catalog does (`catalog::read::RUN_RANKS_LISTED`).
+pub const LISTED_RANKS: usize = crate::catalog::read::RUN_RANKS_LISTED;
 
 /// How many store requests one read makes at once when it reads many small objects (each run's
-/// `watchdog.json` for a page of runs, each rank's `incidents.json`). Not measured beyond the run
-/// listing of section 13.2.
+/// `watchdog.json` for a page of runs, each rank's `incidents.json`).
 const FAN_OUT: usize = 64;
 
 /// The first read from the end of a part when only its columns are wanted, as `storage.rs` reads a
-/// footer (the server's own footers were 7.2 to 7.7 KiB on Nov 14, 2026).
+/// footer.
 const FOOTER_PREFETCH_BYTES: usize = 64 * 1024;
+
+/// Rows a scan decodes at once: a part is read in batches of this many, and a page stops between two.
+const SCAN_BATCH_ROWS: usize = 256;
+
+/// The longest run ID a run can have on local disk: a run ID is a folder's name (255 bytes on Linux and
+/// macOS).
+pub const MAX_RUN_ID_BYTES: usize = 255;
 
 // --- JSON, written in the order given ---------------------------------------------------------
 
@@ -320,8 +332,9 @@ impl<'de> Deserialize<'de> for Json {
 
 // --- errors -------------------------------------------------------------------------------------
 
-/// An error of section 2.5: its HTTP status, its code and a sentence. `http.rs` writes it as
-/// `{"error": {"code", "message"}}`.
+/// An error of section 2.5: its HTTP status, its code and a sentence for the client. `cause`, when there
+/// is one, is for the server's log only (it can name a local path or the store's own words); `http.rs`
+/// writes the error as `{"error": {"code", "message"}}` and logs the cause of every 5xx but `busy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadError {
     pub status: u16,
@@ -329,6 +342,8 @@ pub struct ReadError {
     pub message: String,
     /// Seconds for `Retry-After`, on `busy`.
     pub retry_after: Option<u64>,
+    /// What the log says: never in the body.
+    pub cause: Option<String>,
 }
 
 impl ReadError {
@@ -338,7 +353,13 @@ impl ReadError {
             code,
             message: message.into(),
             retry_after: None,
+            cause: None,
         }
+    }
+
+    fn because(mut self, cause: impl fmt::Display) -> Self {
+        self.cause = Some(cause.to_string());
+        self
     }
 
     pub fn bad_parameter(name: &str, why: impl fmt::Display) -> Self {
@@ -354,7 +375,8 @@ impl ReadError {
     }
 
     pub fn run_not_found(run_id: &str) -> Self {
-        Self::new(404, "run_not_found", format!("the store holds no run {run_id:?}"))
+        let shown: String = run_id.chars().take(80).collect();
+        Self::new(404, "run_not_found", format!("the store holds no run {shown:?}"))
     }
 
     pub fn rank_not_found(run_id: &str, rank: i32) -> Self {
@@ -373,12 +395,29 @@ impl ReadError {
         )
     }
 
-    pub fn store(error: impl fmt::Display) -> Self {
-        Self::new(503, "store_unavailable", format!("the store did not answer: {error}"))
+    /// The store failed a request: the body says so, the log says what and where.
+    pub fn store(cause: impl fmt::Display) -> Self {
+        Self::new(
+            503,
+            "store_unavailable",
+            "the store did not answer this read; the server's log has the cause",
+        )
+        .because(cause)
     }
 
-    pub fn internal(error: impl fmt::Display) -> Self {
-        Self::new(500, "internal", format!("{error}"))
+    /// Anything else: the body says the read failed, the log says why.
+    pub fn internal(cause: impl fmt::Display) -> Self {
+        Self::new(500, "internal", "the read failed; the server's log has the cause").because(cause)
+    }
+
+    /// A stored part of the rank cannot be read (section 2.5's `internal`): the log names it.
+    fn unreadable(location: &Path, cause: impl fmt::Display) -> Self {
+        Self::new(
+            500,
+            "internal",
+            "a stored part of this rank cannot be read; the server's log names it",
+        )
+        .because(format!("{location} cannot be read: {cause}"))
     }
 
     pub fn busy(waited: std::time::Duration) -> Self {
@@ -406,7 +445,20 @@ impl ReadError {
 
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} {}: {}", self.status, self.code, self.message)
+        write!(f, "{} {}: {}", self.status, self.code, self.message)?;
+        if let Some(cause) = &self.cause {
+            write!(f, " ({cause})")?;
+        }
+        Ok(())
+    }
+}
+
+/// A catalog read's error as the read API answers it (section 2.5).
+fn from_catalog(error: crate::catalog::ReadError) -> ReadError {
+    match error {
+        crate::catalog::ReadError::Busy => ReadError::busy(crate::catalog::read::BUSY_AFTER),
+        crate::catalog::ReadError::BadParameter { name, message } => ReadError::bad_parameter(name, message),
+        crate::catalog::ReadError::Catalog(cause) => ReadError::internal(format!("the catalog: {cause}")),
     }
 }
 
@@ -497,12 +549,24 @@ impl Query {
     }
 }
 
-/// A rank given in a path: a whole number from 0 to 99,999 (`watchdog::MAX_RANKS`; Q35).
+/// A rank given in a path: a whole number from 0 to 99,999 (`watchdog::MAX_RANKS`; Q35), in its one
+/// spelling: decimal digits with no sign and no leading zero.
 pub fn parse_rank(text: &str) -> Result<i32, ReadError> {
+    let canonical =
+        text == "0" || (!text.starts_with('0') && !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()));
+    if !canonical {
+        return Err(ReadError::bad_parameter(
+            "rank",
+            format!(
+                "{text:?} is not a rank: give 0 to {} in decimal digits, with no sign or leading zero",
+                MAX_RANKS - 1
+            ),
+        ));
+    }
     let rank: i64 = text
         .parse()
-        .map_err(|_| ReadError::bad_parameter("rank", format!("{text:?} is not a whole number")))?;
-    if !(0..i64::from(MAX_RANKS)).contains(&rank) {
+        .map_err(|_| ReadError::bad_parameter("rank", format!("{text:?} is out of range")))?;
+    if rank >= i64::from(MAX_RANKS) {
         return Err(ReadError::bad_parameter(
             "rank",
             format!("{rank} is out of range: a rank is 0 to {}", MAX_RANKS - 1),
@@ -511,18 +575,28 @@ pub fn parse_rank(text: &str) -> Result<i32, ReadError> {
     Ok(rank as i32)
 }
 
+/// Whether `run_id` is one a run can have: the characters `ingest.rs` takes for a run ID (ASCII letters,
+/// digits, `-`, `_` and `.`, not `.` or `..`), and no longer than a folder's name. Any other is
+/// `run_not_found` before the store is asked.
+pub fn possible_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= MAX_RUN_ID_BYTES
+        && run_id != "."
+        && run_id != ".."
+        && run_id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 // --- page tokens --------------------------------------------------------------------------------
 
-/// A page token: JSON text as lowercase hex, so it travels in a query string as it is (the targets and
-/// `runs_listing.py` append it unencoded). Opaque to a client, which sends back the one it was given
-/// (section 2.4).
+/// A page token: JSON text as lowercase hex, so it travels in a query string as it is. Opaque to a
+/// client, which sends back the one it was given (section 2.4).
 fn token_of(document: &Json) -> String {
     document.text().bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn token_from(text: &str) -> Result<Json, ReadError> {
     let bad = || ReadError::bad_parameter("page_token", "not a token this server gave");
-    if !text.len().is_multiple_of(2) || text.len() > 2 * 1024 * 1024 {
+    if !text.len().is_multiple_of(2) || text.len() > 64 * 1024 {
         return Err(bad());
     }
     let bytes: Option<Vec<u8>> = (0..text.len())
@@ -542,7 +616,7 @@ fn token_query(document: &Json, query: &str) -> Result<(), ReadError> {
     } else {
         Err(ReadError::bad_parameter(
             "page_token",
-            "was given for another query of this path: send the same parameters with it",
+            "was given for another query: send it with the path and parameters it came with",
         ))
     }
 }
@@ -559,6 +633,40 @@ pub struct RunsQuery {
     pub page_token: Option<String>,
 }
 
+impl RunsQuery {
+    /// What a runs token is bound to: the filters, not the page's size.
+    fn filters(&self) -> String {
+        format!("{:?}|{:?}", self.project, self.state)
+    }
+
+    /// Where the page starts: the token's cursor, the same for the catalog and the store path.
+    pub fn cursor(&self) -> Result<Option<RunsCursor>, ReadError> {
+        let Some(token) = &self.page_token else {
+            return Ok(None);
+        };
+        let document = token_from(token)?;
+        token_query(&document, &self.filters())?;
+        let run_id = document
+            .get("r")
+            .and_then(Json::as_str)
+            .ok_or_else(|| ReadError::bad_parameter("page_token", "not a token this server gave"))?;
+        Ok(Some(RunsCursor {
+            status_written_ms: document.get("w").and_then(Json::as_i64),
+            run_id: run_id.to_string(),
+        }))
+    }
+
+    fn token(&self, cursor: &RunsCursor) -> String {
+        token_of(
+            &Json::obj()
+                .with("v", 1i64)
+                .with("q", self.filters())
+                .with("w", cursor.status_written_ms)
+                .with("r", cursor.run_id.as_str()),
+        )
+    }
+}
+
 /// One page of a listing: its items and the token for the next, none on the last page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Page {
@@ -566,12 +674,39 @@ pub struct Page {
     pub next_page_token: Option<String>,
 }
 
-/// The page of runs behind `GET /v1/runs`. [`StoreRuns`] answers it from the store (section 2.6);
-/// at the seam the catalog (lane AN-1) answers it from its `runs`, `ranks` and `reports` tables, and
-/// a first page then makes no store listing (section 13.2). Each item is one run, newest status
-/// first and then by run ID, with the keys `StoreRuns` writes.
-pub trait RunsListing: Send + Sync {
-    fn runs_page<'a>(&'a self, query: &'a RunsQuery) -> BoxFuture<'a, Result<Page, ReadError>>;
+/// The reads an index of the store can serve. Each gives `Ok(None)` when it does not serve this read
+/// now, and the read is answered from the store (section 2.6): every method's default, so [`NoIndex`]
+/// is the store path alone. [`CatalogIndex`] is the catalog's.
+pub trait Index: Send + Sync {
+    /// `GET /v1/runs`: newest status first, then by run ID, a run with no status last.
+    fn runs_page<'a>(&'a self, _query: &'a RunsQuery) -> BoxFuture<'a, Result<Option<Page>, ReadError>> {
+        async { Ok(None) }.boxed()
+    }
+
+    /// `GET /v1/runs/{run_id}`.
+    fn run<'a>(&'a self, _run_id: &'a str) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+        async { Ok(None) }.boxed()
+    }
+
+    /// `GET /v1/runs/{run_id}/ranks`, from just after rank `after`.
+    fn ranks_page<'a>(
+        &'a self,
+        _run_id: &'a str,
+        _limit: usize,
+        _after: Option<i32>,
+    ) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+        async { Ok(None) }.boxed()
+    }
+
+    /// `GET /v1/runs/{run_id}/ranks/{rank}/report`.
+    fn report<'a>(&'a self, _run_id: &'a str, _rank: i32) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+        async { Ok(None) }.boxed()
+    }
+
+    /// `GET /v1/runs/{run_id}/incidents`.
+    fn incidents<'a>(&'a self, _run_id: &'a str) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+        async { Ok(None) }.boxed()
+    }
 
     /// `/v1/status`'s `catalog`: `{"state": "ready" | "building" | "off", "stale": N, "built_at_ms"}`.
     fn catalog(&self) -> Json {
@@ -581,6 +716,11 @@ pub trait RunsListing: Send + Sync {
             .with("built_at_ms", Json::Null)
     }
 }
+
+/// No index: every read from the store.
+pub struct NoIndex;
+
+impl Index for NoIndex {}
 
 /// What a rank's stream holds above `stored_through` and has not written (section 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -605,66 +745,193 @@ fn held_json(held: Option<Held>) -> Json {
     })
 }
 
-// --- the store ----------------------------------------------------------------------------------
+// --- the bodies, from the catalog's types --------------------------------------------------------
 
-/// Opens the store at `location` for reading, as `Storage::open` resolves a local store: a directory or
-/// a `file://` URL. The read API serves a store on local disk in 0.1.0; `s3://` and `gs://` reads
-/// through it are 0.2.0's (D15), and such a store is refused here with the reason.
-pub fn open_local(location: &str) -> Result<(Arc<dyn ObjectStore>, Path), String> {
-    let url = match url::Url::parse(location) {
-        Ok(url) if url.scheme().len() > 1 => url,
-        _ => {
-            let dir = std::path::absolute(location).map_err(|error| format!("bad store path {location}: {error}"))?;
-            url::Url::from_directory_path(&dir).map_err(|_| format!("bad store path {location}"))?
-        }
-    };
-    match object_store::ObjectStoreScheme::parse(&url) {
-        Ok((object_store::ObjectStoreScheme::Local, root)) => {
-            Ok((Arc::new(object_store::local::LocalFileSystem::new()), root))
-        }
-        Ok(_) => Err(format!(
-            "--http-listen: the read API reads a store on local disk in this version; {}:// stores are read through it from 0.2.0",
-            url.scheme()
-        )),
-        Err(error) => Err(format!("bad store location {location}: {error}")),
+/// A count's key: the catalog keeps a missing class or `kind_checks` value as the empty string.
+fn count_key(key: &str) -> String {
+    if key.is_empty() {
+        "unknown".to_string()
+    } else {
+        key.to_string()
     }
 }
 
-/// One stored object of a rank: a part (`first` and `last` its steps) or a `scalars-*` object
-/// (`first` and `last` its `seq`), as its name gives them.
+fn counts(map: &BTreeMap<String, u64>) -> Json {
+    let mut merged: BTreeMap<String, u64> = BTreeMap::new();
+    for (key, n) in map {
+        *merged.entry(count_key(key)).or_default() += n;
+    }
+    Json::Obj(merged.into_iter().map(|(key, n)| (key, Json::UInt(n))).collect())
+}
+
+/// A JSON document kept as text (the catalog's `*_json` columns), or null.
+fn document(text: Option<&str>) -> Json {
+    text.and_then(|text| Json::parse(text.as_bytes())).unwrap_or(Json::Null)
+}
+
+fn first_incident(first: &FirstIncident) -> Json {
+    let entry = document(Some(&first.entry_json));
+    let field = |key: &str| entry.get(key).cloned().unwrap_or(Json::Null);
+    Json::obj()
+        .with("rank", first.rank)
+        .with("kind", field("kind"))
+        .with("class", field("class"))
+        .with("step", field("step"))
+}
+
+/// One run of `GET /v1/runs` (section 2.2): the catalog's `runs` row (section 1.3) with the incidents by
+/// class, the first incident and the `kind_checks` values of its ranks' reports.
+pub fn run_json(summary: &RunSummary) -> Json {
+    Json::obj()
+        .with("run_id", summary.run_id.as_str())
+        .with("project", summary.project.clone())
+        .with("name", summary.name.clone())
+        .with("state", summary.state.clone())
+        .with("last_step", summary.last_step)
+        .with("ranks", summary.ranks)
+        .with("status_written_ms", summary.status_written_ms)
+        .with("incidents", counts(&summary.incidents_by_class))
+        .with(
+            "first_incident",
+            summary.first_incident.as_ref().map_or(Json::Null, first_incident),
+        )
+        .with("kind_checks", counts(&summary.kind_checks))
+}
+
+fn report_summary_json(report: &ReportSummary) -> Json {
+    Json::obj()
+        .with("attempt", report.attempt)
+        .with("last_step", report.last_step)
+        .with("steps", report.steps)
+        .with("rebuilds", report.rebuilds)
+        .with("incidents", report.incidents)
+}
+
+/// A rank's state, from its entry of the run's status, and its report in brief: `incidents` counts the
+/// kinds with an incident (one a kind, as the catalog keeps them).
+pub fn rank_json(rank: &RankSummary) -> Json {
+    Json::obj()
+        .with("rank", rank.rank)
+        .with("state", rank.state.clone())
+        .with("severity", rank.severity.clone())
+        .with("attempt", rank.owner_attempt)
+        .with("last_step", rank.last_step)
+        .with("end_state", rank.end_state.clone())
+        .with("host", rank.host.clone())
+        .with("report", rank.report.as_ref().map_or(Json::Null, report_summary_json))
+}
+
+/// `GET /v1/runs/{run_id}`: the run as listed, `run.json`, and its lowest ranks.
+pub fn detail_json(detail: &RunDetail) -> Json {
+    let Json::Obj(mut members) = run_json(&detail.summary) else {
+        unreachable!("an object")
+    };
+    members.push(("run_id_source".into(), detail.run_id_source.clone().into()));
+    members.push(("world_size".into(), detail.world_size.into()));
+    members.push(("manifest".into(), document(detail.manifest_json.as_deref())));
+    members.push(("ranks".into(), Json::Arr(detail.ranks.iter().map(rank_json).collect())));
+    if let Some(omitted) = detail.ranks_omitted {
+        members.push(("ranks_omitted".into(), Json::UInt(omitted)));
+    }
+    Json::Obj(members)
+}
+
+fn ranks_json(run_id: &str, page: &RanksPage) -> Json {
+    let mut body = Json::obj()
+        .with("run_id", run_id)
+        .with("ranks", Json::Arr(page.ranks.iter().map(rank_json).collect()));
+    if let Some(after) = page.next {
+        body.push(
+            "next_page_token",
+            token_of(
+                &Json::obj()
+                    .with("v", 1i64)
+                    .with("q", format!("ranks|{run_id}"))
+                    .with("r", after),
+            ),
+        );
+    }
+    body
+}
+
+/// `GET .../report`: `incidents.json` with `behind` when its `last_step` is below the highest stored step
+/// of its attempt's parts (the catalog's `stored_last_step`).
+pub fn report_json(report: &StoredReport) -> Result<Json, ReadError> {
+    let Json::Obj(mut members) = document(Some(&report.document_json)) else {
+        return Err(ReadError::internal("a rank's incidents.json is not a JSON object"));
+    };
+    members.retain(|(key, _)| key != "behind");
+    let behind = report
+        .stored_last_step
+        .is_some_and(|stored| report.last_step.is_none_or(|last| last < stored));
+    members.push(("behind".into(), Json::Bool(behind)));
+    Ok(Json::Obj(members))
+}
+
+/// `GET .../incidents`: each rank's incidents, one a kind (the first of the report's entries for it), by
+/// rank, then step (none last), then kind; each with its rank.
+pub fn incidents_json(run_id: &str, incidents: &[RankIncident]) -> Json {
+    let entries = incidents
+        .iter()
+        .map(|incident| {
+            let mut members = vec![("rank".to_string(), Json::Int(incident.rank.into()))];
+            if let Json::Obj(entry) = document(Some(&incident.entry_json)) {
+                members.extend(entry.into_iter().filter(|(key, _)| key != "rank"));
+            }
+            Json::Obj(members)
+        })
+        .collect();
+    Json::obj().with("run_id", run_id).with("incidents", Json::Arr(entries))
+}
+
+/// The ranks page token's `after`: the last rank of the page before.
+fn ranks_after(run_id: &str, token: Option<&str>) -> Result<Option<i32>, ReadError> {
+    let Some(token) = token else { return Ok(None) };
+    let document = token_from(token)?;
+    token_query(&document, &format!("ranks|{run_id}"))?;
+    document
+        .get("r")
+        .and_then(Json::as_i64)
+        .and_then(|rank| i32::try_from(rank).ok())
+        .map(Some)
+        .ok_or_else(|| ReadError::bad_parameter("page_token", "not a token this server gave"))
+}
+
+// --- the store ----------------------------------------------------------------------------------
+
+/// One stored object of a rank whose name gives its range: a part (`first` and `last` its steps) or a
+/// `scalars-*` object (its `seq`).
 #[derive(Clone, Debug)]
 struct RankObject {
     attempt: i64,
-    first: Option<i64>,
-    last: Option<i64>,
+    first: i64,
+    last: i64,
     location: Path,
     size: u64,
 }
 
-/// A rank's objects from one listing, and its attempts in order with their cutoffs (`detect::resolve`).
+/// A rank's objects from one listing of its folder, and its attempts in order with their cutoffs.
+///
+/// An object is a part when its name is `part-<first>-<last>.parquet` with both steps numbers, and a
+/// scalar-only object when it is `scalars-<first>-<last>.parquet`; any other name is passed over (a
+/// copy, a file another tool left). `storage.rs` takes any `part-*.parquet` as a part
+/// (`is_part`) and reads one whose name gives no steps; this side does not.
 struct RankView {
     parts: Vec<RankObject>,
     scalars: Vec<RankObject>,
-    /// The rank's attempts, oldest first: `attempts.json` with any attempt stored but not in it placed
-    /// as `Storage::attempt_order` places it, or numeric order with no file.
     order: Vec<i64>,
-    /// Each attempt's first and last stored training step, from its parts.
+    /// Each attempt's first and last stored training step, from its parts' names.
     steps: HashMap<i64, (i64, i64)>,
-    /// Each attempt's cutoff: its rows at or past it were rolled back by a later attempt.
     cutoffs: HashMap<i64, Option<i64>>,
 }
 
 impl RankView {
-    fn position(&self, attempt: i64) -> usize {
-        self.order.iter().position(|a| *a == attempt).unwrap_or(usize::MAX)
-    }
-
-    fn kept(&self, attempt: i64, step: i64) -> bool {
-        self.cutoffs
-            .get(&attempt)
-            .copied()
-            .flatten()
-            .is_none_or(|cut| step < cut)
+    fn positions(&self) -> HashMap<i64, usize> {
+        self.order
+            .iter()
+            .enumerate()
+            .map(|(at, attempt)| (*attempt, at))
+            .collect()
     }
 
     /// `stored_through` (section 4): the newest attempt with parts, and its highest stored step.
@@ -702,6 +969,16 @@ impl RankView {
                 .collect(),
         ))
     }
+
+    /// The highest last step of the parts of `attempt` (all attempts for none): the catalog's
+    /// `stored_last_step` of a report.
+    fn stored_last_step(&self, attempt: Option<i64>) -> Option<i64> {
+        self.parts
+            .iter()
+            .filter(|part| attempt.is_none_or(|attempt| part.attempt == attempt))
+            .map(|part| part.last)
+            .max()
+    }
 }
 
 /// The cutoffs of `resolve` (`detect.rs`) over a rank's whole order, each attempt with its first
@@ -719,80 +996,555 @@ fn cutoffs(order: &[(i64, Option<i64>)]) -> HashMap<i64, Option<i64>> {
     out
 }
 
-/// The read API's view of the store: the paths it reads, each a `get` or a listing.
+/// Each rank's entry of a status's `ranks`, by rank.
+fn status_ranks(status: Option<&Json>) -> BTreeMap<i32, &Json> {
+    status
+        .and_then(|status| status.get("ranks"))
+        .and_then(Json::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|entry| Some((i32::try_from(entry.get("rank")?.as_i64()?).ok()?, entry)))
+        .collect()
+}
+
+fn string_of(document: Option<&Json>, key: &str) -> Option<String> {
+    document?.get(key)?.as_str().map(str::to_string)
+}
+
+fn integer_of(document: Option<&Json>, key: &str) -> Option<i64> {
+    document?.get(key)?.as_i64()
+}
+
+/// The catalog's `as_text`: a string as it is, anything else but null as JSON text.
+fn text_of(document: Option<&Json>, key: &str) -> Option<String> {
+    match document?.get(key)? {
+        Json::Null => None,
+        Json::Str(text) => Some(text.clone()),
+        other => Some(other.text()),
+    }
+}
+
+/// A report's incidents as the catalog keeps them: the first entry of each kind, in the report's order.
+fn incident_rows(rank: i32, report: &Json) -> Vec<RankIncident> {
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::new();
+    for entry in report.get("incidents").and_then(Json::as_array).unwrap_or(&[]) {
+        let Some(kind) = entry.get("kind").and_then(Json::as_str) else {
+            continue;
+        };
+        if !seen.insert(kind.to_string()) {
+            continue;
+        }
+        rows.push(RankIncident {
+            rank,
+            kind: kind.to_string(),
+            class: string_of(Some(entry), "class"),
+            step: integer_of(Some(entry), "step"),
+            entry_json: entry.text(),
+        });
+    }
+    rows
+}
+
+fn incident_order(incident: &RankIncident) -> (bool, i64, i32, String) {
+    (
+        incident.step.is_none(),
+        incident.step.unwrap_or(0),
+        incident.rank,
+        incident.kind.clone(),
+    )
+}
+
+fn report_summary(report: &Json, rank: i32) -> ReportSummary {
+    ReportSummary {
+        attempt: integer_of(Some(report), "attempt"),
+        last_step: integer_of(Some(report), "last_step"),
+        steps: integer_of(Some(report), "steps"),
+        rebuilds: integer_of(Some(report), "rebuilds"),
+        written_ms: None,
+        incidents: incident_rows(rank, report).len() as u64,
+    }
+}
+
+fn rank_summary(rank: i32, entry: Option<&Json>, report: Option<&Json>) -> RankSummary {
+    RankSummary {
+        rank,
+        state: string_of(entry, "state"),
+        severity: string_of(entry, "severity"),
+        owner_attempt: integer_of(entry, "attempt"),
+        last_step: integer_of(entry, "last_step"),
+        end_state: text_of(entry, "end_state"),
+        host: string_of(entry, "host"),
+        report: report.map(|report| report_summary(report, rank)),
+    }
+}
+
+/// A run's summary from its stored documents, as the catalog derives its `runs` row and its counts.
+fn run_summary(
+    run_id: &str,
+    manifest: Option<&Json>,
+    status: Option<&Json>,
+    ranks: usize,
+    reports: &[(i32, Json)],
+) -> RunSummary {
+    let mut incidents_by_class: BTreeMap<String, u64> = BTreeMap::new();
+    let mut kind_checks: BTreeMap<String, u64> = BTreeMap::new();
+    let mut first: Option<RankIncident> = None;
+    for (rank, report) in reports {
+        for incident in incident_rows(*rank, report) {
+            *incidents_by_class
+                .entry(incident.class.clone().unwrap_or_default())
+                .or_default() += 1;
+            if first
+                .as_ref()
+                .is_none_or(|known| incident_order(&incident) < incident_order(known))
+            {
+                first = Some(incident);
+            }
+        }
+        if let Some(Json::Obj(checks)) = report.get("kind_checks") {
+            for (_, check) in checks {
+                *kind_checks
+                    .entry(string_of(Some(check), "value").unwrap_or_default())
+                    .or_default() += 1;
+            }
+        }
+    }
+    RunSummary {
+        run_id: run_id.to_string(),
+        project: string_of(manifest, "project"),
+        name: string_of(manifest, "name"),
+        state: string_of(status, "summary"),
+        last_step: status_ranks(status)
+            .values()
+            .filter_map(|entry| integer_of(Some(entry), "last_step"))
+            .max(),
+        ranks: ranks as u64,
+        status_written_ms: integer_of(status, "written_at_ms"),
+        incidents_by_class,
+        first_incident: first.map(|first| FirstIncident {
+            rank: first.rank,
+            entry_json: first.entry_json,
+        }),
+        kind_checks,
+    }
+}
+
+/// A run's place in the listing: newest status first, a run with no status after every run with one, then
+/// by run ID. Compared as it is, with no arithmetic on the stored or given time.
+fn listing_key(written: Option<i64>, run_id: &str) -> (bool, Reverse<i64>, String) {
+    (written.is_none(), Reverse(written.unwrap_or(0)), run_id.to_string())
+}
+
+/// The read API's view of the store: the paths it reads, each a `get`, a `head` or a listing.
 pub struct StoreReader {
     store: Arc<dyn ObjectStore>,
     root: Path,
-    /// When the store last answered a request of this reader, in Unix milliseconds; 0 before any.
-    last_answer_ms: AtomicI64,
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
-}
-
-/// `attempt=<a>` directly under the rank's folder, as `storage.rs` reads it; 0 for an object in no
-/// such folder.
-fn attempt_of(dir: &Path, location: &Path) -> i64 {
-    location
-        .prefix_match(dir)
-        .and_then(|mut below| below.next())
-        .and_then(|part| {
-            part.as_ref()
-                .strip_prefix("attempt=")
-                .and_then(|attempt| attempt.parse().ok())
-        })
-        .unwrap_or(0)
-}
-
-/// `part-<first>-<last>.parquet` -> its steps, each of which may carry a sign, as `storage.rs` reads it.
-fn part_steps(name: &str) -> Option<(i64, i64)> {
-    let name = name.strip_prefix("part-")?.strip_suffix(".parquet")?;
-    let at = name.get(1..)?.find('-')? + 1;
-    Some((name[..at].parse().ok()?, name[at + 1..].parse().ok()?))
-}
-
-/// `scalars-<first>-<last>.parquet` -> its `seq` range, digits only.
-fn scalar_seqs(name: &str) -> Option<(i64, i64)> {
-    let name = name.strip_prefix(SCALARS_PREFIX)?.strip_suffix(".parquet")?;
-    let (first, last) = name.split_once('-')?;
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    if !digits(first) || !digits(last) {
-        return None;
+impl StoreReader {
+    pub fn new(store: Arc<dyn ObjectStore>, root: Path) -> Self {
+        Self { store, root }
     }
-    Some((first.parse().ok()?, last.parse().ok()?))
-}
 
-struct SuffixFetch<'a> {
-    store: &'a dyn ObjectStore,
-    path: &'a Path,
-    size: u64,
-}
-
-fn parquet_error(error: object_store::Error) -> ParquetError {
-    ParquetError::External(Box::new(error))
-}
-
-impl MetadataFetch for SuffixFetch<'_> {
-    fn fetch(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
-        self.store.get_range(self.path, range).map_err(parquet_error).boxed()
-    }
-}
-
-impl MetadataSuffixFetch for SuffixFetch<'_> {
-    fn fetch_suffix(&mut self, suffix: usize) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
-        let start = self.size.saturating_sub(suffix as u64);
-        let options = GetOptions {
-            range: Some(GetRange::Bounded(start..self.size)),
-            ..Default::default()
-        };
-        async move {
-            let response = self.store.get_opts(self.path, options).await.map_err(parquet_error)?;
-            response.bytes().await.map_err(parquet_error)
+    /// `/healthz`'s question to the store: its `store.json`, which every store a server has started on
+    /// holds at its root (L3). Missing, the store's root is gone or was wiped, which a listing of an
+    /// empty folder cannot tell.
+    pub async fn probe(&self) -> Result<(), String> {
+        match self.store.head(&self.root.clone().join(STORE_FILE)).await {
+            Ok(_) => Ok(()),
+            Err(object_store::Error::NotFound { .. }) => Err(format!(
+                "the store has no {STORE_FILE} at its root: it was moved, deleted or wiped since the server started"
+            )),
+            Err(error) => Err(format!("the store refused the request: {error}")),
         }
-        .boxed()
+    }
+
+    fn runs_dir(&self) -> Path {
+        self.root.clone().join("runs")
+    }
+
+    fn run_dir(&self, run_id: &str) -> Path {
+        self.runs_dir().join(run_id)
+    }
+
+    fn rank_dir(&self, run_id: &str, rank: i32) -> Path {
+        self.run_dir(run_id).join(format!("rank={rank}"))
+    }
+
+    async fn get(&self, location: &Path) -> Result<Option<Bytes>, ReadError> {
+        match self.store.get(location).await {
+            Ok(response) => Ok(Some(
+                response
+                    .bytes()
+                    .await
+                    .map_err(|error| ReadError::store(format!("{location}: {error}")))?,
+            )),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(ReadError::store(format!("{location}: {error}"))),
+        }
+    }
+
+    /// A stored JSON document in its own order; none when there is none or it is not JSON.
+    async fn document(&self, location: &Path) -> Result<Option<Json>, ReadError> {
+        Ok(self.get(location).await?.and_then(|bytes| Json::parse(&bytes)))
+    }
+
+    async fn list_dir(&self, prefix: &Path) -> Result<object_store::ListResult, ReadError> {
+        self.store
+            .list_with_delimiter(Some(prefix))
+            .await
+            .map_err(|error| ReadError::store(format!("listing {prefix}: {error}")))
+    }
+
+    async fn list_all(&self, prefix: &Path) -> Result<Vec<ObjectMeta>, ReadError> {
+        self.store
+            .list(Some(prefix))
+            .try_collect()
+            .await
+            .map_err(|error| ReadError::store(format!("listing {prefix}: {error}")))
+    }
+
+    /// The run IDs under `runs/`: one delimited listing.
+    pub async fn run_ids(&self) -> Result<Vec<String>, ReadError> {
+        let listing = self.list_dir(&self.runs_dir()).await?;
+        Ok(listing
+            .common_prefixes
+            .iter()
+            .filter_map(|prefix| prefix.filename().map(String::from))
+            .filter(|run_id| possible_run_id(run_id))
+            .collect())
+    }
+
+    /// Whether the store holds anything under `runs/<run_id>/`, and the ranks its folders name.
+    pub async fn run_folders(&self, run_id: &str) -> Result<Option<BTreeSet<i32>>, ReadError> {
+        if !possible_run_id(run_id) {
+            return Ok(None);
+        }
+        let listing = self.list_dir(&self.run_dir(run_id)).await?;
+        if listing.objects.is_empty() && listing.common_prefixes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            listing
+                .common_prefixes
+                .iter()
+                .filter_map(|prefix| prefix.filename()?.strip_prefix("rank=")?.parse::<i32>().ok())
+                .filter(|rank| (0..MAX_RANKS).contains(rank))
+                .collect(),
+        ))
+    }
+
+    pub async fn status(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
+        self.document(&self.run_dir(run_id).join("watchdog.json")).await
+    }
+
+    pub async fn manifest(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
+        self.document(&self.run_dir(run_id).join("run.json")).await
+    }
+
+    pub async fn rank_report(&self, run_id: &str, rank: i32) -> Result<Option<Json>, ReadError> {
+        self.document(&self.rank_dir(run_id, rank).join("incidents.json")).await
+    }
+
+    /// A run's ranks: those with a folder in the store and those its status lists.
+    async fn ranks_of(&self, run_id: &str, status: Option<&Json>) -> Result<Option<BTreeSet<i32>>, ReadError> {
+        let Some(mut ranks) = self.run_folders(run_id).await? else {
+            return Ok(None);
+        };
+        ranks.extend(status_ranks(status).keys().copied());
+        Ok(Some(ranks))
+    }
+
+    /// Whether `rank` is one of the run's (a folder, or an entry of its status).
+    pub async fn has_rank(&self, run_id: &str, rank: i32) -> Result<bool, ReadError> {
+        let listing = self.list_dir(&self.rank_dir(run_id, rank)).await?;
+        if !listing.objects.is_empty() || !listing.common_prefixes.is_empty() {
+            return Ok(true);
+        }
+        Ok(status_ranks(self.status(run_id).await?.as_ref()).contains_key(&rank))
+    }
+
+    /// Every rank's report of a run, for the ranks given.
+    async fn reports(&self, run_id: &str, ranks: impl IntoIterator<Item = i32>) -> Result<Vec<(i32, Json)>, ReadError> {
+        let found: Vec<(i32, Option<Json>)> = futures::stream::iter(ranks)
+            .map(|rank| async move { self.rank_report(run_id, rank).await.map(|report| (rank, report)) })
+            .buffered(FAN_OUT)
+            .try_collect()
+            .await?;
+        Ok(found
+            .into_iter()
+            .filter_map(|(rank, report)| Some((rank, report?)))
+            .collect())
+    }
+
+    /// A rank's objects from one listing of its folder, its attempt order and its cutoffs. Nothing is
+    /// read but `attempts.json`.
+    async fn rank_view(&self, run_id: &str, rank: i32) -> Result<RankView, ReadError> {
+        let dir = self.rank_dir(run_id, rank);
+        let objects = self.list_all(&dir).await?;
+        let mut parts = Vec::new();
+        let mut scalars = Vec::new();
+        let mut attempts_file = false;
+        for object in &objects {
+            let Some(name) = object.location.filename() else {
+                continue;
+            };
+            let attempt = attempt_of(&dir, &object.location);
+            let entry = |(first, last): (i64, i64)| RankObject {
+                attempt,
+                first,
+                last,
+                location: object.location.clone(),
+                size: object.size,
+            };
+            if name == ATTEMPTS_FILE {
+                attempts_file |= object
+                    .location
+                    .prefix_match(&dir)
+                    .is_some_and(|below| below.count() == 1);
+            } else if name.starts_with("part-") {
+                parts.extend(name_steps(&object.location).map(entry));
+            } else if name.starts_with(SCALARS_PREFIX) {
+                scalars.extend(name_seqs(&object.location).map(entry));
+            }
+        }
+        let mut with_rows: Vec<i64> = parts.iter().chain(&scalars).map(|object| object.attempt).collect();
+        with_rows.sort_unstable();
+        with_rows.dedup();
+        let listed = if attempts_file {
+            self.get(&dir.clone().join(ATTEMPTS_FILE))
+                .await?
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|document| AttemptOrder::from_json(&document))
+        } else {
+            None
+        };
+        let order = match listed {
+            Some(mut order) => {
+                order.place_unlisted(&with_rows);
+                order.attempts()
+            }
+            None => AttemptOrder::legacy(&with_rows, None).attempts(),
+        };
+        let mut steps: HashMap<i64, (i64, i64)> = HashMap::new();
+        for part in &parts {
+            let known = steps.entry(part.attempt).or_insert((part.first, part.last));
+            *known = (known.0.min(part.first), known.1.max(part.last));
+        }
+        let firsts: Vec<(i64, Option<i64>)> = order
+            .iter()
+            .map(|attempt| (*attempt, steps.get(attempt).map(|(first, _)| *first)))
+            .collect();
+        Ok(RankView {
+            cutoffs: cutoffs(&firsts),
+            parts,
+            scalars,
+            order,
+            steps,
+        })
+    }
+
+    /// The bytes of a part or scalars object that was listed; one that is gone is a store error.
+    async fn object_bytes(&self, object: &RankObject) -> Result<Bytes, ReadError> {
+        self.get(&object.location)
+            .await?
+            .ok_or_else(|| ReadError::store(format!("{} was listed and is gone", object.location)))
+    }
+
+    /// The top-level column names of a part, from its footer alone.
+    async fn part_columns(&self, object: &RankObject) -> Result<Vec<String>, ReadError> {
+        let metadata = ParquetMetaDataReader::new()
+            .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
+            .load_via_suffix_and_finish(FooterSuffixFetch {
+                store: self.store.as_ref(),
+                path: &object.location,
+                size: object.size,
+            })
+            .await
+            .map_err(|error| ReadError::unreadable(&object.location, error))?;
+        Ok(metadata
+            .file_metadata()
+            .schema_descr()
+            .root_schema()
+            .get_fields()
+            .iter()
+            .map(|field| field.name().to_string())
+            .collect())
+    }
+
+    /// `GET /v1/runs/{run_id}/status`: `watchdog.json` as stored.
+    pub async fn status_text(&self, run_id: &str) -> Result<String, ReadError> {
+        let bytes = self
+            .get(&self.run_dir(run_id).join("watchdog.json"))
+            .await?
+            .ok_or_else(|| ReadError::not_found(format!("run {run_id:?} has no watchdog.json yet")))?;
+        let document = Json::parse(&bytes)
+            .ok_or_else(|| ReadError::internal(format!("watchdog.json of run {run_id:?} is not JSON")))?;
+        Ok(document.text())
+    }
+
+    /// `GET /v1/runs` from the store: one delimited listing of `runs/` and every run's `watchdog.json`
+    /// (its `run.json` when it has no status or a project is asked for); then, for the page's runs, a
+    /// delimited listing of the run's folder and each rank's `incidents.json`. A run is listed once its
+    /// `run.json` or `watchdog.json` is stored, as the catalog lists it.
+    pub async fn runs_page(&self, query: &RunsQuery) -> Result<Page, ReadError> {
+        let after = query.cursor()?;
+        let ids = self.run_ids().await?;
+        let mut runs: Vec<(String, Option<Json>, Option<Json>)> = futures::stream::iter(ids)
+            .map(|run_id| async move {
+                let status = self.status(&run_id).await?;
+                let manifest = if status.is_none() || query.project.is_some() {
+                    self.manifest(&run_id).await?
+                } else {
+                    None
+                };
+                Ok::<_, ReadError>((run_id, status, manifest))
+            })
+            .buffer_unordered(FAN_OUT)
+            .try_collect()
+            .await?;
+        runs.retain(|(_, status, manifest)| {
+            (status.is_some() || manifest.is_some())
+                && query
+                    .state
+                    .as_deref()
+                    .is_none_or(|wanted| string_of(status.as_ref(), "summary").as_deref() == Some(wanted))
+                && query
+                    .project
+                    .as_deref()
+                    .is_none_or(|wanted| string_of(manifest.as_ref(), "project").as_deref() == Some(wanted))
+        });
+        let key = |(run_id, status, _): &(String, Option<Json>, Option<Json>)| {
+            listing_key(integer_of(status.as_ref(), "written_at_ms"), run_id)
+        };
+        runs.sort_by_cached_key(key);
+        if let Some(after) = &after {
+            let after = listing_key(after.status_written_ms, &after.run_id);
+            runs.retain(|run| key(run) > after);
+        }
+        let more = runs.len() > query.limit;
+        runs.truncate(query.limit);
+        let next_page_token = match (more, runs.last()) {
+            (true, Some((run_id, status, _))) => Some(query.token(&RunsCursor {
+                status_written_ms: integer_of(status.as_ref(), "written_at_ms"),
+                run_id: run_id.clone(),
+            })),
+            _ => None,
+        };
+        let items: Vec<Json> = futures::stream::iter(runs)
+            .map(|(run_id, status, manifest)| async move {
+                let manifest = match manifest {
+                    Some(manifest) => Some(manifest),
+                    None => self.manifest(&run_id).await?,
+                };
+                let ranks = self.ranks_of(&run_id, status.as_ref()).await?.unwrap_or_default();
+                let reports = self.reports(&run_id, ranks.iter().copied()).await?;
+                Ok::<_, ReadError>(run_json(&run_summary(
+                    &run_id,
+                    manifest.as_ref(),
+                    status.as_ref(),
+                    ranks.len(),
+                    &reports,
+                )))
+            })
+            .buffered(FAN_OUT)
+            .try_collect()
+            .await?;
+        Ok(Page { items, next_page_token })
+    }
+
+    /// `GET /v1/runs/{run_id}` from the store; none for a run the store does not hold.
+    pub async fn run_detail(&self, run_id: &str) -> Result<Option<RunDetail>, ReadError> {
+        let status = self.status(run_id).await?;
+        let Some(ranks) = self.ranks_of(run_id, status.as_ref()).await? else {
+            return Ok(None);
+        };
+        let manifest = self.manifest(run_id).await?;
+        let reports = self.reports(run_id, ranks.iter().copied()).await?;
+        let entries = status_ranks(status.as_ref());
+        let by_rank: BTreeMap<i32, &Json> = reports.iter().map(|(rank, report)| (*rank, report)).collect();
+        let listed: Vec<RankSummary> = ranks
+            .iter()
+            .take(LISTED_RANKS)
+            .map(|rank| rank_summary(*rank, entries.get(rank).copied(), by_rank.get(rank).copied()))
+            .collect();
+        let omitted = ranks.len().saturating_sub(listed.len());
+        Ok(Some(RunDetail {
+            summary: run_summary(run_id, manifest.as_ref(), status.as_ref(), ranks.len(), &reports),
+            run_id_source: string_of(manifest.as_ref(), "run_id_source"),
+            world_size: integer_of(status.as_ref(), "world_size")
+                .or_else(|| integer_of(manifest.as_ref(), "world_size")),
+            manifest_json: manifest.as_ref().map(Json::text),
+            ranks: listed,
+            ranks_omitted: (omitted > 0).then_some(omitted as u64),
+        }))
+    }
+
+    /// `GET /v1/runs/{run_id}/ranks` from the store; none for a run the store does not hold.
+    pub async fn ranks_page(
+        &self,
+        run_id: &str,
+        limit: usize,
+        after: Option<i32>,
+    ) -> Result<Option<RanksPage>, ReadError> {
+        let status = self.status(run_id).await?;
+        let Some(ranks) = self.ranks_of(run_id, status.as_ref()).await? else {
+            return Ok(None);
+        };
+        let entries = status_ranks(status.as_ref());
+        let mut left: Vec<i32> = ranks
+            .into_iter()
+            .filter(|rank| after.is_none_or(|after| *rank > after))
+            .collect();
+        let more = left.len() > limit;
+        left.truncate(limit);
+        let reports = self.reports(run_id, left.iter().copied()).await?;
+        let by_rank: BTreeMap<i32, &Json> = reports.iter().map(|(rank, report)| (*rank, report)).collect();
+        let summaries: Vec<RankSummary> = left
+            .iter()
+            .map(|rank| rank_summary(*rank, entries.get(rank).copied(), by_rank.get(rank).copied()))
+            .collect();
+        let next = if more { left.last().copied() } else { None };
+        Ok(Some(RanksPage { ranks: summaries, next }))
+    }
+
+    /// `GET .../report` from the store; none when the rank has no `incidents.json`.
+    pub async fn stored_report(&self, run_id: &str, rank: i32) -> Result<Option<StoredReport>, ReadError> {
+        let Some(report) = self.rank_report(run_id, rank).await? else {
+            return Ok(None);
+        };
+        let view = self.rank_view(run_id, rank).await?;
+        let attempt = integer_of(Some(&report), "attempt");
+        Ok(Some(StoredReport {
+            attempt,
+            last_step: integer_of(Some(&report), "last_step"),
+            stored_last_step: view.stored_last_step(attempt),
+            document_json: report.text(),
+        }))
+    }
+
+    /// `GET .../incidents` from the store; none for a run the store does not hold.
+    pub async fn rank_incidents(&self, run_id: &str) -> Result<Option<Vec<RankIncident>>, ReadError> {
+        let status = self.status(run_id).await?;
+        let Some(ranks) = self.ranks_of(run_id, status.as_ref()).await? else {
+            return Ok(None);
+        };
+        let mut incidents: Vec<RankIncident> = self
+            .reports(run_id, ranks)
+            .await?
+            .iter()
+            .flat_map(|(rank, report)| incident_rows(*rank, report))
+            .collect();
+        incidents.sort_by_key(|incident| {
+            (
+                incident.rank,
+                incident.step.is_none(),
+                incident.step.unwrap_or(0),
+                incident.kind.clone(),
+            )
+        });
+        Ok(Some(incidents))
     }
 }
 
@@ -1020,10 +1772,11 @@ impl Kind {
             .collect()
     }
 
-    /// The value at `row` of a batch, none where the row has none.
-    fn value(&self, batch: &RecordBatch, row: usize) -> Option<f64> {
+    /// The value at `row` of a batch, none where the row has none. A logged scalar comes back as it was
+    /// recorded (`scalar_value`); every other kind is a number.
+    fn value(&self, batch: &RecordBatch, row: usize) -> Option<Json> {
         let column = |name: &str| batch.column_by_name(name).map(|array| array.as_ref());
-        match self {
+        let number = match self {
             Kind::Column(name) => number(column(name)?, row),
             Kind::Lr => {
                 let lr = column("lr")?;
@@ -1042,24 +1795,32 @@ impl Kind {
                 let at = map_entry(map, row, key)?;
                 number(map.values().as_ref(), at)
             }
-            Kind::Scalar(key) => {
-                let from_map = column("scalars")
-                    .and_then(|array| array.as_map_opt())
-                    .filter(|map| !map.is_null(row));
-                if let Some(map) = from_map {
-                    let at = map_entry(map, row, key)?;
-                    return number(map.values().as_ref(), at);
-                }
-                // A row whose `scalars` the column could not hold carries them in `extra_json`, as
-                // `detect.rs` and Python's `row_to_record` read it.
-                let extra = text(column("extra_json")?, row).filter(|extra| extra.contains("\"scalars\""))?;
-                let document: serde_json::Value = serde_json::from_str(extra).ok()?;
-                json_number(document.get("scalars")?.get(key.as_str())?)
-            }
+            Kind::Scalar(key) => return scalar_value(batch, row, key),
             Kind::Layer(owner, field) => struct_entry(batch, row, "layers", "layers_json", owner, field),
             Kind::Moe(owner, field) => struct_entry(batch, row, "moe_stats", "moe_stats_json", owner, field),
+        };
+        number.map(Json::Float)
+    }
+}
+
+/// A logged scalar's value at a row as Python's `row_to_record` rebuilds it (`flight.py`): the
+/// `scalars` map, with `extra_json`'s `scalars` laid over it, an entry there standing over the map's
+/// (an integer the column holds only rounded, a Boolean, a value the column cannot hold at all). A
+/// null is no value, as `merged_scalar_points` takes it.
+fn scalar_value(batch: &RecordBatch, row: usize, key: &str) -> Option<Json> {
+    let extra = batch
+        .column_by_name("extra_json")
+        .and_then(|column| text(column.as_ref(), row))
+        .filter(|extra| extra.contains("\"scalars\""))
+        .and_then(|extra| Json::parse(extra.as_bytes()));
+    if let Some(Json::Obj(scalars)) = extra.as_ref().and_then(|extra| extra.get("scalars")) {
+        if let Some((_, value)) = scalars.iter().find(|(name, _)| name == key) {
+            return (!value.is_null()).then(|| value.clone());
         }
     }
+    let map = batch.column_by_name("scalars")?.as_map_opt()?;
+    let at = map_entry(map, row, key)?;
+    number(map.values().as_ref(), at).map(Json::Float)
 }
 
 /// `owner.field` of a map of structs (protocol 5) or of its JSON text column (protocol 4).
@@ -1073,8 +1834,18 @@ fn struct_entry(batch: &RecordBatch, row: usize, typed: &str, json: &str, owner:
     json_number(document.get(owner)?.get(field)?)
 }
 
-/// One point of a series: its attempt, its step and its value.
-type Point = (i64, i64, f64);
+/// One point of a series: its attempt, its step, its `seq` (none for a training row) and its value.
+type Point = (i64, i64, Option<i64>, Json);
+
+/// The number a point is ordered by in the buckets: a Boolean as 0 or 1, a string (the SDK's "nan",
+/// "inf", "-inf", or any other) and anything else not a number as non-finite, as the contract test's
+/// `series` takes any string.
+fn point_number(value: &Json) -> f64 {
+    match value {
+        Json::Bool(value) => f64::from(u8::from(*value)),
+        other => other.as_f64().unwrap_or(f64::NAN),
+    }
+}
 
 /// Section 3.1's buckets (Q8): every point when there are no more than `limit`; otherwise
 /// `B = (limit - 2) / 3` buckets by position, each keeping its lowest finite value, its highest finite
@@ -1169,10 +1940,11 @@ impl RowsQuery {
         })
     }
 
-    /// What a token is bound to: every parameter but the page's size and the token.
-    fn fingerprint(&self) -> String {
+    /// What a token is bound to: its run and rank, and every parameter but the page's size and the
+    /// token.
+    fn fingerprint(&self, run_id: &str, rank: i32) -> String {
         format!(
-            "{}|{:?}|{:?}|{}",
+            "{run_id}|{rank}|{}|{:?}|{:?}|{}",
             self.columns.join(","),
             self.from_step,
             self.to_step,
@@ -1185,648 +1957,299 @@ fn in_range(step: i64, from: Option<i64>, to: Option<i64>) -> bool {
     from.is_none_or(|from| step >= from) && to.is_none_or(|to| step < to)
 }
 
-/// A part's steps meet `[from, to)`: unknown steps always do.
+/// An object's range meets `[from, to)`.
 fn meets(object: &RankObject, from: Option<i64>, to: Option<i64>) -> bool {
-    match (object.first, object.last) {
-        (Some(first), Some(last)) => from.is_none_or(|from| last >= from) && to.is_none_or(|to| first < to),
-        _ => true,
+    from.is_none_or(|from| object.last >= from) && to.is_none_or(|to| object.first < to)
+}
+
+/// Decodes the columns `wanted` of a Parquet object (those it has) batch by batch, handing each batch to
+/// `each` until it says to stop; gives the object's own top-level column names. On the blocking pool.
+fn decode(bytes: Bytes, wanted: &[String], mut each: impl FnMut(&RecordBatch) -> bool) -> Result<Vec<String>, String> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(|error| error.to_string())?;
+    let names: Vec<String> = builder
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    let kept: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| wanted.iter().any(|wanted| wanted == *name))
+        .map(|(index, _)| index)
+        .collect();
+    let mask = ProjectionMask::roots(builder.parquet_schema(), kept);
+    let reader = builder
+        .with_projection(mask)
+        .with_batch_size(SCAN_BATCH_ROWS)
+        .build()
+        .map_err(|error| error.to_string())?;
+    for batch in reader {
+        if !each(&batch.map_err(|error| error.to_string())?) {
+            break;
+        }
+    }
+    Ok(names)
+}
+
+/// Runs `work` on the blocking pool of the runtime the read is on (the read API's own).
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, ReadError> {
+    tokio::task::spawn_blocking(work).await.map_err(ReadError::internal)
+}
+
+/// One scanned row: its place in the scan's order, and its JSON text.
+struct ScanRow {
+    key: (usize, i64),
+    attempt: i64,
+    step: i64,
+    text: String,
+}
+
+/// What a scan keeps of a part's rows, and in what order (section 3.2).
+struct Plan {
+    run_id: String,
+    rank: i32,
+    columns: Vec<String>,
+    from: Option<i64>,
+    to: Option<i64>,
+    all: bool,
+    cutoffs: HashMap<i64, Option<i64>>,
+    positions: HashMap<i64, usize>,
+    /// The key of the token's row: the page starts after it.
+    after: Option<(usize, i64)>,
+    page_size: usize,
+}
+
+impl Plan {
+    fn key(&self, attempt: i64, step: i64) -> (usize, i64) {
+        if self.all {
+            (self.positions.get(&attempt).copied().unwrap_or(usize::MAX), step)
+        } else {
+            (0, step)
+        }
+    }
+
+    fn wanted(&self, attempt: i64, step: i64) -> bool {
+        in_range(step, self.from, self.to)
+            && (self.all
+                || self
+                    .cutoffs
+                    .get(&attempt)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|cut| step < cut))
+            && self.after.is_none_or(|after| self.key(attempt, step) > after)
+    }
+
+    /// The rows of one part this page can use, as JSON text, in the part's order, at most a page of them
+    /// (rows and bytes) while the part's rows come in order. Gives the part's columns and its rows.
+    fn scan(&self, bytes: Bytes, attempt: i64) -> Result<(Vec<String>, Vec<ScanRow>), String> {
+        let mut rows: Vec<ScanRow> = Vec::new();
+        let mut size = 0usize;
+        let mut ordered = true;
+        let mut wanted: Vec<String> = IDENTITY.iter().map(|name| name.to_string()).collect();
+        wanted.extend(self.columns.iter().cloned());
+        let names = decode(bytes, &wanted, |batch| {
+            let Some(steps) = batch.column_by_name("step") else {
+                return true;
+            };
+            let runs = batch.column_by_name("run_id");
+            let ranks = batch.column_by_name("rank");
+            let named: Vec<Option<&ArrayRef>> = self.columns.iter().map(|name| batch.column_by_name(name)).collect();
+            for row in 0..batch.num_rows() {
+                let Some(step) = integer(steps.as_ref(), row) else {
+                    continue;
+                };
+                if !self.wanted(attempt, step) {
+                    continue;
+                }
+                let key = self.key(attempt, step);
+                ordered &= rows.last().is_none_or(|last| last.key <= key);
+                let mut json = Json::obj()
+                    .with(
+                        "run_id",
+                        runs.and_then(|runs| text(runs.as_ref(), row)).unwrap_or(&self.run_id),
+                    )
+                    .with(
+                        "rank",
+                        ranks
+                            .and_then(|ranks| integer(ranks.as_ref(), row))
+                            .unwrap_or(self.rank.into()),
+                    )
+                    .with("attempt", attempt)
+                    .with("step", step);
+                for (name, column) in self.columns.iter().zip(&named) {
+                    json.push(name, column.map_or(Json::Null, |column| cell(column.as_ref(), row)));
+                }
+                let text = json.text();
+                size += text.len() + 1;
+                rows.push(ScanRow {
+                    key,
+                    attempt,
+                    step,
+                    text,
+                });
+                if ordered && (rows.len() > self.page_size || size > PAGE_BYTES) {
+                    return false;
+                }
+            }
+            true
+        })?;
+        Ok((names, rows))
     }
 }
 
-/// One scanned row: its key and its JSON.
-struct ScanRow {
-    attempt: i64,
-    step: i64,
-    json: Json,
-}
-
-/// The rows read from one part for a scan.
-struct ScanPart {
-    columns: Vec<String>,
-    rows: Vec<ScanRow>,
+/// Sorts what a scan holds and keeps what a page can use: at most `page_size + 1` rows, and no row
+/// after the first that takes the page past `PAGE_BYTES`. Gives whether the page is full.
+fn trim(rows: &mut Vec<ScanRow>, page_size: usize) -> bool {
+    rows.sort_by_key(|row| row.key);
+    let mut size = 0usize;
+    let mut keep = 0usize;
+    for row in rows.iter() {
+        if keep > page_size || size > PAGE_BYTES {
+            break;
+        }
+        size += row.text.len() + 1;
+        keep += 1;
+    }
+    rows.truncate(keep);
+    rows.len() > page_size || size > PAGE_BYTES
 }
 
 impl StoreReader {
-    pub fn new(store: Arc<dyn ObjectStore>, root: Path) -> Self {
-        Self {
-            store,
-            root,
-            last_answer_ms: AtomicI64::new(0),
-        }
-    }
-
-    /// When the store last answered a request of this reader (Unix milliseconds), 0 before any.
-    pub fn last_answer_ms(&self) -> i64 {
-        self.last_answer_ms.load(Ordering::Relaxed)
-    }
-
-    fn answered(&self) {
-        self.last_answer_ms.store(now_ms(), Ordering::Relaxed);
-    }
-
-    /// Asks the store one cheap question (a listing of the store root's `runs/`, delimited) and says
-    /// whether it answered: `/healthz`'s probe when no read has had an answer recently.
-    pub async fn probe(&self) -> bool {
-        self.list_dir(&self.runs_dir()).await.is_ok()
-    }
-
-    fn runs_dir(&self) -> Path {
-        self.root.clone().join("runs")
-    }
-
-    fn run_dir(&self, run_id: &str) -> Path {
-        self.runs_dir().join(run_id)
-    }
-
-    fn rank_dir(&self, run_id: &str, rank: i32) -> Path {
-        self.run_dir(run_id).join(format!("rank={rank}"))
-    }
-
-    /// The bytes of an object, none when there is none.
-    async fn get(&self, location: &Path) -> Result<Option<Bytes>, ReadError> {
-        match self.store.get(location).await {
-            Ok(response) => {
-                let bytes = response.bytes().await.map_err(ReadError::store)?;
-                self.answered();
-                Ok(Some(bytes))
-            }
-            Err(object_store::Error::NotFound { .. }) => {
-                self.answered();
-                Ok(None)
-            }
-            Err(error) => Err(ReadError::store(error)),
-        }
-    }
-
-    /// A stored JSON document in its own order; none when there is none or it is not JSON.
-    async fn document(&self, location: &Path) -> Result<Option<Json>, ReadError> {
-        Ok(self.get(location).await?.and_then(|bytes| Json::parse(&bytes)))
-    }
-
-    async fn list_dir(&self, prefix: &Path) -> Result<object_store::ListResult, ReadError> {
-        let listing = self
-            .store
-            .list_with_delimiter(Some(prefix))
-            .await
-            .map_err(ReadError::store)?;
-        self.answered();
-        Ok(listing)
-    }
-
-    async fn list_all(&self, prefix: &Path) -> Result<Vec<ObjectMeta>, ReadError> {
-        let objects: Vec<ObjectMeta> = self
-            .store
-            .list(Some(prefix))
-            .try_collect()
-            .await
-            .map_err(ReadError::store)?;
-        self.answered();
-        Ok(objects)
-    }
-
-    /// The run IDs under `runs/`: one delimited listing.
-    pub async fn run_ids(&self) -> Result<Vec<String>, ReadError> {
-        let listing = self.list_dir(&self.runs_dir()).await?;
-        Ok(listing
-            .common_prefixes
-            .iter()
-            .filter_map(|prefix| prefix.filename().map(String::from))
-            .collect())
-    }
-
-    /// Whether the store holds anything under `runs/<run_id>/`, and the ranks its folders name.
-    pub async fn run_folders(&self, run_id: &str) -> Result<Option<BTreeSet<i32>>, ReadError> {
-        let listing = self.list_dir(&self.run_dir(run_id)).await?;
-        if listing.objects.is_empty() && listing.common_prefixes.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(
-            listing
-                .common_prefixes
-                .iter()
-                .filter_map(|prefix| prefix.filename()?.strip_prefix("rank=")?.parse::<i32>().ok())
-                .filter(|rank| (0..MAX_RANKS).contains(rank))
-                .collect(),
-        ))
-    }
-
-    pub async fn status(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
-        self.document(&self.run_dir(run_id).join("watchdog.json")).await
-    }
-
-    pub async fn manifest(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
-        self.document(&self.run_dir(run_id).join("run.json")).await
-    }
-
-    pub async fn rank_report(&self, run_id: &str, rank: i32) -> Result<Option<Json>, ReadError> {
-        self.document(&self.rank_dir(run_id, rank).join("incidents.json")).await
-    }
-
-    /// A run's ranks: those with a folder in the store and those its status lists.
-    async fn ranks_of(&self, run_id: &str, status: Option<&Json>) -> Result<Option<BTreeSet<i32>>, ReadError> {
-        let folders = self.run_folders(run_id).await?;
-        let Some(mut ranks) = folders else {
-            return Ok(None);
-        };
-        ranks.extend(status_ranks(status).keys().copied());
-        Ok(Some(ranks))
-    }
-
-    /// Whether `rank` is one of the run's (a folder, or an entry of its status).
-    pub async fn has_rank(&self, run_id: &str, rank: i32) -> Result<bool, ReadError> {
-        let listing = self.list_dir(&self.rank_dir(run_id, rank)).await?;
-        if !listing.objects.is_empty() || !listing.common_prefixes.is_empty() {
-            return Ok(true);
-        }
-        Ok(status_ranks(self.status(run_id).await?.as_ref()).contains_key(&rank))
-    }
-
-    /// A rank's objects from one listing of its folder, its attempt order and its cutoffs. A part whose
-    /// name gives no steps is read for its `step` column.
-    async fn rank_view(&self, run_id: &str, rank: i32) -> Result<RankView, ReadError> {
-        let dir = self.rank_dir(run_id, rank);
-        let objects = self.list_all(&dir).await?;
-        let mut parts = Vec::new();
-        let mut scalars = Vec::new();
-        let mut attempts_file = false;
-        for object in &objects {
-            let Some(name) = object.location.filename() else {
-                continue;
-            };
-            let attempt = attempt_of(&dir, &object.location);
-            let entry = |range: Option<(i64, i64)>| RankObject {
-                attempt,
-                first: range.map(|(first, _)| first),
-                last: range.map(|(_, last)| last),
-                location: object.location.clone(),
-                size: object.size,
-            };
-            if !name.ends_with(".parquet") {
-                attempts_file |= name == ATTEMPTS_FILE
-                    && object
-                        .location
-                        .prefix_match(&dir)
-                        .is_some_and(|below| below.count() == 1);
-            } else if name.starts_with("part-") {
-                parts.push(entry(part_steps(name)));
-            } else if name.starts_with(SCALARS_PREFIX) {
-                scalars.push(entry(scalar_seqs(name)));
-            }
-        }
-        for part in parts.iter_mut().filter(|part| part.first.is_none()) {
-            let steps = self
-                .read_part(part.location.clone(), vec!["step".into()], |batches, _| {
-                    let steps: Vec<i64> = batches
-                        .iter()
-                        .filter_map(|batch| batch.column_by_name("step"))
-                        .flat_map(|steps| {
-                            (0..steps.len())
-                                .filter_map(|row| integer(steps.as_ref(), row))
-                                .collect::<Vec<_>>()
-                        })
-                        .collect();
-                    (steps.iter().min().copied(), steps.iter().max().copied())
-                })
-                .await?;
-            (part.first, part.last) = steps;
-        }
-        let mut with_rows: Vec<i64> = parts.iter().chain(&scalars).map(|object| object.attempt).collect();
-        with_rows.sort_unstable();
-        with_rows.dedup();
-        let listed = if attempts_file {
-            self.get(&dir.clone().join(ATTEMPTS_FILE))
-                .await?
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .and_then(|document| AttemptOrder::from_json(&document))
-        } else {
-            None
-        };
-        let order = match listed {
-            Some(mut order) => {
-                order.place_unlisted(&with_rows);
-                order.attempts()
-            }
-            None => AttemptOrder::legacy(&with_rows, None).attempts(),
-        };
-        let mut steps: HashMap<i64, (i64, i64)> = HashMap::new();
-        for part in &parts {
-            if let (Some(first), Some(last)) = (part.first, part.last) {
-                let known = steps.entry(part.attempt).or_insert((first, last));
-                *known = (known.0.min(first), known.1.max(last));
-            }
-        }
-        let firsts: Vec<(i64, Option<i64>)> = order
-            .iter()
-            .map(|attempt| (*attempt, steps.get(attempt).map(|(first, _)| *first)))
-            .collect();
-        Ok(RankView {
-            cutoffs: cutoffs(&firsts),
-            parts,
-            scalars,
-            order,
-            steps,
-        })
-    }
-
-    /// Reads the columns `wanted` of a Parquet object (those it has) and hands the batches and the
-    /// object's own top-level column names to `then`, both on the blocking pool.
-    async fn read_part<T: Send + 'static>(
-        &self,
-        location: Path,
-        wanted: Vec<String>,
-        then: impl FnOnce(&[RecordBatch], Vec<String>) -> T + Send + 'static,
-    ) -> Result<T, ReadError> {
-        let bytes = self
-            .get(&location)
-            .await?
-            .ok_or_else(|| ReadError::store(format!("{location} was listed and is gone")))?;
-        let name = location.to_string();
-        tokio::task::spawn_blocking(move || -> Result<T, ReadError> {
-            let unreadable = |error: ParquetError| ReadError::internal(format!("{name} cannot be read: {error}"));
-            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(unreadable)?;
-            let names: Vec<String> = builder
-                .schema()
-                .fields()
-                .iter()
-                .map(|field| field.name().clone())
-                .collect();
-            let kept: Vec<usize> = names
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| wanted.iter().any(|wanted| wanted == *name))
-                .map(|(index, _)| index)
-                .collect();
-            let mask = ProjectionMask::roots(builder.parquet_schema(), kept);
-            let batches = builder
-                .with_projection(mask)
-                .build()
-                .map_err(unreadable)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| ReadError::internal(format!("{name} cannot be read: {error}")))?;
-            Ok(then(&batches, names))
-        })
-        .await
-        .map_err(ReadError::internal)?
-    }
-
-    /// The top-level column names of a part, from its footer alone.
-    async fn part_columns(&self, object: &RankObject) -> Result<Vec<String>, ReadError> {
-        let metadata = ParquetMetaDataReader::new()
-            .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
-            .load_via_suffix_and_finish(SuffixFetch {
-                store: self.store.as_ref(),
-                path: &object.location,
-                size: object.size,
-            })
-            .await
-            .map_err(|error| ReadError::store(format!("{}: {error}", object.location)))?;
-        self.answered();
-        Ok(metadata
-            .file_metadata()
-            .schema_descr()
-            .root_schema()
-            .get_fields()
-            .iter()
-            .map(|field| field.name().to_string())
-            .collect())
-    }
-
-    /// `GET /v1/runs/{run_id}/status`: `watchdog.json` as stored.
-    pub async fn status_text(&self, run_id: &str) -> Result<String, ReadError> {
-        let bytes = self
-            .get(&self.run_dir(run_id).join("watchdog.json"))
-            .await?
-            .ok_or_else(|| ReadError::not_found(format!("run {run_id:?} has no watchdog.json yet")))?;
-        let document = Json::parse(&bytes)
-            .ok_or_else(|| ReadError::internal(format!("watchdog.json of run {run_id:?} is not JSON")))?;
-        Ok(document.text())
-    }
-
-    /// `GET /v1/runs/{run_id}/ranks/{rank}/report`: `incidents.json` as stored, with `behind` when
-    /// its `last_step` is below the stored steps (or it is of another attempt than the newest stored).
-    pub async fn report(&self, run_id: &str, rank: i32) -> Result<Json, ReadError> {
-        let report = self
-            .rank_report(run_id, rank)
-            .await?
-            .ok_or_else(|| ReadError::not_found(format!("rank {rank} of run {run_id:?} has no incidents.json yet")))?;
-        let view = self.rank_view(run_id, rank).await?;
-        let mut members = match report {
-            Json::Obj(members) => members,
-            _ => {
-                return Err(ReadError::internal(format!(
-                    "incidents.json of rank {rank} is not an object"
-                )))
-            }
-        };
-        members.retain(|(key, _)| key != "behind");
-        let behind = behind(&Json::Obj(members.clone()), &view);
-        members.push(("behind".into(), Json::Bool(behind)));
-        Ok(Json::Obj(members))
-    }
-
-    /// `GET /v1/runs/{run_id}/incidents`: every rank's incidents, each with its rank, ranks in order.
-    pub async fn incidents(&self, run_id: &str) -> Result<Json, ReadError> {
-        let status = self.status(run_id).await?;
-        let ranks = self.ranks_of(run_id, status.as_ref()).await?.unwrap_or_default();
-        let reports: Vec<(i32, Option<Json>)> = futures::stream::iter(ranks)
-            .map(|rank| async move { self.rank_report(run_id, rank).await.map(|report| (rank, report)) })
-            .buffered(FAN_OUT)
-            .try_collect()
-            .await?;
-        let mut incidents = Vec::new();
-        for (rank, report) in reports {
-            for incident in report
-                .as_ref()
-                .and_then(|report| report.get("incidents"))
-                .and_then(Json::as_array)
-                .unwrap_or(&[])
-            {
-                if let Json::Obj(members) = incident {
-                    let mut with_rank = vec![("rank".to_string(), Json::Int(rank.into()))];
-                    with_rank.extend(members.iter().filter(|(key, _)| key != "rank").cloned());
-                    incidents.push(Json::Obj(with_rank));
-                }
-            }
-        }
-        Ok(Json::obj()
-            .with("run_id", run_id)
-            .with("incidents", Json::Arr(incidents)))
-    }
-
-    /// One rank's state (from the run's status) and the summary of its report.
-    async fn rank_summary(&self, run_id: &str, rank: i32, entry: Option<&Json>) -> Result<Json, ReadError> {
-        let report = self.rank_report(run_id, rank).await?;
-        let mut summary = Json::obj().with("rank", rank);
-        for key in ["state", "severity", "attempt", "last_step", "stream"] {
-            summary.push(
-                key,
-                entry.and_then(|entry| entry.get(key)).cloned().unwrap_or(Json::Null),
-            );
-        }
-        let report = match report {
-            Some(report) => {
-                let view = self.rank_view(run_id, rank).await?;
-                report_summary(&report, Some(behind(&report, &view)))
-            }
-            None => Json::Null,
-        };
-        summary.push("report", report);
-        Ok(summary)
-    }
-
-    /// `GET /v1/runs/{run_id}`: `run.json` as stored, the status's summary, and the state and report
-    /// summary of at most 1,000 ranks, the lowest, with `ranks_omitted` when some are left out (Q35).
-    pub async fn run(&self, run_id: &str) -> Result<Json, ReadError> {
-        let status = self.status(run_id).await?;
-        let ranks = self
-            .ranks_of(run_id, status.as_ref())
-            .await?
-            .ok_or_else(|| ReadError::run_not_found(run_id))?;
-        let manifest = self.manifest(run_id).await?;
-        let entries = status_ranks(status.as_ref());
-        let listed: Vec<i32> = ranks.iter().copied().take(LISTED_RANKS).collect();
-        let summaries: Vec<Json> = futures::stream::iter(listed)
-            .map(|rank| self.rank_summary(run_id, rank, entries.get(&rank).copied()))
-            .buffered(FAN_OUT)
-            .try_collect()
-            .await?;
-        let mut run = Json::obj()
-            .with("run_id", run_id)
-            .with("manifest", manifest.unwrap_or(Json::Null))
-            .with("status", status.as_ref().map_or(Json::Null, status_summary))
-            .with("ranks", Json::Arr(summaries));
-        if ranks.len() > LISTED_RANKS {
-            run.push("ranks_omitted", ranks.len() - LISTED_RANKS);
-        }
-        Ok(run)
-    }
-
-    /// `GET /v1/runs/{run_id}/ranks`: a page of the run's ranks in order, each with its state and report
-    /// summary (Q35).
-    pub async fn ranks_page(&self, run_id: &str, limit: usize, token: Option<&str>) -> Result<Json, ReadError> {
-        let after = match token {
-            Some(token) => {
-                let document = token_from(token)?;
-                token_query(&document, "ranks")?;
-                document.get("r").and_then(Json::as_i64)
-            }
-            None => None,
-        };
-        let status = self.status(run_id).await?;
-        let ranks = self
-            .ranks_of(run_id, status.as_ref())
-            .await?
-            .ok_or_else(|| ReadError::run_not_found(run_id))?;
-        let entries = status_ranks(status.as_ref());
-        let mut left: Vec<i32> = ranks
-            .into_iter()
-            .filter(|rank| after.is_none_or(|after| i64::from(*rank) > after))
-            .collect();
-        let more = left.len() > limit;
-        left.truncate(limit);
-        let next = (more && !left.is_empty()).then(|| {
-            token_of(
-                &Json::obj()
-                    .with("v", 1i64)
-                    .with("q", "ranks")
-                    .with("r", *left.last().unwrap_or(&0)),
-            )
-        });
-        let summaries: Vec<Json> = futures::stream::iter(left)
-            .map(|rank| self.rank_summary(run_id, rank, entries.get(&rank).copied()))
-            .buffered(FAN_OUT)
-            .try_collect()
-            .await?;
-        let mut page = Json::obj().with("run_id", run_id).with("ranks", Json::Arr(summaries));
-        if let Some(next) = next {
-            page.push("next_page_token", next);
-        }
-        Ok(page)
-    }
-
     /// `GET .../series`: a bounded series of one rank (section 3.1), or of a logged scalar (section 5).
+    /// The body is written on the blocking pool.
     pub async fn series(
         &self,
         run_id: &str,
         rank: i32,
         query: &SeriesQuery,
         held: Option<Held>,
-    ) -> Result<Json, ReadError> {
+    ) -> Result<String, ReadError> {
         let view = self.rank_view(run_id, rank).await?;
-        let mut points: Vec<Point> = match &query.kind {
-            Kind::Scalar(name) => self.scalar_points(&view, name, query).await?,
-            kind => self.kind_points(&view, kind, query).await?,
+        let scalar = matches!(query.kind, Kind::Scalar(_));
+        let resolved = |object: &RankObject| {
+            query.all
+                || view
+                    .cutoffs
+                    .get(&object.attempt)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|cut| object.first < cut)
         };
-        if query.all {
-            points.sort_by_key(|(attempt, step, _)| (view.position(*attempt), *step));
-        } else {
-            points.sort_by_key(|(_, step, _)| *step);
-        }
-        let values: Vec<f64> = points.iter().map(|(_, _, value)| *value).collect();
-        let (kept, buckets) = downsample(&values, query.points);
-        let written: Vec<Json> = kept
-            .iter()
-            .map(|at| {
-                let (attempt, step, value) = points[*at];
-                let mut point = Vec::with_capacity(3);
-                if query.all {
-                    point.push(Json::Int(attempt));
-                }
-                point.extend([Json::Int(step), Json::Float(value)]);
-                Json::Arr(point)
-            })
-            .collect();
-        Ok(Json::obj()
-            .with("points", Json::Arr(written))
-            .with("downsampled", buckets.is_some())
-            .with("of", points.len())
-            .with("buckets", buckets)
-            .with("stored_through", view.stored_through())
-            .with("held", held_json(held)))
-    }
-
-    async fn kind_points(&self, view: &RankView, kind: &Kind, query: &SeriesQuery) -> Result<Vec<Point>, ReadError> {
-        let parts: Vec<RankObject> = view
+        let mut objects: Vec<(RankObject, bool)> = view
             .parts
             .iter()
-            .filter(|part| meets(part, query.from_step, query.to_step))
-            .filter(|part| {
-                query.all
-                    || view
-                        .cutoffs
-                        .get(&part.attempt)
-                        .copied()
-                        .flatten()
-                        .is_none_or(|cut| part.first.is_none_or(|first| first < cut))
-            })
-            .cloned()
+            .filter(|part| meets(part, query.from_step, query.to_step) && resolved(part))
+            .map(|part| (part.clone(), false))
             .collect();
-        let read: Vec<Vec<Point>> = futures::stream::iter(parts)
-            .map(|part: RankObject| {
-                let kind = kind.clone();
-                let attempt = part.attempt;
-                self.read_part(part.location.clone(), kind.columns(), move |batches, _| {
-                    let mut points = Vec::new();
-                    for batch in batches {
-                        let Some(steps) = batch.column_by_name("step") else {
+        if scalar {
+            objects.extend(view.scalars.iter().map(|object| (object.clone(), true)));
+        }
+        let mut points: Vec<Point> = Vec::new();
+        for (object, scalar_only) in objects {
+            let bytes = self.object_bytes(&object).await?;
+            let kind = query.kind.clone();
+            let attempt = object.attempt;
+            let read = blocking(move || {
+                let mut columns = kind.columns();
+                columns.push("seq".into());
+                let mut points: Vec<Point> = Vec::new();
+                decode(bytes, &columns, |batch| {
+                    let Some(steps) = batch.column_by_name("step") else {
+                        return true;
+                    };
+                    let seqs = batch.column_by_name("seq");
+                    for row in 0..batch.num_rows() {
+                        let seq = seqs.and_then(|seqs| integer(seqs.as_ref(), row));
+                        // A part's rows are training rows; an object of scalar-only rows is read for rows
+                        // with a `seq` only.
+                        if scalar_only && seq.is_none() {
                             continue;
-                        };
-                        for row in 0..batch.num_rows() {
-                            if let (Some(step), Some(value)) = (integer(steps.as_ref(), row), kind.value(batch, row)) {
-                                points.push((attempt, step, value));
-                            }
+                        }
+                        if let (Some(step), Some(value)) = (integer(steps.as_ref(), row), kind.value(batch, row)) {
+                            points.push((attempt, step, if scalar_only { seq } else { None }, value));
                         }
                     }
-                    points
+                    true
                 })
+                .map(|_| points)
             })
-            .buffered(4)
-            .try_collect()
-            .await?;
-        Ok(read
-            .into_iter()
-            .flatten()
-            .filter(|(attempt, step, _)| {
-                in_range(*step, query.from_step, query.to_step) && (query.all || view.kept(*attempt, *step))
-            })
-            .collect())
-    }
-
-    /// A logged scalar's points (section 5, `WAVE_AL_CONTRACT.md` section 4.6): the training rows'
-    /// `scalars` values and the scalar-only rows' points by step; at one step a scalar-only point stands
-    /// over a training value, and among scalar-only points the later attempt's, then the highest `seq`.
-    /// Resolved, both kinds of row take the training rows' cutoffs; with `attempts=all` each attempt keeps
-    /// its own points. The same points as `evidence.scalar_series` on the same store.
-    async fn scalar_points(&self, view: &RankView, name: &str, query: &SeriesQuery) -> Result<Vec<Point>, ReadError> {
-        let kind = Kind::Scalar(name.to_string());
-        let read = |objects: &[RankObject], with_seq: bool| {
-            let objects: Vec<RankObject> = objects.to_vec();
-            let kind = kind.clone();
-            async move {
-                futures::stream::iter(objects)
-                    .map(|object| {
-                        let kind = kind.clone();
-                        let mut columns = kind.columns();
-                        columns.push("seq".into());
-                        self.read_part(object.location.clone(), columns, move |batches, _| {
-                            let mut points = Vec::new();
-                            for batch in batches {
-                                let Some(steps) = batch.column_by_name("step") else {
-                                    continue;
-                                };
-                                let seqs = batch.column_by_name("seq");
-                                for row in 0..batch.num_rows() {
-                                    let seq = seqs.and_then(|seqs| integer(seqs.as_ref(), row));
-                                    // A part's rows are training rows; an object of scalar-only rows is read
-                                    // for rows with a `seq` only.
-                                    if with_seq && seq.is_none() {
-                                        continue;
-                                    }
-                                    if let (Some(step), Some(value)) =
-                                        (integer(steps.as_ref(), row), kind.value(batch, row))
-                                    {
-                                        points.push((object.attempt, step, seq.unwrap_or(0), value));
-                                    }
-                                }
-                            }
-                            points
-                        })
-                    })
-                    .buffered(4)
-                    .try_collect::<Vec<Vec<(i64, i64, i64, f64)>>>()
-                    .await
-                    .map(|read| read.into_iter().flatten().collect::<Vec<_>>())
-            }
-        };
-        let training = read(&view.parts, false).await?;
-        let mut scalar_only = read(&view.scalars, true).await?;
-        let keep = |attempt: i64, step: i64| {
-            in_range(step, query.from_step, query.to_step) && (query.all || view.kept(attempt, step))
-        };
-        scalar_only.sort_by_key(|(attempt, _, seq, _)| (view.position(*attempt), *seq));
-        if query.all {
-            let mut by_attempt: BTreeMap<(usize, i64), BTreeMap<i64, f64>> = BTreeMap::new();
-            for (attempt, step, _, value) in training.iter().chain(&scalar_only) {
-                if keep(*attempt, *step) {
-                    by_attempt
-                        .entry((view.position(*attempt), *attempt))
-                        .or_default()
-                        .insert(*step, *value);
+            .await?
+            .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
+            points.extend(read);
+        }
+        let (all, wanted, stored_through) = (query.all, query.points, view.stored_through());
+        let (from, to) = (query.from_step, query.to_step);
+        let positions = view.positions();
+        let cut = view.cutoffs.clone();
+        blocking(move || {
+            let position = |attempt: i64| positions.get(&attempt).copied().unwrap_or(usize::MAX);
+            let keep = |attempt: i64, step: i64| {
+                in_range(step, from, to) && (all || cut.get(&attempt).copied().flatten().is_none_or(|cut| step < cut))
+            };
+            let points: Vec<(i64, i64, Json)> = if scalar {
+                merge_scalars(points, all, &position, &keep)
+            } else {
+                let mut kept: Vec<(i64, i64, Json)> = points
+                    .into_iter()
+                    .filter(|(a, s, _, _)| keep(*a, *s))
+                    .map(|(a, s, _, v)| (a, s, v))
+                    .collect();
+                if all {
+                    kept.sort_by_key(|(attempt, step, _)| (position(*attempt), *step));
+                } else {
+                    kept.sort_by_key(|(_, step, _)| *step);
                 }
-            }
-            return Ok(by_attempt
-                .into_iter()
-                .flat_map(|((_, attempt), points)| points.into_iter().map(move |(step, value)| (attempt, step, value)))
-                .collect());
-        }
-        let mut training: Vec<(i64, i64, i64, f64)> =
-            training.into_iter().filter(|(a, s, _, _)| keep(*a, *s)).collect();
-        training.sort_by_key(|(_, step, _, _)| *step);
-        let mut points: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
-        for (attempt, step, _, value) in training
-            .into_iter()
-            .chain(scalar_only.into_iter().filter(|(a, s, _, _)| keep(*a, *s)))
-        {
-            points.insert(step, (attempt, value));
-        }
-        Ok(points
-            .into_iter()
-            .map(|(step, (attempt, value))| (attempt, step, value))
-            .collect())
+                kept
+            };
+            let numbers: Vec<f64> = points.iter().map(|(_, _, value)| point_number(value)).collect();
+            let (chosen, buckets) = downsample(&numbers, wanted);
+            let written: Vec<Json> = chosen
+                .iter()
+                .map(|at| {
+                    let (attempt, step, value) = &points[*at];
+                    let mut point = Vec::with_capacity(3);
+                    if all {
+                        point.push(Json::Int(*attempt));
+                    }
+                    point.extend([Json::Int(*step), value.clone()]);
+                    Json::Arr(point)
+                })
+                .collect();
+            Json::obj()
+                .with("points", Json::Arr(written))
+                .with("downsampled", buckets.is_some())
+                .with("of", points.len())
+                .with("buckets", buckets)
+                .with("stored_through", stored_through)
+                .with("held", held_json(held))
+                .text()
+        })
+        .await
     }
 
-    /// `GET .../rows`: a page of a complete scan by step range with named columns (section 3.2).
+    /// `GET .../rows`: a page of a complete scan by step range with named columns (section 3.2). The
+    /// parts are read in the scan's order, each in batches, and the page stops at `page_size` rows or
+    /// `PAGE_BYTES` of JSON while it is built; the rows are made and the body written on the blocking pool.
     pub async fn rows(
         &self,
         run_id: &str,
         rank: i32,
         query: &RowsQuery,
         held: Option<Held>,
-    ) -> Result<Json, ReadError> {
+    ) -> Result<String, ReadError> {
         let view = self.rank_view(run_id, rank).await?;
-        let fingerprint = query.fingerprint();
-        // Where the page starts: after the token's row, whose view must still be the store's.
-        let after: Option<(usize, i64, i64)> = match &query.page_token {
+        let fingerprint = query.fingerprint(run_id, rank);
+        let positions = view.positions();
+        let key_of = |attempt: i64, step: i64| {
+            if query.all {
+                (positions.get(&attempt).copied().unwrap_or(usize::MAX), step)
+            } else {
+                (0, step)
+            }
+        };
+        let after: Option<(usize, i64)> = match &query.page_token {
             Some(token) => {
                 let document = token_from(token)?;
                 token_query(&document, &fingerprint)?;
@@ -1844,28 +2267,23 @@ impl StoreReader {
                 if now.as_ref() != document.get("view") {
                     return Err(ReadError::view_changed());
                 }
-                Some((view.position(attempt), attempt, step))
+                Some(key_of(attempt, step))
             }
             None => None,
         };
-        let key = |attempt: i64, step: i64| {
-            if query.all {
-                (view.position(attempt), step)
-            } else {
-                (0, step)
-            }
-        };
-        let past = |attempt: i64, step: i64| match after {
-            None => true,
-            Some((position, _, at)) => key(attempt, step) > if query.all { (position, at) } else { (0, at) },
-        };
-        let wanted: Vec<String> = IDENTITY
-            .iter()
-            .map(|name| name.to_string())
-            .chain(query.columns.iter().cloned())
-            .collect();
-        // The parts that can hold a row of this page, in the order their rows come.
-        let mut parts: Vec<&RankObject> = view
+        let plan = Arc::new(Plan {
+            run_id: run_id.to_string(),
+            rank,
+            columns: query.columns.clone(),
+            from: query.from_step,
+            to: query.to_step,
+            all: query.all,
+            cutoffs: view.cutoffs.clone(),
+            positions: positions.clone(),
+            after,
+            page_size: query.page_size,
+        });
+        let mut parts: Vec<RankObject> = view
             .parts
             .iter()
             .filter(|part| meets(part, query.from_step, query.to_step))
@@ -1876,38 +2294,42 @@ impl StoreReader {
                         .get(&part.attempt)
                         .copied()
                         .flatten()
-                        .is_none_or(|cut| part.first.is_none_or(|first| first < cut))
+                        .is_none_or(|cut| part.first < cut)
             })
-            .filter(|part| part.last.is_none_or(|last| past(part.attempt, last)))
+            .filter(|part| after.is_none_or(|after| key_of(part.attempt, part.last) > after))
+            .cloned()
             .collect();
-        parts.sort_by_key(|part| key(part.attempt, part.first.unwrap_or(i64::MIN)));
+        parts.sort_by_key(|part| key_of(part.attempt, part.first));
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut read: BTreeSet<Path> = BTreeSet::new();
         let mut rows: Vec<ScanRow> = Vec::new();
+        let mut full = false;
         for part in &parts {
-            if rows.len() > query.page_size {
-                let boundary = key(rows[query.page_size].attempt, rows[query.page_size].step);
-                if key(part.attempt, part.first.unwrap_or(i64::MIN)) > boundary {
-                    break;
-                }
+            if full
+                && rows
+                    .last()
+                    .is_some_and(|last| key_of(part.attempt, part.first) > last.key)
+            {
+                break;
             }
-            let (attempt, run, columns) = (part.attempt, run_id.to_string(), query.columns.clone());
-            let scanned: ScanPart = self
-                .read_part(part.location.clone(), wanted.clone(), move |batches, names| {
-                    scan_part(batches, names, attempt, &run, rank, &columns)
-                })
-                .await?;
+            let bytes = self.object_bytes(part).await?;
+            let (plan, attempt, mut held_rows) = (Arc::clone(&plan), part.attempt, std::mem::take(&mut rows));
+            let page_size = query.page_size;
+            let (names, kept, now_full) = blocking(move || {
+                let (names, scanned) = plan.scan(bytes, attempt)?;
+                held_rows.extend(scanned);
+                let full = trim(&mut held_rows, page_size);
+                Ok::<_, String>((names, held_rows, full))
+            })
+            .await?
+            .map_err(|cause| ReadError::unreadable(&part.location, cause))?;
+            rows = kept;
+            full = now_full;
             read.insert(part.location.clone());
-            seen.extend(scanned.columns);
-            rows.extend(scanned.rows.into_iter().filter(|row| {
-                in_range(row.step, query.from_step, query.to_step)
-                    && (query.all || view.kept(row.attempt, row.step))
-                    && past(row.attempt, row.step)
-            }));
-            rows.sort_by_key(|row| key(row.attempt, row.step));
+            seen.extend(names);
         }
-        // A column no part of the rank has is refused (section 3.2); the parts not read are asked by
-        // their footers only when a named column was in none of the parts read.
+        // A column no part of the rank has is refused (section 3.2); the parts not read are asked by their
+        // footers only when a named column was in none of the parts read.
         let mut missing: Vec<&String> = query.columns.iter().filter(|name| !seen.contains(*name)).collect();
         if !missing.is_empty() {
             for part in view.parts.iter().filter(|part| !read.contains(&part.location)) {
@@ -1921,367 +2343,258 @@ impl StoreReader {
         if let Some(name) = missing.first() {
             return Err(ReadError::unknown_column(name));
         }
-        let mut written: Vec<Json> = Vec::new();
-        let mut bytes = 0usize;
-        let mut last: Option<(i64, i64)> = None;
-        let total = rows.len();
-        for row in rows.into_iter().take(query.page_size) {
-            let text_len = row.json.text().len() + 1;
-            if !written.is_empty() && bytes + text_len > PAGE_BYTES {
-                break;
+        let page_size = query.page_size;
+        let all = query.all;
+        let stored_through = view.stored_through();
+        blocking(move || {
+            let mut body = String::from("{\"rows\":[");
+            let mut size = 0usize;
+            let mut written = 0usize;
+            let mut last: Option<(i64, i64)> = None;
+            for row in &rows {
+                if written >= page_size || (written > 0 && size + row.text.len() + 1 > PAGE_BYTES) {
+                    break;
+                }
+                if written > 0 {
+                    body.push(',');
+                }
+                body.push_str(&row.text);
+                size += row.text.len() + 1;
+                written += 1;
+                last = Some((row.attempt, row.step));
             }
-            bytes += text_len;
-            last = Some((row.attempt, row.step));
-            written.push(row.json);
-        }
-        let more = total > written.len();
-        let mut page = Json::obj().with("rows", Json::Arr(written));
-        if let (true, Some((attempt, step))) = (more, last) {
-            let view_now = if query.all {
-                view.view_all(attempt).unwrap_or(Json::Null)
-            } else {
-                view.view(step)
-            };
-            page.push(
-                "next_page_token",
-                token_of(
+            body.push(']');
+            if let (true, Some((attempt, step))) = (rows.len() > written, last) {
+                let view_now = if all {
+                    view.view_all(attempt).unwrap_or(Json::Null)
+                } else {
+                    view.view(step)
+                };
+                let token = token_of(
                     &Json::obj()
                         .with("v", 1i64)
                         .with("q", fingerprint.as_str())
                         .with("a", attempt)
                         .with("s", step)
                         .with("view", view_now),
-                ),
-            );
-        }
-        page.push("stored_through", view.stored_through());
-        page.push("held", held_json(held));
-        Ok(page)
-    }
-}
-
-/// The rows of one part as a scan writes them: the identity keys, then each named column (null where
-/// the part has none).
-fn scan_part(
-    batches: &[RecordBatch],
-    names: Vec<String>,
-    attempt: i64,
-    run_id: &str,
-    rank: i32,
-    columns: &[String],
-) -> ScanPart {
-    let mut rows = Vec::new();
-    for batch in batches {
-        let Some(steps) = batch.column_by_name("step") else {
-            continue;
-        };
-        let runs = batch.column_by_name("run_id");
-        let ranks = batch.column_by_name("rank");
-        let named: Vec<Option<&ArrayRef>> = columns.iter().map(|name| batch.column_by_name(name)).collect();
-        for row in 0..batch.num_rows() {
-            let Some(step) = integer(steps.as_ref(), row) else {
-                continue;
-            };
-            let mut json = Json::obj()
-                .with(
-                    "run_id",
-                    runs.and_then(|runs| text(runs.as_ref(), row)).unwrap_or(run_id),
-                )
-                .with(
-                    "rank",
-                    ranks
-                        .and_then(|ranks| integer(ranks.as_ref(), row))
-                        .unwrap_or(rank.into()),
-                )
-                .with("attempt", attempt)
-                .with("step", step);
-            for (name, column) in columns.iter().zip(&named) {
-                json.push(name, column.map_or(Json::Null, |column| cell(column.as_ref(), row)));
+                );
+                body.push_str(",\"next_page_token\":");
+                Json::Str(token).write(&mut body);
             }
-            rows.push(ScanRow { attempt, step, json });
-        }
+            body.push_str(",\"stored_through\":");
+            stored_through.write(&mut body);
+            body.push_str(",\"held\":");
+            held_json(held).write(&mut body);
+            body.push('}');
+            drop(rows);
+            body
+        })
+        .await
     }
-    ScanPart { columns: names, rows }
 }
 
-/// Each rank's entry of a status's `ranks`, by rank.
-fn status_ranks(status: Option<&Json>) -> BTreeMap<i32, &Json> {
-    status
-        .and_then(|status| status.get("ranks"))
-        .and_then(Json::as_array)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|entry| Some((i32::try_from(entry.get("rank")?.as_i64()?).ok()?, entry)))
+/// A logged scalar's points (section 5, `WAVE_AL_CONTRACT.md` section 4.6), as `merged_scalar_points`
+/// gives them: the training rows' values and the scalar-only rows' points by step; at one step a
+/// scalar-only point stands over a training value, and among scalar-only points the later attempt's,
+/// then the highest `seq`. Resolved, both kinds of row take the training rows' cutoffs; with
+/// `attempts=all` each attempt keeps its own points. The same points as `evidence.scalar_series`.
+fn merge_scalars(
+    points: Vec<Point>,
+    all: bool,
+    position: &dyn Fn(i64) -> usize,
+    keep: &dyn Fn(i64, i64) -> bool,
+) -> Vec<(i64, i64, Json)> {
+    let (mut training, mut scalar_only): (Vec<Point>, Vec<Point>) = (Vec::new(), Vec::new());
+    for point in points.into_iter().filter(|(attempt, step, _, _)| keep(*attempt, *step)) {
+        if point.2.is_some() {
+            scalar_only.push(point);
+        } else {
+            training.push(point);
+        }
+    }
+    scalar_only.sort_by_key(|(attempt, _, seq, _)| (position(*attempt), *seq));
+    if all {
+        let mut by_attempt: BTreeMap<(usize, i64), BTreeMap<i64, Json>> = BTreeMap::new();
+        for (attempt, step, _, value) in training.into_iter().chain(scalar_only) {
+            by_attempt
+                .entry((position(attempt), attempt))
+                .or_default()
+                .insert(step, value);
+        }
+        return by_attempt
+            .into_iter()
+            .flat_map(|((_, attempt), points)| points.into_iter().map(move |(step, value)| (attempt, step, value)))
+            .collect();
+    }
+    training.sort_by_key(|(_, step, _, _)| *step);
+    let mut merged: BTreeMap<i64, (i64, Json)> = BTreeMap::new();
+    for (attempt, step, _, value) in training.into_iter().chain(scalar_only) {
+        merged.insert(step, (attempt, value));
+    }
+    merged
+        .into_iter()
+        .map(|(step, (attempt, value))| (attempt, step, value))
         .collect()
 }
 
-/// The keys of a status a run's answer carries: its summary and when it was written, the world size,
-/// whether the server that wrote it was running, and the missing ranks.
-fn status_summary(status: &Json) -> Json {
-    let mut summary = Json::obj();
-    for (from, to) in [
-        ("summary", "state"),
-        ("written_at_ms", "written_at_ms"),
-        ("world_size", "world_size"),
-        ("server_running", "server_running"),
-        ("abandoned", "abandoned"),
-        ("missing_ranks", "missing_ranks"),
-        ("missing_ranks_omitted", "missing_ranks_omitted"),
-    ] {
-        if let Some(value) = status.get(from) {
-            summary.push(to, value.clone());
-        }
-    }
-    summary
+// --- the catalog's side of the seam --------------------------------------------------------------
+
+/// The catalog (lane AN-1) behind [`Index`]. Every catalog read blocks, so each runs on the blocking pool
+/// of the read API's runtime. `GET /v1/runs` is the catalog's only while it is level (`ready`); a run
+/// is the catalog's unless it is being built or resynced (`CatalogReader::is_building`), or the catalog
+/// holds no such run (a run stored before its `run.json` or `watchdog.json`), and is then answered from
+/// the store. A busy catalog is `503 busy`, not a fall back to the store (section 2.5).
+pub struct CatalogIndex {
+    reader: CatalogReader,
 }
 
-/// A report that stops before the newest stored part of the newest attempt with parts, or is of another
-/// attempt: `behind` in `ingest.rs`, as `read_server_report` in `evidence.py` reads a report.
-fn behind(report: &Json, view: &RankView) -> bool {
-    let newest = view
-        .order
-        .iter()
-        .rev()
-        .find_map(|attempt| view.steps.get(attempt).map(|(_, last)| (*attempt, *last)));
-    let Some((attempt, last)) = newest else {
-        return false;
-    };
-    let at = (
-        report.get("attempt").and_then(Json::as_i64),
-        report.get("last_step").and_then(Json::as_i64).unwrap_or(i64::MIN),
-    );
-    at.0 != Some(attempt) || at.1 < last
-}
-
-/// What a run's answer says of a rank's report: where it stops, how many incidents of each class it
-/// holds, how many kinds it could not check, and whether it is behind the store.
-fn report_summary(report: &Json, behind: Option<bool>) -> Json {
-    let incidents = report.get("incidents").and_then(Json::as_array).unwrap_or(&[]);
-    let mut by_class: BTreeMap<String, u64> = BTreeMap::new();
-    for incident in incidents {
-        *by_class.entry(class_of(incident)).or_default() += 1;
-    }
-    let mut summary = Json::obj()
-        .with("attempt", report.get("attempt").cloned().unwrap_or(Json::Null))
-        .with("last_step", report.get("last_step").cloned().unwrap_or(Json::Null))
-        .with("steps", report.get("steps").cloned().unwrap_or(Json::Null))
-        .with("incidents", incidents.len())
-        .with(
-            "by_class",
-            Json::Obj(by_class.into_iter().map(|(class, n)| (class, Json::UInt(n))).collect()),
-        )
-        .with(
-            "not_checked",
-            report
-                .get("not_checked")
-                .and_then(Json::as_array)
-                .map_or(0, <[Json]>::len),
-        );
-    if let Some(behind) = behind {
-        summary.push("behind", behind);
-    }
-    summary
-}
-
-/// An incident's class: its own `class`, else its kind's (`detect::incident_class`), else `unknown`.
-fn class_of(incident: &Json) -> String {
-    incident
-        .get("class")
-        .and_then(Json::as_str)
-        .or_else(|| {
-            incident
-                .get("kind")
-                .and_then(Json::as_str)
-                .and_then(crate::detect::incident_class)
-        })
-        .unwrap_or("unknown")
-        .to_string()
-}
-
-// --- the runs listing from the store (section 2.6) ---------------------------------------------
-
-/// `GET /v1/runs` from the store alone: one delimited listing of `runs/`, every run's
-/// `watchdog.json` (and `run.json` when `project` is asked for), then for the page's runs their
-/// `run.json`, a delimited listing of each run's folder and each rank's `incidents.json`. What the
-/// catalog answers without a listing; the cost grows with the runs in the store (section 13.2).
-pub struct StoreRuns {
-    reader: Arc<StoreReader>,
-}
-
-impl StoreRuns {
-    pub fn new(reader: Arc<StoreReader>) -> Self {
+impl CatalogIndex {
+    pub fn new(reader: CatalogReader) -> Self {
         Self { reader }
     }
-}
 
-/// A run's place in the listing: newest status first (a run with none after every run with one), then by
-/// run ID.
-fn listing_key(written: Option<i64>, run_id: &str) -> (bool, i64, String) {
-    (
-        written.is_none(),
-        written.map_or(0, |written| -written),
-        run_id.to_string(),
-    )
-}
+    async fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&CatalogReader) -> Result<T, crate::catalog::ReadError> + Send + 'static,
+    ) -> Result<T, ReadError> {
+        let reader = self.reader.clone();
+        blocking(move || work(&reader)).await?.map_err(from_catalog)
+    }
 
-impl RunsListing for StoreRuns {
-    fn runs_page<'a>(&'a self, query: &'a RunsQuery) -> BoxFuture<'a, Result<Page, ReadError>> {
-        async move {
-            let filters = format!("{:?}|{:?}", query.project, query.state);
-            let after = match &query.page_token {
-                Some(token) => {
-                    let document = token_from(token)?;
-                    token_query(&document, &filters)?;
-                    let run = document.get("r").and_then(Json::as_str).unwrap_or_default().to_string();
-                    Some(listing_key(document.get("w").and_then(Json::as_i64), &run))
-                }
-                None => None,
-            };
-            let reader = &self.reader;
-            let ids = reader.run_ids().await?;
-            let mut runs: Vec<(String, Option<Json>, Option<Json>)> = futures::stream::iter(ids)
-                .map(|run_id| async move {
-                    let status = reader.status(&run_id).await?;
-                    let manifest = if query.project.is_some() {
-                        reader.manifest(&run_id).await?
-                    } else {
-                        None
-                    };
-                    Ok::<_, ReadError>((run_id, status, manifest))
-                })
-                .buffer_unordered(FAN_OUT)
-                .try_collect()
-                .await?;
-            runs.retain(|(_, status, manifest)| {
-                let state = status
-                    .as_ref()
-                    .and_then(|status| status.get("summary"))
-                    .and_then(Json::as_str);
-                let project = manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest.get("project"))
-                    .and_then(Json::as_str);
-                query.state.as_deref().is_none_or(|wanted| state == Some(wanted))
-                    && query.project.as_deref().is_none_or(|wanted| project == Some(wanted))
-            });
-            let written = |status: &Option<Json>| {
-                status
-                    .as_ref()
-                    .and_then(|status| status.get("written_at_ms"))
-                    .and_then(Json::as_i64)
-            };
-            runs.sort_by_cached_key(|(run_id, status, _)| listing_key(written(status), run_id));
-            if let Some(after) = &after {
-                runs.retain(|(run_id, status, _)| listing_key(written(status), run_id) > *after);
+    fn off(&self) -> bool {
+        self.reader.status().state == CatalogState::Off
+    }
+
+    /// A read of one run, none while the run is being built or the catalog is off.
+    async fn of_run<T: Send + 'static>(
+        &self,
+        run_id: &str,
+        work: impl FnOnce(&CatalogReader, &str) -> Result<Option<T>, crate::catalog::ReadError> + Send + 'static,
+    ) -> Result<Option<T>, ReadError> {
+        if self.off() {
+            return Ok(None);
+        }
+        let run_id = run_id.to_string();
+        self.read(move |reader| {
+            if reader.is_building(&run_id)? {
+                Ok(None)
+            } else {
+                work(reader, &run_id)
             }
-            let more = runs.len() > query.limit;
-            runs.truncate(query.limit);
-            let next_page_token = match (more, runs.last()) {
-                (true, Some((run_id, status, _))) => Some(token_of(
-                    &Json::obj()
-                        .with("v", 1i64)
-                        .with("q", filters.as_str())
-                        .with("w", written(status))
-                        .with("r", run_id.as_str()),
-                )),
-                _ => None,
+        })
+        .await
+    }
+}
+
+impl Index for CatalogIndex {
+    fn runs_page<'a>(&'a self, query: &'a RunsQuery) -> BoxFuture<'a, Result<Option<Page>, ReadError>> {
+        async move {
+            if self.reader.status().state != CatalogState::Ready {
+                return Ok(None);
+            }
+            let asked = crate::catalog::read::RunsQuery {
+                project: query.project.clone(),
+                state: query.state.clone(),
+                limit: query.limit,
+                after: query.cursor()?,
             };
-            let items: Vec<Json> = futures::stream::iter(runs)
-                .map(|(run_id, status, manifest)| async move {
-                    let manifest = match manifest {
-                        Some(manifest) => Some(manifest),
-                        None => reader.manifest(&run_id).await?,
-                    };
-                    let ranks = reader.ranks_of(&run_id, status.as_ref()).await?.unwrap_or_default();
-                    let run = run_id.as_str();
-                    let reports: Vec<(i32, Option<Json>)> = futures::stream::iter(ranks.iter().copied())
-                        .map(|rank| async move { reader.rank_report(run, rank).await.map(|report| (rank, report)) })
-                        .buffered(FAN_OUT)
-                        .try_collect()
-                        .await?;
-                    Ok::<_, ReadError>(run_entry(
-                        &run_id,
-                        manifest.as_ref(),
-                        status.as_ref(),
-                        ranks.len(),
-                        &reports,
-                    ))
-                })
-                .buffered(FAN_OUT)
-                .try_collect()
-                .await?;
-            Ok(Page { items, next_page_token })
+            let page = self.read(move |reader| reader.runs_page(&asked)).await?;
+            Ok(Some(Page {
+                items: page.runs.iter().map(run_json).collect(),
+                next_page_token: page.next.as_ref().map(|cursor| query.token(cursor)),
+            }))
         }
         .boxed()
     }
+
+    fn run<'a>(&'a self, run_id: &'a str) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+        async move {
+            Ok(self
+                .of_run(run_id, |reader, run_id| reader.run(run_id))
+                .await?
+                .as_ref()
+                .map(detail_json))
+        }
+        .boxed()
+    }
+
+    fn ranks_page<'a>(
+        &'a self,
+        run_id: &'a str,
+        limit: usize,
+        after: Option<i32>,
+    ) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+        async move {
+            let page = self
+                .of_run(run_id, move |reader, run_id| reader.ranks_page(run_id, limit, after))
+                .await?;
+            Ok(page.as_ref().map(|page| ranks_json(run_id, page)))
+        }
+        .boxed()
+    }
+
+    fn report<'a>(&'a self, run_id: &'a str, rank: i32) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+        async move {
+            self.of_run(run_id, move |reader, run_id| reader.report(run_id, rank))
+                .await?
+                .as_ref()
+                .map(report_json)
+                .transpose()
+        }
+        .boxed()
+    }
+
+    fn incidents<'a>(&'a self, run_id: &'a str) -> BoxFuture<'a, Result<Option<Json>, ReadError>> {
+        async move {
+            let incidents = self.of_run(run_id, |reader, run_id| reader.incidents(run_id)).await?;
+            Ok(incidents.as_deref().map(|incidents| incidents_json(run_id, incidents)))
+        }
+        .boxed()
+    }
+
+    fn catalog(&self) -> Json {
+        let status = self.reader.status();
+        Json::obj()
+            .with("state", status.state.as_str())
+            .with("stale", status.stale)
+            .with("built_at_ms", status.built_at_ms)
+    }
 }
 
-/// One run of `GET /v1/runs` (section 2.2), the keys of the catalog's `runs` row (section 1.3) with the
-/// incident counts by class, the first incident and the `kind_checks` coverage of its ranks' reports.
-pub fn run_entry(
-    run_id: &str,
-    manifest: Option<&Json>,
-    status: Option<&Json>,
-    ranks: usize,
-    reports: &[(i32, Option<Json>)],
-) -> Json {
-    let field = |document: Option<&Json>, key: &str| {
-        document
-            .and_then(|document| document.get(key))
-            .cloned()
-            .unwrap_or(Json::Null)
-    };
-    let last_step = status_ranks(status)
-        .values()
-        .filter_map(|entry| entry.get("last_step").and_then(Json::as_i64))
-        .chain(
-            reports
-                .iter()
-                .filter_map(|(_, report)| report.as_ref()?.get("last_step")?.as_i64()),
-        )
-        .max();
-    let mut by_class: BTreeMap<String, u64> = BTreeMap::new();
-    let mut coverage: BTreeMap<String, u64> = BTreeMap::new();
-    let mut first: Option<(i64, i32, Json)> = None;
-    for (rank, report) in reports {
-        let Some(report) = report else { continue };
-        for incident in report.get("incidents").and_then(Json::as_array).unwrap_or(&[]) {
-            let class = class_of(incident);
-            *by_class.entry(class.clone()).or_default() += 1;
-            let step = incident.get("step").and_then(Json::as_i64).unwrap_or(i64::MAX);
-            if first.as_ref().is_none_or(|(at, by, _)| (step, *rank) < (*at, *by)) {
-                let entry = Json::obj()
-                    .with("rank", *rank)
-                    .with("kind", incident.get("kind").cloned().unwrap_or(Json::Null))
-                    .with("class", class)
-                    .with("step", incident.get("step").cloned().unwrap_or(Json::Null));
-                first = Some((step, *rank, entry));
-            }
-        }
-        if let Some(Json::Obj(checks)) = report.get("kind_checks") {
-            for (_, check) in checks {
-                let state = check
-                    .get("state")
-                    .and_then(Json::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                *coverage.entry(state).or_default() += 1;
-            }
-        }
+/// The store path's answers to the reads an index can serve, with the bodies the catalog's give.
+impl StoreReader {
+    pub async fn run_json(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
+        Ok(self.run_detail(run_id).await?.as_ref().map(detail_json))
     }
-    let counts = |map: BTreeMap<String, u64>| Json::Obj(map.into_iter().map(|(key, n)| (key, Json::UInt(n))).collect());
-    Json::obj()
-        .with("run_id", run_id)
-        .with("project", field(manifest, "project"))
-        .with("name", field(manifest, "name"))
-        .with("state", field(status, "summary"))
-        .with("last_step", last_step)
-        .with("ranks", ranks)
-        .with("world_size", field(status, "world_size"))
-        .with("status_written_ms", field(status, "written_at_ms"))
-        .with("incidents", counts(by_class))
-        .with("first_incident", first.map_or(Json::Null, |(_, _, entry)| entry))
-        .with("kind_checks", counts(coverage))
+
+    pub async fn ranks_json(&self, run_id: &str, limit: usize, after: Option<i32>) -> Result<Option<Json>, ReadError> {
+        Ok(self
+            .ranks_page(run_id, limit, after)
+            .await?
+            .as_ref()
+            .map(|page| ranks_json(run_id, page)))
+    }
+
+    pub async fn report_json(&self, run_id: &str, rank: i32) -> Result<Option<Json>, ReadError> {
+        self.stored_report(run_id, rank)
+            .await?
+            .as_ref()
+            .map(report_json)
+            .transpose()
+    }
+
+    pub async fn incidents_json(&self, run_id: &str) -> Result<Option<Json>, ReadError> {
+        Ok(self
+            .rank_incidents(run_id)
+            .await?
+            .as_deref()
+            .map(|incidents| incidents_json(run_id, incidents)))
+    }
+}
+
+/// `/v1/runs/{run_id}/ranks`'s token, read into the rank it ends after.
+pub fn ranks_token(run_id: &str, token: Option<&str>) -> Result<Option<i32>, ReadError> {
+    ranks_after(run_id, token)
 }
 
 #[cfg(test)]
@@ -2300,14 +2613,14 @@ mod tests {
             Json::Float32(0.1),
         ]);
         assert_eq!(numbers.text(), r#"["nan","inf","-inf",1.0,0.1]"#);
+        assert_eq!(Json::parse(b"9007199254740993").unwrap().text(), "9007199254740993");
     }
 
     #[test]
     fn a_token_reads_back_and_anything_else_is_refused() {
         let token = token_of(&Json::obj().with("v", 1i64).with("q", "x").with("s", 3i64));
         assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        let back = token_from(&token).unwrap();
-        assert_eq!(back.get("s").and_then(Json::as_i64), Some(3));
+        assert_eq!(token_from(&token).unwrap().get("s").and_then(Json::as_i64), Some(3));
         for bad in ["", "zz", "abc", "7b7d"] {
             let error = token_from(bad).unwrap_err();
             assert_eq!((error.status, error.code), (400, "bad_parameter"), "{bad}");
@@ -2315,12 +2628,45 @@ mod tests {
     }
 
     #[test]
-    fn a_rank_outside_the_limit_is_a_bad_parameter() {
+    fn a_rank_has_one_spelling_and_a_limit() {
         assert_eq!(parse_rank("0"), Ok(0));
         assert_eq!(parse_rank("99999"), Ok(99_999));
-        for bad in ["100000", "-1", "x", "1.5", ""] {
+        for bad in [
+            "100000",
+            "-1",
+            "x",
+            "1.5",
+            "",
+            "00",
+            "+0",
+            "01",
+            " 1",
+            "99999999999999999999",
+        ] {
             assert_eq!(parse_rank(bad).unwrap_err().code, "bad_parameter", "{bad}");
         }
+    }
+
+    #[test]
+    fn a_run_id_no_run_can_have_is_told_before_the_store() {
+        assert!(possible_run_id("an-run_1.2"));
+        for bad in ["", ".", "..", "a/b", "a b", "é", &"a".repeat(256)] {
+            assert!(!possible_run_id(bad), "{bad}");
+        }
+        assert!(possible_run_id(&"a".repeat(255)));
+    }
+
+    #[test]
+    fn the_listing_orders_the_lowest_and_highest_times_without_arithmetic() {
+        let mut keys = [
+            listing_key(Some(i64::MIN), "a"),
+            listing_key(None, "n"),
+            listing_key(Some(i64::MAX), "z"),
+            listing_key(Some(0), "m"),
+        ];
+        keys.sort();
+        let order: Vec<&str> = keys.iter().map(|key| key.2.as_str()).collect();
+        assert_eq!(order, ["z", "m", "a", "n"]);
     }
 
     #[test]
@@ -2365,5 +2711,12 @@ mod tests {
                 "{kind:?} {name:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_error_body_carries_no_cause() {
+        let error = ReadError::store("/a/local/path: permission denied");
+        assert!(!error.body().contains("/a/local/path"));
+        assert!(error.to_string().contains("/a/local/path"));
     }
 }

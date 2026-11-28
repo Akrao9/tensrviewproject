@@ -1,0 +1,433 @@
+//! Lane AN-2, round two: the findings of the review of round one, each a test written before its fix.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use object_store::local::LocalFileSystem;
+use object_store::ObjectStore;
+use serde_json::{json, Value};
+use tensorquill_server::http::{self, Api, HttpConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const RUN: &str = "an-run";
+
+struct Store {
+    dir: tempfile::TempDir,
+    store: Arc<dyn ObjectStore>,
+}
+
+fn store() -> Store {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("store.json"), br#"{"store_id": "0123"}"#).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+    Store { dir, store }
+}
+
+fn put(dir: &std::path::Path, relative: &str, bytes: &[u8]) {
+    let path = dir.join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+async fn listen(store: &Store) -> SocketAddr {
+    let config = HttpConfig {
+        store_id: Some("0123".into()),
+        protocol: 5,
+        ..HttpConfig::default()
+    };
+    let listener = http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::mem::forget(http::start(listener, Arc::new(Api::new(config, store.store.clone(), "".into()))).unwrap());
+    address
+}
+
+async fn raw(address: SocketAddr, request: &str) -> (u16, String) {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut answer)).await;
+    let answer = String::from_utf8_lossy(&answer).to_string();
+    let Some((head, body)) = answer.split_once("\r\n\r\n") else {
+        return (0, answer);
+    };
+    let status = head.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+    (status, body.to_string())
+}
+
+async fn get(address: SocketAddr, path: &str) -> (u16, String) {
+    raw(
+        address,
+        &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    )
+    .await
+}
+
+fn code(body: &str) -> Value {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|body| body.get("error").map(|e| e["code"].clone()))
+        .unwrap_or(Value::Null)
+}
+
+fn token(document: &Value) -> String {
+    document.to_string().bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Item 1: a connection that sends nothing is closed after the idle timeout, and the connections past
+/// the cap are answered 503 busy at once, so the HTTP side cannot hold the process's descriptors.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_connections_are_closed_and_the_connections_past_the_cap_are_refused() {
+    let store = store();
+    let address = listen(&store).await;
+    let cap = HttpConfig::default().max_connections;
+    let mut held = Vec::new();
+    for _ in 0..cap {
+        held.push(tokio::net::TcpStream::connect(address).await.unwrap());
+    }
+    let (status, body) = get(address, "/healthz").await;
+    assert_eq!((status, code(&body)), (503, json!("busy")), "past the cap: {body}");
+    let idle = HttpConfig::default().idle_timeout;
+    tokio::time::sleep(idle + Duration::from_secs(1)).await;
+    for stream in &mut held {
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await;
+        assert!(
+            matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+            "an idle connection was not closed: {read:?}"
+        );
+    }
+    let (status, _) = get(address, "/healthz").await;
+    assert_eq!(status, 200);
+}
+
+/// Item 4: a token's or a status's `written_at_ms` of i64::MIN is ordered, not negated.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_written_time_of_the_lowest_i64_is_ordered_without_overflow() {
+    let store = store();
+    put(
+        store.dir.path(),
+        "runs/a/watchdog.json",
+        br#"{"written_at_ms": -9223372036854775808, "summary": "active", "ranks": []}"#,
+    );
+    put(
+        store.dir.path(),
+        "runs/b/watchdog.json",
+        br#"{"written_at_ms": 5, "summary": "active", "ranks": []}"#,
+    );
+    let address = listen(&store).await;
+    let (status, body) = get(address, "/v1/runs").await;
+    assert_eq!(status, 200, "{body}");
+    let ids: Vec<Value> = serde_json::from_str::<Value>(&body).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["run_id"].clone())
+        .collect();
+    assert_eq!(ids, [json!("b"), json!("a")]);
+    let after = token(&json!({"v": 1, "q": "None|None", "w": i64::MIN, "r": "a"}));
+    let (status, body) = get(address, &format!("/v1/runs?page_token={after}")).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Item 5: a file named like a part that is not one is passed over; a part that cannot be read is an
+/// error only for the reads of its rows, and the run's pages still answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_part_name_is_passed_over_and_an_unreadable_part_fails_only_its_rows() {
+    let store = store();
+    put(
+        store.dir.path(),
+        "runs/an-run/watchdog.json",
+        br#"{"written_at_ms": 5, "summary": "active", "ranks": [{"rank": 0, "last_step": 3}]}"#,
+    );
+    put(
+        store.dir.path(),
+        "runs/an-run/rank=0/attempt=1/part-copy.parquet",
+        b"junk",
+    );
+    put(
+        store.dir.path(),
+        "runs/an-run/rank=0/incidents.json",
+        br#"{"attempt": 1, "last_step": 3, "incidents": []}"#,
+    );
+    let address = listen(&store).await;
+    for path in [
+        "/v1/runs",
+        "/v1/runs/an-run",
+        "/v1/runs/an-run/ranks",
+        "/v1/runs/an-run/ranks/0/report",
+        "/v1/runs/an-run/ranks/0/series?kind=grad_norm",
+    ] {
+        let (status, body) = get(address, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    put(
+        store.dir.path(),
+        "runs/an-run/rank=0/attempt=1/part-00000000-00000003.parquet",
+        b"",
+    );
+    let (status, body) = get(address, "/v1/runs/an-run").await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = get(address, "/v1/runs/an-run/ranks/0/series?kind=grad_norm").await;
+    assert_eq!((status, code(&body)), (500, json!("internal")), "{body}");
+    // Item 6: the body names no local path; the log has the cause.
+    assert!(!body.contains(&*store.dir.path().to_string_lossy()), "{body}");
+    assert!(
+        !body.contains("/private/") && !body.contains("/tmp/") && !body.contains("/var/"),
+        "{body}"
+    );
+}
+
+/// Item 6: an ID no run can have is run_not_found before the store is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_id_no_run_can_have_is_not_found() {
+    let store = store();
+    let address = listen(&store).await;
+    for id in [
+        "a".repeat(300),
+        "a%2Fb".to_string(),
+        "..".to_string(),
+        "a%20b".to_string(),
+    ] {
+        let (status, body) = get(address, &format!("/v1/runs/{id}")).await;
+        assert_eq!((status, code(&body)), (404, json!("run_not_found")), "{id}: {body}");
+    }
+}
+
+/// Item 7: a store whose root is gone is not healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn health_tells_a_missing_store_root_from_an_empty_store() {
+    let store = store();
+    let address = listen(&store).await;
+    assert_eq!(get(address, "/healthz").await.0, 200);
+    std::fs::remove_dir_all(store.dir.path()).unwrap();
+    let (status, body) = get(address, "/healthz").await;
+    assert_eq!((status, code(&body)), (503, json!("store_unavailable")), "{body}");
+    assert!(!body.contains("no answer within"), "{body}");
+}
+
+/// Item 9: an absolute-form target is judged by its own authority (RFC 9112, section 3.2.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absolute_form_target_is_judged_by_its_authority() {
+    let store = store();
+    let address = listen(&store).await;
+    let (status, body) = raw(
+        address,
+        "GET http://evil.example/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!((status, code(&body)), (403, json!("host_not_allowed")), "{body}");
+    let (status, _) = raw(
+        address,
+        "GET http://localhost:9/v1/status HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    // One rule for Host and Origin: no normal form of the url crate in either (127.1 is not 127.0.0.1).
+    let (status, body) = raw(
+        address,
+        "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!((status, code(&body)), (403, json!("origin_not_allowed")), "{body}");
+}
+
+/// The rest: a rank has one spelling, and a rows token belongs to its run and rank.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rank_has_one_spelling_and_a_token_belongs_to_its_rank() {
+    let store = store();
+    put(
+        store.dir.path(),
+        "runs/an-run/watchdog.json",
+        br#"{"written_at_ms": 5, "ranks": [{"rank": 0}, {"rank": 1}]}"#,
+    );
+    let address = listen(&store).await;
+    for rank in ["00", "+0", "01"] {
+        let (status, body) = get(address, &format!("/v1/runs/an-run/ranks/{rank}/report")).await;
+        assert_eq!((status, code(&body)), (400, json!("bad_parameter")), "{rank}: {body}");
+    }
+    // A token as the server gives one for rank 0's rows: taken there, refused on rank 1.
+    let taken = token(&json!({"v": 1, "q": "an-run|0||None|None|resolved", "a": 1, "s": 0, "view": []}));
+    let (status, body) = get(address, &format!("/v1/runs/an-run/ranks/0/rows?page_token={taken}")).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = get(address, &format!("/v1/runs/an-run/ranks/1/rows?page_token={taken}")).await;
+    assert_eq!((status, code(&body)), (400, json!("bad_parameter")), "{body}");
+}
+
+/// Item 8: a logged scalar is what Python's `evidence.scalar_series` gives on the same rows. The rows are
+/// those `flight.record_to_row` made on Nov 28, 2026 of four records whose `scalars` were `{"loss": 2.0}`,
+/// `{"loss": 1.5, "big": 2**53 + 1}`, `{"loss": 1.0, "flag": True}` and `{"flag": True}`: the column holds
+/// `big` rounded, and `extra_json` holds it exactly and `flag`. `scalar_series` of that store gave
+/// `{"loss": [[0, 2.0], [1, 1.5], [2, 1.0]], "big": [[1, 9007199254740993]], "flag": [[2, true], [3, true]]}`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_in_extra_json_is_read_as_python_reads_it() {
+    use arrow::datatypes::{DataType, Field, Schema};
+    let store = store();
+    let map = DataType::Map(
+        Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Float64, true),
+                ]
+                .into(),
+            ),
+            false,
+        )),
+        false,
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("run_id", DataType::Utf8, false),
+        Field::new("rank", DataType::Int32, false),
+        Field::new("attempt", DataType::Int64, false),
+        Field::new("step", DataType::Int64, false),
+        Field::new("scalars", map, true),
+        Field::new("extra_json", DataType::Utf8, true),
+    ]));
+    let rows = concat!(
+        r#"{"run_id": "an-run", "rank": 0, "attempt": 1, "step": 0, "scalars": {"loss": 2.0}, "extra_json": null}"#,
+        "\n",
+        r#"{"run_id": "an-run", "rank": 0, "attempt": 1, "step": 1, "scalars": {"loss": 1.5, "big": 9007199254740992.0}, "extra_json": "{\"scalars\":{\"big\":9007199254740993}}"}"#,
+        "\n",
+        r#"{"run_id": "an-run", "rank": 0, "attempt": 1, "step": 2, "scalars": {"loss": 1.0}, "extra_json": "{\"scalars\":{\"flag\":true}}"}"#,
+        "\n",
+        r#"{"run_id": "an-run", "rank": 0, "attempt": 1, "step": 3, "scalars": {}, "extra_json": "{\"scalars\":{\"flag\":true}}"}"#,
+        "\n",
+    );
+    let batch = arrow::json::ReaderBuilder::new(schema)
+        .build(std::io::Cursor::new(rows))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let storage = tensorquill_server::storage::Storage::new(store.store.clone(), "".into());
+    storage.write_part(RUN, 0, 1, &[batch], 0, 3).await.unwrap();
+    let address = listen(&store).await;
+    for (name, wanted) in [
+        ("loss", "[[0,2.0],[1,1.5],[2,1.0]]"),
+        ("big", "[[1,9007199254740993]]"),
+        ("flag", "[[2,true],[3,true]]"),
+    ] {
+        let (status, body) = get(
+            address,
+            &format!("/v1/runs/an-run/ranks/0/series?kind=scalar&name={name}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let points = body
+            .split_once("\"points\":")
+            .unwrap()
+            .1
+            .split_once(",\"downsampled\"")
+            .unwrap()
+            .0;
+        assert_eq!(points, wanted, "{name}");
+    }
+}
+
+/// Item 10: at its stop the read API takes no connection, waits its grace for what is open, and then the
+/// connections left are closed, the runtime with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_read_api_stops_within_its_grace_and_closes_what_is_left() {
+    let store = store();
+    let mut config = HttpConfig {
+        store_id: Some("0123".into()),
+        ..HttpConfig::default()
+    };
+    config.shutdown_grace = Duration::from_secs(1);
+    config.header_read_timeout = Duration::from_secs(60);
+    let listener = http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = http::start(listener, Arc::new(Api::new(config, store.store.clone(), "".into()))).unwrap();
+    // A request whose head never ends: it holds its connection past the grace.
+    let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
+    slow.write_all(b"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+    assert_eq!(get(address, "/healthz").await.0, 200);
+    let began = Instant::now();
+    let ended = server.stop().await;
+    assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    assert!(!ended, "the slow connection outlived the grace");
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), slow.read(&mut byte)).await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "the slow connection is still open: {read:?}"
+    );
+    assert!(tokio::net::TcpStream::connect(address).await.is_err() || get(address, "/healthz").await.0 == 0);
+}
+
+/// Item 1, as the review ran it: the server binary under `ulimit -n 256` with 300 connections to its read
+/// API that send nothing. Flight still answers a call at once, and `/healthz` answers once the idle
+/// connections are closed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn half_open_connections_do_not_starve_flight_or_health() {
+    let store = store();
+    let command = format!(
+        "ulimit -n 256 && exec '{}' --listen 127.0.0.1:0 --http-listen 127.0.0.1:0 --store '{}' --catalog off --watchdog-seconds 0",
+        env!("CARGO_BIN_EXE_tensorquill-server"),
+        store.dir.path().display()
+    );
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = child.stdout.take().unwrap();
+    let (flight, http) = tokio::task::spawn_blocking(move || {
+        use std::io::BufRead;
+        let (mut flight, mut http) = (None, None);
+        let mut lines = std::io::BufReader::new(out).lines();
+        while flight.is_none() || http.is_none() {
+            let line = lines.next().expect("the server ended").unwrap();
+            if let Some(address) = line.trim().strip_prefix("tensorquill-server listening on ") {
+                flight = Some(address.to_string());
+            }
+            if let Some(address) = line.trim().strip_prefix("tensorquill-server http on ") {
+                http = Some(address.parse::<SocketAddr>().unwrap());
+            }
+        }
+        (flight, http)
+    })
+    .await
+    .unwrap();
+    let http = http.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..300 {
+        if let Ok(stream) = tokio::net::TcpStream::connect(http).await {
+            held.push(stream);
+        }
+    }
+    let began = Instant::now();
+    let channel = tonic::transport::Channel::from_shared(format!("http://{}", flight.unwrap()))
+        .unwrap()
+        .connect_timeout(Duration::from_secs(5))
+        .connect()
+        .await
+        .expect("Flight takes a connection");
+    let mut client = arrow_flight::FlightClient::new(channel);
+    let answered = tokio::time::timeout(Duration::from_secs(5), client.do_get(arrow_flight::Ticket::new("x"))).await;
+    assert!(answered.is_ok(), "Flight did not answer within 5 s");
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "Flight took {:?}",
+        began.elapsed()
+    );
+    let deadline = Instant::now() + HttpConfig::default().idle_timeout + Duration::from_secs(10);
+    loop {
+        let (status, _) = get(http, "/healthz").await;
+        if status == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "/healthz never answered 200 (last {status})");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    drop(held);
+    let _ = child.kill();
+    let _ = child.wait();
+}

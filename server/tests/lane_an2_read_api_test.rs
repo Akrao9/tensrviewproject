@@ -43,7 +43,7 @@ use object_store::{
 use serde_json::{json, Value};
 use tensorquill_server::http::{self, Api, HttpConfig};
 use tensorquill_server::read::{
-    Held, HeldRows, Json, Page, Query, ReadError, RowsQuery, RunsListing, RunsQuery, SeriesQuery, StoreReader,
+    Held, HeldRows, Index, Json, Page, Query, ReadError, RowsQuery, RunsQuery, SeriesQuery, StoreReader,
 };
 use tensorquill_server::storage::{AttemptEntry, AttemptOrder, PlacedBy, Storage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -78,8 +78,25 @@ fn norm(value: &Value) -> Value {
     }
 }
 
-fn value(json: &Json) -> Value {
-    serde_json::from_str(&json.text()).unwrap()
+/// A body, as the reader gives it (JSON text) or as the index does (`Json`).
+trait Text {
+    fn json_text(&self) -> String;
+}
+
+impl Text for Json {
+    fn json_text(&self) -> String {
+        self.text()
+    }
+}
+
+impl Text for String {
+    fn json_text(&self) -> String {
+        self.clone()
+    }
+}
+
+fn value(json: &impl Text) -> Value {
+    serde_json::from_str(&json.json_text()).unwrap()
 }
 
 /// One row of a part or a scalars object.
@@ -155,6 +172,8 @@ struct Store {
 
 fn store() -> Store {
     let dir = tempfile::tempdir().unwrap();
+    // Every store a server has started on holds its ID (L3); `/healthz` asks for it.
+    std::fs::write(dir.path().join("store.json"), br#"{"store_id": "0123"}"#).unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
     Store {
         storage: Storage::new(store.clone(), "".into()),
@@ -627,9 +646,10 @@ async fn the_scalar_series_is_the_cases_resolved_and_with_every_attempt() {
 // --- over HTTP -----------------------------------------------------------------------------------
 
 async fn listen(api: Api) -> SocketAddr {
-    let listener = http::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let listener = http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(http::serve(listener, Arc::new(api), std::future::pending()));
+    // Kept for the rest of the test process: the read API runs on a runtime of its own.
+    std::mem::forget(http::start(listener, Arc::new(api)).unwrap());
     address
 }
 
@@ -800,7 +820,7 @@ async fn the_runs_are_paged_newest_status_first_then_by_run_id() {
         write_json(
             store._dir.path(),
             &format!("runs/{id}/rank=0/incidents.json"),
-            &json!({"attempt": 1, "last_step": 9, "incidents": [{"kind": "non_finite", "step": 4}], "kind_checks": {"non_finite": {"state": "checked"}}}),
+            &json!({"attempt": 1, "last_step": 9, "incidents": [{"kind": "non_finite", "class": "invariant", "step": 4}], "kind_checks": {"non_finite": {"value": "checked"}}}),
         );
     }
     let address = listen(Api::new(config(), store.store.clone(), "".into())).await;
@@ -968,13 +988,13 @@ impl ObjectStore for Counting {
 /// A page of runs from somewhere else than the store: the catalog's place at the seam.
 struct Indexed;
 
-impl RunsListing for Indexed {
-    fn runs_page<'a>(&'a self, _query: &'a RunsQuery) -> BoxFuture<'a, Result<Page, ReadError>> {
+impl Index for Indexed {
+    fn runs_page<'a>(&'a self, _query: &'a RunsQuery) -> BoxFuture<'a, Result<Option<Page>, ReadError>> {
         async {
-            Ok(Page {
+            Ok(Some(Page {
                 items: vec![Json::obj().with("run_id", "from-the-index")],
                 next_page_token: None,
-            })
+            }))
         }
         .boxed()
     }
@@ -1028,7 +1048,7 @@ async fn a_read_never_writes_and_a_first_page_from_an_index_makes_no_store_reque
     get(address, "/v1/runs", Some(&host), None).await;
     assert_eq!(counts.lists.load(Ordering::SeqCst) - before, 2);
     // Another listing behind the same path: no store request at all.
-    let indexed = listen(Api::new(config(), counting, "".into()).with_runs(Arc::new(Indexed))).await;
+    let indexed = listen(Api::new(config(), counting, "".into()).with_index(Arc::new(Indexed))).await;
     let host = indexed.to_string();
     let (lists, gets) = (counts.lists.load(Ordering::SeqCst), counts.gets.load(Ordering::SeqCst));
     let (status, _, body) = get(indexed, "/v1/runs", Some(&host), None).await;
@@ -1125,7 +1145,11 @@ async fn a_part_this_build_cannot_decode_is_an_internal_error_and_the_server_goe
         .await;
         let (status, headers, body) = answer.expect("the request was answered");
         assert_eq!((status, code(&body)), (500, json!("internal")), "{path}: {body}");
-        assert!(body.contains("part-00000000-00000002.parquet"), "{body}");
+        // The body names no part and no local path: the cause is in the server's log (section 2.5).
+        assert!(
+            !body.contains(".parquet") && !body.contains(&*store._dir.path().to_string_lossy()),
+            "{body}"
+        );
         assert!(headers
             .iter()
             .any(|(name, value)| name == "x-frame-options" && value == "DENY"));
@@ -1227,7 +1251,7 @@ async fn protocol_5s_typed_columns_are_read_by_the_series_and_written_in_order_b
         .await
         .unwrap();
     assert_eq!(
-        page.text(),
+        page,
         r#"{"rows":[{"run_id":"an-run","rank":0,"attempt":1,"step":0,"layers":{"z.block":{"mean":0.5,"std":1.0},"a.block":{"mean":-1.0,"std":2.0}},"moe_stats":{"router.0":{"routed_tokens":10,"entropy":0.25}},"lr":[0.001,9.0]}],"stored_through":{"attempt":1,"step":2},"held":null}"#
     );
 }

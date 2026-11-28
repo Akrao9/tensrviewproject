@@ -1,23 +1,43 @@
 //! The read API over HTTP (`WAVE_AN_CONTRACT.md` sections 2.1, 2.2, 2.5, 6.2.1 and 6.3): one listener
 //! beside Flight's, on loopback only in 0.1.0, serving `GET` with JSON bodies from `read.rs`.
 //!
-//! Every request but `/healthz` is checked for its `Host` and `Origin` (D23, Q23, Q24), since a page
-//! in the user's browser can reach a loopback port by a name it rebinds to `127.0.0.1`; every answer,
-//! refusals and errors included, refuses to be framed (D22, Q25); no answer carries a CORS header, so a
-//! page of another origin cannot read one. Reads have no token in 0.1.0 (D15): `TENSORQUILL_TOKEN`
-//! stays the `DoPut` token, and a request that carries one is answered as one that does not.
+//! **Its own runtime.** The read API runs on a Tokio runtime of its own (`HttpConfig::worker_threads`
+//! workers, and a blocking pool for the store's files, the catalog's reads and the decoding of parts),
+//! never on the workers that serve Flight: a read, however wide, takes no time from a stream.
 //!
-//! The stack is axum 0.8.9 with `http1` and `tokio` only (D9): no `json`, `query` or `macros`
-//! feature, so one fallback handler routes every request by its path, the query string is read with
-//! `url::form_urlencoded` and JSON is written by `read::Json`. A request hyper cannot parse at all is
-//! answered by hyper itself, without the JSON error or the two framing headers.
+//! **Bounded connections.** At most `max_connections` are open; one past them is answered `503 busy` at
+//! once and closed. A connection that sends nothing for `idle_timeout` while no request is in progress
+//! (a fresh one, or one kept alive between requests) is closed; one that started a request and has not
+//! finished its head within `header_read_timeout` is closed; one whose client stops taking a body for
+//! `write_timeout` is closed. These are kept by the connection's own reader and writer (`TimedIo`), since
+//! axum 0.8.9's `serve` sets none of hyper's timers and hyper is not a dependency of this crate. A request
+//! head ends at its blank line, which every request of this API (`GET`, no body) has.
+//!
+//! **Bounded memory.** A read holds one of `max_reads` permits from its first store request until its
+//! body has been written or its connection is gone (the permit travels in the body), and a page of rows
+//! is cut at 16 MiB while it is built (`read.rs`). So at most `max_reads` pages are held at once.
+//!
+//! **Who may read.** Every request but `/healthz` is checked for its host and `Origin` (D23, Q23, Q24):
+//! the host is the request target's authority when the target is in absolute form (RFC 9112, section
+//! 3.2.2), else the `Host` header. A host and an origin's host are compared with one rule, as text,
+//! lowercased, with no normal form of the `url` crate in either (`127.1` is not `127.0.0.1`, and a name is
+//! not converted to punycode). Every answer, refusals and errors included, refuses to be framed (D22,
+//! Q25); no answer carries a CORS header. Reads have no token in 0.1.0 (D15).
+//!
+//! The stack is axum 0.8.9 with `http1` and `tokio` only (D9): one fallback handler routes every request
+//! by its path, the query string is read with `url::form_urlencoded` and JSON is written by `read::Json`.
+//! A request hyper cannot parse at all is answered by hyper itself, without the JSON error or the framing
+//! headers.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method};
@@ -25,12 +45,14 @@ use axum::response::Response;
 use axum::Router;
 use object_store::path::Path;
 use object_store::ObjectStore;
-use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, Sleep};
 
 use crate::read::{
-    parse_rank, HeldRows, Json, Query, ReadError, RowsQuery, RunsListing, RunsQuery, SeriesQuery, StoreReader,
-    StoreRuns, READ_API,
+    parse_rank, possible_run_id, ranks_token, Held, HeldRows, Index, Json, NoIndex, Query, ReadError, RowsQuery,
+    RunsQuery, SeriesQuery, StoreReader, READ_API,
 };
 
 /// The `Host` names that pass with any port or none, compared without regard to case (Q23).
@@ -48,23 +70,38 @@ pub const FRAME_HEADERS: [(&str, &str); 2] = [
     ("content-security-policy", "frame-ancestors 'none'"),
 ];
 
-/// The read API's settings, with their defaults.
+/// The pieces a body is handed to the connection in.
+const BODY_CHUNK: usize = 64 * 1024;
+
+/// The read API's settings, with their defaults. None of the durations or counts was measured beyond the
+/// tests and the figures of the round two report; they are first choices.
 #[derive(Clone, Debug)]
 pub struct HttpConfig {
     /// Where it listens: `--http-listen`. Loopback only in 0.1.0 (`check_loopback`).
     pub listen: SocketAddr,
     /// The names `--allow-host` adds to [`ALLOWED_HOSTS`], each as `allow_host_name` gives it.
     pub allow_hosts: Vec<String>,
-    /// How many reads of the store run at once. A request past them waits for one, at most
-    /// `busy_after`, and is then answered `503 busy` (section 2.5). 4 by default: not measured.
+    /// How many reads of the store run at once, each from its first store request until its body is
+    /// written. A request past them waits for one, at most `busy_after`, and is then `503 busy`. 4.
     pub max_reads: usize,
     /// 2 s (section 2.5).
     pub busy_after: Duration,
-    /// `/healthz` answers `200 ok` when the store answered within this long, else asks it once and
-    /// waits at most this long (section 6.3): `--store-retry-seconds`, 30 s by default.
+    /// `/healthz` waits at most this long for the store (`--store-retry-seconds`, 30 s by default).
     pub store_retry: Duration,
-    /// `/v1/status`'s `store_id`, as the server read it at start (`Ingest::store_id`). A read never
-    /// writes `store.json`.
+    /// Open HTTP connections at most; one past them is answered `503 busy` and closed. 128.
+    pub max_connections: usize,
+    /// A connection that has started a request must finish its head within this long. 10 s.
+    pub header_read_timeout: Duration,
+    /// A connection with no request in progress that sends nothing for this long is closed: a fresh one
+    /// that never speaks, or one kept alive between requests. 5 s.
+    pub idle_timeout: Duration,
+    /// A connection whose client takes none of a body for this long is closed. 30 s.
+    pub write_timeout: Duration,
+    /// At SIGTERM, how long the read API waits for the requests in progress before it drops them. 5 s.
+    pub shutdown_grace: Duration,
+    /// The read API runtime's worker threads. 2.
+    pub worker_threads: usize,
+    /// `/v1/status`'s `store_id`, as the server read it at start. A read never writes `store.json`.
     pub store_id: Option<String>,
     /// `/v1/status`'s `protocol`: the binary's `PROTOCOL`.
     pub protocol: u32,
@@ -78,6 +115,12 @@ impl Default for HttpConfig {
             max_reads: 4,
             busy_after: Duration::from_secs(2),
             store_retry: Duration::from_secs(30),
+            max_connections: 128,
+            header_read_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(30),
+            shutdown_grace: Duration::from_secs(5),
+            worker_threads: 2,
             store_id: None,
             protocol: 0,
         }
@@ -85,8 +128,7 @@ impl Default for HttpConfig {
 }
 
 /// An address the read API may listen on in 0.1.0: loopback (`127.0.0.0/8` or `::1`), whatever the
-/// token or `--allow-unauthenticated` say, since reads have no token before 0.2.0 (Q26). Flight's own
-/// rule (`server::check_bind`) is not this one.
+/// token or `--allow-unauthenticated` say, since reads have no token before 0.2.0 (Q26).
 pub fn check_loopback(address: &SocketAddr) -> Result<(), String> {
     if address.ip().is_loopback() {
         return Ok(());
@@ -113,8 +155,8 @@ pub fn allow_host_name(name: &str) -> Result<String, String> {
 
 /// Binds the read API's listener. An address in use stops the server with a line that names it and
 /// [`FREE_PORT_HINT`] (D20).
-pub async fn bind(address: SocketAddr) -> Result<TcpListener, String> {
-    TcpListener::bind(address).await.map_err(|error| {
+pub fn bind(address: SocketAddr) -> Result<std::net::TcpListener, String> {
+    std::net::TcpListener::bind(address).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AddrInUse {
             format!("{address} is in use; to take a free port, give {FREE_PORT_HINT}")
         } else {
@@ -144,11 +186,15 @@ pub fn start_lines(bound: SocketAddr, env: impl Fn(&str) -> Option<String>) -> V
     lines
 }
 
-/// A `Host` header's name, lowercased, an IPv6 address in its brackets; none for one that does not
-/// parse (a port that is not a number, an empty name). A trailing dot parses, and names no allowed host.
-/// The rule of `_host_name` in `sdk/tests/test_wave_an_contract.py`.
+/// A host as a `Host` header or a target's authority gives it, lowercased, an IPv6 address in its
+/// brackets; none for one that does not parse (a port that is not a number, an empty name, user
+/// information). A trailing dot parses, and names no allowed host. The rule of `_host_name` in
+/// `sdk/tests/test_wave_an_contract.py`.
 pub fn host_name(value: &str) -> Option<String> {
     let text = value.trim().to_ascii_lowercase();
+    if text.contains('@') {
+        return None;
+    }
     let (name, rest) = if text.starts_with('[') {
         let end = text.find(']')?;
         (&text[..=end], &text[end + 1..])
@@ -167,21 +213,19 @@ pub fn host_name(value: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// An `Origin`'s host when its scheme is `http` or `https`, an IPv6 address in brackets; none for
-/// `null` and anything else (Q24). The rule of `_origin_name` in the contract's test.
+/// An `Origin`'s host (RFC 6454's serialization: `scheme "://" host [":" port]`) when its scheme is
+/// `http` or `https`, by the same rule as a `Host` ([`host_name`]); none for `null`, another scheme, or an
+/// origin with a path.
 pub fn origin_name(value: &str) -> Option<String> {
-    if value.trim() == "null" {
+    let text = value.trim();
+    let lower = text.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))?;
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') {
         return None;
     }
-    let url = url::Url::parse(value.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    let host = url.host_str()?;
-    if host.is_empty() {
-        return None;
-    }
-    Some(host.to_ascii_lowercase())
+    host_name(rest)
 }
 
 /// The read API: its settings, the store it reads and the two seams of `read.rs`.
@@ -189,31 +233,30 @@ pub struct Api {
     config: HttpConfig,
     names: Vec<String>,
     reader: Arc<StoreReader>,
-    runs: Arc<dyn RunsListing>,
+    index: Arc<dyn Index>,
     held: Option<Arc<dyn HeldRows>>,
-    reads: Semaphore,
+    reads: Arc<Semaphore>,
 }
 
 impl Api {
     /// The read API over `store` at `root`, answering from the store alone (section 2.6) and with
-    /// `held: null` (section 4) until [`Api::with_runs`] and [`Api::with_held`] are given.
+    /// `held: null` (section 4) until [`Api::with_index`] and [`Api::with_held`] are given.
     pub fn new(config: HttpConfig, store: Arc<dyn ObjectStore>, root: Path) -> Self {
-        let reader = Arc::new(StoreReader::new(store, root));
         let mut names: Vec<String> = ALLOWED_HOSTS.iter().map(|name| name.to_string()).collect();
         names.extend(config.allow_hosts.iter().map(|name| name.to_ascii_lowercase()));
         Self {
-            reads: Semaphore::new(config.max_reads.max(1)),
-            runs: Arc::new(StoreRuns::new(reader.clone())),
+            reads: Arc::new(Semaphore::new(config.max_reads.max(1))),
+            reader: Arc::new(StoreReader::new(store, root)),
+            index: Arc::new(NoIndex),
             held: None,
             names,
-            reader,
             config,
         }
     }
 
-    /// The source of `GET /v1/runs`: the catalog at the seam.
-    pub fn with_runs(mut self, runs: Arc<dyn RunsListing>) -> Self {
-        self.runs = runs;
+    /// The index that serves the runs listing and the other reads it can: the catalog at the seam.
+    pub fn with_index(mut self, index: Arc<dyn Index>) -> Self {
+        self.index = index;
         self
     }
 
@@ -223,12 +266,12 @@ impl Api {
         self
     }
 
-    fn held(&self, run_id: &str, rank: i32) -> Option<crate::read::Held> {
+    fn held(&self, run_id: &str, rank: i32) -> Option<Held> {
         self.held.as_ref().and_then(|held| held.held(run_id, rank))
     }
 
-    async fn permit(&self) -> Result<SemaphorePermit<'_>, ReadError> {
-        match tokio::time::timeout(self.config.busy_after, self.reads.acquire()).await {
+    async fn permit(&self) -> Result<OwnedSemaphorePermit, ReadError> {
+        match tokio::time::timeout(self.config.busy_after, Arc::clone(&self.reads).acquire_owned()).await {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(error)) => Err(ReadError::internal(error)),
             Err(_) => Err(ReadError::busy(self.config.busy_after)),
@@ -236,25 +279,420 @@ impl Api {
     }
 }
 
-/// Serves the read API on `listener` until `shutdown` resolves.
+/// The read API running on its own runtime.
+pub struct HttpServer {
+    runtime: Option<tokio::runtime::Runtime>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    served: Option<tokio::task::JoinHandle<()>>,
+    grace: Duration,
+}
+
+/// Starts the read API on `listener` (from [`bind`]) on a runtime of its own.
+pub fn start(listener: std::net::TcpListener, api: Arc<Api>) -> std::io::Result<HttpServer> {
+    let threads = api.config.worker_threads.max(1);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .max_blocking_threads(api.config.max_reads.max(1) * 4 + 8)
+        .thread_name("tensorquill-http")
+        .enable_all()
+        .build()?;
+    listener.set_nonblocking(true)?;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let grace = api.config.shutdown_grace;
+    let served = runtime.spawn(async move {
+        let listener = match TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("tensorquill-server: the read API cannot listen: {error}");
+                return;
+            }
+        };
+        if let Err(error) = serve(listener, api, async {
+            let _ = stopped.await;
+        })
+        .await
+        {
+            eprintln!("tensorquill-server: the read API stopped: {error}");
+        }
+    });
+    Ok(HttpServer {
+        runtime: Some(runtime),
+        stop: Some(stop),
+        served: Some(served),
+        grace,
+    })
+}
+
+impl HttpServer {
+    /// Stops taking connections, lets the requests in progress finish for at most the grace
+    /// (`HttpConfig::shutdown_grace`), then drops every connection that is left and the runtime. True when
+    /// every connection ended within the grace.
+    pub async fn stop(mut self) -> bool {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let ended = match self.served.take() {
+            Some(served) => tokio::time::timeout(self.grace, served).await.is_ok(),
+            None => true,
+        };
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+        ended
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Serves the read API on `listener` until `shutdown` resolves, then waits for the connections in
+/// progress (a caller bounds the wait: [`HttpServer::stop`]). On the runtime it is polled on.
 pub async fn serve(
     listener: TcpListener,
     api: Arc<Api>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let limited = Limited {
+        listener,
+        open: Arc::new(Semaphore::new(api.config.max_connections.max(1))),
+        timeouts: Timeouts {
+            header: api.config.header_read_timeout,
+            idle: api.config.idle_timeout,
+            write: api.config.write_timeout,
+        },
+    };
     let app = Router::new().fallback(handle).with_state(api);
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await
+    axum::serve(limited, app).with_graceful_shutdown(shutdown).await
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Timeouts {
+    header: Duration,
+    idle: Duration,
+    write: Duration,
+}
+
+/// The listener with a cap on open connections: past it a connection is answered `503 busy` and closed at
+/// once, so it holds no descriptor and the backlog does not fill.
+struct Limited {
+    listener: TcpListener,
+    open: Arc<Semaphore>,
+    timeouts: Timeouts,
+}
+
+/// What a connection past the cap is told, whatever it asked.
+fn refusal() -> Vec<u8> {
+    let body = ReadError::busy(Duration::ZERO).body().replace(
+        "every read was in use for 0.0 s",
+        "every connection of the read API is in use",
+    );
+    let mut head = format!(
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nretry-after: 1\r\nconnection: close\r\ncontent-length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in FRAME_HEADERS {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend(body.into_bytes());
+    bytes
+}
+
+impl axum::serve::Listener for Limited {
+    type Io = TimedIo;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, address) = match self.listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // Out of descriptors, or the peer gone before it was taken: wait a moment, as axum's own
+                    // listener does, so the loop does not spin.
+                    let _ = error;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            match Arc::clone(&self.open).try_acquire_owned() {
+                Ok(permit) => {
+                    let _ = stream.set_nodelay(true);
+                    return (TimedIo::new(stream, permit, self.timeouts), address);
+                }
+                Err(_) => {
+                    // Written without waiting: a client that does not read gets the close alone.
+                    let _ = stream.try_write(&refusal());
+                    drop(stream);
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+/// Where a connection is between requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for a request: since when, and since when its first byte came (none before it).
+    Waiting { started: Option<Instant> },
+    /// A request's head was read; `answered` once a byte of the answer was written.
+    Serving { answered: bool },
+}
+
+/// A connection's stream with the read API's timeouts (the module's notes), and the connection's permit,
+/// given back when the connection is dropped.
+pub struct TimedIo {
+    stream: TcpStream,
+    _open: OwnedSemaphorePermit,
+    timeouts: Timeouts,
+    phase: Phase,
+    /// The last byte read or written.
+    active: Instant,
+    /// How far the bytes read have come through a head's end, `\r\n\r\n`.
+    matched: u8,
+    read_timer: Option<Pin<Box<Sleep>>>,
+    write_timer: Option<Pin<Box<Sleep>>>,
+    write_waiting: Option<Instant>,
+}
+
+impl TimedIo {
+    fn new(stream: TcpStream, open: OwnedSemaphorePermit, timeouts: Timeouts) -> Self {
+        Self {
+            stream,
+            _open: open,
+            timeouts,
+            phase: Phase::Waiting { started: None },
+            active: Instant::now(),
+            matched: 0,
+            read_timer: None,
+            write_timer: None,
+            write_waiting: None,
+        }
+    }
+
+    fn read_deadline(&mut self) -> Option<Instant> {
+        if self.phase == (Phase::Serving { answered: true }) {
+            self.phase = Phase::Waiting { started: None };
+        }
+        match self.phase {
+            Phase::Waiting { started: None } => Some(self.active + self.timeouts.idle),
+            Phase::Waiting { started: Some(started) } => Some(started + self.timeouts.header),
+            Phase::Serving { .. } => None,
+        }
+    }
+
+    fn take(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.active = Instant::now();
+        for byte in bytes {
+            if let Phase::Waiting { started: None } = self.phase {
+                self.phase = Phase::Waiting {
+                    started: Some(self.active),
+                };
+            }
+            self.matched = match (self.matched, byte) {
+                (0, b'\r') | (2, b'\r') => self.matched + 1,
+                (1, b'\n') => 2,
+                (3, b'\n') => 4,
+                (_, b'\r') => 1,
+                _ => 0,
+            };
+            if self.matched == 4 {
+                self.matched = 0;
+                if let Phase::Waiting { .. } = self.phase {
+                    self.phase = Phase::Serving { answered: false };
+                }
+            }
+        }
+    }
+}
+
+fn timed_out(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, what.to_string())
+}
+
+/// Polls `timer` set to `deadline`: ready when the deadline has passed.
+fn expired(timer: &mut Option<Pin<Box<Sleep>>>, deadline: Instant, cx: &mut Context<'_>) -> bool {
+    if Instant::now() >= deadline {
+        return true;
+    }
+    let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+    if timer.deadline() != deadline {
+        timer.as_mut().reset(deadline);
+    }
+    timer.as_mut().poll(cx).is_ready()
+}
+
+impl AsyncRead for TimedIo {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        let deadline = this.read_deadline();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.stream).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let read = buf.filled()[before..].to_vec();
+                this.take(&read);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => match deadline {
+                Some(deadline) if expired(&mut this.read_timer, deadline, cx) => {
+                    Poll::Ready(Err(timed_out("the read API's header or idle timeout")))
+                }
+                _ => Poll::Pending,
+            },
+        }
+    }
+}
+
+impl TimedIo {
+    fn wrote(&mut self, result: &Poll<std::io::Result<usize>>, cx: &mut Context<'_>) -> Option<std::io::Error> {
+        match result {
+            Poll::Ready(Ok(written)) if *written > 0 => {
+                self.active = Instant::now();
+                self.write_waiting = None;
+                if let Phase::Serving { .. } = self.phase {
+                    self.phase = Phase::Serving { answered: true };
+                }
+                None
+            }
+            Poll::Pending => {
+                let since = *self.write_waiting.get_or_insert_with(Instant::now);
+                expired(&mut self.write_timer, since + self.timeouts.write, cx)
+                    .then(|| timed_out("the read API's write timeout"))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl AsyncWrite for TimedIo {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        let result = Pin::new(&mut this.stream).poll_write(cx, buf);
+        match this.wrote(&result, cx) {
+            Some(error) => Poll::Ready(Err(error)),
+            None => result,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        let result = Pin::new(&mut this.stream).poll_flush(cx);
+        if result.is_pending() {
+            let since = *this.write_waiting.get_or_insert_with(Instant::now);
+            if expired(&mut this.write_timer, since + this.timeouts.write, cx) {
+                return Poll::Ready(Err(timed_out("the read API's write timeout")));
+            }
+        }
+        result
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        let result = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        match this.wrote(&result, cx) {
+            Some(error) => Poll::Ready(Err(error)),
+            None => result,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+/// A body handed out in pieces, holding the read's permit until it is dropped: when the last piece has
+/// been taken by the connection, or the connection is gone.
+struct PermitBody {
+    chunks: VecDeque<Bytes>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl futures::Stream for PermitBody {
+    type Item = Result<Bytes, std::convert::Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(self.chunks.pop_front().map(Ok))
+    }
+}
+
+/// An answer: its status, its content type and its body, and the read's permit when it holds one.
+struct Answer {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Answer {
+    fn json(body: String) -> Self {
+        Self {
+            status: 200,
+            content_type: "application/json",
+            body,
+            permit: None,
+        }
+    }
+
+    fn held(mut self, permit: OwnedSemaphorePermit) -> Self {
+        self.permit = Some(permit);
+        self
+    }
+
+    fn response(self) -> Response {
+        let length = self.body.len();
+        let body = match self.permit {
+            Some(permit) => {
+                let bytes = Bytes::from(self.body);
+                let chunks = (0..bytes.len())
+                    .step_by(BODY_CHUNK)
+                    .map(|at| bytes.slice(at..(at + BODY_CHUNK).min(bytes.len())))
+                    .collect();
+                Body::from_stream(PermitBody {
+                    chunks,
+                    _permit: permit,
+                })
+            }
+            None => Body::from(self.body),
+        };
+        Response::builder()
+            .status(self.status)
+            .header(header::CONTENT_TYPE, self.content_type)
+            .header(header::CONTENT_LENGTH, length)
+            .body(body)
+            .unwrap_or_else(|_| Response::new(Body::empty()))
+    }
 }
 
 async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
     // The body is never read (every path is GET), and is not `Sync`: only the head is kept.
     let (request, _) = request.into_parts();
     let mut response = match answer(&api, &request).await {
-        Ok(response) => response,
+        Ok(answer) => answer.response(),
         Err(error) => {
-            // Section 2.5: `internal` is anything else, and the log has the cause.
-            if error.status == 500 {
-                eprintln!("tensorquill-server: read API {}: {}", request.uri.path(), error.message);
+            // Section 2.5: the cause of an error is in the log, never in the body.
+            if error.status >= 500 && error.code != "busy" {
+                eprintln!("tensorquill-server: read API {}: {error}", request.uri.path());
             }
             error_response(&error)
         }
@@ -266,20 +704,14 @@ async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
     response
 }
 
-fn json_response(status: u16, body: String) -> Response {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
-}
-
-fn ok(body: Json) -> Response {
-    json_response(200, body.text())
-}
-
 fn error_response(error: &ReadError) -> Response {
-    let mut response = json_response(error.status, error.body());
+    let mut response = Answer {
+        status: error.status,
+        content_type: "application/json",
+        body: error.body(),
+        permit: None,
+    }
+    .response();
     if let Some(seconds) = error.retry_after {
         response
             .headers_mut()
@@ -293,27 +725,31 @@ fn error_response(error: &ReadError) -> Response {
     response
 }
 
-/// The request's one `Host`, allowed (D23, Q23): none, several, or one that does not parse is
-/// `400 bad_request` (RFC 9112, section 3.2); a name not allowed is `403 host_not_allowed`.
-fn check_host(headers: &HeaderMap, names: &[String]) -> Result<(), ReadError> {
-    let mut hosts = headers.get_all(header::HOST).iter();
-    let (Some(host), None) = (hosts.next(), hosts.next()) else {
-        return Err(ReadError::new(400, "bad_request", "a request needs one Host header"));
+/// The request's host, allowed (D23, Q23): the target's authority when the target is in absolute form
+/// (RFC 9112, section 3.2.2), else the one `Host` header. None, several `Host` headers, or a host that
+/// does not parse is `400 bad_request` (section 3.2); a host not allowed is `403 host_not_allowed`.
+fn check_host(request: &Parts, names: &[String]) -> Result<(), ReadError> {
+    let text = match request.uri.authority() {
+        Some(authority) => authority.as_str().to_string(),
+        None => {
+            let mut hosts = request.headers.get_all(header::HOST).iter();
+            let (Some(host), None) = (hosts.next(), hosts.next()) else {
+                return Err(ReadError::new(400, "bad_request", "a request needs one Host header"));
+            };
+            host.to_str()
+                .map_err(|_| ReadError::new(400, "bad_request", "the Host header is not text"))?
+                .to_string()
+        }
     };
-    let text = host
-        .to_str()
-        .map_err(|_| ReadError::new(400, "bad_request", "the Host header is not text"))?;
-    let name = host_name(text)
-        .ok_or_else(|| ReadError::new(400, "bad_request", format!("the Host header {text:?} does not parse")))?;
+    let name = host_name(&text)
+        .ok_or_else(|| ReadError::new(400, "bad_request", format!("the host {text:?} does not parse")))?;
     if names.contains(&name) {
         return Ok(());
     }
     Err(ReadError::new(
         403,
         "host_not_allowed",
-        format!(
-            "Host {text:?} is not one this server answers: localhost, 127.0.0.1, [::1], or a name given with --allow-host"
-        ),
+        format!("the host {text:?} is not one this server answers: localhost, 127.0.0.1, [::1], or a name given with --allow-host"),
     ))
 }
 
@@ -354,30 +790,38 @@ fn decode_segment(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-async fn health(api: &Api) -> Response {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
-        - api.reader.last_answer_ms();
-    let fresh = api.reader.last_answer_ms() > 0 && since <= api.config.store_retry.as_millis() as i64;
-    let answered = fresh
-        || tokio::time::timeout(api.config.store_retry, api.reader.probe())
-            .await
-            .unwrap_or(false);
-    if answered {
-        return Response::builder()
-            .status(200)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::from("ok"))
-            .unwrap_or_else(|_| Response::new(Body::empty()));
+/// `/healthz` (section 6.3): `200 ok` when the store answers within `store_retry` and still holds its
+/// `store.json`, else `503 store_unavailable` with what was seen (the log has the store's own words).
+async fn health(api: &Api) -> Result<Answer, ReadError> {
+    let waited = api.config.store_retry;
+    match tokio::time::timeout(waited, api.reader.probe()).await {
+        Ok(Ok(())) => Ok(Answer {
+            status: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: "ok".into(),
+            permit: None,
+        }),
+        Ok(Err(cause)) => {
+            let mut error = ReadError::store(&cause);
+            if cause.contains("has no store.json") {
+                error.message = "the store's root holds no store.json: it was moved, deleted or wiped".into();
+            } else {
+                error.message = "the store refused the request; the server's log has the cause".into();
+            }
+            Err(error)
+        }
+        Err(_) => {
+            let mut error = ReadError::store(format!("no answer within {:.0} s", waited.as_secs_f64()));
+            error.message = format!(
+                "the store gave no answer within {:.0} s (--store-retry-seconds)",
+                waited.as_secs_f64()
+            );
+            Err(error)
+        }
     }
-    error_response(&ReadError::store(format!(
-        "no answer within {:.0} s (--store-retry-seconds)",
-        api.config.store_retry.as_secs_f64()
-    )))
 }
 
-async fn answer(api: &Api, request: &Parts) -> Result<Response, ReadError> {
+async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
     if request.method != Method::GET && request.method != Method::HEAD {
         return Err(ReadError::new(
             405,
@@ -387,12 +831,12 @@ async fn answer(api: &Api, request: &Parts) -> Result<Response, ReadError> {
     }
     let path = request.uri.path();
     if path == "/healthz" {
-        return Ok(health(api).await);
+        return health(api).await;
     }
-    check_host(&request.headers, &api.names)?;
+    check_host(request, &api.names)?;
     check_origin(&request.headers, &api.names)?;
     let query = Query::parse(request.uri.query());
-    let not_found = || ReadError::not_found(format!("the read API has no path {path:?}"));
+    let not_found = || ReadError::not_found("the read API has no such path");
     let segments: Vec<String> = path
         .strip_prefix('/')
         .unwrap_or(path)
@@ -404,12 +848,15 @@ async fn answer(api: &Api, request: &Parts) -> Result<Response, ReadError> {
     match segments.as_slice() {
         ["v1", "status"] => {
             query.only(&[])?;
-            Ok(ok(Json::obj()
-                .with("version", env!("CARGO_PKG_VERSION"))
-                .with("protocol", api.config.protocol)
-                .with("read_api", READ_API)
-                .with("store_id", api.config.store_id.clone())
-                .with("catalog", api.runs.catalog())))
+            Ok(Answer::json(
+                Json::obj()
+                    .with("version", env!("CARGO_PKG_VERSION"))
+                    .with("protocol", api.config.protocol)
+                    .with("read_api", READ_API)
+                    .with("store_id", api.config.store_id.clone())
+                    .with("catalog", api.index.catalog())
+                    .text(),
+            ))
         }
         ["v1", "runs"] => {
             query.only(&["project", "state", "limit", "page_token"])?;
@@ -419,69 +866,98 @@ async fn answer(api: &Api, request: &Parts) -> Result<Response, ReadError> {
                 limit: query.int("limit", Some(100), 1, 1000)?.unwrap_or(100) as usize,
                 page_token: query.get("page_token").map(str::to_string),
             };
-            let _permit = api.permit().await?;
-            let page = api.runs.runs_page(&runs).await?;
+            runs.cursor()?;
+            let permit = api.permit().await?;
+            let page = match api.index.runs_page(&runs).await? {
+                Some(page) => page,
+                None => api.reader.runs_page(&runs).await?,
+            };
             let mut body = Json::obj().with("runs", Json::Arr(page.items));
             if let Some(token) = page.next_page_token {
                 body.push("next_page_token", token);
             }
-            Ok(ok(body))
+            Ok(Answer::json(body.text()).held(permit))
         }
-        ["v1", "runs", run_id, rest @ ..] if !run_id.is_empty() => {
-            let _permit = api.permit().await?;
-            run_path(api, run_id, rest, &query).await
+        ["v1", "runs", run_id, rest @ ..] => {
+            if !possible_run_id(run_id) {
+                return Err(ReadError::run_not_found(run_id));
+            }
+            let permit = api.permit().await?;
+            Ok(run_path(api, run_id, rest, &query).await?.held(permit))
         }
         _ => Err(not_found()),
     }
 }
 
-async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Result<Response, ReadError> {
+async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Result<Answer, ReadError> {
     let reader = &api.reader;
-    if reader.run_folders(run_id).await?.is_none() {
-        return Err(ReadError::run_not_found(run_id));
-    }
+    let found = |json: Option<Json>| json.map(|json| Answer::json(json.text()));
     match rest {
         [] => {
             query.only(&[])?;
-            Ok(ok(reader.run(run_id).await?))
+            if let Some(answer) = found(api.index.run(run_id).await?) {
+                return Ok(answer);
+            }
+            found(reader.run_json(run_id).await?).ok_or_else(|| ReadError::run_not_found(run_id))
         }
         ["ranks"] => {
             query.only(&["limit", "page_token"])?;
             let limit = query.int("limit", Some(1000), 1, 10_000)?.unwrap_or(1000) as usize;
-            Ok(ok(reader.ranks_page(run_id, limit, query.get("page_token")).await?))
+            let after = ranks_token(run_id, query.get("page_token"))?;
+            if let Some(answer) = found(api.index.ranks_page(run_id, limit, after).await?) {
+                return Ok(answer);
+            }
+            found(reader.ranks_json(run_id, limit, after).await?).ok_or_else(|| ReadError::run_not_found(run_id))
         }
         ["status"] => {
             query.only(&[])?;
-            Ok(json_response(200, reader.status_text(run_id).await?))
+            if reader.run_folders(run_id).await?.is_none() {
+                return Err(ReadError::run_not_found(run_id));
+            }
+            Ok(Answer::json(reader.status_text(run_id).await?))
         }
         ["incidents"] => {
             query.only(&[])?;
-            Ok(ok(reader.incidents(run_id).await?))
+            if let Some(answer) = found(api.index.incidents(run_id).await?) {
+                return Ok(answer);
+            }
+            found(reader.incidents_json(run_id).await?).ok_or_else(|| ReadError::run_not_found(run_id))
         }
         ["ranks", rank, what @ ("report" | "series" | "rows")] => {
             let rank = parse_rank(rank)?;
+            if *what == "report" {
+                query.only(&[])?;
+                if let Some(answer) = found(api.index.report(run_id, rank).await?) {
+                    return Ok(answer);
+                }
+            }
+            if reader.run_folders(run_id).await?.is_none() {
+                return Err(ReadError::run_not_found(run_id));
+            }
             if !reader.has_rank(run_id, rank).await? {
                 return Err(ReadError::rank_not_found(run_id, rank));
             }
             match *what {
-                "report" => {
-                    query.only(&[])?;
-                    Ok(ok(reader.report(run_id, rank).await?))
-                }
+                "report" => found(reader.report_json(run_id, rank).await?).ok_or_else(|| {
+                    ReadError::not_found(format!("rank {rank} of run {run_id:?} has no incidents.json yet"))
+                }),
                 "series" => {
                     let series = SeriesQuery::parse(query)?;
-                    Ok(ok(reader.series(run_id, rank, &series, api.held(run_id, rank)).await?))
+                    Ok(Answer::json(
+                        reader.series(run_id, rank, &series, api.held(run_id, rank)).await?,
+                    ))
                 }
                 _ => {
                     let rows = RowsQuery::parse(query)?;
-                    Ok(ok(reader.rows(run_id, rank, &rows, api.held(run_id, rank)).await?))
+                    Ok(Answer::json(
+                        reader.rows(run_id, rank, &rows, api.held(run_id, rank)).await?,
+                    ))
                 }
             }
         }
-        _ => Err(ReadError::not_found(format!(
-            "the read API has no path under /v1/runs/{run_id} named {:?}",
-            rest.join("/")
-        ))),
+        _ => Err(ReadError::not_found(
+            "the read API has no such path under /v1/runs/{run_id}",
+        )),
     }
 }
 
@@ -526,7 +1002,15 @@ mod tests {
         assert_eq!(host_name("LocalHost:8080").as_deref(), Some("localhost"));
         assert_eq!(host_name("[::1]:50052").as_deref(), Some("[::1]"));
         assert_eq!(host_name("localhost.:1").as_deref(), Some("localhost."));
-        for bad in ["localhost:http", "localhost:", "", ":80", "[::1", "a:b:c"] {
+        for bad in [
+            "localhost:http",
+            "localhost:",
+            "",
+            ":80",
+            "[::1",
+            "a:b:c",
+            "user@localhost",
+        ] {
             assert_eq!(host_name(bad), None, "{bad}");
         }
         assert_eq!(allow_host_name("Box.Lan").as_deref(), Ok("box.lan"));
@@ -535,11 +1019,21 @@ mod tests {
     }
 
     #[test]
-    fn an_origin_names_its_host_for_http_and_https_only() {
+    fn an_origin_is_judged_by_the_host_rule_with_no_normal_form() {
         assert_eq!(origin_name("http://localhost:3000").as_deref(), Some("localhost"));
+        assert_eq!(origin_name("HTTP://LOCALHOST").as_deref(), Some("localhost"));
         assert_eq!(origin_name("http://[::1]:50052").as_deref(), Some("[::1]"));
         assert_eq!(origin_name("https://box.lan").as_deref(), Some("box.lan"));
-        for bad in ["null", "file://", "ws://localhost", "not a url"] {
+        assert_eq!(origin_name("http://127.1").as_deref(), Some("127.1"));
+        for bad in [
+            "null",
+            "file://",
+            "ws://localhost",
+            "not a url",
+            "http://localhost/x",
+            "http://",
+            "http://localhost:x",
+        ] {
             assert_eq!(origin_name(bad), None, "{bad}");
         }
     }
