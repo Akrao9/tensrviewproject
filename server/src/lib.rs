@@ -4,8 +4,10 @@
 
 pub mod decode_guard;
 pub mod detect;
+pub mod http;
 pub mod ingest;
 mod lock;
+pub mod read;
 pub mod server;
 pub mod storage;
 pub mod watchdog;

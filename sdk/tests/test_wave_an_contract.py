@@ -976,7 +976,6 @@ def _rank_folder(store: Path, run_id: str = RUN) -> Path:
     return store / "runs" / run_id / "rank=0"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_API)
 def test_target_api_runs_page(tmp_path, server_factory):
     case = BY_NAME["api_runs_page"]
     _pyarrow()
@@ -999,7 +998,6 @@ def test_target_api_runs_page(tmp_path, server_factory):
     assert pages == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_API)
 def test_target_api_errors(tmp_path, server_factory):
     case = BY_NAME["api_errors"]
     given = case["input"]
@@ -1013,7 +1011,6 @@ def test_target_api_errors(tmp_path, server_factory):
     assert got == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_API)
 @pytest.mark.parametrize("name", ["series_keeps_spikes", "series_short_is_whole"])
 def test_target_series(tmp_path, server_factory, name):
     case = BY_NAME[name]
@@ -1028,7 +1025,6 @@ def test_target_series(tmp_path, server_factory, name):
     assert got == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_API)
 def test_target_scan_pages_by_step_range(tmp_path, server_factory):
     case = BY_NAME["scan_pages_by_step_range"]
     given = case["input"]
@@ -1050,7 +1046,6 @@ def test_target_scan_pages_by_step_range(tmp_path, server_factory):
     assert pages == case["expect"]["pages"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_ALLOW)
 def test_target_host_allowlist(tmp_path, server_factory):
     """Section 6.2.1: each request of case `host_allowlist` sent with its own `Host` and `Origin`, to a server
     told `--allow-host` for the case's extra name."""
@@ -1064,7 +1059,6 @@ def test_target_host_allowlist(tmp_path, server_factory):
     assert got == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_ALLOW)
 def test_target_framing_refused(tmp_path, server_factory):
     """Section 6.2.1 (D22): the two headers on every answer, a refusal and an error included."""
     case = BY_NAME["framing_refused"]
@@ -1076,7 +1070,6 @@ def test_target_framing_refused(tmp_path, server_factory):
     assert got == case["expect"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_LISTEN)
 def test_target_start_lines(tmp_path, server_factory):
     """Section 2.1 (D18, D19): after Flight's line, the address, the URL, and the tunnel hint when the server
     is started from an SSH session."""
@@ -1086,7 +1079,6 @@ def test_target_start_lines(tmp_path, server_factory):
     assert server.lines[1:] == start_lines([{"bound": server.http_address, "env": ssh}])[0]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_LISTEN)
 def test_target_port_taken(tmp_path):
     """Section 2.1 (D20): an address in use stops the server, exit 1, with a line naming the address and
     `--http-listen 127.0.0.1:0`. On the base the server refuses `--http-listen` itself (exit 2), and its message

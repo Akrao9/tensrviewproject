@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tensorquill_server::detect::Thresholds;
+use tensorquill_server::http::{self, Api, HttpConfig};
 use tensorquill_server::ingest::{Ingest, IngestConfig, DEFAULT_FLUSH_STEPS, DEFAULT_QUOTA_BYTES};
 use tensorquill_server::server::{check_bind, serve, Tls};
 use tensorquill_server::storage::{Error, Storage, StoreOptions};
@@ -44,6 +45,16 @@ struct Args {
     /// Address to listen on. Anything but loopback needs TENSORQUILL_TOKEN or --allow-unauthenticated.
     #[arg(long, default_value = "127.0.0.1:50051")]
     listen: SocketAddr,
+    /// Serve the read API (HTTP/1.1, JSON, GET only) on this address, beside the Flight listener: the
+    /// runs, their reports and status, a bounded series and a paged scan of a rank's stored rows. Off
+    /// unless given. Loopback only (127.0.0.0/8 or ::1) until reads have a token; a store on local disk
+    /// only. 127.0.0.1:0 takes a free port; the address taken is printed.
+    #[arg(long, value_name = "ADDR")]
+    http_listen: Option<SocketAddr>,
+    /// A Host name the read API answers besides localhost, 127.0.0.1 and [::1] (with any port), such
+    /// as the name a proxy or a tunnel sends; give it once a name, without a port.
+    #[arg(long = "allow-host", value_name = "NAME")]
+    allow_host: Vec<String>,
     /// Where Parquet parts go: file:///var/lib/tensorquill, s3://bucket/prefix, gs://bucket/prefix, or a directory.
     #[arg(long, required = true)]
     store: Option<String>,
@@ -312,6 +323,15 @@ async fn run(args: Args) -> Result<(), Error> {
     let store = args.store.ok_or("--store is required")?;
     let token = args.token.filter(|token| !token.is_empty());
     check_bind(&args.listen, token.is_some(), args.allow_unauthenticated)?;
+    // The read API's address and names are refused before anything is opened (section 2.1, Q26).
+    if let Some(address) = &args.http_listen {
+        http::check_loopback(address)?;
+    }
+    let allow_hosts = args
+        .allow_host
+        .iter()
+        .map(|name| http::allow_host_name(name))
+        .collect::<Result<Vec<_>, _>>()?;
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(certificate), Some(key)) => Some(Tls {
             certificate_pem: std::fs::read(certificate)?,
@@ -344,7 +364,18 @@ async fn run(args: Args) -> Result<(), Error> {
         retry_timeout: flag("--store-retry-seconds", args.store_retry_seconds)?,
     };
     let ingest = Ingest::new(Storage::open(&store, std::env::vars(), &options)?, config);
+    // The read API's own handle on the store: it only reads (a store on local disk in 0.1.0).
+    let reads = match args.http_listen {
+        Some(_) => Some(tensorquill_server::read::open_local(&store)?),
+        None => None,
+    };
     let listener = TcpListener::bind(args.listen).await?;
+    // Beside Flight's and before the store is read, so a port in use stops the server before any
+    // other work, with a line that names the address and --http-listen 127.0.0.1:0 (D20).
+    let http_listener = match args.http_listen {
+        Some(address) => Some(http::bind(address).await?),
+        None => None,
+    };
     // Take up the runs the last server left unfinished before any stream is served: a rank
     // that connects first would otherwise be watched from nothing. This is also the first
     // read of the store, so a wrong bucket or bad credentials stop the server here, with the
@@ -368,6 +399,30 @@ async fn run(args: Args) -> Result<(), Error> {
     let mut stop = StopSignals::register().map_err(|error| format!("cannot listen for SIGTERM: {error}"))?;
     // Scripts and tests that ask for port 0 read the real address from this line.
     println!("tensorquill-server listening on {}", listener.local_addr()?);
+    // The read API's start lines, after Flight's (section 2.1): its bound address for scripts that ask
+    // for port 0, its URL, and the SSH tunnel hint when started over SSH.
+    let http_server = match (http_listener, reads) {
+        (Some(http_listener), Some((read_store, root))) => {
+            for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
+                println!("{line}");
+            }
+            let config = HttpConfig {
+                listen: http_listener.local_addr()?,
+                allow_hosts,
+                store_retry: options.retry_timeout,
+                store_id: Some(store_id.clone()),
+                protocol: PROTOCOL,
+                ..HttpConfig::default()
+            };
+            let api = Arc::new(Api::new(config, read_store, root));
+            Some(tokio::spawn(async move {
+                if let Err(error) = http::serve(http_listener, api, std::future::pending()).await {
+                    eprintln!("tensorquill-server: the read API stopped: {error}");
+                }
+            }))
+        }
+        _ => None,
+    };
     let flusher = ingest.spawn_flusher();
     let watchdog = ingest.spawn_watchdog();
     // Open streams never end on their own, so do not wait for them: on a signal, stop
@@ -376,6 +431,10 @@ async fn run(args: Args) -> Result<(), Error> {
     tokio::select! {
         result = serve(listener, ingest.clone(), token, tls, std::future::pending()) => result?,
         _ = stop.received() => {}
+    }
+    // A read writes nothing, so the read API stops at once.
+    if let Some(http_server) = http_server {
+        http_server.abort();
     }
     ingest.stop([flusher, watchdog]).await?;
     Ok(())
