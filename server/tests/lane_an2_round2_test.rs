@@ -85,8 +85,11 @@ async fn idle_connections_are_closed_and_the_connections_past_the_cap_are_refuse
     for _ in 0..cap {
         held.push(tokio::net::TcpStream::connect(address).await.unwrap());
     }
-    let (status, body) = get(address, "/healthz").await;
+    // Round six: past the cap a request is told `503 busy`, and `/healthz` is answered as health is.
+    let (status, body) = get(address, "/v1/status").await;
     assert_eq!((status, code(&body)), (503, json!("busy")), "past the cap: {body}");
+    let (status, body) = get(address, "/healthz").await;
+    assert_eq!((status, body.as_str()), (200, "ok"), "health past the cap");
     let idle = HttpConfig::default().idle_timeout;
     tokio::time::sleep(idle + Duration::from_secs(1)).await;
     for stream in &mut held {
@@ -169,7 +172,8 @@ async fn a_foreign_part_name_is_passed_over_and_an_unreadable_part_fails_only_it
     let (status, body) = get(address, "/v1/runs/an-run").await;
     assert_eq!(status, 200, "{body}");
     let (status, body) = get(address, "/v1/runs/an-run/ranks/0/series?kind=grad_norm").await;
-    assert_eq!((status, code(&body)), (500, json!("internal")), "{body}");
+    // Round six: what the store holds that cannot be read is `503 store_unavailable`, not `500`.
+    assert_eq!((status, code(&body)), (503, json!("store_unavailable")), "{body}");
     // Item 6: the body names no local path; the log has the cause.
     assert!(!body.contains(&*store.dir.path().to_string_lossy()), "{body}");
     assert!(
@@ -406,7 +410,7 @@ async fn half_open_connections_do_not_starve_flight_or_health() {
         }
     }
     let began = Instant::now();
-    // A refused connect is tried again for up to 2 s: under a build beside the test, the kernel's listen
+    // A refused connect is tried again for up to 10 s: under a build beside the test, the kernel's listen
     // queue was seen full once in 60 runs (ECONNREFUSED on macOS), a client's matter, not the server's.
     let endpoint = tonic::transport::Channel::from_shared(format!("http://{}", flight.unwrap()))
         .unwrap()
@@ -414,7 +418,7 @@ async fn half_open_connections_do_not_starve_flight_or_health() {
     let channel = loop {
         match endpoint.connect().await {
             Ok(channel) => break channel,
-            Err(error) if began.elapsed() < Duration::from_secs(2) => {
+            Err(error) if began.elapsed() < Duration::from_secs(10) => {
                 eprintln!("Flight connect refused, tried again: {error}");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

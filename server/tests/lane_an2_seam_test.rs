@@ -935,6 +935,95 @@ async fn odd_stores_give_the_same_bytes_on_both_paths() {
     catalog.stop().await;
 }
 
+/// Round six, item 10: what a store holds that cannot be read as what a route needs gives the same bytes
+/// on both paths, and never a 500: a truncated watchdog.json, a broken incidents.json, a part that is not
+/// Parquet, a part and a run folder that are symbolic links.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    let storage = Storage::new(local.clone(), "".into());
+    two_runs(&store_dir, &storage).await;
+    let write = |relative: &str, text: &str| {
+        let path = store_dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("runs/broken/watchdog.json", r#"{"written_at_ms": 5, "summary": "act"#);
+    write(
+        "runs/broken/rank=0/incidents.json",
+        r#"{"attempt": 1, "last_step": 9, "incidents": ["#,
+    );
+    write(
+        "runs/broken/rank=0/attempt=1/part-00000000-00000001.parquet",
+        "not parquet",
+    );
+    // A part and a run folder that are links to run-a's.
+    let source = std::fs::read_dir(store_dir.join("runs/run-a/rank=0/attempt=1"))
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("part-"))
+        .unwrap()
+        .path();
+    let linked_part = store_dir.join("runs/linkpart/rank=0/attempt=1");
+    std::fs::create_dir_all(&linked_part).unwrap();
+    std::os::unix::fs::symlink(&source, linked_part.join(source.file_name().unwrap())).unwrap();
+    write(
+        "runs/linkpart/watchdog.json",
+        r#"{"written_at_ms": 6, "summary": "active", "ranks": [{"rank": 0}]}"#,
+    );
+    std::os::unix::fs::symlink(store_dir.join("runs/run-a"), store_dir.join("runs/linked")).unwrap();
+    let settings = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
+        ..CatalogConfig::default()
+    };
+    let (_events, inbox) = catalog::channel(settings.queue);
+    let CatalogStart::On(catalog) = Catalog::start(&settings, inbox, storage.clone(), "0123abcd", Some(&store_dir))
+        .await
+        .unwrap()
+    else {
+        panic!("the catalog is off")
+    };
+    level(&catalog).await;
+    let indexed =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
+            .await;
+    let plain = listen(Api::new(config(), local.clone(), "".into())).await;
+    let mut paths = vec!["/v1/runs".to_string()];
+    for run in ["broken", "linkpart", "linked"] {
+        for rest in [
+            "",
+            "/status",
+            "/ranks",
+            "/incidents",
+            "/ranks/0/report",
+            "/ranks/0/series?kind=grad_norm",
+            "/ranks/0/rows?columns=grad_norm",
+        ] {
+            paths.push(format!("/v1/runs/{run}{rest}"));
+        }
+    }
+    for path in &paths {
+        let (from_catalog, from_store) = (raw_status_body(indexed, path).await, raw_status_body(plain, path).await);
+        assert_eq!(from_catalog, from_store, "{path}");
+        assert!(from_store.0 < 500 || from_store.0 == 503, "{path}: {from_store:?}");
+        if from_store.0 == 503 {
+            assert!(from_store.1.contains("store_unavailable"), "{path}: {from_store:?}");
+        }
+    }
+    for path in [
+        "/v1/runs/broken/status",
+        "/v1/runs/broken/ranks/0/report",
+        "/v1/runs/broken/ranks/0/series?kind=grad_norm",
+    ] {
+        assert_eq!(raw_status_body(plain, path).await.0, 503, "{path}");
+    }
+    catalog.stop().await;
+}
+
 /// A status and a body as text, whatever the status.
 async fn raw_status_body(address: SocketAddr, path: &str) -> (u16, String) {
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();

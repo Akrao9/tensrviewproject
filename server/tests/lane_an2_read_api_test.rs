@@ -16,7 +16,8 @@
 //!   page of runs, and a page served by another [`RunsListing`] (the catalog at the seam) makes no
 //!   store request at all.
 //! - The attempt order the read side takes equals `Storage::attempt_order` on the same store.
-//! - A part this build cannot decode (Snappy) is `500 internal`, and the server goes on; protocol 5's
+//! - A part this build cannot decode (Snappy) is `503 store_unavailable` (round six: `500` was), and the
+//!   server goes on; protocol 5's
 //!   typed columns (`lr`, `grad_norms`, `layers`, `moe_stats`) are read by the series and written in their
 //!   stored order by the scan.
 
@@ -1127,7 +1128,7 @@ fn snappy_part() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_part_this_build_cannot_decode_is_an_internal_error_and_the_server_goes_on() {
+async fn a_part_this_build_cannot_decode_is_store_unavailable_and_the_server_goes_on() {
     let store = store();
     let folder = store._dir.path().join("runs/an-run/rank=0/attempt=1");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1144,7 +1145,11 @@ async fn a_part_this_build_cannot_decode_is_an_internal_error_and_the_server_goe
         )
         .await;
         let (status, headers, body) = answer.expect("the request was answered");
-        assert_eq!((status, code(&body)), (500, json!("internal")), "{path}: {body}");
+        assert_eq!(
+            (status, code(&body)),
+            (503, json!("store_unavailable")),
+            "{path}: {body}"
+        );
         // The body names no part and no local path: the cause is in the server's log (section 2.5).
         assert!(
             !body.contains(".parquet") && !body.contains(&*store._dir.path().to_string_lossy()),

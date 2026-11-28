@@ -380,7 +380,8 @@ async fn a_half_closed_connection_is_answered() {
     assert!(closed_within(&mut stream, Duration::from_secs(4)).await);
 }
 
-/// Item 9: a connection past the cap is told `503 busy`.
+/// Item 9: a connection past the cap is told `503 busy` (round six: `/healthz` past the cap is
+/// answered as health is, in `lane_an2_round6_test`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_past_the_cap_is_answered_busy() {
     let store = store();
@@ -399,7 +400,7 @@ async fn a_connection_past_the_cap_is_answered_busy() {
     for _ in 0..5 {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let _ = stream
-            .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .write_all(b"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .await;
         if let Some((status, body)) = answer(&mut stream, Duration::from_secs(3)).await {
             assert_eq!(status, 503, "{body}");
