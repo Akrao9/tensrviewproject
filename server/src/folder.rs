@@ -15,7 +15,18 @@
 //!   each records file (every 5 s for one quiet for a minute). A follower is woken only by a change of its files.
 //!   Measured (release, this M1 Pro, Nov 28, 2026, the server's defaults): 2,000 ranks whose files do not change use
 //!   0.9% of a core (finished) and 0.6% (killed) after the first minute, the process 19 threads. A rank quiet for
-//!   a minute that writes again is seen up to 5 s later, unless its beat file's rename (every 15 s) shows it first.
+//!   a minute that writes again has its new lines stored within the quiet look's 5 s, plus a poll (1 s), plus the
+//!   flush (`--flush-seconds`, 10 s by default, or `--flush-steps` rows first), unless its beat file's rename (every 15 s) shows it first: 5.91 s
+//!   was measured with a flush of 0.2 s.
+//! - **Stamps too young to trust** (git's racy rule): a stamp is the size, the modification and change times and the
+//!   inode of one `stat`. On a filesystem that keeps whole seconds (or FAT's 2 s), a file rewritten within the same
+//!   step shows the same stamp, so a stamp whose modification or change time is not older than [`RACY_WITHIN`]
+//!   (2 s, always: a filesystem's step cannot be read from it) is not trusted as unchanged: the folder is listed
+//!   again at the next poll, and a rank's follower is woken at every poll for a look at its file's identity at the
+//!   offset (68 KiB read, two SHA-256s), until the stamp is old enough. A rank that writes changes its size at
+//!   every poll and has that look already, so this costs it nothing more; a rank that stops writing has the look
+//!   at each poll for 2 s more. A clock of this machine behind the file server's makes stamps look young for that
+//!   much longer; one ahead by more than 2 s loses the rule there (the 30 s comparison still holds).
 //! - **The first open** (section 8, Q14 a with the owner's cap): each rank's file from its start, in file order;
 //!   ranks side by side, converting on at most [`workers`] threads at once: half the cores the process may use,
 //!   at least one, never more than there are ranks. Progress is kept per rank as bytes read, stored and present
@@ -92,6 +103,8 @@ pub struct FolderConfig {
     pub cores: Option<usize>,
     /// The records folder's filesystem as read; none to read it (`catalog::place::filesystem_kind`).
     pub filesystem: Option<FsKind>,
+    /// How a `stat` is read for comparing ([`file_stamp`]; a test gives a filesystem's whole seconds).
+    pub stamp: StampFn,
 }
 
 impl FolderConfig {
@@ -108,6 +121,7 @@ impl FolderConfig {
             io_threads: DEFAULT_IO_THREADS,
             cores: None,
             filesystem: None,
+            stamp: file_stamp,
         }
     }
 
@@ -118,6 +132,7 @@ impl FolderConfig {
             max_line_bytes: self.max_line_bytes.max(1),
             poll: self.poll_interval,
             verify_interval: self.verify_interval,
+            stamp: self.stamp,
         }
     }
 }
@@ -373,35 +388,62 @@ pub const FULL_LISTING_EVERY: Duration = Duration::from_secs(30);
 pub const QUIET_AFTER: Duration = Duration::from_secs(60);
 pub const QUIET_POLL: Duration = Duration::from_secs(5);
 
-/// A records file's size, modification time and inode, from one `stat`.
-type Stamp = Option<(u64, Option<std::time::SystemTime>, u64)>;
-
-fn stamp_of(path: &Path) -> Stamp {
-    let found = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let inode = {
-        use std::os::unix::fs::MetadataExt;
-        found.ino()
-    };
-    #[cfg(not(unix))]
-    let inode = 0;
-    Some((found.len(), found.modified().ok(), inode))
+/// What one `stat` of a file or folder gives the reader to compare: its size, its modification and change times, and
+/// its inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub changed: Option<std::time::SystemTime>,
+    pub inode: u64,
 }
 
-/// The folder's own times: an entry made, removed or renamed in it changes them.
-/// A folder's modification time and its change time (seconds and nanoseconds).
-type FolderStamp = (Option<std::time::SystemTime>, Option<(i64, i64)>);
+/// How a `stat` is read into a [`FileStamp`]: [`file_stamp`], or in a test one that keeps whole seconds, as a
+/// filesystem with a coarse time step stores them.
+pub type StampFn = fn(&std::fs::Metadata) -> FileStamp;
 
-fn folder_stamp(folder: &Path) -> std::io::Result<FolderStamp> {
-    let found = std::fs::metadata(folder)?;
+/// The stamp as the platform gives it.
+pub fn file_stamp(found: &std::fs::Metadata) -> FileStamp {
     #[cfg(unix)]
-    let changed = {
+    let (changed, inode) = {
         use std::os::unix::fs::MetadataExt;
-        Some((found.ctime(), found.ctime_nsec()))
+        let changed = u64::try_from(found.ctime()).ok().and_then(|seconds| {
+            std::time::UNIX_EPOCH.checked_add(Duration::new(seconds, found.ctime_nsec().clamp(0, 999_999_999) as u32))
+        });
+        (changed, found.ino())
     };
     #[cfg(not(unix))]
-    let changed = None;
-    Ok((found.modified().ok(), changed))
+    let (changed, inode) = (None, 0);
+    FileStamp {
+        len: found.len(),
+        modified: found.modified().ok(),
+        changed,
+        inode,
+    }
+}
+
+/// The time step below which a file's times are not trusted to show a change (git's "racy" rule): 2 s, the step
+/// of FAT, the coarsest of the filesystems in use (ext3, HFS+ and many NFS servers keep whole seconds). The step a
+/// filesystem keeps cannot be read from it, so it is always taken as 2 s.
+pub const RACY_WITHIN: Duration = Duration::from_secs(2);
+
+/// Whether a time is too young, against `now` (this machine's clock), for a stamp holding it to be trusted as
+/// unchanged: no older than [`RACY_WITHIN`], or ahead of `now`. No time is no answer: never racy.
+pub fn is_racy(time: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+    time.is_some_and(|time| now.duration_since(time).map_or(true, |age| age <= RACY_WITHIN))
+}
+
+impl FileStamp {
+    fn racy(&self, now: std::time::SystemTime) -> bool {
+        is_racy(self.modified, now) || is_racy(self.changed, now)
+    }
+}
+
+/// A records file's stamp, from one `stat`; none when it cannot be read.
+type Stamp = Option<FileStamp>;
+
+fn stamp_of(path: &Path, stamp: StampFn) -> Stamp {
+    std::fs::metadata(path).ok().map(|found| stamp(&found))
 }
 
 struct Watched {
@@ -415,7 +457,8 @@ struct Watched {
 /// What one poll of the folder found.
 enum Polled {
     Full(Listing),
-    Changed(Vec<(RankKey, u64)>),
+    /// Ranks whose files changed, with their new signature; ranks whose stamp is too young to be trusted.
+    Changed(Vec<(RankKey, u64)>, Vec<RankKey>),
 }
 
 /// The folder looked at once a poll, as cheaply as what can change allows. A full listing (every entry, and the
@@ -426,16 +469,19 @@ enum Polled {
 /// changed in the last [`QUIET_AFTER`], every [`QUIET_POLL`] for one that did not.
 struct Watcher {
     folder: PathBuf,
-    stamp: Option<FolderStamp>,
+    /// The folder's own stamp at the last full listing: an entry made, removed or renamed in it changes its times.
+    stamp: Option<FileStamp>,
+    read_stamp: StampFn,
     full_at: Option<std::time::Instant>,
     ranks: BTreeMap<RankKey, Watched>,
 }
 
 impl Watcher {
-    fn new(folder: PathBuf) -> Self {
+    fn new(folder: PathBuf, read_stamp: StampFn) -> Self {
         Self {
             folder,
             stamp: None,
+            read_stamp,
             full_at: None,
             ranks: BTreeMap::new(),
         }
@@ -443,18 +489,21 @@ impl Watcher {
 
     fn poll(&mut self, every: Duration) -> std::io::Result<Polled> {
         let now = std::time::Instant::now();
-        let stamp = folder_stamp(&self.folder)?;
+        let clock = std::time::SystemTime::now();
+        let stamp = (self.read_stamp)(&std::fs::metadata(&self.folder)?);
         let due = self
             .full_at
             .is_none_or(|at| now.duration_since(at) >= FULL_LISTING_EVERY);
-        if self.stamp != Some(stamp) || due {
+        // A folder stamp too young to be trusted is listed again at the next poll, until it is old enough.
+        let racy = self.stamp.is_some_and(|seen| seen.racy(clock));
+        if self.stamp != Some(stamp) || due || racy {
             let listing = list(&self.folder)?;
             self.stamp = Some(stamp);
             self.full_at = Some(now);
             let mut ranks = BTreeMap::new();
             for (key, name) in &listing.ranks {
                 let sig = listing.sigs.get(key).copied().unwrap_or(0);
-                let records = stamp_of(&self.folder.join(&name.file));
+                let records = stamp_of(&self.folder.join(&name.file), self.read_stamp);
                 let changed_at = match self.ranks.remove(key) {
                     Some(old) if old.sig == sig => old.changed_at,
                     _ => now,
@@ -474,11 +523,12 @@ impl Watcher {
             return Ok(Polled::Full(listing));
         }
         let mut changed = Vec::new();
+        let mut racy = Vec::new();
         for (key, watched) in &mut self.ranks {
             if watched.next > now {
                 continue;
             }
-            let records = stamp_of(&self.folder.join(&watched.name.file));
+            let records = stamp_of(&self.folder.join(&watched.name.file), self.read_stamp);
             if records != watched.records {
                 watched.records = records;
                 watched.changed_at = now;
@@ -486,12 +536,19 @@ impl Watcher {
                 if sig != watched.sig {
                     watched.sig = sig;
                     changed.push((key.clone(), sig));
+                    continue;
                 }
+            }
+            // A stamp too young to be trusted as unchanged: the follower is woken for a look at the file's
+            // identity at its offset, every poll until the stamp is old enough.
+            if records.is_some_and(|stamp| stamp.racy(clock)) {
+                watched.changed_at = now;
+                racy.push(key.clone());
             }
             let quiet = now.duration_since(watched.changed_at) >= QUIET_AFTER;
             watched.next = now + if quiet { QUIET_POLL } else { every };
         }
-        Ok(Polled::Changed(changed))
+        Ok(Polled::Changed(changed, racy))
     }
 }
 
@@ -524,7 +581,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
 ) -> Result<Stopped<S>, String> {
     let folder = config.records.clone();
     let every = config.list_interval;
-    let mut watcher = Watcher::new(folder.clone());
+    let mut watcher = Watcher::new(folder.clone(), config.stamp);
     let (back, first) = tokio::task::spawn_blocking(move || {
         let polled = watcher.poll(every);
         (watcher, polled)
@@ -534,7 +591,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
     watcher = back;
     let first = match first {
         Ok(Polled::Full(listing)) => listing,
-        Ok(Polled::Changed(_)) => Listing::default(),
+        Ok(Polled::Changed(..)) => Listing::default(),
         Err(error) => return Err(format!("--records {}: {error}", folder.display())),
     };
     let kind = match config.filesystem {
@@ -627,7 +684,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
                 polled
             }
             Err(error) => {
-                watcher = Watcher::new(folder.clone());
+                watcher = Watcher::new(folder.clone(), config.stamp);
                 Err(std::io::Error::other(error.to_string()))
             }
         };
@@ -636,11 +693,16 @@ pub async fn run<S: FolderSink, O: Offsets>(
                 said_listing = false;
                 take(listing, &mut tasks, &mut followed);
             }
-            Ok(Polled::Changed(changed)) => {
+            Ok(Polled::Changed(changed, racy)) => {
                 said_listing = false;
                 for (key, sig) in changed {
                     if let Some(changes) = followed.get(&key) {
                         changes.send_if_modified(|seen| std::mem::replace(seen, sig) != sig);
+                    }
+                }
+                for key in racy {
+                    if let Some(changes) = followed.get(&key) {
+                        changes.send_modify(|_| {});
                     }
                 }
             }

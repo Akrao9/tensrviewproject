@@ -10,8 +10,8 @@ use tensorquill_server::catalog::{self, Catalog, CatalogConfig, CatalogSetting, 
 use tensorquill_server::detect::Thresholds;
 use tensorquill_server::folder::offset::OffsetStore;
 use tensorquill_server::folder::store::{
-    default_store, make as make_default_store, not_inside_records, records_real_path, store_inside_records,
-    write_source,
+    default_store, make as make_default_store, not_inside_records, records_inside_store, records_real_path,
+    store_inside_records, write_source,
 };
 use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
 use tensorquill_server::folder::{self, FolderConfig, Progress};
@@ -370,6 +370,7 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     let (store, chosen, made, records) = match (&args.records, args.store.clone()) {
         (Some(records), None) => {
             let made = default_store(records)?;
+            records_inside_store(&made.records, &made.folder)?;
             let location = made.folder.to_string_lossy().into_owned();
             let real = made.records.clone();
             (location, Chosen::Default, Some(made), Some(real))
@@ -378,6 +379,7 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
             let real = records_real_path(records)?;
             if let Some(root) = catalog::place::local_store_root(&store) {
                 store_inside_records(&root, &real)?;
+                records_inside_store(&real, &root)?;
             }
             (store, Chosen::Flag, None, Some(real))
         }
@@ -460,47 +462,63 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     // a network filesystem, or naming a folder or another program's file. The catalog's own refusal at its
     // start (Catalog::start) is left only for a path that changed between this look and that one.
     Catalog::check_flag(&catalog_config, store_root.as_deref())?;
-    // Flight's listener, and the read API's beside it, before the store is made, locked, opened or read, so a port in
-    // use stops the server before any other work and leaves nothing behind, with a line that names the address (and
-    // --http-listen 127.0.0.1:0, D20). None for Flight with --records.
-    let listener = match records {
-        Some(_) => None,
-        None => Some(
-            TcpListener::bind(args.listen)
-                .await
-                .map_err(|error| format!("cannot listen on {} (--listen): {error}", args.listen))?,
-        ),
+    // The role is known before any port can refuse (section 4). A store folder that exists may be held by a server
+    // that is stopping (a restart with the same flags): its lock comes first, waited for by a server asked to ingest
+    // (--listen given, or --records) so that the restart becomes the ingest server, and then the ports, each tried
+    // again while the wait's time remains (the old server is closing them); only after that is a port in use a
+    // refusal, which lets the lock go and removes a lock file this start made. A server that is read-only never binds
+    // Flight. A store folder that does not exist is held by nobody: the ports first, so that one in use stops the
+    // server before the store is made, with nothing left behind. No locks where the default store is: stopped,
+    // naming --store; read-only with no read API to serve: stopped.
+    let asked_to_ingest = listen_given || records.is_some();
+    let kind = store_kind();
+    let wait = if asked_to_ingest {
+        store_lock::WAIT_AT_START
+    } else {
+        Duration::ZERO
     };
-    let http_listener = match args.http_listen {
-        Some(address) => Some(http::bind(address).map_err(|error| format!("--http-listen {address}: {error}"))?),
-        None => None,
-    };
-    if stop.came() {
-        return Ok(());
-    }
-    if let Some(made) = &made {
-        make_default_store(made)?;
-    }
-    // One ingest server a store (section 4): the lock, before anything is written to the store. A server asked to
-    // ingest (--listen given, or --records) waits a while for a lock another server holds, so a restart that
-    // overlaps the old process's stop becomes the ingest server; one that is not, or that waited in vain, is
-    // read-only when it has the read API to serve, and otherwise refuses to start. No locks where the default store
-    // is: stopped, naming --store.
-    let lock = if listen_given || records.is_some() {
-        tokio::select! {
-            lock = store_lock::take_waiting(&store, chosen, store_lock::WAIT_AT_START) => lock?,
+    let (lock, listener, http_listener) = if store_root.as_deref().is_some_and(std::path::Path::exists) {
+        let until = tokio::time::Instant::now() + wait;
+        let lock = tokio::select! {
+            lock = store_lock::take_waiting(&store, chosen, until, kind) => lock?,
             _ = stop.received() => return Ok(()),
+        };
+        refused_by_lock(&lock, &store, args.http_listen.is_some())?;
+        let flight = records.is_none() && lock.mode != Mode::ReadOnly;
+        let bound = tokio::select! {
+            bound = bind_ports(args.listen, flight, args.http_listen, until) => bound.map(Some),
+            _ = stop.received() => Ok(None),
+        };
+        match bound {
+            Ok(Some((listener, http_listener))) => (lock, listener, http_listener),
+            stopped_or_refused => {
+                lock.release();
+                return stopped_or_refused.map(|_| ()).map_err(Into::into);
+            }
         }
     } else {
-        store_lock::take(&store, chosen)?
+        let (listener, http_listener) = bind_ports(
+            args.listen,
+            records.is_none(),
+            args.http_listen,
+            tokio::time::Instant::now(),
+        )
+        .await?;
+        if stop.came() {
+            return Ok(());
+        }
+        if let Some(made) = &made {
+            make_default_store(made)?;
+        }
+        let until = tokio::time::Instant::now() + wait;
+        let lock = tokio::select! {
+            lock = store_lock::take_waiting(&store, chosen, until, kind) => lock?,
+            _ = stop.received() => return Ok(()),
+        };
+        refused_by_lock(&lock, &store, http_listener.is_some())?;
+        (lock, listener, http_listener)
     };
-    if lock.mode == Mode::Stopped {
-        return Err(lock.line.unwrap_or_default().into());
-    }
     let read_only = lock.mode == Mode::ReadOnly;
-    if read_only && http_listener.is_none() {
-        return Err(store_lock::nothing_to_serve(&store).into());
-    }
     if let Some(line) = &lock.line {
         eprintln!("{line}");
     }
@@ -515,12 +533,14 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         write_source(made)?;
     }
     if read_only {
-        // The read-only server takes no stream: its Flight listener is let go.
+        // A read-only server took no Flight listener (`flight` above).
         drop(listener);
         return run_read_only(http_listener, allow_hosts, &store, &options, stop).await;
     }
+    // The lock is held for the server's life wherever it was taken (dropped when `run` returns); it is watched only
+    // where it is enforced, on a filesystem read as local.
     let watched = lock.watched;
-    let held_lock = lock.lock.map(Arc::new).filter(|_| watched);
+    let held_lock = lock.lock.map(Arc::new);
     // The catalog's channel, before the first put: every put of the store offers its event on it
     // (section 1.4).
     let (events, inbox) = catalog::channel(catalog_config.queue);
@@ -575,14 +595,14 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     }
     // Scripts and tests that ask for port 0 read the real address from this line.
     if let Some(listener) = &listener {
-        println!("tensorquill-server listening on {}", listener.local_addr()?);
+        say_out(&format!("tensorquill-server listening on {}", listener.local_addr()?))?;
     }
     // The read API's start lines, after Flight's (section 2.1): its bound address for scripts that ask
     // for port 0, its URL, and the SSH tunnel hint when started over SSH.
     let http_server = match http_listener {
         Some(http_listener) => {
             for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
-                println!("{line}");
+                say_out(&line)?;
             }
             let config = HttpConfig {
                 listen: http_listener.local_addr()?,
@@ -638,8 +658,8 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         };
         let lock_lost = async {
             match &held_lock {
-                Some(held) => store_lock::watch(held.clone(), store_lock::WATCH_EVERY).await,
-                None => std::future::pending().await,
+                Some(held) if watched => store_lock::watch(held.clone(), store_lock::WATCH_EVERY).await,
+                _ => std::future::pending().await,
             }
         };
         let folder_ended = async {
@@ -715,7 +735,7 @@ async fn run_read_only(
     let http_server = match http_listener {
         Some(http_listener) => {
             for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
-                println!("{line}");
+                say_out(&line)?;
             }
             eprintln!(
                 "tensorquill-server: the catalog is off: this server is read-only; reads are answered from the store"
@@ -740,6 +760,101 @@ async fn run_read_only(
         http_server.stop().await;
     }
     Ok(())
+}
+
+/// One line on standard output, where scripts and tests read the server's addresses: every line the server writes
+/// there goes through here, so a closed pipe is an error, never a panic.
+fn write_out(line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+/// [`write_out`] for the server, which stops with the error said on standard error.
+fn say_out(line: &str) -> Result<(), String> {
+    write_out(line).map_err(|error| format!("cannot write to standard output: {error}"))
+}
+
+/// The kind of the store's filesystem as the platform reports it; in a debug build, `TENSORQUILL_TEST_STORE_FS_KIND`
+/// (`network` or `unknown`) forces it, for the tests of a lock on such a filesystem. A release build reads no
+/// variable.
+fn store_kind() -> store_lock::KindFn {
+    #[cfg(debug_assertions)]
+    match std::env::var("TENSORQUILL_TEST_STORE_FS_KIND").as_deref() {
+        Ok("network") => return |_| catalog::place::FsKind::Network,
+        Ok("unknown") => return |_| catalog::place::FsKind::Unknown,
+        _ => {}
+    }
+    store_lock::platform_kind
+}
+
+/// The start stops on what taking the lock gave: no locks where the default store is, or read-only with no read API
+/// to serve.
+fn refused_by_lock(lock: &store_lock::Start, store: &str, serves_reads: bool) -> Result<(), String> {
+    match lock.mode {
+        Mode::Stopped => Err(lock.line.clone().unwrap_or_default()),
+        Mode::ReadOnly if !serves_reads => Err(store_lock::nothing_to_serve(store)),
+        _ => Ok(()),
+    }
+}
+
+/// Binds a port, tried again every `store_lock::WAIT_EVERY` while it is in use and `until` has not come; then a port
+/// in use is the read API page's line (D20), with the flag that takes a free port.
+async fn bind_retrying(
+    address: SocketAddr,
+    flag: &str,
+    until: tokio::time::Instant,
+) -> Result<std::net::TcpListener, String> {
+    let mut said = false;
+    loop {
+        match std::net::TcpListener::bind(address) {
+            Ok(bound) => return Ok(bound),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                let now = tokio::time::Instant::now();
+                if now >= until {
+                    return Err(format!(
+                        "{address} is in use; to take a free port, give {flag} 127.0.0.1:0"
+                    ));
+                }
+                if !std::mem::replace(&mut said, true) {
+                    eprintln!(
+                        "tensorquill-server: {address} is in use; tried again for up to {} s (a server that is stopping \
+                         may still hold it)",
+                        until.duration_since(now).as_secs_f64().ceil() as u64
+                    );
+                }
+                tokio::time::sleep(store_lock::WAIT_EVERY).await;
+            }
+            Err(error) if flag == "--listen" => return Err(format!("cannot listen on {address} (--listen): {error}")),
+            Err(error) => return Err(format!("cannot listen on {address} for the read API: {error}")),
+        }
+    }
+}
+
+/// Flight's listener when `flight`, and the read API's when asked for (see `run`).
+async fn bind_ports(
+    listen: SocketAddr,
+    flight: bool,
+    http_listen: Option<SocketAddr>,
+    until: tokio::time::Instant,
+) -> Result<(Option<TcpListener>, Option<std::net::TcpListener>), String> {
+    let listener = match flight {
+        true => {
+            let bound = bind_retrying(listen, "--listen", until).await?;
+            bound
+                .set_nonblocking(true)
+                .and_then(|()| TcpListener::from_std(bound))
+                .map(Some)
+                .map_err(|error| format!("cannot listen on {listen} (--listen): {error}"))?
+        }
+        false => None,
+    };
+    let http_listener = match http_listen {
+        Some(address) => Some(bind_retrying(address, "--http-listen", until).await?),
+        None => None,
+    };
+    Ok((listener, http_listener))
 }
 
 /// SIGTERM and SIGINT blocked from the first instruction of `main` until the server's own handlers are registered
@@ -777,7 +892,19 @@ fn main() -> ExitCode {
 }
 
 async fn start_main() -> ExitCode {
-    let matches = Args::command().get_matches();
+    // --help and --version print here and exit 0, quietly into a closed standard output; any other error of the
+    // command line is clap's (exit 2).
+    let matches = match Args::command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => {
+            use clap::error::ErrorKind;
+            if matches!(error.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                let _ = error.print();
+                return ExitCode::SUCCESS;
+            }
+            error.exit()
+        }
+    };
     let listen_given = matches.value_source("listen") == Some(ValueSource::CommandLine);
     let mut args = match Args::from_arg_matches(&matches) {
         Ok(args) => args,
@@ -804,10 +931,11 @@ async fn start_main() -> ExitCode {
                 detect(input, samples, run, follow, &thresholds)
             }))
         }
-        Some(Command::Protocol) => {
-            println!("{PROTOCOL}");
-            Ok(())
-        }
+        // A closed standard output (`protocol | true`) is a quiet exit 0.
+        Some(Command::Protocol) => match write_out(&PROTOCOL.to_string()) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            written => written.map_err(|error| format!("cannot write to standard output: {error}").into()),
+        },
         None => run(args, listen_given).await,
     };
     match outcome {

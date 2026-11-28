@@ -817,6 +817,7 @@ fn read_config(batch_lines: usize) -> ReadConfig {
         max_line_bytes: 64 * 1024 * 1024,
         poll: Duration::ZERO,
         verify_interval: Duration::from_secs(30),
+        stamp: tensorquill_server::folder::file_stamp,
     }
 }
 
@@ -2737,7 +2738,11 @@ fn seam_records_with_the_default_store_and_a_second_server_read_only() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(folder.join("source.json").is_file());
-    assert!(folder.join("folder/fr-seam.rank0.jsonl.json").is_file());
+    // The offset is written once the rows' acknowledgement is taken, after the part that stores them.
+    while !folder.join("folder/fr-seam.rank0.jsonl.json").is_file() {
+        assert!(std::time::Instant::now() < deadline, "no offset file: {}", first.said());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // A viewer of the same store: read-only at once (it is not asked to ingest), serving the read API.
     let viewer_args = ["--store", folder.to_str().unwrap(), "--http-listen", "127.0.0.1:0"];
     let second = server_process(&viewer_args, dir.path());
@@ -2830,7 +2835,7 @@ async fn r3_one_refused_line_is_found_by_halving_and_left_out() {
 }
 
 /// Review finding 3: a sink that refuses every batch with a row (a refusal not about a line) leaves no line out:
-/// the rank stops, says so, and is tried again later, its offset where it was.
+/// the rank waits on its first line, says so, and tries it again later, its offset where it was (round 4's rule).
 #[tokio::test]
 async fn r3_a_refusal_of_everything_leaves_nothing_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -2854,8 +2859,7 @@ async fn r3_a_refusal_of_everything_leaves_nothing_out() {
         progress.clone(),
         None,
     );
-    let errors = drive(&mut f, 200).await;
-    assert!(!errors.is_empty());
+    drive(&mut f, 200).await;
     let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap();
     assert!(
         saved.as_ref().is_none_or(|s| s.lines_left_out == 0 && s.offset == 0),
@@ -2865,7 +2869,7 @@ async fn r3_a_refusal_of_everything_leaves_nothing_out() {
     assert!(problem.contains("nothing is left out"), "{problem}");
     // Taken again once ingest takes it: every line stored, none left out.
     sink.refuse_all.store(false, Ordering::SeqCst);
-    drive(&mut f, 200).await;
+    drive_until(&mut f, Duration::from_secs(30), size(&path)).await;
     let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
     assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 0));
 }
@@ -3494,10 +3498,7 @@ fn r4_the_lock_is_held_on_a_network_or_unknown_filesystem() {
             &env,
         );
         let said = first.wait_said("listening on");
-        assert!(
-            said.contains("not enforced across machines") || kind == "unknown" || said.contains(kind),
-            "{said}"
-        );
+        assert!(said.contains("not enforced across machines"), "{said}");
         std::thread::sleep(Duration::from_millis(300));
         let second = server_process_with(
             &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
@@ -3506,7 +3507,18 @@ fn r4_the_lock_is_held_on_a_network_or_unknown_filesystem() {
         );
         second.wait_said("read-only");
         second.stop();
-        first.stop();
+        // The first holds the lock file still.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(store.join(store_lock::LOCK_FILE))
+            .unwrap();
+        assert!(
+            matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "{kind}: the lock is not held"
+        );
+        drop(file);
+        let (code, said) = first.stop();
+        assert_eq!(code, Some(0), "{said}");
     }
 }
 
@@ -3721,13 +3733,16 @@ fn watermarked(sink: &StandIn) -> Vec<i64> {
     stored
 }
 
-async fn drive_until<S: FolderSink, O: Offsets>(f: &mut Follower<S, O>, within: Duration) {
+/// Passes until the rank has read its end, or its offset is stored at `size` (a file with no end marker), three
+/// passes in a row, or `within` has passed.
+async fn drive_until<S: FolderSink, O: Offsets>(f: &mut Follower<S, O>, within: Duration, size: u64) {
     let deadline = std::time::Instant::now() + within;
     let mut quiet = 0;
     while std::time::Instant::now() < deadline && quiet < 3 {
         match f.pass().await {
             Ok(Step::Read(_)) => quiet = 0,
             Ok(Step::Ended) => quiet += 1,
+            Ok(Step::CaughtUp) if f.stored_offset() == Some(size) => quiet += 1,
             _ => {
                 quiet = 0;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3741,7 +3756,12 @@ async fn r4_adjacent_refused_lines_mid_file_are_left_out_and_the_rest_stored() {
     for (first, run) in [(1234i64, 4i64), (2000, 5), (3000, 50)] {
         let refused: Vec<i64> = (first..first + run).collect();
         let (_dir, sink, offsets, _, mut f) = refusing(5000, refused.clone(), false);
-        drive_until(&mut f, Duration::from_secs(30)).await;
+        drive_until(
+            &mut f,
+            Duration::from_secs(30),
+            size(&_dir.path().join("fr-refuse.rank0.jsonl")),
+        )
+        .await;
         let want: Vec<i64> = (0..5000).filter(|s| !refused.contains(s)).collect();
         assert_eq!(watermarked(&sink), want, "{run} refused from {first}");
         let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
@@ -3755,7 +3775,12 @@ async fn r4_adjacent_refused_lines_mid_file_are_left_out_and_the_rest_stored() {
 async fn r4_a_refused_last_line_is_left_out_and_counted_at_the_end() {
     for refused in [vec![99i64], vec![96, 97, 98, 99]] {
         let (_dir, sink, offsets, progress, mut f) = refusing(100, refused.clone(), true);
-        drive_until(&mut f, Duration::from_secs(20)).await;
+        drive_until(
+            &mut f,
+            Duration::from_secs(20),
+            size(&_dir.path().join("fr-refuse.rank0.jsonl")),
+        )
+        .await;
         assert_eq!(
             watermarked(&sink),
             (0..100).filter(|s| !refused.contains(s)).collect::<Vec<_>>()
@@ -3779,30 +3804,52 @@ async fn r4_a_refused_last_line_is_left_out_and_counted_at_the_end() {
 async fn r4_a_refusal_of_everything_for_a_while_leaves_nothing_out() {
     let (_dir, sink, offsets, _, mut f) = refusing(500, [], false);
     sink.refuse_all.store(true, Ordering::SeqCst);
-    drive_until(&mut f, Duration::from_secs(5)).await;
+    let file = _dir.path().join("fr-refuse.rank0.jsonl");
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < until {
+        let _ = f.pass().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     sink.refuse_all.store(false, Ordering::SeqCst);
-    drive_until(&mut f, Duration::from_secs(60)).await;
+    drive_until(&mut f, Duration::from_secs(60), size(&file)).await;
     assert_eq!(watermarked(&sink), (0..500).collect::<Vec<_>>());
     let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
     assert_eq!(saved.lines_left_out, 0);
 }
 
-/// Every line refused for good on a finished folder: nothing is left out, ever; a handful of puts over the time
-/// given (`FR2_REFUSE_SECONDS`, 12; the review asked for 40), and Progress says the rank waits on refused lines.
+/// Every line refused for good on a finished folder: nothing is left out, ever, and the rank never reads its end.
+/// The first line is found by halving and refused alone; the line after it is refused too, so the rank waits on the
+/// first, says so in Progress, and tries it (and the next) again 1 s, 2 s, 4 s ... apart: a handful of puts over the
+/// time given (`FR2_REFUSE_SECONDS`, 40 s as the review asked).
 #[tokio::test]
 async fn r4_a_refusal_of_everything_for_good_waits_and_leaves_nothing_out() {
     let seconds: u64 = std::env::var("FR2_REFUSE_SECONDS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(12);
+        .unwrap_or(40);
     let (_dir, sink, offsets, progress, mut f) = refusing(500, [], true);
     sink.refuse_all.store(true, Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
-    while std::time::Instant::now() < deadline {
+    let waits = |progress: &Progress| {
+        progress
+            .snapshot()
+            .ranks
+            .first()
+            .and_then(|rank| rank.problem.clone())
+            .is_some_and(|problem| problem.contains("waits on"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !waits(&progress) {
+        assert!(std::time::Instant::now() < deadline, "{:?}", progress.snapshot().ranks);
+        let _ = f.pass().await;
+    }
+    let probed = sink.puts.load(Ordering::SeqCst);
+    assert!(probed <= 20, "{probed} puts before the rank waits");
+    let until = std::time::Instant::now() + Duration::from_secs(seconds);
+    while std::time::Instant::now() < until {
         let _ = f.pass().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let puts = sink.puts.load(Ordering::SeqCst);
+    let puts = sink.puts.load(Ordering::SeqCst) - probed;
     let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap();
     assert!(
         saved.as_ref().is_none_or(|s| s.lines_left_out == 0 && s.offset == 0),
@@ -3813,12 +3860,10 @@ async fn r4_a_refusal_of_everything_for_good_waits_and_leaves_nothing_out() {
         rank.ended.is_none(),
         "a rank whose lines are all refused never reads its end"
     );
-    assert!(
-        rank.problem.as_deref().is_some_and(|p| p.contains("waits on")),
-        "{:?}",
-        rank.problem
-    );
-    assert!(puts <= 20 + seconds as usize / 2, "{puts} puts in {seconds} s");
+    assert!(waits(&progress), "{:?}", rank.problem);
+    let most = 2 * ((seconds as f64 + 1.0).log2().ceil() as usize + 1);
+    assert!(puts <= most, "{puts} puts in {seconds} s of waiting (at most {most})");
+    assert!(watermarked(&sink).is_empty());
 }
 
 /// A kill between any two probes: a follower dropped after a varying number of passes and made again on the same
@@ -3861,11 +3906,196 @@ async fn r4_kills_between_probes_keep_exactly_the_refused_lines_missing() {
         Progress::default(),
         None,
     );
-    drive_until(&mut f, Duration::from_secs(60)).await;
+    drive_until(
+        &mut f,
+        Duration::from_secs(60),
+        size(&dir.path().join("fr-refuse.rank0.jsonl")),
+    )
+    .await;
     assert_eq!(
         watermarked(&sink),
         (0..500).filter(|s| !refused.contains(s)).collect::<Vec<_>>()
     );
     let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
     assert_eq!(saved.lines_left_out, refused.len() as u64);
+}
+
+/// Review finding 1: a port in use on a store folder that exists is tried again for the lock wait's whole time, and
+/// only then refused with the page's line; the lock file this start made is removed again and nothing else is left.
+#[test]
+fn r4_a_port_in_use_is_refused_after_the_wait_leaving_nothing() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().to_string();
+    let before = tree_of(dir.path());
+    let started = std::time::Instant::now();
+    let mut process = server_process(&["--store", store.to_str().unwrap(), "--listen", &port], dir.path());
+    assert_eq!(
+        process.exits_within(Duration::from_secs(30)),
+        Some(1),
+        "{}",
+        process.said()
+    );
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(9_500),
+        "refused after {took:?}: {}",
+        process.said()
+    );
+    let line = format!("tensorquill-server: {port} is in use; to take a free port, give --listen 127.0.0.1:0");
+    assert!(process.said().lines().any(|said| said == line), "{}", process.said());
+    assert_eq!(tree_of(dir.path()), before, "{}", process.said());
+}
+
+/// Review finding 9 (c): the server with its standard output closed stops with the error said, no panic.
+#[test]
+fn r4_the_server_into_a_closed_stdout_says_so() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .args(["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .env("XDG_CACHE_HOME", dir.path().join("cache"))
+        .env("TMPDIR", dir.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("cannot write to standard output") && !stderr.contains("panicked"),
+        "{stderr}"
+    );
+}
+
+/// Review finding 7: on a filesystem that keeps whole seconds (the stamp seam), a records file rewritten in place
+/// with the same size within the same second is seen, by its stamp being too young to trust, and read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_a_file_rewritten_within_its_stamp_second_is_seen() {
+    fn whole_seconds(found: &std::fs::Metadata) -> tensorquill_server::folder::FileStamp {
+        let second = |time: Option<std::time::SystemTime>| {
+            time.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|since| std::time::UNIX_EPOCH + Duration::from_secs(since.as_secs()))
+        };
+        let full = tensorquill_server::folder::file_stamp(found);
+        tensorquill_server::folder::FileStamp {
+            modified: second(full.modified),
+            changed: second(full.changed),
+            ..full
+        }
+    }
+    for attempt in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fr-racy.rank0.jsonl");
+        // Just after a second begins, so that the rewrite below is within the same second.
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        tokio::time::sleep(Duration::from_nanos(
+            1_000_000_000 - since.subsec_nanos() as u64 + 20_000_000,
+        ))
+        .await;
+        let started = std::time::Instant::now();
+        write_records(&path, "fr-racy", 100..200);
+        let sink = Arc::new(StandIn::default());
+        let offsets = Arc::new(Memory::default());
+        let progress = Progress::default();
+        let mut config = FolderConfig::new(dir.path());
+        config.list_interval = Duration::from_millis(100);
+        config.poll_interval = Duration::from_millis(100);
+        config.stamp = whole_seconds;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(run(config, sink.clone(), offsets.clone(), progress.clone(), async {
+            let _ = stopped.await;
+        }));
+        while !sink.steps().contains(&199) && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if started.elapsed() >= Duration::from_millis(800) {
+            // Not within the second: tried again.
+            let _ = stop.send(());
+            let _ = task.await;
+            assert!(attempt < 4, "never caught up within a second");
+            continue;
+        }
+        // The same size, other bytes, written in place.
+        let old = std::fs::read(&path).unwrap();
+        let mut lines = Vec::new();
+        for step in 200..300 {
+            lines.extend_from_slice(line_of("fr-racy", 0, 1, step).as_bytes());
+        }
+        assert_eq!(lines.len(), old.len());
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(&lines).unwrap();
+        drop(file);
+        let seen = std::time::Instant::now();
+        while !sink.steps().contains(&299) {
+            assert!(
+                seen.elapsed() < Duration::from_secs(10),
+                "the rewrite was not seen: {:?}",
+                progress.snapshot()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = stop.send(());
+        let _ = task.await;
+        return;
+    }
+}
+
+/// Review finding 4 through real ingest: lines ingest refuses (an attempt below zero, refused by its checks of a
+/// batch's columns) are found and left out, the lines after them stored, the count right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_refused_lines_through_real_ingest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-real.rank0.jsonl");
+    let mut text = String::new();
+    for step in 0..300 {
+        let line = line_of("fr-real", 0, 1, step);
+        if (100..104).contains(&step) {
+            text.push_str(
+                &line
+                    .replace("\"attempt\":1", "\"attempt\":-1")
+                    .replace("\"attempt\": 1", "\"attempt\": -1"),
+            );
+        } else {
+            text.push_str(&line);
+        }
+    }
+    assert!(text.contains("-1"), "{}", &text[..300]);
+    std::fs::write(&path, &text).unwrap();
+    end_marker(&path, "closed", size(&path));
+    let ingest = ingest_live(&store);
+    let _flusher = ingest.spawn_flusher();
+    let sink = Arc::new(Fr4Sink::new(ingest.clone()));
+    let offsets = Arc::new(Memory::default());
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-real".into(),
+            rank: 0,
+        },
+        records_name("fr-real.rank0.jsonl").unwrap(),
+        records.clone(),
+        sink,
+        offsets.clone(),
+        shared(),
+        read_config(500),
+        Progress::default(),
+        None,
+    );
+    drive_until(&mut f, Duration::from_secs(60), size(&path)).await;
+    let saved = offsets.read("fr-real.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!(saved.lines_left_out, 4);
+    assert_eq!(saved.offset, size(&path));
+    let steps: Vec<i64> = stored(&store, "fr-real").into_iter().map(|(_, step)| step).collect();
+    assert_eq!(steps, (0..300).filter(|s| !(100..104).contains(s)).collect::<Vec<_>>());
 }
