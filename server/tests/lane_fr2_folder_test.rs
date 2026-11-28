@@ -412,13 +412,15 @@ fn stop_notice(path: &Path, bytes: u64) {
     std::fs::write(path.with_file_name(beside(&name, STOP_SUFFIX)), document.to_string()).unwrap();
 }
 
+/// A beat file of the run and rank the records file's name gives (FR-4's reading refuses another).
 fn beat_file(path: &Path, attempt: i64, beat: i64, extra: Value) {
-    let mut document = json!({"marker": "tensorquill_beat", "version": 1, "run_id": "fr-end", "rank": 0,
-        "attempt": attempt, "phase": "train", "work": 3, "beat": beat, "interval_seconds": 15.0});
+    let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+    let mut document = json!({"marker": "tensorquill_beat", "version": 1, "run_id": name.run_id,
+        "rank": name.rank as u64, "attempt": attempt, "phase": "train", "work": 3, "beat": beat,
+        "interval_seconds": 15.0});
     for (key, value) in extra.as_object().unwrap() {
         document[key] = value.clone();
     }
-    let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
     std::fs::write(path.with_file_name(beside(&name, BEAT_SUFFIX)), document.to_string()).unwrap();
 }
 
@@ -1208,6 +1210,10 @@ async fn beats_are_looked_at_once_the_backlog_is_read_and_liveness_said_when_it_
         sink.beats().is_empty(),
         "no look at the beat before the backlog is read"
     );
+    assert!(
+        sink.events().contains(&Event::Liveness(key.clone(), None)),
+        "liveness is said from the first look"
+    );
     catch_up(&mut f).await;
     let events = sink.events();
     let last_batch = events.iter().rposition(|e| matches!(e, Event::Batch { .. })).unwrap();
@@ -1230,7 +1236,7 @@ async fn beats_are_looked_at_once_the_backlog_is_read_and_liveness_said_when_it_
         .into_iter()
         .filter(|e| matches!(e, Event::Liveness(..)))
         .collect();
-    assert_eq!(said.len(), 2);
+    assert_eq!(said.len(), 2, "{said:?}");
     assert!(matches!(&said[1], Event::Liveness(_, Some(why)) if why.contains("no beat file")));
     assert_eq!(sink.beats().len(), looks + 1, "no beat file, no look handed on");
     // On a network filesystem no beat is handed on.

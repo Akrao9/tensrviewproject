@@ -34,7 +34,8 @@
 //! **Beats.** After the rank's backlog has first been read to its end, the beat file's bytes are handed on at
 //! every look, once a poll (`FolderSink::beat`; the sink tells a beat from a look that saw none). Not before: a
 //! beat names its session's attempt, and that attempt placed before the file's older attempts' rows had been
-//! read would be placed ahead of them. Whether liveness is judged is said at the first look and when it changes.
+//! read would be placed ahead of them. Whether liveness is judged is said from the first look, before the backlog
+//! is read, and whenever it changes.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -568,6 +569,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             if let (true, Some(end)) = (size == at, &end) {
                 // Said at every look (the sink takes the same end again as nothing new).
                 self.say_end(Some(end)).await;
+                self.look_at_beat().await;
                 return Ok(Step::Ended);
             }
             // Grown past its end, or its end is gone: a new session writes it, and it is followed again.
@@ -590,6 +592,10 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             if self.unacknowledged() >= self.config.max_unacked_bytes {
                 return Ok(Step::Waiting);
             }
+        }
+        if !self.caught_up_once {
+            // Whether liveness is judged is said while the backlog is read too.
+            self.look_at_beat().await;
         }
         if size > self.read_to {
             let permit = self
@@ -620,11 +626,10 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 self.push_pending(self.position(end));
                 self.progress
                     .rank(&self.key, &self.file_name, |rank| rank.bytes_read = end);
-                self.look_at_beat().await;
                 return Ok(Step::Read(chunk.consumed as u64));
             }
         }
-        self.caught_up_once = true;
+        let first = !std::mem::replace(&mut self.caught_up_once, true);
         self.progress
             .rank(&self.key, &self.file_name, |rank| rank.caught_up = true);
         let (folder, name) = (self.folder.clone(), self.name.clone());
@@ -635,6 +640,9 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             return self.end(end, size).await;
         }
         self.say_end(None).await;
+        if first {
+            self.last_look = None; // caught up for the first time: the beat is handed on now, whatever the poll
+        }
         self.look_at_beat().await;
         Ok(Step::CaughtUp)
     }
@@ -671,7 +679,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     /// Whether the rank's liveness is judged, said when it changes; and the beat file's look handed on.
     async fn look_at_beat(&mut self) {
-        if !self.caught_up_once || self.last_look.is_some_and(|at| at.elapsed() < self.config.poll) {
+        if self.last_look.is_some_and(|at| at.elapsed() < self.config.poll) {
             return;
         }
         self.last_look = Some(Instant::now());
@@ -690,7 +698,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 .rank(&self.key, &self.file_name, |rank| rank.liveness = not_checked.clone());
             self.liveness = Some(not_checked.clone());
         }
-        let (None, Some(bytes)) = (not_checked, bytes) else {
+        // The beat itself waits for the backlog (see the module); whether liveness is judged does not.
+        let (true, None, Some(bytes)) = (self.caught_up_once, not_checked, bytes) else {
             return;
         };
         if let Err(error) = self.sink.beat(&self.key, &bytes).await {
