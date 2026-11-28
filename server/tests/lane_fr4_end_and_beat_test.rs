@@ -2998,34 +2998,40 @@ async fn no_sequence_of_replays_with_nothing_new_changes_a_settled_run() {
 /// buffer, its order and its copy of what is held, as a folder's run has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn letting_go_of_many_runs_in_one_pass_is_linear() {
+    // The least of three passes at each size, so that a moment of load from the tests beside (or a build)
+    // does not decide the ratio.
     let mut took = Vec::new();
     for n in [4000usize, 8000] {
-        let store = Arc::new(object_store::memory::InMemory::new());
-        let ingest = Ingest::new(
-            Storage::new(store, "".into()),
-            IngestConfig {
-                detect: false,
-                ..let_go_config()
-            },
-        );
-        for i in 0..n {
-            let run = format!("fr4-many-{n}-{i}");
-            let mut rows = ingest.folder_rows(&run, 0).unwrap();
-            rows.put(batch(&run, 0..0), fmeta(&run, 0, &(0..0), 10).as_bytes())
-                .await
-                .unwrap();
-            rows.close().await.unwrap();
-            ingest
-                .folder_end(&run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
-                .await
-                .unwrap();
+        let mut least = Duration::MAX;
+        for _ in 0..3 {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let ingest = Ingest::new(
+                Storage::new(store, "".into()),
+                IngestConfig {
+                    detect: false,
+                    ..let_go_config()
+                },
+            );
+            for i in 0..n {
+                let run = format!("fr4-many-{n}-{i}");
+                let mut rows = ingest.folder_rows(&run, 0).unwrap();
+                rows.put(batch(&run, 0..0), fmeta(&run, 0, &(0..0), 10).as_bytes())
+                    .await
+                    .unwrap();
+                rows.close().await.unwrap();
+                ingest
+                    .folder_end(&run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(ingest.watchdog_statuses().len(), n);
+            let started = Instant::now();
+            ingest.write_watchdog().await;
+            least = least.min(started.elapsed());
+            assert!(ingest.watchdog_statuses().is_empty(), "{n}: not every run let go of");
+            assert_eq!(ingest.runs_held(), 0, "{n}");
         }
-        assert_eq!(ingest.watchdog_statuses().len(), n);
-        let started = Instant::now();
-        ingest.write_watchdog().await;
-        took.push(started.elapsed());
-        assert!(ingest.watchdog_statuses().is_empty(), "{n}: not every run let go of");
-        assert_eq!(ingest.runs_held(), 0, "{n}");
+        took.push(least);
     }
     let ratio = took[1].as_secs_f64() / took[0].as_secs_f64();
     eprintln!(
