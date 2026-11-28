@@ -384,18 +384,24 @@ async fn run(args: Args) -> Result<(), Error> {
     if args.http_listen.is_some() && store_root.is_none() {
         return Err("--http-listen: the read API reads a store on local disk in this version; s3:// and gs:// stores are read through it from 0.2.0".into());
     }
+    // Every refusal that needs no store read comes before the store is opened (a local store's folder is
+    // made at its opening) and before its first put (store.json): --catalog PATH under the store root, on
+    // a network filesystem, or naming a folder or another program's file. The catalog's own refusal at its
+    // start (Catalog::start) is left only for a path that changed between this look and that one.
+    Catalog::check_flag(&catalog_config, store_root.as_deref())?;
+    // Flight's listener, and the read API's beside it, before the store is opened or read, so a port in
+    // use stops the server before any other work, with a line that names the address and
+    // --http-listen 127.0.0.1:0 (D20).
+    let listener = TcpListener::bind(args.listen).await?;
+    let http_listener = match args.http_listen {
+        Some(address) => Some(http::bind(address)?),
+        None => None,
+    };
     // The catalog's channel, before the first put: every put of the store offers its event on it
     // (section 1.4).
     let (events, inbox) = catalog::channel(catalog_config.queue);
     let storage = Storage::open(&store, std::env::vars(), &options)?;
     let ingest = Ingest::new(storage.clone().with_events(events), config);
-    let listener = TcpListener::bind(args.listen).await?;
-    // Beside Flight's and before the store is read, so a port in use stops the server before any
-    // other work, with a line that names the address and --http-listen 127.0.0.1:0 (D20).
-    let http_listener = match args.http_listen {
-        Some(address) => Some(http::bind(address)?),
-        None => None,
-    };
     // Take up the runs the last server left unfinished before any stream is served: a rank
     // that connects first would otherwise be watched from nothing. This is also the first
     // read of the store, so a wrong bucket or bad credentials stop the server here, with the

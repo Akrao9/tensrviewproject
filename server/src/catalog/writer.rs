@@ -28,7 +28,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::build::{sweep, RunSnapshot, Sweep};
+use super::build::{sweep, Doc, RunSnapshot, Sweep};
 use super::events::{now_ms, CatalogEvent, CatalogState, Message, Shared};
 use super::schema::{self, Found, StartAction};
 use crate::lock::locked;
@@ -571,17 +571,17 @@ fn apply_event(
             }
         }
         CatalogEvent::Manifest { run_id, document } => {
-            if let Some(manifest) = parse(document) {
+            if let Some(manifest) = Doc::parse(document) {
                 put_manifest(transaction, memo, run_id, &manifest, stamp)?;
             }
         }
         CatalogEvent::Status { run_id, document } => {
-            if let Some(status) = parse(document) {
+            if let Some(status) = Doc::parse(document) {
                 put_status(transaction, memo, run_id, &status, stamp)?;
             }
         }
         CatalogEvent::Report { run_id, rank, document } => {
-            if let Some(report) = parse(document) {
+            if let Some(report) = Doc::parse(document) {
                 put_report(transaction, memo, run_id, *rank, &report, stamp)?;
             }
         }
@@ -717,9 +717,10 @@ fn put_manifest(
     transaction: &Transaction<'_>,
     memo: &mut Memo,
     run_id: &str,
-    manifest: &Value,
+    document: &Doc,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
+    let manifest = &document.value;
     if !memo.admit(Held::Manifest(run_id.to_string()), stamp.seq) {
         return Ok(());
     }
@@ -739,7 +740,7 @@ fn put_manifest(
             string(&manifest["name"]),
             string(&manifest["run_id_source"]),
             integer(&manifest["world_size"]),
-            text(manifest)
+            document.text()
         ])?;
     Ok(())
 }
@@ -751,9 +752,10 @@ fn put_status(
     transaction: &Transaction<'_>,
     memo: &mut Memo,
     run_id: &str,
-    status: &Value,
+    document: &Doc,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
+    let status = &document.value;
     if !memo.admit(Held::Status(run_id.to_string()), stamp.seq) {
         return Ok(());
     }
@@ -780,7 +782,7 @@ fn put_status(
         "INSERT OR REPLACE INTO ranks (run_id, rank, state, severity, owner_attempt, last_step, end_state, host, status_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?;
-    for entry in ranks {
+    for (at, entry) in ranks.iter().enumerate() {
         let Some(rank) = entry["rank"].as_i64().and_then(|rank| i32::try_from(rank).ok()) else {
             continue;
         };
@@ -793,7 +795,7 @@ fn put_status(
             integer(&entry["last_step"]),
             as_text(&entry["end_state"]),
             string(&entry["host"]),
-            text(entry)
+            document.entry_text("ranks", at).unwrap_or_else(|| text(entry))
         ])?;
     }
     Ok(())
@@ -806,9 +808,10 @@ fn put_report(
     memo: &mut Memo,
     run_id: &str,
     rank: i32,
-    report: &Value,
+    document: &Doc,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
+    let report = &document.value;
     if !memo.admit(Held::Report(run_id.to_string(), rank), stamp.seq) {
         return Ok(());
     }
@@ -825,7 +828,7 @@ fn put_report(
             integer(&report["steps"]),
             integer(&report["rebuilds"]),
             stamp.ms,
-            text(report)
+            document.text()
         ])?;
     transaction
         .prepare_cached("DELETE FROM incidents WHERE run_id = ?1 AND rank = ?2")?
@@ -838,7 +841,12 @@ fn put_report(
         "INSERT OR IGNORE INTO incidents (run_id, rank, kind, class, step, reportable_step, entry_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    for entry in report["incidents"].as_array().map_or(&[][..], Vec::as_slice) {
+    for (at, entry) in report["incidents"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .enumerate()
+    {
         let Some(kind) = entry["kind"].as_str() else {
             continue;
         };
@@ -849,7 +857,7 @@ fn put_report(
             string(&entry["class"]),
             integer(&entry["step"]),
             integer(&entry["reportable_step"]),
-            text(entry)
+            document.entry_text("incidents", at).unwrap_or_else(|| text(entry))
         ])?;
     }
     let mut checks = transaction.prepare_cached(

@@ -1410,8 +1410,8 @@ impl StoreReader {
 
     /// `GET /v1/runs` from the store: one delimited listing of `runs/` and every run's `watchdog.json`
     /// (its `run.json` when it has no status or a project is asked for); then, for the page's runs, a
-    /// delimited listing of the run's folder and each rank's `incidents.json`. A run is listed once its
-    /// `run.json` or `watchdog.json` is stored, as the catalog lists it.
+    /// delimited listing of the run's folder and each rank's `incidents.json`. Every run folder is listed,
+    /// as the catalog lists every run it holds an object of.
     pub async fn runs_page(&self, query: &RunsQuery) -> Result<Page, ReadError> {
         let after = query.cursor()?;
         let ids = self.run_ids().await?;
@@ -1428,12 +1428,13 @@ impl StoreReader {
             .buffer_unordered(FAN_OUT)
             .try_collect()
             .await?;
+        // Every run folder is a run, with or without its run.json and watchdog.json, as the catalog lists
+        // it (a build or an event of the run makes its row).
         runs.retain(|(_, status, manifest)| {
-            (status.is_some() || manifest.is_some())
-                && query
-                    .state
-                    .as_deref()
-                    .is_none_or(|wanted| string_of(status.as_ref(), "summary").as_deref() == Some(wanted))
+            query
+                .state
+                .as_deref()
+                .is_none_or(|wanted| string_of(status.as_ref(), "summary").as_deref() == Some(wanted))
                 && query
                     .project
                     .as_deref()

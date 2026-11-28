@@ -376,8 +376,8 @@ async fn a_first_page_from_a_level_catalog_asks_nothing_of_the_store_and_a_new_r
 }
 
 /// `--catalog PATH` naming a folder, or a file that is not one of TensorQuill's catalogs, stops the server
-/// with a line that names it, and the folder or file is left as it was (a `.lock` beside it is made and
-/// left: see the comment below).
+/// with a line that names it; the folder or file is left as it was, nothing new is made beside it (no
+/// `.lock`), and the store is not written, not even its folder made (round 3, items 2 and 4).
 #[test]
 fn a_catalog_flag_naming_a_folder_or_a_foreign_file_stops_the_server_and_leaves_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -386,12 +386,19 @@ fn a_catalog_flag_naming_a_folder_or_a_foreign_file_stops_the_server_and_leaves_
     std::fs::write(folder.join("inside/kept.txt"), b"kept").unwrap();
     let foreign = dir.path().join("notes.txt");
     std::fs::write(&foreign, b"another program's file\n").unwrap();
-    for named in [&folder, &foreign] {
-        let before_entries: Vec<_> = std::fs::read_dir(dir.path())
+    let entries = || {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
+        names.sort();
+        names
+    };
+    let before = entries();
+    for named in [&folder, &foreign] {
+        let state_home = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+            .env("XDG_STATE_HOME", state_home.path())
             .args(["--listen", "127.0.0.1:0", "--store"])
             .arg(dir.path().join("store"))
             .arg("--catalog")
@@ -406,28 +413,111 @@ fn a_catalog_flag_naming_a_folder_or_a_foreign_file_stops_the_server_and_leaves_
             !String::from_utf8_lossy(&output.stdout).contains("listening on"),
             "the server started"
         );
-        let mut after_entries: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        // Catalog::start makes `<PATH>.lock` beside the path before it reads the path, and leaves it on
-        // this refusal (reported to the catalog's owner; catalog.rs is not this lane's file): it is not
-        // counted here. The folder or file named is.
-        after_entries.retain(|name| name != "store" && !name.to_string_lossy().ends_with(".lock"));
-        let mut before_entries = before_entries;
-        before_entries.retain(|name| name != "store" && !name.to_string_lossy().ends_with(".lock"));
-        before_entries.sort();
-        after_entries.sort();
-        assert_eq!(
-            before_entries,
-            after_entries,
-            "a file was made beside {}",
-            named.display()
+        assert_eq!(entries(), before, "something was made beside {}", named.display());
+        assert!(
+            !dir.path().join("store").exists(),
+            "the store was written before the refusal"
+        );
+        assert!(
+            !stderr.contains("store ID"),
+            "the store was read before the refusal: {stderr}"
         );
     }
     assert_eq!(std::fs::read(&foreign).unwrap(), b"another program's file\n");
     assert_eq!(std::fs::read(folder.join("inside/kept.txt")).unwrap(), b"kept");
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+/// Round 3, item 3: the catalog keeps each document's text in its own order, so the bodies it gives are
+/// the bytes the store path gives, keys in their stored order, not sorted. The documents here are written
+/// as text with their keys out of alphabetical order.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalog_gives_the_store_paths_bytes_with_the_documents_keys_in_their_stored_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("store.json"), br#"{"store_id": "0123abcd"}"#).unwrap();
+    let write = |relative: &str, text: &str| {
+        let path = store_dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "runs/r/run.json",
+        r#"{"run_id": "r", "zeta": 1, "project": "p", "alpha": {"z": 1, "a": 2}}"#,
+    );
+    write(
+        "runs/r/watchdog.json",
+        r#"{"written_at_ms": 5, "summary": "active", "run_id": "r", "ranks": [{"state": "active", "rank": 0, "last_step": 3}]}"#,
+    );
+    write(
+        "runs/r/rank=0/incidents.json",
+        r#"{"zeta": true, "attempt": 1, "last_step": 3, "incidents": [{"step": 2, "kind": "non_finite", "class": "invariant"}], "kind_checks": {"z": {"value": "checked"}, "a": {"value": "unavailable"}}}"#,
+    );
+    let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    let settings = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
+        ..CatalogConfig::default()
+    };
+    let (_events, inbox) = catalog::channel(settings.queue);
+    let CatalogStart::On(catalog) = Catalog::start(
+        &settings,
+        inbox,
+        Storage::new(local.clone(), "".into()),
+        "0123abcd",
+        Some(&store_dir),
+    )
+    .await
+    .unwrap() else {
+        panic!("the catalog is off")
+    };
+    level(&catalog).await;
+    let indexed =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
+            .await;
+    let plain = listen(Api::new(config(), local.clone(), "".into())).await;
+    for path in [
+        "/v1/runs/r/ranks/0/report",
+        "/v1/runs/r/status",
+        "/v1/runs/r",
+        "/v1/runs/r/incidents",
+        "/v1/runs",
+    ] {
+        let (from_catalog, from_store) = (text_of(indexed, path).await, text_of(plain, path).await);
+        assert_eq!(from_catalog, from_store, "{path}");
+    }
+    let report = text_of(indexed, "/v1/runs/r/ranks/0/report").await;
+    assert!(report.starts_with(r#"{"zeta":true,"attempt":1"#), "{report}");
+    assert!(
+        report.contains(r#"{"step":2,"kind":"non_finite","class":"invariant"}"#),
+        "{report}"
+    );
+    let status = text_of(indexed, "/v1/runs/r/status").await;
+    assert!(
+        status.starts_with(r#"{"written_at_ms":5,"summary":"active""#),
+        "{status}"
+    );
+    let run = text_of(indexed, "/v1/runs/r").await;
+    assert!(
+        run.contains(r#""manifest":{"run_id":"r","zeta":1,"project":"p","alpha":{"z":1,"a":2}}"#),
+        "{run}"
+    );
+    catalog.stop().await;
+}
+
+/// A body as text.
+async fn text_of(address: SocketAddr, path: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}\n{body}");
+    body.to_string()
 }
 
 /// A store whose reads wait for a gate to open: a catalog built over it stays `building` until then.
