@@ -429,3 +429,167 @@ fn a_catalog_flag_naming_a_folder_or_a_foreign_file_stops_the_server_and_leaves_
     assert_eq!(std::fs::read(folder.join("inside/kept.txt")).unwrap(), b"kept");
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
 }
+
+/// A store whose reads wait for a gate to open: a catalog built over it stays `building` until then.
+#[derive(Debug)]
+struct Gated {
+    inner: Arc<dyn ObjectStore>,
+    open: tokio::sync::watch::Receiver<bool>,
+}
+
+impl fmt::Display for Gated {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Gated({})", self.inner)
+    }
+}
+
+impl ObjectStore for Gated {
+    fn put_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> BoxFuture<'async_trait, object_store::Result<PutResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.put_opts(location, payload, opts)
+    }
+
+    fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 Path,
+        opts: PutMultipartOptions,
+    ) -> BoxFuture<'async_trait, object_store::Result<Box<dyn MultipartUpload>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.put_multipart_opts(location, opts)
+    }
+
+    fn get_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 Path,
+        options: GetOptions,
+    ) -> BoxFuture<'async_trait, object_store::Result<GetResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let mut open = self.open.clone();
+        Box::pin(async move {
+            let _ = open.wait_for(|open| *open).await;
+            self.inner.get_opts(location, options).await
+        })
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        prefix: Option<&'life1 Path>,
+    ) -> BoxFuture<'async_trait, object_store::Result<ListResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.list_with_delimiter(prefix)
+    }
+
+    fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        from: &'life1 Path,
+        to: &'life2 Path,
+        options: CopyOptions,
+    ) -> BoxFuture<'async_trait, object_store::Result<()>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.copy_opts(from, to, options)
+    }
+}
+
+/// While the catalog builds (its reads of the store held at a gate), the read API with the catalog answers
+/// from the store, with the bodies the store path gives, and says `building`; once the gate opens and the
+/// catalog is level, the catalog answers, with the same bodies.
+#[tokio::test(flavor = "multi_thread")]
+async fn while_the_catalog_builds_the_store_answers_with_the_same_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    two_runs(&store_dir, &Storage::new(local.clone(), "".into())).await;
+    let (gate, open) = tokio::sync::watch::channel(false);
+    let gated: Arc<dyn ObjectStore> = Arc::new(Gated {
+        inner: local.clone(),
+        open,
+    });
+    let settings = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
+        ..CatalogConfig::default()
+    };
+    let (_events, inbox) = catalog::channel(settings.queue);
+    let CatalogStart::On(catalog) = Catalog::start(
+        &settings,
+        inbox,
+        Storage::new(gated, "".into()),
+        "0123abcd",
+        Some(&store_dir),
+    )
+    .await
+    .unwrap() else {
+        panic!("the catalog is off")
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while catalog.status().state != CatalogState::Building {
+        assert!(
+            Instant::now() < deadline,
+            "the catalog never said building: {:?}",
+            catalog.status()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let indexed =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
+            .await;
+    let plain = listen(Api::new(config(), local.clone(), "".into())).await;
+    assert_eq!(get(indexed, "/v1/status").await.1["catalog"]["state"], "building");
+    for path in PATHS {
+        let (building, from_store) = (get(indexed, path).await, get(plain, path).await);
+        assert_eq!(building.0, 200, "{path}: {}", building.1);
+        assert_eq!(building, from_store, "{path}, while the catalog builds");
+    }
+    assert_eq!(
+        catalog.status().state,
+        CatalogState::Building,
+        "the gate held the build"
+    );
+    gate.send(true).unwrap();
+    level(&catalog).await;
+    for path in PATHS {
+        assert_eq!(
+            get(indexed, path).await,
+            get(plain, path).await,
+            "{path}, the catalog level"
+        );
+    }
+    catalog.stop().await;
+}

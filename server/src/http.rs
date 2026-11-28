@@ -480,6 +480,11 @@ impl TimedIo {
     }
 
     fn read_deadline(&mut self) -> Option<Instant> {
+        // hyper reads while it writes an answer, to see a close; a client that has stopped taking the
+        // answer is the write timeout's, not the idle timeout's.
+        if self.write_waiting.is_some() {
+            return None;
+        }
         if self.phase == (Phase::Serving { answered: true }) {
             self.phase = Phase::Waiting { started: None };
         }

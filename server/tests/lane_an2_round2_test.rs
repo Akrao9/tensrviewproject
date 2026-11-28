@@ -431,3 +431,164 @@ async fn half_open_connections_do_not_starve_flight_or_health() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// A rank of 1,200 rows in three parts of 400, each row with a string of 20,000 bytes: about 24 MB of
+/// JSON for a scan of every row.
+async fn wide_rows(store: &Store) {
+    use arrow::array::{Int32Array, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    let storage = tensorquill_server::storage::Storage::new(store.store.clone(), "".into());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("run_id", DataType::Utf8, false),
+        Field::new("rank", DataType::Int32, false),
+        Field::new("attempt", DataType::Int64, false),
+        Field::new("step", DataType::Int64, false),
+        Field::new("blob", DataType::Utf8, true),
+    ]));
+    for first in [0i64, 400, 800] {
+        let steps: Vec<i64> = (first..first + 400).collect();
+        let blobs: Vec<String> = steps.iter().map(|step| format!("{step:08}").repeat(2_500)).collect();
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![RUN; 400])),
+                Arc::new(Int32Array::from(vec![0; 400])),
+                Arc::new(Int64Array::from(vec![1; 400])),
+                Arc::new(Int64Array::from(steps)),
+                Arc::new(StringArray::from(blobs)),
+            ],
+        )
+        .unwrap();
+        storage
+            .write_part(RUN, 0, 1, &[batch], first, first + 399)
+            .await
+            .unwrap();
+    }
+}
+
+/// Item 2: a page is cut at 16 MiB while it is built, and the pages together give every step once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_wide_rows_is_cut_at_its_bytes_and_the_pages_give_every_row_once() {
+    let store = store();
+    wide_rows(&store).await;
+    let address = listen(&store).await;
+    let mut steps: Vec<i64> = Vec::new();
+    let mut token: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let path = format!(
+            "/v1/runs/an-run/ranks/0/rows?columns=blob&page_size=10000{}",
+            token
+                .as_ref()
+                .map_or(String::new(), |token| format!("&page_token={token}"))
+        );
+        let (status, body) = get(address, &path).await;
+        assert_eq!(status, 200, "{}", &body[..body.len().min(300)]);
+        assert!(
+            body.len() <= tensorquill_server::read::PAGE_BYTES + 64 * 1024,
+            "a page of {} bytes",
+            body.len()
+        );
+        let page: Value = serde_json::from_str(&body).unwrap();
+        steps.extend(
+            page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["step"].as_i64().unwrap()),
+        );
+        pages += 1;
+        token = page.get("next_page_token").and_then(Value::as_str).map(String::from);
+        if pages == 1 {
+            assert!(token.is_some(), "the first page holds every row");
+        }
+        if token.is_none() {
+            break;
+        }
+    }
+    assert!(pages >= 2);
+    assert_eq!(steps, (0..1200).collect::<Vec<i64>>());
+}
+
+/// Items 1 and 2: a read holds its permit until its body is written or its connection is gone. With one
+/// read at a time, a client that asks for a wide page and never reads it keeps the next request busy
+/// until its connection is closed, by the write timeout (2 s here), not the idle timeout (1 s here).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_stops_reading_holds_its_read_until_the_write_timeout() {
+    let store = store();
+    wide_rows(&store).await;
+    let config = HttpConfig {
+        store_id: Some("0123".into()),
+        max_reads: 1,
+        busy_after: Duration::from_millis(200),
+        idle_timeout: Duration::from_secs(1),
+        write_timeout: Duration::from_secs(2),
+        ..HttpConfig::default()
+    };
+    let listener = http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::mem::forget(http::start(listener, Arc::new(Api::new(config, store.store.clone(), "".into()))).unwrap());
+    let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
+    stalled
+        .write_all(b"GET /v1/runs/an-run/ranks/0/rows?columns=blob&page_size=10000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let began = Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, body) = get(address, "/v1/runs/an-run").await;
+    assert_eq!((status, code(&body)), (503, json!("busy")), "{body}");
+    let freed = loop {
+        let (status, _) = get(address, "/v1/runs/an-run").await;
+        if status == 200 {
+            break began.elapsed();
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "the stalled read was never let go"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        freed >= Duration::from_millis(1_800),
+        "let go after {freed:?}: before the write timeout"
+    );
+    assert!(freed < Duration::from_secs(5), "let go after {freed:?}");
+    drop(stalled);
+}
+
+/// Item 1: a request head that trickles in is closed at the header-read timeout, before the idle timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_that_trickles_in_is_closed_at_the_header_timeout() {
+    let store = store();
+    let config = HttpConfig {
+        store_id: Some("0123".into()),
+        header_read_timeout: Duration::from_secs(1),
+        idle_timeout: Duration::from_millis(600),
+        ..HttpConfig::default()
+    };
+    let listener = http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::mem::forget(http::start(listener, Arc::new(Api::new(config, store.store.clone(), "".into()))).unwrap());
+    let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
+    let began = Instant::now();
+    let head = b"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut closed = None;
+    for byte in head.iter() {
+        if slow.write_all(&[*byte]).await.is_err() {
+            closed = Some(began.elapsed());
+            break;
+        }
+        let mut answer = [0u8; 64];
+        if let Ok(read) = tokio::time::timeout(Duration::from_millis(100), slow.read(&mut answer)).await {
+            if matches!(read, Ok(0) | Err(_)) {
+                closed = Some(began.elapsed());
+                break;
+            }
+        }
+    }
+    let closed = closed.expect("the trickling head was never closed");
+    assert!(
+        closed >= Duration::from_millis(900) && closed < Duration::from_millis(2_500),
+        "closed after {closed:?}"
+    );
+}
