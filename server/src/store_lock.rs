@@ -152,44 +152,113 @@ fn identity(_found: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
+/// What a look at the lock's path found, against the file this server holds locked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    /// The path is the file held: the lock holds.
+    Same,
+    /// Nothing at the path: the file was removed.
+    Gone,
+    /// Another file at the path: replaced.
+    Other,
+    /// The look failed (an `fstat` of the handle that fails with ESTALE after an NFS failover, a `stat` that fails
+    /// with EIO or ETIMEDOUT): says nothing about the lock.
+    Error(String),
+}
+
 impl StoreLock {
-    /// Whether the locked file is still the file at the lock's path: a lock file removed or replaced (by hand, or by
-    /// a tool that cleans the store) leaves this server holding a lock no other server sees, so the next one takes
-    /// the new file's. Page section 4 does not say what then; this lane's answer is that the ingest server stops
-    /// ingesting, with the line this gives (see [`watch`]).
-    pub fn check(&self) -> Result<(), String> {
-        let held = self.file.metadata().map_err(|error| error.to_string())?;
-        let gone = || {
-            format!(
-                "tensorquill-server: the store's lock file {} was removed or replaced while this server held it, so another                  server could take the store; this server stops ingesting",
-                self.path.display()
-            )
+    /// Looks at the lock's path against the held file.
+    pub fn look(&self) -> Evidence {
+        let held = match self.file.metadata() {
+            Ok(held) => held,
+            Err(error) => return Evidence::Error(error.to_string()),
         };
         match std::fs::metadata(&self.path) {
-            Ok(there) if identity(&there) == identity(&held) => Ok(()),
-            Ok(_) => Err(gone()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(gone()),
-            Err(error) => Err(format!(
-                "tensorquill-server: the store's lock file {} cannot be read ({error}); this server stops ingesting",
-                self.path.display()
-            )),
+            Ok(there) if identity(&there) == identity(&held) => Evidence::Same,
+            Ok(_) => Evidence::Other,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Evidence::Gone,
+            Err(error) => Evidence::Error(error.to_string()),
+        }
+    }
+
+    /// Whether the locked file is still the file at the lock's path ([`StoreLock::look`]): an error says nothing,
+    /// and is no failure here.
+    pub fn check(&self) -> Result<(), String> {
+        match self.look() {
+            Evidence::Same | Evidence::Error(_) => Ok(()),
+            Evidence::Gone | Evidence::Other => Err(lost_line(&self.path)),
         }
     }
 }
 
-/// How often [`watch`] checks the lock.
-pub const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+fn lost_line(path: &Path) -> String {
+    format!(
+        "tensorquill-server: the store's lock file {} was removed or replaced while this server held it, so another \
+         server could take the store; this server stops ingesting",
+        path.display()
+    )
+}
 
-/// Resolves with the line to stop ingesting with once [`StoreLock::check`] fails, checking every `every` on a
-/// blocking thread (a store on a hung filesystem holds that thread, never the runtime).
+/// How often [`watch`] looks at the lock.
+pub const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// How many looks in a row must show the lock's file gone or replaced before the server stops ingesting: a false
+/// stop of a healthy server is worse than a rare second holder.
+pub const LOST_AFTER: u32 = 3;
+
+/// What the watch makes of the looks so far: the line to stop with once [`LOST_AFTER`] looks in a row show the
+/// file gone or replaced; an error is said once (the line returned in `said`) and changes nothing.
+#[derive(Debug, Default)]
+pub struct Watch {
+    positive: u32,
+    said_error: bool,
+}
+
+impl Watch {
+    /// Takes one look's evidence: `Err(line)` once the lock is known lost; `Ok(Some(line))` for an error said the
+    /// first time; `Ok(None)` otherwise.
+    pub fn take(&mut self, path: &Path, evidence: Evidence) -> Result<Option<String>, String> {
+        match evidence {
+            Evidence::Same => {
+                self.positive = 0;
+                Ok(None)
+            }
+            Evidence::Gone | Evidence::Other => {
+                self.positive += 1;
+                if self.positive >= LOST_AFTER {
+                    return Err(lost_line(path));
+                }
+                Ok(None)
+            }
+            Evidence::Error(error) => {
+                if std::mem::replace(&mut self.said_error, true) {
+                    return Ok(None);
+                }
+                Ok(Some(format!(
+                    "tensorquill-server: the store's lock file {} cannot be looked at ({error}); the server goes on, \
+                     and says this once",
+                    path.display()
+                )))
+            }
+        }
+    }
+}
+
+/// Resolves with the line to stop ingesting with once [`LOST_AFTER`] looks in a row, `every` apart, show the lock's
+/// file gone or replaced. Each look is on a blocking thread (a store on a hung filesystem holds that thread, never
+/// the runtime); an error is said once and the watch goes on. Run only where the lock is enforced
+/// ([`Start::watched`]).
 pub async fn watch(lock: std::sync::Arc<StoreLock>, every: std::time::Duration) -> String {
+    let mut seen = Watch::default();
     loop {
         tokio::time::sleep(every).await;
         let held = lock.clone();
-        match tokio::task::spawn_blocking(move || held.check()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(line)) => return line,
-            Err(error) => return format!("tensorquill-server: the store's lock cannot be checked ({error})"),
+        let evidence = tokio::task::spawn_blocking(move || held.look())
+            .await
+            .unwrap_or_else(|error| Evidence::Error(error.to_string()));
+        match seen.take(&lock.path, evidence) {
+            Ok(None) => {}
+            Ok(Some(line)) => eprintln!("{line}"),
+            Err(line) => return line,
         }
     }
 }
@@ -203,6 +272,45 @@ pub struct Start {
     /// The line for standard error, starting `tensorquill-server: `. For [`Mode::Stopped`], the error to stop with.
     pub line: Option<String>,
     pub lock: Option<StoreLock>,
+    /// Whether the lock is to be watched while the server runs: taken, on a filesystem read as local.
+    pub watched: bool,
+}
+
+/// How long a server asked to ingest waits at start for a lock another server holds (an overlapping restart: the
+/// old process still stopping), and how often it tries.
+pub const WAIT_AT_START: std::time::Duration = std::time::Duration::from_secs(10);
+pub const WAIT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// [`take`], tried again every [`WAIT_EVERY`] while another server holds the lock, for at most `wait`; says once
+/// that it waits.
+pub async fn take_waiting(location: &str, chosen: Chosen, wait: std::time::Duration) -> Result<Start, String> {
+    let until = tokio::time::Instant::now() + wait;
+    let mut said = false;
+    loop {
+        let start = take(location, chosen)?;
+        if start.mode != Mode::ReadOnly || tokio::time::Instant::now() >= until {
+            return Ok(start);
+        }
+        if !std::mem::replace(&mut said, true) {
+            eprintln!(
+                "tensorquill-server: another ingest server holds the store's lock ({LOCK_FILE} in {}); waiting up to \
+                 {} s for it to stop",
+                shown(location),
+                wait.as_secs()
+            );
+        }
+        tokio::time::sleep(WAIT_EVERY).await;
+    }
+}
+
+/// The line a server stops with that found the lock held and has nothing to serve read-only (no --http-listen).
+pub fn nothing_to_serve(location: &str) -> String {
+    format!(
+        "another ingest server holds the store's lock ({LOCK_FILE} in {}), and a read-only server with no \
+         --http-listen would serve nothing: stop the other server first, or give --http-listen to serve reads \
+         read-only",
+        shown(location)
+    )
 }
 
 /// Takes the lock of the store `location` names (a folder, a `file://` URL, `s3://` or `gs://`). Called
@@ -217,11 +325,17 @@ pub fn take(location: &str, chosen: Chosen) -> Result<Start, String> {
                 .map_err(|error| format!("cannot make the store folder {}: {error}", root.display()))?;
             let path = root.join(LOCK_FILE);
             let (mut got, mut lock) = taken(&path)?;
-            if lock.as_ref().is_some_and(|lock| lock.check().is_err()) {
+            if lock
+                .as_ref()
+                .is_some_and(|lock| matches!(lock.look(), Evidence::Gone | Evidence::Other))
+            {
                 // Replaced between the open and the lock: once more, on the file there now.
                 (got, lock) = taken(&path)?;
-                if let Some(Err(line)) = lock.as_ref().map(StoreLock::check) {
-                    return Err(line);
+                if lock
+                    .as_ref()
+                    .is_some_and(|lock| matches!(lock.look(), Evidence::Gone | Evidence::Other))
+                {
+                    return Err(lost_line(&path));
                 }
             }
             let kind = crate::catalog::place::filesystem_kind(&root).0;
@@ -280,21 +394,32 @@ pub fn start(chosen: Chosen, got: &LockGot, location: &str, lock: Option<StoreLo
     let line = match (says, got) {
         (None, _) => None,
         (Some(Says::ReadOnly), _) => Some(format!(
-            "tensorquill-server: read-only: another ingest server holds the store's lock ({LOCK_FILE} in {location}),              so this server serves reads and stores nothing: no stream, no heartbeat, no folder conversion, no status"
+            "tensorquill-server: read-only: another ingest server holds the store's lock ({LOCK_FILE} in {location}), \
+             so this server serves reads and stores nothing: no stream, no heartbeat, no folder conversion, no status"
         )),
         (Some(Says::NamesStoreFlag), LockGot::NoLocks(error)) => Some(format!(
-            "the default store {location} is on a filesystem without file locks ({error}), so one ingest server a              store cannot be enforced there; give --store DIR, a folder on a local disk"
+            "the default store {location} is on a filesystem without file locks ({error}), so one ingest server a \
+             store cannot be enforced there; give --store DIR, a folder on a local disk"
         )),
         (Some(Says::NotEnforced), LockGot::TakenNetwork(kind)) => Some(format!(
             "tensorquill-server: the store {location} is on a {kind} filesystem, where a lock taken here may not be seen \
              from another machine: one ingest server a store is not enforced across machines there, so run only one on it"
         )),
         (Some(Says::NotEnforced), LockGot::NoLocks(error)) => Some(format!(
-            "tensorquill-server: the store {location} is on a filesystem without file locks ({error}): one ingest              server a store is not enforced there, so run only one on it"
+            "tensorquill-server: the store {location} is on a filesystem without file locks ({error}): one ingest \
+             server a store is not enforced there, so run only one on it"
         )),
         (Some(_), _) => Some(format!(
-            "tensorquill-server: one ingest server a store is not enforced on an object store ({location}), so run              only one on it"
+            "tensorquill-server: one ingest server a store is not enforced on an object store ({location}), so run \
+             only one on it"
         )),
     };
-    Start { mode, says, line, lock }
+    let watched = *got == LockGot::Taken && lock.is_some();
+    Start {
+        mode,
+        says,
+        line,
+        lock,
+        watched,
+    }
 }
