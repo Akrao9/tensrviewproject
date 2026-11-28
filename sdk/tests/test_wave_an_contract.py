@@ -877,17 +877,33 @@ class _Server:
                                  f"exit {self.process.returncode}, stderr: {err[-600:]}")
 
     def _lines(self, wanted: int, deadline: float = 20.0) -> list[str]:
-        lines: list[str] = []
+        """Up to `wanted` lines of the server's standard output, waiting at most `deadline` seconds. The pipe's
+        descriptor is read with `os.read`, never through the buffered `stdout`: a buffered `readline` takes
+        every line already in the pipe into its own buffer, where `select` cannot see them, so a line printed
+        in the same write as the one before it was lost. Bytes read past the lines returned are kept on the
+        object and the next call starts from them."""
+        fd = self.process.stdout.fileno()
+        pending = getattr(self, "_pending", b"")
+        ended = False
+        end = time.monotonic() + deadline
         with selectors.DefaultSelector() as chosen:
-            chosen.register(self.process.stdout, selectors.EVENT_READ)
-            end = time.monotonic() + deadline
-            while len(lines) < wanted and time.monotonic() < end:
+            chosen.register(fd, selectors.EVENT_READ)
+            while pending.count(b"\n") < wanted and time.monotonic() < end:
                 if not chosen.select(timeout=max(0.0, end - time.monotonic())):
                     break
-                line = self.process.stdout.readline()
-                if not line:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    ended = True
                     break
-                lines.append(line.strip())
+                pending += chunk
+        lines: list[str] = []
+        while len(lines) < wanted and b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            lines.append(line.decode(errors="replace").strip())
+        if ended and pending and len(lines) < wanted:
+            lines.append(pending.decode(errors="replace").strip())
+            pending = b""
+        self._pending = pending
         return lines
 
     def get(self, path: str, token: str | None = None) -> tuple[int, object]:
