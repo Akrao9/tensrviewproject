@@ -356,7 +356,6 @@ def _stop_notice(path, *, reason="sink_error", step=7, records_bytes=None):
     return notice
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_READER)
 def test_a_python_reader_reads_the_stop_notice(tmp_path):
     path = tmp_path / "fr-stop.rank0.jsonl"
     _records(path, "fr-stop", range(8))
@@ -446,7 +445,6 @@ def test_a_stopped_session_writes_no_end_marker(tmp_path):
     assert not sink.end_marker_path(path).exists()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_SDK_STOP)
 def test_a_stopped_session_leaves_a_stop_notice_at_close(tmp_path):
     path = _stopped_and_closed(tmp_path, "fr-stop-notice")
     stem = path.name[: -len(sink.RECORDS_SUFFIX)]
@@ -458,7 +456,6 @@ def test_a_stopped_session_leaves_a_stop_notice_at_close(tmp_path):
     assert document["step"] is None or isinstance(document["step"], int)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_SDK_BEAT)
 def test_a_session_writes_its_beat_file(tmp_path):
     model = nn.Linear(4, 4)
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
@@ -667,7 +664,6 @@ def _metadata_server():
     return Server()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_SDK_END)
 def test_a_closed_session_sends_its_end_on_the_stream(tmp_path):
     server = _metadata_server()
     try:
@@ -690,7 +686,6 @@ def test_a_closed_session_sends_its_end_on_the_stream(tmp_path):
     assert server.rows[-1] == 0
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_SDK_EXIT)
 def test_a_script_that_ends_without_close_leaves_an_end_marker(tmp_path):
     path = tmp_path / "fr-exit.rank0.jsonl"
     script = (

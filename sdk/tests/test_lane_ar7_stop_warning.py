@@ -32,8 +32,9 @@ from tensorquill import capture
 DEADLINE = 20.0
 
 # The clause every cause's text shares, which other tests pin.
-SHARED = ("no later step is written, nor a scalar still pending, and the records file gets no end marker, so "
-          "it reads as cut off. The cause is session.writer_error.")
+SHARED = ("no later step is written, nor a scalar still pending, and the records file gets no end marker: once the "
+          "writer has ended, <name>.stop.json beside it says capture stopped, with the reason and the step, so the file "
+          "reads as stopped, not as closed. The cause is session.writer_error.")
 PASSED_OVER = ("Training goes on and does not wait; the records written before that are kept, the steps still "
                "queued for the writer are passed over, " + SHARED)
 STILL_WRITTEN = ("Training goes on and does not wait; the steps already handed to the writer are still written "

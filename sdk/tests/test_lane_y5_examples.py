@@ -179,7 +179,7 @@ def test_xc1_a_healthy_toy_run_whose_sink_fails_part_way_is_a_fail_that_says_whe
     assert 0 < len(written) < 350, len(written)
     assert code == 1, printed
     assert f"expected steps are missing, from step {len(written)}" in printed, printed
-    assert "the capture stopped" in printed and "not known to have closed cleanly (not_closed)" in printed
+    assert "the capture stopped" in printed and "not known to have closed cleanly (capture_stopped)" in printed
 
 
 def test_xc1_a_healthy_toy_run_at_the_shortest_allowed_length_passes_with_both_kinds_checked(tmp_path):
