@@ -465,7 +465,9 @@ async fn run(args: Args) -> Result<(), Error> {
                 None => Arc::new(NoIndex),
             };
             let (read_store, root) = storage.object_store();
-            let api = Arc::new(Api::new(config, read_store, root).with_index(index));
+            // The rows each rank's stream holds and has not stored (section 4), from the ingest's counters.
+            let held: Arc<dyn tensorquill_server::read::HeldRows> = ingest.clone();
+            let api = Arc::new(Api::new(config, read_store, root).with_index(index).with_held(held));
             Some(http::start(http_listener, api)?)
         }
         None => None,
@@ -479,15 +481,18 @@ async fn run(args: Args) -> Result<(), Error> {
         result = serve(listener, ingest.clone(), token, tls, std::future::pending()) => result?,
         _ = stop.received() => {}
     }
-    // The read API first: it stops taking connections, lets the reads in progress finish for at most
-    // its grace, then drops the rest; a read writes nothing, so nothing is lost. Then the ingest, then
-    // the catalog, after the last put, so its clean stop is not ahead of the store.
-    if let Some(http_server) = http_server {
-        if !http_server.stop().await {
+    // The read API stops taking connections at once; the reads in progress have their grace beside the
+    // ingest's stop, not before it, so the last flush is not delayed by a slow reader (a read writes
+    // nothing, so dropping one at its grace loses nothing). Then the catalog, after the last put, so its
+    // clean stop is not ahead of the store.
+    let reads_stopped = http_server.map(|http_server| tokio::spawn(http_server.stop()));
+    let stopped = ingest.stop([flusher, watchdog]).await;
+    if let Some(reads_stopped) = reads_stopped {
+        if !reads_stopped.await.unwrap_or(false) {
             eprintln!("tensorquill-server: the read API's last reads were dropped at its grace");
         }
     }
-    ingest.stop([flusher, watchdog]).await?;
+    stopped?;
     if let Some(catalog) = catalog {
         catalog.stop().await;
     }

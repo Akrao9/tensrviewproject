@@ -48,7 +48,7 @@ use object_store::ObjectStore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 
 use crate::read::{
     parse_rank, possible_run_id, ranks_token, Held, HeldRows, Index, Json, NoIndex, Query, ReadError, RowsQuery,
@@ -73,6 +73,9 @@ pub const FRAME_HEADERS: [(&str, &str); 2] = [
 /// The pieces a body is handed to the connection in.
 const BODY_CHUNK: usize = 64 * 1024;
 
+/// A body at most this long never waits for the bodies' budget: listings, statuses, reports, errors.
+pub const SMALL_BODY: usize = 1024 * 1024;
+
 /// The read API's settings, with their defaults. None of the durations or counts was measured beyond the
 /// tests and the figures of the round two report; they are first choices.
 #[derive(Clone, Debug)]
@@ -82,8 +85,15 @@ pub struct HttpConfig {
     /// The names `--allow-host` adds to [`ALLOWED_HOSTS`], each as `allow_host_name` gives it.
     pub allow_hosts: Vec<String>,
     /// How many reads of the store run at once, each from its first store request until its body is
-    /// written. A request past them waits for one, at most `busy_after`, and is then `503 busy`. 4.
+    /// built (not written). A request past them waits for one, at most `busy_after`, and is then
+    /// `503 busy`. 4.
     pub max_reads: usize,
+    /// The bytes of large bodies (above [`SMALL_BODY`]) being written at once: a large body waits for its
+    /// share at most `busy_after`, and is then `503 busy`. 64 MiB: four 16 MiB pages.
+    pub body_budget: usize,
+    /// The points a series holds before it is downsampled; past them it stops reading and says
+    /// `truncated` (about 64 bytes a point). 1,000,000.
+    pub max_series_points: usize,
     /// 2 s (section 2.5).
     pub busy_after: Duration,
     /// `/healthz` waits at most this long for the store (`--store-retry-seconds`, 30 s by default).
@@ -113,6 +123,8 @@ impl Default for HttpConfig {
             listen: DEFAULT_ADDRESS.parse().expect("a socket address"),
             allow_hosts: Vec::new(),
             max_reads: 4,
+            body_budget: 64 * 1024 * 1024,
+            max_series_points: 1_000_000,
             busy_after: Duration::from_secs(2),
             store_retry: Duration::from_secs(30),
             max_connections: 128,
@@ -236,6 +248,7 @@ pub struct Api {
     index: Arc<dyn Index>,
     held: Option<Arc<dyn HeldRows>>,
     reads: Arc<Semaphore>,
+    bodies: Arc<Semaphore>,
 }
 
 impl Api {
@@ -246,6 +259,7 @@ impl Api {
         names.extend(config.allow_hosts.iter().map(|name| name.to_ascii_lowercase()));
         Self {
             reads: Arc::new(Semaphore::new(config.max_reads.max(1))),
+            bodies: Arc::new(Semaphore::new(config.body_budget.clamp(1, u32::MAX as usize))),
             reader: Arc::new(StoreReader::new(store, root)),
             index: Arc::new(NoIndex),
             held: None,
@@ -270,12 +284,37 @@ impl Api {
         self.held.as_ref().and_then(|held| held.held(run_id, rank))
     }
 
-    async fn permit(&self) -> Result<OwnedSemaphorePermit, ReadError> {
-        match tokio::time::timeout(self.config.busy_after, Arc::clone(&self.reads).acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(error)) => Err(ReadError::internal(error)),
-            Err(_) => Err(ReadError::busy(self.config.busy_after)),
+    /// Builds an answer with one of the `max_reads` permits, given back as soon as the body is built (the
+    /// gate on store reads, their CPU and descriptors); a body larger than [`SMALL_BODY`] then takes its
+    /// size from the bodies' budget (`body_budget`) until it has been handed to the connection. A small
+    /// answer (a listing, a status) never waits for the budget.
+    async fn read(&self, build: impl Future<Output = Result<Answer, ReadError>>) -> Result<Answer, ReadError> {
+        let permit = match tokio::time::timeout(self.config.busy_after, Arc::clone(&self.reads).acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(error)) => return Err(ReadError::internal(error)),
+            Err(_) => return Err(ReadError::busy(self.config.busy_after)),
+        };
+        let built = build.await;
+        drop(permit);
+        let mut answer = built?;
+        if answer.body.len() > SMALL_BODY {
+            let share = answer
+                .body
+                .len()
+                .min(self.config.body_budget.max(1))
+                .min(u32::MAX as usize) as u32;
+            match tokio::time::timeout(
+                self.config.busy_after,
+                Arc::clone(&self.bodies).acquire_many_owned(share),
+            )
+            .await
+            {
+                Ok(Ok(budget)) => answer.budget = Some(budget),
+                Ok(Err(error)) => return Err(ReadError::internal(error)),
+                Err(_) => return Err(ReadError::busy(self.config.busy_after)),
+            }
         }
+        Ok(answer)
     }
 }
 
@@ -360,6 +399,7 @@ pub async fn serve(
     let limited = Limited {
         listener,
         open: Arc::new(Semaphore::new(api.config.max_connections.max(1))),
+        refusing: Arc::new(Semaphore::new(REFUSALS_AT_ONCE)),
         timeouts: Timeouts {
             header: api.config.header_read_timeout,
             idle: api.config.idle_timeout,
@@ -367,7 +407,9 @@ pub async fn serve(
         },
     };
     let app = Router::new().fallback(handle).with_state(api);
-    axum::serve(limited, app).with_graceful_shutdown(shutdown).await
+    axum::serve(limited, app.into_make_service_with_connect_info::<Connection>())
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -377,11 +419,20 @@ struct Timeouts {
     write: Duration,
 }
 
-/// The listener with a cap on open connections: past it a connection is answered `503 busy` and closed at
-/// once, so it holds no descriptor and the backlog does not fill.
+/// Connections past the cap answered `503 busy` at once; past these too, a connection is closed unanswered.
+const REFUSALS_AT_ONCE: usize = 32;
+
+/// How long a connection past the cap is given to send its request head before it is told `503 busy`.
+const REFUSAL_READ: Duration = Duration::from_millis(300);
+
+/// The listener with a cap on open connections. A connection past it is answered `503 busy` by a small
+/// task of its own: its request head is read and dropped (at most 16 KiB, for at most 300 ms), the answer
+/// written, the write side shut, then the connection closed, so the client reads the answer rather than a
+/// reset. At most 32 such tasks run at once; past them a connection is closed unanswered.
 struct Limited {
     listener: TcpListener,
     open: Arc<Semaphore>,
+    refusing: Arc<Semaphore>,
     timeouts: Timeouts,
 }
 
@@ -404,6 +455,37 @@ fn refusal() -> Vec<u8> {
     bytes
 }
 
+/// Answers a connection past the cap: its head read and dropped, `503 busy`, its write side shut.
+async fn refuse(mut stream: TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut seen = Vec::new();
+    let _ = tokio::time::timeout(REFUSAL_READ, async {
+        let mut buf = [0u8; 4096];
+        while seen.len() < 16 * 1024 {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => seen.extend_from_slice(&buf[..read]),
+            }
+            if seen.windows(4).any(|w| w == b"\r\n\r\n") || seen.windows(2).any(|w| w == b"\n\n") {
+                break;
+            }
+        }
+    })
+    .await;
+    let _ = tokio::time::timeout(REFUSAL_READ, async {
+        let _ = stream.write_all(&refusal()).await;
+        let _ = stream.shutdown().await;
+        // What the client sends before it reads the answer is taken, so the close is not a reset.
+        let mut buf = [0u8; 4096];
+        while let Ok(read) = stream.read(&mut buf).await {
+            if read == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 impl axum::serve::Listener for Limited {
     type Io = TimedIo;
     type Addr = SocketAddr;
@@ -412,10 +494,9 @@ impl axum::serve::Listener for Limited {
         loop {
             let (stream, address) = match self.listener.accept().await {
                 Ok(accepted) => accepted,
-                Err(error) => {
+                Err(_) => {
                     // Out of descriptors, or the peer gone before it was taken: wait a moment, as axum's own
                     // listener does, so the loop does not spin.
-                    let _ = error;
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -426,9 +507,12 @@ impl axum::serve::Listener for Limited {
                     return (TimedIo::new(stream, permit, self.timeouts), address);
                 }
                 Err(_) => {
-                    // Written without waiting: a client that does not read gets the close alone.
-                    let _ = stream.try_write(&refusal());
-                    drop(stream);
+                    if let Ok(refusing) = Arc::clone(&self.refusing).try_acquire_owned() {
+                        tokio::spawn(async move {
+                            refuse(stream).await;
+                            drop(refusing);
+                        });
+                    }
                 }
             }
         }
@@ -439,168 +523,284 @@ impl axum::serve::Listener for Limited {
     }
 }
 
-/// Where a connection is between requests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    /// Waiting for a request: since when, and since when its first byte came (none before it).
-    Waiting { started: Option<Instant> },
-    /// A request's head was read; `answered` once a byte of the answer was written.
-    Serving { answered: bool },
+/// What a connection's stream, its timer and the service share. The phases come from what the service
+/// sees, never from the bytes: a request is in progress from when the handler is called until its answer's
+/// body has been handed to the connection; with none in progress the connection is idle, and its first
+/// byte read since starts a request head.
+struct Shared {
+    timeouts: Timeouts,
+    state: std::sync::Mutex<ConnState>,
+    changed: tokio::sync::Notify,
+    #[cfg(unix)]
+    fd: std::os::fd::RawFd,
 }
 
-/// A connection's stream with the read API's timeouts (the module's notes), and the connection's permit,
-/// given back when the connection is dropped.
+struct ConnState {
+    /// Requests whose answer has not been handed to the connection yet.
+    in_flight: usize,
+    /// When the connection last became idle: at its accept, and at each answer's end.
+    idle_since: Instant,
+    /// The first byte read since it became idle: a request head has started.
+    head_since: Option<Instant>,
+    /// Since when a write has waited for the client to take bytes.
+    write_waiting: Option<Instant>,
+    /// The client closed its side while a request was in progress: told to hyper once it is answered.
+    eof_held: bool,
+    /// A timer ran out: every read and write fails from now on.
+    expired: bool,
+    /// The stream is dropped (its descriptor closed or about to be).
+    closed: bool,
+    read_waker: Option<std::task::Waker>,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ConnState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// When the connection is closed if nothing changes: the idle timeout from its last answer, the header
+    /// timeout from a head's first byte, the write timeout from a write that waits; none while a request is
+    /// being answered and its answer is not stuck.
+    fn deadline(&self, state: &ConnState) -> Option<Instant> {
+        if state.closed || state.expired {
+            return None;
+        }
+        if let Some(since) = state.write_waiting {
+            return Some(since + self.timeouts.write);
+        }
+        if state.in_flight > 0 {
+            return None;
+        }
+        Some(match state.head_since {
+            Some(since) => since + self.timeouts.header,
+            None => state.idle_since + self.timeouts.idle,
+        })
+    }
+
+    /// A request has reached the service.
+    fn begin(&self) {
+        let mut state = self.lock();
+        state.in_flight += 1;
+        state.head_since = None;
+        drop(state);
+        self.changed.notify_one();
+    }
+
+    /// A request's answer has been handed to the connection (or dropped with it).
+    fn end(&self) {
+        let mut state = self.lock();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight == 0 {
+            state.idle_since = Instant::now();
+            state.head_since = None;
+        }
+        let waker = state.read_waker.take();
+        drop(state);
+        self.changed.notify_one();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Closes the connection when its deadline passed: reads and writes fail, and on Unix the socket is
+    /// shut both ways, so the client sees the close even when hyper is not reading.
+    fn expire(&self) {
+        let mut state = self.lock();
+        if state.closed || state.expired {
+            return;
+        }
+        state.expired = true;
+        #[cfg(unix)]
+        // SAFETY: the descriptor is the connection's own and still open: `closed` is set, under this lock,
+        // before the stream that owns it is dropped.
+        unsafe {
+            libc::shutdown(self.fd, libc::SHUT_RDWR);
+        }
+        let waker = state.read_waker.take();
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// The connection's own timer: it sleeps to the deadline and closes the connection then, whoever is
+/// polling it. It ends with the connection.
+async fn watch(shared: Arc<Shared>) {
+    loop {
+        let deadline = {
+            let state = shared.lock();
+            if state.closed || state.expired {
+                return;
+            }
+            shared.deadline(&state)
+        };
+        match deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let state = shared.lock();
+                        let now_due = shared.deadline(&state).is_some_and(|due| due <= Instant::now());
+                        drop(state);
+                        if now_due {
+                            shared.expire();
+                            return;
+                        }
+                    }
+                    _ = shared.changed.notified() => {}
+                }
+            }
+            None => shared.changed.notified().await,
+        }
+    }
+}
+
+/// The connection as the handler sees it (axum's `ConnectInfo`).
+#[derive(Clone)]
+pub struct Connection(Arc<Shared>);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Limited>> for Connection {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Limited>) -> Self {
+        Connection(Arc::clone(&stream.io().shared))
+    }
+}
+
+/// A connection's stream, with its permit (given back when the connection is dropped) and what it
+/// shares with its timer and the service.
 pub struct TimedIo {
     stream: TcpStream,
     _open: OwnedSemaphorePermit,
-    timeouts: Timeouts,
-    phase: Phase,
-    /// The last byte read or written.
-    active: Instant,
-    /// How far the bytes read have come through a head's end, `\r\n\r\n`.
-    matched: u8,
-    read_timer: Option<Pin<Box<Sleep>>>,
-    write_timer: Option<Pin<Box<Sleep>>>,
-    write_waiting: Option<Instant>,
+    shared: Arc<Shared>,
 }
 
 impl TimedIo {
     fn new(stream: TcpStream, open: OwnedSemaphorePermit, timeouts: Timeouts) -> Self {
+        let shared = Arc::new(Shared {
+            timeouts,
+            #[cfg(unix)]
+            fd: std::os::fd::AsRawFd::as_raw_fd(&stream),
+            state: std::sync::Mutex::new(ConnState {
+                in_flight: 0,
+                idle_since: Instant::now(),
+                head_since: None,
+                write_waiting: None,
+                eof_held: false,
+                expired: false,
+                closed: false,
+                read_waker: None,
+            }),
+            changed: tokio::sync::Notify::new(),
+        });
+        tokio::spawn(watch(Arc::clone(&shared)));
         Self {
             stream,
             _open: open,
-            timeouts,
-            phase: Phase::Waiting { started: None },
-            active: Instant::now(),
-            matched: 0,
-            read_timer: None,
-            write_timer: None,
-            write_waiting: None,
-        }
-    }
-
-    fn read_deadline(&mut self) -> Option<Instant> {
-        // hyper reads while it writes an answer, to see a close; a client that has stopped taking the
-        // answer is the write timeout's, not the idle timeout's.
-        if self.write_waiting.is_some() {
-            return None;
-        }
-        if self.phase == (Phase::Serving { answered: true }) {
-            self.phase = Phase::Waiting { started: None };
-        }
-        match self.phase {
-            Phase::Waiting { started: None } => Some(self.active + self.timeouts.idle),
-            Phase::Waiting { started: Some(started) } => Some(started + self.timeouts.header),
-            Phase::Serving { .. } => None,
-        }
-    }
-
-    fn take(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        self.active = Instant::now();
-        for byte in bytes {
-            if let Phase::Waiting { started: None } = self.phase {
-                self.phase = Phase::Waiting {
-                    started: Some(self.active),
-                };
-            }
-            self.matched = match (self.matched, byte) {
-                (0, b'\r') | (2, b'\r') => self.matched + 1,
-                (1, b'\n') => 2,
-                (3, b'\n') => 4,
-                (_, b'\r') => 1,
-                _ => 0,
-            };
-            if self.matched == 4 {
-                self.matched = 0;
-                if let Phase::Waiting { .. } = self.phase {
-                    self.phase = Phase::Serving { answered: false };
-                }
-            }
+            shared,
         }
     }
 }
 
-fn timed_out(what: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::TimedOut, what.to_string())
+impl Drop for TimedIo {
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.changed.notify_one();
+    }
 }
 
-/// Polls `timer` set to `deadline`: ready when the deadline has passed.
-fn expired(timer: &mut Option<Pin<Box<Sleep>>>, deadline: Instant, cx: &mut Context<'_>) -> bool {
-    if Instant::now() >= deadline {
-        return true;
-    }
-    let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-    if timer.deadline() != deadline {
-        timer.as_mut().reset(deadline);
-    }
-    timer.as_mut().poll(cx).is_ready()
+fn timed_out() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "the read API's idle, header or write timeout",
+    )
 }
 
 impl AsyncRead for TimedIo {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
-        let deadline = this.read_deadline();
+        {
+            let mut state = this.shared.lock();
+            if state.expired {
+                return Poll::Ready(Err(timed_out()));
+            }
+            if state.eof_held {
+                if state.in_flight == 0 && state.head_since.is_none() {
+                    return Poll::Ready(Ok(()));
+                }
+                state.read_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        }
         let before = buf.filled().len();
         match Pin::new(&mut this.stream).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
-                let read = buf.filled()[before..].to_vec();
-                this.take(&read);
+                let read = buf.filled().len() - before;
+                let mut state = this.shared.lock();
+                if read == 0 {
+                    // The client closed its side. With a request in progress, or a head begun, hyper is
+                    // told once the answer is handed over (hyper's own rule would drop the answer).
+                    if state.in_flight > 0 || state.head_since.is_some() {
+                        state.eof_held = true;
+                        state.read_waker = Some(cx.waker().clone());
+                        drop(state);
+                        this.shared.changed.notify_one();
+                        return Poll::Pending;
+                    }
+                } else if state.in_flight == 0 && state.head_since.is_none() {
+                    state.head_since = Some(Instant::now());
+                    drop(state);
+                    this.shared.changed.notify_one();
+                }
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => match deadline {
-                Some(deadline) if expired(&mut this.read_timer, deadline, cx) => {
-                    Poll::Ready(Err(timed_out("the read API's header or idle timeout")))
-                }
-                _ => Poll::Pending,
-            },
+            Poll::Pending => {
+                this.shared.lock().read_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
         }
     }
 }
 
 impl TimedIo {
-    fn wrote(&mut self, result: &Poll<std::io::Result<usize>>, cx: &mut Context<'_>) -> Option<std::io::Error> {
+    fn wrote<T>(&self, result: &Poll<std::io::Result<T>>, progressed: bool) {
+        let mut state = self.shared.lock();
+        let before = state.write_waiting;
         match result {
-            Poll::Ready(Ok(written)) if *written > 0 => {
-                self.active = Instant::now();
-                self.write_waiting = None;
-                if let Phase::Serving { .. } = self.phase {
-                    self.phase = Phase::Serving { answered: true };
-                }
-                None
-            }
+            Poll::Ready(Ok(_)) if progressed => state.write_waiting = None,
             Poll::Pending => {
-                let since = *self.write_waiting.get_or_insert_with(Instant::now);
-                expired(&mut self.write_timer, since + self.timeouts.write, cx)
-                    .then(|| timed_out("the read API's write timeout"))
+                state.write_waiting.get_or_insert_with(Instant::now);
             }
-            _ => None,
+            _ => {}
         }
+        let changed = before != state.write_waiting;
+        drop(state);
+        if changed {
+            self.shared.changed.notify_one();
+        }
+    }
+
+    fn check(&self) -> Option<std::io::Error> {
+        self.shared.lock().expired.then(timed_out)
     }
 }
 
 impl AsyncWrite for TimedIo {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        let this = &mut *self;
-        let result = Pin::new(&mut this.stream).poll_write(cx, buf);
-        match this.wrote(&result, cx) {
-            Some(error) => Poll::Ready(Err(error)),
-            None => result,
+        if let Some(error) = self.check() {
+            return Poll::Ready(Err(error));
         }
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        let progressed = matches!(result, Poll::Ready(Ok(written)) if written > 0);
+        self.wrote(&result, progressed);
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let this = &mut *self;
-        let result = Pin::new(&mut this.stream).poll_flush(cx);
-        if result.is_pending() {
-            let since = *this.write_waiting.get_or_insert_with(Instant::now);
-            if expired(&mut this.write_timer, since + this.timeouts.write, cx) {
-                return Poll::Ready(Err(timed_out("the read API's write timeout")));
-            }
+        if let Some(error) = self.check() {
+            return Poll::Ready(Err(error));
         }
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        self.wrote(&result, true);
         result
     }
 
@@ -613,12 +813,13 @@ impl AsyncWrite for TimedIo {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        let this = &mut *self;
-        let result = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
-        match this.wrote(&result, cx) {
-            Some(error) => Poll::Ready(Err(error)),
-            None => result,
+        if let Some(error) = self.check() {
+            return Poll::Ready(Err(error));
         }
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        let progressed = matches!(result, Poll::Ready(Ok(written)) if written > 0);
+        self.wrote(&result, progressed);
+        result
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -626,14 +827,16 @@ impl AsyncWrite for TimedIo {
     }
 }
 
-/// A body handed out in pieces, holding the read's permit until it is dropped: when the last piece has
-/// been taken by the connection, or the connection is gone.
-struct PermitBody {
+/// A body handed out in pieces. It holds the request's place on its connection (its end makes the
+/// connection idle) and, for a large body, its share of the bodies' budget: both given back when it is
+/// dropped, when the last piece has been taken by the connection, or the connection is gone.
+struct HeldBody {
     chunks: VecDeque<Bytes>,
-    _permit: OwnedSemaphorePermit,
+    _budget: Option<OwnedSemaphorePermit>,
+    _request: Option<InFlight>,
 }
 
-impl futures::Stream for PermitBody {
+impl futures::Stream for HeldBody {
     type Item = Result<Bytes, std::convert::Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -641,12 +844,29 @@ impl futures::Stream for PermitBody {
     }
 }
 
-/// An answer: its status, its content type and its body, and the read's permit when it holds one.
+/// A request in progress on its connection, ended when dropped.
+struct InFlight(Arc<Shared>);
+
+impl InFlight {
+    fn begin(connection: &Connection) -> Self {
+        connection.0.begin();
+        Self(Arc::clone(&connection.0))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// An answer: its status, its content type and its body, and its share of the bodies' budget when it is
+/// large.
 struct Answer {
     status: u16,
     content_type: &'static str,
     body: String,
-    permit: Option<OwnedSemaphorePermit>,
+    budget: Option<OwnedSemaphorePermit>,
 }
 
 impl Answer {
@@ -655,31 +875,22 @@ impl Answer {
             status: 200,
             content_type: "application/json",
             body,
-            permit: None,
+            budget: None,
         }
     }
 
-    fn held(mut self, permit: OwnedSemaphorePermit) -> Self {
-        self.permit = Some(permit);
-        self
-    }
-
-    fn response(self) -> Response {
+    fn response(self, request: Option<InFlight>) -> Response {
         let length = self.body.len();
-        let body = match self.permit {
-            Some(permit) => {
-                let bytes = Bytes::from(self.body);
-                let chunks = (0..bytes.len())
-                    .step_by(BODY_CHUNK)
-                    .map(|at| bytes.slice(at..(at + BODY_CHUNK).min(bytes.len())))
-                    .collect();
-                Body::from_stream(PermitBody {
-                    chunks,
-                    _permit: permit,
-                })
-            }
-            None => Body::from(self.body),
-        };
+        let bytes = Bytes::from(self.body);
+        let chunks = (0..bytes.len())
+            .step_by(BODY_CHUNK)
+            .map(|at| bytes.slice(at..(at + BODY_CHUNK).min(bytes.len())))
+            .collect();
+        let body = Body::from_stream(HeldBody {
+            chunks,
+            _budget: self.budget,
+            _request: request,
+        });
         Response::builder()
             .status(self.status)
             .header(header::CONTENT_TYPE, self.content_type)
@@ -689,17 +900,22 @@ impl Answer {
     }
 }
 
-async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
+async fn handle(
+    State(api): State<Arc<Api>>,
+    axum::extract::ConnectInfo(connection): axum::extract::ConnectInfo<Connection>,
+    request: Request,
+) -> Response {
+    let in_flight = InFlight::begin(&connection);
     // The body is never read (every path is GET), and is not `Sync`: only the head is kept.
     let (request, _) = request.into_parts();
     let mut response = match answer(&api, &request).await {
-        Ok(answer) => answer.response(),
+        Ok(answer) => answer.response(Some(in_flight)),
         Err(error) => {
             // Section 2.5: the cause of an error is in the log, never in the body.
             if error.status >= 500 && error.code != "busy" {
                 eprintln!("tensorquill-server: read API {}: {error}", request.uri.path());
             }
-            error_response(&error)
+            error_response(&error, Some(in_flight))
         }
     };
     let headers = response.headers_mut();
@@ -709,14 +925,14 @@ async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
     response
 }
 
-fn error_response(error: &ReadError) -> Response {
+fn error_response(error: &ReadError, request: Option<InFlight>) -> Response {
     let mut response = Answer {
         status: error.status,
         content_type: "application/json",
         body: error.body(),
-        permit: None,
+        budget: None,
     }
-    .response();
+    .response(request);
     if let Some(seconds) = error.retry_after {
         response
             .headers_mut()
@@ -804,7 +1020,7 @@ async fn health(api: &Api) -> Result<Answer, ReadError> {
             status: 200,
             content_type: "text/plain; charset=utf-8",
             body: "ok".into(),
-            permit: None,
+            budget: None,
         }),
         Ok(Err(cause)) => {
             let mut error = ReadError::store(&cause);
@@ -872,23 +1088,24 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
                 page_token: query.get("page_token").map(str::to_string),
             };
             runs.cursor()?;
-            let permit = api.permit().await?;
-            let page = match api.index.runs_page(&runs).await? {
-                Some(page) => page,
-                None => api.reader.runs_page(&runs).await?,
-            };
-            let mut body = Json::obj().with("runs", Json::Arr(page.items));
-            if let Some(token) = page.next_page_token {
-                body.push("next_page_token", token);
-            }
-            Ok(Answer::json(body.text()).held(permit))
+            api.read(async {
+                let page = match api.index.runs_page(&runs).await? {
+                    Some(page) => page,
+                    None => api.reader.runs_page(&runs).await?,
+                };
+                let mut body = Json::obj().with("runs", Json::Arr(page.items));
+                if let Some(token) = page.next_page_token {
+                    body.push("next_page_token", token);
+                }
+                Ok(Answer::json(body.text()))
+            })
+            .await
         }
         ["v1", "runs", run_id, rest @ ..] => {
             if !possible_run_id(run_id) {
                 return Err(ReadError::run_not_found(run_id));
             }
-            let permit = api.permit().await?;
-            Ok(run_path(api, run_id, rest, &query).await?.held(permit))
+            api.read(run_path(api, run_id, rest, &query)).await
         }
         _ => Err(not_found()),
     }
@@ -947,7 +1164,8 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
                     ReadError::not_found(format!("rank {rank} of run {run_id:?} has no incidents.json yet"))
                 }),
                 "series" => {
-                    let series = SeriesQuery::parse(query)?;
+                    let mut series = SeriesQuery::parse(query)?;
+                    series.points_held = api.config.max_series_points;
                     Ok(Answer::json(
                         reader.series(run_id, rank, &series, api.held(run_id, rank)).await?,
                     ))

@@ -683,3 +683,171 @@ async fn while_the_catalog_builds_the_store_answers_with_the_same_bodies() {
     }
     catalog.stop().await;
 }
+
+/// A JSON parser that refuses an object naming a key twice.
+struct Strict;
+
+impl<'de> serde::Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Strict;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_unit<E>(self) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+                while seq.next_element::<Strict>()?.is_some() {}
+                Ok(Strict)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("the key {key:?} is written twice")));
+                    }
+                    map.next_value::<Strict>()?;
+                }
+                Ok(Strict)
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+/// Item 5: no body of any route names a key twice, from the catalog or from the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_body_of_any_route_names_a_key_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    let storage = Storage::new(local.clone(), "".into());
+    two_runs(&store_dir, &storage).await;
+    let settings = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
+        ..CatalogConfig::default()
+    };
+    let (_events, inbox) = catalog::channel(settings.queue);
+    let CatalogStart::On(catalog) = Catalog::start(&settings, inbox, storage.clone(), "0123abcd", Some(&store_dir))
+        .await
+        .unwrap()
+    else {
+        panic!("the catalog is off")
+    };
+    level(&catalog).await;
+    let indexed =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
+            .await;
+    let plain = listen(Api::new(config(), local.clone(), "".into())).await;
+    let routes = [
+        "/v1/status",
+        "/v1/runs",
+        "/v1/runs?limit=1",
+        "/v1/runs/run-a",
+        "/v1/runs/run-a/ranks",
+        "/v1/runs/run-a/ranks?limit=1",
+        "/v1/runs/run-a/status",
+        "/v1/runs/run-a/incidents",
+        "/v1/runs/run-a/ranks/0/report",
+        "/v1/runs/run-a/ranks/0/series?kind=grad_norm",
+        "/v1/runs/run-a/ranks/0/rows?page_size=3",
+        "/v1/runs/nope",
+        "/v1/nothing",
+        "/v1/runs?limit=0",
+    ];
+    for address in [indexed, plain] {
+        for route in routes {
+            let body = raw_body(address, route).await;
+            if let Err(error) = serde_json::from_str::<Strict>(&body) {
+                panic!("{route}: {error}: {body}");
+            }
+        }
+    }
+    catalog.stop().await;
+}
+
+/// A body as text, whatever its status.
+async fn raw_body(address: SocketAddr, path: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    String::from_utf8(answer)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap()
+        .1
+        .to_string()
+}
+
+/// Item 6: a run holding only a rank's `incidents.json` is listed the same by both paths, and a rank whose
+/// folder holds only `attempts.json` is counted the same (not a rank of the run, by the catalog's tables).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_of_one_report_and_a_rank_of_only_attempts_read_the_same_on_both_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("store.json"), br#"{"store_id": "0123abcd"}"#).unwrap();
+    put(
+        &store_dir,
+        "runs/only-report/rank=0/incidents.json",
+        &json!({"attempt": 1, "last_step": 3, "incidents": []}),
+    );
+    put(
+        &store_dir,
+        "runs/only-report/rank=1/attempts.json",
+        &json!({"schema_version": 1, "run_id": "only-report", "rank": 1, "attempts": [{"attempt": 1, "by": "claim", "first_seen_ms": 0}]}),
+    );
+    let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    let settings = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
+        ..CatalogConfig::default()
+    };
+    let (_events, inbox) = catalog::channel(settings.queue);
+    let CatalogStart::On(catalog) = Catalog::start(
+        &settings,
+        inbox,
+        Storage::new(local.clone(), "".into()),
+        "0123abcd",
+        Some(&store_dir),
+    )
+    .await
+    .unwrap() else {
+        panic!("the catalog is off")
+    };
+    level(&catalog).await;
+    let indexed =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
+            .await;
+    let plain = listen(Api::new(config(), local.clone(), "".into())).await;
+    for path in ["/v1/runs", "/v1/runs/only-report", "/v1/runs/only-report/ranks"] {
+        let (from_catalog, from_store) = (get(indexed, path).await, get(plain, path).await);
+        assert_eq!(from_catalog.0, 200, "{path}: {}", from_catalog.1);
+        assert_eq!(from_catalog, from_store, "{path}");
+    }
+    let (_, page) = get(indexed, "/v1/runs").await;
+    assert_eq!(page["runs"][0]["run_id"], "only-report");
+    assert_eq!(page["runs"][0]["ranks"], 1, "{page}");
+    catalog.stop().await;
+}

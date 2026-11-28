@@ -512,9 +512,11 @@ async fn a_page_of_wide_rows_is_cut_at_its_bytes_and_the_pages_give_every_row_on
     assert_eq!(steps, (0..1200).collect::<Vec<i64>>());
 }
 
-/// Items 1 and 2: a read holds its permit until its body is written or its connection is gone. With one
-/// read at a time, a client that asks for a wide page and never reads it keeps the next request busy
-/// until its connection is closed, by the write timeout (2 s here), not the idle timeout (1 s here).
+/// Items 1 and 2 (round four: the permit split): a large body holds its share of the bodies' budget until
+/// it has been handed to the connection or the connection is gone. With a budget of one wide page, a client
+/// that asks for a wide page and never reads it keeps the next wide page busy until its connection is
+/// closed, by the write timeout (2 s here), not the idle timeout (1 s here); a small answer is never kept
+/// waiting by it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_stops_reading_holds_its_read_until_the_write_timeout() {
     let store = store();
@@ -522,6 +524,7 @@ async fn a_client_that_stops_reading_holds_its_read_until_the_write_timeout() {
     let config = HttpConfig {
         store_id: Some("0123".into()),
         max_reads: 1,
+        body_budget: 17 * 1024 * 1024,
         busy_after: Duration::from_millis(200),
         idle_timeout: Duration::from_secs(1),
         write_timeout: Duration::from_secs(2),
@@ -530,17 +533,28 @@ async fn a_client_that_stops_reading_holds_its_read_until_the_write_timeout() {
     let listener = http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.local_addr().unwrap();
     std::mem::forget(http::start(listener, Arc::new(Api::new(config, store.store.clone(), "".into()))).unwrap());
+    const WIDE: &str = "/v1/runs/an-run/ranks/0/rows?columns=blob&page_size=10000";
     let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
     stalled
-        .write_all(b"GET /v1/runs/an-run/ranks/0/rows?columns=blob&page_size=10000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .write_all(format!("GET {WIDE} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
         .await
         .unwrap();
     let began = Instant::now();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (status, body) = get(address, "/v1/runs/an-run").await;
-    assert_eq!((status, code(&body)), (503, json!("busy")), "{body}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, body) = get(address, WIDE).await;
+    assert_eq!(
+        (status, code(&body)),
+        (503, json!("busy")),
+        "{}",
+        &body[..body.len().min(200)]
+    );
+    assert_eq!(
+        get(address, "/v1/runs/an-run").await.0,
+        200,
+        "a small answer waited for the budget"
+    );
     let freed = loop {
-        let (status, _) = get(address, "/v1/runs/an-run").await;
+        let (status, _) = get(address, WIDE).await;
         if status == 200 {
             break began.elapsed();
         }
@@ -554,7 +568,7 @@ async fn a_client_that_stops_reading_holds_its_read_until_the_write_timeout() {
         freed >= Duration::from_millis(1_800),
         "let go after {freed:?}: before the write timeout"
     );
-    assert!(freed < Duration::from_secs(5), "let go after {freed:?}");
+    assert!(freed < Duration::from_secs(6), "let go after {freed:?}");
     drop(stalled);
 }
 
