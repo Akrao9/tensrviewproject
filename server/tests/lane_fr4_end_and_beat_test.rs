@@ -43,8 +43,10 @@ use tonic::transport::Channel;
 
 /// The longest any condition here is waited for.
 const BOUND: Duration = Duration::from_secs(20);
-/// The silence floor of the servers on the real clock: short, so `lost` comes within a test.
-const FLOOR: Duration = Duration::from_millis(400);
+/// The silence floor of the servers on the real clock: short, so `lost` comes within a test, and long
+/// enough that a state read just after an event has two seconds of margin on a loaded machine. A beat
+/// file's window is then half of it (`stale_after`), one second.
+const FLOOR: Duration = Duration::from_secs(2);
 /// The attempt every row and claim here names.
 const ATTEMPT: i64 = 1_764_201_600_000;
 
@@ -153,6 +155,32 @@ fn messages(run: &str, batch: RecordBatch, metadata: &str, first: bool) -> Vec<F
         encoded.remove(0);
     }
     encoded
+}
+
+/// `messages` with metadata given as bytes, which need not be UTF-8.
+fn messages_raw(run: &str, batch: RecordBatch, metadata: &[u8], first: bool) -> Vec<FlightData> {
+    let mut encoded = messages(run, batch, "{}", first);
+    for message in encoded.iter_mut().skip(usize::from(first)) {
+        message.app_metadata = metadata.to_vec().into();
+    }
+    encoded
+}
+
+/// The rows of `steps` of `rank` and `attempt`, as one batch.
+fn batch_of(run: &str, rank: i32, attempt: i64, steps: std::ops::Range<i64>) -> RecordBatch {
+    let text: String = steps
+        .clone()
+        .map(|step| {
+            let row = json!({"schema_version": 2, "run_id": run, "rank": rank, "attempt": attempt, "step": step,
+                             "ts": step as f64, "grad_norm": 1.0, "record_version": 1});
+            format!("{row}\n")
+        })
+        .collect();
+    let mut reader = arrow::json::ReaderBuilder::new(schema())
+        .with_batch_size((steps.end - steps.start) as usize)
+        .build(Cursor::new(text))
+        .unwrap();
+    reader.next().unwrap().unwrap()
 }
 
 // --- a server in this process ---------------------------------------------------------------------
@@ -635,7 +663,7 @@ async fn an_end_is_written_in_the_status_file_and_kept_over_a_restart() {
 // --- sections 5.3, 5.4 and 6: the beat file and the folder's end states, on the cases' clock ---------
 
 use tensorquill_server::ingest::{read_beat_file, Held};
-use tensorquill_server::watchdog::{FolderBeat, RankEnd, RankReport, Watchdog, WatchdogConfig};
+use tensorquill_server::watchdog::{FolderBeat, RankEnd, RankReport, StreamClose, Watchdog, WatchdogConfig};
 
 const FOLDER_RUN: &str = "fr4-folder";
 
@@ -1088,7 +1116,11 @@ async fn rows_from_a_folder_are_stored_and_acknowledged_with_a_stream_s_checks_a
     let server = start(dir.path(), held_config).await;
     let run = "fr4-folder-rows";
     let mut rows = server.ingest.folder_rows(run, 0).unwrap();
-    rows.put(batch(run, 0..50), folder_metadata(run, &(0..50), 500).as_bytes())
+    // Lane FR-2 runs it on a spawned task: the future is Send.
+    fn send<T: Send>(future: T) -> T {
+        future
+    }
+    send(rows.put(batch(run, 0..50), folder_metadata(run, &(0..50), 500).as_bytes()))
         .await
         .unwrap();
     rows.put(batch(run, 50..100), folder_metadata(run, &(50..100), 1000).as_bytes())
@@ -1201,4 +1233,621 @@ async fn a_stream_s_rows_held_and_not_yet_written_are_counted_beside_the_buffer(
         reply.unwrap();
     }
     assert_eq!(server.ingest.held(run, 0), None);
+}
+
+// --- round 2 of the lane's review ------------------------------------------------------------------------
+
+/// A stream kept open by the test: its sender, to send more or to fail it, and its call.
+struct Open {
+    sender: mpsc::UnboundedSender<Result<FlightData, FlightError>>,
+    acks: BoxStream<'static, Result<PutResult, FlightError>>,
+}
+
+async fn open_stream(address: &str, messages: Vec<FlightData>, acks_wanted: usize) -> Open {
+    let (sender, outgoing) = mpsc::unbounded_channel::<Result<FlightData, FlightError>>();
+    for message in messages {
+        sender.send(Ok(message)).unwrap();
+    }
+    let channel = Channel::from_shared(address.to_string())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut flight = FlightClient::new(channel);
+    let mut acks = flight.do_put(UnboundedReceiverStream::new(outgoing)).await.unwrap();
+    for _ in 0..acks_wanted {
+        let reply = tokio::time::timeout(BOUND, acks.next())
+            .await
+            .expect("no acknowledgement");
+        reply.unwrap().unwrap();
+    }
+    Open { sender, acks }
+}
+
+impl Open {
+    /// Ends the stream in an error, as a cut connection does: a batch the server refuses.
+    async fn fail(mut self, run: &str) {
+        let text = metadata("another-run", &(900..901), 9010, true, None);
+        for message in messages(run, batch(run, 900..901), &text, false) {
+            let _ = self.sender.send(Ok(message));
+        }
+        while let Some(reply) = tokio::time::timeout(BOUND, self.acks.next())
+            .await
+            .expect("the call never ended")
+        {
+            if reply.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Item 8 a: an end that arrived on a stream that then ends in an error is no end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_followed_by_a_stream_error_is_no_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), config()).await;
+    for (run, rank_end) in [
+        ("fr4-end-then-error", json!({"state": "closed", "outcome": "closed"})),
+        (
+            "fr4-stop-then-error",
+            json!({"state": "capture_stopped", "reason": "sink_error", "step": 2}),
+        ),
+    ] {
+        let mut all = messages(run, batch(run, 0..3), &metadata(run, &(0..3), 30, true, None), true);
+        all.extend(messages(
+            run,
+            batch(run, 0..0),
+            &metadata(run, &(0..0), 30, true, Some(&rank_end)),
+            false,
+        ));
+        let stream = open_stream(&server.address, all, 2).await;
+        stream.fail(run).await;
+        until("the stream's end", || entry(&server, run)["stream"] == "dropped").await;
+        let got = entry(&server, run);
+        assert_eq!(got["state"], "reconnecting", "{run}: {got}");
+        assert!(got.get("ended").is_none(), "{run}: {got}");
+        assert!(got.get("capture_stopped").is_none(), "{run}: {got}");
+        until("the rank lost", || entry(&server, run)["state"] == "lost").await;
+    }
+}
+
+/// Item 2: no value of either end key refuses a batch the base took: the rows are stored and
+/// acknowledged as on the base. An `end_version` that cannot be read declares the end message (the key is
+/// there, and only a sender of the end message writes it); a `rank_end` that cannot be read is no end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_value_of_the_end_keys_refuses_a_batch_the_base_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), config()).await;
+    let digits = format!("1{}", "0".repeat(399));
+    // A lone surrogate escape: a backslash, then "ud800".
+    let surrogate = format!("{}{}", "\\", "ud800");
+    let values: Vec<(&str, Vec<u8>)> = vec![
+        ("lone-surrogate", format!("\"{surrogate}\"").into_bytes()),
+        ("lone-surrogate-key", format!("{{\"{surrogate}\": 1}}").into_bytes()),
+        ("invalid-utf8", b"\"\xff\xfe\"".to_vec()),
+        ("past-the-float-range", b"1e999".to_vec()),
+        ("four-hundred-digits", digits.clone().into_bytes()),
+    ];
+    // end_version: each value on the rows' batch, and the key twice.
+    let mut cases: Vec<(String, Vec<u8>)> = values
+        .iter()
+        .map(|(name, value)| {
+            (
+                format!("fr4-version-{name}"),
+                [b", \"end_version\": ".to_vec(), value.clone()].concat(),
+            )
+        })
+        .collect();
+    cases.push((
+        "fr4-version-twice".to_string(),
+        b", \"end_version\": 1, \"end_version\": 1".to_vec(),
+    ));
+    for (run, extra) in &cases {
+        let base = metadata(run, &(0..3), 30, false, None);
+        let text = [base.as_bytes()[..base.len() - 1].to_vec(), extra.clone(), b"}".to_vec()].concat();
+        let (acks, ended) = put(&server.address, messages_raw(run, batch(run, 0..3), &text, true)).await;
+        assert!(ended.is_none(), "{run}: refused {ended:?}");
+        assert_eq!(acks, [30], "{run}");
+        assert_eq!(stored_steps(dir.path(), run), [0, 1, 2], "{run}");
+        let got = entry(&server, run);
+        assert_eq!(got["state"], "reconnecting", "{run}: {got}");
+        assert_eq!(got["ended"]["state"], "without_notice", "{run}: {got}");
+    }
+    // rank_end: each value where an end keeps it (a word, a key, a step), and the key twice.
+    let mut ends: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, value) in &values {
+        let in_place = if name.contains("key") {
+            [
+                b"{\"state\": \"closed\", ".to_vec(),
+                value[1..value.len() - 1].to_vec(),
+                b"}".to_vec(),
+            ]
+            .concat()
+        } else if value.first() == Some(&b'"') {
+            [
+                b"{\"state\": \"closed\", \"outcome\": ".to_vec(),
+                value.clone(),
+                b"}".to_vec(),
+            ]
+            .concat()
+        } else {
+            [
+                b"{\"state\": \"capture_stopped\", \"reason\": \"sink_error\", \"step\": ".to_vec(),
+                value.clone(),
+                b"}".to_vec(),
+            ]
+            .concat()
+        };
+        ends.push((
+            format!("fr4-end-{name}"),
+            [b", \"rank_end\": ".to_vec(), in_place].concat(),
+        ));
+    }
+    ends.push((
+        "fr4-end-twice".to_string(),
+        b", \"rank_end\": {\"state\": \"closed\", \"outcome\": \"closed\"}, \"rank_end\": {\"state\": \"closed\", \"outcome\": \"closed\"}"
+            .to_vec(),
+    ));
+    for (run, extra) in &ends {
+        let mut all = messages(run, batch(run, 0..3), &metadata(run, &(0..3), 30, true, None), true);
+        let base = metadata(run, &(0..0), 30, true, None);
+        let text = [base.as_bytes()[..base.len() - 1].to_vec(), extra.clone(), b"}".to_vec()].concat();
+        all.extend(messages_raw(run, batch(run, 0..0), &text, false));
+        let (acks, ended) = put(&server.address, all).await;
+        assert!(ended.is_none(), "{run}: refused {ended:?}");
+        assert_eq!(acks.last(), Some(&30), "{run}");
+        assert_eq!(stored_steps(dir.path(), run), [0, 1, 2], "{run}");
+        let got = entry(&server, run);
+        assert_eq!(got["state"], "reconnecting", "{run}: {got}");
+        assert_eq!(got["ended"]["state"], "without_notice", "{run}: {got}");
+    }
+}
+
+/// Item 5: an end that arrived on a stream whose input ended without error is the rank's end for its
+/// attempt; an older connection of the rank that is still counted and then ends in an error does not
+/// unsay it. Both orders, closed and capture stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_is_kept_when_an_older_connection_of_the_rank_errors_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), config()).await;
+    for (name, rank_end, state) in [
+        ("closed", json!({"state": "closed", "outcome": "closed"}), "finished"),
+        (
+            "stopped",
+            json!({"state": "capture_stopped", "reason": "sink_error", "step": 4}),
+            "capture_stopped",
+        ),
+    ] {
+        for older_fails_first in [false, true] {
+            let run = format!("fr4-two-connections-{name}-{older_fails_first}");
+            let run = run.as_str();
+            let older = open_stream(
+                &server.address,
+                messages(run, batch(run, 0..3), &metadata(run, &(0..3), 30, true, None), true),
+                1,
+            )
+            .await;
+            if older_fails_first {
+                older.fail(run).await;
+                let mut newer = messages(run, batch(run, 3..5), &metadata(run, &(3..5), 50, true, None), true);
+                newer.extend(messages(
+                    run,
+                    batch(run, 0..0),
+                    &metadata(run, &(0..0), 50, true, Some(&rank_end)),
+                    false,
+                ));
+                let (_, ended) = put(&server.address, newer).await;
+                assert!(ended.is_none());
+            } else {
+                let mut newer = messages(run, batch(run, 3..5), &metadata(run, &(3..5), 50, true, None), true);
+                newer.extend(messages(
+                    run,
+                    batch(run, 0..0),
+                    &metadata(run, &(0..0), 50, true, Some(&rank_end)),
+                    false,
+                ));
+                let (_, ended) = put(&server.address, newer).await;
+                assert!(ended.is_none());
+                older.fail(run).await;
+                until("the older connection's end", || entry(&server, run)["stream"] != "open").await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let got = entry(&server, run);
+            assert_eq!(got["state"], state, "{run}: {got}");
+            assert_eq!(got["ended"], rank_end, "{run}: {got}");
+            assert_eq!(got["stream"], "finished", "{run}: {got}");
+            tokio::time::sleep(FLOOR + Duration::from_millis(200)).await;
+            assert_eq!(entry(&server, run)["state"], state, "{run}, after the floor");
+        }
+    }
+}
+
+/// Item 1, through the watchdog's own calls on the cases' clock: every way a newer attempt comes to own
+/// the rank leaves the older attempt's end, and the rank is judged anew (a killed newer attempt reads
+/// `lost`, F7).
+#[test]
+fn every_way_a_newer_attempt_takes_the_rank_leaves_the_older_attempt_s_end() {
+    let key = folder_key();
+    let newer = ATTEMPT + 1;
+    let ended_by_the_folder = |t0: Instant| {
+        let dog = Watchdog::new(WatchdogConfig::default());
+        dog.batch(&key, ATTEMPT, Some(9), None, t0);
+        dog.folder_beat(&key, &folder_beat(1, 10, 15.0), t0);
+        let stopped = RankEnd::capture_stopped("sink_error", Some(9));
+        assert!(dog.folder_end(&key, Some(stopped), Some(ATTEMPT), at(t0, 1.0)));
+        assert_eq!(folder_entry(&dog, at(t0, 1.0))["state"], "capture_stopped");
+        dog
+    };
+    let t0 = Instant::now();
+    // Rows of the newer attempt, before its beat is looked at.
+    let dog = ended_by_the_folder(t0);
+    dog.batch(&key, newer, Some(0), None, at(t0, 100.0));
+    let got = folder_entry(&dog, at(t0, 100.0));
+    assert_eq!(got["attempt"], newer, "{got}");
+    assert!(
+        got.get("ended").is_none() && got.get("capture_stopped").is_none(),
+        "{got}"
+    );
+    assert!(
+        !["finished", "capture_stopped"].contains(&got["state"].as_str().unwrap()),
+        "{got}"
+    );
+    // Its beat, then nothing more: it is killed.
+    let mut beat = folder_beat(1, 0, 15.0);
+    beat.attempt = Some(newer);
+    dog.folder_beat(&key, &beat, at(t0, 101.0));
+    assert_eq!(folder_entry(&dog, at(t0, 101.0))["stream"], "open");
+    assert_eq!(folder_entry(&dog, at(t0, 101.0 + 45.0 + 300.1))["state"], "lost");
+    assert_eq!(folder_entry(&dog, at(t0, 5_000.0))["state"], "lost");
+    // Rows of the newer attempt and no beat of it ever: reconnecting, then lost, never the old end.
+    let dog = ended_by_the_folder(t0);
+    dog.batch(&key, newer, Some(0), None, at(t0, 100.0));
+    assert_eq!(folder_entry(&dog, at(t0, 100.0 + 45.0 + 300.1))["state"], "lost");
+    // Its beat first.
+    let dog = ended_by_the_folder(t0);
+    dog.folder_beat(&key, &beat, at(t0, 100.0));
+    let got = folder_entry(&dog, at(t0, 100.0));
+    assert!(
+        got.get("ended").is_none() && got.get("capture_stopped").is_none(),
+        "{got}"
+    );
+    assert_eq!(got["stream"], "open", "{got}");
+    // Its own end.
+    let dog = ended_by_the_folder(t0);
+    let closed = RankEnd::closed("closed", None);
+    assert!(dog.folder_end(&key, Some(closed.clone()), Some(newer), at(t0, 100.0)));
+    let got = folder_entry(&dog, at(t0, 100.0));
+    assert_eq!(
+        (got["state"].clone(), got["ended"].clone()),
+        (json!("finished"), closed.to_json()),
+        "{got}"
+    );
+    assert!(got.get("capture_stopped").is_none(), "{got}");
+    // A stream's end, then a stream of the newer attempt that opens and sends its rows.
+    let dog = Watchdog::new(WatchdogConfig::default());
+    let streamed = ("fr4-streamed".to_string(), 0);
+    dog.stream_opened(&streamed, t0);
+    dog.batch(&streamed, ATTEMPT, Some(9), None, t0);
+    let stopped = RankEnd::capture_stopped("sink_error", Some(9));
+    dog.stream_closed(&streamed, StreamClose::Clean(Some(stopped)), at(t0, 1.0));
+    assert_eq!(
+        dog.statuses(at(t0, 1.0), true)["fr4-streamed"]["ranks"][0]["state"],
+        "capture_stopped"
+    );
+    dog.stream_opened(&streamed, at(t0, 100.0));
+    dog.batch(&streamed, newer, Some(0), None, at(t0, 100.0));
+    let got = dog.statuses(at(t0, 100.0), true)["fr4-streamed"]["ranks"][0].clone();
+    assert!(
+        got.get("ended").is_none() && got.get("capture_stopped").is_none(),
+        "{got}"
+    );
+    assert_eq!(got["state"], "active", "{got}");
+    // A restart, then the store's order naming the newer attempt.
+    let dog = ended_by_the_folder(t0);
+    dog.batch(&(FOLDER_RUN.to_string(), 1), ATTEMPT, Some(9), None, t0);
+    let status = dog.statuses(at(t0, 2.0), true)[FOLDER_RUN].clone();
+    let restarted = Watchdog::new(WatchdogConfig::default());
+    assert_eq!(restarted.restore(FOLDER_RUN, &status, at(t0, 3.0)), Ok(true));
+    assert_eq!(
+        folder_entry(&restarted, at(t0, 3.0))["ended"]["state"],
+        "capture_stopped"
+    );
+    let mut order = tensorquill_server::storage::AttemptOrder::default();
+    order.place_claim(ATTEMPT, 1);
+    order.place_claim(newer, 2);
+    order.on_disk = true;
+    restarted.load_order(&key, order, at(t0, 4.0));
+    let got = folder_entry(&restarted, at(t0, 4.0));
+    assert_eq!(got["attempt"], newer, "{got}");
+    assert!(
+        got.get("ended").is_none() && got.get("capture_stopped").is_none(),
+        "{got}"
+    );
+    assert!(
+        !["finished", "capture_stopped"].contains(&got["state"].as_str().unwrap()),
+        "{got}"
+    );
+}
+
+/// Item 1 through the folder's entries and a stream: the newer attempt's rows taken by `FolderRows` before
+/// its beat is looked at, and a newer attempt's stream after a stream's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_attempt_s_rows_leave_the_older_end_through_ingest_and_over_a_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), config()).await;
+    let ingest = &server.ingest;
+    let newer = ATTEMPT + 1;
+    let run = "fr4-newer-rows";
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    rows.put(batch(run, 0..3), folder_metadata(run, &(0..3), 30).as_bytes())
+        .await
+        .unwrap();
+    let beat = read_beat_file(
+        json!({"marker": "tensorquill_beat", "version": 1, "run_id": run, "rank": 0, "attempt": ATTEMPT,
+               "phase": "train", "work": 3, "beat": 1, "interval_seconds": 15.0})
+        .to_string()
+        .as_bytes(),
+        run,
+        0,
+    )
+    .unwrap();
+    assert!(ingest.folder_beat(run, 0, &beat).await.unwrap());
+    assert!(ingest
+        .folder_end(run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+        .await
+        .unwrap());
+    assert_eq!(entry(&server, run)["state"], "finished");
+    rows.put(
+        batch_of(run, 0, newer, 0..2),
+        folder_metadata(run, &(0..2), 50).as_bytes(),
+    )
+    .await
+    .unwrap();
+    let got = entry(&server, run);
+    assert_eq!(got["attempt"], newer, "{got}");
+    assert!(got.get("ended").is_none(), "{got}");
+    assert_ne!(got["state"], "finished", "{got}");
+    rows.close().await.unwrap();
+    // Over streams: the older attempt's stream ends with its stop; the newer attempt's stream opens.
+    let run = "fr4-newer-stream";
+    let stopped = json!({"state": "capture_stopped", "reason": "sink_error", "step": 2});
+    let mut all = messages(run, batch(run, 0..3), &metadata(run, &(0..3), 30, true, None), true);
+    all.extend(messages(
+        run,
+        batch(run, 0..0),
+        &metadata(run, &(0..0), 30, true, Some(&stopped)),
+        false,
+    ));
+    let (_, ended) = put(&server.address, all).await;
+    assert!(ended.is_none());
+    assert_eq!(entry(&server, run)["state"], "capture_stopped");
+    let text = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 1,
+                      "end_byte_offset": 20, "sender_attempt": newer, "end_version": 1})
+    .to_string();
+    let stream = open_stream(
+        &server.address,
+        messages(run, batch_of(run, 0, newer, 0..2), &text, true),
+        1,
+    )
+    .await;
+    let got = entry(&server, run);
+    assert_eq!(got["attempt"], newer, "{got}");
+    assert!(
+        got.get("ended").is_none() && got.get("capture_stopped").is_none(),
+        "{got}"
+    );
+    assert_eq!(got["state"], "active", "{got}");
+    drop(stream);
+}
+
+/// Item 4: an end withdrawn long after it came starts the rank's clocks at the withdrawal: no stall,
+/// no severity, and no incident for a job that just started again.
+#[test]
+fn an_end_withdrawn_after_a_long_finish_starts_the_rank_s_clock_at_the_withdrawal() {
+    let dog = Watchdog::new(WatchdogConfig::default());
+    let key = folder_key();
+    let t0 = Instant::now();
+    dog.batch(&key, ATTEMPT, Some(9), None, t0);
+    dog.folder_beat(&key, &folder_beat(1, 10, 15.0), t0);
+    dog.folder_end(&key, Some(RankEnd::closed("closed", None)), Some(ATTEMPT), at(t0, 1.0));
+    assert_eq!(folder_entry(&dog, at(t0, 3_599.0))["state"], "finished");
+    dog.folder_end(&key, None, None, at(t0, 3_600.0));
+    for seconds in [3_600.0, 3_601.0, 3_644.0] {
+        let status = dog.statuses(at(t0, seconds), true)[FOLDER_RUN].clone();
+        let got = &status["ranks"][0];
+        assert!(
+            ["active", "starting"].contains(&got["state"].as_str().unwrap()),
+            "{seconds}: {got}"
+        );
+        assert!(got["severity"].is_null(), "{seconds}: {got}");
+        assert!(
+            status["incidents"].as_array().unwrap().is_empty(),
+            "{seconds}: {status}"
+        );
+        assert_eq!(status["summary"], "active", "{seconds}");
+    }
+    // No beat since: stale from the withdrawal, reconnecting with no severity, then lost.
+    let got = folder_entry(&dog, at(t0, 3_600.0 + 45.0 + 1.0));
+    assert_eq!(got["state"], "reconnecting", "{got}");
+    assert!(got["severity"].is_null(), "{got}");
+    assert_eq!(folder_entry(&dog, at(t0, 3_600.0 + 45.0 + 300.1))["state"], "lost");
+}
+
+/// Item 6: a rank whose liveness is not judged is shown with an open stream, also when its beat had gone
+/// stale before, and it stays not judged over a restart, never `reconnecting` or `lost`.
+#[test]
+fn a_rank_whose_liveness_is_not_judged_has_an_open_stream_and_keeps_that_over_a_restart() {
+    let dog = Watchdog::new(WatchdogConfig::default());
+    let key = folder_key();
+    let t0 = Instant::now();
+    dog.batch(&key, ATTEMPT, Some(9), None, t0);
+    dog.folder_beat(&key, &folder_beat(1, 10, 15.0), t0);
+    assert_eq!(folder_entry(&dog, at(t0, 50.0))["stream"], "dropped");
+    dog.folder_liveness(
+        &key,
+        Some("the records folder is on a network filesystem"),
+        at(t0, 60.0),
+    );
+    let got = folder_entry(&dog, at(t0, 61.0));
+    assert_eq!(
+        (got["state"].clone(), got["stream"].clone()),
+        (json!("active"), json!("open")),
+        "{got}"
+    );
+    // Over a restart: restored as not judged, with its reason.
+    let status = dog.statuses(at(t0, 62.0), true)[FOLDER_RUN].clone();
+    let restarted = Watchdog::new(WatchdogConfig::default());
+    assert_eq!(restarted.restore(FOLDER_RUN, &status, at(t0, 63.0)), Ok(true));
+    for seconds in [63.0, 63.0 + 1_800.0 + 1.0, 100_000.0] {
+        let got = folder_entry(&restarted, at(t0, seconds));
+        assert_eq!(got["state"], "active", "{seconds}: {got}");
+        assert_eq!(got["stream"], "open", "{seconds}: {got}");
+        assert_eq!(got["liveness"], "not_checked", "{seconds}: {got}");
+        assert_eq!(got["liveness_reason"], "the records folder is on a network filesystem");
+    }
+    // Ended, it keeps its reason over a restart too, and reads not judged again once its end is withdrawn.
+    restarted.folder_end(
+        &key,
+        Some(RankEnd::closed("closed", None)),
+        Some(ATTEMPT),
+        at(t0, 100_001.0),
+    );
+    restarted.batch(&(FOLDER_RUN.to_string(), 1), ATTEMPT, Some(9), None, at(t0, 100_001.0));
+    let status = restarted.statuses(at(t0, 100_002.0), true)[FOLDER_RUN].clone();
+    let again = Watchdog::new(WatchdogConfig::default());
+    assert_eq!(again.restore(FOLDER_RUN, &status, at(t0, 100_003.0)), Ok(true));
+    assert_eq!(folder_entry(&again, at(t0, 100_003.0))["state"], "finished");
+    again.folder_end(&key, None, None, at(t0, 100_004.0));
+    let got = folder_entry(&again, at(t0, 200_000.0));
+    assert_eq!(
+        (got["state"].clone(), got["liveness"].clone()),
+        (json!("active"), json!("not_checked")),
+        "{got}"
+    );
+}
+
+/// Item 3: a run the server settled and let go of (its status finished or abandoned, and written) is not
+/// brought back by a look that shows nothing new about it: nothing is held and nothing is written. A look
+/// that shows something new takes it up again. After the server's own eviction, and after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_that_shows_nothing_new_about_a_run_let_go_of_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let let_go = IngestConfig {
+        evict_after: Duration::ZERO,
+        abandon_after: Duration::from_millis(300),
+        watchdog_interval: Duration::from_secs(10),
+        ..config()
+    };
+    let server = start(dir.path(), let_go.clone()).await;
+    let status_of =
+        |run: &str| std::fs::read_to_string(dir.path().join("runs").join(run).join("watchdog.json")).unwrap();
+    let closed = RankEnd::closed("closed", None);
+    let (finished, unjudged, killed) = ("fr4-let-go-finished", "fr4-let-go-unjudged", "fr4-let-go-killed");
+    {
+        let ingest = &server.ingest;
+        // A finished run, with a beat file and lines counted; a finished run whose liveness is not judged.
+        let mut rows = ingest.folder_rows(finished, 0).unwrap();
+        rows.put(batch(finished, 0..3), folder_metadata(finished, &(0..3), 30).as_bytes())
+            .await
+            .unwrap();
+        rows.close().await.unwrap();
+        assert!(ingest
+            .folder_beat(finished, 0, &let_go_beat(finished, 5, 15.0))
+            .await
+            .unwrap());
+        ingest.folder_lines(finished, 0, 2, 1).unwrap();
+        ingest
+            .folder_end(finished, 0, Some(closed.clone()), Some(ATTEMPT))
+            .await
+            .unwrap();
+        ingest.folder_liveness(unjudged, 0, Some("no beat file")).unwrap();
+        ingest.folder_lines(unjudged, 0, 4, 0).unwrap();
+        ingest
+            .folder_end(unjudged, 0, Some(closed.clone()), Some(ATTEMPT))
+            .await
+            .unwrap();
+        // A killed job: one beat, then nothing; stale, lost, and abandoned.
+        assert!(ingest
+            .folder_beat(killed, 0, &let_go_beat(killed, 1, 0.05))
+            .await
+            .unwrap());
+        until("the killed job abandoned", || {
+            ingest.watchdog_statuses()[killed]["abandoned"] == true
+        })
+        .await;
+        ingest.write_watchdog().await; // written settled, and let go of at once (evict_after 0)
+        for run in [finished, unjudged, killed] {
+            assert!(!ingest.watchdog_statuses().contains_key(run), "{run} was not let go of");
+        }
+    }
+    let written: Vec<String> = [finished, unjudged, killed].iter().map(|run| status_of(run)).collect();
+    // The reader's looks, as it makes them every second, over the same files, then a status pass.
+    for restarted in [false, true] {
+        // First the server that let them go; then a server started again on the store, which takes up
+        // no settled run.
+        let again = if restarted {
+            let again = start(dir.path(), let_go.clone()).await;
+            assert_eq!(again.ingest.restore_watchdog().await.unwrap(), 0);
+            Some(again)
+        } else {
+            None
+        };
+        let host = again.as_ref().unwrap_or(&server);
+        let ingest = &host.ingest;
+        for _ in 0..3 {
+            ingest
+                .folder_beat(finished, 0, &let_go_beat(finished, 5, 15.0))
+                .await
+                .unwrap();
+            ingest
+                .folder_end(finished, 0, Some(closed.clone()), Some(ATTEMPT))
+                .await
+                .unwrap();
+            ingest.folder_lines(finished, 0, 2, 1).unwrap();
+            ingest.folder_liveness(finished, 0, None).unwrap();
+            ingest.folder_liveness(unjudged, 0, Some("no beat file")).unwrap();
+            ingest.folder_lines(unjudged, 0, 4, 0).unwrap();
+            ingest
+                .folder_end(unjudged, 0, Some(closed.clone()), Some(ATTEMPT))
+                .await
+                .unwrap();
+            ingest
+                .folder_beat(killed, 0, &let_go_beat(killed, 1, 0.05))
+                .await
+                .unwrap();
+            ingest.folder_end(killed, 0, None, None).await.unwrap();
+            ingest.folder_lines(killed, 0, 0, 0).unwrap();
+        }
+        ingest.write_watchdog().await;
+        for (run, before) in [finished, unjudged, killed].iter().zip(&written) {
+            assert!(
+                !ingest.watchdog_statuses().contains_key(*run),
+                "{run} came back (restarted {restarted})"
+            );
+            assert_eq!(
+                &status_of(run),
+                before,
+                "{run}: its status was written again (restarted {restarted})"
+            );
+        }
+        if restarted {
+            // Something new: the job started again (a new session's beat), or the marker withdrawn.
+            let mut next = let_go_beat(finished, 1, 15.0);
+            next.attempt = Some(ATTEMPT + 1);
+            assert!(ingest.folder_beat(finished, 0, &next).await.unwrap());
+            let got = entry(host, finished);
+            assert_eq!(got["attempt"], ATTEMPT + 1, "{got}");
+            assert!(got.get("ended").is_none(), "{got}");
+            ingest.folder_end(unjudged, 0, None, None).await.unwrap();
+            assert!(ingest.watchdog_statuses().contains_key(unjudged));
+        }
+    }
+}
+
+/// A beat file of `run` rank 0, attempt `ATTEMPT`, write `beat`.
+fn let_go_beat(run: &str, beat: i64, interval: f64) -> FolderBeat {
+    let text = json!({"marker": "tensorquill_beat", "version": 1, "run_id": run, "rank": 0, "attempt": ATTEMPT,
+                      "phase": "train", "work": 3, "beat": beat, "interval_seconds": interval});
+    read_beat_file(text.to_string().as_bytes(), run, 0).unwrap()
 }
