@@ -225,7 +225,20 @@ async fn wide_pages_nobody_reads_stay_within_the_stated_memory_bound() {
     let baseline = resident(child.id());
     let mut stalled = Vec::new();
     for _ in 0..120 {
-        let mut stream = TcpStream::connect(address).await.unwrap();
+        // A refused connect is tried again: under a build beside the test the listen queue was seen full
+        // once in 20 runs (ECONNREFUSED on macOS).
+        let mut tries = 0;
+        let mut stream = loop {
+            match TcpStream::connect(address).await {
+                Ok(stream) => break stream,
+                Err(error) if tries < 40 => {
+                    tries += 1;
+                    eprintln!("connect refused, tried again: {error}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("the read API takes no connection: {error}"),
+            }
+        };
         stream
             .write_all(
                 b"GET /v1/runs/an-run/ranks/0/rows?columns=blob&page_size=10000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",

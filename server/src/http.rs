@@ -12,7 +12,7 @@
 //! `write_timeout` is closed, and one that takes no byte for `reclaim_after` while it holds a share of the
 //! bodies' budget that another request waits for is closed then (its answer cut). The phases come from
 //! what the service sees (a request is in progress from its handler's call until its body has been
-//! handed over), never from timers on the bytes; each connection's own timer task closes it at its
+//! taken whole and the connection then flushed), never from timers on the bytes; each connection's own timer task closes it at its
 //! deadline by shutting its socket, whoever is polling it, since axum 0.8.9's `serve` sets none of hyper's
 //! timers and hyper is not a dependency of this crate.
 //!
@@ -640,7 +640,7 @@ impl axum::serve::Listener for Limited {
 
 /// What a connection's stream, its timer and the service share. The phases come from what the service
 /// sees, never from the bytes: a request is in progress from when the handler is called until its answer's
-/// body has been handed to the connection; with none in progress the connection is idle, and its first
+/// body has been taken whole by hyper and the connection then flushed; with none in progress the connection is idle, and its first
 /// byte read since starts a request head.
 struct Shared {
     timeouts: Timeouts,
@@ -653,7 +653,7 @@ struct Shared {
 }
 
 struct ConnState {
-    /// Requests whose answer has not been handed to the connection yet.
+    /// Requests whose answer has not been written to the socket yet (taken whole and flushed).
     in_flight: usize,
     /// When the connection last became idle: at its accept, and at each answer's end.
     idle_since: Instant,
@@ -936,7 +936,7 @@ impl AsyncRead for TimedIo {
                 if read == 0 {
                     // The client closed its side. With a request in progress, or a head read that the
                     // service has not begun (pipelined, or in hyper's buffer), hyper is told once every
-                    // answer owed is handed over (hyper's own rule would drop the answer).
+                    // answer owed is written (hyper's own rule would drop the answer).
                     if state.in_flight > 0 || state.head_owed() {
                         state.eof_held = true;
                         state.read_waker = Some(cx.waker().clone());
@@ -1032,9 +1032,10 @@ impl AsyncWrite for TimedIo {
     }
 }
 
-/// A body handed out in pieces. It holds the request's place on its connection (its end makes the
-/// connection idle) and, for a large body, its share of the bodies' budget: both given back when it is
-/// dropped, when the last piece has been taken by the connection, or the connection is gone.
+/// A body handed out in pieces. It holds the request's place on its connection and, for a large body, its
+/// share of the bodies' budget, both given up when it is dropped: when hyper has taken its last piece, or
+/// the connection is gone. The budget is given back then; the request ends at the connection's next
+/// flush (`Shared::taken`), which makes the connection idle.
 struct HeldBody {
     chunks: VecDeque<Bytes>,
     _budget: Option<OwnedSemaphorePermit>,
@@ -1060,7 +1061,7 @@ impl futures::Stream for HeldBody {
     }
 }
 
-/// A request in progress on its connection, ended when dropped.
+/// A request in progress on its connection; when dropped (with its body), it ends at the next flush.
 struct InFlight(Arc<Shared>);
 
 impl InFlight {
