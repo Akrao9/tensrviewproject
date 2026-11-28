@@ -3061,11 +3061,18 @@ async fn no_sequence_of_replays_with_nothing_new_changes_a_settled_run() {
 /// Round 5, item 6: letting go of many settled runs in one pass is linear: the pass that lets go of 8,000
 /// takes under 2.6 times the one that lets go of 4,000, and under 3 s in a debug build. Each run has a rank
 /// buffer, its order and its copy of what is held, as a folder's run has.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn letting_go_of_many_runs_in_one_pass_is_linear() {
-    // Never beside the race above, the heaviest test of the file; the two sizes measured in turn, three times
-    // each, and the least of each kept, so that a moment of load (a build beside) does not decide the ratio.
+    // Measured as the CPU time of this test's one thread (a current-thread runtime over an in-memory store,
+    // so the pass runs on it whole), not the wall clock: the tests and builds beside it then change little.
+    // Never beside the race above either; the two sizes in turn, three times each, the least of each kept.
     let _alone = HEAVY.lock().await;
+    let cpu = || {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `now` is a valid timespec for the call to fill.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    };
     let mut least = [Duration::MAX; 2];
     for _ in 0..3 {
         for (at, n) in [4000usize, 8000].into_iter().enumerate() {
@@ -3090,16 +3097,16 @@ async fn letting_go_of_many_runs_in_one_pass_is_linear() {
                     .unwrap();
             }
             assert_eq!(ingest.watchdog_statuses().len(), n);
-            let started = Instant::now();
+            let started = cpu();
             ingest.write_watchdog().await;
-            least[at] = least[at].min(started.elapsed());
+            least[at] = least[at].min(cpu() - started);
             assert!(ingest.watchdog_statuses().is_empty(), "{n}: not every run let go of");
             assert_eq!(ingest.runs_held(), 0, "{n}");
         }
     }
     let ratio = least[1].as_secs_f64() / least[0].as_secs_f64();
     eprintln!(
-        "letting go of 4,000 runs took {:?}, 8,000 {:?}: ratio {ratio:.2}",
+        "letting go of 4,000 runs took {:?} of CPU, 8,000 {:?}: ratio {ratio:.2}",
         least[0], least[1]
     );
     assert!(
@@ -3110,7 +3117,7 @@ async fn letting_go_of_many_runs_in_one_pass_is_linear() {
     );
     assert!(
         least[1] < Duration::from_secs(3),
-        "8,000 runs let go of in {:?}",
+        "8,000 runs let go of in {:?} of CPU",
         least[1]
     );
 }
