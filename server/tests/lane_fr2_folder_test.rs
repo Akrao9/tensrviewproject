@@ -1463,31 +1463,34 @@ fn an_offset_written_before_its_part_would_lose_steps() {
 
 // --- Section 8: the first open, measured (run by hand, in release) ------------------------------------------
 
-/// The first open of a generated folder at the library level: the reader over the real ingest, with no
-/// detectors. Prints the time to the first listing, to the first part stored, and to every rank stored, and
-/// the lines' megabytes a second. Run with
+/// The first open of a generated folder at the library level: the reader over the real ingest (the detectors off
+/// unless `FR2_DETECT=1`), or over the stand-in sink with `FR2_SINK=standin`, which stores nothing and
+/// acknowledges each batch as it is sent, so the reader's own cost is seen alone. Prints the time to the first
+/// listing, to the first offset stored, and to every rank stored, and the lines' megabytes a second. Run with
 /// `cargo test --release --test lane_fr2_folder_test first_open_measured -- --ignored --nocapture`, and
 /// `FR2_RANKS` and `FR2_MB` (each rank's megabytes) to change the folder.
 #[test]
 #[ignore]
 fn first_open_measured() {
-    let ranks: usize = std::env::var("FR2_RANKS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let megabytes: usize = std::env::var("FR2_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let number = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (ranks, megabytes) = (number("FR2_RANKS", 8), number("FR2_MB", 64));
     let dir = tempfile::tempdir().unwrap();
     let (records, store) = (dir.path().join("records"), dir.path().join("store"));
     std::fs::create_dir_all(&records).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
     let pad = "x".repeat(2000);
     let mut total = 0u64;
     let mut steps_each = 0usize;
     for rank in 0..ranks {
-        let mut file =
-            std::io::BufWriter::new(std::fs::File::create(records.join(format!("fr-open.rank{rank}.jsonl"))).unwrap());
+        let path = records.join(format!("fr-open.rank{rank}.jsonl"));
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
         let (mut written, mut step) = (0usize, 0i64);
         while written < megabytes * 1024 * 1024 {
-            let line = format!("{{\"schema_version\":1,\"run_id\":\"fr-open\",\"rank\":{rank},\"attempt\":1,\"step\":{step},\"ts\":1.5,\"grad_norm\":0.25,\"lr\":[0.001],\"scalars\":{{\"loss\":2.5,\"acc\":0.5}},\"grad_norms\":{{\"a\":1.0,\"b\":2.0}},\"note\":\"{pad}\"}}\n");
+            let line = format!(
+                "{{\"schema_version\":1,\"run_id\":\"fr-open\",\"rank\":{rank},\"attempt\":1,\"step\":{step},\"ts\":1.5,\
+                 \"grad_norm\":0.25,\"lr\":[0.001],\"scalars\":{{\"loss\":2.5,\"acc\":0.5}},\"grad_norms\":{{\"a\":1.0,\
+                 \"b\":2.0}},\"note\":\"{pad}\"}}\n"
+            );
             file.write_all(line.as_bytes()).unwrap();
             written += line.len();
             step += 1;
@@ -1495,40 +1498,87 @@ fn first_open_measured() {
         total += written as u64;
         steps_each = step as usize;
     }
+    let detect = std::env::var("FR2_DETECT").is_ok_and(|v| v == "1");
+    let standin = std::env::var("FR2_SINK").is_ok_and(|v| v == "standin");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(async {
-        let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
-        let ingest = Ingest::new(Storage::new(Arc::new(objects), "".into()), IngestConfig { detect: false, ..IngestConfig::default() });
-        let flusher = ingest.spawn_flusher();
-        let progress = Progress::default();
-        let mut config = FolderConfig::new(&records);
-        config.filesystem = Some(FsKind::Local);
-        let cores = tensorquill_server::folder::cores_available();
-        let started = std::time::Instant::now();
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let reader = tokio::spawn(run(config, Arc::new(IngestSink::new(ingest.clone())), Arc::new(OffsetStore::local(&store).unwrap()),
-            progress.clone(), async { let _ = stopped.await; }));
-        let (mut listed, mut first_part) = (None, None);
-        loop {
-            let snapshot = progress.snapshot();
-            if listed.is_none() && snapshot.listings > 0 { listed = Some(started.elapsed()); }
-            if first_part.is_none() && snapshot.ranks.iter().any(|r| r.bytes_stored > 0) { first_part = Some(started.elapsed()); }
-            if snapshot.ranks.len() == ranks && snapshot.ranks.iter().all(|r| r.bytes_stored == r.bytes_present && r.bytes_present > 0) { break; }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let cores = tensorquill_server::folder::cores_available();
+    let (listed, first, all) = runtime.block_on(async {
+        let config = FolderConfig {
+            filesystem: Some(FsKind::Local),
+            ..FolderConfig::new(&records)
+        };
+        let offsets = Arc::new(OffsetStore::local(&store).unwrap());
+        if standin {
+            measure(config, Arc::new(StandIn::default()), offsets, ranks).await
+        } else {
+            let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+            // A short timed flush: the last part of each file holds fewer than `flush_steps` rows and would wait
+            // the default 10 s for it, which is the live lag (F6), not the conversion.
+            let config_ingest = IngestConfig {
+                detect,
+                flush_interval: Duration::from_millis(100),
+                ..IngestConfig::default()
+            };
+            let ingest = Ingest::new(Storage::new(Arc::new(objects), "".into()), config_ingest);
+            let flusher = ingest.spawn_flusher();
+            let measured = measure(config, Arc::new(IngestSink::new(ingest.clone())), offsets, ranks).await;
+            ingest.stop([flusher]).await.unwrap();
+            measured
         }
-        let all = started.elapsed();
-        stop.send(()).unwrap();
-        let left = reader.await.unwrap().unwrap();
-        ingest.stop([flusher]).await.unwrap();
-        drop(left);
-        println!(
-            "first open: {ranks} ranks of {megabytes} MB ({steps_each} lines each, {:.0} MB in all), {cores} cores, {} workers: \
-             listed in {:?}, first part stored in {:?}, every rank stored in {:.2} s, {:.0} MB of lines a second",
-            total as f64 / 1e6, workers(cores, ranks), listed.unwrap(), first_part.unwrap(), all.as_secs_f64(),
-            total as f64 / 1e6 / all.as_secs_f64()
-        );
     });
+    let sink = if standin {
+        "the stand-in sink"
+    } else if detect {
+        "ingest with its detectors"
+    } else {
+        "ingest, detectors off"
+    };
+    println!(
+        "first open over {sink}: {ranks} ranks of {megabytes} MB ({steps_each} lines each, {:.0} MB in all), {cores} cores, \
+         {} workers: listed in {listed:?}, first offset stored in {first:?}, every rank stored in {:.2} s, {:.0} MB of \
+         lines a second",
+        total as f64 / 1e6,
+        workers(cores, ranks),
+        all.as_secs_f64(),
+        total as f64 / 1e6 / all.as_secs_f64()
+    );
+}
+
+/// Runs the reader over `sink` until every rank is stored; the times to the first listing, the first offset
+/// stored and every rank stored.
+async fn measure<S: FolderSink>(
+    config: FolderConfig,
+    sink: Arc<S>,
+    offsets: Arc<OffsetStore>,
+    ranks: usize,
+) -> (Duration, Duration, Duration) {
+    let progress = Progress::default();
+    let started = std::time::Instant::now();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let reader = tokio::spawn(run(config, sink, offsets, progress.clone(), async {
+        let _ = stopped.await;
+    }));
+    let (mut listed, mut first) = (None, None);
+    loop {
+        let snapshot = progress.snapshot();
+        if listed.is_none() && snapshot.listings > 0 {
+            listed = Some(started.elapsed());
+        }
+        if first.is_none() && snapshot.ranks.iter().any(|r| r.bytes_stored > 0) {
+            first = Some(started.elapsed());
+        }
+        let done =
+            |r: &tensorquill_server::folder::RankProgress| r.bytes_present > 0 && r.bytes_stored == r.bytes_present;
+        if snapshot.ranks.len() == ranks && snapshot.ranks.iter().all(done) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let all = started.elapsed();
+    stop.send(()).unwrap();
+    drop(reader.await.unwrap().unwrap());
+    (listed.unwrap(), first.unwrap(), all)
 }
