@@ -274,6 +274,8 @@ async fn serves(server: &Server, root: &Path, lock: &str) {
         "{lock} poisoned: the run has no status"
     );
     let _ = server.ingest.trend_computations(&run, 0).await;
+    // The read API's reader of what a rank holds and has not stored (lane FR-4).
+    let _ = server.ingest.held(&run, 0);
     // The watchdog's pass: the run's status is written, and the run, finished, is let go of.
     server.ingest.write_watchdog().await;
     assert!(
@@ -332,6 +334,8 @@ served_after_a_panic_under! {
     served_after_a_panic_under_settled: settled,
     served_after_a_panic_under_order_locks: order_locks,
     served_after_a_panic_under_streams: streams,
+    served_after_a_panic_under_held: held,
+    served_after_a_panic_under_let_go: let_go,
 }
 
 /// The same requests on a server where nothing was poisoned: the scenario itself passes.

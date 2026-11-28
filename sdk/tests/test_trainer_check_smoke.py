@@ -59,7 +59,8 @@ def test_the_default_run_is_unchanged(tmp_path):
     assert _checks(done.stdout) == DEFAULT_LINES
     assert done.stdout.rstrip().endswith("All checks passed")
     assert not (out / "smoke.json").exists()
-    assert sorted(p.name for p in out.iterdir()) == ["trainer", "trainer-check.run.json", "trainer.end.json", "trainer.jsonl"]
+    assert sorted(p.name for p in out.iterdir()) == ["trainer", "trainer-check.run.json", "trainer.beat.json", "trainer.end.json",
+                                                    "trainer.jsonl"]
 
 
 def test_the_smoke_leaves_the_plant_out_and_records_what_it_saw(tmp_path):
