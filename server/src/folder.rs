@@ -1,0 +1,369 @@
+//! The folder reader (`WAVE_AS_CONTRACT.md` sections 1, 3, 4, 6, 7 and 8; lane FR-2): `tensorquill-server
+//! --records <DIR>` reads a folder of the SDK's rank files itself and stores what today's sender would store
+//! for them, so a machine that only views needs no Python.
+//!
+//! - **The folder is read, never written** (section 1.1): nothing in it is opened for writing, created, renamed
+//!   or removed. The offsets, the parts and the status files are in the derived store (section 1.2).
+//! - **The listing** (section 1.1): the folder itself and not folders below it, read again every
+//!   [`FolderConfig::list_interval`] (1 s, F6), so a rank that starts later is taken up. `<run_id>.rank<N>.jsonl`
+//!   is a rank's records, followed by a [`follow::Follower`]. A second writer's `<run_id>.rank<N>.<pid>.jsonl`
+//!   is listed and never stored (section 7, Q12 a). A rank of 100,000 or more (`watchdog::MAX_RANKS`), or a
+//!   run ID ingest does not take as a folder's name, is listed with the reason and nothing of it is read.
+//! - **Following** (`follow`): by polling every [`FolderConfig::poll_interval`] (1 s, F6), from the offset saved
+//!   in the store (`offset`), moved only once the rows are stored (F4).
+//! - **The first open** (section 8, Q14 a with the owner's cap): each rank's file from its start, in file order;
+//!   ranks side by side, converting on at most [`workers`] threads at once: half the cores the process may use,
+//!   at least one, never more than there are ranks. Progress is kept per rank as bytes read, stored and present
+//!   ([`Progress`]), for the read API to show while the rest converts. Nothing about the folder's size is read
+//!   before the first listing, so the reader is taken up at once whatever the folder holds (F1).
+//! - **Liveness** (sections 5.3 and 5.4): on a records folder whose filesystem is read as network, or whose type
+//!   cannot be read, no rank's beat is judged (D6, Q10 a): each rank is said `not_checked` with the reason. On a
+//!   local one a rank with no beat file is said so too, and a beat file's changes are handed on as heartbeats.
+//!
+//! [`run`] runs the reader until a stop and gives back the streams still open; `main.rs` keeps them until
+//! ingest has stopped, so that a stop of the server is never read as the ranks' clean end.
+
+pub mod beside;
+pub mod follow;
+pub mod names;
+pub mod offset;
+pub mod sha256;
+pub mod sink;
+pub mod store;
+pub mod to_ingest;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::{watch, Semaphore};
+
+use crate::catalog::place::{filesystem_kind, FsKind};
+use follow::{Follower, ReadConfig};
+use names::{plain_run_id, records_name, RecordsName};
+use offset::Offsets;
+use sink::{FolderSink, RankKey};
+
+/// How often the folder's listing is read again (F6: every 1 s).
+pub const DEFAULT_LIST_INTERVAL: Duration = Duration::from_secs(1);
+/// How often a file read to its end is looked at again (F6: every 1 s).
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// The most lines a batch holds: ingest's default part size, so a batch of a backlog is stored at once.
+pub const DEFAULT_BATCH_LINES: usize = crate::ingest::DEFAULT_FLUSH_STEPS;
+/// The most bytes of lines a batch holds, but for one line longer than it (FR-1: at most 256 MiB).
+pub const DEFAULT_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// The most bytes a rank reads ahead of what is acknowledged: half of ingest's default buffer cap
+/// (`ingest::DEFAULT_QUOTA_BYTES`, 128 MiB) over every rank, so the reader alone does not fill it.
+pub const DEFAULT_MAX_UNACKED_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The folder reader's settings, with the page's defaults; `main.rs` sets `records` from `--records`.
+#[derive(Clone, Debug)]
+pub struct FolderConfig {
+    /// The records folder.
+    pub records: PathBuf,
+    pub list_interval: Duration,
+    pub poll_interval: Duration,
+    pub batch_lines: usize,
+    pub batch_bytes: usize,
+    pub max_unacked_bytes: u64,
+    /// The cores the process may use; none to read them (`std::thread::available_parallelism`).
+    pub cores: Option<usize>,
+    /// The records folder's filesystem as read; none to read it (`catalog::place::filesystem_kind`).
+    pub filesystem: Option<FsKind>,
+}
+
+impl FolderConfig {
+    pub fn new(records: impl Into<PathBuf>) -> Self {
+        Self {
+            records: records.into(),
+            list_interval: DEFAULT_LIST_INTERVAL,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            batch_lines: DEFAULT_BATCH_LINES,
+            batch_bytes: DEFAULT_BATCH_BYTES,
+            max_unacked_bytes: DEFAULT_MAX_UNACKED_BYTES,
+            cores: None,
+            filesystem: None,
+        }
+    }
+
+    fn read_config(&self) -> ReadConfig {
+        ReadConfig {
+            batch_lines: self.batch_lines.max(1),
+            batch_bytes: self.batch_bytes.clamp(1, 256 * 1024 * 1024),
+            max_unacked_bytes: self.max_unacked_bytes.max(1),
+            poll: self.poll_interval,
+        }
+    }
+}
+
+/// How many ranks are converted side by side (section 8, Q14 a with the owner's cap): half the cores the
+/// process may use, rounded down, at least one, and never more than there are ranks
+/// (`first_open_cores_are_at_most_half`).
+pub fn workers(cores: usize, ranks: usize) -> usize {
+    (cores / 2).max(1).min(ranks.max(1))
+}
+
+/// The cores this process may use: `std::thread::available_parallelism`, which on Linux reads the process's
+/// CPU affinity and its cgroup's CPU quota, and 1 when it cannot say.
+pub fn cores_available() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get())
+}
+
+/// One rank's progress, as the read API shows it while the rest converts (D9).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct RankProgress {
+    pub run_id: String,
+    pub rank: i32,
+    pub file: String,
+    /// The file is there at the last look.
+    pub present: bool,
+    pub bytes_present: u64,
+    pub bytes_read: u64,
+    pub bytes_stored: u64,
+    pub lines_skipped: u64,
+    pub lines_left_out: u64,
+    /// Every complete line has been read at least once.
+    pub caught_up: bool,
+    /// The end the folder says, sent as the stream's end.
+    pub ended: Option<serde_json::Value>,
+    /// Why the rank's liveness is not judged, when it is not.
+    pub liveness: Option<String>,
+}
+
+/// A file of the folder listed and not read, with why.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Listed {
+    pub file: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Default)]
+struct ProgressInner {
+    listings: u64,
+    ranks: BTreeMap<RankKey, RankProgress>,
+    listed: BTreeMap<String, Listed>,
+}
+
+/// What the reader has done, shared with whoever shows it.
+#[derive(Clone, Debug, Default)]
+pub struct Progress(Arc<Mutex<ProgressInner>>);
+
+/// [`Progress`] at one moment.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ProgressSnapshot {
+    /// How many listings of the folder were read: 0 before the first.
+    pub listings: u64,
+    pub ranks: Vec<RankProgress>,
+    pub listed: Vec<Listed>,
+}
+
+impl Progress {
+    fn inner(&self) -> std::sync::MutexGuard<'_, ProgressInner> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        let inner = self.inner();
+        ProgressSnapshot {
+            listings: inner.listings,
+            ranks: inner.ranks.values().cloned().collect(),
+            listed: inner.listed.values().cloned().collect(),
+        }
+    }
+
+    fn rank(&self, key: &RankKey, file: &str, change: impl FnOnce(&mut RankProgress)) {
+        let mut inner = self.inner();
+        let rank = inner.ranks.entry(key.clone()).or_insert_with(|| RankProgress {
+            run_id: key.run_id.clone(),
+            rank: key.rank,
+            file: file.to_string(),
+            ..RankProgress::default()
+        });
+        change(rank);
+    }
+
+    fn listed(&self, file: &str, reason: String) {
+        self.inner().listed.insert(
+            file.to_string(),
+            Listed {
+                file: file.to_string(),
+                reason,
+            },
+        );
+    }
+
+    fn listing_done(&self) {
+        self.inner().listings += 1;
+    }
+}
+
+/// What one listing found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// The first writer's records file of each rank to read.
+    pub ranks: BTreeMap<RankKey, RecordsName>,
+    /// A second writer's files of each rank, by name (section 7).
+    pub writers: BTreeMap<RankKey, Vec<String>>,
+    /// Files listed and not read, with why.
+    pub listed: Vec<Listed>,
+}
+
+/// Lists the records folder (see the module): its own entries, not folders below it. Files only; an entry
+/// that is not a file is passed over.
+pub fn list(folder: &Path) -> std::io::Result<Listing> {
+    let mut listing = Listing::default();
+    for entry in std::fs::read_dir(folder)? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(records) = records_name(name) else { continue };
+        if !entry.path().is_file() {
+            continue;
+        }
+        let max = crate::watchdog::MAX_RANKS as u128;
+        if records.rank >= max {
+            listing.listed.push(Listed {
+                file: name.to_string(),
+                reason: format!(
+                    "rank {} is over this server's limit of {max} ranks a run; nothing of it is stored",
+                    records.rank
+                ),
+            });
+            continue;
+        }
+        if !plain_run_id(&records.run_id) {
+            listing.listed.push(Listed {
+                file: name.to_string(),
+                reason:
+                    "its run ID holds a character other than letters, digits, '-', '_' and '.'; nothing of it is stored"
+                        .to_string(),
+            });
+            continue;
+        }
+        let key = RankKey {
+            run_id: records.run_id.clone(),
+            rank: records.rank as i32,
+        };
+        if records.pid.is_some() {
+            listing.listed.push(Listed {
+                file: name.to_string(),
+                reason: format!("a second writer of {key}: listed, not stored"),
+            });
+            listing.writers.entry(key).or_default().push(name.to_string());
+        } else {
+            listing.ranks.insert(key, records);
+        }
+    }
+    for files in listing.writers.values_mut() {
+        files.sort();
+    }
+    listing.listed.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(listing)
+}
+
+/// Why no rank of a folder on this filesystem has its liveness judged, when none does (D6, Q10 a).
+pub fn folder_not_checked(kind: FsKind) -> Option<String> {
+    match kind {
+        FsKind::Local => None,
+        FsKind::Network => Some(
+            "the records folder is on a network filesystem, where how late a file's growth is seen is not measured"
+                .to_string(),
+        ),
+        FsKind::Unknown => Some("the records folder's filesystem type cannot be read".to_string()),
+    }
+}
+
+/// What the reader gives back at its stop: the streams still open, to be dropped once ingest has stopped.
+pub struct Stopped<S: FolderSink> {
+    pub streams: Vec<S::Stream>,
+}
+
+/// Runs the folder reader until `stop` resolves: lists the folder, follows each rank's file, hands rows, ends
+/// and beats to `sink`, and keeps offsets in `offsets`. Returns once every rank's task has stopped. An error
+/// only when the folder cannot be listed at the first try.
+pub async fn run<S: FolderSink, O: Offsets>(
+    config: FolderConfig,
+    sink: Arc<S>,
+    offsets: Arc<O>,
+    progress: Progress,
+    stop: impl Future<Output = ()>,
+) -> Result<Stopped<S>, String> {
+    let folder = config.records.clone();
+    let first = list(&folder).map_err(|error| format!("--records {}: {error}", folder.display()))?;
+    let kind = config.filesystem.unwrap_or_else(|| filesystem_kind(&folder).0);
+    let not_checked = folder_not_checked(kind);
+    let permits = Arc::new(Semaphore::new(workers(
+        config.cores.unwrap_or_else(cores_available),
+        usize::MAX,
+    )));
+    let (stopping, stopped) = watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut followed: BTreeSet<RankKey> = BTreeSet::new();
+    let mut writers: BTreeMap<RankKey, Vec<String>> = BTreeMap::new();
+    let mut said_listing = false;
+    let mut take = |listing: Listing, tasks: &mut tokio::task::JoinSet<Option<S::Stream>>| {
+        for listed in &listing.listed {
+            progress.listed(&listed.file, listed.reason.clone());
+        }
+        for (key, name) in listing.ranks {
+            if followed.insert(key.clone()) {
+                let follower = Follower::new(
+                    key,
+                    name,
+                    folder.clone(),
+                    sink.clone(),
+                    offsets.clone(),
+                    permits.clone(),
+                    config.read_config(),
+                    progress.clone(),
+                    not_checked.clone(),
+                );
+                tasks.spawn(follower.run(stopped.clone()));
+            }
+        }
+        for (key, files) in &listing.writers {
+            if writers.get(key) != Some(files) {
+                sink.writers(key, files);
+            }
+        }
+        for key in writers.keys() {
+            if !listing.writers.contains_key(key) {
+                sink.writers(key, &[]);
+            }
+        }
+        writers = listing.writers;
+        progress.listing_done();
+    };
+    take(first, &mut tasks);
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tokio::time::sleep(config.list_interval) => {}
+        }
+        match list(&folder) {
+            Ok(listing) => {
+                said_listing = false;
+                take(listing, &mut tasks);
+            }
+            Err(error) if !said_listing => {
+                said_listing = true;
+                eprintln!(
+                    "tensorquill-server: --records {}: cannot be listed ({error}); tried again",
+                    folder.display()
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = stopping.send(true);
+    let mut streams = Vec::new();
+    while let Some(done) = tasks.join_next().await {
+        if let Ok(Some(stream)) = done {
+            streams.push(stream);
+        }
+    }
+    Ok(Stopped { streams })
+}
