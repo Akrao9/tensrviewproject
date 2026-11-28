@@ -961,6 +961,22 @@ async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500(
         "runs/broken/rank=0/attempt=1/part-00000000-00000001.parquet",
         "not parquet",
     );
+    // Bad only under a key a summary passes over, and a report of the wrong shape.
+    std::fs::create_dir_all(store_dir.join("runs/skipped/rank=0")).unwrap();
+    std::fs::write(
+        store_dir.join("runs/skipped/watchdog.json"),
+        b"{\"written_at_ms\": 7, \"summary\": \"active\", \"other\": \"\xff\", \"ranks\": []}".as_slice(),
+    )
+    .unwrap();
+    write(
+        "runs/skipped/rank=0/incidents.json",
+        r#"{"attempt": 1, "last_step": 1, "far": 1e999, "incidents": []}"#,
+    );
+    write(
+        "runs/shape/watchdog.json",
+        r#"{"written_at_ms": 8, "summary": "active", "ranks": [{"rank": 0}]}"#,
+    );
+    write("runs/shape/rank=0/incidents.json", "[]");
     // A part and a run folder that are links to run-a's.
     let source = std::fs::read_dir(store_dir.join("runs/run-a/rank=0/attempt=1"))
         .unwrap()
@@ -993,7 +1009,7 @@ async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500(
             .await;
     let plain = listen(Api::new(config(), local.clone(), "".into())).await;
     let mut paths = vec!["/v1/runs".to_string()];
-    for run in ["broken", "linkpart", "linked"] {
+    for run in ["broken", "linkpart", "linked", "skipped", "shape"] {
         for rest in [
             "",
             "/status",

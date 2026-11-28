@@ -5,16 +5,17 @@
 //! workers, and a blocking pool for the store's files, the catalog's reads and the decoding of parts),
 //! never on the workers that serve Flight: a read, however wide, takes no time from a stream.
 //!
-//! **Bounded connections.** At most `max_connections` are open; one past them is answered `503 busy` at
-//! once and closed. A connection that sends nothing for `idle_timeout` while no request is in progress
-//! (a fresh one, or one kept alive between requests) is closed; one that started a request and has not
-//! finished its head within `header_read_timeout` is closed; one whose client takes no byte of a body for
-//! `write_timeout` is closed, and one that takes no byte for `reclaim_after` while it holds a share of the
-//! bodies' budget that another request waits for is closed then (its answer cut). The phases come from
-//! what the service sees (a request is in progress from its handler's call until its body has been
-//! taken whole and the connection then flushed), never from timers on the bytes; each connection's own timer task closes it at its
-//! deadline by shutting its socket, whoever is polling it, since axum 0.8.9's `serve` sets none of hyper's
-//! timers and hyper is not a dependency of this crate.
+//! **Bounded connections.** At most `max_connections` are open; one past them is answered at once and
+//! closed: `/healthz` as health is answered (section 6.3), any other request `503 busy`. A connection that
+//! sends nothing for `idle_timeout` while no request is in progress (a fresh one, or one kept alive
+//! between requests) is closed; one that started a request and has not finished its head within
+//! `header_read_timeout` is closed; one whose client takes nothing of a body for `write_timeout` is closed
+//! abortively, and one that has taken nothing for `reclaim_after` while it holds a share of the budget may
+//! be cut by a waiter (the module's "Fairness"). The phases come from what the service sees (a request is
+//! in progress from its handler's call until its body has been taken whole and the connection then
+//! flushed), never from timers on the bytes; each connection's own timer task closes it at its deadline
+//! by shutting its socket, whoever is polling it, since axum 0.8.9's `serve` sets none of hyper's timers
+//! and hyper is not a dependency of this crate.
 //!
 //! **Pipelined requests and a half-close.** Every request of this API is a `GET` with no body, so its head
 //! ends at its blank line. The connection counts the heads it has read and the requests its handler has
@@ -52,9 +53,15 @@
 //! read and write buffers of a connection (its default `max_buf_size`, 417,792 bytes), and `overdraft`
 //! what estimates fell short by, at most `max_reads` reads' shortfall at once: a part's width beyond its
 //! footers' (dictionary-encoded strings), and a series read with every point held (rows out of step order,
-//! capped at `body_budget` a read). With the defaults and no overdraft: 64 + 4 × 2.5 + 128 × 1.8 = 304 MiB.
+//! capped at `body_budget` a read). A read whose estimate is more than the whole budget (a row wider than
+//! the budget) takes the whole budget, so it runs alone, and overdraws the rest of its estimate at once:
+//! three clients asking in turn for a page of one 100 MB row held 339 MB at most (release build, this Mac,
+//! Nov 28, 2026, measured with `MallocLargeCache=0`). With the defaults and no overdraft:
+//! 64 + 4 × 2.5 + 128 × 1.8 = 304 MiB.
 //! Bodies are written in pieces of 1 MiB (`read::Pieces`), never as one large allocation: this Mac's
-//! allocator keeps a freed large block in a cache it does not give back.
+//! allocator keeps a freed large block in a cache that `malloc_zone_pressure_relief` does not empty
+//! (it gave back 0 bytes, Nov 28, 2026), and a body of one block left the process larger by a body after
+//! each read of a report (18 MB a read of a 19 MB report, flat with `MallocLargeCache=0`).
 //!
 //! **Fairness, for one user on loopback.** The read API promises that no client keeps the others from
 //! reading for long by not reading. A client is seen to read when its socket accepts a write or its send
@@ -124,12 +131,9 @@ pub const FRAME_HEADERS: [(&str, &str); 2] = [
 /// The pieces a body is handed to the connection in.
 const BODY_CHUNK: usize = 64 * 1024;
 
-/// A body at most this long never waits for the bodies' budget: listings, statuses, reports, errors.
+/// A body at most this long holds no share of the bodies' budget once built (the formula's
+/// `max_connections × SMALL_BODY`): listings, statuses, small reports, errors.
 pub const SMALL_BODY: usize = 1024 * 1024;
-
-/// What a page of rows reserves beyond [`PAGE_BYTES`] for the rest of its body: its brackets, its token
-/// (which names the attempts it has seen) and `stored_through` and `held`.
-pub const PAGE_WRAPPER: usize = 64 * 1024;
 
 /// hyper's read and write buffers of one connection at most: its default `max_buf_size` (hyper 1.12,
 /// `DEFAULT_MAX_BUFFER_SIZE`, 417,792 bytes) each.
@@ -156,18 +160,21 @@ pub struct HttpConfig {
     /// built and its share of the budget taken (not written). A request past them waits for one, at most
     /// `busy_after`, and is then `503 busy`. 4.
     pub max_reads: usize,
-    /// The bytes of large bodies (above [`SMALL_BODY`]) being built or written at once: a page of rows
-    /// reserves its upper bound before it reads, any other large body takes its size once built; each
-    /// waits at most `busy_after`, and is then `503 busy`. 64 MiB: three pages being built or written.
+    /// The bytes the reads hold at once (the module's "Bounded memory"): each read but a summary takes
+    /// its estimate before it decodes, and a body above [`SMALL_BODY`] its size until the connection has
+    /// taken it. 64 MiB.
     pub body_budget: usize,
-    /// A connection that holds a share of the budget and has taken no byte of its body for this long is
-    /// closed, its answer cut, once another request waits for the budget. 5 s.
+    /// A connection that holds a share of the budget and whose client has taken nothing of its body for
+    /// this long may be cut, one at a time, by a request that waits for the budget and cannot be served
+    /// (the module's "Fairness"). 5 s.
     pub reclaim_after: Duration,
-    /// 2 s (section 2.5).
+    /// How long a request waits for a read permit or a share of the budget before it is `503 busy`
+    /// (section 2.5's 2 s); a wait for a share goes on while shares come back, at most four times this.
     pub busy_after: Duration,
     /// `/healthz` waits at most this long for the store (`--store-retry-seconds`, 30 s by default).
     pub store_retry: Duration,
-    /// Open HTTP connections at most; one past them is answered `503 busy` and closed. 128.
+    /// Open HTTP connections at most; one past them is answered and closed: `/healthz` as health is
+    /// answered, any other request `503 busy`. 128.
     pub max_connections: usize,
     /// A connection that has started a request must finish its head within this long. 10 s.
     pub header_read_timeout: Duration,
@@ -412,6 +419,8 @@ impl Api {
         let mut permit = self.permit(until).await?;
         holding.took(false, true);
         let (need, mut prepared) = estimate().await?;
+        // An estimate past the whole budget takes the whole budget (so the read runs alone) and
+        // overdraws the rest at once: the shortfall is known, and no share is given until it is paid.
         let mut grant = match self.budget.try_take(need) {
             Some(grant) => grant,
             None => {
@@ -434,6 +443,9 @@ impl Api {
                 grant
             }
         };
+        if need > grant.bytes() {
+            grant.overdraw(need - grant.bytes());
+        }
         let mut answer = build(prepared, &mut grant).await?;
         let size = answer.body.len();
         if size > SMALL_BODY {
@@ -463,7 +475,7 @@ struct Budget {
     reclaim_after: Duration,
     state: std::sync::Mutex<BudgetState>,
     released: tokio::sync::Notify,
-    /// Bytes given back in all, for the allocator's relief (`relieve_the_allocator`).
+    /// Bytes given back in all: a waiter waits on while they grow (`Budget::take`).
     given_back: std::sync::atomic::AtomicU64,
 }
 
@@ -559,7 +571,7 @@ impl Budget {
                 until = until.max((now + waited).min(hard));
             }
             if now >= until {
-                return Err(ReadError::busy(waited));
+                return Err(ReadError::busy(now.saturating_duration_since(began).max(waited)));
             }
             let wake = until.min(now + Duration::from_millis(250));
             tokio::select! {
@@ -731,7 +743,6 @@ pub async fn serve(
         },
         api: Arc::clone(&api),
     };
-    tokio::spawn(relieve_the_allocator(Arc::clone(&api.budget)));
     let app = Router::new().fallback(handle).with_state(api);
     axum::serve(limited, app.into_make_service_with_connect_info::<Connection>())
         .with_graceful_shutdown(shutdown)
@@ -916,48 +927,6 @@ impl axum::serve::Listener for Limited {
         self.listener.local_addr()
     }
 }
-
-/// The allocator's cache of freed large blocks (macOS keeps them, and glibc's heap its top) is given back
-/// to the system at most twice a second after a share of the budget was released: without it,
-/// reports read one after another left the process 81 MB larger each (measured Nov 28, 2026, a 42 MB
-/// report, release build, this Mac; flat with `MallocLargeCache=0`).
-async fn relieve_the_allocator(budget: Arc<Budget>) {
-    let mut seen = budget.released_bytes();
-    loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let now = budget.released_bytes();
-        if now.saturating_sub(seen) >= SMALL_BODY as u64 {
-            seen = now;
-            let _ = tokio::task::spawn_blocking(give_back_freed_memory).await;
-        }
-        if Arc::strong_count(&budget) == 1 {
-            return;
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn give_back_freed_memory() {
-    extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-    }
-    // SAFETY: a null zone asks every zone, and a goal of 0 as much as can be given; the call takes no
-    // pointer of this process's.
-    unsafe {
-        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-    }
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn give_back_freed_memory() {
-    // SAFETY: malloc_trim takes no pointer.
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "ios", all(target_os = "linux", target_env = "gnu"))))]
-fn give_back_freed_memory() {}
 
 /// What a connection's stream, its timer and the service share. The phases come from what the service
 /// sees, never from the bytes: a request is in progress from when the handler is called until its answer's
@@ -1865,7 +1834,7 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
                     || async move {
                         checked().await?;
                         let prepared = reader.series_estimate(run_id, rank, series).await?;
-                        Ok((prepared.cost().min(api.budget.cap), prepared))
+                        Ok((prepared.cost(), prepared))
                     },
                     |prepared, _| async move {
                         Ok(Answer::json(
@@ -1883,7 +1852,7 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
                     || async move {
                         checked().await?;
                         let prepared = reader.rows_estimate(run_id, rank, rows).await?;
-                        Ok((prepared.cost().min(api.budget.cap), prepared))
+                        Ok((prepared.cost(), prepared))
                     },
                     |prepared, _| async move {
                         Ok(Answer::json(

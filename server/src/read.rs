@@ -551,7 +551,7 @@ const ROW_IDENTITY_BYTES: usize = 96;
 pub const SMALL_PART: u64 = FOOTER_PREFETCH_BYTES as u64;
 
 /// What a series' first pass keeps of small parts' points for its second.
-pub const KEEP_BYTES: usize = 8 * 1024 * 1024;
+pub const KEEP_BYTES: usize = 16 * 1024 * 1024;
 
 /// A point held in memory (its step, its value and their place in a vector), taken as this many bytes.
 pub const POINT_BYTES: usize = 64;
@@ -666,7 +666,7 @@ impl<'de> Visitor<'de> for Digest {
         let mut members: Vec<(String, Json)> = Vec::new();
         while let Some(key) = map.next_key::<String>()? {
             if !self.0.contains(&key.as_str()) {
-                map.next_value::<serde::de::IgnoredAny>()?;
+                map.next_value_seed(Skip)?;
                 continue;
             }
             let value = if key == "incidents" {
@@ -683,7 +683,7 @@ impl<'de> Visitor<'de> for Digest {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        while seq.next_element_seed(Skip)?.is_some() {}
         Ok(Json::Null)
     }
 
@@ -704,6 +704,60 @@ impl<'de> Visitor<'de> for Digest {
     }
     fn visit_unit<E>(self) -> Result<Json, E> {
         Ok(Json::Null)
+    }
+}
+
+/// A value read and dropped, checked as `Json` reads it (a string's UTF-8, a number's range), holding
+/// nothing: a digest takes for unreadable exactly what a whole read does, as the catalog reads it.
+struct Skip;
+
+impl<'de> DeserializeSeed<'de> for Skip {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Skip {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(Skip)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key::<String>()?.is_some() {
+            map.next_value_seed(Skip)?;
+        }
+        Ok(())
     }
 }
 
@@ -1517,13 +1571,12 @@ fn ranks_json(run_id: &str, page: &RanksPage) -> Json {
 /// `last_step` below the highest stored step of its attempt's parts (the catalog's `stored_last_step`).
 /// Then `behind: true` is written, at the place of a stored `behind` or last; a report that is not behind
 /// is the document as stored. Written by `transcode` from the catalog's text, with no tree of it.
-pub fn report_text(report: &StoredReport) -> Result<Pieces, ReadError> {
+pub fn report_text(report: &StoredReport, location: &Path) -> Result<Pieces, ReadError> {
     let behind = report
         .stored_last_step
         .is_some_and(|stored| report.last_step.is_none_or(|last| last < stored));
     let decide = move |_: Option<i64>, _: Option<i64>| behind;
-    transcode(report.document_json.as_bytes(), Some(&decide))
-        .map_err(|error| ReadError::internal(format!("the catalog's report is not a JSON object: {error}")))
+    transcode(report.document_json.as_bytes(), Some(&decide)).map_err(|error| ReadError::unreadable(location, error))
 }
 
 /// `GET .../incidents`: each rank's incidents, one a kind (the first of the report's entries for it), by
@@ -2019,13 +2072,18 @@ impl StoreReader {
             .map(|rank| async move {
                 let dir = self.rank_dir(run_id, rank);
                 let objects = self.list_all(&dir).await?;
-                let kept = objects.iter().any(|object| {
-                    let depth = object.location.prefix_match(&dir).map_or(0, |below| below.count());
+                let files = objects.iter().any(|object| {
                     let name = object.location.filename().unwrap_or_default();
-                    (depth == 1 && name == "incidents.json")
-                        || (name.starts_with("part-") && name_steps(&object.location).is_some())
+                    (name.starts_with("part-") && name_steps(&object.location).is_some())
                         || (name.starts_with(SCALARS_PREFIX) && name_seqs(&object.location).is_some())
                 });
+                let report = objects.iter().any(|object| {
+                    let depth = object.location.prefix_match(&dir).map_or(0, |below| below.count());
+                    depth == 1 && object.location.filename() == Some("incidents.json")
+                });
+                // A report counts the rank only when it reads, as the catalog keeps only a report it
+                // could read.
+                let kept = files || (report && self.rank_report(run_id, rank).await?.is_some());
                 Ok::<_, ReadError>((rank, kept))
             })
             .buffered(FAN_OUT)
@@ -3083,10 +3141,16 @@ impl StoreReader {
             .map(|part| part.size * 8)
             .sum::<u64>()
             .min(KEEP_BYTES as u64);
+        // A small scalars object is read whole and its points held (about eight times its size); a
+        // larger one is read by its row groups, the largest of them held at once.
         let mut scalars = 0u64;
         if matches!(query.kind, Kind::Scalar(_)) {
             for object in &view.scalars {
-                scalars += self.largest_row_group(object).await?.unwrap_or(object.size);
+                scalars += if object.size <= SMALL_PART {
+                    object.size * 8
+                } else {
+                    self.largest_row_group(object).await?.unwrap_or(object.size)
+                };
             }
         }
         let cost = (at_once + small + scalars) as usize + query.points * POINT_BYTES + RESERVE_FLOOR_BYTES;
@@ -3192,6 +3256,11 @@ impl StoreReader {
         let mut scalars: Vec<RankObject> = if scalar { view.scalars.clone() } else { Vec::new() };
         scalars.sort_by_key(|object| (plan.position(object.attempt), object.first));
         let mut cache = PartCache::default();
+        let small = if scalar {
+            SmallScalars::read(self, handle, &plan, &scalars)?
+        } else {
+            SmallScalars::default()
+        };
         // Objects found out of step order are read whole and sorted from then on.
         let mut sorted_whole: BTreeSet<usize> = BTreeSet::new();
         let n = loop {
@@ -3201,6 +3270,7 @@ impl StoreReader {
                     handle,
                     &plan,
                     &scalars,
+                    &small,
                     &sorted_whole,
                     cap,
                 )?));
@@ -3234,7 +3304,15 @@ impl StoreReader {
                 let mut kept = Bucketer::with_feed(
                     n,
                     query.points,
-                    Box::new(ScalarMerge::open(self, handle, &plan, &scalars, &sorted_whole, cap)?),
+                    Box::new(ScalarMerge::open(
+                        self,
+                        handle,
+                        &plan,
+                        &scalars,
+                        &small,
+                        &sorted_whole,
+                        cap,
+                    )?),
                 );
                 self.training_pass(
                     handle,
@@ -4117,6 +4195,61 @@ enum ObjectPoints {
         attempt: i64,
     },
     Sorted(std::collections::VecDeque<ScalarPoint>),
+    /// A small object's points, read once for both passes, sorted.
+    Kept(Arc<Vec<ScalarPoint>>, usize),
+}
+
+/// The points of a rank's small `scalars-*` objects (at most `SMALL_PART` bytes each, the shape the
+/// writer gives a flush's few values), each read whole once, decoded several at once on threads of
+/// their own and sorted, for both passes of a series.
+#[derive(Default)]
+struct SmallScalars(HashMap<usize, Arc<Vec<ScalarPoint>>>);
+
+impl SmallScalars {
+    fn read(
+        reader: &StoreReader,
+        handle: &tokio::runtime::Handle,
+        plan: &SeriesPlan,
+        objects: &[RankObject],
+    ) -> Result<Self, ReadError> {
+        let mut kept = HashMap::new();
+        let mut reads = futures::stream::iter(
+            objects
+                .iter()
+                .enumerate()
+                .filter(|(_, object)| object.size <= SMALL_PART),
+        )
+        .map(|(at, object)| async move {
+            let bytes = reader.object_bytes(object).await?;
+            let decoder = plan.decoder();
+            let attempt = object.attempt;
+            let points = blocking(move || {
+                let mut points = Vec::new();
+                decoder
+                    .points(bytes, attempt, true, |step, seq, value| {
+                        points.push(ScalarPoint {
+                            key: decoder.key(attempt, step),
+                            attempt,
+                            seq: seq.unwrap_or(i64::MIN),
+                            value,
+                        })
+                    })
+                    .map(|_| {
+                        points.sort_by_key(|point| (point.key, point.seq));
+                        points
+                    })
+            })
+            .await?
+            .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
+            Ok::<_, ReadError>((at, points))
+        })
+        .buffered(PARTS_AT_ONCE);
+        while let Some(read) = handle.block_on(reads.next()) {
+            let (at, points) = read?;
+            kept.insert(at, Arc::new(points));
+        }
+        Ok(Self(kept))
+    }
 }
 
 /// The scalar-only points of every `scalars-*` object of a rank merged in key order, all objects read at
@@ -4140,11 +4273,16 @@ impl<'a> ScalarMerge<'a> {
         handle: &'a tokio::runtime::Handle,
         plan: &'a SeriesPlan,
         objects: &[RankObject],
+        small: &SmallScalars,
         sorted_whole: &BTreeSet<usize>,
         cap: usize,
     ) -> Result<Self, ReadError> {
         let mut opened = Vec::with_capacity(objects.len());
         for (at, object) in objects.iter().enumerate() {
+            if let Some(points) = small.0.get(&at) {
+                opened.push(ObjectPoints::Kept(Arc::clone(points), 0));
+                continue;
+            }
             if sorted_whole.contains(&at) {
                 let bytes = handle.block_on(reader.object_bytes(object))?;
                 let mut points = Vec::new();
@@ -4218,6 +4356,16 @@ impl<'a> ScalarMerge<'a> {
         let (handle, plan) = (self.handle, self.plan);
         let next = match &mut self.objects[at] {
             ObjectPoints::Sorted(points) => points.pop_front(),
+            ObjectPoints::Kept(points, next) => {
+                let point = points.get(*next).map(|point| ScalarPoint {
+                    key: point.key,
+                    attempt: point.attempt,
+                    seq: point.seq,
+                    value: point.value.clone(),
+                });
+                *next += 1;
+                point
+            }
             ObjectPoints::Streamed { stream, batch, attempt } => loop {
                 if let Some(point) = batch.pop_front() {
                     break Some(point);
@@ -4478,7 +4626,11 @@ impl Index for CatalogIndex {
         async move {
             let written = self
                 .of_run(run_id, move |reader, run_id| {
-                    Ok(reader.report(run_id, rank)?.as_ref().map(report_text))
+                    let location = Path::from(format!("runs/{run_id}/rank={rank}/incidents.json"));
+                    Ok(reader
+                        .report(run_id, rank)?
+                        .as_ref()
+                        .map(|report| report_text(report, &location)))
                 })
                 .await?;
             written.transpose()
