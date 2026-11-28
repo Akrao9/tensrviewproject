@@ -851,3 +851,100 @@ async fn a_run_of_one_report_and_a_rank_of_only_attempts_read_the_same_on_both_p
     assert_eq!(page["runs"][0]["ranks"], 1, "{page}");
     catalog.stop().await;
 }
+
+/// Round five, item 3: on an odd store the catalog and the store path still give the same bytes: a run
+/// folder whose name ingest refuses is not a run; a document naming a key twice is read with the last one
+/// standing (as Python's `json` reads it); a file directly under `runs/` is not a run (404, not 503).
+#[tokio::test(flavor = "multi_thread")]
+async fn odd_stores_give_the_same_bytes_on_both_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    let storage = Storage::new(local.clone(), "".into());
+    two_runs(&store_dir, &storage).await;
+    let write = |relative: &str, text: &str| {
+        let path = store_dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "runs/has space/watchdog.json",
+        r#"{"written_at_ms": 9000, "summary": "active", "ranks": []}"#,
+    );
+    write(
+        "runs/twice/watchdog.json",
+        r#"{"written_at_ms": 8000, "summary": "active", "summary": "finished", "ranks": []}"#,
+    );
+    write("runs/stray", "a file, not a run");
+    let settings = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
+        ..CatalogConfig::default()
+    };
+    let (_events, inbox) = catalog::channel(settings.queue);
+    let CatalogStart::On(catalog) = Catalog::start(&settings, inbox, storage.clone(), "0123abcd", Some(&store_dir))
+        .await
+        .unwrap()
+    else {
+        panic!("the catalog is off")
+    };
+    level(&catalog).await;
+    let indexed =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
+            .await;
+    let plain = listen(Api::new(config(), local.clone(), "".into())).await;
+    for path in [
+        "/v1/runs",
+        "/v1/runs?state=finished",
+        "/v1/runs?state=active",
+        "/v1/runs/twice",
+        "/v1/runs/has%20space",
+        "/v1/runs/stray",
+        "/v1/runs/stray/ranks",
+        "/v1/runs/stray/incidents",
+        "/v1/runs/stray/status",
+    ] {
+        let (from_catalog, from_store) = (raw_status_body(indexed, path).await, raw_status_body(plain, path).await);
+        assert_eq!(from_catalog, from_store, "{path}");
+    }
+    let (_, page) = get(plain, "/v1/runs").await;
+    let ids: Vec<Value> = page["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["run_id"].clone())
+        .collect();
+    assert_eq!(ids, [json!("twice"), json!("run-a"), json!("run-b")], "{page}");
+    assert_eq!(
+        page["runs"][0]["state"], "finished",
+        "the last of a key named twice stands"
+    );
+    for path in [
+        "/v1/runs/stray",
+        "/v1/runs/stray/ranks",
+        "/v1/runs/stray/incidents",
+        "/v1/runs/has%20space",
+    ] {
+        let (status, body) = get(plain, path).await;
+        assert_eq!(
+            (status, body["error"]["code"].clone()),
+            (404, json!("run_not_found")),
+            "{path}: {body}"
+        );
+    }
+    catalog.stop().await;
+}
+
+/// A status and a body as text, whatever the status.
+async fn raw_status_body(address: SocketAddr, path: &str) -> (u16, String) {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let text = String::from_utf8(answer).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_string())
+}

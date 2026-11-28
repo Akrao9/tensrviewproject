@@ -8,14 +8,54 @@
 //! **Bounded connections.** At most `max_connections` are open; one past them is answered `503 busy` at
 //! once and closed. A connection that sends nothing for `idle_timeout` while no request is in progress
 //! (a fresh one, or one kept alive between requests) is closed; one that started a request and has not
-//! finished its head within `header_read_timeout` is closed; one whose client stops taking a body for
-//! `write_timeout` is closed. These are kept by the connection's own reader and writer (`TimedIo`), since
-//! axum 0.8.9's `serve` sets none of hyper's timers and hyper is not a dependency of this crate. A request
-//! head ends at its blank line, which every request of this API (`GET`, no body) has.
+//! finished its head within `header_read_timeout` is closed; one whose client takes no byte of a body for
+//! `write_timeout` is closed, and one that takes no byte for `reclaim_after` while it holds a share of the
+//! bodies' budget that another request waits for is closed then (its answer cut). The phases come from
+//! what the service sees (a request is in progress from its handler's call until its body has been
+//! handed over), never from timers on the bytes; each connection's own timer task closes it at its
+//! deadline by shutting its socket, whoever is polling it, since axum 0.8.9's `serve` sets none of hyper's
+//! timers and hyper is not a dependency of this crate.
 //!
-//! **Bounded memory.** A read holds one of `max_reads` permits from its first store request until its
-//! body has been written or its connection is gone (the permit travels in the body), and a page of rows
-//! is cut at 16 MiB while it is built (`read.rs`). So at most `max_reads` pages are held at once.
+//! **Pipelined requests and a half-close.** Every request of this API is a `GET` with no body, so its head
+//! ends at its blank line. The connection counts the heads it has read and the requests its handler has
+//! begun, and a request ends when its body has been taken whole and the connection then flushed: a
+//! client's end of input is passed on to hyper only when no request is in progress and every head read
+//! has begun, so requests sent in one write and then a half-close are each answered whole before hyper
+//! sees the end (on it hyper drops an answer still owed and the bytes it has not written). A request with
+//! a body, which this API never takes, leaves its body's bytes read as a head begun: after its answer the
+//! connection is closed at the header timeout rather than at the client's end.
+//!
+//! **Bounded memory.** A page of rows reserves its upper bound from the bodies' budget (`body_budget`)
+//! before it reads anything: [`read::PAGE_BYTES`], at which a page is cut while it is built, and
+//! [`PAGE_WRAPPER`] for the rest of its body. It then takes one of `max_reads` permits, builds its body,
+//! shrinks its reservation to the body's size (taking the rest, while it still holds its permit, when one
+//! row alone or the wrapper went past the bound), and only then gives the permit back; the reservation
+//! travels in the body until the connection has taken it or is gone. A page that cannot reserve within
+//! `busy_after` is `503 busy` having built nothing. Any other answer is built under a permit and, when
+//! its body is larger than [`SMALL_BODY`], takes its size from the budget before the permit is given
+//! back. So every body above `SMALL_BODY` is within the budget, and the bytes the read API holds are at
+//! most (`memory_bound`):
+//!
+//! `body_budget + max_reads × (2 × PAGE_BYTES + PARTS_AT_ONCE × P + D) + max_connections × (SMALL_BODY + 2 × 408 KiB)`
+//!
+//! where `P` is the largest stored object a read reads (a part is read whole), `D` one decoded batch (256
+//! rows of the columns read), `2 × PAGE_BYTES` the rows a page holds while it is built, `PARTS_AT_ONCE`
+//! (8) the objects a series reads at once, and 408 KiB hyper's read and write buffers of a connection (its
+//! default `max_buf_size`, 417,792 bytes). With the defaults, parts of 1 MiB and rows of 1 KiB:
+//! 64 + 4 × (32 + 8 + 0.25) + 128 × 1.8 = 455 MiB. Not in it: a document read (a run, its ranks, a report,
+//! the incidents) holds the documents it renders, which the store's own sizes bound; a series holds its
+//! kept points and a logged scalar's scalar-only points (`read.rs`, `StoreReader::series`), and every
+//! point of a store whose rows are out of step order.
+//!
+//! **Fairness, for one user on loopback.** The read API promises that no client keeps the others from
+//! reading for long by not reading: a client that has taken no byte of its body for `reclaim_after`
+//! (5 s) gives up its share of the budget as soon as another request waits for one (its answer is cut
+//! and its connection closed), and one that takes no byte for `write_timeout` (30 s) is closed in any
+//! case. It does not promise that every request is served at once: a request waits at most `busy_after`
+//! (2 s) and is then `503 busy` with `Retry-After`, so one that comes in the first 3 s of another's stall
+//! is refused and is served when it asks again. With the defaults three pages of rows are built or held at
+//! once (each reserves about 16 MiB of the 64 MiB); a page whose body turns out small gives its reservation
+//! back once built.
 //!
 //! **Who may read.** Every request but `/healthz` is checked for its host and `Origin` (D23, Q23, Q24):
 //! the host is the request target's authority when the target is in absolute form (RFC 9112, section
@@ -52,7 +92,7 @@ use tokio::time::Instant;
 
 use crate::read::{
     parse_rank, possible_run_id, ranks_token, Held, HeldRows, Index, Json, NoIndex, Query, ReadError, RowsQuery,
-    RunsQuery, SeriesQuery, StoreReader, READ_API,
+    RunsQuery, SeriesQuery, StoreReader, PAGE_BYTES, READ_API,
 };
 
 /// The `Host` names that pass with any port or none, compared without regard to case (Q23).
@@ -76,6 +116,23 @@ const BODY_CHUNK: usize = 64 * 1024;
 /// A body at most this long never waits for the bodies' budget: listings, statuses, reports, errors.
 pub const SMALL_BODY: usize = 1024 * 1024;
 
+/// What a page of rows reserves beyond [`PAGE_BYTES`] for the rest of its body: its brackets, its token
+/// (which names the attempts it has seen) and `stored_through` and `held`.
+pub const PAGE_WRAPPER: usize = 64 * 1024;
+
+/// hyper's read and write buffers of one connection at most: its default `max_buf_size` (hyper 1.12,
+/// `DEFAULT_MAX_BUFFER_SIZE`, 417,792 bytes) each.
+pub const CONNECTION_BUFFERS: usize = 2 * 417_792;
+
+/// The module's bound on the bytes the read API holds (its doc gives the terms): `largest_object` is the
+/// largest stored object a read reads, a part being read whole, and `decoded_batch` one decoded batch of
+/// the columns read (256 rows).
+pub fn memory_bound(config: &HttpConfig, largest_object: usize, decoded_batch: usize) -> usize {
+    config.body_budget
+        + config.max_reads.max(1) * (2 * PAGE_BYTES + crate::read::PARTS_AT_ONCE * largest_object + decoded_batch)
+        + config.max_connections.max(1) * (SMALL_BODY + CONNECTION_BUFFERS)
+}
+
 /// The read API's settings, with their defaults. None of the durations or counts was measured beyond the
 /// tests and the figures of the round two report; they are first choices.
 #[derive(Clone, Debug)]
@@ -85,15 +142,16 @@ pub struct HttpConfig {
     /// The names `--allow-host` adds to [`ALLOWED_HOSTS`], each as `allow_host_name` gives it.
     pub allow_hosts: Vec<String>,
     /// How many reads of the store run at once, each from its first store request until its body is
-    /// built (not written). A request past them waits for one, at most `busy_after`, and is then
-    /// `503 busy`. 4.
+    /// built and its share of the budget taken (not written). A request past them waits for one, at most
+    /// `busy_after`, and is then `503 busy`. 4.
     pub max_reads: usize,
-    /// The bytes of large bodies (above [`SMALL_BODY`]) being written at once: a large body waits for its
-    /// share at most `busy_after`, and is then `503 busy`. 64 MiB: four 16 MiB pages.
+    /// The bytes of large bodies (above [`SMALL_BODY`]) being built or written at once: a page of rows
+    /// reserves its upper bound before it reads, any other large body takes its size once built; each
+    /// waits at most `busy_after`, and is then `503 busy`. 64 MiB: three pages being built or written.
     pub body_budget: usize,
-    /// The points a series holds before it is downsampled; past them it stops reading and says
-    /// `truncated` (about 64 bytes a point). 1,000,000.
-    pub max_series_points: usize,
+    /// A connection that holds a share of the budget and has taken no byte of its body for this long is
+    /// closed, its answer cut, once another request waits for the budget. 5 s.
+    pub reclaim_after: Duration,
     /// 2 s (section 2.5).
     pub busy_after: Duration,
     /// `/healthz` waits at most this long for the store (`--store-retry-seconds`, 30 s by default).
@@ -124,7 +182,7 @@ impl Default for HttpConfig {
             allow_hosts: Vec::new(),
             max_reads: 4,
             body_budget: 64 * 1024 * 1024,
-            max_series_points: 1_000_000,
+            reclaim_after: Duration::from_secs(5),
             busy_after: Duration::from_secs(2),
             store_retry: Duration::from_secs(30),
             max_connections: 128,
@@ -249,6 +307,24 @@ pub struct Api {
     held: Option<Arc<dyn HeldRows>>,
     reads: Arc<Semaphore>,
     bodies: Arc<Semaphore>,
+    /// The requests waiting for the bodies' budget, which every connection's timer watches (`reclaim_after`).
+    waiting: tokio::sync::watch::Sender<usize>,
+}
+
+/// One request counted among those waiting for the budget while it lives.
+struct Waiting<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl<'a> Waiting<'a> {
+    fn new(waiting: &'a tokio::sync::watch::Sender<usize>) -> Self {
+        waiting.send_modify(|count| *count += 1);
+        Self(waiting)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
 }
 
 impl Api {
@@ -260,6 +336,7 @@ impl Api {
         Self {
             reads: Arc::new(Semaphore::new(config.max_reads.max(1))),
             bodies: Arc::new(Semaphore::new(config.body_budget.clamp(1, u32::MAX as usize))),
+            waiting: tokio::sync::watch::channel(0).0,
             reader: Arc::new(StoreReader::new(store, root)),
             index: Arc::new(NoIndex),
             held: None,
@@ -284,36 +361,67 @@ impl Api {
         self.held.as_ref().and_then(|held| held.held(run_id, rank))
     }
 
-    /// Builds an answer with one of the `max_reads` permits, given back as soon as the body is built (the
-    /// gate on store reads, their CPU and descriptors); a body larger than [`SMALL_BODY`] then takes its
-    /// size from the bodies' budget (`body_budget`) until it has been handed to the connection. A small
-    /// answer (a listing, a status) never waits for the budget.
-    async fn read(&self, build: impl Future<Output = Result<Answer, ReadError>>) -> Result<Answer, ReadError> {
-        let permit = match tokio::time::timeout(self.config.busy_after, Arc::clone(&self.reads).acquire_owned()).await {
+    /// A share of the bodies' budget: `bytes` (at most the whole budget), waited for at most `within`, the
+    /// request counted among those waiting meanwhile; `503 busy` past it.
+    async fn take_budget(&self, bytes: usize, within: Duration) -> Result<OwnedSemaphorePermit, ReadError> {
+        let share = self.share(bytes);
+        if let Ok(budget) = Arc::clone(&self.bodies).try_acquire_many_owned(share as u32) {
+            return Ok(budget);
+        }
+        let _waiting = Waiting::new(&self.waiting);
+        match tokio::time::timeout(within, Arc::clone(&self.bodies).acquire_many_owned(share as u32)).await {
+            Ok(Ok(budget)) => Ok(budget),
+            Ok(Err(error)) => Err(ReadError::internal(error)),
+            Err(_) => Err(ReadError::busy(self.config.busy_after)),
+        }
+    }
+
+    fn share(&self, bytes: usize) -> usize {
+        bytes.clamp(1, self.config.body_budget.clamp(1, u32::MAX as usize))
+    }
+
+    /// Builds an answer (the module's "Bounded memory"). A read whose body may be larger than
+    /// [`SMALL_BODY`] gives its upper bound as `reserve` (a page of rows): that much of the bodies'
+    /// budget is reserved before anything is read, or the read is `503 busy` within `busy_after` having
+    /// built nothing. The body is built under one of the `max_reads` permits; a body larger than
+    /// `SMALL_BODY` then holds exactly its size of the budget (the reservation shrunk, or the rest taken
+    /// while the permit is still held), and only then is the permit given back.
+    async fn read(
+        &self,
+        reserve: usize,
+        build: impl Future<Output = Result<Answer, ReadError>>,
+    ) -> Result<Answer, ReadError> {
+        let began = Instant::now();
+        let left = || self.config.busy_after.saturating_sub(began.elapsed());
+        let mut held = match reserve > SMALL_BODY {
+            true => Some(self.take_budget(reserve, self.config.busy_after).await?),
+            false => None,
+        };
+        let permit = match tokio::time::timeout(left(), Arc::clone(&self.reads).acquire_owned()).await {
             Ok(Ok(permit)) => permit,
             Ok(Err(error)) => return Err(ReadError::internal(error)),
             Err(_) => return Err(ReadError::busy(self.config.busy_after)),
         };
-        let built = build.await;
-        drop(permit);
-        let mut answer = built?;
+        let mut answer = build.await?;
         if answer.body.len() > SMALL_BODY {
-            let share = answer
-                .body
-                .len()
-                .min(self.config.body_budget.max(1))
-                .min(u32::MAX as usize) as u32;
-            match tokio::time::timeout(
-                self.config.busy_after,
-                Arc::clone(&self.bodies).acquire_many_owned(share),
-            )
-            .await
-            {
-                Ok(Ok(budget)) => answer.budget = Some(budget),
-                Ok(Err(error)) => return Err(ReadError::internal(error)),
-                Err(_) => return Err(ReadError::busy(self.config.busy_after)),
+            let need = self.share(answer.body.len());
+            let have = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
+            if have > need {
+                if let Some(budget) = held.as_mut() {
+                    drop(budget.split(have - need));
+                }
+            } else if have < need {
+                let more = self.take_budget(need - have, self.config.busy_after).await?;
+                match held.as_mut() {
+                    Some(budget) => budget.merge(more),
+                    None => held = Some(more),
+                }
             }
+            answer.budget = held;
+        } else {
+            drop(held);
         }
+        drop(permit);
         Ok(answer)
     }
 }
@@ -404,7 +512,9 @@ pub async fn serve(
             header: api.config.header_read_timeout,
             idle: api.config.idle_timeout,
             write: api.config.write_timeout,
+            reclaim: api.config.reclaim_after,
         },
+        waiting: api.waiting.subscribe(),
     };
     let app = Router::new().fallback(handle).with_state(api);
     axum::serve(limited, app.into_make_service_with_connect_info::<Connection>())
@@ -417,6 +527,7 @@ struct Timeouts {
     header: Duration,
     idle: Duration,
     write: Duration,
+    reclaim: Duration,
 }
 
 /// Connections past the cap answered `503 busy` at once; past these too, a connection is closed unanswered.
@@ -434,6 +545,7 @@ struct Limited {
     open: Arc<Semaphore>,
     refusing: Arc<Semaphore>,
     timeouts: Timeouts,
+    waiting: tokio::sync::watch::Receiver<usize>,
 }
 
 /// What a connection past the cap is told, whatever it asked.
@@ -504,7 +616,10 @@ impl axum::serve::Listener for Limited {
             match Arc::clone(&self.open).try_acquire_owned() {
                 Ok(permit) => {
                     let _ = stream.set_nodelay(true);
-                    return (TimedIo::new(stream, permit, self.timeouts), address);
+                    return (
+                        TimedIo::new(stream, permit, self.timeouts, self.waiting.clone()),
+                        address,
+                    );
                 }
                 Err(_) => {
                     if let Ok(refusing) = Arc::clone(&self.refusing).try_acquire_owned() {
@@ -529,6 +644,8 @@ impl axum::serve::Listener for Limited {
 /// byte read since starts a request head.
 struct Shared {
     timeouts: Timeouts,
+    /// How many requests wait for the bodies' budget (`Api::waiting`).
+    waiting: tokio::sync::watch::Receiver<usize>,
     state: std::sync::Mutex<ConnState>,
     changed: tokio::sync::Notify,
     #[cfg(unix)]
@@ -542,6 +659,20 @@ struct ConnState {
     idle_since: Instant,
     /// The first byte read since it became idle: a request head has started.
     head_since: Option<Instant>,
+    /// Request heads read whole (each ends at its blank line), and requests the handler has begun: a head
+    /// read and not begun is a request hyper holds and has not yet handed to the service.
+    heads_read: u64,
+    heads_begun: u64,
+    /// A head has begun (a byte other than CR or LF) and its blank line is not read yet, and the line
+    /// ends counted since its last other byte.
+    in_head: bool,
+    line_ends: u8,
+    /// Bodies on this connection that hold a share of the bodies' budget.
+    holds_budget: usize,
+    /// Answers whose body hyper has taken whole and whose last bytes may still be in hyper's write buffer:
+    /// each ends its request at the connection's next flush (`Shared::flushed`), so the client's end of
+    /// input is not passed on while hyper holds bytes of an answer (on it hyper drops what it holds).
+    taken: usize,
     /// Since when a write has waited for the client to take bytes.
     write_waiting: Option<Instant>,
     /// The client closed its side while a request was in progress: told to hyper once it is answered.
@@ -553,20 +684,54 @@ struct ConnState {
     read_waker: Option<std::task::Waker>,
 }
 
+impl ConnState {
+    /// A request is owed that the service has not begun: a head read whole and not begun, or one begun.
+    fn head_owed(&self) -> bool {
+        self.in_head || self.heads_read > self.heads_begun
+    }
+
+    /// Counts the heads that end in `bytes` (at a blank line: two line ends with only CRs between them,
+    /// after a byte that is neither). Line ends before a head are passed over, as hyper passes them over.
+    fn count_heads(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            match byte {
+                b'\n' if self.in_head => {
+                    self.line_ends += 1;
+                    if self.line_ends == 2 {
+                        self.heads_read += 1;
+                        self.in_head = false;
+                        self.line_ends = 0;
+                    }
+                }
+                b'\n' | b'\r' => {}
+                _ => {
+                    self.in_head = true;
+                    self.line_ends = 0;
+                }
+            }
+        }
+    }
+}
+
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, ConnState> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// When the connection is closed if nothing changes: the idle timeout from its last answer, the header
-    /// timeout from a head's first byte, the write timeout from a write that waits; none while a request is
-    /// being answered and its answer is not stuck.
-    fn deadline(&self, state: &ConnState) -> Option<Instant> {
+    /// timeout from a head's first byte, the write timeout from a write that waits, or the reclaim timeout
+    /// from it when the connection holds a share of the budget and `waiting` requests want one; none while
+    /// a request is being answered and its answer is not stuck.
+    fn deadline(&self, state: &ConnState, waiting: usize) -> Option<Instant> {
         if state.closed || state.expired {
             return None;
         }
         if let Some(since) = state.write_waiting {
-            return Some(since + self.timeouts.write);
+            let mut due = since + self.timeouts.write;
+            if state.holds_budget > 0 && waiting > 0 {
+                due = due.min(since + self.timeouts.reclaim);
+            }
+            return Some(due);
         }
         if state.in_flight > 0 {
             return None;
@@ -581,18 +746,35 @@ impl Shared {
     fn begin(&self) {
         let mut state = self.lock();
         state.in_flight += 1;
+        state.heads_begun += 1;
         state.head_since = None;
         drop(state);
         self.changed.notify_one();
     }
 
-    /// A request's answer has been handed to the connection (or dropped with it).
+    /// A request's body has been taken whole by hyper (or dropped with the connection): its request ends
+    /// at the next flush.
+    fn taken(&self) {
+        self.lock().taken += 1;
+    }
+
+    /// The connection was flushed: every body taken before has been written to the socket.
+    fn flushed(&self) {
+        let taken = std::mem::take(&mut self.lock().taken);
+        for _ in 0..taken {
+            self.end();
+        }
+    }
+
+    /// A request's answer has been written to the socket (or dropped with the connection).
     fn end(&self) {
         let mut state = self.lock();
         state.in_flight = state.in_flight.saturating_sub(1);
         if state.in_flight == 0 {
-            state.idle_since = Instant::now();
-            state.head_since = None;
+            let now = Instant::now();
+            state.idle_since = now;
+            // A pipelined head already read starts its header timeout now.
+            state.head_since = state.head_owed().then_some(now);
         }
         let waker = state.read_waker.take();
         drop(state);
@@ -627,30 +809,34 @@ impl Shared {
 /// The connection's own timer: it sleeps to the deadline and closes the connection then, whoever is
 /// polling it. It ends with the connection.
 async fn watch(shared: Arc<Shared>) {
+    let mut waiting = shared.waiting.clone();
+    let mut waiting_open = true;
     loop {
         let deadline = {
             let state = shared.lock();
             if state.closed || state.expired {
                 return;
             }
-            shared.deadline(&state)
+            shared.deadline(&state, *waiting.borrow_and_update())
         };
-        match deadline {
-            Some(deadline) => {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => {
-                        let state = shared.lock();
-                        let now_due = shared.deadline(&state).is_some_and(|due| due <= Instant::now());
-                        drop(state);
-                        if now_due {
-                            shared.expire();
-                            return;
-                        }
-                    }
-                    _ = shared.changed.notified() => {}
+        let sleep = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = sleep => {
+                let state = shared.lock();
+                let now_due = shared.deadline(&state, *waiting.borrow()).is_some_and(|due| due <= Instant::now());
+                drop(state);
+                if now_due {
+                    shared.expire();
+                    return;
                 }
             }
-            None => shared.changed.notified().await,
+            _ = shared.changed.notified() => {}
+            changed = waiting.changed(), if waiting_open => waiting_open = changed.is_ok(),
         }
     }
 }
@@ -674,15 +860,27 @@ pub struct TimedIo {
 }
 
 impl TimedIo {
-    fn new(stream: TcpStream, open: OwnedSemaphorePermit, timeouts: Timeouts) -> Self {
+    fn new(
+        stream: TcpStream,
+        open: OwnedSemaphorePermit,
+        timeouts: Timeouts,
+        waiting: tokio::sync::watch::Receiver<usize>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             timeouts,
+            waiting,
             #[cfg(unix)]
             fd: std::os::fd::AsRawFd::as_raw_fd(&stream),
             state: std::sync::Mutex::new(ConnState {
                 in_flight: 0,
                 idle_since: Instant::now(),
                 head_since: None,
+                heads_read: 0,
+                heads_begun: 0,
+                in_head: false,
+                line_ends: 0,
+                holds_budget: 0,
+                taken: 0,
                 write_waiting: None,
                 eof_held: false,
                 expired: false,
@@ -723,7 +921,7 @@ impl AsyncRead for TimedIo {
                 return Poll::Ready(Err(timed_out()));
             }
             if state.eof_held {
-                if state.in_flight == 0 && state.head_since.is_none() {
+                if state.in_flight == 0 && !state.head_owed() {
                     return Poll::Ready(Ok(()));
                 }
                 state.read_waker = Some(cx.waker().clone());
@@ -736,19 +934,23 @@ impl AsyncRead for TimedIo {
                 let read = buf.filled().len() - before;
                 let mut state = this.shared.lock();
                 if read == 0 {
-                    // The client closed its side. With a request in progress, or a head begun, hyper is
-                    // told once the answer is handed over (hyper's own rule would drop the answer).
-                    if state.in_flight > 0 || state.head_since.is_some() {
+                    // The client closed its side. With a request in progress, or a head read that the
+                    // service has not begun (pipelined, or in hyper's buffer), hyper is told once every
+                    // answer owed is handed over (hyper's own rule would drop the answer).
+                    if state.in_flight > 0 || state.head_owed() {
                         state.eof_held = true;
                         state.read_waker = Some(cx.waker().clone());
                         drop(state);
                         this.shared.changed.notify_one();
                         return Poll::Pending;
                     }
-                } else if state.in_flight == 0 && state.head_since.is_none() {
-                    state.head_since = Some(Instant::now());
-                    drop(state);
-                    this.shared.changed.notify_one();
+                } else {
+                    state.count_heads(&buf.filled()[before..]);
+                    if state.in_flight == 0 && state.head_since.is_none() {
+                        state.head_since = Some(Instant::now());
+                        drop(state);
+                        this.shared.changed.notify_one();
+                    }
                 }
                 Poll::Ready(Ok(()))
             }
@@ -801,6 +1003,9 @@ impl AsyncWrite for TimedIo {
         }
         let result = Pin::new(&mut self.stream).poll_flush(cx);
         self.wrote(&result, true);
+        if let Poll::Ready(Ok(())) = result {
+            self.shared.flushed();
+        }
         result
     }
 
@@ -836,6 +1041,17 @@ struct HeldBody {
     _request: Option<InFlight>,
 }
 
+impl Drop for HeldBody {
+    fn drop(&mut self) {
+        if let (Some(_), Some(request)) = (&self._budget, &self._request) {
+            let mut state = request.0.lock();
+            state.holds_budget = state.holds_budget.saturating_sub(1);
+            drop(state);
+            request.0.changed.notify_one();
+        }
+    }
+}
+
 impl futures::Stream for HeldBody {
     type Item = Result<Bytes, std::convert::Infallible>;
 
@@ -856,7 +1072,7 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.end();
+        self.0.taken();
     }
 }
 
@@ -886,6 +1102,10 @@ impl Answer {
             .step_by(BODY_CHUNK)
             .map(|at| bytes.slice(at..(at + BODY_CHUNK).min(bytes.len())))
             .collect();
+        if let (Some(_), Some(request)) = (&self.budget, &request) {
+            request.0.lock().holds_budget += 1;
+            request.0.changed.notify_one();
+        }
         let body = Body::from_stream(HeldBody {
             chunks,
             _budget: self.budget,
@@ -1088,7 +1308,7 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
                 page_token: query.get("page_token").map(str::to_string),
             };
             runs.cursor()?;
-            api.read(async {
+            api.read(0, async {
                 let page = match api.index.runs_page(&runs).await? {
                     Some(page) => page,
                     None => api.reader.runs_page(&runs).await?,
@@ -1105,7 +1325,12 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
             if !possible_run_id(run_id) {
                 return Err(ReadError::run_not_found(run_id));
             }
-            api.read(run_path(api, run_id, rest, &query)).await
+            // A page of rows reserves its upper bound before it reads (the module's "Bounded memory").
+            let reserve = match rest {
+                ["ranks", _, "rows"] => PAGE_BYTES + PAGE_WRAPPER,
+                _ => 0,
+            };
+            api.read(reserve, run_path(api, run_id, rest, &query)).await
         }
         _ => Err(not_found()),
     }
@@ -1164,8 +1389,7 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
                     ReadError::not_found(format!("rank {rank} of run {run_id:?} has no incidents.json yet"))
                 }),
                 "series" => {
-                    let mut series = SeriesQuery::parse(query)?;
-                    series.points_held = api.config.max_series_points;
+                    let series = SeriesQuery::parse(query)?;
                     Ok(Answer::json(
                         reader.series(run_id, rank, &series, api.held(run_id, rank)).await?,
                     ))
