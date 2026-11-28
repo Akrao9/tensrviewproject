@@ -839,16 +839,15 @@ async fn bind_ports(
     http_listen: Option<SocketAddr>,
     until: tokio::time::Instant,
 ) -> Result<(Option<TcpListener>, Option<std::net::TcpListener>), String> {
-    let listener = match flight {
-        true => {
-            let bound = bind_retrying(listen, "--listen", until).await?;
-            bound
-                .set_nonblocking(true)
-                .and_then(|()| TcpListener::from_std(bound))
-                .map(Some)
-                .map_err(|error| format!("cannot listen on {listen} (--listen): {error}"))?
-        }
-        false => None,
+    let listener = if flight {
+        let bound = bind_retrying(listen, "--listen", until).await?;
+        let listener = bound
+            .set_nonblocking(true)
+            .and_then(|()| TcpListener::from_std(bound))
+            .map_err(|error| format!("cannot listen on {listen} (--listen): {error}"))?;
+        Some(listener)
+    } else {
+        None
     };
     let http_listener = match http_listen {
         Some(address) => Some(bind_retrying(address, "--http-listen", until).await?),
