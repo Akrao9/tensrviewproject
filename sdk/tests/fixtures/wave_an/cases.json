@@ -257,6 +257,132 @@
    ]
   },
   {
+   "name": "catalog_type_list",
+   "section": 1,
+   "rests_on": [
+    "Q27"
+   ],
+   "rule": "catalog_type_list",
+   "paths": [
+    "rule"
+   ],
+   "lane": "AN-1",
+   "release": "0.1.0",
+   "why": "Section 1.2's list: every Linux type number and macOS type name the catalog takes as a network or cluster filesystem, one local type a platform (ext4's number, apfs), and a type that cannot be read, which is unknown and treated as network.",
+   "input": [
+    {
+     "linux_magic": "0x6969"
+    },
+    {
+     "linux_magic": "0x517B"
+    },
+    {
+     "linux_magic": "0xFF534D42"
+    },
+    {
+     "linux_magic": "0xFE534D42"
+    },
+    {
+     "linux_magic": "0x65735546"
+    },
+    {
+     "linux_magic": "0x0BD00BD0"
+    },
+    {
+     "linux_magic": "0x47504653"
+    },
+    {
+     "linux_magic": "0x19830326"
+    },
+    {
+     "linux_magic": "0x00C36400"
+    },
+    {
+     "linux_magic": "0x5346414F"
+    },
+    {
+     "linux_magic": "0x6B414653"
+    },
+    {
+     "linux_magic": "0x01021997"
+    },
+    {
+     "linux_magic": "0x7461636F"
+    },
+    {
+     "linux_magic": "0x73757245"
+    },
+    {
+     "linux_magic": "0x564C"
+    },
+    {
+     "linux_magic": "0x01161970"
+    },
+    {
+     "linux_magic": "0xAAD7AAEA"
+    },
+    {
+     "linux_magic": "0xEF53"
+    },
+    {
+     "macos_name": "nfs"
+    },
+    {
+     "macos_name": "smbfs"
+    },
+    {
+     "macos_name": "afpfs"
+    },
+    {
+     "macos_name": "webdav"
+    },
+    {
+     "macos_name": "macfuse"
+    },
+    {
+     "macos_name": "osxfuse"
+    },
+    {
+     "macos_name": "macfuse_ntfs"
+    },
+    {
+     "macos_name": "apfs"
+    },
+    {
+     "unreadable": "statfs failed"
+    }
+   ],
+   "expect": [
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "local",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "network",
+    "local",
+    "unknown"
+   ]
+  },
+  {
    "name": "api_runs_page",
    "section": 2,
    "rests_on": [
