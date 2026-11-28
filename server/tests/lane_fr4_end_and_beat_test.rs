@@ -2543,6 +2543,41 @@ async fn start_on_store(store: Arc<dyn object_store::ObjectStore>, config: Inges
     }
 }
 
+/// `put` on a channel the caller keeps: the race test reuses one, so its thousands of streams do not use up the
+/// machine's ephemeral ports (a run of the file twenty times in a row once ran out of them, macOS, Nov 28, 2026).
+async fn put_on(channel: &Channel, messages: Vec<FlightData>) {
+    let (sender, outgoing) = mpsc::unbounded_channel::<Result<FlightData, FlightError>>();
+    for message in messages {
+        sender.send(Ok(message)).unwrap();
+    }
+    drop(sender);
+    let mut flight = FlightClient::new(channel.clone());
+    let mut acks = flight.do_put(UnboundedReceiverStream::new(outgoing)).await.unwrap();
+    while let Some(reply) = tokio::time::timeout(BOUND, acks.next())
+        .await
+        .expect("the call never ended")
+    {
+        reply.unwrap();
+    }
+}
+
+/// `open_stream` on a channel the caller keeps (see `put_on`).
+async fn open_stream_on(channel: &Channel, messages: Vec<FlightData>, acks_wanted: usize) -> Open {
+    let (sender, outgoing) = mpsc::unbounded_channel::<Result<FlightData, FlightError>>();
+    for message in messages {
+        sender.send(Ok(message)).unwrap();
+    }
+    let mut flight = FlightClient::new(channel.clone());
+    let mut acks = flight.do_put(UnboundedReceiverStream::new(outgoing)).await.unwrap();
+    for _ in 0..acks_wanted {
+        let reply = tokio::time::timeout(BOUND, acks.next())
+            .await
+            .expect("no acknowledgement");
+        reply.unwrap().unwrap();
+    }
+    Open { sender, acks }
+}
+
 /// The store question of a resumed job's stream of `rank` (no rows, offset 0).
 fn question_of(run: &str, rank: i32) -> Vec<FlightData> {
     msgs_of(
@@ -2630,11 +2665,39 @@ async fn ranks_of_a_run_let_go_of_that_come_back_at_once_bring_every_rank_back()
             },
         )
         .await;
+        let channel = Channel::from_shared(server.address.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
         for coming in [2, 3, 5] {
             for i in 0..loops {
                 let run = format!("fr4-race-{detect}-{coming}-{i}");
                 throttled.config_mut(|c| c.wait_get_per_call = Duration::ZERO);
-                settle_streams(&server, &run, 5).await;
+                for rank in 0..5 {
+                    let end = json!({"state": "closed", "outcome": "closed"});
+                    let mut all = msgs_of(
+                        &run,
+                        rank,
+                        batch_of(&run, rank, ATTEMPT, 0..5),
+                        &meta_of(&run, rank, &(0..5), 50, ATTEMPT, None),
+                        true,
+                    );
+                    all.extend(msgs_of(
+                        &run,
+                        rank,
+                        batch(&run, 0..0),
+                        &meta_of(&run, rank, &(0..0), 50, ATTEMPT, Some(&end)),
+                        false,
+                    ));
+                    put_on(&channel, all).await;
+                }
+                server.ingest.write_watchdog().await;
+                server.ingest.write_watchdog().await;
+                assert!(
+                    !server.ingest.watchdog_statuses().contains_key(&run),
+                    "{run} not let go of"
+                );
                 let delay = Duration::from_millis([2, 10, 40][i % 3]);
                 throttled.config_mut(|c| c.wait_get_per_call = delay);
                 let beside = {
@@ -2648,7 +2711,7 @@ async fn ranks_of_a_run_let_go_of_that_come_back_at_once_bring_every_rank_back()
                     })
                 };
                 let opening = (0..coming).map(|rank| {
-                    let address = server.address.clone();
+                    let channel = channel.clone();
                     let throttled = throttled.clone();
                     let run = run.clone();
                     async move {
@@ -2656,7 +2719,7 @@ async fn ranks_of_a_run_let_go_of_that_come_back_at_once_bring_every_rank_back()
                         if i % 2 == 1 && rank == 1 {
                             throttled.config_mut(|c| c.wait_get_per_call = Duration::ZERO);
                         }
-                        open_stream(&address, question_of(&run, rank), 1).await
+                        open_stream_on(&channel, question_of(&run, rank), 1).await
                     }
                 });
                 let streams = futures::future::join_all(opening).await;
