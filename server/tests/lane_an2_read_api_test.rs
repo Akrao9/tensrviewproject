@@ -16,6 +16,9 @@
 //!   page of runs, and a page served by another [`RunsListing`] (the catalog at the seam) makes no
 //!   store request at all.
 //! - The attempt order the read side takes equals `Storage::attempt_order` on the same store.
+//! - A part this build cannot decode (Snappy) is `500 internal`, and the server goes on; protocol 5's
+//!   typed columns (`lr`, `grad_norms`, `layers`, `moe_stats`) are read by the series and written in their
+//!   stored order by the scan.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -1069,4 +1072,162 @@ async fn the_read_side_takes_the_attempt_order_storage_takes() {
     }
     assert_eq!(seen, store.storage.attempt_order(RUN, 0).await.unwrap().attempts());
     assert_eq!(seen, [30, 20, 10]);
+}
+
+// --- a part this build cannot decode, and protocol 5's typed columns ------------------------------
+
+/// A Parquet file of three rows (`run_id`, `rank`, `attempt`, `step`, `grad_norm`) compressed with
+/// Snappy, written by pyarrow 26.0.1 on Nov 28, 2026 (`pq.write_table(table, compression="snappy")`): as an
+/// outside tool might put one into a store. This build's Parquet has the zstd codec only.
+const SNAPPY_PART: [&str; 16] = [
+    "504152311504151415184c150215001200000a2406000000616e2d72756e1500151215162c15061510150615061c00000009",
+    "2002000000060101060015041508150c4c15021500120000040c000000001500151215162c15061510150615061c00000009",
+    "200200000006010106001504151015144c15021500120000081c01000000000000001500151215162c15061510150615061c",
+    "000000092002000000060101060015041530152c4c150615001200001800000d013c01000000000000000200000000000000",
+    "1500151415182c15061510150615061c0000000a240200000006010203240015041530152c4c150615001200001800000501",
+    "04f03f05072800004000000000000008401500151415182c15061510150615061c0000000a24020000000601020324001504",
+    "196c35001806736368656d61150a00150c2502180672756e5f696425004c1c00000015022502180472616e6b001504250218",
+    "07617474656d7074001504250218047374657000150a25021809677261645f6e6f726d001606191c195c26001c150c193500",
+    "061019180672756e5f69641502160616681670263c2608292c15041500150200150015101502003c16241906192600060000",
+    "0026001c1502193500061019180472616e6b15021606165c166426a0012678292c15041500150200150015101502003c2906",
+    "1926000600000026001c15041935000610191807617474656d7074150216061664166c268c0226dc01292c15041500150200",
+    "150015101502003c29061926000600000026001c15041935000610191804737465701502160616860116860126900326c802",
+    "292c15041500150200150015101502003c29061926000600000026001c150a1935000610191809677261645f6e6f726d1502",
+    "160616860116860126960426ce03292c15041500150200150015101502003c29061926000600000016b4041606260816cc04",
+    "002820706172717565742d6370702d6172726f772076657273696f6e2032362e302e31195c1c00001c00001c00001c00001c",
+    "000000c701000050415231",
+];
+
+fn snappy_part() -> Vec<u8> {
+    let text: String = SNAPPY_PART.concat();
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_part_this_build_cannot_decode_is_an_internal_error_and_the_server_goes_on() {
+    let store = store();
+    let folder = store._dir.path().join("runs/an-run/rank=0/attempt=1");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("part-00000000-00000002.parquet"), snappy_part()).unwrap();
+    let address = listen(Api::new(config(), store.store.clone(), "".into())).await;
+    let host = address.to_string();
+    for path in [
+        "/v1/runs/an-run/ranks/0/series?kind=grad_norm",
+        "/v1/runs/an-run/ranks/0/rows?columns=grad_norm",
+    ] {
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            get(address, path, Some(&host), None),
+        )
+        .await;
+        let (status, headers, body) = answer.expect("the request was answered");
+        assert_eq!((status, code(&body)), (500, json!("internal")), "{path}: {body}");
+        assert!(body.contains("part-00000000-00000002.parquet"), "{body}");
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "x-frame-options" && value == "DENY"));
+    }
+    let (status, _, _) = get(address, "/v1/runs/an-run", Some(&host), None).await;
+    assert_eq!(status, 200, "the server goes on serving");
+}
+
+/// Protocol 5's typed columns, read from JSON by Arrow's own reader: `lr` a list, `grad_norms` a map,
+/// `layers` and `moe_stats` maps of structs. The series reads each kind; the scan writes each map and
+/// struct as an object in its stored order (entries `z` before `a`, fields in the schema's order).
+#[tokio::test]
+async fn protocol_5s_typed_columns_are_read_by_the_series_and_written_in_order_by_the_scan() {
+    let entry = |value: DataType| {
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", value, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        )
+    };
+    let layer = DataType::Struct(
+        vec![
+            Field::new("mean", DataType::Float64, true),
+            Field::new("std", DataType::Float64, true),
+        ]
+        .into(),
+    );
+    let moe = DataType::Struct(
+        vec![
+            Field::new("routed_tokens", DataType::Int64, true),
+            Field::new("entropy", DataType::Float64, true),
+        ]
+        .into(),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("run_id", DataType::Utf8, false),
+        Field::new("rank", DataType::Int32, false),
+        Field::new("attempt", DataType::Int64, false),
+        Field::new("step", DataType::Int64, false),
+        Field::new(
+            "lr",
+            DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
+            true,
+        ),
+        Field::new("grad_norms", entry(DataType::Float64), true),
+        Field::new("layers", entry(layer), true),
+        Field::new("moe_stats", entry(moe), true),
+    ]));
+    // Written as text, not with `json!`: serde_json's objects here sort their keys, and the point is an
+    // order that is not sorted.
+    let rows: String = (0..3)
+        .map(|step| {
+            format!(
+                concat!(
+                    r#"{{"run_id": "an-run", "rank": 0, "attempt": 1, "step": {step}, "lr": [{lr}, 9.0], "#,
+                    r#""grad_norms": {{"w.z": {step}.0, "w.a": 7.0}}, "#,
+                    r#""layers": {{"z.block": {{"mean": {step}.5, "std": 1.0}}, "a.block": {{"mean": -1.0, "std": 2.0}}}}, "#,
+                    r#""moe_stats": {{"router.0": {{"routed_tokens": {tokens}, "entropy": 0.25}}}}}}"#,
+                    "\n"
+                ),
+                step = step,
+                lr = 0.001 * (step + 1) as f64,
+                tokens = 10 + step,
+            )
+        })
+        .collect();
+    let batch = arrow::json::ReaderBuilder::new(schema)
+        .build(std::io::Cursor::new(rows))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let store = store();
+    store.storage.write_part(RUN, 0, 1, &[batch], 0, 2).await.unwrap();
+    let reader = store.reader();
+    for (query, wanted) in [
+        ("kind=lr", json!([[0, 0.001], [1, 0.002], [2, 0.003]])),
+        ("kind=param_grad&name=w.z", json!([[0, 0.0], [1, 1.0], [2, 2.0]])),
+        ("kind=layer&name=z.block.mean", json!([[0, 0.5], [1, 1.5], [2, 2.5]])),
+        (
+            "kind=moe&name=router.0.routed_tokens",
+            json!([[0, 10], [1, 11], [2, 12]]),
+        ),
+    ] {
+        let got = value(&reader.series(RUN, 0, &series_query(query), None).await.unwrap());
+        assert_eq!(norm(&got["points"]), norm(&wanted), "{query}");
+    }
+    let page = reader
+        .rows(RUN, 0, &rows_query("columns=layers,moe_stats,lr&to_step=1"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.text(),
+        r#"{"rows":[{"run_id":"an-run","rank":0,"attempt":1,"step":0,"layers":{"z.block":{"mean":0.5,"std":1.0},"a.block":{"mean":-1.0,"std":2.0}},"moe_stats":{"router.0":{"routed_tokens":10,"entropy":0.25}},"lr":[0.001,9.0]}],"stored_through":{"attempt":1,"step":2},"held":null}"#
+    );
 }

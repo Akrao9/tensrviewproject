@@ -251,7 +251,13 @@ async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
     let (request, _) = request.into_parts();
     let mut response = match answer(&api, &request).await {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => {
+            // Section 2.5: `internal` is anything else, and the log has the cause.
+            if error.status == 500 {
+                eprintln!("tensorquill-server: read API {}: {}", request.uri.path(), error.message);
+            }
+            error_response(&error)
+        }
     };
     let headers = response.headers_mut();
     for (name, value) in FRAME_HEADERS {
