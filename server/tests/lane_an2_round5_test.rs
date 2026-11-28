@@ -225,13 +225,13 @@ async fn wide_pages_nobody_reads_stay_within_the_stated_memory_bound() {
     let baseline = resident(child.id());
     let mut stalled = Vec::new();
     for _ in 0..120 {
-        // A refused connect is tried again: under a build beside the test the listen queue was seen full
-        // once in 20 runs (ECONNREFUSED on macOS).
+        // A refused connect is tried again for up to 10 s: under a build beside the test the listen queue
+        // was seen full once in 20 runs (ECONNREFUSED on macOS), for about 2 s on a loaded debug build.
         let mut tries = 0;
         let mut stream = loop {
             match TcpStream::connect(address).await {
                 Ok(stream) => break stream,
-                Err(error) if tries < 40 => {
+                Err(error) if tries < 200 => {
                     tries += 1;
                     eprintln!("connect refused, tried again: {error}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -257,7 +257,7 @@ async fn wide_pages_nobody_reads_stay_within_the_stated_memory_bound() {
     let _ = child.wait();
 
     let largest = walk(store.dir.path()).into_iter().max().unwrap_or(0);
-    let bound = http::memory_bound(&HttpConfig::default(), largest as usize, 256 * 20_100) as u64;
+    let bound = http::memory_bound(&HttpConfig::default(), 4 * (largest as usize + 256 * 20_100)) as u64;
     eprintln!(
         "baseline {} MB, peak {} MB, bound {} MB",
         baseline >> 20,

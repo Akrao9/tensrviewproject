@@ -119,9 +119,18 @@ impl Catalog {
     /// changed. Ok for every other setting, and
     /// for a path [`Catalog::start`] then opens.
     pub fn check_flag(config: &CatalogConfig, store_root: Option<&Path>) -> Result<(), String> {
-        let CatalogSetting::Path(_) = &config.setting else {
+        let CatalogSetting::Path(named) = &config.setting else {
             return Ok(());
         };
+        // Judged on the text given, before any `Path` method reads it: an empty name, and a name that
+        // ends with a slash (a folder's), are refused (lane AN-2, round 6).
+        let given = named.as_os_str().as_encoded_bytes();
+        if given.is_empty() {
+            return Err("--catalog '': give a file to keep the catalog in, or --catalog off".to_string());
+        }
+        if given.ends_with(b"/") {
+            return Err(refused_flag(named, "it names a folder (it ends with /); name a file"));
+        }
         // The store's ID only names a default place; a path given by the flag does not use it.
         match place::resolve(&config.setting, "", SCHEMA, store_root) {
             Place::Refused { line, .. } => Err(line),
