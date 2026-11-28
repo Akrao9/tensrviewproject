@@ -759,6 +759,7 @@ def test_a_slow_writer_s_stop_notice_holds_once_the_writer_has_ended(tmp_path, m
     assert sink.read_end_marker(path)["state"] == "not_closed"  # while the writer is still writing
     session._worker.join(DEADLINE)
     assert not session._worker.is_alive()
+    session._sink.close()  # close() leaves a sink its writer is still in open, as before: closed here
     read = sink.read_end_marker(path)
     assert (read["state"], read["reason"]) == ("capture_stopped", "writer_behind"), read
     assert json.loads(sink.stop_notice_path(path).read_text())["records_bytes"] == path.stat().st_size
