@@ -292,7 +292,7 @@ pub fn start(listener: std::net::TcpListener, api: Arc<Api>) -> std::io::Result<
     let threads = api.config.worker_threads.max(1);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
-        .max_blocking_threads(api.config.max_reads.max(1) * 4 + 8)
+        .max_blocking_threads(api.config.max_reads.max(1) + 2)
         .thread_name("tensorquill-http")
         .enable_all()
         .build()?;

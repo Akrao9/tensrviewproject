@@ -167,11 +167,15 @@ impl Json {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-            Json::Int(value) => out.push_str(&value.to_string()),
-            Json::UInt(value) => out.push_str(&value.to_string()),
+            Json::Int(value) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("{value}"));
+            }
+            Json::UInt(value) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("{value}"));
+            }
             Json::Float(value) => write_float(out, *value),
             Json::Float32(value) if value.is_finite() => {
-                out.push_str(&serde_json::to_string(value).unwrap_or_else(|_| "null".into()))
+                let _ = std::fmt::Write::write_fmt(out, format_args!("{value:?}"));
             }
             Json::Float32(value) => write_float(out, f64::from(*value)),
             Json::Str(text) => write_str(out, text),
@@ -206,18 +210,38 @@ impl Json {
     }
 }
 
+/// A finite number in Rust's shortest form that reads back as the same number (`{:?}`: `1.0`, `0.1`,
+/// `1e21`), written in place with no allocation; a non-finite one as the SDK's string.
 fn write_float(out: &mut String, value: f64) {
+    use std::fmt::Write;
     if value.is_nan() {
         out.push_str("\"nan\"");
     } else if value.is_infinite() {
         out.push_str(if value > 0.0 { "\"inf\"" } else { "\"-inf\"" });
     } else {
-        out.push_str(&serde_json::to_string(&value).unwrap_or_else(|_| "null".into()));
+        let _ = write!(out, "{value:?}");
     }
 }
 
+/// A JSON string, escaped in place (`"`, `\\`, and every control character).
 fn write_str(out: &mut String, text: &str) {
-    out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()));
+    use std::fmt::Write;
+    out.reserve(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 impl From<bool> for Json {
@@ -1548,6 +1572,10 @@ impl StoreReader {
     }
 }
 
+fn text_of_array(array: &dyn Array, row: usize) -> Option<&str> {
+    text(array, row)
+}
+
 /// A number from a numeric column at `row`; none for a null or another type.
 fn number(array: &dyn Array, row: usize) -> Option<f64> {
     if row >= array.len() || array.is_null(row) {
@@ -1997,12 +2025,50 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(work).await.map_err(ReadError::internal)
 }
 
-/// One scanned row: its place in the scan's order, and its JSON text.
+/// One scanned row: its place in the scan's order, and its JSON text, a string of its own. A page's rows
+/// are many middle-sized strings, which this Mac's allocator gives back to its own pools after a page;
+/// one string a part (tried on Nov 28, 2026) left the server's footprint about twice as high under four
+/// wide readers, the freed large blocks being kept in the allocator's cache.
 struct ScanRow {
     key: (usize, i64),
     attempt: i64,
     step: i64,
     text: String,
+}
+
+impl ScanRow {
+    fn len(&self) -> usize {
+        self.text.len() + 1
+    }
+}
+
+/// What a scan holds between parts: the rows kept.
+#[derive(Default)]
+struct Scanned {
+    rows: Vec<ScanRow>,
+}
+
+impl Scanned {
+    /// Sorts the rows and keeps what a page can use: at most `page_size + 1` rows, and no row after the
+    /// first that takes the page past `PAGE_BYTES`. Gives whether the page is full.
+    fn trim(&mut self, page_size: usize) -> bool {
+        self.rows.sort_by_key(|row| row.key);
+        let mut size = 0usize;
+        let mut keep = 0usize;
+        for row in &self.rows {
+            if keep > page_size || size > PAGE_BYTES {
+                break;
+            }
+            size += row.len();
+            keep += 1;
+        }
+        self.rows.truncate(keep);
+        self.rows.len() > page_size || size > PAGE_BYTES
+    }
+
+    fn text<'a>(&self, row: &'a ScanRow) -> &'a str {
+        &row.text
+    }
 }
 
 /// What a scan keeps of a part's rows, and in what order (section 3.2).
@@ -2041,14 +2107,16 @@ impl Plan {
             && self.after.is_none_or(|after| self.key(attempt, step) > after)
     }
 
-    /// The rows of one part this page can use, as JSON text, in the part's order, at most a page of them
-    /// (rows and bytes) while the part's rows come in order. Gives the part's columns and its rows.
-    fn scan(&self, bytes: Bytes, attempt: i64) -> Result<(Vec<String>, Vec<ScanRow>), String> {
+    /// The rows of one part this page can use, each written as JSON into a string of its own, in the
+    /// part's order, at most a page of them (rows and bytes) while the part's rows come in order; added
+    /// to `scanned`. Gives the part's columns.
+    fn scan(&self, bytes: Bytes, attempt: i64, scanned: &mut Scanned) -> Result<Vec<String>, String> {
         let mut rows: Vec<ScanRow> = Vec::new();
         let mut size = 0usize;
         let mut ordered = true;
         let mut wanted: Vec<String> = IDENTITY.iter().map(|name| name.to_string()).collect();
         wanted.extend(self.columns.iter().cloned());
+        let mut last_len = 256usize;
         let names = decode(bytes, &wanted, |batch| {
             let Some(steps) = batch.column_by_name("step") else {
                 return true;
@@ -2065,23 +2133,32 @@ impl Plan {
                 }
                 let key = self.key(attempt, step);
                 ordered &= rows.last().is_none_or(|last| last.key <= key);
-                let mut json = Json::obj()
-                    .with(
-                        "run_id",
-                        runs.and_then(|runs| text(runs.as_ref(), row)).unwrap_or(&self.run_id),
-                    )
-                    .with(
-                        "rank",
-                        ranks
-                            .and_then(|ranks| integer(ranks.as_ref(), row))
-                            .unwrap_or(self.rank.into()),
-                    )
-                    .with("attempt", attempt)
-                    .with("step", step);
+                // Sized from the row before, so a row's string is one allocation.
+                let mut text = String::with_capacity(last_len + last_len / 8);
+                text.push_str("{\"run_id\":");
+                write_str(
+                    &mut text,
+                    runs.and_then(|runs| text_of_array(runs.as_ref(), row))
+                        .unwrap_or(&self.run_id),
+                );
+                let rank = ranks
+                    .and_then(|ranks| integer(ranks.as_ref(), row))
+                    .unwrap_or(self.rank.into());
+                let _ = std::fmt::Write::write_fmt(
+                    &mut text,
+                    format_args!(",\"rank\":{rank},\"attempt\":{attempt},\"step\":{step}"),
+                );
                 for (name, column) in self.columns.iter().zip(&named) {
-                    json.push(name, column.map_or(Json::Null, |column| cell(column.as_ref(), row)));
+                    text.push(',');
+                    write_str(&mut text, name);
+                    text.push(':');
+                    match column {
+                        Some(column) => write_cell(column.as_ref(), row, &mut text),
+                        None => text.push_str("null"),
+                    }
                 }
-                let text = json.text();
+                text.push('}');
+                last_len = text.len();
                 size += text.len() + 1;
                 rows.push(ScanRow {
                     key,
@@ -2095,25 +2172,79 @@ impl Plan {
             }
             true
         })?;
-        Ok((names, rows))
+        scanned.rows.extend(rows);
+        Ok(names)
     }
 }
 
-/// Sorts what a scan holds and keeps what a page can use: at most `page_size + 1` rows, and no row
-/// after the first that takes the page past `PAGE_BYTES`. Gives whether the page is full.
-fn trim(rows: &mut Vec<ScanRow>, page_size: usize) -> bool {
-    rows.sort_by_key(|row| row.key);
-    let mut size = 0usize;
-    let mut keep = 0usize;
-    for row in rows.iter() {
-        if keep > page_size || size > PAGE_BYTES {
-            break;
-        }
-        size += row.text.len() + 1;
-        keep += 1;
+/// A cell written as JSON in place, as [`cell`] gives it: maps and structs as objects in their stored
+/// order, lists as arrays, non-finite floats as the SDK's strings; the rest through [`cell`].
+fn write_cell(array: &dyn Array, row: usize, out: &mut String) {
+    if row >= array.len() || array.is_null(row) {
+        out.push_str("null");
+        return;
     }
-    rows.truncate(keep);
-    rows.len() > page_size || size > PAGE_BYTES
+    let write_list = |values: &ArrayRef, out: &mut String| {
+        out.push('[');
+        for at in 0..values.len() {
+            if at > 0 {
+                out.push(',');
+            }
+            write_cell(values.as_ref(), at, out);
+        }
+        out.push(']');
+    };
+    match array.data_type() {
+        DataType::Float64 => write_float(out, array.as_primitive::<Float64Type>().value(row)),
+        DataType::Float32 => Json::Float32(array.as_primitive::<Float32Type>().value(row)).write(out),
+        DataType::Int64 => {
+            let _ = std::fmt::Write::write_fmt(out, format_args!("{}", array.as_primitive::<Int64Type>().value(row)));
+        }
+        DataType::Int32 => {
+            let _ = std::fmt::Write::write_fmt(out, format_args!("{}", array.as_primitive::<Int32Type>().value(row)));
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => match text(array, row) {
+            Some(text) => write_str(out, text),
+            None => out.push_str("null"),
+        },
+        DataType::List(_) => write_list(&array.as_list::<i32>().value(row), out),
+        DataType::LargeList(_) => write_list(&array.as_list::<i64>().value(row), out),
+        DataType::Struct(_) => {
+            let fields = array.as_struct();
+            out.push('{');
+            for (at, (field, column)) in fields.fields().iter().zip(fields.columns()).enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                write_str(out, field.name());
+                out.push(':');
+                write_cell(column.as_ref(), row, out);
+            }
+            out.push('}');
+        }
+        DataType::Map(_, _)
+            if matches!(
+                array.as_map().keys().data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) =>
+        {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+            let (keys, values) = (map.keys(), map.values());
+            out.push('{');
+            for at in start..end {
+                if at > start {
+                    out.push(',');
+                }
+                write_str(out, text(keys.as_ref(), at).unwrap_or_default());
+                out.push(':');
+                write_cell(values.as_ref(), at, out);
+            }
+            out.push('}');
+        }
+        _ => cell(array, row).write(out),
+    }
 }
 
 impl StoreReader {
@@ -2302,28 +2433,24 @@ impl StoreReader {
         parts.sort_by_key(|part| key_of(part.attempt, part.first));
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut read: BTreeSet<Path> = BTreeSet::new();
-        let mut rows: Vec<ScanRow> = Vec::new();
+        let mut scanned = Scanned::default();
         let mut full = false;
         for part in &parts {
-            if full
-                && rows
-                    .last()
-                    .is_some_and(|last| key_of(part.attempt, part.first) > last.key)
-            {
+            let last_key = scanned.rows.last().map(|last| last.key);
+            if full && last_key.is_some_and(|last| key_of(part.attempt, part.first) > last) {
                 break;
             }
             let bytes = self.object_bytes(part).await?;
-            let (plan, attempt, mut held_rows) = (Arc::clone(&plan), part.attempt, std::mem::take(&mut rows));
+            let (plan, attempt, mut holding) = (Arc::clone(&plan), part.attempt, std::mem::take(&mut scanned));
             let page_size = query.page_size;
             let (names, kept, now_full) = blocking(move || {
-                let (names, scanned) = plan.scan(bytes, attempt)?;
-                held_rows.extend(scanned);
-                let full = trim(&mut held_rows, page_size);
-                Ok::<_, String>((names, held_rows, full))
+                let names = plan.scan(bytes, attempt, &mut holding)?;
+                let full = holding.trim(page_size);
+                Ok::<_, String>((names, holding, full))
             })
             .await?
             .map_err(|cause| ReadError::unreadable(&part.location, cause))?;
-            rows = kept;
+            scanned = kept;
             full = now_full;
             read.insert(part.location.clone());
             seen.extend(names);
@@ -2347,24 +2474,33 @@ impl StoreReader {
         let all = query.all;
         let stored_through = view.stored_through();
         blocking(move || {
-            let mut body = String::from("{\"rows\":[");
+            let capacity = scanned
+                .rows
+                .iter()
+                .take(page_size)
+                .map(ScanRow::len)
+                .sum::<usize>()
+                .min(PAGE_BYTES)
+                + 4096;
+            let mut body = String::with_capacity(capacity);
+            body.push_str("{\"rows\":[");
             let mut size = 0usize;
             let mut written = 0usize;
             let mut last: Option<(i64, i64)> = None;
-            for row in &rows {
-                if written >= page_size || (written > 0 && size + row.text.len() + 1 > PAGE_BYTES) {
+            for row in &scanned.rows {
+                if written >= page_size || (written > 0 && size + row.len() > PAGE_BYTES) {
                     break;
                 }
                 if written > 0 {
                     body.push(',');
                 }
-                body.push_str(&row.text);
-                size += row.text.len() + 1;
+                body.push_str(scanned.text(row));
+                size += row.len();
                 written += 1;
                 last = Some((row.attempt, row.step));
             }
             body.push(']');
-            if let (true, Some((attempt, step))) = (rows.len() > written, last) {
+            if let (true, Some((attempt, step))) = (scanned.rows.len() > written, last) {
                 let view_now = if all {
                     view.view_all(attempt).unwrap_or(Json::Null)
                 } else {
@@ -2386,7 +2522,7 @@ impl StoreReader {
             body.push_str(",\"held\":");
             held_json(held).write(&mut body);
             body.push('}');
-            drop(rows);
+            drop(scanned);
             body
         })
         .await
