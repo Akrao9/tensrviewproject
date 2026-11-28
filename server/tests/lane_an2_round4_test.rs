@@ -831,6 +831,9 @@ async fn sigterm_flushes_the_ingest_beside_the_reads_grace() {
             reads = Some(address.parse::<SocketAddr>().unwrap());
         }
     }
+    // The rest of the server's standard output is read to its end: the server stops when a line it writes there
+    // finds the pipe closed, and its URL line comes after the address line.
+    std::thread::spawn(move || lines.for_each(drop));
     let schema = Arc::new(Schema::new(vec![
         Field::new("schema_version", DataType::Int32, false),
         Field::new("run_id", DataType::Utf8, false),

@@ -398,6 +398,9 @@ async fn half_open_connections_do_not_starve_flight_or_health() {
                 http = Some(address.parse::<SocketAddr>().unwrap());
             }
         }
+        // The rest of the server's standard output is read to its end: the server stops when a line it writes
+        // there finds the pipe closed, and its URL line comes after the address line.
+        std::thread::spawn(move || lines.for_each(drop));
         (flight, http)
     })
     .await

@@ -369,7 +369,11 @@ fn spawn_binary(store: &FsPath, state: &FsPath) -> (std::process::Child, SocketA
     loop {
         let line = lines.next().unwrap().unwrap();
         if let Some(address) = line.strip_prefix("tensorquill-server http on ") {
-            return (child, address.parse().unwrap());
+            let address = address.parse().unwrap();
+            // The rest of the server's standard output is read to its end: the server stops when a line it writes there
+            // finds the pipe closed, and its URL line comes after the address line (seen on CI's Linux runner).
+            std::thread::spawn(move || lines.for_each(drop));
+            return (child, address);
         }
     }
 }
