@@ -509,6 +509,14 @@ fn apply_event(
     event: &CatalogEvent,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
+    // A run whose ID the read API takes for none (`read::possible_run_id`: longer than a folder's name,
+    // which ingest alone does not refuse) is not a run here either, as a build passes its folder over.
+    if event
+        .run_id()
+        .is_some_and(|run_id| !crate::read::possible_run_id(run_id))
+    {
+        return Ok(());
+    }
     // Every run the store holds an object of is a run of the catalog, as a build lists it, before its
     // first status or manifest.
     if let Some(run_id) = event.run_id() {

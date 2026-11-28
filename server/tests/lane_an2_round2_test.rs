@@ -406,12 +406,21 @@ async fn half_open_connections_do_not_starve_flight_or_health() {
         }
     }
     let began = Instant::now();
-    let channel = tonic::transport::Channel::from_shared(format!("http://{}", flight.unwrap()))
+    // A refused connect is tried again for up to 2 s: under a build beside the test, the kernel's listen
+    // queue was seen full once in 60 runs (ECONNREFUSED on macOS), a client's matter, not the server's.
+    let endpoint = tonic::transport::Channel::from_shared(format!("http://{}", flight.unwrap()))
         .unwrap()
-        .connect_timeout(Duration::from_secs(5))
-        .connect()
-        .await
-        .expect("Flight takes a connection");
+        .connect_timeout(Duration::from_secs(5));
+    let channel = loop {
+        match endpoint.connect().await {
+            Ok(channel) => break channel,
+            Err(error) if began.elapsed() < Duration::from_secs(2) => {
+                eprintln!("Flight connect refused, tried again: {error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("Flight takes a connection: {error}"),
+        }
+    };
     let mut client = arrow_flight::FlightClient::new(channel);
     let answered = tokio::time::timeout(Duration::from_secs(5), client.do_get(arrow_flight::Ticket::new("x"))).await;
     assert!(answered.is_ok(), "Flight did not answer within 5 s");
@@ -540,7 +549,13 @@ async fn a_client_that_stops_reading_holds_its_read_until_the_write_timeout() {
         .await
         .unwrap();
     let began = Instant::now();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The stalled page is built (its first bytes are on the socket) before the others ask: under load a
+    // debug build takes longer than `busy_after` to build it, and the one read permit is held meanwhile.
+    let mut first = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(20), stalled.peek(&mut first))
+        .await
+        .expect("the stalled page was never built")
+        .unwrap();
     let (status, body) = get(address, WIDE).await;
     assert_eq!(
         (status, code(&body)),
