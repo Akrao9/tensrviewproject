@@ -2629,6 +2629,16 @@ struct ServerProcess {
     said: Arc<Mutex<Vec<String>>>,
 }
 
+/// A server a test did not stop (it failed first) is killed with it, never left running.
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn server_process(args: &[&str], homes: &Path) -> ServerProcess {
     server_process_with(args, homes, &[])
 }
