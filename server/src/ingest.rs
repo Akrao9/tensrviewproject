@@ -1419,7 +1419,7 @@ impl Ingest {
                         self.confirm_refusal(key, column, end_byte_offset, claimed_start, ack)
                             .await;
                     }
-                    return Err(refused.status);
+                    return Err(rows_refused(refused));
                 }
             }
         };
@@ -3426,6 +3426,27 @@ struct Refused {
     column: Option<&'static str>,
     status: Status,
 }
+
+/// The status of a batch refused for its rows' own content (`decoded_rows`'s `INVALID_ARGUMENT`: a key column
+/// missing or of another type, a negative step, seq or attempt), which the same rows sent again unchanged meet again,
+/// marked so that a folder's reader can leave them out: `tensorquill-refused: rows`, and the column in
+/// `tensorquill-refused-column` when there is one (lane FR-2, round 5). A fault of the server's own is not marked.
+fn rows_refused(refused: Refused) -> Status {
+    let mut status = refused.status;
+    if status.code() == tonic::Code::InvalidArgument {
+        status
+            .metadata_mut()
+            .insert(ROWS_REFUSED_KEY, tonic::metadata::MetadataValue::from_static("rows"));
+        if let Some(column) = refused.column.and_then(|column| column.parse().ok()) {
+            status.metadata_mut().insert(ROWS_REFUSED_COLUMN_KEY, column);
+        }
+    }
+    status
+}
+
+/// The marker of [`rows_refused`] and its column.
+pub const ROWS_REFUSED_KEY: &str = "tensorquill-refused";
+pub const ROWS_REFUSED_COLUMN_KEY: &str = "tensorquill-refused-column";
 
 /// Drops the rows that cannot be stored and says how many, by key (RS10): first the rows whose run,
 /// rank, step, attempt or schema version is null, by the first null key of each row in that order;

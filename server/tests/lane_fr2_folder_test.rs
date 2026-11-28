@@ -572,8 +572,20 @@ enum Event {
 }
 
 /// Stores every batch at once: each is acknowledged as soon as it is sent, unless `hold` is set.
+/// The stand-in's ways of not taking rows that are not about a line (round 5): every row refused for 0.5 s in
+/// each 2 s from `start` (shifted by `phase`) until `until`; rows newer than the rank's newest taken refused while
+/// the ones it holds are taken; and when each put came.
+#[derive(Default)]
+struct Modes {
+    flap: Mutex<Option<(std::time::Instant, Duration, std::time::Instant)>>,
+    refuse_new: AtomicBool,
+    high: Mutex<BTreeMap<i32, i64>>,
+    put_times: Mutex<Vec<std::time::Instant>>,
+}
+
 #[derive(Default)]
 struct StandIn {
+    modes: Arc<Modes>,
     events: Arc<Mutex<Vec<Event>>>,
     hold: Arc<std::sync::atomic::AtomicBool>,
     /// The open rows fail at their next acknowledgement, as ingest ends a stream it refuses.
@@ -590,6 +602,7 @@ struct StandIn {
 }
 
 struct StandInRows {
+    modes: Arc<Modes>,
     key: RankKey,
     events: Arc<Mutex<Vec<Event>>>,
     hold: Arc<std::sync::atomic::AtomicBool>,
@@ -618,17 +631,49 @@ impl RankRows for StandInRows {
             panic!("a put that panics, from a lane FR-2 test");
         }
         self.puts.fetch_add(1, Ordering::SeqCst);
+        self.modes.put_times.lock().unwrap().push(std::time::Instant::now());
         let steps = steps_of(&batch);
+        // Not taking rows now (not about a line): untyped.
+        if self.refuse_all.load(Ordering::SeqCst) && !steps.is_empty() {
+            return Err(SinkError::Failed(
+                "InvalidArgument: this sink takes no row now".to_string(),
+            ));
+        }
+        if let Some((start, phase, until)) = *self.modes.flap.lock().unwrap() {
+            let now = std::time::Instant::now();
+            if now < until && ((now - start + phase).as_millis() % 2000) < 500 && !steps.is_empty() {
+                return Err(SinkError::Busy(
+                    "Unavailable: this sink refuses rows for a while".to_string(),
+                ));
+            }
+        }
+        let high = self
+            .modes
+            .high
+            .lock()
+            .unwrap()
+            .get(&self.key.rank)
+            .copied()
+            .unwrap_or(-1);
+        if self.modes.refuse_new.load(Ordering::SeqCst) && steps.iter().any(|step| *step > high) {
+            return Err(SinkError::Failed("InvalidArgument: no new row is taken".to_string()));
+        }
+        // A typed refusal: these rows, refused again unchanged.
         let refused = self
             .refuse_steps
             .lock()
             .unwrap()
             .iter()
             .any(|step| steps.contains(step));
-        if (self.refuse_all.load(Ordering::SeqCst) && !steps.is_empty()) || refused {
+        if refused {
             return Err(SinkError::Refused(
                 "InvalidArgument: a row this sink does not take".to_string(),
             ));
+        }
+        if let Some(top) = steps.iter().max() {
+            let mut high = self.modes.high.lock().unwrap();
+            let entry = high.entry(self.key.rank).or_insert(-1);
+            *entry = (*entry).max(*top);
         }
         let position = metadata["end_byte_offset"].as_u64().unwrap();
         self.events.lock().unwrap().push(Event::Batch {
@@ -666,6 +711,7 @@ impl FolderSink for StandIn {
     async fn rows(&self, key: &RankKey) -> Result<StandInRows, SinkError> {
         self.events.lock().unwrap().push(Event::Open(key.clone()));
         Ok(StandInRows {
+            modes: self.modes.clone(),
             key: key.clone(),
             events: self.events.clone(),
             hold: self.hold.clone(),
@@ -1099,10 +1145,11 @@ async fn a_stream_that_fails_is_sent_again_from_the_offset_stored() {
     assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
     assert_eq!(f.stored_offset(), Some(size(&path) / 3));
     sink.fail.store(true, Ordering::SeqCst);
-    assert!(f.pass().await.is_err());
+    // Round 5: rows that fail are ingest not taking rows now: the rank waits (1 s at most), then sends again.
+    assert_eq!(f.pass().await, Ok(Step::IngestWaits));
     assert!(!f.has_stream());
     sink.hold.store(false, Ordering::SeqCst);
-    catch_up(&mut f).await;
+    drive_until(&mut f, Duration::from_secs(10), size(&path)).await;
     // Sent again from the offset stored, on a new stream: nothing skipped, the stored rows not sent again.
     assert_eq!(sink.steps(), vec![0, 1, 2, 3, 4, 5, 2, 3, 4, 5]);
     assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count(), 2);
@@ -3770,8 +3817,11 @@ async fn r4_adjacent_refused_lines_mid_file_are_left_out_and_the_rest_stored() {
         assert_eq!(watermarked(&sink), want, "{run} refused from {first}");
         let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
         assert_eq!(saved.lines_left_out, run as u64, "{run} refused from {first}");
+        // Each bad line: the batch from it halved (at most 9 puts for 500 lines), the line put alone, and a batch of
+        // no row that stores it at once.
         let puts = sink.puts.load(Ordering::SeqCst);
-        assert!(puts <= 40 + 2 * run as usize, "{puts} puts for {run} refused lines");
+        eprintln!("{run} adjacent refused lines from {first}: {puts} puts");
+        assert!(puts <= 20 + 12 * run as usize, "{puts} puts for {run} refused lines");
     }
 }
 
@@ -3821,11 +3871,9 @@ async fn r4_a_refusal_of_everything_for_a_while_leaves_nothing_out() {
     assert_eq!(saved.lines_left_out, 0);
 }
 
-/// Every line refused for good on a finished folder: nothing is left out, ever, and the rank never reads its end.
-/// The first line is found by halving and refused alone; the line after it is refused too, so the rank waits on the
-/// first, says so in Progress, and tries it again 1 s, 2 s, 4 s ... apart, each try reaching as many lines after it
-/// as the wait has seconds (no row is held at byte 0 to put again): 36 puts over the 40 s the review asked for
-/// (`FR2_REFUSE_SECONDS`), then 31 every 30 s.
+/// Every put refused for good, not typed (round 5): nothing is left out, ever, the rank never reads its end, and it
+/// waits and says so; one put of one line a try, 1 s doubling to 30 s on the clock, each between half and all of it:
+/// at most 6 puts in the 40 s the review asked for (`FR2_REFUSE_SECONDS`).
 #[tokio::test]
 async fn r4_a_refusal_of_everything_for_good_waits_and_leaves_nothing_out() {
     let seconds: u64 = std::env::var("FR2_REFUSE_SECONDS")
@@ -3840,21 +3888,16 @@ async fn r4_a_refusal_of_everything_for_good_waits_and_leaves_nothing_out() {
             .ranks
             .first()
             .and_then(|rank| rank.problem.clone())
-            .is_some_and(|problem| problem.contains("waits on"))
+            .is_some_and(|problem| {
+                problem.contains("waits: ingest refuses rows") && problem.contains("nothing is left out")
+            })
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while !waits(&progress) {
-        assert!(std::time::Instant::now() < deadline, "{:?}", progress.snapshot().ranks);
-        let _ = f.pass().await;
-    }
-    let probed = sink.puts.load(Ordering::SeqCst);
-    assert!(probed <= 20, "{probed} puts before the rank waits");
     let until = std::time::Instant::now() + Duration::from_secs(seconds);
     while std::time::Instant::now() < until {
         let _ = f.pass().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let puts = sink.puts.load(Ordering::SeqCst) - probed;
+    let puts = sink.puts.load(Ordering::SeqCst);
     let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap();
     assert!(
         saved.as_ref().is_none_or(|s| s.lines_left_out == 0 && s.offset == 0),
@@ -3863,20 +3906,11 @@ async fn r4_a_refusal_of_everything_for_good_waits_and_leaves_nothing_out() {
     let rank = progress.snapshot().ranks[0].clone();
     assert!(
         rank.ended.is_none(),
-        "a rank whose lines are all refused never reads its end"
+        "a rank whose rows are all refused never reads its end"
     );
+    assert_eq!(rank.lines_left_out, 0);
     assert!(waits(&progress), "{:?}", rank.problem);
-    // Each try puts the line and as many lines after it as the wait has seconds (no row is held at byte 0).
-    let (mut at, mut wait, mut most) = (0u64, 1u64, 2usize);
-    loop {
-        at += wait;
-        if at > seconds {
-            break;
-        }
-        most += 1 + wait.min(30) as usize;
-        wait = (wait * 2).min(30);
-    }
-    assert!(puts <= most, "{puts} puts in {seconds} s of waiting (at most {most})");
+    assert!(puts <= 7, "{puts} puts in {seconds} s");
     assert!(watermarked(&sink).is_empty());
 }
 
@@ -4165,17 +4199,19 @@ async fn r4_refused_lines_after_a_restart_behind_a_line_left_out() {
     assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 3));
 }
 
-/// Round 4, the witnesses across ranks: a rank whose one line is refused, with no row of its own to put again and
-/// no line after it, waits; once another rank of the folder has a row taken between two of its refusals, ingest is
-/// known to take rows, and the line is left out and the rank reads its end.
+/// Round 5: rows of another rank taken prove nothing about this one: a rank whose one line is refused untyped
+/// waits and leaves nothing out while another rank's rows are taken beside it.
 #[tokio::test]
-async fn r4_a_row_of_another_rank_shows_that_ingest_takes_rows() {
+async fn r5_rows_of_another_rank_taken_leave_nothing_out() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fr-ranks.rank0.jsonl");
     write_records(&path, "fr-ranks", 0..1);
     end_marker(&path, "closed", size(&path));
     let other = dir.path().join("fr-ranks.rank1.jsonl");
     std::fs::write(&other, "").unwrap();
+    for step in 0..3 {
+        append(&other, &line_of("fr-ranks", 1, 1, step));
+    }
     let both = shared();
     let refusing = Arc::new(StandIn::default());
     refusing.refuse_all.store(true, Ordering::SeqCst);
@@ -4210,29 +4246,439 @@ async fn r4_a_row_of_another_rank_shows_that_ingest_takes_rows() {
         Progress::default(),
         None,
     );
-    let waits = |progress: &Progress| {
-        progress
-            .snapshot()
-            .ranks
-            .first()
-            .and_then(|rank| rank.problem.clone())
-            .is_some_and(|problem| problem.contains("waits on"))
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !waits(&progress) {
-        assert!(std::time::Instant::now() < deadline);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < until {
         let _ = f.pass().await;
+        let _ = g.pass().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // Rank 0 waits; rank 1 has a row taken, then rank 0's next try sees it.
-    let _ = f.pass().await;
-    let _ = f.pass().await;
-    assert!(waits(&progress) && progress.snapshot().ranks[0].ended.is_none());
-    for step in 0..3 {
-        append(&other, &line_of("fr-ranks", 1, 1, step));
+    assert_eq!(watermarked(&taking), vec![0, 1, 2]);
+    let saved = offsets.read("fr-ranks.rank0.jsonl").await.unwrap();
+    assert!(saved.is_none_or(|s| s.lines_left_out == 0 && s.offset == 0));
+    let rank = progress.snapshot().ranks[0].clone();
+    assert!(rank.ended.is_none() && rank.problem.unwrap_or_default().contains("waits: ingest refuses rows"));
+}
+
+// --- Round 5: a line is left out only on a typed refusal ---------------------------------------------------------
+
+/// Real ingest's refusals through FolderSink, with batches built by hand (no line the converter makes reaches a
+/// refusal of content today): a key column of another type and a negative step are typed (ingest marks them
+/// `tensorquill-refused: rows`), a batch metadata version ingest does not read is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_real_ingest_types_a_refusal_of_rows_and_only_that() {
+    use arrow::array::{Int32Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    let dir = tempfile::tempdir().unwrap();
+    let ingest = ingest_live(&dir.path().join("store"));
+    let sink = Fr4Sink::new(ingest.clone());
+    let key = RankKey {
+        run_id: "fr-typed".into(),
+        rank: 0,
+    };
+    let batch = |step: Arc<dyn Array>| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("schema_version", DataType::Int32, false),
+            Field::new("run_id", DataType::Utf8, false),
+            Field::new("rank", DataType::Int32, false),
+            Field::new("step", step.data_type().clone(), true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["fr-typed"])),
+                Arc::new(Int32Array::from(vec![0])),
+                step,
+            ],
+        )
+        .unwrap()
+    };
+    let metadata = |version: i64, end: u64| {
+        json!({"schema_version": version, "run_id": "fr-typed", "rank": 0, "min_step": 0, "max_step": 0,
+               "end_byte_offset": end, "start_byte_offset": end - 10})
+    };
+    let mut rows = sink.rows(&key).await.unwrap();
+    let wrong_type = rows
+        .put(batch(Arc::new(StringArray::from(vec!["7"]))), metadata(2, 10))
+        .await;
+    assert!(
+        matches!(&wrong_type, Err(SinkError::Refused(why)) if why.contains("step")),
+        "{wrong_type:?}"
+    );
+    let mut rows = sink.rows(&key).await.unwrap();
+    let negative = rows
+        .put(batch(Arc::new(Int64Array::from(vec![-3]))), metadata(2, 20))
+        .await;
+    assert!(matches!(&negative, Err(SinkError::Refused(_))), "{negative:?}");
+    let mut rows = sink.rows(&key).await.unwrap();
+    let version = rows
+        .put(batch(Arc::new(Int64Array::from(vec![3]))), metadata(99, 30))
+        .await;
+    assert!(
+        matches!(&version, Err(error) if !matches!(error, SinkError::Refused(_))),
+        "{version:?}"
+    );
+    let mut rows = sink.rows(&key).await.unwrap();
+    assert!(rows
+        .put(batch(Arc::new(Int64Array::from(vec![3]))), metadata(2, 40))
+        .await
+        .is_ok());
+}
+
+/// A sink over real ingest that turns the steps it is given negative before they reach it: the converter and
+/// ingest made to disagree, so that real ingest's typed refusal reaches the reader through its own lines.
+struct Mangle {
+    inner: Fr4Sink,
+    bad: Arc<BTreeSet<i64>>,
+}
+
+struct MangleRows {
+    inner: <Fr4Sink as FolderSink>::Rows,
+    bad: Arc<BTreeSet<i64>>,
+}
+
+impl RankRows for MangleRows {
+    async fn put(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        let batch = match batch.schema().index_of("step") {
+            Ok(at) if steps_of(&batch).iter().any(|step| self.bad.contains(step)) => {
+                let steps = batch.column(at).as_any().downcast_ref::<Int64Array>().unwrap();
+                let turned: Int64Array = steps
+                    .iter()
+                    .map(|step| step.map(|step| if self.bad.contains(&step) { -1 - step } else { step }))
+                    .collect();
+                let mut columns = batch.columns().to_vec();
+                columns[at] = Arc::new(turned);
+                RecordBatch::try_new(batch.schema(), columns).unwrap()
+            }
+            _ => batch,
+        };
+        self.inner.put(batch, metadata).await
     }
-    drive_until(&mut g, Duration::from_secs(10), size(&other)).await;
-    drive_until(&mut f, Duration::from_secs(10), size(&path)).await;
-    let saved = offsets.read("fr-ranks.rank0.jsonl").await.unwrap().unwrap();
-    assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 1));
-    assert!(progress.snapshot().ranks[0].ended.is_some());
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        self.inner.acknowledged()
+    }
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        self.inner.flush().await
+    }
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        self.inner.close().await
+    }
+}
+
+impl FolderSink for Mangle {
+    type Rows = MangleRows;
+    async fn rows(&self, key: &RankKey) -> Result<MangleRows, SinkError> {
+        Ok(MangleRows {
+            inner: self.inner.rows(key).await?,
+            bad: self.bad.clone(),
+        })
+    }
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        self.inner.beat(key, bytes).await
+    }
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
+        self.inner.end(key, end, attempt).await
+    }
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.inner.liveness(key, not_checked).await
+    }
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.inner.lines_counted(key, skipped, left_out).await
+    }
+    fn writers(&self, key: &RankKey, files: &[String]) {
+        self.inner.writers(key, files)
+    }
+}
+
+/// One folder of 300 lines read into a store of its own through real ingest, the given steps turned negative on
+/// their way (a typed refusal); its offset and its run's status (watchdog.json) once written.
+async fn through_real_ingest(bad: &[i64]) -> (Saved, Value, Vec<i64>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-wd.rank0.jsonl");
+    write_records(&path, "fr-wd", 0..300);
+    end_marker(&path, "closed", size(&path));
+    let ingest = ingest_live(&store);
+    let _flusher = ingest.spawn_flusher();
+    let sink = Arc::new(Mangle {
+        inner: Fr4Sink::new(ingest.clone()),
+        bad: Arc::new(bad.iter().copied().collect()),
+    });
+    let offsets = Arc::new(Memory::default());
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-wd".into(),
+            rank: 0,
+        },
+        records_name("fr-wd.rank0.jsonl").unwrap(),
+        records.clone(),
+        sink,
+        offsets.clone(),
+        shared(),
+        read_config(500),
+        Progress::default(),
+        None,
+    );
+    drive_until(&mut f, Duration::from_secs(60), size(&path)).await;
+    ingest.write_watchdog().await;
+    let status: Value =
+        serde_json::from_slice(&std::fs::read(store.join("runs/fr-wd/watchdog.json")).unwrap()).unwrap();
+    let steps = stored(&store, "fr-wd").into_iter().map(|(_, step)| step).collect();
+    (offsets.read("fr-wd.rank0.jsonl").await.unwrap().unwrap(), status, steps)
+}
+
+/// The paths where two JSON values differ.
+fn differ(a: &Value, b: &Value, at: String, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for key in x.keys().chain(y.keys()).collect::<BTreeSet<_>>() {
+                differ(
+                    x.get(key).unwrap_or(&Value::Null),
+                    y.get(key).unwrap_or(&Value::Null),
+                    format!("{at}/{key}"),
+                    out,
+                );
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (i, (x, y)) in x.iter().zip(y).enumerate() {
+                differ(x, y, format!("{at}/{i}"), out);
+            }
+        }
+        _ if a != b => out.push(at),
+        _ => {}
+    }
+}
+
+/// Round 5 through real ingest: four lines whose rows ingest refuses (typed) are found, left out and counted, the
+/// rest stored; the run's status against the same folder read whole differs in nothing but the lines left out and
+/// what the steps change, and its rows not newer stay 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_typed_refusals_through_real_ingest_leave_the_status_clean() {
+    let bad = [100, 101, 102, 103];
+    let (saved, status, steps) = through_real_ingest(&bad).await;
+    let (whole, clean, all) = through_real_ingest(&[]).await;
+    assert_eq!((saved.lines_left_out, whole.lines_left_out), (4, 0));
+    assert_eq!(steps, (0..300).filter(|s| !bad.contains(s)).collect::<Vec<_>>());
+    assert_eq!(all, (0..300).collect::<Vec<_>>());
+    let mut paths = Vec::new();
+    differ(&status, &clean, String::new(), &mut paths);
+    eprintln!("status paths that differ: {paths:?}");
+    let text = status.to_string();
+    assert!(
+        !text.contains("\"rows_not_newer\":1") && !text.contains("\"rows_not_newer\": 1"),
+        "{text}"
+    );
+    for path in &paths {
+        assert!(
+            [
+                "lines_left_out",
+                "_at",
+                "time",
+                "seconds",
+                "updated",
+                "written",
+                "store_id",
+                "steps",
+                "step"
+            ]
+            .iter()
+            .any(|allowed| path.contains(allowed)),
+            "{path} differs: {paths:?}"
+        );
+    }
+}
+
+/// Round 5: once ingest does not take rows, the tries come on the clock, 1 s doubling to 30 s, each drawn between
+/// half and all of it, one put a try (here five tries in 32 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_the_waits_are_on_the_clock_doubling_with_jitter() {
+    let (_dir, sink, _, progress, f) = refusing(500, [], false);
+    sink.refuse_all.store(true, Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(f.with_stop(stopped).run());
+    tokio::time::sleep(Duration::from_secs(32)).await;
+    stop.send(true).unwrap();
+    let _ = task.await;
+    let times = sink.modes.put_times.lock().unwrap().clone();
+    let gaps: Vec<f64> = times.windows(2).map(|pair| (pair[1] - pair[0]).as_secs_f64()).collect();
+    eprintln!("gaps between tries: {gaps:?}");
+    assert!(gaps.len() >= 4 && gaps.len() <= 5, "{gaps:?}");
+    let mut off = 0;
+    for (i, gap) in gaps.iter().enumerate() {
+        let wait = (1u64 << i).min(30) as f64;
+        assert!(
+            *gap >= wait * 0.5 - 0.05 && *gap <= wait + 0.3,
+            "try {i}: {gap} s for a wait of {wait} s: {gaps:?}"
+        );
+        if (gap - wait).abs() > 0.05 {
+            off += 1;
+        }
+    }
+    assert!(off > 0, "no wait drawn below its whole: {gaps:?}");
+    let problem = progress.snapshot().ranks[0].problem.clone().unwrap_or_default();
+    assert!(
+        problem.contains("waits: ingest refuses rows (since ") && problem.contains(" tries)"),
+        "{problem}"
+    );
+}
+
+/// Round 5, the review's third finding: a sink that refuses new rows but takes the ones it holds leaves nothing out:
+/// the rank waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_a_sink_that_takes_only_rows_it_holds_leaves_nothing_out() {
+    let (dir, sink, offsets, progress, mut f) = refusing(1000, [], false);
+    let path = dir.path().join("fr-refuse.rank0.jsonl");
+    drive_until(&mut f, Duration::from_secs(30), size(&path)).await;
+    sink.modes.refuse_new.store(true, Ordering::SeqCst);
+    for step in 1000..2000 {
+        append(&path, &line_of("fr-refuse", 0, 1, step));
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        let _ = f.pass().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!(saved.lines_left_out, 0);
+    assert_eq!(progress.snapshot().ranks[0].lines_left_out, 0);
+    assert_eq!(watermarked(&sink), (0..1000).collect::<Vec<_>>());
+    assert!(progress.snapshot().ranks[0]
+        .problem
+        .clone()
+        .unwrap_or_default()
+        .contains("waits: ingest refuses rows"));
+    sink.modes.refuse_new.store(false, Ordering::SeqCst);
+    drive_until(&mut f, Duration::from_secs(40), size(&path)).await;
+    assert_eq!(watermarked(&sink), (0..2000).collect::<Vec<_>>());
+}
+
+/// The steps a stand-in took of one rank, by the step watermark as ingest keeps it.
+fn watermarked_rank(sink: &StandIn, rank: i32) -> usize {
+    let mut high = -1;
+    let mut stored = 0;
+    for event in sink.events() {
+        if let Event::Batch { key, steps, .. } = event {
+            if key.rank == rank {
+                for step in steps {
+                    if step > high {
+                        stored += 1;
+                        high = step;
+                    }
+                }
+            }
+        }
+    }
+    stored
+}
+
+/// The review's flapping sink: every row refused (untyped) for 0.5 s in each 2 s, at phase 0 or a random phase,
+/// while `ranks` ranks of a folder get 5,000 lines each over 10 s; the refusals stop with the writing. For each of
+/// `runs` runs side by side: no line left out, and every rank caught up within 35 s of the sink's last refusal
+/// window. The worst catch-up, in seconds.
+async fn flapping(runs: usize, ranks: i32, random_phase: bool) -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut tasks = Vec::new();
+    for run_index in 0..runs {
+        tasks.push(tokio::spawn(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let run_id = format!("fr-flap{run_index}");
+            for rank in 0..ranks {
+                std::fs::write(dir.path().join(format!("{run_id}.rank{rank}.jsonl")), "").unwrap();
+            }
+            let phase = if random_phase {
+                let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+                hasher.write_usize(run_index);
+                Duration::from_millis(hasher.finish() % 2000)
+            } else {
+                Duration::ZERO
+            };
+            let sink = Arc::new(StandIn::default());
+            let start = std::time::Instant::now();
+            let until = start + Duration::from_secs(10);
+            *sink.modes.flap.lock().unwrap() = Some((start, phase, until));
+            let offsets = Arc::new(Memory::default());
+            let progress = Progress::default();
+            let mut config = FolderConfig::new(dir.path());
+            config.cores = Some(2);
+            config.filesystem = Some(FsKind::Local);
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let reader = tokio::spawn(run(config, sink.clone(), offsets.clone(), progress.clone(), async {
+                let _ = stopped.await;
+            }));
+            let folder = dir.path().to_path_buf();
+            let (writer_run, writer_ranks) = (run_id.clone(), ranks);
+            let writer = tokio::task::spawn_blocking(move || {
+                for tick in 0..500 {
+                    for rank in 0..writer_ranks {
+                        let mut text = String::new();
+                        for step in tick * 10..tick * 10 + 10 {
+                            text.push_str(&line_of(&writer_run, rank, 1, step));
+                        }
+                        append(&folder.join(format!("{writer_run}.rank{rank}.jsonl")), &text);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            writer.await.unwrap();
+            let last_window = until;
+            let deadline = last_window + Duration::from_secs(35);
+            let caught_up = loop {
+                if (0..ranks).all(|rank| watermarked_rank(&sink, rank) == 5000) {
+                    break std::time::Instant::now();
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "run {run_index}: not caught up 35 s after the last refusal window: {:?}",
+                    progress
+                        .snapshot()
+                        .ranks
+                        .iter()
+                        .map(|rank| (rank.rank, rank.bytes_stored, rank.problem.clone()))
+                        .collect::<Vec<_>>()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            let _ = stop.send(());
+            let _ = reader.await;
+            for rank in progress.snapshot().ranks {
+                assert_eq!(rank.lines_left_out, 0, "run {run_index}, rank {}", rank.rank);
+            }
+            for rank in 0..ranks {
+                if let Some(saved) = offsets.read(&format!("{run_id}.rank{rank}.jsonl")).await.unwrap() {
+                    assert_eq!(saved.lines_left_out, 0, "run {run_index}, rank {rank}");
+                }
+            }
+            caught_up.saturating_duration_since(last_window).as_secs_f64()
+        }));
+    }
+    let mut worst: f64 = 0.0;
+    for task in tasks {
+        worst = worst.max(task.await.unwrap());
+    }
+    worst
+}
+
+/// Round 5, the review's first and second findings, five runs of each sink (the hundred are run by hand:
+/// `r5_flapping_sinks_a_hundred_runs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_a_flapping_sink_leaves_nothing_out_and_every_rank_catches_up() {
+    let (a, b, c, d) = tokio::join!(
+        flapping(5, 1, false),
+        flapping(5, 1, true),
+        flapping(5, 8, false),
+        flapping(5, 8, true)
+    );
+    eprintln!("worst catch-up after the last refusal window: {a:.1} {b:.1} {c:.1} {d:.1} s");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn r5_flapping_sinks_a_hundred_runs() {
+    for (ranks, random) in [(1, false), (1, true), (8, false), (8, true)] {
+        let worst = flapping(100, ranks, random).await;
+        eprintln!("{ranks} rank(s), random phase {random}: 100 runs, worst catch-up {worst:.1} s");
+    }
 }
