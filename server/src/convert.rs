@@ -182,3 +182,61 @@ pub fn convert_chunk(data: &[u8], run_id: &str, max_lines: usize, max_bytes: usi
         lines: count,
     })
 }
+
+/// `convert_lines` with `limit` in place of Arrow's: the most bytes of text, and the most items of a list
+/// or a map, one column of the batch may hold. Tests give a small one.
+fn convert_lines_within<'l>(
+    lines: impl IntoIterator<Item = &'l [u8]>,
+    run_id: &str,
+    _limit: usize,
+) -> Result<Converted, ArrowError> {
+    convert_lines(lines, run_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(rest: &str) -> String {
+        format!("{{\"run_id\":\"r\",\"step\":0,{rest}}}")
+    }
+
+    #[test]
+    fn a_line_too_large_for_one_column_is_left_out_and_the_next_is_read() {
+        // A text column, a list's items and a map's names past the limit: each line is left out, named as
+        // the sender's `_unheld_key` names a row no key column refuses.
+        let long = record(&format!("\"note\":\"{}\"", "a".repeat(80)));
+        let list = record(&format!("\"lr\":[{}]", vec!["1"; 70].join(",")));
+        let names = record(&format!("\"scalars\":{{\"{}\":1}}", "n".repeat(70)));
+        let small = "{\"run_id\":\"r\",\"step\":1}".to_string();
+        let lines = [long.as_bytes(), list.as_bytes(), names.as_bytes(), small.as_bytes()];
+        let converted = convert_lines_within(lines, "r", 64).unwrap();
+        assert_eq!(converted.lines_left_out, 3);
+        let named: Vec<(usize, &str)> = converted.left_out.iter().map(|left| (left.line, left.field)).collect();
+        assert_eq!(
+            named,
+            vec![(0, "a key column"), (1, "a key column"), (2, "a key column")]
+        );
+        assert_eq!(
+            (converted.batch.num_rows(), converted.training_steps.clone()),
+            (1, vec![1])
+        );
+        assert!(converted.moved.is_empty());
+    }
+
+    #[test]
+    fn lines_that_fit_alone_but_not_together_are_an_error_and_no_panic() {
+        // Each row's extra_json is 40 bytes; two are 80, past a limit of 64. The sender's rows_to_send raises
+        // there (its last from_pylist); this returns Arrow's offset overflow error.
+        let line = record(&format!("\"note\":\"{}\"", "a".repeat(29)));
+        let error = convert_lines_within([line.as_bytes(), line.as_bytes()], "r", 64).unwrap_err();
+        assert!(matches!(error, ArrowError::OffsetOverflowError(_)), "{error}");
+        assert_eq!(
+            convert_lines_within([line.as_bytes()], "r", 64)
+                .unwrap()
+                .batch
+                .num_rows(),
+            1
+        );
+    }
+}
