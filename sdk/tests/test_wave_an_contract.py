@@ -1126,13 +1126,13 @@ def _scalar_store(root: Path, given: dict) -> Path:
         folder = rank / f"attempt={attempt}"
         folder.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.Table.from_pylist([flight.record_to_row(r) for r in records], schema=schema),
-                       folder / f"part-{records[0]['step']:08}-{records[-1]['step']:08}.parquet")
+                       folder / f"part-{records[0]['step']:08}-{records[-1]['step']:08}.parquet", compression="zstd")
     for attempt, records in scalar_only.items():
         records.sort(key=lambda record: record["seq"])
         folder = rank / f"attempt={attempt}"
         folder.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.Table.from_pylist([flight.record_to_row(r) for r in records], schema=schema),
-                       folder / f"scalars-{records[0]['seq']:08}-{records[-1]['seq']:08}.parquet")
+                       folder / f"scalars-{records[0]['seq']:08}-{records[-1]['seq']:08}.parquet", compression="zstd")
     (rank / "attempts.json").write_text(json.dumps({"schema_version": 1, "run_id": RUN, "rank": 0, "attempts": [
         {"attempt": attempt, "by": "claim"} for attempt in given["order"]]}))
     return root / "runs" / RUN
@@ -1158,7 +1158,6 @@ def test_pin_scalar_series_python_reader(tmp_path, name):
     assert evidence.scalar_series(run)[given["name"]] == points
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LANE_SCALARS)
 @pytest.mark.parametrize("name", ["scalar_series_merge", "scalar_series_rolled_back"])
 def test_target_scalar_series_over_http(tmp_path, server_factory, name):
     given, points = _resolved_scenario(name)
