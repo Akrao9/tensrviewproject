@@ -3239,11 +3239,15 @@ fn flight_sender(port: u16, run_id: &'static str) -> FlightSender {
                             _ => break,
                         },
                         _ = tick.tick() => {
+                            // Once stopped, only the steps sent and not acknowledged are sent again (a stream
+                            // that ended before their acknowledgement came), as the sender sends from its offset.
                             if st.load(Ordering::SeqCst) {
                                 if a.load(Ordering::SeqCst) >= s.load(Ordering::SeqCst) {
                                     return;
                                 }
-                                continue;
+                                if next > s.load(Ordering::SeqCst) {
+                                    continue;
+                                }
                             }
                             let batch = RecordBatch::try_new(schema.clone(), vec![
                                 Arc::new(Int32Array::from(vec![1])),
