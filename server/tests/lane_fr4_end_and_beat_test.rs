@@ -2518,3 +2518,609 @@ async fn the_runs_remembered_are_bounded_and_one_forgotten_is_read_from_the_stor
     assert_eq!(status_text(dir.path(), &runs[0]), before);
     assert!(ingest.runs_remembered() <= 5);
 }
+
+// --- round 5 of the lane's review ------------------------------------------------------------------------
+
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+async fn start_on_store(store: Arc<dyn object_store::ObjectStore>, config: IngestConfig) -> Server {
+    let ingest = Ingest::new(Storage::new(store, "".into()), config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = ingest.clone();
+    tokio::spawn(async move {
+        serve(listener, served, None, None, async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    Server {
+        address,
+        ingest,
+        _stop: stop,
+    }
+}
+
+/// `put` on a channel the caller keeps: the race test reuses one, so its thousands of streams do not use up the
+/// machine's ephemeral ports (a run of the file twenty times in a row once ran out of them, macOS, Nov 28, 2026).
+async fn put_on(channel: &Channel, messages: Vec<FlightData>) {
+    let (sender, outgoing) = mpsc::unbounded_channel::<Result<FlightData, FlightError>>();
+    for message in messages {
+        sender.send(Ok(message)).unwrap();
+    }
+    drop(sender);
+    let mut flight = FlightClient::new(channel.clone());
+    let mut acks = flight.do_put(UnboundedReceiverStream::new(outgoing)).await.unwrap();
+    while let Some(reply) = tokio::time::timeout(BOUND, acks.next())
+        .await
+        .expect("the call never ended")
+    {
+        reply.unwrap();
+    }
+}
+
+/// `open_stream` on a channel the caller keeps (see `put_on`).
+async fn open_stream_on(channel: &Channel, messages: Vec<FlightData>, acks_wanted: usize) -> Open {
+    let (sender, outgoing) = mpsc::unbounded_channel::<Result<FlightData, FlightError>>();
+    for message in messages {
+        sender.send(Ok(message)).unwrap();
+    }
+    let mut flight = FlightClient::new(channel.clone());
+    let mut acks = flight.do_put(UnboundedReceiverStream::new(outgoing)).await.unwrap();
+    for _ in 0..acks_wanted {
+        let reply = tokio::time::timeout(BOUND, acks.next())
+            .await
+            .expect("no acknowledgement");
+        reply.unwrap().unwrap();
+    }
+    Open { sender, acks }
+}
+
+/// The store question of a resumed job's stream of `rank` (no rows, offset 0).
+fn question_of(run: &str, rank: i32) -> Vec<FlightData> {
+    msgs_of(
+        run,
+        rank,
+        batch(run, 0..0),
+        &meta_of(run, rank, &(0..0), 0, RESUMED, None),
+        true,
+    )
+}
+
+/// A folder's batch metadata of `rank` (no claim), for rows or for none.
+fn fmeta(run: &str, rank: i32, steps: &std::ops::Range<i64>, end: i64) -> String {
+    let (min, max) = if steps.is_empty() {
+        (Value::Null, Value::Null)
+    } else {
+        (json!(steps.start), json!(steps.end - 1))
+    };
+    json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": min, "max_step": max, "end_byte_offset": end})
+        .to_string()
+}
+
+/// Ranks 0..n of a run finished over streams, then let go of.
+async fn settle_streams(server: &Server, run: &str, n: i32) {
+    for rank in 0..n {
+        finish_rank(server, run, rank, ATTEMPT).await;
+    }
+    server.ingest.write_watchdog().await;
+    server.ingest.write_watchdog().await;
+    assert!(
+        !server.ingest.watchdog_statuses().contains_key(run),
+        "{run} not let go of"
+    );
+}
+
+/// Ranks 0..n of a run finished through a folder's entries (rows 0..5, a beat, the end marker), let go of.
+async fn settle_folder(ingest: &Arc<Ingest>, run: &str, n: i32) {
+    for rank in 0..n {
+        let mut rows = ingest.folder_rows(run, rank).unwrap();
+        rows.put(
+            batch_of(run, rank, ATTEMPT, 0..5),
+            fmeta(run, rank, &(0..5), 50).as_bytes(),
+        )
+        .await
+        .unwrap();
+        rows.close().await.unwrap();
+        ingest
+            .folder_beat(run, rank, &beat_of(run, rank, ATTEMPT, 5))
+            .await
+            .unwrap();
+        ingest
+            .folder_end(run, rank, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+    }
+    ingest.write_watchdog().await;
+    ingest.write_watchdog().await;
+    assert!(!ingest.watchdog_statuses().contains_key(run), "{run} not let go of");
+}
+
+/// Round 5, item 1: ranks of a run let go of come back at once on their streams, the store slow and
+/// uneven, a status pass and a timed flush running beside: the run's status always names every rank it
+/// named, and no rank reads an open stream with none open. 2, 3 and 5 ranks, detectors on and off, 40
+/// loops each by default, so that the file stays a few minutes in a debug build; FR4_RACE_LOOPS=200 for the
+/// review's 200 (22 minutes in a debug build on the lane's machine, Nov 28, 2026: each loop leaves its run
+/// held, so every pass grows).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ranks_of_a_run_let_go_of_that_come_back_at_once_bring_every_rank_back() {
+    let loops: usize = std::env::var("FR4_RACE_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40);
+    let _alone = HEAVY.lock().await;
+    let mut wrong = Vec::new();
+    for detect in [true, false] {
+        let throttled = Arc::new(ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let server = start_on_store(
+            throttled.clone(),
+            IngestConfig {
+                detect,
+                ..let_go_config()
+            },
+        )
+        .await;
+        let channel = Channel::from_shared(server.address.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        for coming in [2, 3, 5] {
+            for i in 0..loops {
+                let run = format!("fr4-race-{detect}-{coming}-{i}");
+                throttled.config_mut(|c| c.wait_get_per_call = Duration::ZERO);
+                for rank in 0..5 {
+                    let end = json!({"state": "closed", "outcome": "closed"});
+                    let mut all = msgs_of(
+                        &run,
+                        rank,
+                        batch_of(&run, rank, ATTEMPT, 0..5),
+                        &meta_of(&run, rank, &(0..5), 50, ATTEMPT, None),
+                        true,
+                    );
+                    all.extend(msgs_of(
+                        &run,
+                        rank,
+                        batch(&run, 0..0),
+                        &meta_of(&run, rank, &(0..0), 50, ATTEMPT, Some(&end)),
+                        false,
+                    ));
+                    put_on(&channel, all).await;
+                }
+                server.ingest.write_watchdog().await;
+                server.ingest.write_watchdog().await;
+                assert!(
+                    !server.ingest.watchdog_statuses().contains_key(&run),
+                    "{run} not let go of"
+                );
+                let delay = Duration::from_millis([2, 10, 40][i % 3]);
+                throttled.config_mut(|c| c.wait_get_per_call = delay);
+                let beside = {
+                    let ingest = server.ingest.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..5 {
+                            ingest.write_watchdog().await;
+                            ingest.flush_due().await;
+                            tokio::time::sleep(Duration::from_millis(3)).await;
+                        }
+                    })
+                };
+                let opening = (0..coming).map(|rank| {
+                    let channel = channel.clone();
+                    let throttled = throttled.clone();
+                    let run = run.clone();
+                    async move {
+                        tokio::time::sleep(delay * rank as u32 / 4).await;
+                        if i % 2 == 1 && rank == 1 {
+                            throttled.config_mut(|c| c.wait_get_per_call = Duration::ZERO);
+                        }
+                        open_stream_on(&channel, question_of(&run, rank), 1).await
+                    }
+                });
+                let streams = futures::future::join_all(opening).await;
+                beside.await.unwrap();
+                throttled.config_mut(|c| c.wait_get_per_call = Duration::ZERO);
+                server.ingest.write_watchdog().await;
+                let named = ranks_named(&server.ingest.watchdog_statuses()[&run].to_string());
+                if named != [0, 1, 2, 3, 4] {
+                    wrong.push((detect, coming, i, named));
+                }
+                drop(streams);
+                if !server.ingest.open_with_no_stream().is_empty() {
+                    wrong.push((detect, coming, i, vec![-1]));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(10)]
+    );
+}
+
+/// Round 5, item 2: a folder's new rows of a run let go of whose flush fails bring the run back and are
+/// told to the watchdog all the same: the rows are stored when the store heals, and the status reads them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_s_new_rows_whose_flush_fails_are_told_all_the_same() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), let_go_config()).await; // flush_steps 1: the flush is in accept
+    let ingest = &server.ingest;
+    let run = "fr4-comeback-flush-fails";
+    settle_streams(&server, run, 3).await;
+    let attempt_dir = dir
+        .path()
+        .join("runs")
+        .join(run)
+        .join("rank=0")
+        .join(format!("attempt={ATTEMPT}"));
+    std::fs::set_permissions(&attempt_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    let first = rows
+        .put(batch_of(run, 0, ATTEMPT, 5..8), fmeta(run, 0, &(5..8), 80).as_bytes())
+        .await;
+    std::fs::set_permissions(&attempt_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(first.is_err(), "the store did not fail");
+    drop(rows);
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    let _ = rows
+        .put(batch_of(run, 0, ATTEMPT, 5..8), fmeta(run, 0, &(5..8), 80).as_bytes())
+        .await;
+    let _ = rows.flush().await;
+    for _ in 0..3 {
+        ingest.flush_due().await;
+        ingest.write_watchdog().await;
+    }
+    rows.close().await.ok();
+    assert_eq!(
+        stored_steps(dir.path(), run).iter().filter(|step| **step >= 5).count(),
+        3,
+        "rows 5 to 7 stored"
+    );
+    let status: Value = serde_json::from_str(&status_text(dir.path(), run)).unwrap();
+    assert_eq!(ranks_named(&status.to_string()), [0, 1, 2], "{status}");
+    assert_eq!(
+        status["ranks"][0]["last_step"], 7,
+        "the status does not read the new rows: {status}"
+    );
+}
+
+/// Round 5, item 3: a folder's rows of a run let go of that fail after some were kept bring the run back
+/// with every rank, as every other news does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_s_rows_that_fail_after_some_were_kept_bring_every_rank_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(
+        dir.path(),
+        IngestConfig {
+            flush_steps: 1000,
+            ..let_go_config()
+        },
+    )
+    .await;
+    let ingest = &server.ingest;
+    let run = "fr4-fail-after-keeping";
+    settle_streams(&server, run, 3).await;
+    let attempt_dir = dir
+        .path()
+        .join("runs")
+        .join(run)
+        .join("rank=0")
+        .join(format!("attempt={ATTEMPT}"));
+    std::fs::set_permissions(&attempt_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // One batch: attempt A's steps 5..8, then a newer attempt's 0..3, whose piece flushes A's first.
+    let newer = ATTEMPT + 1000;
+    let a_rows = batch_of(run, 0, ATTEMPT, 5..8);
+    let b_rows = batch_of(run, 0, newer, 0..3);
+    let both = arrow::compute::concat_batches(&a_rows.schema(), [&a_rows, &b_rows]).unwrap();
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    let first = rows.put(both.clone(), fmeta(run, 0, &(0..8), 800).as_bytes()).await;
+    assert!(first.is_err(), "the store did not fail");
+    ingest.write_watchdog().await;
+    assert_eq!(
+        ranks_named(&status_text(dir.path(), run)),
+        [0, 1, 2],
+        "after the failure"
+    );
+    std::fs::set_permissions(&attempt_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(rows);
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    let _ = rows.put(both, fmeta(run, 0, &(0..8), 800).as_bytes()).await;
+    let _ = rows.flush().await;
+    ingest.write_watchdog().await;
+    assert_eq!(
+        ranks_named(&status_text(dir.path(), run)),
+        [0, 1, 2],
+        "after the batch sent again"
+    );
+    ingest.folder_beat(run, 1, &beat_of(run, 1, newer, 1)).await.unwrap();
+    ingest.write_watchdog().await;
+    assert_eq!(
+        ranks_named(&status_text(dir.path(), run)),
+        [0, 1, 2],
+        "after rank 1's beat"
+    );
+    rows.close().await.ok();
+}
+
+/// Round 5, item 4: past the cap the store is the truth: a folder's rows read again for a run the server
+/// let go of and no longer remembers are taken as for a remembered one, and its settled status is not
+/// rewritten; the run is remembered again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_the_cap_a_forgotten_run_s_rows_read_again_change_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(
+        dir.path(),
+        IngestConfig {
+            let_go_runs: 2,
+            ..let_go_config()
+        },
+    )
+    .await;
+    let ingest = &server.ingest;
+    let mut texts = Vec::new();
+    for r in 0..3 {
+        let run = format!("fr4-cap-{r}");
+        settle_folder(ingest, &run, 2).await;
+        texts.push(status_text(dir.path(), &run));
+    }
+    assert_eq!(ingest.runs_remembered(), 2);
+    let run = "fr4-cap-0";
+    for rank in [0, 1] {
+        let mut rows = ingest.folder_rows(run, rank).unwrap();
+        rows.put(
+            batch_of(run, rank, ATTEMPT, 0..5),
+            fmeta(run, rank, &(0..5), 50).as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.close().await.unwrap(), Some(50));
+    }
+    ingest.write_watchdog().await;
+    ingest.write_watchdog().await;
+    assert!(
+        !ingest.watchdog_statuses().contains_key(run),
+        "the forgotten run came back on rows read again"
+    );
+    assert_eq!(
+        status_text(dir.path(), run),
+        texts[0],
+        "the forgotten run's status was rewritten"
+    );
+    assert!(ingest.runs_remembered() <= 2);
+    // A look at it shows nothing new either.
+    assert!(!ingest
+        .folder_beat("fr4-cap-1", 0, &beat_of("fr4-cap-1", 0, ATTEMPT, 5))
+        .await
+        .unwrap());
+    ingest.write_watchdog().await;
+    assert_eq!(status_text(dir.path(), "fr4-cap-1"), texts[1]);
+}
+
+/// Round 5, item 5 (b): a run settled before its first beat was looked at, then a restart: the first
+/// look at its beat file (beat 1 of the attempt that ended) is nothing new; and (a) a run finished over
+/// a stream, its folder read after a restart (--records): nothing new either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_beat_of_an_ended_session_first_seen_after_its_run_settled_is_nothing_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let before_beat = "fr4-settled-before-beat";
+    let streamed = "fr4-streamed-then-folder";
+    {
+        let server = start(dir.path(), let_go_config()).await;
+        let ingest = &server.ingest;
+        let mut rows = ingest.folder_rows(before_beat, 0).unwrap();
+        rows.put(
+            batch_of(before_beat, 0, ATTEMPT, 0..5),
+            fmeta(before_beat, 0, &(0..5), 50).as_bytes(),
+        )
+        .await
+        .unwrap();
+        rows.close().await.unwrap();
+        ingest
+            .folder_end(before_beat, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+        ingest.folder_liveness(before_beat, 0, None).await.unwrap();
+        finish_rank(&server, streamed, 0, ATTEMPT).await;
+        ingest.write_watchdog().await;
+        ingest.write_watchdog().await;
+        assert!(ingest.watchdog_statuses().is_empty());
+    }
+    let texts = [status_text(dir.path(), before_beat), status_text(dir.path(), streamed)];
+    let server = start(dir.path(), let_go_config()).await;
+    let ingest = &server.ingest;
+    assert_eq!(ingest.restore_watchdog().await.unwrap(), 0);
+    for run in [before_beat, streamed] {
+        assert!(
+            !ingest.folder_beat(run, 0, &beat_of(run, 0, ATTEMPT, 1)).await.unwrap(),
+            "{run}"
+        );
+        ingest
+            .folder_end(run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+        ingest.folder_lines(run, 0, 0, 0).await.unwrap();
+        ingest.folder_liveness(run, 0, None).await.unwrap();
+        let mut rows = ingest.folder_rows(run, 0).unwrap();
+        rows.put(batch_of(run, 0, ATTEMPT, 0..5), fmeta(run, 0, &(0..5), 50).as_bytes())
+            .await
+            .unwrap();
+        rows.close().await.unwrap();
+    }
+    ingest.write_watchdog().await;
+    for (run, before) in [before_beat, streamed].iter().zip(&texts) {
+        assert!(!ingest.watchdog_statuses().contains_key(*run), "{run} came back");
+        assert_eq!(&status_text(dir.path(), run), before, "{run}: its status was rewritten");
+    }
+}
+
+/// Round 5, item 5: for a settled run, any sequence of restarts, folder looks that show what the run's
+/// status already says (its beat, its end, its lines, its liveness) and folder rows all not newer leaves
+/// the run let go of, every rank named, its run state as it was, and its watchdog.json byte-equal. 500
+/// sequences, generated. Not in the sequences, as the page and the base have them: a stream or a heartbeat
+/// of the run is news (a stream is told to the watchdog at its opening, whatever the run's history), so
+/// the run comes back, every rank it named with it, its streaming rank watched afresh, and the run state
+/// reads what the server has judged since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_sequence_of_replays_with_nothing_new_changes_a_settled_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = ["fr4-shapes-a", "fr4-shapes-b"];
+    let streamed = "fr4-shapes-streamed";
+    let mut server = start(dir.path(), let_go_config()).await;
+    for run in runs {
+        settle_folder(&server.ingest, run, 2).await;
+    }
+    finish_rank(&server, streamed, 0, ATTEMPT).await;
+    finish_rank(&server, streamed, 1, ATTEMPT).await;
+    server.ingest.write_watchdog().await;
+    server.ingest.write_watchdog().await;
+    let all = [runs[0], runs[1], streamed];
+    let texts: Vec<String> = all.iter().map(|run| status_text(dir.path(), run)).collect();
+    for (run, text) in all.iter().zip(&texts) {
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        let kept = json!({"world_size": parsed["world_size"], "ranks": parsed["ranks"], "restart": parsed["restart"]});
+        eprintln!(
+            "{run}: status {} bytes, remembered {} bytes for 2 ranks",
+            text.len(),
+            kept.to_string().len()
+        );
+    }
+    let states: Vec<Value> = texts
+        .iter()
+        .map(|text| serde_json::from_str::<Value>(text).unwrap()["run_state"]["state"].clone())
+        .collect();
+    let mut seed: u64 = 0x5eed_f04a;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    for sequence in 0..500 {
+        let length = 1 + next(6);
+        for _ in 0..length {
+            let run = all[next(3) as usize];
+            let rank = next(2) as i32;
+            match next(6) {
+                0 => {
+                    drop(server);
+                    server = start(dir.path(), let_go_config()).await;
+                    server.ingest.restore_watchdog().await.unwrap();
+                }
+                1 => {
+                    assert!(!server
+                        .ingest
+                        .folder_beat(run, rank, &beat_of(run, rank, ATTEMPT, 5))
+                        .await
+                        .unwrap());
+                }
+                2 => {
+                    let closed = RankEnd::closed("closed", None);
+                    server
+                        .ingest
+                        .folder_end(run, rank, Some(closed), Some(ATTEMPT))
+                        .await
+                        .unwrap();
+                }
+                3 => server.ingest.folder_lines(run, rank, 0, 0).await.unwrap(),
+                4 => server.ingest.folder_liveness(run, rank, None).await.unwrap(),
+                _ => {
+                    let mut rows = server.ingest.folder_rows(run, rank).unwrap();
+                    rows.put(
+                        batch_of(run, rank, ATTEMPT, 0..5),
+                        fmeta(run, rank, &(0..5), 50).as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                    rows.close().await.unwrap();
+                }
+            }
+        }
+        server.ingest.write_watchdog().await;
+        for ((run, text), state) in all.iter().zip(&texts).zip(&states) {
+            assert!(
+                !server.ingest.watchdog_statuses().contains_key(*run),
+                "sequence {sequence}: {run} came back"
+            );
+            let now = status_text(dir.path(), run);
+            assert_eq!(&now, text, "sequence {sequence}: {run}'s status was rewritten");
+            let parsed: Value = serde_json::from_str(&now).unwrap();
+            assert_eq!(&parsed["run_state"]["state"], state, "sequence {sequence}: {run}");
+            assert_eq!(ranks_named(&now), [0, 1], "sequence {sequence}: {run}");
+        }
+    }
+    assert_eq!(states[0], "healthy", "{}", texts[0]);
+}
+
+/// Round 5, item 6: letting go of many settled runs in one pass is linear: the pass that lets go of 8,000
+/// takes under 2.6 times the one that lets go of 4,000, and under 3 s in a debug build. Each run has a rank
+/// buffer, its order and its copy of what is held, as a folder's run has.
+#[tokio::test]
+async fn letting_go_of_many_runs_in_one_pass_is_linear() {
+    // Measured as the CPU time of this test's one thread (a current-thread runtime over an in-memory store,
+    // so the pass runs on it whole), not the wall clock: the tests and builds beside it then change little.
+    // Never beside the race above either; the two sizes in turn, three times each, the least of each kept.
+    let _alone = HEAVY.lock().await;
+    let cpu = || {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `now` is a valid timespec for the call to fill.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    };
+    let mut least = [Duration::MAX; 2];
+    for _ in 0..3 {
+        for (at, n) in [4000usize, 8000].into_iter().enumerate() {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let ingest = Ingest::new(
+                Storage::new(store, "".into()),
+                IngestConfig {
+                    detect: false,
+                    ..let_go_config()
+                },
+            );
+            for i in 0..n {
+                let run = format!("fr4-many-{n}-{i}");
+                let mut rows = ingest.folder_rows(&run, 0).unwrap();
+                rows.put(batch(&run, 0..0), fmeta(&run, 0, &(0..0), 10).as_bytes())
+                    .await
+                    .unwrap();
+                rows.close().await.unwrap();
+                ingest
+                    .folder_end(&run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(ingest.watchdog_statuses().len(), n);
+            let started = cpu();
+            ingest.write_watchdog().await;
+            least[at] = least[at].min(cpu() - started);
+            assert!(ingest.watchdog_statuses().is_empty(), "{n}: not every run let go of");
+            assert_eq!(ingest.runs_held(), 0, "{n}");
+        }
+    }
+    let ratio = least[1].as_secs_f64() / least[0].as_secs_f64();
+    eprintln!(
+        "letting go of 4,000 runs took {:?} of CPU, 8,000 {:?}: ratio {ratio:.2}",
+        least[0], least[1]
+    );
+    assert!(
+        ratio < 2.6,
+        "4,000 runs {:?}, 8,000 runs {:?}: ratio {ratio:.2}",
+        least[0],
+        least[1]
+    );
+    assert!(
+        least[1] < Duration::from_secs(3),
+        "8,000 runs let go of in {:?} of CPU",
+        least[1]
+    );
+}
+
+/// The two heaviest tests of the file take it in turn: timing one beside the other measures the other.
+static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
