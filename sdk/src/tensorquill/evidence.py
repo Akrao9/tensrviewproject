@@ -3836,7 +3836,9 @@ def other_kind_checks(
     - `job_stalled` and `rank_silent` come from the server's progress status: `checked`
       when one was read; `unavailable` when one was expected (`status_expected`: the run is
       in a server's store, or a status was named) and there is none; `not_configured` for a
-      local file no server was watching.
+      local file no server was watching. Also `unavailable` when the status read names a rank
+      whose liveness the server cannot judge (`_liveness_not_checked`, WAVE_AS_CONTRACT.md 5.4),
+      with `check` `liveness` and the ranks' reasons, joined with "; ", as `reason`.
     - `collective_hang`, `collective_desync` and `traincheck_violation` come from files:
       `checked` when the file was given (`flight_recorder`, `traincheck`) and read,
       `unavailable` when it could not be read, `not_configured` when it was not given.
@@ -3850,8 +3852,11 @@ def other_kind_checks(
     """
     named = _kinds_not_checked(not_checked)
     checks: dict[str, dict[str, Any]] = {}
+    unjudged, why = _liveness_not_checked(status)
     for kind in ("job_stalled", "rank_silent"):
-        if status is not None:
+        if status is not None and unjudged:
+            checks[kind] = _unavailable({"check": "liveness", "reason": "; ".join(why)}, needs=_STATUS_NEEDS)
+        elif status is not None:
             checks[kind] = {"value": "checked", "needs": _STATUS_NEEDS}
         elif status_expected:
             checks[kind] = _unavailable({"check": "status", "reason": _NO_STATUS}, needs=_STATUS_NEEDS)
@@ -4491,8 +4496,10 @@ def _report_evidence(
 # `evidence["run_state"]`: one word for the whole picture, with every reason behind it.
 #   healthy    every expected source is current and no invariant or anomaly is listed
 #   degraded   a kind is `unavailable` (see "What was checked"): a check listed in
-#              `not_checked`, or no progress status where one is expected, so stalls are not
-#              watched. A kind that is `not_configured` does not degrade a run: a local
+#              `not_checked`, no progress status where one is expected, so stalls are not
+#              watched, or a rank whose liveness the server cannot judge (a records folder's
+#              rank with no beat file, or on a network filesystem: `liveness_not_checked`).
+#              A kind that is `not_configured` does not degrade a run: a local
 #              file that no server was watching has no status to miss
 #   unknown    required evidence is stale or missing: no steps judged, a server report that is
 #              not current, ranks without a current report, an old status, a stopped server,
@@ -4519,6 +4526,35 @@ LISTED_RANKS = 1_000
 
 def _reason(state: str, code: str, detail: str, **extra: Any) -> dict[str, Any]:
     return {"state": state, "code": code, **extra, "detail": detail}
+
+
+# The kinds a rank whose liveness cannot be judged leaves unchecked, in the order the server's
+# `liveness_not_checked` reason names them (`run_state` in watchdog.rs).
+LIVENESS_KINDS = ("rank_silent", "job_stalled")
+
+
+def _liveness_not_checked(status: Mapping[str, Any] | None) -> tuple[list[int], list[str]]:
+    """The ranks of a server's status whose liveness it cannot judge, and why: a rank of a records
+    folder with no beat file, or every rank of a folder on a network filesystem (WAVE_AS_CONTRACT.md
+    section 5.4, Q10 (a), the owner's), whose entry has `liveness: "not_checked"` and
+    `liveness_reason`. A rank the folder says ended has no `liveness` key, and a status from before
+    the key has none, so neither gives any. The server's rule (`run_state` in watchdog.rs, lane FR-4),
+    kept here: the ranks in the status's order, each a whole number that fits 32 bits, with no sorting
+    and no merging of repeats; the reasons distinct, in the order first met, `unknown` for one that is
+    not text, and taken from an entry whose rank is not such a number too."""
+    ranks: list[int] = []
+    why: list[str] = []
+    for entry in (status.get("ranks") or ()) if isinstance(status, Mapping) else ():
+        if not isinstance(entry, Mapping) or entry.get("liveness") != "not_checked":
+            continue
+        rank = entry.get("rank")
+        if isinstance(rank, int) and not isinstance(rank, bool) and -(2 ** 31) <= rank < 2 ** 31:
+            ranks.append(rank)
+        said = entry.get("liveness_reason")
+        said = said if isinstance(said, str) else "unknown"
+        if said not in why:
+            why.append(said)
+    return ranks, why
 
 
 def _whole_attempt(value: Any) -> int | None:
@@ -4621,10 +4657,17 @@ def run_state(
     `observations` reason, whose state is `healthy`, and every other incident, a kind this
     version does not know among them, to `incidents`. Codes are stable: `incidents`;
     `no_steps`, `report_not_current`, `ranks_unknown`, `status_old`, `server_stopped`,
-    `status_summary`, `capture_stopped`, `rank_state_unknown`; `no_status`, `not_checked`;
-    `observations`. `ranks_unknown` lists the lowest `LISTED_RANKS` (1,000) of its ranks and counts
+    `status_summary`, `capture_stopped`, `rank_state_unknown`; `no_status`, `liveness_not_checked`,
+    `not_checked`; `observations`. `ranks_unknown` lists the lowest `LISTED_RANKS` (1,000) of its ranks and counts
     the others in `ranks_omitted`, written only when some are left out; its `detail` gives the whole
     count, as the server's (lane AS-1).
+
+    `liveness_not_checked` (WAVE_AS_CONTRACT.md 5.4, Q10 (a)): ranks of a records folder whose
+    liveness the server cannot judge (`_liveness_not_checked`) leave `rank_silent` and
+    `job_stalled` unchecked, so the run is degraded. The reason has the server's keys and words:
+    `ranks` (the first `LISTED_RANKS`, `ranks_omitted` for the others), `kinds`, and a `detail`
+    with the count and each distinct reason. It comes after the status's reasons and before
+    `not_checked`, where the server puts it.
 
     `capture_stopped` (contract 3, Nov 19, 2026): a rank whose attempt stopped capture while
     training went on is not judged, whatever state it reads (`capture_stopped`, or
@@ -4716,6 +4759,15 @@ def run_state(
         if summary not in (*_STATUS_HEALTHY, "server_stopped"):
             reasons.append(_reason("unknown", "status_summary", f"the server's status says {summary!r}",
                                    summary=summary))
+    # Ranks of a records folder whose liveness the server cannot judge (WAVE_AS_CONTRACT.md 5.4, Q10 (a)).
+    unjudged, why = _liveness_not_checked(status)
+    if unjudged:
+        reasons.append(_reason(
+            "degraded", "liveness_not_checked",
+            f"{' and '.join(LIVENESS_KINDS)} not checked on {len(unjudged)} rank{'s' if len(unjudged) != 1 else ''}:"
+            f" {'; '.join(why)}",
+            ranks=unjudged[:LISTED_RANKS], kinds=list(LIVENESS_KINDS),
+            **({"ranks_omitted": len(unjudged) - LISTED_RANKS} if len(unjudged) > LISTED_RANKS else {})))
     checks = [item for item in not_checked if isinstance(item, Mapping)]
     if checks:
         names = list(dict.fromkeys(str(item.get("check")) for item in checks))
@@ -8397,7 +8449,7 @@ def with_writers(evidence: dict[str, Any], writers: Mapping[str, Any] | None) ->
 
 # The reasons `run_state` lists after `capture_stopped`, in its order (for `with_run_end`).
 _AFTER_CAPTURE_STOPPED = ("rank_state_unknown", "no_status", "server_stopped", "status_old", "status_summary",
-                          "not_checked", "observations", "several_writers")
+                          "liveness_not_checked", "not_checked", "observations", "several_writers")
 
 
 def with_run_end(evidence: Mapping[str, Any], run_end: Mapping[str, Any]) -> dict[str, Any]:

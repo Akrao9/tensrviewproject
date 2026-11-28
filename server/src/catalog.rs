@@ -114,7 +114,9 @@ impl Catalog {
     /// The refusals of `--catalog PATH` that need no store read, made before the server has put anything
     /// in the store (round 3, item 4): a path under the store root or on a network filesystem
     /// ([`place::decide`]), and a path that holds something not a TensorQuill catalog (a folder, another
-    /// program's file: [`schema::inspect`]). Nothing is made or changed. Ok for every other setting, and
+    /// program's file: [`schema::inspect`]), and a path whose folder is missing (lane AN-2, round 5: a
+    /// folder is made only for a default place, so a mistyped path is not made whole). Nothing is made or
+    /// changed. Ok for every other setting, and
     /// for a path [`Catalog::start`] then opens.
     pub fn check_flag(config: &CatalogConfig, store_root: Option<&Path>) -> Result<(), String> {
         let CatalogSetting::Path(_) = &config.setting else {
@@ -125,6 +127,10 @@ impl Catalog {
             Place::Refused { line, .. } => Err(line),
             Place::File { path, from } => match not_ours(&path) {
                 Some(why) if from == PlaceFrom::Flag => Err(refused_flag(&path, &why)),
+                _ if from == PlaceFrom::Flag && !parent_is_a_folder(&path) => Err(refused_flag(
+                    &path,
+                    "its folder is missing (a folder is made only for the default place)",
+                )),
                 _ => Ok(()),
             },
             Place::Off { .. } => Ok(()),
@@ -397,6 +403,14 @@ fn not_ours(path: &Path) -> Option<String> {
             path.display()
         )),
         _ => None,
+    }
+}
+
+/// Whether the folder a file would be made in is there (a bare file name's folder is the working one).
+fn parent_is_a_folder(path: &Path) -> bool {
+    match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder.is_dir(),
+        _ => true,
     }
 }
 

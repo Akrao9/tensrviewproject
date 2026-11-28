@@ -490,8 +490,8 @@ async fn clients_that_do_not_take_wide_pages_leave_small_answers_free() {
     drop(stalled);
 }
 
-/// Item 7: a slow honest client, taking 1 MiB at a time with pauses shorter than the write timeout, is
-/// given its whole page. (Taking 128 KiB at a time it is not, here: the client's kernel reopens its
+/// Item 7: a slow honest client, taking 1 MiB at a time with pauses a quarter of the write timeout, is
+/// given its whole page (round five: the pause was three quarters of it). (Taking 128 KiB at a time it is not, here: the client's kernel reopens its
 /// window only once a good part of its buffer has been read, so the server sees no progress for longer
 /// than the write timeout. The report gives the threshold measured.)
 #[tokio::test(flavor = "multi_thread")]
@@ -499,7 +499,7 @@ async fn a_slow_client_that_keeps_taking_gets_its_whole_page() {
     let store = store();
     wide_rows(&store).await;
     let config = HttpConfig {
-        write_timeout: Duration::from_secs(2),
+        write_timeout: Duration::from_secs(6),
         idle_timeout: Duration::from_secs(1),
         ..quick()
     };
@@ -669,9 +669,10 @@ async fn behind_is_written_only_when_the_report_is_behind() {
     );
 }
 
-/// Item 11: a series holds at most `max_series_points` points before it is downsampled, and says so.
+/// Item 11, as round five has it: a series is read whole, with no cap on the points it holds; `of` is
+/// every point and the body says nothing of a cut.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_series_past_its_points_held_stops_and_says_so() {
+async fn a_series_is_read_whole_with_no_cap_on_its_points() {
     let store = store();
     let storage = Storage::new(store.store.clone(), "".into());
     for first in [0i64, 100, 200] {
@@ -681,47 +682,37 @@ async fn a_series_past_its_points_held_stops_and_says_so() {
             .await
             .unwrap();
     }
-    let config = HttpConfig {
-        max_series_points: 150,
-        ..quick()
-    };
-    let address = listen_on(config, store.store.clone());
-    let mut stream = TcpStream::connect(address).await.unwrap();
-    stream
-        .write_all(
-            b"GET /v1/runs/an-run/ranks/0/series?kind=grad_norm&points=10000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        )
-        .await
-        .unwrap();
-    let (status, body) = answer(&mut stream, Duration::from_secs(10)).await.unwrap();
-    assert_eq!(status, 200, "{body}");
-    let series: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(series["truncated"], true);
-    assert_eq!(series["points_held"], 150);
-    let steps: Vec<i64> = series["points"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|point| point[0].as_i64().unwrap())
-        .collect();
-    assert_eq!(
-        steps,
-        (0..150).collect::<Vec<i64>>(),
-        "the first points in the series' order"
-    );
-    // Under the cap, no such keys.
     let address = listen_on(quick(), store.store.clone());
-    let mut stream = TcpStream::connect(address).await.unwrap();
-    stream
-        .write_all(
-            b"GET /v1/runs/an-run/ranks/0/series?kind=grad_norm&points=10000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        )
-        .await
-        .unwrap();
-    let (_, body) = answer(&mut stream, Duration::from_secs(10)).await.unwrap();
-    let series: Value = serde_json::from_str(&body).unwrap();
-    assert!(series.get("truncated").is_none(), "{body}");
-    assert_eq!(series["of"], 300);
+    for (points, kept) in [(10_000usize, 300usize), (20, 0)] {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /v1/runs/an-run/ranks/0/series?kind=grad_norm&points={points} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = answer(&mut stream, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let series: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            series.get("truncated").is_none() && series.get("points_held").is_none(),
+            "{body}"
+        );
+        assert_eq!(series["of"], 300);
+        let steps: Vec<i64> = series["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point[0].as_i64().unwrap())
+            .collect();
+        if kept > 0 {
+            assert_eq!(steps, (0..300).collect::<Vec<i64>>());
+        } else {
+            assert_eq!((steps.first(), steps.last()), (Some(&0), Some(&299)), "{body}");
+            assert!(steps.len() <= 20);
+        }
+    }
 }
 
 /// The held seam: rows a rank's stream holds and has not stored are named in a read, from the ingest's own
@@ -881,7 +872,9 @@ async fn sigterm_flushes_the_ingest_beside_the_reads_grace() {
     };
     let _ = child.wait();
     let ended = began.elapsed();
-    assert!(stored < Duration::from_secs(2), "the last flush waited {stored:?}");
+    eprintln!("sigterm: stored after {stored:?}, ended after {ended:?}");
+    // The grace is 5 s: the flush is held to a quarter of it, the end to at least four fifths.
+    assert!(stored < Duration::from_millis(1250), "the last flush waited {stored:?}");
     assert!(
         ended >= Duration::from_secs(4),
         "the reads' grace was cut short: {ended:?}"

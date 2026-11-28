@@ -33,10 +33,13 @@ pub(crate) struct Doc {
 
 impl Doc {
     /// The document in `bytes`; none when they are not JSON.
+    /// One reader, the store path's (`read::Json`): a key named twice keeps its last value at its first
+    /// place, as Python's `json` reads it; the value is the same document, read from that text.
     pub(crate) fn parse(bytes: &[u8]) -> Option<Doc> {
+        let json = Json::parse(bytes)?;
         Some(Doc {
-            value: serde_json::from_slice(bytes).ok()?,
-            json: Json::parse(bytes)?,
+            value: serde_json::from_str(&json.text()).ok()?,
+            json,
         })
     }
 
@@ -107,7 +110,12 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
     let runs = match plan {
         Sweep::Runs(runs) => runs,
         Sweep::All => match storage.list_runs().await {
-            Ok(runs) => runs,
+            // A folder whose name ingest refuses is not a run, on this path as on the store path: one
+            // rule, `read::possible_run_id`.
+            Ok(runs) => runs
+                .into_iter()
+                .filter(|run| crate::read::possible_run_id(run))
+                .collect(),
             Err(error) => {
                 let _ = sender
                     .send(Message::Failed {
