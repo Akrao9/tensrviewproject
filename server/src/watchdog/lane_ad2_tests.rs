@@ -215,8 +215,8 @@ fn lock_hold_timings() {
 
 /// What a status pass does while it holds the progress lock: the copy. At the base commit it was
 /// the whole pass, `dog.statuses(now, true)`, and the timings in the report were taken so.
-fn held_for_status(dog: &Watchdog, _now: Instant) -> usize {
-    dog.snapshot().len()
+fn held_for_status(dog: &Watchdog, now: Instant) -> usize {
+    dog.snapshot(now).len()
 }
 
 /// The fingerprints `fingerprints_print` gave at `eb5a71b`, the lane's base, where the lookup was a

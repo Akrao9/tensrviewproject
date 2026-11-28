@@ -4588,8 +4588,15 @@ def run_state(
     status_expected: bool = True,
     judged_attempts: Mapping[int, int | None] | None = None,
     report_awaited: bool = False,
+    stopped_here: Mapping[Any, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The run's state from what the evidence holds: `{"state", "reasons"}`.
+
+    `stopped_here`: ranks whose local records file has a stop notice beside it (`sink.read_end_marker`
+    reads `capture_stopped`, `WAVE_AS_CONTRACT.md` sections 5.1 and 11), each `{"reason", "step"}`. They
+    read as the status's `capture_stopped` ranks do (below), so a file-only run whose capture stopped
+    is not read as one that is merely not known to have finished; a rank the status also names keeps
+    the status's entry.
 
     `report_awaited`: the watcher is inside its wait for the server's next report
     (`report_grace`), so a `detection` that is not current lists `report_not_current` with the
@@ -4667,32 +4674,34 @@ def run_state(
                                f" a current report ({_rank_ranges(ranks, 8)}): nothing is said about incidents on"
                                " them", ranks=ranks[:LISTED_RANKS],
                                **({"ranks_omitted": len(ranks) - LISTED_RANKS} if len(ranks) > LISTED_RANKS else {})))
-    if status is not None:
-        entries = [r for r in status.get("ranks") or () if isinstance(r, Mapping)]
-        stopped = {r.get("rank"): r["capture_stopped"] for r in entries if r.get("capture_stopped") is not None}
-        if stopped:
-            ranks = sorted(stopped, key=str)
-            why = {rank: (stop.get("reason") if isinstance(stop, Mapping) else None) or "unknown" for rank, stop in stopped.items()}
-            # The step each capture stopped at, where the status says (rules contract, part 7): step 0
-            # and null ("before any step") stay apart, and a status without the key gives none.
-            at = {rank: stop["step"] for rank, stop in stopped.items() if isinstance(stop, Mapping) and "step" in stop}
-            said = {rank: f"{why[rank]}, {words}" if (words := capture_stopped_step_words(stopped[rank])) else why[rank]
-                    for rank in ranks}
-            reasons.append(_reason(
-                "unknown", "capture_stopped",
-                f"capture stopped on {len(ranks)} rank{'s' if len(ranks) != 1 else ''} while training went on"
-                f" ({', '.join(f'rank {rank}: {said[rank]}' for rank in ranks)}): nothing is judged there since",
-                ranks=ranks, reasons={str(rank): why[rank] for rank in ranks},
-                **({"steps": {str(rank): at[rank] for rank in ranks if rank in at}} if at else {})))
-        strange = {r.get("rank"): r.get("state") for r in entries if r.get("state") not in RANK_STATES}
-        if strange:
-            ranks = sorted(strange, key=str)
-            words = list(dict.fromkeys(str(strange[rank]) for rank in ranks))
-            reasons.append(_reason(
-                "unknown", "rank_state_unknown",
-                f"the server's status gives a rank state this reader does not know ({', '.join(map(repr, words))},"
-                f" {len(ranks)} rank{'s' if len(ranks) != 1 else ''}): a newer server's, so nothing is said about them",
-                ranks=ranks, states=words))
+    # The status's ranks and the local files' stop notices alike (contract 3; WAVE_AS_CONTRACT.md 5.1).
+    entries = [r for r in (status.get("ranks") or () if status is not None else ()) if isinstance(r, Mapping)]
+    stopped = {r.get("rank"): r["capture_stopped"] for r in entries if r.get("capture_stopped") is not None}
+    for rank, stop in (stopped_here or {}).items():
+        stopped.setdefault(rank, stop)
+    if stopped:
+        ranks = sorted(stopped, key=str)
+        why = {rank: (stop.get("reason") if isinstance(stop, Mapping) else None) or "unknown" for rank, stop in stopped.items()}
+        # The step each capture stopped at, where the status says (rules contract, part 7): step 0
+        # and null ("before any step") stay apart, and a status without the key gives none.
+        at = {rank: stop["step"] for rank, stop in stopped.items() if isinstance(stop, Mapping) and "step" in stop}
+        said = {rank: f"{why[rank]}, {words}" if (words := capture_stopped_step_words(stopped[rank])) else why[rank]
+                for rank in ranks}
+        reasons.append(_reason(
+            "unknown", "capture_stopped",
+            f"capture stopped on {len(ranks)} rank{'s' if len(ranks) != 1 else ''} while training went on"
+            f" ({', '.join(f'rank {rank}: {said[rank]}' for rank in ranks)}): nothing is judged there since",
+            ranks=ranks, reasons={str(rank): why[rank] for rank in ranks},
+            **({"steps": {str(rank): at[rank] for rank in ranks if rank in at}} if at else {})))
+    strange = {r.get("rank"): r.get("state") for r in entries if r.get("state") not in RANK_STATES}
+    if strange:
+        ranks = sorted(strange, key=str)
+        words = list(dict.fromkeys(str(strange[rank]) for rank in ranks))
+        reasons.append(_reason(
+            "unknown", "rank_state_unknown",
+            f"the server's status gives a rank state this reader does not know ({', '.join(map(repr, words))},"
+            f" {len(ranks)} rank{'s' if len(ranks) != 1 else ''}): a newer server's, so nothing is said about them",
+            ranks=ranks, states=words))
     if status is None:
         if status_expected:
             reasons.append(_reason("degraded", "no_status", _NO_STATUS))
@@ -4771,12 +4780,16 @@ def _per_rank_run_state(evidence: Mapping[str, Any], status: Mapping[str, Any] |
     # the key (the server's report read by a watcher) one is, as before.
     checks = evidence.get("kind_checks")
     stall = checks.get("job_stalled") if isinstance(checks, Mapping) else None
+    # A local file with a stop notice beside it (`run_end` reads `capture_stopped`, WAVE_AS_CONTRACT.md 5.1).
+    ended = evidence.get("run_end")
+    stopped_here = ({evidence.get("rank", 0): {"reason": ended.get("reason"), "step": ended.get("step")}}
+                    if isinstance(ended, Mapping) and ended.get("state") == "capture_stopped" else None)
     return run_state(
         incidents=evidence.get("incidents", ()), steps_judged=steps_judged, status=status, status_age=status_age,
         not_checked=evidence.get("not_checked", ()), detection=evidence.get("detection"),
         status_expected=not (isinstance(stall, Mapping) and stall.get("value") == "not_configured"),
         judged_attempts={rank: attempt} if isinstance(rank := evidence.get("rank"), int) and steps_judged else None,
-        report_awaited=report_awaited,
+        report_awaited=report_awaited, stopped_here=stopped_here,
     )
 
 
@@ -5958,6 +5971,9 @@ def combine_rank_evidence(
         judged_ranks=judged, status_expected=status_expected,
         # The attempt a rank's evidence was judged from, when it says (a server report's).
         judged_attempts={n: _whole_attempt((per_rank[n].get("detection") or {}).get("report_attempt")) for n in judged},
+        # A rank's local file with a stop notice beside it (`run_end`, WAVE_AS_CONTRACT.md 5.1).
+        stopped_here={n: {"reason": end.get("reason"), "step": end.get("step")} for n in judged
+                      if isinstance(end := per_rank[n].get("run_end"), Mapping) and end.get("state") == "capture_stopped"},
     )
     return combined
 
@@ -8379,6 +8395,34 @@ def with_writers(evidence: dict[str, Any], writers: Mapping[str, Any] | None) ->
             "run_state": {**found, "state": state, "reasons": [*(found.get("reasons") or ()), reason]}}
 
 
+# The reasons `run_state` lists after `capture_stopped`, in its order (for `with_run_end`).
+_AFTER_CAPTURE_STOPPED = ("rank_state_unknown", "no_status", "server_stopped", "status_old", "status_summary",
+                          "not_checked", "observations", "several_writers")
+
+
+def with_run_end(evidence: Mapping[str, Any], run_end: Mapping[str, Any]) -> dict[str, Any]:
+    """`evidence` of one local records file that was built from its records rather than from the file
+    (the MCP server's, kept while the records stay the same), with `run_end` read from the file now
+    (`sink.read_end_marker`). Its `run_state` is then what `build_evidence` of the file gives: a stop
+    notice (`run_end` `capture_stopped`, WAVE_AS_CONTRACT.md section 5.1) adds the `capture_stopped`
+    reason at the place `run_state` puts it, and the state is the worst reason's. A `capture_stopped`
+    reason already there (a server's status gave it) is left as it is. Evidence built from records
+    holds no notice's reason, so one kept from before a notice appeared gains it here."""
+    found = dict(evidence.get("run_state") or {})
+    reasons = [r for r in found.get("reasons") or () if isinstance(r, Mapping)]
+    rank = evidence.get("rank", 0)
+    stopped = isinstance(run_end, Mapping) and run_end.get("state") == "capture_stopped"
+    if stopped and not any(r.get("code") == "capture_stopped" for r in reasons):
+        made = run_state(incidents=(), steps_judged=True, status=None, status_expected=False,
+                         stopped_here={rank: {"reason": run_end.get("reason"), "step": run_end.get("step")}})
+        reason = next(r for r in made["reasons"] if r["code"] == "capture_stopped")
+        at = next((i for i, r in enumerate(reasons) if r.get("code") in _AFTER_CAPTURE_STOPPED), len(reasons))
+        reasons.insert(at, reason)
+    state = max((r.get("state") for r in reasons if r.get("state") in RUN_STATES), key=RUN_STATES.index,
+                default="healthy")
+    return {**evidence, "run_end": dict(run_end), "run_state": {**found, "state": state, "reasons": reasons}}
+
+
 def _records_file(source: Any, records_file: Any) -> Path | None:
     """The local `.jsonl` file whose end marker the evidence reports, if there is one."""
     for candidate in (records_file, source):
@@ -8399,6 +8443,11 @@ def run_end_line(evidence: Mapping[str, Any]) -> str | None:
         if end.get("outcome") == "raised":
             return f"Run end: the session was closed{at} by an exception ({end.get('exception', 'unknown')})."
         return f"Run end: the session closed the file{at}."
+    if end.get("state") == "capture_stopped":  # the stop notice beside the file (`sink.read_end_marker`)
+        step = end.get("step")
+        at = f"after step {step}" if isinstance(step, int) and not isinstance(step, bool) else "before any step"
+        return (f"Run end: capture stopped while training went on ({end.get('reason', 'unknown')}, {at}); the file holds"
+                " the steps before the stop.")
     return f"Run end: not known to have finished: {end.get('detail', end.get('state'))}."
 
 
