@@ -20,7 +20,6 @@
 //! `f2_conversion_rate` (F2, release build).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use arrow::array::{
@@ -725,6 +724,3 @@ fn first_run_id(records: &[u8]) -> String {
         })
         .expect("a line names its run")
 }
-
-#[allow(dead_code)]
-fn unused(_: Arc<()>) {}
