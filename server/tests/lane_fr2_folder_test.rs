@@ -4097,10 +4097,18 @@ async fn r4_a_file_rewritten_within_its_stamp_second_is_seen() {
     }
 }
 
-/// Review finding 4 through real ingest: lines ingest refuses (an attempt below zero, refused by its checks of a
-/// batch's columns) are found and left out, the lines after them stored, the count right.
+/// Lines with an attempt below zero, through real ingest: the converter leaves them out and counts them before
+/// anything is sent (no put of them is refused), the lines after them stored, the count right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r4_refused_lines_through_real_ingest() {
+async fn r4_lines_the_converter_leaves_out_through_real_ingest() {
+    let line = line_of("fr-real", 0, 1, 7)
+        .replace("\"attempt\":1", "\"attempt\":-1")
+        .replace("\"attempt\": 1", "\"attempt\": -1");
+    let chunk = tensorquill_server::convert::convert_chunk(line.as_bytes(), "fr-real", 10, 1 << 20).unwrap();
+    assert_eq!(
+        (chunk.converted.batch.num_rows(), chunk.converted.lines_left_out),
+        (0, 1)
+    );
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let records = dir.path().join("records");
@@ -4466,11 +4474,25 @@ async fn r5_typed_refusals_through_real_ingest_leave_the_status_clean() {
     let mut paths = Vec::new();
     differ(&status, &clean, String::new(), &mut paths);
     eprintln!("status paths that differ: {paths:?}");
-    let text = status.to_string();
-    assert!(
-        !text.contains("\"rows_not_newer\":1") && !text.contains("\"rows_not_newer\": 1"),
-        "{text}"
-    );
+    // Every rows_not_newer of the status is there and 0 (round 4's held row put again made it 1 a line).
+    fn not_newer(value: &Value, found: &mut Vec<Value>) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if key == "rows_not_newer" {
+                        found.push(value.clone());
+                    }
+                    not_newer(value, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| not_newer(item, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    not_newer(&status, &mut found);
+    // The status writes it only when it is not 0: none written, or every one 0.
+    assert!(found.iter().all(|value| value == &json!(0)), "{found:?} in {status}");
     for path in &paths {
         assert!(
             [
@@ -4681,4 +4703,60 @@ async fn r5_flapping_sinks_a_hundred_runs() {
         let worst = flapping(100, ranks, random).await;
         eprintln!("{ranks} rank(s), random phase {random}: 100 runs, worst catch-up {worst:.1} s");
     }
+}
+
+/// Round 5: a wait whose time is over with nothing to put (the file gone) parks the follower a poll at a time: the
+/// thread that runs it uses next to no time (one that looped would use all of it).
+#[test]
+fn r5_a_wait_with_nothing_to_put_after_it_does_not_spin() {
+    fn thread_cpu() -> Duration {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid, writable timespec for the call to fill.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+    let used = std::thread::spawn(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fr-spin.rank0.jsonl");
+            write_records(&path, "fr-spin", 0..100);
+            let sink = Arc::new(StandIn::default());
+            sink.refuse_all.store(true, Ordering::SeqCst);
+            let mut config = read_config(500);
+            config.poll = Duration::from_millis(100);
+            let f = Follower::new(
+                RankKey {
+                    run_id: "fr-spin".into(),
+                    rank: 0,
+                },
+                records_name("fr-spin.rank0.jsonl").unwrap(),
+                dir.path().to_path_buf(),
+                sink.clone(),
+                Arc::new(Memory::default()),
+                shared(),
+                config,
+                Progress::default(),
+                None,
+            );
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(f.with_stop(stopped).run());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::fs::remove_file(&path).unwrap();
+            sink.refuse_all.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            let before = thread_cpu();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let used = thread_cpu() - before;
+            stop.send(true).unwrap();
+            let _ = task.await;
+            used
+        })
+    })
+    .join()
+    .unwrap();
+    assert!(used < Duration::from_millis(300), "{used:?} of a thread's time in 3 s");
 }

@@ -68,13 +68,16 @@
 //! liveness, said with that reason, until one is read. The rows are closed once the folder says the rank ended and
 //! everything is acknowledged, and opened again when the file grows past that end or is replaced.
 //!
-//! **Failures.** A panic inside a put is caught and said; a refusal, a busy ingest or a panic shows in Progress
-//! while it lasts, and the rank is followed again after a pause that doubles up to 30 s.
+//! **Failures.** A panic inside a put is caught and said. Every failure of the sink (an unmarked refusal, a busy
+//! ingest, rows that fail, a panic) is the wait of "Refused lines": said in Progress while it lasts, one line tried
+//! after 1 s doubling to 30 s, nothing left out. A failure of the reader's own (a file or an offset that cannot be
+//! read) is said once and tried again after a pause that doubles from 100 ms up to 30 s.
 //!
 //! **Parked.** A follower made by [`crate::folder::run`] is woken by the folder's listing when its records file or a
 //! file beside it changes, and otherwise does nothing at all: no file is opened, no call made and no timer set until
 //! then, but for what it waits for itself (a batch not acknowledged, a look beside the file, a refusal being halved,
-//! a failure to retry). The comparison of the bytes before the offset is so made only for a rank whose files change.
+//! a wait on ingest, a failure to retry). While it waits on ingest it passes once a poll, so the end, the beat and
+//! the liveness are still handed on, and puts nothing before the wait is over. The comparison of the bytes before the offset is so made only for a rank whose files change.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -1491,12 +1494,18 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             };
             // Ingest does not take rows now: the next try comes when its wait is over, on the clock, whatever the
             // listing says meanwhile.
+            // A poll at most, so the beat and the end are handed on meanwhile; once it is over and the pass found
+            // nothing to put (a file gone, no line yet), the follower parks as below, never in a loop.
             if let Some(due) = self.wait.map(|wait| wait.due) {
-                tokio::select! {
-                    _ = stopped(&mut stop) => break,
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {}
+                let now = Instant::now();
+                if due > now {
+                    let until = due.min(now + self.config.poll.max(Duration::from_millis(10)));
+                    tokio::select! {
+                        _ = stopped(&mut stop) => break,
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(until)) => {}
+                    }
+                    continue;
                 }
-                continue;
             }
             // Without a listing's changes (a follower made alone), every poll is a look, as before.
             let timed = failed || self.busy() || self.changes.is_none();
