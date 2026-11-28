@@ -60,9 +60,11 @@ def here(monkeypatch, tmp_path):
     return work
 
 
-def _stream_threads() -> int:
-    return sum(1 for thread in threading.enumerate() if thread.name.startswith(("tensorquill-flight-",
-                                                                                "tensorquill-heartbeat-")))
+def _stream_threads() -> set:
+    """The stream threads alive now. Compared as a set, not a count: an earlier test's sender may still
+    be ending, and a count taken before it ends and after gave -1 here on a loaded machine (Nov 28, 2026)."""
+    return {thread for thread in threading.enumerate() if thread.name.startswith(("tensorquill-flight-",
+                                                                                  "tensorquill-heartbeat-"))}
 
 
 def _said(caught) -> list[str]:
@@ -81,7 +83,7 @@ def _run(run_id: str, endpoint: str, steps: int = 3):
     with warnings.catch_warnings(record=True) as at_init:
         warnings.simplefilter("always")
         session = tensorquill.init(model, run_id=run_id, every=1, endpoint=endpoint)
-    started = _stream_threads() - threads
+    started = len(_stream_threads() - threads)
     with warnings.catch_warnings(record=True) as later:
         warnings.simplefilter("always")
         for _ in range(steps):
