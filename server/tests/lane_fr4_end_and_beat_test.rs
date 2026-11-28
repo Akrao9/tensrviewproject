@@ -1883,10 +1883,12 @@ fn ranks_named(status: &str) -> Vec<i64> {
         .collect()
 }
 
-/// Round 3, item 1: rows sent again for a run the server let go of (all not newer, as after a reader or
-/// a sender that starts again from an offset behind what is stored) are acknowledged as before, and
-/// change nothing and write nothing, through `FolderRows` and over a stream; rows that are new bring
-/// the run back, watched afresh.
+/// Round 3, item 1, as round 4 settled it: rows sent again through `FolderRows` for a run the server let
+/// go of (all not newer, as after a reader that starts again from an offset behind what is stored) are
+/// acknowledged as before, and change nothing and write nothing. A stream is told to the watchdog as on the
+/// base, whatever the run's history: a stream that opens for a run let go of brings it back, with every
+/// rank it named taken up again (its own last state kept, so a replay of rows not newer loses nothing of
+/// it). Rows that are new bring a folder's run back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rows_that_store_nothing_new_about_a_run_let_go_of_change_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -1942,17 +1944,24 @@ async fn rows_that_store_nothing_new_about_a_run_let_go_of_change_nothing() {
     let (acks, ended) = put(&server.address, sent(0..3, 30)).await;
     assert!(ended.is_none(), "{ended:?}");
     assert_eq!(acks.last(), Some(&30));
+    let got = entry(&server, stream);
+    assert_eq!(got["state"], "finished", "{got}");
+    assert_eq!(got["ended"], end, "{got}");
+    assert_eq!(
+        got["last_step"], 2,
+        "the stream's replay lost the rank's last step: {got}"
+    );
     ingest.write_watchdog().await;
-    for (run, before) in [folder, stream].iter().zip(&written) {
-        assert!(
-            !ingest.watchdog_statuses().contains_key(*run),
-            "{run} came back on rows with nothing new"
-        );
-        assert_eq!(
-            &status_text(dir.path(), run),
-            before,
-            "{run}: its status was written again"
-        );
+    assert!(
+        !ingest.watchdog_statuses().contains_key(folder),
+        "the folder's run came back on rows with nothing new"
+    );
+    assert_eq!(
+        &status_text(dir.path(), folder),
+        &written[0],
+        "the folder's status was written again"
+    );
+    for run in [folder, stream] {
         assert_eq!(stored_steps(dir.path(), run), [0, 1, 2], "{run}");
     }
     // Rows that are new bring each back.
@@ -2088,4 +2097,387 @@ async fn an_idle_folder_rows_with_everything_acknowledged_does_not_hold_its_run(
     assert_eq!(stored_steps(dir.path(), run), [0, 1, 2, 3, 4]);
     assert_eq!(entry(&server, run)["last_step"], 4);
     rows.close().await.unwrap();
+}
+
+// --- round 4 of the lane's review ------------------------------------------------------------------------
+
+use arrow_flight::Action;
+
+/// A batch's metadata of `rank`, sent by a process of `sender` that declares the end message.
+fn meta_of(
+    run: &str,
+    rank: i32,
+    steps: &std::ops::Range<i64>,
+    end: i64,
+    sender: i64,
+    rank_end: Option<&Value>,
+) -> String {
+    let (min, max) = if steps.is_empty() {
+        (Value::Null, Value::Null)
+    } else {
+        (json!(steps.start), json!(steps.end - 1))
+    };
+    let mut metadata = json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": min, "max_step": max,
+                              "end_byte_offset": end, "sender_attempt": sender, "end_version": 1});
+    if let Some(rank_end) = rank_end {
+        metadata["rank_end"] = rank_end.clone();
+    }
+    metadata.to_string()
+}
+
+/// The messages of one batch of `rank` (see `messages`).
+fn msgs_of(run: &str, rank: i32, batch: RecordBatch, metadata: &str, first: bool) -> Vec<FlightData> {
+    let mut encoded = arrow_flight::utils::batches_to_flight_data(&batch.schema(), [&batch]).unwrap();
+    for message in encoded.iter_mut().skip(1) {
+        message.app_metadata = metadata.to_string().into();
+    }
+    if first {
+        encoded[0].flight_descriptor = Some(FlightDescriptor::new_path(vec![
+            "runs".into(),
+            run.into(),
+            format!("rank={rank}"),
+        ]));
+    } else {
+        encoded.remove(0);
+    }
+    encoded
+}
+
+/// A heartbeat of `rank` from a process of `attempt`.
+async fn heartbeat(address: &str, run: &str, rank: i32, attempt: i64) {
+    let channel = Channel::from_shared(address.to_string())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut flight = FlightClient::new(channel);
+    let body = json!({"run_id": run, "rank": rank, "phase": "train", "interval_seconds": 1.0, "attempt": attempt});
+    let replies = flight
+        .do_action(Action::new("heartbeat", body.to_string()))
+        .await
+        .unwrap();
+    replies.try_collect::<Vec<_>>().await.unwrap();
+}
+
+/// Rows 0 to 4 of `rank` from a process of `attempt`, then its closed end, on one stream.
+async fn finish_rank(server: &Server, run: &str, rank: i32, attempt: i64) {
+    let end = json!({"state": "closed", "outcome": "closed"});
+    let mut all = msgs_of(
+        run,
+        rank,
+        batch_of(run, rank, attempt, 0..5),
+        &meta_of(run, rank, &(0..5), 50, attempt, None),
+        true,
+    );
+    all.extend(msgs_of(
+        run,
+        rank,
+        batch(run, 0..0),
+        &meta_of(run, rank, &(0..0), 50, attempt, Some(&end)),
+        false,
+    ));
+    let (_, ended) = put(&server.address, all).await;
+    assert!(ended.is_none(), "{ended:?}");
+}
+
+fn rank_of(server: &Server, run: &str, rank: i64) -> Value {
+    server.ingest.watchdog_statuses()[run]["ranks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["rank"] == rank)
+        .cloned()
+        .unwrap_or_else(|| panic!("rank {rank} is not in the status of {run}"))
+}
+
+const RESUMED: i64 = ATTEMPT + 3_600_000;
+
+/// Round 4, item 1: a new job of a run let go of opens its stream (its first batch the store question,
+/// or a replay of the earlier job's rows), beats, and dies: as on a run never let go of, the rank reads
+/// `reconnecting` and then `lost`. While it streams, the run is held and its status says the stream is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_job_of_a_run_let_go_of_that_dies_reads_lost() {
+    for replay in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path(), let_go_config()).await;
+        let run = "fr4-resumed-dies";
+        finish_rank(&server, run, 0, ATTEMPT).await;
+        server.ingest.write_watchdog().await;
+        assert!(!server.ingest.watchdog_statuses().contains_key(run));
+        let first = if replay {
+            msgs_of(
+                run,
+                0,
+                batch_of(run, 0, ATTEMPT, 0..5),
+                &meta_of(run, 0, &(0..5), 50, RESUMED, None),
+                true,
+            )
+        } else {
+            msgs_of(
+                run,
+                0,
+                batch(run, 0..0),
+                &meta_of(run, 0, &(0..0), 0, RESUMED, None),
+                true,
+            )
+        };
+        let stream = open_stream(&server.address, first, 1).await;
+        assert_eq!(entry(&server, run)["stream"], "open", "replay {replay}");
+        server.ingest.write_watchdog().await;
+        let written: Value = serde_json::from_str(&status_text(dir.path(), run)).unwrap();
+        assert_eq!(written["ranks"][0]["stream"], "open", "replay {replay}: {written}");
+        heartbeat(&server.address, run, 0, RESUMED).await;
+        stream.fail(run).await;
+        until("the stream's end", || entry(&server, run)["stream"] == "dropped").await;
+        assert_eq!(entry(&server, run)["state"], "reconnecting", "replay {replay}");
+        until("the rank lost", || entry(&server, run)["state"] == "lost").await;
+    }
+}
+
+/// Round 4, item 2: every way a rank of a run let go of comes back (a heartbeat, a stream that opens,
+/// a folder's rows) takes the run's other ranks up again first: the status names both ranks while rank 0
+/// runs again, and when the run is let go of again its status still names both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_way_a_rank_of_a_run_let_go_of_comes_back_keeps_the_run_s_other_ranks() {
+    let end = json!({"state": "closed", "outcome": "closed"});
+    for how in ["heartbeat", "stream", "folder rows"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path(), let_go_config()).await;
+        let ingest = &server.ingest;
+        let run = "fr4-comes-back";
+        if how == "folder rows" {
+            for rank in [0, 1] {
+                let mut rows = ingest.folder_rows(run, rank).unwrap();
+                let text = json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": 0, "max_step": 4,
+                                  "end_byte_offset": 50})
+                .to_string();
+                rows.put(batch_of(run, rank, ATTEMPT, 0..5), text.as_bytes())
+                    .await
+                    .unwrap();
+                rows.close().await.unwrap();
+                assert!(ingest
+                    .folder_beat(run, rank, &beat_of(run, rank, ATTEMPT, 5))
+                    .await
+                    .unwrap());
+                ingest
+                    .folder_end(run, rank, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+                    .await
+                    .unwrap();
+            }
+        } else {
+            finish_rank(&server, run, 0, ATTEMPT).await;
+            finish_rank(&server, run, 1, ATTEMPT).await;
+        }
+        ingest.write_watchdog().await;
+        assert!(!ingest.watchdog_statuses().contains_key(run), "{how}");
+        assert_eq!(ranks_named(&status_text(dir.path(), run)), [0, 1], "{how}");
+        match how {
+            "heartbeat" => heartbeat(&server.address, run, 0, RESUMED).await,
+            "stream" => {}
+            _ => {
+                let mut rows = ingest.folder_rows(run, 0).unwrap();
+                let text = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 2,
+                                  "end_byte_offset": 80})
+                .to_string();
+                rows.put(batch_of(run, 0, RESUMED, 0..3), text.as_bytes())
+                    .await
+                    .unwrap();
+                rows.close().await.unwrap();
+            }
+        }
+        let status = ingest.watchdog_statuses()[run].clone();
+        let named: Vec<i64> = status["ranks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["rank"].as_i64().unwrap())
+            .collect();
+        if how != "stream" {
+            assert_eq!(named, [0, 1], "{how}: {status}");
+            assert_eq!(rank_of(&server, run, 1)["state"], "finished", "{how}");
+        }
+        if how == "folder rows" {
+            ingest
+                .folder_end(run, 0, Some(RankEnd::closed("closed", None)), Some(RESUMED))
+                .await
+                .unwrap();
+        } else {
+            let mut all = msgs_of(
+                run,
+                0,
+                batch_of(run, 0, RESUMED, 0..3),
+                &meta_of(run, 0, &(0..3), 30, RESUMED, None),
+                true,
+            );
+            all.extend(msgs_of(
+                run,
+                0,
+                batch(run, 0..0),
+                &meta_of(run, 0, &(0..0), 30, RESUMED, Some(&end)),
+                false,
+            ));
+            let (_, ended) = put(&server.address, all).await;
+            assert!(ended.is_none());
+        }
+        let status = ingest.watchdog_statuses()[run].clone();
+        let named: Vec<i64> = status["ranks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["rank"].as_i64().unwrap())
+            .collect();
+        assert_eq!(named, [0, 1], "{how}: {status}");
+        assert_eq!(rank_of(&server, run, 1)["ended"], end, "{how}");
+        assert_eq!(rank_of(&server, run, 0)["attempt"], RESUMED, "{how}");
+        ingest.write_watchdog().await;
+        assert!(
+            !ingest.watchdog_statuses().contains_key(run),
+            "{how}: not let go of again"
+        );
+        assert_eq!(
+            ranks_named(&status_text(dir.path(), run)),
+            [0, 1],
+            "{how}: the file lost a rank"
+        );
+    }
+}
+
+/// Round 4, item 3: a run let go of after it was abandoned (its ranks dropped and lost) comes back. By a
+/// newer attempt (a resume), its other ranks get what a rank gets at a restart of the server, a fresh
+/// window: `reconnecting` with no severity and no incident. By news of the same attempt, they keep their
+/// settled states (`lost`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_let_go_of_after_it_was_abandoned_comes_back_by_a_resume_or_by_the_same_attempt() {
+    let abandoning = IngestConfig {
+        abandon_after: Duration::from_millis(300),
+        ..let_go_config()
+    };
+    for newer in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path(), abandoning.clone()).await;
+        let ingest = &server.ingest;
+        let run = "fr4-abandoned";
+        // Two folder ranks, each with one beat and its rows; then nothing: stale, lost, abandoned.
+        for rank in [0, 1] {
+            let mut rows = ingest.folder_rows(run, rank).unwrap();
+            let text = json!({"schema_version": 2, "run_id": run, "rank": rank, "min_step": 0, "max_step": 2,
+                              "end_byte_offset": 30})
+            .to_string();
+            rows.put(batch_of(run, rank, ATTEMPT, 0..3), text.as_bytes())
+                .await
+                .unwrap();
+            rows.close().await.unwrap();
+            let mut beat = beat_of(run, rank, ATTEMPT, 1);
+            beat.interval_seconds = 0.05;
+            assert!(ingest.folder_beat(run, rank, &beat).await.unwrap());
+        }
+        until("both ranks lost and the run abandoned", || {
+            let status = ingest.watchdog_statuses()[run].clone();
+            status["abandoned"] == true && status["ranks"].as_array().unwrap().iter().all(|r| r["state"] == "lost")
+        })
+        .await;
+        ingest.write_watchdog().await;
+        assert!(!ingest.watchdog_statuses().contains_key(run), "newer {newer}");
+        if newer {
+            assert!(ingest.folder_beat(run, 0, &beat_of(run, 0, RESUMED, 1)).await.unwrap());
+        } else {
+            ingest.folder_lines(run, 0, 1, 0).await.unwrap();
+        }
+        let status = ingest.watchdog_statuses()[run].clone();
+        let other = rank_of(&server, run, 1);
+        if newer {
+            assert_eq!(other["state"], "reconnecting", "{other}");
+            assert!(other["severity"].is_null(), "{other}");
+            assert!(
+                status["incidents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|i| i["kind"] != "rank_silent" && i["kind"] != "job_stalled"),
+                "a resume raised a stall: {status}"
+            );
+        } else {
+            assert_eq!(other["state"], "lost", "{other}");
+        }
+    }
+}
+
+/// Round 4, item 4: what rows that store nothing new create for a run let go of is let go of again at the
+/// next pass: twenty finished folder runs, each sent its rows again, hold nothing after the passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_that_store_nothing_new_leave_nothing_held_after_the_next_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), let_go_config()).await;
+    let ingest = &server.ingest;
+    let runs: Vec<String> = (0..20).map(|n| format!("fr4-residue-{n}")).collect();
+    for run in &runs {
+        let mut rows = ingest.folder_rows(run, 0).unwrap();
+        rows.put(batch(run, 0..5), folder_metadata(run, &(0..5), 50).as_bytes())
+            .await
+            .unwrap();
+        rows.close().await.unwrap();
+        assert!(ingest.folder_beat(run, 0, &beat_of(run, 0, ATTEMPT, 5)).await.unwrap());
+        ingest
+            .folder_end(run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+    }
+    ingest.write_watchdog().await;
+    assert_eq!(ingest.runs_held(), 0, "the runs were not let go of");
+    for run in &runs {
+        let mut rows = ingest.folder_rows(run, 0).unwrap();
+        rows.put(batch(run, 0..5), folder_metadata(run, &(0..5), 50).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(rows.close().await.unwrap(), Some(50));
+    }
+    for _ in 0..2 {
+        ingest.write_watchdog().await;
+    }
+    assert!(ingest.watchdog_statuses().is_empty());
+    assert_eq!(ingest.runs_held(), 0, "rows with nothing new left something held");
+}
+
+/// Round 4, item 5: a restart over a folder of finished runs whose offset object is behind what is stored
+/// (the crash window): the rows read again before any look at the folder change nothing, and the run's
+/// status file is not written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_s_rows_read_again_before_any_look_change_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = "fr4-restart-replay";
+    {
+        let server = start(dir.path(), let_go_config()).await;
+        let ingest = &server.ingest;
+        let mut rows = ingest.folder_rows(run, 0).unwrap();
+        rows.put(batch(run, 0..30), folder_metadata(run, &(0..30), 300).as_bytes())
+            .await
+            .unwrap();
+        rows.close().await.unwrap();
+        assert!(ingest.folder_beat(run, 0, &beat_of(run, 0, ATTEMPT, 5)).await.unwrap());
+        ingest
+            .folder_end(run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+        ingest.write_watchdog().await;
+        assert!(!ingest.watchdog_statuses().contains_key(run));
+    }
+    let before = status_text(dir.path(), run);
+    let server = start(dir.path(), let_go_config()).await;
+    let ingest = &server.ingest;
+    assert_eq!(ingest.restore_watchdog().await.unwrap(), 0);
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    rows.put(batch(run, 0..30), folder_metadata(run, &(0..30), 300).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(rows.close().await.unwrap(), Some(300));
+    ingest.write_watchdog().await;
+    assert!(
+        !ingest.watchdog_statuses().contains_key(run),
+        "the run came back on rows read again"
+    );
+    assert_eq!(
+        status_text(dir.path(), run),
+        before,
+        "the run's status was written again"
+    );
 }
