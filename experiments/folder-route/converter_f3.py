@@ -15,7 +15,10 @@ For each records file:
    value with its type (json.dumps of make_cases.encode_row, so 1 is not 1.0 and -0.0 is not 0.0), the
    JSON text columns read as JSON values with each object's key order (section 2.4, Q2 (a)); and the
    counts (lines, rows, lines skipped, lines left out, the moved keys). It also says how many text
-   column values are byte for byte Python's, which section 2.4 does not ask for.
+   column values are byte for byte Python's, which section 2.4 does not ask for. Then batch by batch: each
+   batch's lines, end offset, rows, lines skipped and left out, the lines left out by their place in the
+   file and the field named (the sender's refused, as _say_skipped places them), the training steps and
+   the moved keys. A file is named by its path below the folder holding every records file given.
 
 --generate N writes a records file of N lines first (to DIR, seeded): steps shaped as the captures'
 records with random values, and lines made to hit the converter's rules (values past a column, text
@@ -77,21 +80,29 @@ def sender(path: Path, run_id: str, out: Path) -> dict:
     schema = flight.flight_schema()
     offset, lines_read, skipped_total, left_out_total, rows = 0, 0, 0, 0, 0
     moved_all: list = []
+    batches: list = []
     started = time.perf_counter()
     with pa.OSFile(str(out), "wb") as sink, pa.ipc.new_file(sink, schema) as writer:
         while True:
             lines, end = flight.read_lines(path, offset, flight.BATCH_STEPS, flight.BATCH_BYTES)
             if not lines:
                 break
-            records, skipped = flight.parse_lines(lines, run_id)
+            places: list = []
+            records, skipped = flight.parse_lines(lines, run_id, places)
             moved: list = []
-            batch, _, left_out = flight.rows_to_send(records, schema, moved, [])
+            refused: list = []
+            batch, steps, left_out = flight.rows_to_send(records, schema, moved, refused)
             writer.write_batch(batch)
+            # As the sender names a line it leaves out (_say_skipped): its place among the lines read.
+            batches.append({"lines": len(lines), "end": end, "rows": batch.num_rows, "skipped": skipped,
+                            "left_out": left_out,
+                            "left_out_lines": [[lines_read + places[index], field] for index, field, _ in refused],
+                            "training_steps": steps, "moved": [[step, key] for step, key in moved]})
             offset, lines_read = end, lines_read + len(lines)
             skipped_total, left_out_total, rows = skipped_total + skipped, left_out_total + left_out, rows + batch.num_rows
             moved_all.extend([step, key] for step, key in moved)
     return {"lines": lines_read, "offset": offset, "rows": rows, "skipped": skipped_total, "left_out": left_out_total,
-            "moved": moved_all, "seconds": round(time.perf_counter() - started, 3)}
+            "moved": moved_all, "batches": batches, "seconds": round(time.perf_counter() - started, 3)}
 
 
 def rust(path: Path, run_id: str, out: Path, sender_ipc: Path) -> dict:
@@ -255,17 +266,32 @@ def main() -> None:
         generated(path, args.generate, args.seed, "fr1-generated")
         files.append(path)
     report = {}
+    # Each file is named by its path below the folder that holds every records file given (a generated
+    # file by its name), so two files of one name in two folders are told apart.
+    given = [path.resolve() for path in args.records]
+    folder = Path(os.path.commonpath([path.parent for path in given])) if given else None
     for path in files:
-        run_id = "fr1-generated" if path.name.startswith("generated-") else run_id_of(path)
-        label = f"{path.parent.name}/{path.name}"
+        generated_file = path.name.startswith("generated-")
+        run_id = "fr1-generated" if generated_file else run_id_of(path)
+        label = path.name if generated_file else str(path.resolve().relative_to(folder))
         stem = args.out / label.replace("/", "--")
         python = sender(path, run_id, stem.with_suffix(".sender.arrow"))
         made = rust(path, run_id, stem.with_suffix(".rust.arrow"), stem.with_suffix(".sender.arrow"))
         compared = compare(stem.with_suffix(".sender.arrow"), stem.with_suffix(".rust.arrow"))
         counts_same = {key: python[key] == made[key] for key in ("lines", "offset", "rows", "skipped", "left_out", "moved")}
-        report[label] = {"sender": {k: v for k, v in python.items() if k != "moved"} | {"moved": len(python["moved"])},
-                         "converter": {k: v for k, v in made.items() if k != "moved"} | {"moved": len(made["moved"])},
-                         "counts_same": counts_same, **compared}
+        # Batch by batch, in the sender's 50 lines and 4 MiB: each batch's lines, end offset, rows, counts,
+        # the lines left out (by their place in the file and the field named), training steps and moved keys.
+        theirs, ours = python["batches"], made["batches"]
+        batch_differences = [{"batch": at, "sender": a, "converter": b} for at, (a, b) in enumerate(zip(theirs, ours))
+                             if json.dumps(a, sort_keys=True) != json.dumps(b, sort_keys=True)]
+        if len(theirs) != len(ours):
+            batch_differences.append({"batches": [len(theirs), len(ours)]})
+        brief = lambda counts: {k: v for k, v in counts.items() if k not in ("moved", "batches")} | {
+            "moved": len(counts["moved"]), "batches": len(counts["batches"]),
+            "left_out_lines": sum(len(b["left_out_lines"]) for b in counts["batches"])}
+        report[label] = {"sender": brief(python), "converter": brief(made), "counts_same": counts_same,
+                         "batch_differences": len(batch_differences), "first_batch_differences": batch_differences[:3],
+                         **compared}
         print(json.dumps({label: report[label]}, indent=1, default=str))
     (args.out / "f3-report.json").write_text(json.dumps(report, indent=1, default=str) + "\n")
 

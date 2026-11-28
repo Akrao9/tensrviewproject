@@ -197,6 +197,72 @@ impl StructValues {
     }
 }
 
+/// The most bytes of text, and the most items of a list or a map, one column of a batch may hold: Arrow
+/// C++'s limits (`kBinaryMemoryLimit` and `kListMaximumElements`, the largest Int32 less one; recalled from
+/// its source, not read here), under arrow-rs's (the largest Int32), whose builders panic past it.
+pub(crate) const ARROW_LIMIT: usize = i32::MAX as usize - 1;
+
+/// What a row adds to each of the batch's 32-bit offset buffers: the bytes of each text column (and of
+/// each map's names and of `weights_unchanged`' items), and the items of each list and map column (and of
+/// the lists inside a map's values). Their order is `sizes`'.
+pub(crate) type Sizes = [usize; 36];
+
+fn names<T>(map: &Option<Vec<(&str, T)>>) -> (usize, usize) {
+    map.as_ref().map_or((0, 0), |entries| {
+        (entries.iter().map(|(name, _)| name.len()).sum(), entries.len())
+    })
+}
+
+fn inner<T, U>(map: &Option<Vec<(&str, T)>>, items: impl Fn(&T) -> &[U]) -> usize {
+    map.as_ref()
+        .map_or(0, |entries| entries.iter().map(|(_, value)| items(value).len()).sum())
+}
+
+/// What `row` adds to the batch's offset buffers (`Sizes`).
+pub(crate) fn sizes(row: &Row<'_>, run_id: &str) -> Sizes {
+    let text = |value: &Option<String>| value.as_ref().map_or(0, String::len);
+    let mut out = [0; 36];
+    let mut at = 0;
+    let mut put = |value: usize| {
+        out[at] = value;
+        at += 1;
+    };
+    put(run_id.len());
+    put(text(&row.probe_json));
+    row.texts.iter().for_each(|value| put(text(value)));
+    put(text(&row.extra_json));
+    put(row
+        .weights_unchanged
+        .as_ref()
+        .map_or(0, |items| items.iter().map(|item| item.len()).sum()));
+    put(row.weights_unchanged.as_ref().map_or(0, Vec::len));
+    put(row.lr.as_ref().map_or(0, Vec::len));
+    let mut map = |(bytes, entries): (usize, usize)| {
+        put(bytes);
+        put(entries);
+    };
+    row.float_maps.iter().for_each(|column| map(names(column)));
+    map(names(&row.moe_top_k));
+    map(names(&row.moe_counts));
+    map(names(&row.replica_spread));
+    map(names(&row.layers));
+    map(names(&row.moe_stats));
+    map(names(&row.probe_maps));
+    map(names(&row.probe_histograms));
+    put(inner(&row.moe_counts, |counts| counts));
+    put(inner(&row.replica_spread, |spread| spread));
+    put(inner(&row.probe_maps, |grid| grid));
+    put(row.probe_maps.as_ref().map_or(0, |entries| {
+        entries
+            .iter()
+            .map(|(_, grid)| grid.iter().map(Vec::len).sum::<usize>())
+            .sum()
+    }));
+    put(inner(&row.probe_histograms, |histogram| &histogram.counts));
+    debug_assert_eq!(at, out.len());
+    out
+}
+
 /// Builds the record batch, one row at a time.
 pub(crate) struct Columns {
     schema_version: Vec<i32>,
@@ -228,6 +294,8 @@ pub(crate) struct Columns {
     seq: Int64Builder,
     record_version: Int32Builder,
     extra_json: StringBuilder,
+    /// What the rows pushed hold in each offset buffer (`Sizes`).
+    held: Sizes,
 }
 
 impl Columns {
@@ -280,14 +348,27 @@ impl Columns {
             seq: Int64Builder::new(),
             record_version: Int32Builder::new(),
             extra_json: StringBuilder::new(),
+            held: [0; 36],
         }
+    }
+
+    /// Whether a row of `sizes` fits beside the rows pushed, with no offset buffer past `limit`.
+    pub(crate) fn has_room(&self, sizes: &Sizes, limit: usize) -> bool {
+        self.held
+            .iter()
+            .zip(sizes)
+            .all(|(held, more)| held.saturating_add(*more) <= limit)
     }
 
     pub(crate) fn len(&self) -> usize {
         self.step.len()
     }
 
-    pub(crate) fn push(&mut self, row: &Row<'_>, run_id: &str) {
+    /// Appends a row; `sizes` is `sizes(row, run_id)`, which the caller has checked with `has_room`.
+    pub(crate) fn push(&mut self, row: &Row<'_>, run_id: &str, sizes: &Sizes) {
+        for (held, more) in self.held.iter_mut().zip(sizes) {
+            *held += more;
+        }
         self.schema_version.push(row.schema_version);
         self.run_id.append_value(run_id);
         self.rank.push(row.rank);

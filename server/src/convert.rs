@@ -12,7 +12,8 @@
 //!   decode it), not JSON, not an object, or an object whose `run_id` is not the file's.
 //! - **Left out and counted** (`Converted::lines_left_out`): a record whose `rank`, `attempt` or `step` the
 //!   identity check refuses, a record of version 2 that is not a whole scalar-only record, and one whose
-//!   `schema_version` no Int32 holds or is not an integer.
+//!   `schema_version` no Int32 holds or is not an integer; and a row too large for one column of a batch
+//!   (Arrow's 32-bit offsets; see `convert_lines`).
 //! - **Sent for the server to count**: a `schema_version` the package does not read keeps it as the row's,
 //!   and the server drops and counts it under `unsupported_schema_version` (RS10).
 //! - **Moved** (`Converted::moved`): the keys whose value travels in `extra_json` because its column
@@ -73,7 +74,8 @@ pub fn read_lines(data: &[u8], max_lines: usize, max_bytes: usize) -> (Vec<&[u8]
 }
 
 /// A line the sender leaves out: its place among the lines given, and the identity field that leaves it
-/// out, as the sender names it (`rank`, `attempt`, `step`, `schema_version` or `seq`).
+/// out, as the sender names it (`rank`, `attempt`, `step`, `schema_version` or `seq`, or `a key column` for
+/// a row too large for Arrow's offsets, as `flight._unheld_key` names a row whose key columns all fit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftOut {
     pub line: usize,
@@ -102,11 +104,36 @@ pub struct Converted {
 }
 
 /// The lines of a records file of run `run_id`, converted as the sender converts them (see the module).
-/// The lines are without their newlines, as `read_lines` gives them. An error is Arrow's refusal of the
-/// batch built, which no line gives (the rows are checked as they are made). One batch holds at most 2 GiB
-/// of text in a column (Arrow's 32-bit offsets), past which Arrow's builders panic: give lines of well
-/// under that in all, as `read_lines` with a `max_bytes` of some MiB does.
+/// The lines are without their newlines, as `read_lines` gives them.
+///
+/// **Arrow's 32-bit offsets.** One column of a batch holds at most about 2 GiB of text, and a list or map
+/// column about 2^31 items, in all its rows (`columns::ARROW_LIMIT`). Each row's sizes are checked before
+/// it is built, so no line panics:
+/// - **A row too large alone** (a line read whole past the cap, say) is left out and counted, named
+///   `a key column`. The sender does the same (reasoned from pyarrow, not run at 2 GiB): its
+///   `from_pylist` refuses the row, alone and again on the strict path (pyarrow 26.0.1's `pa.array` returns
+///   a `ChunkedArray` past the limit, which `RecordBatch.from_arrays` refuses with a `TypeError`, measured
+///   on a small `ChunkedArray`; one value past it is an `ArrowCapacityError`; both are `Exception`s), so
+///   `rows_to_send` leaves the line out and `_unheld_key` names `a key column`.
+/// - **Rows that fit alone but not together** give `ArrowError::OffsetOverflowError`, where the sender's
+///   `rows_to_send` raises out of its last `from_pylist` and its stream fails at that batch. No batch
+///   `convert_chunk` reads with a `max_bytes` of 256 MiB or less can do that: a row's text is at most
+///   about five times its line (`ensure_ascii` writes a code point of two or four bytes in six or twelve,
+///   and `1e15` is `1000000000000000.0`), and a list item takes at least two bytes of its line.
+///
+/// Any other error is Arrow's refusal of the batch built, which no line gives (the rows are checked as
+/// they are made).
 pub fn convert_lines<'l>(lines: impl IntoIterator<Item = &'l [u8]>, run_id: &str) -> Result<Converted, ArrowError> {
+    convert_lines_within(lines, run_id, columns::ARROW_LIMIT)
+}
+
+/// `convert_lines` with `limit` in place of Arrow's: the most bytes of text, and the most items of a list
+/// or a map, one column of the batch may hold. Tests give a small one.
+fn convert_lines_within<'l>(
+    lines: impl IntoIterator<Item = &'l [u8]>,
+    run_id: &str,
+    limit: usize,
+) -> Result<Converted, ArrowError> {
     let mut columns = columns::Columns::new();
     let mut converted = Converted {
         batch: RecordBatch::new_empty(schema()),
@@ -145,11 +172,24 @@ pub fn convert_lines<'l>(lines: impl IntoIterator<Item = &'l [u8]>, run_id: &str
                 converted.left_out.push(LeftOut { line: index, field });
             }
             row::Made::Row(row, moved) => {
+                let sizes = columns::sizes(&row, run_id);
+                if sizes.iter().any(|size| *size > limit) {
+                    converted.lines_left_out += 1;
+                    converted.left_out.push(LeftOut {
+                        line: index,
+                        field: "a key column",
+                    });
+                    continue;
+                }
+                if !columns.has_room(&sizes, limit) {
+                    let most = sizes.iter().max().copied().unwrap_or(0);
+                    return Err(ArrowError::OffsetOverflowError(most));
+                }
                 if row.seq.is_none() {
                     converted.training_steps.push(row.step);
                 }
                 converted.moved.extend(moved.into_iter().map(|key| (row.step, key)));
-                columns.push(&row, run_id);
+                columns.push(&row, run_id, &sizes);
             }
         }
     }
@@ -181,16 +221,6 @@ pub fn convert_chunk(data: &[u8], run_id: &str, max_lines: usize, max_bytes: usi
         consumed,
         lines: count,
     })
-}
-
-/// `convert_lines` with `limit` in place of Arrow's: the most bytes of text, and the most items of a list
-/// or a map, one column of the batch may hold. Tests give a small one.
-fn convert_lines_within<'l>(
-    lines: impl IntoIterator<Item = &'l [u8]>,
-    run_id: &str,
-    _limit: usize,
-) -> Result<Converted, ArrowError> {
-    convert_lines(lines, run_id)
 }
 
 #[cfg(test)]

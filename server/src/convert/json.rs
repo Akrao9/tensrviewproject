@@ -11,7 +11,8 @@
 //! - **Literals**: `NaN`, `Infinity` and `-Infinity` besides JSON's own.
 //! - **Numbers**: a token with a fraction or an exponent is a float, the nearest double (`1e400` is an
 //!   infinity); any other is an integer of any size, kept exactly, but one of more than 4,300 digits is
-//!   refused (`ValueError`, the interpreter's `sys.get_int_max_str_digits()` default).
+//!   refused (`ValueError`, the interpreter's `sys.get_int_max_str_digits()` default, which 3.10.0 to 3.10.6
+//!   do not have: there such an integer is read).
 //! - **Strings**: the escapes of JSON; a high surrogate escape followed by a low one is one code point,
 //!   a lone surrogate escape a code point of its own; a control character below U+0020 is refused
 //!   (`strict=True`).
@@ -28,16 +29,26 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-/// How deep objects and arrays may nest in a line, the record's own object counting as one. A deeper line
-/// is refused, and skipped and counted as a line that is not JSON.
+/// How deep objects and arrays may nest in a line, the record's own object counting as one: an array
+/// nested `d` deep in the record is read for `d` up to 899. A deeper line is refused, and skipped and
+/// counted as a line that is not JSON.
 ///
-/// Python has no such rule: past its own depth `json.loads` raises `RecursionError`, which
-/// `parse_lines` does not catch, so the sender's stream fails at that line and starts again at it, and no
-/// line after it is sent. Measured on Nov 28, 2026 on this Mac, an array nested inside a record: read to
-/// 993 deep on Python 3.9.6, to 9,996 on 3.12.3 and to 9,997 on 3.13.9; and on 3.12.3 a `NaN` inside an
-/// array nested 994 deep makes the line left out (`sink._finite` recurses), where one 993 deep is sent.
-/// 900 is under every one of those, so a line this reads is one every Python of those reads and sends
-/// alike; how much of the sender thread's own stack is in use when it parses was not measured.
+/// Python has no such rule, and what it does depends on its version. Measured on Nov 28, 2026 on this Mac,
+/// with `{"run_id":"r","step":0,"x":[[...]]}`, `d` the depth of the array, on the interpreters installed
+/// here (3.10 and 3.11, the declared floor's, are not):
+/// - `json.loads` raises `RecursionError` from `d` = 994 on 3.9.6, 9,997 on 3.12.3 and 9,998 on 3.13.9.
+///   `parse_lines` does not catch it, so the sender's stream fails at that line and starts again at it,
+///   and no line after it is sent.
+/// - With `NaN` innermost, the sender's path (`rows_to_send` with pyarrow) leaves the line out from
+///   `d` = 994 on 3.12.3 and 3.13.9: `sink._finite` recurses, `RecursionError` is an `Exception`, the
+///   strict retry raises again. On 3.9.6 `flight._row` (run without pyarrow, which that interpreter
+///   lacks, so the strict retry was not run) raises it from `d` = 497, where `sink._finite`'s
+///   comprehension costs a frame of its own each level (before 3.12, PEP 709), and from `d` = 992 with
+///   no `NaN` (`json.dumps`): the line is left out there.
+///
+/// So no one depth agrees with every Python. 900 is under each limit but 3.9.6's for a `NaN` (497); the
+/// differences this leaves are listed for the owner in lane FR-1's round 2 report. How much of the sender
+/// thread's own stack is in use when it parses was not measured: the depths above are a main thread's.
 pub const MAX_DEPTH: usize = 900;
 
 /// The most digits an integer may have (CPython's `int` limit, `sys.get_int_max_str_digits()`, 4,300 by
@@ -544,27 +555,55 @@ impl<'a> Parser<'a> {
 }
 
 /// An object's entries with each key once, as a `dict` built from them in order holds them: a key given
-/// again keeps its first place and takes the later value.
+/// again keeps its first place and takes the later value. Sorting the entries' places by key finds the
+/// repeats, so an object of n entries takes time n log n whether or not a key repeats (an object of 80,000
+/// keys with one repeat took 6.1 s in round 1, which rescanned every key kept for each entry).
 fn once_each<'a>(entries: Vec<(Text<'a>, Value<'a>)>) -> Vec<(Text<'a>, Value<'a>)> {
-    let repeated = if entries.len() <= 8 {
-        entries
+    if entries.len() <= 8 {
+        let repeated = entries
             .iter()
             .enumerate()
-            .any(|(i, (key, _))| entries[..i].iter().any(|(earlier, _)| earlier == key))
-    } else {
-        let mut order: Vec<usize> = (0..entries.len()).collect();
-        order.sort_unstable_by(|a, b| entries[*a].0.bytes().cmp(entries[*b].0.bytes()));
-        order.windows(2).any(|pair| entries[pair[0]].0 == entries[pair[1]].0)
-    };
+            .any(|(i, (key, _))| entries[..i].iter().any(|(earlier, _)| earlier == key));
+        if !repeated {
+            return entries;
+        }
+    }
+    // Places in key order, a key's places in line order (a stable sort).
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|a, b| entries[*a].0.bytes().cmp(entries[*b].0.bytes()));
+    // For the first place of each key, the place of its last value; usize::MAX for the places that go.
+    let mut last = vec![usize::MAX; entries.len()];
+    let mut repeated = false;
+    let mut group = 0;
+    while group < order.len() {
+        let mut end = group + 1;
+        while end < order.len() && entries[order[end]].0 == entries[order[group]].0 {
+            end += 1;
+        }
+        last[order[group]] = order[end - 1];
+        repeated |= end - group > 1;
+        group = end;
+    }
     if !repeated {
         return entries;
     }
-    let mut kept: Vec<(Text<'a>, Value<'a>)> = Vec::with_capacity(entries.len());
-    for (key, value) in entries {
-        match kept.iter_mut().find(|(earlier, _)| *earlier == key) {
-            Some(place) => place.1 = value,
-            None => kept.push((key, value)),
+    let mut slots: Vec<Option<(Text<'a>, Value<'a>)>> = entries.into_iter().map(Some).collect();
+    let mut kept = Vec::with_capacity(slots.len());
+    for first in 0..slots.len() {
+        let from = last[first];
+        if from == usize::MAX {
+            continue;
         }
+        let Some((key, value)) = slots[first].take() else {
+            continue;
+        };
+        // The last value's place comes after the first's and is the first of no other key, so it is untaken.
+        let value = if from == first {
+            value
+        } else {
+            slots[from].take().map_or(value, |(_, later)| later)
+        };
+        kept.push((key, value));
     }
     kept
 }
