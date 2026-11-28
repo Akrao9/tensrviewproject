@@ -37,12 +37,12 @@ impl std::fmt::Display for RankKey {
 /// Why a sink's call failed, by what the reader does next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SinkError {
-    /// Refused, and it would be refused again as it is (`INVALID_ARGUMENT` and its kind): the reader finds the
-    /// line, leaves it out and counts it, and goes on.
+    /// A typed refusal: the sink marks these rows as at fault, refused again if sent again unchanged (ingest's
+    /// `tensorquill-refused: rows`). The reader halves the batch to the line(s), leaves them out and counts them.
     Refused(String),
-    /// Busy for now (`RESOURCE_EXHAUSTED`, `UNAVAILABLE`): tried again after a pause, said while it lasts.
+    /// Busy for now (`RESOURCE_EXHAUSTED`, `UNAVAILABLE`): the rank waits, nothing left out.
     Busy(String),
-    /// Anything else, a panic among them: tried again after a pause, as `Busy`.
+    /// Anything else, an unmarked refusal and a panic among them: the rank waits, as for `Busy`.
     Failed(String),
 }
 

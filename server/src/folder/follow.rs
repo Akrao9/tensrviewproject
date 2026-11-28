@@ -35,24 +35,22 @@
 //! at all (`FolderSink::rows` refused: the run or the rank, never a line) are no refusal of a batch: nothing is
 //! halved, and the rank is tried again after a pause.
 //!
-//! **Refused lines.** What tells a bad line from an ingest that refuses every row is an acceptance next to the
-//! refusal in time, never a count. A line refused alone (put alone, refused) is judged in the same pass, back to
-//! back: ingest is asked at once whether it takes rows now, by a row it holds put again (the last line it took of
-//! this rank, or after a restart one of the two lines before this one: dropped by its watermark as stored once its
-//! columns are checked, so it moves nothing), else by the lines after this one, put one at a time with this one and
-//! those refused passed over. Taken, ingest takes rows: the lines passed over are bad lines, left out and counted
-//! (stored at the next batch's acknowledgement, or at once when no line follows), and the lines after are sent one at
-//! a time until one is taken, so a run of k bad lines costs about 2k puts after the log2 of the first. Not taken,
-//! ingest refuses rows now: nothing is passed over, the rank waits on that one line, says so in Progress (the line's
-//! byte), and puts it alone again after 1 s, doubling to 30 s, then asks again; a row of another rank taken
-//! (`Shared::accepted`) between two of its refusals counts as ingest taking rows, and each try reaches as many lines
-//! after it as the wait has seconds (at most 30). So a refusal of everything, however long, leaves nothing out and
-//! costs 2 puts a try on a rank that holds a row (3 for one restarted with no row taken yet) and 1 + the reach on
-//! one that holds none; a finished rank whose last line is refused leaves it out and reads its end once ingest is
-//! seen to take a row, and otherwise waits and says so. One line can be left out wrongly when a refusal of
-//! everything ends between its refusal and the next put. Each line left out costs one row in ingest's count of rows
-//! not newer (the row put again). Ingest's refusals carry one status code for a row it cannot take and for a stream
-//! it refuses (`InvalidArgument`), so the reader cannot tell them apart by the refusal itself.
+//! **Refused lines.** A line is left out only on a refusal that ingest itself marks as one of the batch's own rows
+//! (`SinkError::Refused`, from ingest's `tensorquill-refused: rows` marker: the same rows sent again unchanged meet the
+//! same refusal). Such a refusal of several lines is halved to the line(s) at fault: its first half is sent, then the
+//! half that holds the line, each probe's refusal itself typed to count, and a stretch of one line is put alone; the
+//! line is then left out and counted, and its offset stored at once (a batch of no row and a flush), in the same pass.
+//! A bad line in a batch of B lines costs about log2(B) + 2 puts and one flush (measured: 50 adjacent bad lines in
+//! 5,000, B = 500, 510 puts in all, 10 a line); k of them at most k times that. Every
+//! other refusal, of any code and for any reason (a busy or failed ingest, a refusal not marked, rows that cannot be
+//! opened, an untyped refusal in the middle of a halving, which abandons it), is ingest not taking rows now: nothing
+//! is left out, ever, however long; the rank waits, says "waits: ingest refuses rows (since T, n tries)" in
+//! Progress, and tries again with one put of one line after a wait on the clock that starts at 1 s and doubles to
+//! 30 s, each wait drawn at random between half of it and all of it, apart for each rank. The first row taken ends
+//! the wait, and the rank reads on at full speed, so once ingest takes rows again it is caught up within one wait
+//! (at most 30 s) and the reading after it. No real line reaches the typed refusal today: the converter leaves out
+//! what ingest would refuse for content before it is sent, so the typed path guards against a converter and an
+//! ingest that disagree.
 //!
 //! **What waits, and on what.** Reading bytes holds one of the reader's I/O threads ([`Shared::io`]), never a
 //! conversion permit; converting holds a conversion permit ([`Shared::conversion`]), never an I/O thread; each
@@ -70,17 +68,19 @@
 //! liveness, said with that reason, until one is read. The rows are closed once the folder says the rank ended and
 //! everything is acknowledged, and opened again when the file grows past that end or is replaced.
 //!
-//! **Failures.** A panic inside a put is caught and said; a refusal, a busy ingest or a panic shows in Progress
-//! while it lasts, and the rank is followed again after a pause that doubles up to 30 s.
+//! **Failures.** A panic inside a put is caught and said. Every failure of the sink (an unmarked refusal, a busy
+//! ingest, rows that fail, a panic) is the wait of "Refused lines": said in Progress while it lasts, one line tried
+//! after 1 s doubling to 30 s, nothing left out. A failure of the reader's own (a file or an offset that cannot be
+//! read) is said once and tried again after a pause that doubles from 100 ms up to 30 s.
 //!
 //! **Parked.** A follower made by [`crate::folder::run`] is woken by the folder's listing when its records file or a
 //! file beside it changes, and otherwise does nothing at all: no file is opened, no call made and no timer set until
 //! then, but for what it waits for itself (a batch not acknowledged, a look beside the file, a refusal being halved,
-//! a failure to retry). The comparison of the bytes before the offset is so made only for a rank whose files change.
+//! a wait on ingest, a failure to retry). While it waits on ingest it passes once a poll, so the end, the beat and
+//! the liveness are still handed on, and puts nothing before the wait is over. The comparison of the bytes before the offset is so made only for a rank whose files change.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -106,11 +106,9 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// The most distinct lines a rank says on standard error; past them, nothing more of that rank is said there
 /// (Progress still shows its state).
 const MAX_SAID: usize = 32;
-/// The first wait before a line refused alone, with ingest not seen to take rows, is tried again (doubled at each
-/// try up to [`MAX_BACKOFF`]).
-pub const FIRST_WAIT_ON_REFUSED: Duration = Duration::from_secs(1);
-/// How far before a refused line the line before it is looked for, to be put again (see the module).
-const PREVIOUS_LINE_LOOK: u64 = 1024 * 1024;
+/// The first wait once ingest does not take rows (doubled at each try up to [`MAX_BACKOFF`], each drawn between
+/// half of it and all of it).
+pub const FIRST_WAIT: Duration = Duration::from_secs(1);
 /// What a pass that was stopped returns.
 pub const STOPPED: &str = "the reader is stopping";
 
@@ -143,8 +141,6 @@ pub struct Shared {
     /// Blocking file operations in flight, over every rank: the most threads the reader can hold of tokio's
     /// blocking pool, however many reads hang.
     pub io: Arc<Semaphore>,
-    /// Puts holding a row that ingest took, over every rank: proof that ingest takes rows (see the module).
-    pub accepted: Arc<AtomicU64>,
 }
 
 impl Shared {
@@ -155,7 +151,6 @@ impl Shared {
             budget: Arc::new(Semaphore::new(budget_bytes)),
             budget_bytes,
             io: Arc::new(Semaphore::new(io_threads.max(1))),
-            accepted: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -173,6 +168,8 @@ pub enum Step {
     Ended,
     /// The file is not there, or not a regular file.
     Vanished,
+    /// Ingest does not take rows now: the rank waits (see the module's "Refused lines").
+    IngestWaits,
 }
 
 struct Pending {
@@ -185,16 +182,48 @@ struct Pending {
     _budget: Option<OwnedSemaphorePermit>,
 }
 
-/// A line refused alone that cannot yet be told from a refusal of every row: tried again at `due`.
+/// Ingest not taking rows now: since when, how many tries, the wait before the next and when it is due.
 #[derive(Clone, Copy, Debug)]
-struct Waiting {
-    start: u64,
-    end: u64,
-    due: Instant,
+struct SinkWait {
+    since: std::time::SystemTime,
+    tries: u32,
     wait: Duration,
-    /// `Shared::accepted` at its last refusal: a row of another rank taken since then, and it refused again, is
-    /// ingest taking rows.
-    mark: u64,
+    due: Instant,
+}
+
+/// `wait` times a random factor between 0.5 and 1, drawn anew each time, so that ranks waiting on one ingest do not
+/// try again together.
+fn jittered(wait: Duration) -> Duration {
+    let mut bytes = [0u8; 8];
+    let unit = match getrandom::fill(&mut bytes) {
+        Ok(()) => (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64,
+        Err(_) => 0.5,
+    };
+    wait.mul_f64(0.5 + 0.5 * unit)
+}
+
+/// A time as UTC, `2026-11-28T16:20:05Z`.
+fn utc(time: std::time::SystemTime) -> String {
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs()) as i64;
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Civil from days (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 /// What the records file's handle says at a pass.
@@ -251,15 +280,8 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     no_newline_until: u64,
     /// A stretch of bytes known to hold a line ingest refuses, halved when the offset reaches it.
     suspect: Option<(u64, u64)>,
-    /// The last line of the last put holding a row that ingest took, `[start, end)`: a row it holds, put again to
-    /// learn whether it takes rows now.
-    last_taken: Option<(u64, u64)>,
-    /// After a line left out as refused, the next lines are sent one at a time until one is taken.
-    probe_one: bool,
-    /// A line refused alone, waited on (see the module's "Refused lines").
-    waiting: Option<Waiting>,
-    /// A line was passed over since the last batch was put: its offset is stored at the next catch-up.
-    passed_unstored: bool,
+    /// Ingest not taking rows now: the rank waits (see the module's "Refused lines").
+    wait: Option<SinkWait>,
     ended: Option<u64>,
     caught_up_once: bool,
     looking: Option<tokio::task::JoinHandle<Look>>,
@@ -378,59 +400,6 @@ fn read_range(file: &mut std::fs::File, from: u64, to: u64) -> std::io::Result<V
     Ok(data)
 }
 
-/// For a line refused alone, `[start, end)`: its bytes; lines ingest holds, to put again (the last one taken, or
-/// else the two lines before it, nearest first, found in the [`PREVIOUS_LINE_LOOK`] bytes before it); and up to
-/// `reach` lines after it, each complete before `size` and no longer than `max_line`.
-type WitnessLines = (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>);
-
-fn witness_lines(
-    file: &mut std::fs::File,
-    start: u64,
-    end: u64,
-    size: u64,
-    taken: Option<(u64, u64)>,
-    max_line: u64,
-    reach: usize,
-) -> std::io::Result<WitnessLines> {
-    let line = read_range(file, start, end)?;
-    let mut held = Vec::new();
-    match taken {
-        Some((from, to)) => held.push(read_range(file, from, to)?),
-        None if start > 0 => {
-            let from = start.saturating_sub(PREVIOUS_LINE_LOOK);
-            let data = read_range(file, from, start)?;
-            let mut stop = data.len();
-            while held.len() < 2 && stop > 0 {
-                let body = &data[..stop - 1];
-                match body.iter().rposition(|byte| *byte == b'\n') {
-                    Some(at) => {
-                        held.push(data[at + 1..stop].to_vec());
-                        stop = at + 1;
-                    }
-                    None if from == 0 => {
-                        held.push(data[..stop].to_vec());
-                        stop = 0;
-                    }
-                    None => stop = 0,
-                }
-            }
-        }
-        None => {}
-    }
-    let mut next = Vec::new();
-    let mut at = end;
-    while next.len() < reach {
-        match find_newline(file, at, size.min(at + max_line + 1))? {
-            Some(newline) => {
-                next.push(read_range(file, at, newline + 1)?);
-                at = newline + 1;
-            }
-            None => break,
-        }
-    }
-    Ok((line, held, next))
-}
-
 /// Feeds `[from, to)` of `file` to `fingerprint`, a block at a time, nothing kept.
 fn feed_range(file: &mut std::fs::File, from: u64, to: u64, fingerprint: &mut Fingerprint) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom};
@@ -449,6 +418,40 @@ fn feed_range(file: &mut std::fs::File, from: u64, to: u64, fingerprint: &mut Fi
     Ok(())
 }
 
+/// The bytes from `from` through the end of its `lines`-th line, or of its last line before `to` when fewer
+/// end there: read a block at a time from 64 KiB, doubling, so that a batch of short lines reads about what it
+/// sends. (Until round 5 the whole window of `batch_bytes`, 16 MiB, was read and split at every pass: for lines of
+/// 138 bytes, 240 times what a batch of 500 lines sends.)
+fn read_lines_from(file: &mut std::fs::File, from: u64, to: u64, lines: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(from))?;
+    let mut data = Vec::new();
+    let (mut block, mut seen, mut last_end) = (64 * 1024usize, 0usize, 0usize);
+    while (data.len() as u64) < to - from {
+        let want = ((to - from) as usize - data.len()).min(block);
+        let start = data.len();
+        data.resize(start + want, 0);
+        let got = read_full(file, &mut data[start..])?;
+        data.truncate(start + got);
+        if got == 0 {
+            break;
+        }
+        for (at, byte) in data[start..].iter().enumerate() {
+            if *byte == b'\n' {
+                seen += 1;
+                last_end = start + at + 1;
+                if seen == lines.max(1) {
+                    data.truncate(last_end);
+                    return Ok(data);
+                }
+            }
+        }
+        block = block.saturating_mul(2);
+    }
+    data.truncate(last_end);
+    Ok(data)
+}
+
 /// One read through the pass's handle (see the module's "Lines").
 #[allow(clippy::too_many_arguments)]
 fn read_from(
@@ -457,6 +460,7 @@ fn read_from(
     size: u64,
     no_newline_until: u64,
     batch_bytes: u64,
+    batch_lines: usize,
     max_line: u64,
     mut fingerprint: Fingerprint,
 ) -> std::io::Result<Read> {
@@ -464,7 +468,7 @@ fn read_from(
     let mut search = no_newline_until.max(offset);
     if search < window_end {
         if find_newline(file, search, window_end)?.is_some() {
-            return Ok(Read::Lines(read_range(file, offset, window_end)?));
+            return Ok(Read::Lines(read_lines_from(file, offset, window_end, batch_lines)?));
         }
         search = window_end;
     }
@@ -590,10 +594,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             verified_at: Instant::now(),
             no_newline_until: 0,
             suspect: None,
-            last_taken: None,
-            probe_one: false,
-            waiting: None,
-            passed_unstored: false,
+            wait: None,
             ended: None,
             caught_up_once: false,
             looking: None,
@@ -712,7 +713,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 },
             )
         });
-        self.forget_refused();
         self.started = true;
         self.progress.rank(&self.key, &self.name.file, |rank| {
             rank.bytes_read = resume.offset;
@@ -746,7 +746,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.read_to = 0;
         self.no_newline_until = 0;
         self.suspect = None;
-        self.forget_refused();
         self.fingerprint = Fingerprint::default();
         self.skipped = 0;
         self.left_out = 0;
@@ -756,14 +755,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             rank.bytes_stored = 0;
             rank.ended = None;
         });
-    }
-
-    /// What the reader knew of refusals, forgotten when it reads again from the offset stored.
-    fn forget_refused(&mut self) {
-        self.last_taken = None;
-        self.probe_one = false;
-        self.waiting = None;
-        self.passed_unstored = false;
     }
 
     /// After rows that failed: what was sent and not stored is sent again from the offset last stored, on new
@@ -781,6 +772,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             *epoch = self.epoch;
         }
         self.started = false;
+        self.sink_refuses(why);
     }
 
     async fn ensure_rows(&mut self) -> Result<(), SinkError> {
@@ -830,11 +822,10 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     /// Puts one batch, a panic in the sink caught; on an error the rows are given up.
     async fn put(&mut self, batch: RecordBatch, mut metadata: Value) -> Result<(), SinkError> {
         if let Err(error) = self.ensure_rows().await {
-            // Rows that cannot be opened are refused for the run or the rank, never for a line: nothing is halved.
-            return Err(match error {
-                SinkError::Refused(why) => SinkError::Busy(format!("its rows cannot be opened ({why})")),
-                other => other,
-            });
+            // Rows that cannot be opened are refused for the run or the rank, never for a line: the rank waits.
+            let why = format!("its rows cannot be opened ({error})");
+            self.sink_refuses(&why);
+            return Err(SinkError::Busy(why));
         }
         let with_rows = batch.num_rows() > 0;
         if std::mem::take(&mut self.rows_fresh) && self.key.rank == 0 {
@@ -859,14 +850,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             }
         };
         match &result {
-            // A refusal is of this batch alone: ingest keeps what these rows took before it, and acknowledges it on
-            // the next rows' first part (an acknowledgement covers every row held for the rank), so only the rows
-            // are made again; nothing is read again.
+            // A typed refusal is of this batch's rows alone: ingest keeps what these rows took before it, and
+            // acknowledges it on the next rows' first part (an acknowledgement covers every row held for the rank),
+            // so only the rows are made again; nothing is read again.
             Err(SinkError::Refused(_)) => self.rows = None,
+            // Any other: ingest does not take rows now. What was sent and not stored is sent again from the offset
+            // stored, once the wait is over.
             Err(error) => self.rows_failed(&error.to_string()),
-            Ok(()) if with_rows => {
-                self.shared.accepted.fetch_add(1, Ordering::SeqCst);
-            }
+            // A row taken: ingest takes rows again.
+            Ok(()) if with_rows => self.wait = None,
             Ok(()) => {}
         }
         result
@@ -874,7 +866,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     fn push_pending(&mut self, position: u64, budget: Option<OwnedSemaphorePermit>) {
         self.sent_position = self.sent_position.max(position);
-        self.passed_unstored = false;
         self.pending.push_back(Pending {
             position,
             epoch: self.epoch,
@@ -1043,12 +1034,20 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         if *self.stop.borrow() {
             return Err(STOPPED.to_string());
         }
+        // Ingest does not take rows now: nothing is tried before the wait is over (the end, the beat and the
+        // liveness are still handed on from the looks beside the file).
+        if self.wait.is_some_and(|wait| Instant::now() < wait.due) {
+            self.harvest_look();
+            self.hand_on_beat().await;
+            self.note_wait();
+            return Ok(Step::IngestWaits);
+        }
         if !self.started {
             self.start().await?;
         }
         self.take_acks().await;
         if !self.started {
-            return Err("its rows failed".to_string());
+            return Ok(Step::IngestWaits);
         }
         self.harvest_look();
         // The records file, opened once for this pass: every read below is through this handle.
@@ -1125,16 +1124,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             // Whether liveness is judged is said while the backlog is read too.
             self.hand_on_beat().await;
         }
-        if let Some(waiting) = self.waiting {
-            if Instant::now() < waiting.due {
-                self.note_waiting(&waiting);
-                self.hand_on_beat().await;
-                return Ok(Step::CaughtUp);
-            }
-            return self
-                .judge_refused(file, sig.len, waiting.start, waiting.end, true)
-                .await;
-        }
         if sig.len > self.read_to.max(self.no_newline_until) {
             return self.read_and_send(file, sig).await;
         }
@@ -1152,10 +1141,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             .filter(|found| found.size == Some(sig.len))
             .and_then(|found| found.end.clone());
         drop(file);
-        if self.passed_unstored {
-            // A line left out as refused, with no line after it yet: its offset and count are stored now.
-            self.store_here().await?;
-        }
         match end {
             Some(end) => return self.end(end, sig.len).await,
             None if self.last_look.as_ref().is_some_and(|found| found.size == Some(sig.len)) => {
@@ -1210,7 +1195,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         } else {
             chunk.converted.training_steps
         };
-        let had_rows = batch.num_rows() > 0;
         let budget = self.budget(data.len()).await?;
         let metadata = self.metadata(start, end, &steps);
         if let Err(error) = self.put(batch, metadata).await {
@@ -1221,13 +1205,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.no_newline_until = end;
         self.skipped += chunk.converted.lines_skipped;
         self.left_out += chunk.converted.lines_left_out + others;
-        if had_rows {
-            self.probe_one = false;
-            self.waiting = None;
-            let body = &data[..data.len().saturating_sub(1)];
-            let last = body.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
-            self.last_taken = Some((start + last as u64, end));
-        }
         self.push_pending(self.position(end), Some(budget));
         self.progress.rank(&self.key, &self.name.file, |rank| {
             rank.bytes_read = end;
@@ -1236,199 +1213,96 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         Ok(Ok(end))
     }
 
-    /// A refusal: the bytes refused are halved to find the line (see the module).
+    /// A typed refusal of several lines: halved to find the line(s) at fault (see the module).
     fn refused(&mut self, start: u64, end: u64, why: &str) -> Result<Step, String> {
         self.suspect = Some((start, end));
         self.note(Some(format!(
-            "ingest refused the lines at bytes {start} to {end} ({why}); halving them to find the line"
+            "ingest refused the lines at bytes {start} to {end} for their rows ({why}); halving them to find the \
+             line"
         )));
         Ok(Step::Read(0))
     }
 
-    /// The line `[start, end)` is refused alone (see the module's "Refused lines"): put alone again first when
-    /// `again` (the refusal found by halving, or one waited on); then, refused, whether ingest takes rows now is asked
-    /// at once, back to back: a row of another rank taken since its last refusal, else a row ingest holds put again
-    /// (`Self::last_taken`, or else one of the two lines before this one), else the lines after it, put one at a time
-    /// with this one and those refused passed over, at most one a second of the wait so far (one at the first try).
-    /// Taken, this line and those passed over are left out and counted; not known, it is waited on.
-    async fn judge_refused(
-        &mut self,
-        file: std::fs::File,
-        size: u64,
-        start: u64,
-        end: u64,
-        again: bool,
-    ) -> Result<Step, String> {
-        let waited = self.waiting.filter(|waiting| waiting.start == start);
-        let reach = waited.map_or(1, |waiting| waiting.wait.as_secs().clamp(1, 30) as usize);
-        let (taken, max_line) = (self.last_taken, self.config.max_line_bytes);
-        let mut file = file;
-        let (line, held, next) = self
-            .blocking(move || witness_lines(&mut file, start, end, size, taken, max_line, reach))
-            .await?
-            .map_err(|error| format!("{}: {error}", self.name.file))?;
-        if again {
-            let (chunk, data) = self.convert(line.clone(), 1).await?;
-            match self.send_lines(chunk, data).await? {
-                Ok(_) => {
-                    self.waiting = None;
-                    self.note(Some(format!(
-                        "ingest takes the line at byte {start} that it refused before: nothing is left out"
-                    )));
-                    return Ok(Step::Read(end - start));
-                }
-                Err(SinkError::Refused(_)) => {}
-                Err(error) => {
-                    self.note(Some(format!("ingest {error}; tried again after a pause")));
-                    return Err(error.to_string());
-                }
-            }
-        }
-        let accepted = self.shared.accepted.load(Ordering::SeqCst);
-        let mut takes_rows = waited.is_some_and(|waiting| accepted > waiting.mark);
-        for held_line in held {
-            if takes_rows {
-                break;
-            }
-            takes_rows = self.put_again(held_line).await?;
-        }
-        if takes_rows {
-            self.pass_over_refused(start, end, &line);
-            return Ok(Step::Read(end - start));
-        }
-        // The lines after it, this one passed over: the first taken shows that ingest takes rows.
-        let kept = (
-            self.read_to,
-            self.no_newline_until,
-            self.fingerprint.clone(),
-            self.left_out,
-            self.probe_one,
-        );
-        let mut passed = vec![(start, end, line)];
-        for next_line in next {
-            let (chunk, data) = self.convert(next_line.clone(), 1).await?;
-            let (rows, _) = rows_of_rank(chunk.converted.batch.clone(), self.key.rank);
-            if rows.num_rows() == 0 {
-                break;
-            }
-            for (_, passed_end, passed_line) in passed.iter().skip(passed.len() - 1) {
-                self.read_to = *passed_end;
-                self.no_newline_until = *passed_end;
-                self.fingerprint.feed(passed_line);
-                self.left_out += 1;
-            }
-            let at = self.read_to;
-            match self.send_lines(chunk, data).await? {
-                Ok(_) => {
-                    for (passed_start, _, _) in &passed {
-                        self.say_left_out(*passed_start);
-                    }
-                    self.probe_one = false;
-                    return Ok(Step::Read(self.read_to - start));
-                }
-                Err(SinkError::Refused(_)) => {
-                    passed.push((at, at + next_line.len() as u64, next_line));
-                }
-                Err(error) => {
-                    self.note(Some(format!("ingest {error}; tried again after a pause")));
-                    return Err(error.to_string());
-                }
-            }
-        }
-        (
-            self.read_to,
-            self.no_newline_until,
-            self.fingerprint,
-            self.left_out,
-            self.probe_one,
-        ) = kept;
-        let wait = match waited {
-            Some(waiting) => (waiting.wait * 2).min(MAX_BACKOFF),
-            None => FIRST_WAIT_ON_REFUSED,
+    /// Ingest did not take rows (every refusal but a typed one, a busy or failed ingest, rows that cannot be
+    /// opened): the rank waits, nothing is left out, and the next try is one put of one line, after a wait that
+    /// starts at 1 s and doubles to 30 s, each drawn at random between half of it and all of it.
+    fn sink_refuses(&mut self, why: &str) {
+        self.suspect = None;
+        let (since, tries, wait) = match &self.wait {
+            Some(wait) => (wait.since, wait.tries + 1, (wait.wait * 2).min(MAX_BACKOFF)),
+            None => (std::time::SystemTime::now(), 1, FIRST_WAIT),
         };
-        let waiting = Waiting {
-            start,
-            end,
-            due: Instant::now() + wait,
+        self.wait = Some(SinkWait {
+            since,
+            tries,
             wait,
-            mark: self.shared.accepted.load(Ordering::SeqCst),
-        };
-        self.waiting = Some(waiting);
-        self.note_waiting(&waiting);
-        Ok(Step::CaughtUp)
+            due: Instant::now() + jittered(wait),
+        });
+        self.say(
+            "ingest-refuses",
+            format!("ingest does not take its rows now ({why}); it waits and tries again, and nothing is left out"),
+        );
+        self.note_wait();
     }
 
-    fn note_waiting(&self, waiting: &Waiting) {
-        let again = waiting
-            .due
-            .saturating_duration_since(Instant::now())
-            .as_secs_f64()
-            .ceil() as u64;
+    fn note_wait(&self) {
+        let Some(wait) = &self.wait else { return };
         self.note(Some(format!(
-            "waits on 1 refused line at byte {}: ingest refused it alone, and whether ingest takes any row now is not \
-             known (no row it holds was taken again, and the line after it, if any, was refused too); nothing is left \
-             out, and the line is tried again in {again} s",
-            waiting.start
+            "waits: ingest refuses rows (since {}, {} tries); nothing is left out, and one line is tried again in \
+             {:.1} s",
+            utc(wait.since),
+            wait.tries,
+            wait.due.saturating_duration_since(Instant::now()).as_secs_f64()
         )));
     }
 
-    /// A line ingest refused while it takes rows: passed over, left out and counted (stored at the next batch's
-    /// acknowledgement, or at once when no line follows); the next lines are sent one at a time until one is taken.
-    fn pass_over_refused(&mut self, start: u64, end: u64, line: &[u8]) {
+    /// One line that ingest refused alone, by a typed refusal (its rows are at fault and would be refused again
+    /// unchanged): passed over, left out and counted, and its offset stored at once.
+    async fn leave_out(&mut self, start: u64, end: u64, line: &[u8], why: &str) -> Result<Step, String> {
         self.fingerprint.feed(line);
         self.left_out += 1;
         self.read_to = end;
         self.no_newline_until = end;
-        self.probe_one = true;
-        self.waiting = None;
-        self.passed_unstored = true;
-        self.say_left_out(start);
-    }
-
-    fn say_left_out(&mut self, start: u64) {
+        self.suspect = None;
         self.say(
             "refused-line",
-            format!(
-                "a line ingest refuses, at byte {start}, is left out (ingest takes rows: it took one at once after)"
-            ),
+            format!("a line at byte {start} whose rows ingest refuses ({why}) is left out"),
         );
         self.note(Some(format!(
-            "the line at byte {start} is refused by ingest, which takes other rows: it is left out"
+            "the line at byte {start} is left out: ingest refuses its rows ({why})"
         )));
-    }
-
-    /// A row ingest holds already, put again (dropped as stored once its columns are checked): taken, ingest takes
-    /// rows now. Sent with the offset read to as its end, so that nothing acknowledged moves back.
-    async fn put_again(&mut self, line: Vec<u8>) -> Result<bool, String> {
-        let (chunk, _) = self.convert(line, 1).await?;
-        let (batch, _) = rows_of_rank(chunk.converted.batch, self.key.rank);
-        if batch.num_rows() == 0 {
-            return Ok(false);
-        }
-        let steps = training_steps(&batch);
-        let metadata = self.metadata(self.read_to, self.read_to, &steps);
-        match self.put(batch, metadata).await {
-            Ok(()) => Ok(true),
-            Err(SinkError::Refused(_)) => Ok(false),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    /// The offset stored where it is, with no line after it to send: a batch of no row, stored at once.
-    async fn store_here(&mut self) -> Result<(), String> {
-        let at = self.read_to;
-        let metadata = self.metadata(at, at, &[]);
+        let metadata = self.metadata(end, end, &[]);
         let empty = RecordBatch::new_empty(crate::convert::schema());
-        self.put(empty, metadata).await.map_err(|error| error.to_string())?;
-        self.push_pending(self.position(at), None);
-        self.flush_now().await
+        match self.put(empty, metadata).await {
+            Ok(()) => {}
+            Err(SinkError::Refused(_)) => return Ok(Step::Read(end - start)),
+            Err(_) => return Ok(Step::IngestWaits),
+        }
+        self.push_pending(self.position(end), None);
+        if self.flush_now().await.is_err() && self.wait.is_some() {
+            return Ok(Step::IngestWaits);
+        }
+        Ok(Step::Read(end - start))
+    }
+
+    /// What a send's error makes of the pass: a typed refusal of one line leaves it out, of several lines halves
+    /// them; anything else waits.
+    async fn after_refusal(&mut self, error: SinkError, start: u64, data: &[u8]) -> Result<Step, String> {
+        let end = start + data.len() as u64;
+        match error {
+            SinkError::Refused(why) if data.iter().filter(|byte| **byte == b'\n').count() == 1 => {
+                self.leave_out(start, end, data, &why).await
+            }
+            SinkError::Refused(why) => self.refused(start, end, &why),
+            _ => Ok(Step::IngestWaits),
+        }
     }
 
     /// Reads from the offset through the pass's handle, converts what it read, and sends it.
     async fn read_and_send(&mut self, file: std::fs::File, sig: FileSig) -> Result<Step, String> {
         let mut file = file;
         if let Some((start, end)) = self.suspect.filter(|(start, _)| *start == self.read_to) {
-            return self.halve(file, sig.len, start, end).await;
+            return self.halve(file, start, end).await;
         }
         // Never past a stretch known to hold a refused line: it is halved when the offset reaches it.
         let limit = match self.suspect {
@@ -1437,13 +1311,16 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         };
         let (offset, nl, fingerprint) = (self.read_to, self.no_newline_until, self.fingerprint.clone());
         let (batch_bytes, max_line) = (self.config.batch_bytes as u64, self.config.max_line_bytes);
-        let (read, file) = self
-            .blocking(move || {
-                let read = read_from(&mut file, offset, limit, nl, batch_bytes, max_line, fingerprint);
-                (read, file)
-            })
-            .await?;
-        let read = read.map_err(|error| format!("{}: {error}", self.name.file))?;
+        // While ingest is waited on, a try is one line.
+        let lines = if self.wait.is_some() {
+            1
+        } else {
+            self.config.batch_lines
+        };
+        let read = self
+            .blocking(move || read_from(&mut file, offset, limit, nl, batch_bytes, lines, max_line, fingerprint))
+            .await?
+            .map_err(|error| format!("{}: {error}", self.name.file))?;
         let data = match read {
             Read::NoNewline(searched) => {
                 self.no_newline_until = searched;
@@ -1467,7 +1344,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             }
             Read::Lines(data) => data,
         };
-        let lines = if self.probe_one { 1 } else { self.config.batch_lines };
         let (chunk, data) = self.convert(data, lines).await?;
         if chunk.consumed == 0 {
             self.no_newline_until = self.read_to + data.len() as u64;
@@ -1475,53 +1351,45 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
         let start = self.read_to;
         let consumed = chunk.consumed as u64;
-        let one_line = data.iter().filter(|byte| **byte == b'\n').count() == 1;
+        let sent = data.clone();
         match self.send_lines(chunk, data).await? {
             Ok(_) => Ok(Step::Read(consumed)),
-            // One line refused alone: judged in this pass, while the refusal is fresh.
-            Err(SinkError::Refused(_)) if one_line => {
-                self.judge_refused(file, sig.len, start, start + consumed, false).await
-            }
-            Err(SinkError::Refused(why)) => self.refused(start, start + consumed, &why),
-            Err(error) => {
-                self.note(Some(format!("ingest {error}; tried again after a pause")));
-                Err(error.to_string())
-            }
+            Err(error) => self.after_refusal(error, start, &sent).await,
         }
     }
 
-    /// The stretch `[start, end)` holds a line ingest refuses: its first half of lines is sent; taken, the line is in
-    /// the second half; refused, in the first. A stretch of one line is that line, judged alone
-    /// ([`Self::judge_refused`]). No probe is flushed: a half taken is stored with the rest.
-    async fn halve(&mut self, file: std::fs::File, size: u64, start: u64, end: u64) -> Result<Step, String> {
-        let mut file = file;
-        let (data, file) = self.blocking(move || (read_range(&mut file, start, end), file)).await?;
-        let data = data.map_err(|error| format!("{}: {error}", self.name.file))?;
+    /// The stretch `[start, end)` holds a line whose rows ingest refuses (a typed refusal): its first half of
+    /// lines is sent; taken, the line is in the second half; refused by a typed refusal, in the first. A stretch of
+    /// one line is put alone: refused by a typed refusal, it is left out. A refusal that is not typed abandons the
+    /// halving, and the rank waits. No probe is flushed: a half taken is stored with the rest.
+    async fn halve(&mut self, mut file: std::fs::File, start: u64, end: u64) -> Result<Step, String> {
+        let data = self
+            .blocking(move || read_range(&mut file, start, end))
+            .await?
+            .map_err(|error| format!("{}: {error}", self.name.file))?;
         let ends: Vec<usize> = data
             .iter()
             .enumerate()
             .filter(|(_, byte)| **byte == b'\n')
             .map(|(at, _)| at + 1)
             .collect();
-        if ends.len() <= 1 {
+        let (half, lines) = if ends.len() <= 1 {
             self.suspect = None;
-            return self.judge_refused(file, size, start, end, true).await;
-        }
-        let mid = ends[ends.len() / 2 - 1];
-        let half = data[..mid].to_vec();
-        let lines = ends.len() / 2;
+            (data, 1)
+        } else {
+            (data[..ends[ends.len() / 2 - 1]].to_vec(), ends.len() / 2)
+        };
         let (chunk, half) = self.convert(half, lines).await?;
         let consumed = chunk.consumed as u64;
+        let sent = half.clone();
         match self.send_lines(chunk, half).await? {
             Ok(_) => {
-                self.suspect = Some((start + consumed, end));
+                if self.suspect.is_some() {
+                    self.suspect = Some((start + consumed, end));
+                }
                 Ok(Step::Read(consumed))
             }
-            Err(SinkError::Refused(why)) => self.refused(start, start + consumed, &why),
-            Err(error) => {
-                self.note(Some(format!("ingest {error}; tried again after a pause")));
-                Err(error.to_string())
-            }
+            Err(error) => self.after_refusal(error, start, &sent).await,
         }
     }
 
@@ -1596,7 +1464,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     /// Whether the follower has something of its own to come back for at the next poll.
     fn busy(&self) -> bool {
-        !self.pending.is_empty() || self.looking.is_some() || self.suspect.is_some() || self.waiting.is_some()
+        !self.pending.is_empty() || self.looking.is_some() || self.suspect.is_some() || self.wait.is_some()
     }
 
     /// Follows the file until `stop` is set, and gives back the rows still open (see [`Self::into_stream`]).
@@ -1624,6 +1492,21 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                     (backoff, true)
                 }
             };
+            // Ingest does not take rows now: the next try comes when its wait is over, on the clock, whatever the
+            // listing says meanwhile.
+            // A poll at most, so the beat and the end are handed on meanwhile; once it is over and the pass found
+            // nothing to put (a file gone, no line yet), the follower parks as below, never in a loop.
+            if let Some(due) = self.wait.map(|wait| wait.due) {
+                let now = Instant::now();
+                if due > now {
+                    let until = due.min(now + self.config.poll.max(Duration::from_millis(10)));
+                    tokio::select! {
+                        _ = stopped(&mut stop) => break,
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(until)) => {}
+                    }
+                    continue;
+                }
+            }
             // Without a listing's changes (a follower made alone), every poll is a look, as before.
             let timed = failed || self.busy() || self.changes.is_none();
             let mut job = self.looking.take();

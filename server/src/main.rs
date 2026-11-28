@@ -771,7 +771,10 @@ fn write_out(line: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-/// [`write_out`] for the server, which stops with the error said on standard error.
+/// [`write_out`] for the server, which stops with the error said on standard error (exit 1). Its first line comes
+/// once the store is opened, its ID read or written and the catalog started, so a server whose standard output is
+/// closed (`tensorquill-server ... | true`) leaves the store as any server that started does: that is meant, and
+/// nothing of the start is undone.
 fn say_out(line: &str) -> Result<(), String> {
     write_out(line).map_err(|error| format!("cannot write to standard output: {error}"))
 }

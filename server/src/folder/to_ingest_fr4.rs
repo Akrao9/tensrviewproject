@@ -22,12 +22,19 @@ fn said(status: tonic::Status) -> String {
     format!("{}: {}", status.code(), status.message())
 }
 
-/// A status as the reader acts on it (`SinkError`).
+/// A status as the reader acts on it (`SinkError`): a refusal ingest marks as one of the batch's own rows
+/// (`ingest::ROWS_REFUSED_KEY`, which the same rows sent again unchanged meet again) is `Refused`, and the reader
+/// finds the line(s) and leaves them out; every other status, of any code, is ingest not taking rows now, and the
+/// reader waits with nothing left out.
 fn sink_error(status: tonic::Status) -> SinkError {
     use tonic::Code;
+    let marked = status
+        .metadata()
+        .get(crate::ingest::ROWS_REFUSED_KEY)
+        .is_some_and(|value| value.as_bytes() == b"rows");
     let why = said(status.clone());
     match status.code() {
-        Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange => SinkError::Refused(why),
+        Code::InvalidArgument if marked => SinkError::Refused(why),
         Code::ResourceExhausted | Code::Unavailable | Code::Aborted | Code::DeadlineExceeded => SinkError::Busy(why),
         _ => SinkError::Failed(why),
     }
