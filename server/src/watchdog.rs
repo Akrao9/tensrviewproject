@@ -233,8 +233,8 @@
 //! when the reader finds it no longer matches the file; a beat of the same attempt seen after it leaves
 //! the rank ended. A rank whose liveness cannot be judged (no beat file, or a records folder on a network
 //! filesystem: [`Watchdog::folder_liveness`]) reads `finished` or `capture_stopped` when the folder says
-//! so and `active` otherwise, never `silent`, `reconnecting` or `lost`; its entry says
-//! `liveness: "not_checked"` with `liveness_reason`, and the run state has a `degraded` reason,
+//! so and `active` otherwise, never `silent`, `reconnecting` or `lost`; until the folder says it ended,
+//! its entry says `liveness: "not_checked"` with `liveness_reason`, and the run state has a `degraded` reason,
 //! `liveness_not_checked`, naming `rank_silent` and `job_stalled`. The lines the reader skipped and
 //! left out are on the entry as `lines_skipped` and `lines_left_out`, totals as the reader keeps them,
 //! only when not zero. None of these keys is written for a rank whose rows come over a stream.
@@ -1684,7 +1684,17 @@ impl Watchdog {
     /// stop taken as the owner attempt's, its first reason kept); `None` when the reader no longer finds
     /// one (a marker removed by a session that opened the file again, or one the file has grown past),
     /// which withdraws an end it gave: the rank is judged as an open stream again, by its beat file.
-    pub fn folder_end(&self, key: &Key, end: Option<RankEnd>, now: Instant) {
+    ///
+    /// `attempt` is the attempt the marker or notice names, a claim as a beat's is: the rank takes it
+    /// first ([`Watchdog::attempt_seen`]), so a beat or rows of the same session seen after the end leave
+    /// it ended, in whichever order the reader found them; an end of an attempt placed before the owner
+    /// is not taken. Returns whether the end was taken.
+    pub fn folder_end(&self, key: &Key, end: Option<RankEnd>, attempt: Option<i64>, now: Instant) -> bool {
+        if let (Some(_), Some(attempt)) = (&end, attempt) {
+            if !self.attempt_seen(key, attempt, now) {
+                return false;
+            }
+        }
         self.with(key, now, |p| match end {
             Some(end) => {
                 if let RankEnd::CaptureStopped { reason, step } = &end {
@@ -1706,6 +1716,7 @@ impl Watchdog {
                 }
             }
         });
+        true
     }
 
     /// Whether a folder's rank's liveness can be judged (section 5.4 of the folder route's page):
@@ -2044,8 +2055,9 @@ pub fn run_status(
             if let Some(end) = &p.ended {
                 entry["ended"] = end.to_json();
             }
-            // Sections 5.4 and 2.2: only for a folder's rank, so a stream's entry is as before.
-            if let Some(why) = &p.liveness_not_checked {
+            // Sections 5.4 and 2.2: only for a folder's rank, so a stream's entry is as before. A rank the
+            // folder says ended has no liveness left to judge: the key goes with the stall kinds' reason.
+            if let (Some(why), None) = (&p.liveness_not_checked, &p.ended) {
                 entry["liveness"] = json!("not_checked");
                 entry["liveness_reason"] = json!(why);
             }

@@ -2439,10 +2439,26 @@ impl Ingest {
     /// (`RankEnd::capture_stopped` with its `reason` and `step`) that matches the records file's size,
     /// the notice when there are both; `None` when the reader no longer finds one it gave (see
     /// [`Watchdog::folder_end`]). The same `ended` a stream's end batch gives.
-    pub fn folder_end(&self, run_id: &str, rank: i32, end: Option<RankEnd>) -> Result<(), Status> {
+    ///
+    /// `attempt` is the attempt the marker or notice names: placed in the rank's order as a beat's is
+    /// (refused with `UNAVAILABLE` when that cannot be stored), then a claim, so an end of an attempt placed
+    /// before the owner is not taken (`false`).
+    pub async fn folder_end(
+        &self,
+        run_id: &str,
+        rank: i32,
+        end: Option<RankEnd>,
+        attempt: Option<i64>,
+    ) -> Result<bool, Status> {
         let key = folder_key(run_id, rank)?;
-        self.watchdog.folder_end(&key, end, Instant::now());
-        Ok(())
+        if let (Some(_), Some(attempt)) = (&end, attempt) {
+            self.place(&key, Some(attempt), &[]).await?;
+        }
+        let taken = self.watchdog.folder_end(&key, end, attempt, Instant::now());
+        if attempt.is_some() {
+            self.reconcile_streams(&key);
+        }
+        Ok(taken)
     }
 
     /// Whether a folder's rank's liveness can be judged (lane FR-2; section 5.4 of the folder route's

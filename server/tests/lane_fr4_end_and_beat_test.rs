@@ -729,17 +729,27 @@ fn folder_case(folder: &Value) -> (Value, Value) {
         other => panic!("{other}"),
     };
     match folder["marker"].as_str() {
-        Some("closed") => dog.folder_end(&key, Some(RankEnd::closed("closed", None)), now),
-        Some("raised") => dog.folder_end(&key, Some(RankEnd::closed("raised", Some("RuntimeError"))), now),
+        Some("closed") => {
+            dog.folder_end(&key, Some(RankEnd::closed("closed", None)), Some(ATTEMPT), now);
+        }
+        Some("raised") => {
+            let raised = RankEnd::closed("raised", Some("RuntimeError"));
+            dog.folder_end(&key, Some(raised), Some(ATTEMPT), now);
+        }
         Some("written_after_close") => {
             // A marker the reader took, then found the file grown past: withdrawn.
-            dog.folder_end(&key, Some(RankEnd::closed("closed", None)), now);
-            dog.folder_end(&key, None, now);
+            dog.folder_end(&key, Some(RankEnd::closed("closed", None)), Some(ATTEMPT), now);
+            dog.folder_end(&key, None, Some(ATTEMPT), now);
         }
         _ => {}
     }
     if folder["stop"] == "present" {
-        dog.folder_end(&key, Some(RankEnd::capture_stopped("sink_error", Some(7))), now);
+        dog.folder_end(
+            &key,
+            Some(RankEnd::capture_stopped("sink_error", Some(7))),
+            Some(ATTEMPT),
+            now,
+        );
     }
     let status = dog.statuses(now, true)[FOLDER_RUN].clone();
     (status["ranks"][0].clone(), status)
@@ -777,14 +787,7 @@ fn every_folder_end_state_case_reads_as_the_case_says() {
                 assert_eq!(reason["ranks"], json!([0]), "{name}");
                 assert_ne!(state["state"], "healthy", "{name}");
             }
-            // A rank with no beat file, or on a network filesystem, still says its liveness is not judged
-            // when its end is what it reads; a rank judged by its beat file says nothing.
-            None if case["folder"]["beat"].as_str().is_some_and(|beat| beat != "none")
-                && case["folder"]["fs"] != "network" =>
-            {
-                assert!(got.get("liveness").is_none(), "{name}: {got}")
-            }
-            None => {}
+            None => assert!(got.get("liveness").is_none(), "{name}: {got}"),
         }
         // Never `finished` without an end (F7), and a rank whose liveness is not judged is never called
         // silent, reconnecting or lost.
@@ -838,7 +841,7 @@ fn a_beat_after_the_folder_s_end_leaves_the_rank_ended_and_a_new_attempt_reopens
     let t0 = Instant::now();
     dog.batch(&key, ATTEMPT, Some(9), None, t0);
     dog.folder_beat(&key, &folder_beat(1, 10, 15.0), t0);
-    dog.folder_end(&key, Some(RankEnd::closed("closed", None)), at(t0, 1.0));
+    dog.folder_end(&key, Some(RankEnd::closed("closed", None)), Some(ATTEMPT), at(t0, 1.0));
     // The session's last beat, written at its close, seen after its end marker.
     dog.folder_beat(&key, &folder_beat(2, 10, 15.0), at(t0, 2.0));
     for seconds in [2.0, 100.0, 10_000.0] {
@@ -853,6 +856,42 @@ fn a_beat_after_the_folder_s_end_leaves_the_rank_ended_and_a_new_attempt_reopens
     let got = folder_entry(&dog, at(t0, 20_000.0));
     assert_eq!(got["stream"], "open", "{got}");
     assert_eq!(got["attempt"], ATTEMPT + 1, "{got}");
+    assert!(got.get("ended").is_none(), "{got}");
+    assert_ne!(got["state"], "finished");
+}
+
+#[test]
+fn an_end_found_before_the_rank_s_first_beat_or_rows_is_kept_when_they_come() {
+    // A server started over a finished folder: the reader may find the end marker before it reads the
+    // beat file or the rows, in any order.
+    let key = folder_key();
+    let t0 = Instant::now();
+    for order in ["beat then rows", "rows then beat"] {
+        let dog = Watchdog::new(WatchdogConfig::default());
+        let stopped = RankEnd::capture_stopped("sink_error", Some(7));
+        assert!(dog.folder_end(&key, Some(stopped.clone()), Some(ATTEMPT), t0));
+        if order == "beat then rows" {
+            dog.folder_beat(&key, &folder_beat(4, 10, 15.0), at(t0, 1.0));
+            dog.batch(&key, ATTEMPT, Some(9), None, at(t0, 1.0));
+        } else {
+            dog.batch(&key, ATTEMPT, Some(9), None, at(t0, 1.0));
+            dog.folder_beat(&key, &folder_beat(4, 10, 15.0), at(t0, 1.0));
+        }
+        for seconds in [1.0, 1_000.0] {
+            let got = folder_entry(&dog, at(t0, seconds));
+            assert_eq!(got["state"], "capture_stopped", "{order}: {got}");
+            assert_eq!(got["ended"], stopped.to_json(), "{order}: {got}");
+            assert_eq!(got["capture_stopped"]["reason"], "sink_error", "{order}: {got}");
+        }
+    }
+    // The end of an attempt placed before the owner is not taken.
+    let dog = Watchdog::new(WatchdogConfig::default());
+    let mut next = folder_beat(1, 0, 15.0);
+    next.attempt = Some(ATTEMPT + 1);
+    dog.folder_beat(&key, &folder_beat(1, 0, 15.0), t0);
+    dog.folder_beat(&key, &next, at(t0, 1.0));
+    assert!(!dog.folder_end(&key, Some(RankEnd::closed("closed", None)), Some(ATTEMPT), at(t0, 2.0)));
+    let got = folder_entry(&dog, at(t0, 2.0));
     assert!(got.get("ended").is_none(), "{got}");
     assert_ne!(got["state"], "finished");
 }
@@ -875,11 +914,8 @@ fn a_rank_whose_liveness_is_not_judged_is_never_silent_and_its_end_still_reads()
     let status = dog.statuses(at(t0, 1_000.0), true)[FOLDER_RUN].clone();
     assert_eq!(status["summary"], "active");
     assert!(status["incidents"].as_array().unwrap().is_empty(), "{status}");
-    dog.folder_end(
-        &key,
-        Some(RankEnd::capture_stopped("writer_behind", None)),
-        at(t0, 1_000.0),
-    );
+    let stopped = RankEnd::capture_stopped("writer_behind", None);
+    dog.folder_end(&key, Some(stopped), Some(ATTEMPT), at(t0, 1_000.0));
     let got = folder_entry(&dog, at(t0, 1_001.0));
     assert_eq!(got["state"], "capture_stopped", "{got}");
     assert_eq!(
@@ -997,13 +1033,12 @@ async fn the_folder_s_entries_through_ingest_read_as_a_stream_s_do() {
     assert!(ingest.folder_beat(run, 0, &folder_beat(2, 1, 0.05)).await.unwrap());
     assert_eq!(entry(&server, run)["stream"], "open");
     // The end, and its withdrawal.
-    ingest
-        .folder_end(run, 0, Some(RankEnd::closed("closed", None)))
-        .unwrap();
+    let closed = RankEnd::closed("closed", None);
+    assert!(ingest.folder_end(run, 0, Some(closed), Some(ATTEMPT)).await.unwrap());
     assert_eq!(entry(&server, run)["state"], "finished");
     tokio::time::sleep(FLOOR).await;
     assert_eq!(entry(&server, run)["state"], "finished");
-    ingest.folder_end(run, 0, None).unwrap();
+    ingest.folder_end(run, 0, None, Some(ATTEMPT)).await.unwrap();
     assert!(entry(&server, run).get("ended").is_none());
     // The counts, and a rank whose liveness cannot be judged.
     ingest.folder_lines(run, 0, 4, 1).unwrap();
@@ -1028,7 +1063,7 @@ async fn the_folder_s_entries_through_ingest_read_as_a_stream_s_do() {
     // A run ID the store cannot hold, or a rank over the limit, is refused as a stream's would be.
     for (run, rank) in [("../up", 0), ("fine", 100_000), ("fine", -1)] {
         assert_eq!(
-            ingest.folder_end(run, rank, None).unwrap_err().code(),
+            ingest.folder_end(run, rank, None, None).await.unwrap_err().code(),
             tonic::Code::InvalidArgument,
             "{run} {rank}"
         );
