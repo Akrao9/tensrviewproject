@@ -1971,7 +1971,12 @@ async fn rows_that_store_nothing_new_about_a_run_let_go_of_change_nothing() {
         .unwrap();
     let got = entry(&server, folder);
     assert_eq!(got["last_step"], 4, "{got}");
+    // The run is taken up with its rank's last state, its end the folder's to withdraw: the reader does,
+    // once the marker no longer matches the file.
+    ingest.folder_end(folder, 0, None, None).await.unwrap();
+    let got = entry(&server, folder);
     assert!(got.get("ended").is_none(), "{got}");
+    assert_eq!(got["last_step"], 4, "{got}");
     more.close().await.unwrap();
     let (_, ended) = put(&server.address, sent(3..5, 50)).await;
     assert!(ended.is_none());
@@ -2231,6 +2236,7 @@ async fn a_resumed_job_of_a_run_let_go_of_that_dies_reads_lost() {
         until("the stream's end", || entry(&server, run)["stream"] == "dropped").await;
         assert_eq!(entry(&server, run)["state"], "reconnecting", "replay {replay}");
         until("the rank lost", || entry(&server, run)["state"] == "lost").await;
+        assert!(server.ingest.open_with_no_stream().is_empty(), "replay {replay}");
     }
 }
 
@@ -2285,14 +2291,14 @@ async fn every_way_a_rank_of_a_run_let_go_of_comes_back_keeps_the_run_s_other_ra
                 rows.close().await.unwrap();
             }
         }
-        let status = ingest.watchdog_statuses()[run].clone();
-        let named: Vec<i64> = status["ranks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["rank"].as_i64().unwrap())
-            .collect();
         if how != "stream" {
+            let status = ingest.watchdog_statuses()[run].clone();
+            let named: Vec<i64> = status["ranks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["rank"].as_i64().unwrap())
+                .collect();
             assert_eq!(named, [0, 1], "{how}: {status}");
             assert_eq!(rank_of(&server, run, 1)["state"], "finished", "{how}");
         }
@@ -2480,4 +2486,39 @@ async fn a_restart_s_rows_read_again_before_any_look_change_nothing() {
         before,
         "the run's status was written again"
     );
+}
+
+/// Round 4, item 4: what is remembered of runs let go of is bounded (`let_go_runs`), the least recently
+/// asked forgotten first; a run forgotten is read from the store's status at a folder's look, which then
+/// still finds nothing new in a look that shows nothing new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runs_remembered_are_bounded_and_one_forgotten_is_read_from_the_store_at_a_look() {
+    let dir = tempfile::tempdir().unwrap();
+    let bounded = IngestConfig {
+        let_go_runs: 5,
+        ..let_go_config()
+    };
+    let server = start(dir.path(), bounded).await;
+    let ingest = &server.ingest;
+    let runs: Vec<String> = (0..10).map(|n| format!("fr4-bounded-{n}")).collect();
+    for run in &runs {
+        assert!(ingest.folder_beat(run, 0, &beat_of(run, 0, ATTEMPT, 5)).await.unwrap());
+        ingest
+            .folder_end(run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+        ingest.write_watchdog().await;
+        assert!(ingest.runs_remembered() <= 5);
+    }
+    assert_eq!(ingest.runs_remembered(), 5);
+    assert_eq!(ingest.runs_held(), 0);
+    let before = status_text(dir.path(), &runs[0]);
+    assert!(!ingest
+        .folder_beat(&runs[0], 0, &beat_of(&runs[0], 0, ATTEMPT, 5))
+        .await
+        .unwrap());
+    ingest.write_watchdog().await;
+    assert!(!ingest.watchdog_statuses().contains_key(&runs[0]));
+    assert_eq!(status_text(dir.path(), &runs[0]), before);
+    assert!(ingest.runs_remembered() <= 5);
 }
