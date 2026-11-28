@@ -229,7 +229,9 @@
 //! A rank whose rows come from a folder (`--records`) has no stream: its liveness is its beat file. The
 //! folder reader hands the watchdog each look at it ([`Watchdog::folder_beat`]). A beat is a change of
 //! the file's `(attempt, beat)` seen at a look, timed by this server's own monotonic clock; the first
-//! look after a start counts as one, and no time inside the file or of the file is ever read. A beat is
+//! look at a rank the server holds nothing of counts as one (a rank taken up from a status, at a restart
+//! or when its let-go run comes back, has the pair it last saw, timed from then), and no time inside the
+//! file or of the file is ever read. A beat is
 //! a heartbeat (its phase, work counter, attempt as a claim and capture stop are taken as a heartbeat's
 //! are), and the rank is judged as a rank with an open stream. Once no beat has been seen for the
 //! heartbeat's window (three of the file's intervals, and at least 30 s, or half the floor if that is
@@ -1251,9 +1253,15 @@ impl Progress {
             // Written in the entry once there is one (section 9): a finished rank of a run that is not
             // finished keeps its end. Absent from a status written before it, or of a rank with none.
             ended: entry.get("ended").and_then(|end| RankEnd::read(end, true)),
-            // A folder's rank: its reader gives its liveness again at its first look after the start,
-            // which counts as a beat, as every rank gets a fresh window at a restart.
-            beat_file: None,
+            // The last `(attempt, beat)` seen, from `restart`, timed from now as every clock of a restored
+            // rank is: the first look after a restart with the same pair is no beat, and the rank's
+            // freshness counts from the restart, as a beat seen then would make it.
+            beat_file: carry["beat"].as_array().and_then(|pair| {
+                Some(BeatClock {
+                    last: (pair.first()?.as_i64()?, pair.get(1)?.as_i64()?),
+                    seen_at: now,
+                })
+            }),
             // Kept in `restart` (a folder's rank whose liveness is not judged is never judged by a dropped
             // stream's rules, a restart's included).
             liveness_not_checked: carry["liveness_not_checked"].as_str().map(liveness_reason),
@@ -1939,6 +1947,32 @@ impl Watchdog {
         (true, remembered)
     }
 
+    /// Takes up again, in their last settled state, the ranks of a run this server let go of (`ranks`, from
+    /// the status it was let go of with) other than `except`, the rank whose news brings the run back, and
+    /// any rank the watchdog holds already: so the run's status goes on naming every rank it named, and the
+    /// run is let go of again, when it settles, remembering them all. Each is read from its entry and its
+    /// `restart` carry as a restart reads it ([`Progress::restored`]), with no fresh window and no clock
+    /// started again: nothing of it changed, and the server was running all along. A finished rank reads
+    /// `finished`, with its end; a rank of an abandoned run reads as it last did, dropped since then. A
+    /// rank whose entry cannot be read is left out, as a restart leaves out a status it cannot read.
+    pub fn take_up_let_go(&self, run_id: &str, ranks: &HashMap<i32, LetGo>, except: i32, now: Instant) {
+        let mut held = locked(&self.ranks);
+        for (rank, let_go) in ranks {
+            let key = (run_id.to_string(), *rank);
+            if *rank == except || held.contains_key(&key) {
+                continue;
+            }
+            let Some(mut progress) =
+                Progress::restored(&let_go.entry, &let_go.carry, let_go.world_size, now, &self.config)
+            else {
+                continue;
+            };
+            progress.restarted = None;
+            progress.fresh = None;
+            held.insert(key, progress);
+        }
+    }
+
     /// Whether the watchdog holds the rank: false for one it never saw since it started and for one of
     /// a run it let go of.
     pub fn holds(&self, key: &Key) -> bool {
@@ -2001,6 +2035,12 @@ pub struct LetGo {
     beat: Option<(i64, i64)>,
     liveness_not_checked: Option<String>,
     lines: (u64, u64),
+    /// The rank's entry and `restart` carry as the status had them, and the run's world size: the rank's
+    /// last settled state, taken up again when another rank of the run comes back
+    /// ([`Watchdog::take_up_let_go`]), so the run's status goes on naming it.
+    entry: Value,
+    carry: Value,
+    world_size: Option<i32>,
 }
 
 impl LetGo {
@@ -2038,6 +2078,10 @@ pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
             carries.entry(rank).or_insert(carry);
         }
     }
+    let world_size = status["world_size"]
+        .as_i64()
+        .filter(|size| world_size_taken(*size))
+        .and_then(|size| i32::try_from(size).ok());
     let mut ranks = HashMap::new();
     for entry in status["ranks"].as_array().map_or(&[][..], Vec::as_slice) {
         let Some(rank) = entry["rank"].as_i64().and_then(|rank| i32::try_from(rank).ok()) else {
@@ -2056,6 +2100,9 @@ pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
                 entry["lines_skipped"].as_u64().unwrap_or(0),
                 entry["lines_left_out"].as_u64().unwrap_or(0),
             ),
+            entry: entry.clone(),
+            carry: carry.clone(),
+            world_size,
         });
     }
     Some(ranks)
