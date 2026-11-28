@@ -34,15 +34,95 @@ pub const BEAT_MARKER: &str = "tensorquill_beat";
 /// The longest reason or phase word kept, as ingest keeps a heartbeat's.
 const WORD_CHARS: usize = 40;
 /// The largest file beside a records file that is read; any larger is no marker, notice or beat.
-const MAX_BESIDE_BYTES: u64 = 64 * 1024;
+pub const MAX_BESIDE_BYTES: u64 = 64 * 1024;
 
-/// A JSON object from a small file beside the records file; none when it is missing, too large, or not an object.
-fn read_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
-    let size = std::fs::metadata(path).ok()?.len();
-    if size > MAX_BESIDE_BYTES {
-        return None;
+/// What a small file beside the records file holds, read without ever waiting on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Small {
+    /// No file of that name.
+    Absent,
+    /// Something is there that is not a regular file (a FIFO, a socket, a device, a folder, a link to one): never
+    /// opened, so a FIFO cannot hold the read; with what it is.
+    NotRegular(String),
+    /// A regular file larger than [`MAX_BESIDE_BYTES`]: never read whole.
+    TooLarge(u64),
+    /// It could not be read.
+    Unreadable(String),
+    Bytes(Vec<u8>),
+}
+
+/// Reads a small file beside the records file: `lstat` first (a link followed by one `stat`), and only a
+/// regular file is opened, with `O_NONBLOCK` (a FIFO put in its place after the `stat` returns at once), and its
+/// handle is `fstat`ed again before it is read; at most [`MAX_BESIDE_BYTES`] are read.
+pub fn read_small(path: &Path) -> Small {
+    use std::io::Read;
+    let found = match std::fs::symlink_metadata(path) {
+        Ok(found) if found.file_type().is_symlink() => match std::fs::metadata(path) {
+            Ok(target) => target,
+            Err(error) => return Small::NotRegular(format!("a link that cannot be followed ({error})")),
+        },
+        Ok(found) => found,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Small::Absent,
+        Err(error) => return Small::Unreadable(error.to_string()),
+    };
+    if !found.is_file() {
+        return Small::NotRegular(kind_of(&found));
     }
-    match serde_json::from_slice(&std::fs::read(path).ok()?).ok()? {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Small::Absent,
+        Err(error) => return Small::Unreadable(error.to_string()),
+    };
+    match file.metadata() {
+        Ok(opened) if !opened.is_file() => return Small::NotRegular(kind_of(&opened)),
+        Ok(opened) if opened.len() > MAX_BESIDE_BYTES => return Small::TooLarge(opened.len()),
+        Ok(_) => {}
+        Err(error) => return Small::Unreadable(error.to_string()),
+    }
+    let mut bytes = Vec::new();
+    match file.take(MAX_BESIDE_BYTES + 1).read_to_end(&mut bytes) {
+        Ok(_) if bytes.len() as u64 > MAX_BESIDE_BYTES => Small::TooLarge(bytes.len() as u64),
+        Ok(_) => Small::Bytes(bytes),
+        Err(error) => Small::Unreadable(error.to_string()),
+    }
+}
+
+fn kind_of(found: &std::fs::Metadata) -> String {
+    let kind = found.file_type();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if kind.is_fifo() {
+            return "a FIFO".to_string();
+        }
+        if kind.is_socket() {
+            return "a socket".to_string();
+        }
+        if kind.is_block_device() || kind.is_char_device() {
+            return "a device".to_string();
+        }
+    }
+    if kind.is_dir() {
+        "a folder".to_string()
+    } else {
+        "not a regular file".to_string()
+    }
+}
+
+/// A JSON object from a small file beside the records file; none when it is missing, too large, not a regular
+/// file, or not an object.
+fn read_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let Small::Bytes(bytes) = read_small(path) else {
+        return None;
+    };
+    match serde_json::from_slice(&bytes).ok()? {
         Value::Object(object) => Some(object),
         _ => None,
     }
@@ -132,22 +212,39 @@ impl BeatRead {
     }
 }
 
-/// The beat file's bytes beside `name`; none when there is no such file. A file too large to be one, or one that
-/// cannot be read, gives no bytes (as a beat file that says nothing).
-pub fn read_beat_bytes(folder: &Path, name: &RecordsName) -> Option<Vec<u8>> {
-    let path = folder.join(beside(name, BEAT_SUFFIX));
-    let size = std::fs::metadata(&path).ok()?.len();
-    if size > MAX_BESIDE_BYTES {
-        return Some(Vec::new());
-    }
-    Some(std::fs::read(&path).unwrap_or_default())
+/// The beat file beside `name`, as [`read_small`] reads it.
+pub fn read_beat_small(folder: &Path, name: &RecordsName) -> Small {
+    read_small(&folder.join(beside(name, BEAT_SUFFIX)))
 }
 
 /// The beat file beside `name` (see [`BeatRead`]).
 pub fn read_beat(folder: &Path, name: &RecordsName) -> BeatRead {
-    match read_beat_bytes(folder, name) {
-        None => BeatRead::None,
-        Some(bytes) => parse_beat(&bytes),
+    match read_beat_small(folder, name) {
+        Small::Absent => BeatRead::None,
+        Small::Bytes(bytes) => parse_beat(&bytes),
+        _ => BeatRead::NotOurs,
+    }
+}
+
+/// One look at everything beside a records file, made on a blocking thread apart from the rank's rows, so a file
+/// that hangs holds the look and never the rows: the records file's size at the look (`lstat`), the end the
+/// marker and notice say at that size, and the beat file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub size: Option<u64>,
+    pub end: Option<FolderEnd>,
+    pub beat: Small,
+}
+
+pub fn look(folder: &Path, name: &RecordsName) -> Look {
+    let size = std::fs::metadata(folder.join(&name.file))
+        .ok()
+        .filter(|found| found.is_file())
+        .map(|found| found.len());
+    Look {
+        size,
+        end: size.and_then(|size| read_end(folder, name, size)),
+        beat: read_beat_small(folder, name),
     }
 }
 

@@ -1,12 +1,9 @@
 //! What the folder reader hands on, and to whom (`WAVE_AS_CONTRACT.md` section 11, FR-2's row: "it hands rows and
 //! beats to ingest through the same calls a stream uses").
 //!
-//! The reader is written against [`FolderSink`], shaped to the entries lane FR-4 builds in `ingest.rs` for it
-//! (its round 1: `Ingest::folder_rows` and `FolderRows`, `folder_beat`, `folder_end`, `folder_liveness`,
-//! `folder_lines`), so the join connects one to the other with no change to the reader. Until then
-//! [`crate::folder::to_ingest::IngestSink`] implements it over what `ingest.rs` offers at this lane's base: a
-//! `DoPut` stream and the `heartbeat` action of the server's own Flight service, called in this process with
-//! no listener. `folder/to_ingest_fr4.rs` holds the implementation over FR-4's entries, not compiled here.
+//! The reader is written against [`FolderSink`], shaped to the entries lane FR-4 built in `ingest.rs` for it
+//! (`Ingest::folder_rows` and `FolderRows`, `folder_beat`, `folder_end`, `folder_liveness`, `folder_lines`);
+//! [`crate::folder::to_ingest_fr4::Fr4Sink`] is the implementation over them, and tests use stand-ins.
 //!
 //! What the reader calls, and when:
 //! - [`FolderSink::rows`] opens a rank's rows; [`RankRows::put`] each batch; [`RankRows::acknowledged`] at
@@ -37,6 +34,28 @@ impl std::fmt::Display for RankKey {
     }
 }
 
+/// Why a sink's call failed, by what the reader does next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SinkError {
+    /// Refused, and it would be refused again as it is (`INVALID_ARGUMENT` and its kind): the reader finds the
+    /// line, leaves it out and counts it, and goes on.
+    Refused(String),
+    /// Busy for now (`RESOURCE_EXHAUSTED`, `UNAVAILABLE`): tried again after a pause, said while it lasts.
+    Busy(String),
+    /// Anything else, a panic among them: tried again after a pause, as `Busy`.
+    Failed(String),
+}
+
+impl std::fmt::Display for SinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SinkError::Refused(why) => write!(f, "refused: {why}"),
+            SinkError::Busy(why) => write!(f, "busy: {why}"),
+            SinkError::Failed(why) => write!(f, "failed: {why}"),
+        }
+    }
+}
+
 /// One rank's rows on their way to the store, taken as one `DoPut` stream of the rank takes them.
 pub trait RankRows: Send + 'static {
     /// One batch with its metadata (the keys today's sender puts on a batch, `end_byte_offset` the position
@@ -46,17 +65,17 @@ pub trait RankRows: Send + 'static {
         &mut self,
         batch: RecordBatch,
         metadata: serde_json::Value,
-    ) -> impl Future<Output = Result<(), String>> + Send;
+    ) -> impl Future<Output = Result<(), SinkError>> + Send;
 
     /// The highest position acknowledged so far (every row before it stored), none before the first; an error
     /// when the rows have failed. Does not wait.
-    fn acknowledged(&mut self) -> Result<Option<u64>, String>;
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError>;
 
     /// Asks for what is held to be stored now; the position acknowledged after it.
-    fn flush(&mut self) -> impl Future<Output = Result<Option<u64>, String>> + Send;
+    fn flush(&mut self) -> impl Future<Output = Result<Option<u64>, SinkError>> + Send;
 
     /// Stores what is held and lets the rank's rows go; the position acknowledged at the end.
-    fn close(self) -> impl Future<Output = Result<Option<u64>, String>> + Send;
+    fn close(self) -> impl Future<Output = Result<Option<u64>, SinkError>> + Send;
 }
 
 /// Where the folder reader's rows, beats, ends and counts go.
@@ -64,7 +83,7 @@ pub trait FolderSink: Send + Sync + 'static {
     type Rows: RankRows;
 
     /// The rank's rows, as a sender's `DoPut` opens a stream.
-    fn rows(&self, key: &RankKey) -> impl Future<Output = Result<Self::Rows, String>> + Send;
+    fn rows(&self, key: &RankKey) -> impl Future<Output = Result<Self::Rows, SinkError>> + Send;
 
     /// One look at the rank's beat file, its bytes as read (section 5.3 a: a beat is a change seen at a look,
     /// timed by this process's clock; no time in the file is read). Whether the look was a beat.

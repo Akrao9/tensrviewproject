@@ -4,7 +4,7 @@
 //! handed on, a second writer listed, the folder never written into.
 //!
 //! The reader is tested against a stand-in of its sink and, where today's ingest suffices, against the real one
-//! in this process (folder::to_ingest::IngestSink). A server killed during a run is a Tokio runtime shut down
+//! in this process (folder::to_ingest_fr4::Fr4Sink). A server killed during a run is a Tokio runtime shut down
 //! with its tasks never polled again, so nothing buffered is stored at the kill.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,10 +21,10 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{json, Value};
 use tensorquill_server::catalog::place::FsKind;
 use tensorquill_server::folder::beside::{read_beat, read_end, BeatLooks, BeatRead};
-use tensorquill_server::folder::follow::{Follower, ReadConfig, Step};
+use tensorquill_server::folder::follow::{Follower, ReadConfig, Shared, Step};
 use tensorquill_server::folder::names::{beside, records_name, BEAT_SUFFIX, END_SUFFIX, STOP_SUFFIX};
 use tensorquill_server::folder::offset::{read_fingerprint, OffsetStore, Offsets, Saved, OFFSET_VERSION};
-use tensorquill_server::folder::sink::{FolderSink, RankKey, RankRows};
+use tensorquill_server::folder::sink::{FolderSink, RankKey, RankRows, SinkError};
 use tensorquill_server::folder::store::{
     default_store_with, kept_name, key_holds_host, store_folder_name, store_key, CacheFolders,
 };
@@ -33,7 +33,6 @@ use tensorquill_server::folder::{folder_not_checked, list, run, workers, FolderC
 use tensorquill_server::ingest::{Ingest, IngestConfig};
 use tensorquill_server::storage::Storage;
 use tensorquill_server::store_lock::{self, decide, no_locks, Chosen, LockGot, Mode};
-use tokio::sync::Semaphore;
 
 fn cases() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures/folder_route/cases.json");
@@ -585,7 +584,7 @@ fn steps_of(batch: &RecordBatch) -> Vec<i64> {
 }
 
 impl RankRows for StandInRows {
-    async fn put(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), String> {
+    async fn put(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), SinkError> {
         if self.panic_once.swap(false, Ordering::SeqCst) {
             panic!("a put that panics, from a lane FR-2 test");
         }
@@ -601,18 +600,18 @@ impl RankRows for StandInRows {
         Ok(())
     }
 
-    fn acknowledged(&mut self) -> Result<Option<u64>, String> {
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
         if self.fail.swap(false, Ordering::SeqCst) {
-            return Err("ResourceExhausted: the buffers are full".to_string());
+            return Err(SinkError::Busy("ResourceExhausted: the buffers are full".to_string()));
         }
         Ok(self.acknowledged)
     }
 
-    async fn flush(&mut self) -> Result<Option<u64>, String> {
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
         self.acknowledged()
     }
 
-    async fn close(self) -> Result<Option<u64>, String> {
+    async fn close(self) -> Result<Option<u64>, SinkError> {
         self.events.lock().unwrap().push(Event::Close(self.key.clone()));
         Ok(self.acknowledged)
     }
@@ -621,7 +620,7 @@ impl RankRows for StandInRows {
 impl FolderSink for StandIn {
     type Rows = StandInRows;
 
-    async fn rows(&self, key: &RankKey) -> Result<StandInRows, String> {
+    async fn rows(&self, key: &RankKey) -> Result<StandInRows, SinkError> {
         self.events.lock().unwrap().push(Event::Open(key.clone()));
         Ok(StandInRows {
             key: key.clone(),
@@ -731,20 +730,33 @@ impl Offsets for Memory {
     }
 }
 
-/// Offsets written through an `OffsetStore`, of which only those at or below `limit` bytes are kept (a server
-/// killed before it wrote the rest).
-struct Limited {
+/// Offsets written through an `OffsetStore` as a server writes them until it is killed: the writes after the first
+/// `alive` are dropped (the process died right after the last one it made). Every write is checked against F4 when
+/// it is made, wherever the code makes it: the lines before its offset are never more than the rows stored then.
+struct Checked {
     inner: OffsetStore,
-    limit: u64,
+    store: PathBuf,
+    run_id: String,
+    text: String,
+    writes: AtomicUsize,
+    alive: usize,
+    past: AtomicUsize,
 }
 
-impl Offsets for Limited {
+impl Offsets for Checked {
     async fn read(&self, records_file: &str) -> Result<Option<Saved>, String> {
         self.inner.read(records_file).await
     }
 
     async fn write(&self, saved: &Saved) -> Result<(), String> {
-        if saved.offset <= self.limit {
+        let lines = self.text.as_bytes()[..saved.offset as usize]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        if lines > stored(&self.store, &self.run_id).len() {
+            self.past.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.writes.fetch_add(1, Ordering::SeqCst) < self.alive {
             self.inner.write(saved).await?;
         }
         Ok(())
@@ -755,9 +767,15 @@ fn read_config(batch_lines: usize) -> ReadConfig {
     ReadConfig {
         batch_lines,
         batch_bytes: 1024 * 1024,
-        max_unacked_bytes: u64::MAX,
+        max_line_bytes: 64 * 1024 * 1024,
         poll: Duration::ZERO,
+        verify_interval: Duration::from_secs(30),
     }
+}
+
+/// One follower's share: one conversion, a budget nothing in these tests reaches, 4 I/O threads.
+fn shared() -> Shared {
+    Shared::new(1, u32::MAX as usize, 4)
 }
 
 fn follower<S: FolderSink, O: Offsets>(
@@ -778,19 +796,26 @@ fn follower<S: FolderSink, O: Offsets>(
         folder.to_path_buf(),
         sink,
         offsets,
-        Arc::new(Semaphore::new(1)),
+        shared(),
         read_config(batch_lines),
         Progress::default(),
         not_checked,
     )
 }
 
-/// Passes until the file is read to its end (or ended).
+/// Passes until the file is read to its end, then reads the files beside it now and passes again until the
+/// file is read to its end (or ended): the look beside the records file runs apart from the rows, and is waited
+/// for here so a test sees what the folder holds now.
 async fn catch_up<S: FolderSink, O: Offsets>(f: &mut Follower<S, O>) -> Step {
+    let mut looked = false;
     for _ in 0..10_000 {
         match f.pass().await.unwrap() {
             Step::Read(_) => continue,
-            other => return other,
+            other if looked => return other,
+            _ => {
+                f.look_now().await;
+                looked = true;
+            }
         }
     }
     panic!("never caught up");
@@ -885,9 +910,9 @@ async fn a_truncated_or_replaced_file_is_read_again_from_its_start_on_the_same_s
     std::fs::rename(&replaced, &path).unwrap();
     catch_up(&mut f).await;
     assert_eq!(&sink.steps()[7..], &(10..20).collect::<Vec<_>>()[..]);
-    // One stream all along, whose positions only grow.
+    // New rows for each read from the start (the truncated file's, the replaced file's), positions only growing.
     let opens = sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count();
-    assert_eq!(opens, 1);
+    assert_eq!(opens, 3);
     let positions: Vec<u64> = sink
         .batches()
         .iter()
@@ -916,6 +941,7 @@ async fn a_file_that_vanishes_keeps_its_stream_and_is_taken_up_when_it_comes_bac
     let path = dir.path().join("fr-gone.rank0.jsonl");
     write_records(&path, "fr-gone", 0..3);
     let sink = Arc::new(StandIn::default());
+    sink.hold.store(true, Ordering::SeqCst);
     let mut f = follower(
         dir.path(),
         "fr-gone",
@@ -925,17 +951,30 @@ async fn a_file_that_vanishes_keeps_its_stream_and_is_taken_up_when_it_comes_bac
         None,
     );
     catch_up(&mut f).await;
+    let opens = |sink: &StandIn| sink.events().iter().filter(|e| matches!(e, Event::Open(_))).count();
+    // Gone: its rows stay open (nothing they hold is dropped), nothing is closed, and nothing is said as an end.
+    let away = dir.path().join("away.tmp");
+    std::fs::rename(&path, &away).unwrap();
+    assert_eq!(f.pass().await.unwrap(), Step::Vanished);
+    assert_eq!(f.pass().await.unwrap(), Step::Vanished);
+    assert!(f.has_stream(), "a vanished file keeps its rows");
+    assert!(!sink
+        .events()
+        .iter()
+        .any(|e| matches!(e, Event::Close(_) | Event::End(..))));
+    // Back with the same bytes and more: taken up where it was, on the same rows.
+    std::fs::rename(&away, &path).unwrap();
+    append(&path, &records_line("fr-gone", 1, 3));
+    catch_up(&mut f).await;
+    assert_eq!(sink.steps(), vec![0, 1, 2, 3]);
+    assert_eq!(opens(&sink), 1);
+    // Gone, then back with other bytes: read again from its start, on new rows.
     std::fs::remove_file(&path).unwrap();
     assert_eq!(f.pass().await.unwrap(), Step::Vanished);
-    assert!(f.has_stream());
-    assert!(
-        !sink.events().iter().any(|e| matches!(e, Event::Close(_))),
-        "a vanished file is no end"
-    );
-    write_records(&path, "fr-gone", 0..5);
+    write_records(&path, "fr-gone", 10..15);
     catch_up(&mut f).await;
-    // Other bytes (a shorter first line is not the same file): read again from its start.
-    assert_eq!(sink.steps(), vec![0, 1, 2, 3, 4]);
+    assert_eq!(&sink.steps()[4..], &[10, 11, 12, 13, 14]);
+    assert_eq!(opens(&sink), 2);
 }
 
 #[tokio::test]
@@ -980,30 +1019,22 @@ async fn the_offset_waits_for_the_acknowledgement() {
         0,
         "no offset before its rows are stored"
     );
-    // Too much read and not acknowledged: the reader waits.
-    let mut tight = follower(
-        dir.path(),
-        "fr-wait",
-        sink.clone(),
-        Arc::new(Memory::default()),
-        1,
-        None,
-    );
-    let mut config = read_config(1);
-    config.max_unacked_bytes = 1;
-    tight = Follower::new(
-        tight.key.clone(),
+    // The budget of bytes read and not acknowledged spent: the reader waits.
+    let mut tight = Follower::new(
+        f.key.clone(),
         records_name("fr-wait.rank0.jsonl").unwrap(),
         dir.path().to_path_buf(),
         sink.clone(),
         Arc::new(Memory::default()),
-        Arc::new(Semaphore::new(1)),
-        config,
+        Shared::new(1, 1, 4),
+        read_config(1),
         Progress::default(),
         None,
     );
     assert!(matches!(tight.pass().await.unwrap(), Step::Read(_)));
-    assert_eq!(tight.pass().await.unwrap(), Step::Waiting);
+    assert!(tokio::time::timeout(Duration::from_millis(300), tight.pass())
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -1057,7 +1088,7 @@ struct Recording {
 impl FolderSink for Recording {
     type Rows = tensorquill_server::folder::to_ingest_fr4::Fr4Rows;
 
-    async fn rows(&self, key: &RankKey) -> Result<Self::Rows, String> {
+    async fn rows(&self, key: &RankKey) -> Result<Self::Rows, SinkError> {
         self.inner.rows(key).await
     }
 
@@ -1116,10 +1147,7 @@ async fn a_beat_through_ingest_keeps_the_file_s_attempt_order() {
     // The first look is a heartbeat through ingest; a look at the same beat is none.
     let beats = sink.beats.lock().unwrap().clone();
     assert_eq!(beats[0], Ok(true));
-    assert!(
-        beats.len() >= 2 && beats[1..].iter().all(|beat| *beat == Ok(false)),
-        "{beats:?}"
-    );
+    assert!(beats.len() == 1, "a look at the same beat is not handed on: {beats:?}");
     end_marker(&path, "closed", size(&path));
     assert_eq!(catch_up(&mut f).await, Step::Ended);
     let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
@@ -1132,7 +1160,7 @@ async fn a_beat_through_ingest_keeps_the_file_s_attempt_order() {
 // --- The end, the beats and the liveness handed on ----------------------------------------------------------
 
 #[tokio::test]
-async fn the_end_is_said_at_every_look_and_the_rows_close_once() {
+async fn the_end_is_said_once_and_the_rows_close_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fr-end.rank0.jsonl");
     write_records(&path, "fr-end", 0..3);
@@ -1151,7 +1179,10 @@ async fn the_end_is_said_at_every_look_and_the_rows_close_once() {
         !sink.events().iter().any(|e| matches!(e, Event::Close(_))),
         "no close before the folder says the end"
     );
-    assert!(sink.events().contains(&Event::End(key.clone(), None, None)));
+    assert!(
+        !sink.events().iter().any(|e| matches!(e, Event::End(..))),
+        "no end said while there is none to say"
+    );
     stop_notice(&path, size(&path));
     end_marker(&path, "closed", size(&path));
     assert_eq!(catch_up(&mut f).await, Step::Ended);
@@ -1165,12 +1196,11 @@ async fn the_end_is_said_at_every_look_and_the_rows_close_once() {
     assert!(said < closed, "the end is said before the rows close");
     assert!(sink.batches().iter().all(|m| m["end_version"] == 1));
     assert!(!f.has_stream());
-    // Every later look says the same end again, and closes nothing more.
+    // A later look with nothing new says nothing: the end once, the rows closed once.
+    let before = sink.events().len();
     assert_eq!(f.pass().await.unwrap(), Step::Ended);
-    assert_eq!(
-        sink.events().last(),
-        Some(&Event::End(key.clone(), Some(stopped), Some(1)))
-    );
+    assert_eq!(sink.events().len(), before);
+    assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::End(..))).count(), 1);
     assert_eq!(sink.events().iter().filter(|e| matches!(e, Event::Close(_))).count(), 1);
     // A new session appends: no end, followed again on new rows.
     append(&path, &records_line("fr-end", 2, 0));
@@ -1213,6 +1243,12 @@ async fn beats_are_looked_at_once_the_backlog_is_read_and_liveness_said_when_it_
     let sink = Arc::new(StandIn::default());
     let mut f = follower(dir.path(), "fr-end", sink.clone(), Arc::new(Memory::default()), 1, None);
     let key = f.key.clone();
+    assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
+    assert!(
+        sink.beats().is_empty(),
+        "no look at the beat before the backlog is read"
+    );
+    f.look_now().await;
     assert!(matches!(f.pass().await.unwrap(), Step::Read(_)));
     assert!(
         sink.beats().is_empty(),
@@ -1299,11 +1335,25 @@ fn the_listing_reads_ranks_and_lists_what_it_does_not_read() {
     let listed: BTreeSet<&str> = listing.listed.iter().map(|l| l.file.as_str()).collect();
     assert_eq!(
         listed,
-        BTreeSet::from(["r r.rank0.jsonl", "r.rank1.4242.jsonl", "r.rank100000.jsonl"])
+        BTreeSet::from([
+            "d.rank7.jsonl",
+            "r r.rank0.jsonl",
+            "r.rank1.4242.jsonl",
+            "r.rank100000.jsonl"
+        ])
     );
 }
 
-fn listing_of(folder: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+/// The folder's own modification time (a file made and removed in it changes it) and each entry's name, size and
+/// time.
+fn listing_of(folder: &Path) -> (std::time::SystemTime, Vec<(String, u64, std::time::SystemTime)>) {
+    (
+        std::fs::metadata(folder).unwrap().modified().unwrap(),
+        entries_of(folder),
+    )
+}
+
+fn entries_of(folder: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
     let mut found: Vec<_> = std::fs::read_dir(folder)
         .unwrap()
         .map(|e| {
@@ -1515,9 +1565,14 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
         .unwrap();
     let held = first.block_on(async {
         let ingest = ingest_on(&store, flush);
-        let offsets = Arc::new(Limited {
+        let offsets = Arc::new(Checked {
             inner: OffsetStore::local(&store).unwrap(),
-            limit: text_of(run_id, &lines[..offset_parts * flush]).len() as u64,
+            store: store.clone(),
+            run_id: run_id.to_string(),
+            text: text_of(run_id, &lines),
+            writes: AtomicUsize::new(0),
+            alive: offset_parts,
+            past: AtomicUsize::new(0),
         });
         let mut f = follower(
             &records,
@@ -1536,6 +1591,11 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
         let mut seen = (usize::MAX, None);
         loop {
             f.settle(Duration::from_millis(100)).await;
+            assert_eq!(
+                offsets.past.load(Ordering::SeqCst),
+                0,
+                "an offset was written past what was stored"
+            );
             let rows = stored(&store, run_id).len();
             let acknowledged = f.stored_offset().unwrap_or(0);
             let now = (rows, Some(acknowledged));
@@ -1545,13 +1605,20 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
                 } else {
                     1
                 };
-            if (enough && now == seen && acknowledged == text_of(run_id, &lines[..rows]).len() as u64)
-                || std::time::Instant::now() > deadline
-            {
+            if enough && now == seen && acknowledged == text_of(run_id, &lines[..rows]).len() as u64 {
                 break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parts were not stored and acknowledged within 30 s: {rows} rows, offset {acknowledged}"
+            );
             seen = now;
         }
+        assert_eq!(
+            offsets.past.load(Ordering::SeqCst),
+            0,
+            "an offset was written past what was stored"
+        );
         if offset_first {
             let offset = f.read_to();
             let print = read_fingerprint(&path, offset).unwrap().unwrap().identity();
@@ -1635,13 +1702,21 @@ fn restart(case: &Value, offset_first: bool) -> (Rows, Rows) {
 fn each_restart_case_stores_each_step_once_and_loses_none() {
     let cases = of_kind("restart");
     assert_eq!(cases.len(), 5);
+    // Every case is run, and every one that fails is named.
+    let mut failed = Vec::new();
     for case in cases {
-        let (rows, lost) = restart(&case, false);
-        let unique: BTreeSet<_> = rows.iter().collect();
-        assert_eq!(unique.len(), rows.len(), "{}: a step stored twice", case["name"]);
-        assert!(lost.is_empty(), "{}: lost {lost:?}", case["name"]);
-        assert_eq!(rows.len(), restart_lines(&case).len(), "{}", case["name"]);
+        let ran = std::panic::catch_unwind(|| {
+            let (rows, lost) = restart(&case, false);
+            let unique: BTreeSet<_> = rows.iter().collect();
+            assert_eq!(unique.len(), rows.len(), "a step stored twice");
+            assert!(lost.is_empty(), "lost {lost:?}");
+            assert_eq!(rows.len(), restart_lines(&case).len());
+        });
+        if ran.is_err() {
+            failed.push(case["name"].as_str().unwrap().to_string());
+        }
     }
+    assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
 #[test]
@@ -1653,22 +1728,37 @@ fn an_offset_written_before_its_part_would_lose_steps() {
 
 // --- Section 8: the first open, measured (run by hand, in release) ------------------------------------------
 
-/// The first open of a generated folder at the library level: the reader over the real ingest (the detectors off
-/// unless `FR2_DETECT=1`), or over the stand-in sink with `FR2_SINK=standin`, which stores nothing and
-/// acknowledges each batch as it is sent, so the reader's own cost is seen alone. Prints the time to the first
-/// listing, to the first offset stored, and to every rank stored, and the lines' megabytes a second. Run with
-/// `cargo test --release --test lane_fr2_folder_test first_open_measured -- --ignored --nocapture`, and
-/// `FR2_RANKS` and `FR2_MB` (each rank's megabytes) to change the folder.
+/// The first open of a folder at the library level (F1, section 8), measured by hand: the reader over the real
+/// ingest with its defaults (the 10 s timed flush, the detectors on). The lines are a recorded capture's
+/// (`FR2_CAPTURE`, a records file), each given the folder's run ID, its rank and a step of its own, repeated until
+/// each rank's file holds `FR2_MB` megabytes; `FR2_RANKS` ranks. Prints the time to the first listing (what the
+/// read API can show first), to the first offset stored, to every line read and to every rank stored, and the MB of
+/// lines a second read, over all and a worker. Fails past `FR2_DEADLINE` seconds (600). Run with
+/// `cargo test --release --test lane_fr2_folder_test first_open_measured -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn first_open_measured() {
     let number = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
-    let (ranks, megabytes) = (number("FR2_RANKS", 8), number("FR2_MB", 64));
+    let (ranks, megabytes, deadline) = (
+        number("FR2_RANKS", 8),
+        number("FR2_MB", 64),
+        number("FR2_DEADLINE", 600),
+    );
+    let capture = std::env::var("FR2_CAPTURE").expect("FR2_CAPTURE names a recorded capture's records file");
+    let source: Vec<serde_json::Map<String, Value>> = std::fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|value| match value {
+            Value::Object(object) if object.get("step").is_some() && object.get("record").is_none() => Some(object),
+            _ => None,
+        })
+        .collect();
+    assert!(!source.is_empty(), "no step record in {capture}");
     let dir = tempfile::tempdir().unwrap();
     let (records, store) = (dir.path().join("records"), dir.path().join("store"));
     std::fs::create_dir_all(&records).unwrap();
     std::fs::create_dir_all(&store).unwrap();
-    let pad = "x".repeat(2000);
     let mut total = 0u64;
     let mut steps_each = 0usize;
     for rank in 0..ranks {
@@ -1676,11 +1766,11 @@ fn first_open_measured() {
         let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
         let (mut written, mut step) = (0usize, 0i64);
         while written < megabytes * 1024 * 1024 {
-            let line = format!(
-                "{{\"schema_version\":1,\"run_id\":\"fr-open\",\"rank\":{rank},\"attempt\":1,\"step\":{step},\"ts\":1.5,\
-                 \"grad_norm\":0.25,\"lr\":[0.001],\"scalars\":{{\"loss\":2.5,\"acc\":0.5}},\"grad_norms\":{{\"a\":1.0,\
-                 \"b\":2.0}},\"note\":\"{pad}\"}}\n"
-            );
+            let mut record = source[step as usize % source.len()].clone();
+            record.insert("run_id".into(), json!("fr-open"));
+            record.insert("rank".into(), json!(rank));
+            record.insert("step".into(), json!(step));
+            let line = serde_json::to_string(&record).unwrap() + "\n";
             file.write_all(line.as_bytes()).unwrap();
             written += line.len();
             step += 1;
@@ -1688,89 +1778,72 @@ fn first_open_measured() {
         total += written as u64;
         steps_each = step as usize;
     }
-    let detect = std::env::var("FR2_DETECT").is_ok_and(|v| v == "1");
-    let standin = std::env::var("FR2_SINK").is_ok_and(|v| v == "standin");
+    let line_bytes = total as f64 / (steps_each * ranks) as f64;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     let cores = tensorquill_server::folder::cores_available();
-    let (listed, first, all) = runtime.block_on(async {
+    let workers_used = workers(cores, ranks);
+    let (listed, first, read, all) = runtime.block_on(async {
+        let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+        let ingest = Ingest::new(Storage::new(Arc::new(objects), "".into()), IngestConfig::default());
+        let flusher = ingest.spawn_flusher();
         let config = FolderConfig {
             filesystem: Some(FsKind::Local),
             ..FolderConfig::new(&records)
         };
-        let offsets = Arc::new(OffsetStore::local(&store).unwrap());
-        if standin {
-            measure(config, Arc::new(StandIn::default()), offsets, ranks).await
-        } else {
-            let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
-            // A short timed flush: the last part of each file holds fewer than `flush_steps` rows and would wait
-            // the default 10 s for it, which is the live lag (F6), not the conversion.
-            let config_ingest = IngestConfig {
-                detect,
-                flush_interval: Duration::from_millis(100),
-                ..IngestConfig::default()
-            };
-            let ingest = Ingest::new(Storage::new(Arc::new(objects), "".into()), config_ingest);
-            let flusher = ingest.spawn_flusher();
-            let measured = measure(config, Arc::new(Fr4Sink::new(ingest.clone())), offsets, ranks).await;
-            ingest.stop([flusher]).await.unwrap();
-            measured
+        let progress = Progress::default();
+        let started = std::time::Instant::now();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let reader = tokio::spawn(run(
+            config,
+            Arc::new(Fr4Sink::new(ingest.clone())),
+            Arc::new(OffsetStore::local(&store).unwrap()),
+            progress.clone(),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let (mut listed, mut first, mut read) = (None, None, None);
+        loop {
+            let snapshot = progress.snapshot();
+            if listed.is_none() && snapshot.listings > 0 {
+                listed = Some(started.elapsed());
+            }
+            if first.is_none() && snapshot.ranks.iter().any(|r| r.bytes_stored > 0) {
+                first = Some(started.elapsed());
+            }
+            let full = snapshot.ranks.len() == ranks && snapshot.ranks.iter().all(|r| r.bytes_present > 0);
+            if read.is_none() && full && snapshot.ranks.iter().all(|r| r.bytes_read == r.bytes_present) {
+                read = Some(started.elapsed());
+            }
+            if full && snapshot.ranks.iter().all(|r| r.bytes_stored == r.bytes_present) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(deadline as u64),
+                "not stored within {deadline} s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let all = started.elapsed();
+        stop.send(()).unwrap();
+        drop(reader.await.unwrap().unwrap());
+        ingest.stop([flusher]).await.unwrap();
+        (listed.unwrap(), first.unwrap(), read.unwrap(), all)
     });
-    let sink = if standin {
-        "the stand-in sink"
-    } else if detect {
-        "ingest with its detectors"
-    } else {
-        "ingest, detectors off"
-    };
+    let mb = total as f64 / 1e6;
     println!(
-        "first open over {sink}: {ranks} ranks of {megabytes} MB ({steps_each} lines each, {:.0} MB in all), {cores} cores, \
-         {} workers: listed in {listed:?}, first offset stored in {first:?}, every rank stored in {:.2} s, {:.0} MB of \
-         lines a second",
-        total as f64 / 1e6,
-        workers(cores, ranks),
-        all.as_secs_f64(),
-        total as f64 / 1e6 / all.as_secs_f64()
+        "first open: {ranks} ranks of {megabytes} MiB of {capture}'s lines ({steps_each} lines a rank of {line_bytes:.0} \
+         bytes on average, {mb:.0} MB in all), {cores} cores, {workers_used} workers, detectors on, 10 s timed flush: \
+         listed in {listed:?}, first offset stored in {first:?}, every line read in {:.2} s ({:.0} MB/s, {:.0} MB/s a \
+         worker), every rank stored in {:.2} s",
+        read.as_secs_f64(),
+        mb / read.as_secs_f64(),
+        mb / read.as_secs_f64() / workers_used as f64,
+        all.as_secs_f64()
     );
-}
-
-/// Runs the reader over `sink` until every rank is stored; the times to the first listing, the first offset
-/// stored and every rank stored.
-async fn measure<S: FolderSink>(
-    config: FolderConfig,
-    sink: Arc<S>,
-    offsets: Arc<OffsetStore>,
-    ranks: usize,
-) -> (Duration, Duration, Duration) {
-    let progress = Progress::default();
-    let started = std::time::Instant::now();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let reader = tokio::spawn(run(config, sink, offsets, progress.clone(), async {
-        let _ = stopped.await;
-    }));
-    let (mut listed, mut first) = (None, None);
-    loop {
-        let snapshot = progress.snapshot();
-        if listed.is_none() && snapshot.listings > 0 {
-            listed = Some(started.elapsed());
-        }
-        if first.is_none() && snapshot.ranks.iter().any(|r| r.bytes_stored > 0) {
-            first = Some(started.elapsed());
-        }
-        let done =
-            |r: &tensorquill_server::folder::RankProgress| r.bytes_present > 0 && r.bytes_stored == r.bytes_present;
-        if snapshot.ranks.len() == ranks && snapshot.ranks.iter().all(done) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let all = started.elapsed();
-    stop.send(()).unwrap();
-    drop(reader.await.unwrap().unwrap());
-    (listed.unwrap(), first.unwrap(), all)
 }
 
 // --- Round 2: what the review found, through the reader as a whole -------------------------------------------
@@ -1824,7 +1897,7 @@ fn start_reader(config: FolderConfig, ingest: &Arc<Ingest>, store: &Path) -> Rea
 }
 
 impl Reader {
-    /// Stops the reader; how long it took to return (none past \`within\`).
+    /// Stops the reader; how long it took to return (none past `within`).
     async fn stop(mut self, within: Duration) -> Option<Duration> {
         let started = std::time::Instant::now();
         let _ = self.stop.take().unwrap().send(());
@@ -2106,7 +2179,7 @@ impl Counting {
 impl FolderSink for Counting {
     type Rows = tensorquill_server::folder::to_ingest_fr4::Fr4Rows;
 
-    async fn rows(&self, key: &RankKey) -> Result<Self::Rows, String> {
+    async fn rows(&self, key: &RankKey) -> Result<Self::Rows, SinkError> {
         self.count("rows");
         self.inner.rows(key).await
     }
@@ -2212,4 +2285,242 @@ async fn r2_a_panic_in_a_put_does_not_end_the_rank() {
     stop.send(()).unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     assert!(followed, "steps sent: {:?}", sink.steps());
+}
+
+/// The never-written check sees a file made and removed in the records folder, by the folder's own time.
+#[test]
+fn the_folder_listing_sees_a_file_made_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("r.rank0.jsonl"), b"").unwrap();
+    let before = listing_of(dir.path());
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(dir.path().join("scratch"), b"x").unwrap();
+    std::fs::remove_file(dir.path().join("scratch")).unwrap();
+    assert_ne!(listing_of(dir.path()), before);
+}
+
+/// Review finding 4: a last line with no newline is searched once, and a look with nothing new reads nothing; a
+/// line longer than the cap is left out and counted once its newline comes, and never held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_a_torn_tail_is_searched_once_and_a_line_past_the_cap_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-tail.rank0.jsonl");
+    write_records(&path, "fr-tail", 0..3);
+    {
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let block = vec![b'x'; 1024 * 1024];
+        for _ in 0..128 {
+            file.write_all(&block).unwrap();
+        }
+    }
+    let sink = Arc::new(StandIn::default());
+    let offsets = Arc::new(Memory::default());
+    let progress = Progress::default();
+    let mut config = read_config(500);
+    config.max_line_bytes = 8 * 1024 * 1024;
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-tail".into(),
+            rank: 0,
+        },
+        records_name("fr-tail.rank0.jsonl").unwrap(),
+        dir.path().to_path_buf(),
+        sink.clone(),
+        offsets.clone(),
+        shared(),
+        config,
+        progress.clone(),
+        None,
+    );
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert_eq!(sink.steps(), vec![0, 1, 2]);
+    assert!(progress.snapshot().ranks[0]
+        .problem
+        .as_deref()
+        .is_some_and(|p| p.contains("being written")));
+    // Nothing new: nothing read. One byte more: only it is searched.
+    let started = std::time::Instant::now();
+    assert_eq!(f.pass().await.unwrap(), Step::CaughtUp);
+    let unchanged = started.elapsed();
+    append(&path, "x");
+    let started = std::time::Instant::now();
+    assert_eq!(f.pass().await.unwrap(), Step::CaughtUp);
+    let one_more = started.elapsed();
+    assert!(
+        unchanged < Duration::from_millis(50) && one_more < Duration::from_millis(50),
+        "{unchanged:?} {one_more:?}"
+    );
+    // Its newline comes: the line is left out and counted, and the next is read.
+    append(&path, &format!("\n{}", records_line("fr-tail", 1, 3)));
+    catch_up(&mut f).await;
+    assert_eq!(sink.steps(), vec![0, 1, 2, 3]);
+    let saved = offsets.read("fr-tail.rank0.jsonl").await.unwrap().unwrap();
+    assert_eq!((saved.offset, saved.lines_left_out), (size(&path), 1));
+}
+
+/// Review finding 8: a lock file removed while its server holds it is seen, at once and by the watch; a store on a
+/// network filesystem given with --store reads not enforced whatever flock answers.
+#[tokio::test]
+async fn r2_a_lock_file_removed_under_its_server_is_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let first = store_lock::take(store.to_str().unwrap(), Chosen::Flag).unwrap();
+    let lock = Arc::new(first.lock.unwrap());
+    assert!(lock.check().is_ok());
+    let watching = tokio::spawn(store_lock::watch(lock.clone(), Duration::from_millis(20)));
+    std::fs::remove_file(store.join(store_lock::LOCK_FILE)).unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(5), watching)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(line.contains("removed or replaced"), "{line}");
+    assert!(lock.check().is_err());
+    // The next server takes the new file: the first is the one that stops.
+    assert_eq!(
+        store_lock::take(store.to_str().unwrap(), Chosen::Flag).unwrap().mode,
+        Mode::Ingest
+    );
+    let network = LockGot::TakenNetwork("network".into());
+    assert_eq!(
+        decide(Chosen::Flag, &network),
+        (Mode::Ingest, Some(store_lock::Says::NotEnforced))
+    );
+    assert_eq!(decide(Chosen::Default, &network), (Mode::Ingest, None));
+    let said = store_lock::start(Chosen::Flag, &network, "/s", None);
+    assert!(said.line.unwrap().contains("not enforced across machines"));
+}
+
+/// For the seam: --store at or inside --records is refused, through links too.
+#[test]
+fn a_store_inside_the_records_folder_is_refused() {
+    use tensorquill_server::folder::store::store_inside_records;
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    std::os::unix::fs::symlink(&records, dir.path().join("alias")).unwrap();
+    assert!(store_inside_records(&records, &records).is_err());
+    assert!(store_inside_records(&records.join("store"), &records).is_err());
+    assert!(store_inside_records(&dir.path().join("alias/store"), &records).is_err());
+    assert!(store_inside_records(&dir.path().join("store"), &records).is_ok());
+    assert!(store_inside_records(&dir.path().join("records-store"), &records).is_ok());
+}
+
+/// The hand check of round 2 (F7): a real session of this tree's SDK writes a folder for a few hundred steps and
+/// closes; another is killed with SIGKILL. Read by the reader through FR-4's entries, the first reads finished
+/// with its end closed, and the second lost within the floor plus the beat file's stale window after its last beat,
+/// never finished. Needs Python with PyTorch: `FR2_PYTHON` names it. The floor is set to 5 s here (the default is
+/// 300 s) and the session's beat interval to 1 s, so the watchdog's stale window is the larger of three intervals
+/// and the smaller of 30 s and half the floor: 3 s.
+#[test]
+#[ignore]
+fn hand_check_real_sessions_finished_and_killed() {
+    let python = std::env::var("FR2_PYTHON").expect("FR2_PYTHON names a Python with PyTorch");
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/src");
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let script = |run_id: &str, steps: usize, then: &str| {
+        let path = records.join(format!("{run_id}.rank0.jsonl"));
+        [
+            "import time, torch, tensorquill".to_string(),
+            "model = torch.nn.Linear(4, 4)".to_string(),
+            "opt = torch.optim.SGD(model.parameters(), lr=0.1)".to_string(),
+            format!(
+                "session = tensorquill.init(model, run_id={run_id:?}, every=1, heartbeat_seconds=1.0, sink=tensorquill.JsonlSink({:?}))",
+                path.to_str().unwrap()
+            ),
+            format!("for _ in range({steps}):"),
+            "    opt.zero_grad(); model(torch.ones(2, 4)).sum().backward(); opt.step()".to_string(),
+            then.to_string(),
+        ]
+        .join("\n")
+    };
+    let spawn = |code: String| {
+        std::process::Command::new(&python)
+            .arg("-c")
+            .arg(code)
+            .env("PYTHONPATH", &sdk)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap()
+    };
+    let closed = spawn(script("fr-hand-closed", 300, "session.close()")).wait().unwrap();
+    assert!(closed.success());
+    let mut killed = spawn(script(
+        "fr-hand-killed",
+        300,
+        "print('ready', flush=True)\nwhile True: time.sleep(0.2)",
+    ));
+    // Its 300 steps and some beats written, then the kill.
+    let path = records.join("fr-hand-killed.rank0.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !(path.exists() && std::fs::read_to_string(&path).unwrap().lines().count() >= 290) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session did not write its steps"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let killed_at = std::time::Instant::now();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        std::fs::create_dir_all(&store).unwrap();
+        let objects = object_store::local::LocalFileSystem::new_with_prefix(&store).unwrap();
+        let ingest = Ingest::new(
+            Storage::new(Arc::new(objects), "".into()),
+            IngestConfig {
+                silent_floor: Duration::from_secs(5),
+                watchdog_interval: Duration::from_secs(1),
+                ..IngestConfig::default()
+            },
+        );
+        let (flusher, watchdog) = (ingest.spawn_flusher(), ingest.spawn_watchdog());
+        let reader = start_reader(quick_config(&records), &ingest, &store);
+        let entry = |run: &str| {
+            ingest
+                .watchdog_statuses()
+                .get(run)
+                .map(|status| status["ranks"][0].clone())
+        };
+        let mut killed_states = Vec::new();
+        let (mut finished, mut lost_after) = (None, None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while (finished.is_none() || lost_after.is_none()) && std::time::Instant::now() < deadline {
+            if let Some(closed) = entry("fr-hand-closed") {
+                if closed["state"] == "finished" {
+                    finished = Some(closed);
+                }
+            }
+            if let Some(killed) = entry("fr-hand-killed") {
+                let state = killed["state"].as_str().unwrap_or("").to_string();
+                if killed_states.last() != Some(&state) {
+                    killed_states.push(state.clone());
+                }
+                if state == "lost" {
+                    lost_after = Some(killed_at.elapsed());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        reader.stop(Duration::from_secs(5)).await.unwrap();
+        ingest.stop([flusher, watchdog]).await.unwrap();
+        println!("closed session's entry: {finished:?}");
+        println!("killed session's states in order: {killed_states:?}; lost {lost_after:?} after the kill");
+        let finished = finished.expect("the closed session read finished");
+        assert_eq!(finished["ended"], json!({"state": "closed", "outcome": "closed"}));
+        assert!(stored(&store, "fr-hand-closed").len() >= 290);
+        let lost_after = lost_after.expect("the killed session read lost");
+        assert!(
+            !killed_states.iter().any(|state| state == "finished"),
+            "{killed_states:?}"
+        );
+        assert!(lost_after < Duration::from_secs(5 + 30 + 5), "{lost_after:?}");
+    });
 }

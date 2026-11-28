@@ -11,6 +11,13 @@
 //! | held by another server | read-only, said on its first line | read-only, said |
 //! | no locks on that filesystem | stops at start, naming `--store` on a local disk | runs, saying once that one ingest server a store is not enforced there |
 //! | an object store (`s3://`, `gs://`) | (never: the default store is a folder) | runs, saying the same |
+//! | taken, on a network filesystem or one whose type cannot be read | the ingest server (its key holds the machine's name, D3: no other machine opens it) | runs, saying one ingest server a store is not enforced across machines there |
+//!
+//! A network filesystem's `flock` may answer every machine's lock as taken (NFS mounted `nolock` or
+//! `local_lock=flock`), so a lock taken there is not trusted across machines: the filesystem's type is read as for
+//! the catalog and the stall rule (`catalog::place::filesystem_kind`). Once taken, the lock is held on the file
+//! at the path: [`StoreLock::check`] says when that file was removed or replaced, and [`watch`] checks it every
+//! [`WATCH_EVERY`] for `main.rs` to stop ingesting with its line.
 //!
 //! Read-only is for a lock another server holds and for nothing else. A read-only server serves reads and takes
 //! no stream, no heartbeat and no folder conversion, and writes no status, no part and no offset; that mode is
@@ -54,6 +61,10 @@ pub enum LockGot {
     NoLocks(String),
     /// A store with no file to lock (`s3://`, `gs://`).
     ObjectStore,
+    /// Taken, on a filesystem read as network or of a type that cannot be read: another machine's `flock` may not
+    /// see it (NFS mounted `nolock` or `local_lock=flock` answers every machine's lock as taken), so it holds on
+    /// this machine only. Says the filesystem's kind.
+    TakenNetwork(String),
 }
 
 /// What the server does.
@@ -90,6 +101,11 @@ impl Says {
 pub fn decide(chosen: Chosen, got: &LockGot) -> (Mode, Option<Says>) {
     match (got, chosen) {
         (LockGot::Taken, _) => (Mode::Ingest, None),
+        // The default store's key holds the machine's name on such a filesystem (D3): no other machine opens it,
+        // and the lock holds on this one. A store given with --store may be shared: not enforced, as page section 4
+        // has it for a store with no locks.
+        (LockGot::TakenNetwork(_), Chosen::Default) => (Mode::Ingest, None),
+        (LockGot::TakenNetwork(_), Chosen::Flag) => (Mode::Ingest, Some(Says::NotEnforced)),
         (LockGot::Held, _) => (Mode::ReadOnly, Some(Says::ReadOnly)),
         (LockGot::NoLocks(_), Chosen::Default) => (Mode::Stopped, Some(Says::NamesStoreFlag)),
         (LockGot::NoLocks(_), Chosen::Flag) | (LockGot::ObjectStore, _) => (Mode::Ingest, Some(Says::NotEnforced)),
@@ -121,8 +137,61 @@ pub fn no_locks(error: &io::Error) -> bool {
 /// The lock, held until this is dropped (with the server).
 #[derive(Debug)]
 pub struct StoreLock {
-    _file: File,
+    file: File,
     pub path: PathBuf,
+}
+
+#[cfg(unix)]
+fn identity(found: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((found.dev(), found.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_found: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+impl StoreLock {
+    /// Whether the locked file is still the file at the lock's path: a lock file removed or replaced (by hand, or by
+    /// a tool that cleans the store) leaves this server holding a lock no other server sees, so the next one takes
+    /// the new file's. Page section 4 does not say what then; this lane's answer is that the ingest server stops
+    /// ingesting, with the line this gives (see [`watch`]).
+    pub fn check(&self) -> Result<(), String> {
+        let held = self.file.metadata().map_err(|error| error.to_string())?;
+        let gone = || {
+            format!(
+                "tensorquill-server: the store's lock file {} was removed or replaced while this server held it, so another                  server could take the store; this server stops ingesting",
+                self.path.display()
+            )
+        };
+        match std::fs::metadata(&self.path) {
+            Ok(there) if identity(&there) == identity(&held) => Ok(()),
+            Ok(_) => Err(gone()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(gone()),
+            Err(error) => Err(format!(
+                "tensorquill-server: the store's lock file {} cannot be read ({error}); this server stops ingesting",
+                self.path.display()
+            )),
+        }
+    }
+}
+
+/// How often [`watch`] checks the lock.
+pub const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Resolves with the line to stop ingesting with once [`StoreLock::check`] fails, checking every `every` on a
+/// blocking thread (a store on a hung filesystem holds that thread, never the runtime).
+pub async fn watch(lock: std::sync::Arc<StoreLock>, every: std::time::Duration) -> String {
+    loop {
+        tokio::time::sleep(every).await;
+        let held = lock.clone();
+        match tokio::task::spawn_blocking(move || held.check()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(line)) => return line,
+            Err(error) => return format!("tensorquill-server: the store's lock cannot be checked ({error})"),
+        }
+    }
 }
 
 /// How the start went: the mode, the line to say (none when there is nothing to say), and the lock to hold for
@@ -147,12 +216,34 @@ pub fn take(location: &str, chosen: Chosen) -> Result<Start, String> {
             std::fs::create_dir_all(&root)
                 .map_err(|error| format!("cannot make the store folder {}: {error}", root.display()))?;
             let path = root.join(LOCK_FILE);
-            let (got, file) = try_lock(&path)?;
-            (got, file.map(|file| StoreLock { _file: file, path }))
+            let (mut got, mut lock) = taken(&path)?;
+            if lock.as_ref().is_some_and(|lock| lock.check().is_err()) {
+                // Replaced between the open and the lock: once more, on the file there now.
+                (got, lock) = taken(&path)?;
+                if let Some(Err(line)) = lock.as_ref().map(StoreLock::check) {
+                    return Err(line);
+                }
+            }
+            let kind = crate::catalog::place::filesystem_kind(&root).0;
+            if got == LockGot::Taken && !kind.is_local() {
+                got = LockGot::TakenNetwork(kind.as_str().to_string());
+            }
+            (got, lock)
         }
     };
     let (got, lock) = got;
     Ok(start(chosen, &got, location, lock))
+}
+
+fn taken(path: &Path) -> Result<(LockGot, Option<StoreLock>), String> {
+    let (got, file) = try_lock(path)?;
+    Ok((
+        got,
+        file.map(|file| StoreLock {
+            file,
+            path: path.to_path_buf(),
+        }),
+    ))
 }
 
 fn try_lock(path: &Path) -> Result<(LockGot, Option<File>), String> {
@@ -193,6 +284,10 @@ pub fn start(chosen: Chosen, got: &LockGot, location: &str, lock: Option<StoreLo
         )),
         (Some(Says::NamesStoreFlag), LockGot::NoLocks(error)) => Some(format!(
             "the default store {location} is on a filesystem without file locks ({error}), so one ingest server a              store cannot be enforced there; give --store DIR, a folder on a local disk"
+        )),
+        (Some(Says::NotEnforced), LockGot::TakenNetwork(kind)) => Some(format!(
+            "tensorquill-server: the store {location} is on a {kind} filesystem, where a lock taken here may not be seen \
+             from another machine: one ingest server a store is not enforced across machines there, so run only one on it"
         )),
         (Some(Says::NotEnforced), LockGot::NoLocks(error)) => Some(format!(
             "tensorquill-server: the store {location} is on a filesystem without file locks ({error}): one ingest              server a store is not enforced there, so run only one on it"

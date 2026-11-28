@@ -1,9 +1,6 @@
-//! **Not compiled on this lane's base, and not named by any `mod` line.** [`FolderSink`] over the entries lane FR-4
-//! builds in `ingest.rs` and `watchdog.rs` for the folder reader (its round 1, read on its branch at
-//! `265beed`, not joined: `Ingest::folder_rows` and `FolderRows`, `Ingest::folder_beat` with
-//! `ingest::read_beat_file`, `Ingest::folder_end` with `watchdog::RankEnd`, `Ingest::folder_liveness` and
-//! `Ingest::folder_lines`). At the join the coordinator adds `pub mod to_ingest_fr4;` to `folder.rs`, builds,
-//! and hands `Fr4Sink::new(ingest)` to `folder::run` in place of `to_ingest::IngestSink`.
+//! [`FolderSink`] over the entries lane FR-4 built in `ingest.rs` and `watchdog.rs` for the folder reader:
+//! `Ingest::folder_rows` and `FolderRows`, `Ingest::folder_beat` with `ingest::read_beat_file`, `Ingest::folder_end`
+//! with `watchdog::RankEnd`, `Ingest::folder_liveness` and `Ingest::folder_lines`. The reader's one sink.
 //!
 //! What it does with each call, by FR-4's notes on calling them: the rows are a `FolderRows` (each batch as a
 //! stream's batch is taken; an offset is acknowledged once its rows are stored, by a part every `flush_steps`
@@ -17,12 +14,23 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatch;
 use serde_json::Value;
 
-use super::sink::{FolderSink, RankKey, RankRows};
+use super::sink::{FolderSink, RankKey, RankRows, SinkError};
 use crate::ingest::{read_beat_file, FolderRows, Ingest};
 use crate::watchdog::RankEnd;
 
 fn said(status: tonic::Status) -> String {
     format!("{}: {}", status.code(), status.message())
+}
+
+/// A status as the reader acts on it (`SinkError`).
+fn sink_error(status: tonic::Status) -> SinkError {
+    use tonic::Code;
+    let why = said(status.clone());
+    match status.code() {
+        Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange => SinkError::Refused(why),
+        Code::ResourceExhausted | Code::Unavailable | Code::Aborted | Code::DeadlineExceeded => SinkError::Busy(why),
+        _ => SinkError::Failed(why),
+    }
 }
 
 fn position(offset: Option<i64>) -> Option<u64> {
@@ -45,21 +53,21 @@ impl Fr4Sink {
 pub struct Fr4Rows(FolderRows);
 
 impl RankRows for Fr4Rows {
-    async fn put(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), String> {
-        let metadata = serde_json::to_vec(&metadata).map_err(|error| error.to_string())?;
-        self.0.put(batch, &metadata).await.map_err(said)
+    async fn put(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        let metadata = serde_json::to_vec(&metadata).map_err(|error| SinkError::Failed(error.to_string()))?;
+        self.0.put(batch, &metadata).await.map_err(sink_error)
     }
 
-    fn acknowledged(&mut self) -> Result<Option<u64>, String> {
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
         Ok(position(self.0.acknowledged()))
     }
 
-    async fn flush(&mut self) -> Result<Option<u64>, String> {
-        self.0.flush().await.map(position).map_err(said)
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        self.0.flush().await.map(position).map_err(sink_error)
     }
 
-    async fn close(self) -> Result<Option<u64>, String> {
-        self.0.close().await.map(position).map_err(said)
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        self.0.close().await.map(position).map_err(sink_error)
     }
 }
 
@@ -81,11 +89,11 @@ fn rank_end(end: &Value) -> Option<RankEnd> {
 impl FolderSink for Fr4Sink {
     type Rows = Fr4Rows;
 
-    async fn rows(&self, key: &RankKey) -> Result<Fr4Rows, String> {
+    async fn rows(&self, key: &RankKey) -> Result<Fr4Rows, SinkError> {
         self.ingest
             .folder_rows(&key.run_id, key.rank)
             .map(Fr4Rows)
-            .map_err(said)
+            .map_err(sink_error)
     }
 
     async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {

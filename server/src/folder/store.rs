@@ -261,6 +261,22 @@ pub fn write_source(store: &DefaultStore) -> Result<(), String> {
         })
 }
 
+/// The check `main.rs` makes when both `--records` and `--store` name folders: the store is not the records folder
+/// and not inside it, since the folder of records is never written into (section 1.1). Both paths are compared
+/// real (every link resolved, a store not made yet by its nearest existing parent).
+pub fn store_inside_records(store: &Path, records: &Path) -> Result<(), String> {
+    let (store_real, records_real) = (real_path(store), real_path(records));
+    if store_real.starts_with(&records_real) {
+        return Err(format!(
+            "--store {} is the records folder or inside it ({}); the folder of records is never written into: give \
+             a store elsewhere",
+            store.display(),
+            records_real.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The machine's name, from `gethostname`.
 #[cfg(unix)]
 pub fn host_name() -> Result<String, String> {

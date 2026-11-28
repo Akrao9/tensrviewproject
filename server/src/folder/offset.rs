@@ -24,7 +24,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde::{Deserialize, Serialize};
 
-use super::sha256;
+use super::sha256::{self, Sha256};
 
 /// The offset object's version.
 pub const OFFSET_VERSION: u64 = 1;
@@ -65,29 +65,23 @@ impl Saved {
     }
 }
 
-/// The identity of the bytes fed so far, kept as they are read: the first [`HEAD_BYTES`] and the last
-/// [`TAIL_BYTES`], as the sender keeps `_head` and `_tail`.
+/// The identity of the bytes fed so far, kept as they are read: the SHA-256 state of the first [`HEAD_BYTES`]
+/// (the hash itself, not the bytes: at most 64 KiB are fed to it, and it is about 100 bytes) and the last
+/// [`TAIL_BYTES`] bytes, which the next offset's tail is made from. 4 KiB and a hash state a rank.
 #[derive(Clone, Debug, Default)]
 pub struct Fingerprint {
-    head: Vec<u8>,
+    head: Sha256,
+    head_fed: u64,
     tail: Vec<u8>,
     length: u64,
 }
 
 impl Fingerprint {
-    /// The fingerprint of a file's bytes `head` (its first `min(offset, HEAD_BYTES)`) and `tail` (the bytes
-    /// before `offset`, at most `TAIL_BYTES`).
-    pub fn at(offset: u64, head: Vec<u8>, tail: Vec<u8>) -> Self {
-        Self {
-            head,
-            tail,
-            length: offset,
-        }
-    }
-
     pub fn feed(&mut self, data: &[u8]) {
-        let room = (HEAD_BYTES as usize).saturating_sub(self.head.len());
-        self.head.extend_from_slice(&data[..room.min(data.len())]);
+        let room = HEAD_BYTES.saturating_sub(self.head_fed) as usize;
+        let head = &data[..room.min(data.len())];
+        self.head.update(head);
+        self.head_fed += head.len() as u64;
         let keep = TAIL_BYTES as usize;
         if data.len() >= keep {
             self.tail.clear();
@@ -107,26 +101,40 @@ impl Fingerprint {
 
     pub fn identity(&self) -> Identity {
         Identity {
-            head: sha256::hex(&self.head),
+            head: sha256::to_hex(&self.head.clone().finish()),
             tail: sha256::hex(&self.tail),
         }
     }
 }
 
-/// The file's bytes for its fingerprint at `offset` (`flight._windows`); none when the file is shorter.
-pub fn read_fingerprint(path: &FsPath, offset: u64) -> std::io::Result<Option<Fingerprint>> {
-    let mut file = std::fs::File::open(path)?;
+/// The fingerprint at `offset` of the open `file` (`flight._windows`): its first `min(offset, HEAD_BYTES)` bytes
+/// and the `TAIL_BYTES` before `offset`, read through the handle; none when the file is shorter. Reads at most
+/// 68 KiB.
+pub fn fingerprint_of(file: &mut std::fs::File, offset: u64) -> std::io::Result<Option<Fingerprint>> {
+    file.seek(SeekFrom::Start(0))?;
     let mut head = vec![0u8; offset.min(HEAD_BYTES) as usize];
-    if read_full(&mut file, &mut head)? < head.len() {
+    if read_full(file, &mut head)? < head.len() {
         return Ok(None);
     }
     let start = offset.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut tail = vec![0u8; (offset - start) as usize];
-    if read_full(&mut file, &mut tail)? < tail.len() {
+    if read_full(file, &mut tail)? < tail.len() {
         return Ok(None);
     }
-    Ok(Some(Fingerprint::at(offset, head, tail)))
+    let mut hash = Sha256::new();
+    hash.update(&head);
+    Ok(Some(Fingerprint {
+        head: hash,
+        head_fed: head.len() as u64,
+        tail,
+        length: offset,
+    }))
+}
+
+/// [`fingerprint_of`] on the file at `path`.
+pub fn read_fingerprint(path: &FsPath, offset: u64) -> std::io::Result<Option<Fingerprint>> {
+    fingerprint_of(&mut std::fs::File::open(path)?, offset)
 }
 
 /// Reads until `buffer` is full or the file ends; how many bytes were read.
@@ -169,6 +177,20 @@ impl Resume {
 /// Where to read `path` from, given its saved offset object: the saved offset when the file's bytes there
 /// still have the saved identity, else byte 0.
 pub fn resume(path: &FsPath, saved: Option<&Saved>) -> Resume {
+    match std::fs::File::open(path) {
+        Ok(mut file) => resume_on(&mut file, saved),
+        Err(error) => match saved {
+            None => Resume::start(),
+            Some(_) => Resume {
+                not_taken: Some(format!("the file cannot be read at its saved offset: {error}")),
+                ..Resume::start()
+            },
+        },
+    }
+}
+
+/// [`resume`] on an open file, read through its handle.
+pub fn resume_on(file: &mut std::fs::File, saved: Option<&Saved>) -> Resume {
     let Some(saved) = saved else {
         return Resume::start();
     };
@@ -182,7 +204,7 @@ pub fn resume(path: &FsPath, saved: Option<&Saved>) -> Resume {
             saved.version
         ));
     }
-    match read_fingerprint(path, saved.offset) {
+    match fingerprint_of(file, saved.offset) {
         Ok(Some(fingerprint)) if fingerprint.identity() == saved.identity() => Resume {
             offset: saved.offset,
             fingerprint,

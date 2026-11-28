@@ -20,9 +20,8 @@
 //!   cannot be read, no rank's beat is judged (D6, Q10 a): each rank is said `not_checked` with the reason. On a
 //!   local one a rank with no beat file is said so too, and a beat file's changes are handed on as heartbeats.
 //!
-//! [`run`] runs the reader until a stop and gives back the rows still open; `main.rs` keeps them until ingest
-//! has stopped, so that a stop of the server is never read as the ranks' clean end (over today's ingest, rows
-//! are a `DoPut` stream, whose input ending is a clean end).
+//! [`run`] runs the reader until a stop, which it returns from within [`STOP_WITHIN`] whatever is hung, and gives
+//! back the rows still open, for `main.rs` to drop once ingest has stopped.
 
 pub mod beside;
 pub mod follow;
@@ -39,10 +38,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 
 use crate::catalog::place::{filesystem_kind, FsKind};
-use follow::{Follower, ReadConfig};
+use follow::{Follower, ReadConfig, Shared};
 use names::{plain_run_id, records_name, RecordsName};
 use offset::Offsets;
 use sink::{FolderSink, RankKey};
@@ -55,9 +54,20 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_BATCH_LINES: usize = crate::ingest::DEFAULT_FLUSH_STEPS;
 /// The most bytes of lines a batch holds, but for one line longer than it (FR-1: at most 256 MiB).
 pub const DEFAULT_BATCH_BYTES: usize = 16 * 1024 * 1024;
-/// The most bytes a rank reads ahead of what is acknowledged: half of ingest's default buffer cap
-/// (`ingest::DEFAULT_QUOTA_BYTES`, 128 MiB) over every rank, so the reader alone does not fill it.
-pub const DEFAULT_MAX_UNACKED_BYTES: u64 = 32 * 1024 * 1024;
+/// The most bytes read ahead of what is acknowledged, over every rank together: half of ingest's default
+/// buffer cap (`ingest::DEFAULT_QUOTA_BYTES`, 128 MiB), so the reader alone does not fill it.
+pub const DEFAULT_MAX_UNACKED_BYTES: u64 = 64 * 1024 * 1024;
+/// A line longer than this is left out and counted: the network listener's message limit (`server.rs`,
+/// `MAX_MESSAGE_BYTES`), past which a sender's batch of that one line could not be taken either.
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
+/// How often a file that seems unchanged has its bytes before the offset compared all the same.
+pub const DEFAULT_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
+/// The most blocking file operations the reader has in flight at once, over every rank: the most threads of
+/// tokio's blocking pool (512 by default, shared with the store and the read API) it can hold, however many of
+/// its reads hang.
+pub const DEFAULT_IO_THREADS: usize = 64;
+/// How long a stop waits for the ranks' followers before it leaves those still busy.
+pub const STOP_WITHIN: Duration = Duration::from_secs(2);
 
 /// The folder reader's settings, with the page's defaults; `main.rs` sets `records` from `--records`.
 #[derive(Clone, Debug)]
@@ -68,7 +78,11 @@ pub struct FolderConfig {
     pub poll_interval: Duration,
     pub batch_lines: usize,
     pub batch_bytes: usize,
+    /// Over every rank together.
     pub max_unacked_bytes: u64,
+    pub max_line_bytes: u64,
+    pub verify_interval: Duration,
+    pub io_threads: usize,
     /// The cores the process may use; none to read them (`std::thread::available_parallelism`).
     pub cores: Option<usize>,
     /// The records folder's filesystem as read; none to read it (`catalog::place::filesystem_kind`).
@@ -84,6 +98,9 @@ impl FolderConfig {
             batch_lines: DEFAULT_BATCH_LINES,
             batch_bytes: DEFAULT_BATCH_BYTES,
             max_unacked_bytes: DEFAULT_MAX_UNACKED_BYTES,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            verify_interval: DEFAULT_VERIFY_INTERVAL,
+            io_threads: DEFAULT_IO_THREADS,
             cores: None,
             filesystem: None,
         }
@@ -93,8 +110,9 @@ impl FolderConfig {
         ReadConfig {
             batch_lines: self.batch_lines.max(1),
             batch_bytes: self.batch_bytes.clamp(1, 256 * 1024 * 1024),
-            max_unacked_bytes: self.max_unacked_bytes.max(1),
+            max_line_bytes: self.max_line_bytes.max(1),
             poll: self.poll_interval,
+            verify_interval: self.verify_interval,
         }
     }
 }
@@ -131,6 +149,8 @@ pub struct RankProgress {
     pub ended: Option<serde_json::Value>,
     /// Why the rank's liveness is not judged, when it is not.
     pub liveness: Option<String>,
+    /// What holds the rank up or was passed over, while it lasts: a refusal, a busy ingest, a line left out.
+    pub problem: Option<String>,
 }
 
 /// A file of the folder listed and not read, with why.
@@ -211,36 +231,60 @@ pub struct Listing {
     pub listed: Vec<Listed>,
 }
 
-/// Lists the records folder (see the module): its own entries, not folders below it. Files only; an entry
-/// that is not a file is passed over.
+/// Lists the records folder (see the module): its own entries, not folders below it. An entry whose name is a
+/// records file's but which is not a regular file, or cannot be read (a link that loops, say), is listed with
+/// the reason. Two files that name one rank (`r.rank7.jsonl` and `r.rank007.jsonl`, both rank 7 as Python's
+/// `int` reads them): the one written as the SDK writes it is read, else the first by name, and the other listed.
 pub fn list(folder: &Path) -> std::io::Result<Listing> {
     let mut listing = Listing::default();
+    let mut names: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(folder)? {
         let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(records) = records_name(name) else { continue };
-        if !entry.path().is_file() {
-            continue;
+        if let Some(name) = entry.file_name().to_str() {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    let listed = |listing: &mut Listing, file: &str, reason: String| {
+        listing.listed.push(Listed {
+            file: file.to_string(),
+            reason,
+        })
+    };
+    for name in names {
+        let Some(records) = records_name(&name) else { continue };
+        match std::fs::metadata(folder.join(&name)) {
+            Ok(found) if found.is_file() => {}
+            Ok(_) => {
+                listed(
+                    &mut listing,
+                    &name,
+                    "not a regular file; nothing of it is read".to_string(),
+                );
+                continue;
+            }
+            Err(error) => {
+                listed(
+                    &mut listing,
+                    &name,
+                    format!("cannot be read ({error}); nothing of it is read"),
+                );
+                continue;
+            }
         }
         let max = crate::watchdog::MAX_RANKS as u128;
         if records.rank >= max {
-            listing.listed.push(Listed {
-                file: name.to_string(),
-                reason: format!(
-                    "rank {} is over this server's limit of {max} ranks a run; nothing of it is stored",
-                    records.rank
-                ),
-            });
+            let reason = format!(
+                "rank {} is over this server's limit of {max} ranks a run; nothing of it is stored",
+                records.rank
+            );
+            listed(&mut listing, &name, reason);
             continue;
         }
         if !plain_run_id(&records.run_id) {
-            listing.listed.push(Listed {
-                file: name.to_string(),
-                reason:
-                    "its run ID holds a character other than letters, digits, '-', '_' and '.'; nothing of it is stored"
-                        .to_string(),
-            });
+            let reason =
+                "its run ID holds a character other than letters, digits, '-', '_' and '.'; nothing of it is stored";
+            listed(&mut listing, &name, reason.to_string());
             continue;
         }
         let key = RankKey {
@@ -248,17 +292,33 @@ pub fn list(folder: &Path) -> std::io::Result<Listing> {
             rank: records.rank as i32,
         };
         if records.pid.is_some() {
-            listing.listed.push(Listed {
-                file: name.to_string(),
-                reason: format!("a second writer of {key}: listed, not stored"),
-            });
-            listing.writers.entry(key).or_default().push(name.to_string());
-        } else {
-            listing.ranks.insert(key, records);
+            listed(
+                &mut listing,
+                &name,
+                format!("a second writer of {key}: listed, not stored"),
+            );
+            listing.writers.entry(key).or_default().push(name.clone());
+            continue;
         }
-    }
-    for files in listing.writers.values_mut() {
-        files.sort();
+        let canonical = |file: &str| file == format!("{}.rank{}.jsonl", records.run_id, records.rank);
+        match listing.ranks.get(&key).cloned() {
+            None => {
+                listing.ranks.insert(key, records);
+            }
+            Some(kept) if canonical(&name) && !canonical(&kept.file) => {
+                listed(
+                    &mut listing,
+                    &kept.file,
+                    format!("another file names {key}: {name} is read"),
+                );
+                listing.ranks.insert(key, records);
+            }
+            Some(kept) => listed(
+                &mut listing,
+                &name,
+                format!("another file names {key}: {} is read", kept.file),
+            ),
+        }
     }
     listing.listed.sort_by(|a, b| a.file.cmp(&b.file));
     Ok(listing)
@@ -314,10 +374,11 @@ pub async fn run<S: FolderSink, O: Offsets>(
         }
     };
     let not_checked = folder_not_checked(kind);
-    let permits = Arc::new(Semaphore::new(workers(
-        config.cores.unwrap_or_else(cores_available),
-        usize::MAX,
-    )));
+    let shared = Shared::new(
+        workers(config.cores.unwrap_or_else(cores_available), usize::MAX),
+        config.max_unacked_bytes.min(u32::MAX as u64) as usize,
+        config.io_threads,
+    );
     let (stopping, stopped) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     let mut followed: BTreeSet<RankKey> = BTreeSet::new();
@@ -335,12 +396,13 @@ pub async fn run<S: FolderSink, O: Offsets>(
                     folder.clone(),
                     sink.clone(),
                     offsets.clone(),
-                    permits.clone(),
+                    shared.clone(),
                     config.read_config(),
                     progress.clone(),
                     not_checked.clone(),
-                );
-                tasks.spawn(follower.run(stopped.clone()));
+                )
+                .with_stop(stopped.clone());
+                tasks.spawn(follower.run());
             }
         }
         for (key, files) in &listing.writers {
@@ -363,7 +425,11 @@ pub async fn run<S: FolderSink, O: Offsets>(
             _ = &mut stop => break,
             _ = tokio::time::sleep(config.list_interval) => {}
         }
-        match list_off_the_runtime(&folder).await {
+        let listing = tokio::select! {
+            _ = &mut stop => break,
+            listing = list_off_the_runtime(&folder) => listing,
+        };
+        match listing {
             Ok(listing) => {
                 said_listing = false;
                 take(listing, &mut tasks);
@@ -379,10 +445,23 @@ pub async fn run<S: FolderSink, O: Offsets>(
         }
     }
     let _ = stopping.send(true);
+    // Every follower stops at its next wait; one held in a call that does not return within the bound is left
+    // (its task aborted: what it had not sent is not sent, and its offset stays where it was stored).
     let mut rows = Vec::new();
-    while let Some(done) = tasks.join_next().await {
-        if let Ok(Some(stream)) = done {
-            rows.push(stream);
+    let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+    loop {
+        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+            Ok(Some(Ok(Some(open)))) => rows.push(open),
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                eprintln!(
+                    "tensorquill-server: --records: {} ranks still busy {STOP_WITHIN:?} after the stop are left",
+                    tasks.len()
+                );
+                tasks.abort_all();
+                break;
+            }
         }
     }
     Ok(Stopped { rows })

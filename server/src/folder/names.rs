@@ -18,9 +18,13 @@ pub const BEAT_SUFFIX: &str = ".beat.json";
 /// A run's manifest in the folder (`manifest.MANIFEST_SUFFIX`).
 pub const MANIFEST_SUFFIX: &str = ".run.json";
 
-/// What a records file's name says.
+/// What a records file's name says, with the name itself: every path is made from `file`, never written again
+/// from the numbers (`r.rank007.jsonl` is rank 7, as Python's `int` reads `007`, and is still read as
+/// `r.rank007.jsonl`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordsName {
+    /// The file's own name.
+    pub file: String,
     pub run_id: String,
     /// The rank as written, which may be past any limit (a rank of 100,000 or more is listed and not read).
     pub rank: u128,
@@ -29,12 +33,9 @@ pub struct RecordsName {
 }
 
 impl RecordsName {
-    /// The name without `.jsonl`, which the files beside it start with.
+    /// The name without `.jsonl`, which the files beside it start with (`sink._stem`).
     pub fn stem(&self) -> String {
-        match self.pid {
-            None => format!("{}.rank{}", self.run_id, self.rank),
-            Some(pid) => format!("{}.rank{}.{pid}", self.run_id, self.rank),
-        }
+        self.file.strip_suffix(RECORDS_SUFFIX).unwrap_or(&self.file).to_string()
     }
 }
 
@@ -70,6 +71,7 @@ pub fn records_name(name: &str) -> Option<RecordsName> {
         };
         if let Some(rank) = rank {
             return Some(RecordsName {
+                file: name.to_string(),
                 run_id: stem[..at].to_string(),
                 rank,
                 pid,
