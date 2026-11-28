@@ -24,6 +24,8 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 
+use crate::catalog::events::{layout_of, CatalogEvent, CatalogEvents};
+
 /// The first read from the end of a part. The server's own parts have footers of about
 /// 7.2 to 7.7 KiB (measured Nov 14, 2026 on router-only and full captures), and longer
 /// statistics or more columns make them grow; 64 KiB leaves room and stays small next to
@@ -66,6 +68,36 @@ pub struct StoredPart {
     pub location: Path,
 }
 
+/// Which family a stored object of a rank is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFamily {
+    /// `part-<first>-<last>.parquet`: step rows.
+    Part,
+    /// `scalars-<first_seq>-<last_seq>.parquet`: scalar-only rows.
+    Scalars,
+}
+
+impl ObjectFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObjectFamily::Part => "part",
+            ObjectFamily::Scalars => "scalars",
+        }
+    }
+}
+
+/// One object of a rank as a listing gives it ([`Storage::rank_objects`]).
+#[derive(Clone, Debug)]
+pub struct RankObject {
+    pub location: Path,
+    pub attempt: i64,
+    pub family: ObjectFamily,
+    /// The first and last step (a part) or `seq` (a scalars object) its name gives; none for a name
+    /// this server did not give.
+    pub range: Option<(i64, i64)>,
+    pub bytes: u64,
+}
+
 /// The file at the store root that names the store (L3, decided by the author on Nov 20, 2026):
 /// `{"store_id": "<32 lowercase hex digits>", "created_at_ms": <Unix milliseconds>}`. Written once,
 /// by the first server to find none, and returned with every acknowledgement, so a sender can tell
@@ -75,6 +107,9 @@ pub const STORE_FILE: &str = "store.json";
 /// The file beside a rank's parts that keeps the order of its attempts (contract 1, decided Nov 19,
 /// 2026): `runs/<run_id>/rank=<rank>/attempts.json`.
 pub const ATTEMPTS_FILE: &str = "attempts.json";
+
+/// The rank's report, what the server's detectors found: `runs/<run_id>/rank=<rank>/incidents.json`.
+pub const INCIDENTS_FILE: &str = "incidents.json";
 
 /// How an attempt got its place in a rank's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,11 +361,34 @@ fn retry_config(options: &StoreOptions) -> object_store::RetryConfig {
 pub struct Storage {
     store: Arc<dyn ObjectStore>,
     root: Path,
+    /// The catalog's events (`WAVE_AN_CONTRACT.md` section 1.4): one offered after each put has
+    /// returned. None for a storage made without them, which sends nothing (every test, `detect`).
+    events: Option<CatalogEvents>,
 }
 
 impl Storage {
     pub fn new(store: Arc<dyn ObjectStore>, root: Path) -> Self {
-        Self { store, root }
+        Self {
+            store,
+            root,
+            events: None,
+        }
+    }
+
+    /// The same storage, offering the catalog an event after each of its puts has returned: a part, a
+    /// scalars object, `attempts.json`, `run.json`, `watchdog.json` and `incidents.json` written, and
+    /// `store.json` read or written. The offer never waits and never fails a put
+    /// (`CatalogEvents::offer`); what a put writes, and what it returns, is unchanged.
+    pub fn with_events(mut self, events: CatalogEvents) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    /// Offers the event `make` gives, made only when there is a catalog to offer it to.
+    fn offer(&self, make: impl FnOnce() -> CatalogEvent) {
+        if let Some(events) = &self.events {
+            events.offer(make());
+        }
     }
 
     /// `file:///var/lib/tensorquill`, `s3://bucket/prefix`, `gs://bucket/prefix`, or a local
@@ -449,6 +507,13 @@ impl Storage {
     /// ID is an error, never replaced: replacing it would make every sender start its file again for
     /// nothing.
     pub async fn store_id(&self) -> Result<String, Error> {
+        let id = self.store_id_unoffered().await?;
+        self.offer(|| CatalogEvent::StoreId { store_id: id.clone() });
+        Ok(id)
+    }
+
+    /// [`Storage::store_id`] before its event is offered.
+    async fn store_id_unoffered(&self) -> Result<String, Error> {
         if let Some(id) = self.read_store_id().await? {
             return Ok(id);
         }
@@ -506,8 +571,12 @@ impl Storage {
     /// writes a temporary file and renames it), S3 and GCS alike.
     pub async fn write_status(&self, run_id: &str, document: &serde_json::Value) -> Result<(), Error> {
         let path = self.status_path(run_id);
-        let bytes = serde_json::to_vec_pretty(document)?;
-        self.store.put(&path, PutPayload::from(Bytes::from(bytes))).await?;
+        let bytes = Bytes::from(serde_json::to_vec_pretty(document)?);
+        self.store.put(&path, PutPayload::from(bytes.clone())).await?;
+        self.offer(|| CatalogEvent::Status {
+            run_id: run_id.to_string(),
+            document: bytes,
+        });
         Ok(())
     }
 
@@ -537,20 +606,95 @@ impl Storage {
         }
     }
 
+    /// `runs/<run_id>/run.json` as it was last written, or none if it was never written or is not
+    /// JSON. Read by the catalog's build (`WAVE_AN_CONTRACT.md` section 1.5).
+    pub async fn read_manifest(&self, run_id: &str) -> Result<Option<serde_json::Value>, Error> {
+        self.read_json(&self.manifest_path(run_id)).await
+    }
+
+    /// The rank's `incidents.json` as it was last written, or none if it was never written or is not
+    /// JSON. Read by the catalog's build.
+    pub async fn read_incidents(&self, run_id: &str, rank: i32) -> Result<Option<serde_json::Value>, Error> {
+        self.read_json(&self.rank_dir(run_id, rank).join(INCIDENTS_FILE)).await
+    }
+
+    async fn read_json(&self, path: &Path) -> Result<Option<serde_json::Value>, Error> {
+        match self.store.get(path).await {
+            Ok(response) => Ok(serde_json::from_slice(&response.bytes().await?).ok()),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The ranks of a run, from its `rank=<rank>` folders: one delimiter listing of the run's folder,
+    /// in numeric order. Read by the catalog's build.
+    pub async fn list_ranks(&self, run_id: &str) -> Result<Vec<i32>, Error> {
+        let run = self.root.clone().join("runs").join(run_id);
+        let listing = self.store.list_with_delimiter(Some(&run)).await?;
+        let mut ranks: Vec<i32> = listing
+            .common_prefixes
+            .iter()
+            .filter_map(|prefix| prefix.filename()?.strip_prefix("rank=")?.parse().ok())
+            .collect();
+        ranks.sort_unstable();
+        Ok(ranks)
+    }
+
+    /// The parts and scalars objects of a rank, from one listing of its folder, each with its size and
+    /// what its name says, in key order; no object is read. For the catalog's `files` table.
+    pub async fn rank_objects(&self, run_id: &str, rank: i32) -> Result<Vec<RankObject>, Error> {
+        let dir = self.rank_dir(run_id, rank);
+        let objects: Vec<_> = self.store.list(Some(&dir)).try_collect().await?;
+        let mut found: Vec<RankObject> = objects
+            .into_iter()
+            .filter_map(|object| {
+                let (family, range) = if is_part(&object.location) {
+                    (ObjectFamily::Part, name_steps(&object.location))
+                } else if is_scalars(&object.location) {
+                    (ObjectFamily::Scalars, name_seqs(&object.location))
+                } else {
+                    return None;
+                };
+                Some(RankObject {
+                    attempt: attempt_of(&dir, &object.location),
+                    family,
+                    range,
+                    bytes: object.size,
+                    location: object.location,
+                })
+            })
+            .collect();
+        found.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
+        Ok(found)
+    }
+
     /// Replaces `runs/<run_id>/run.json`, the run's manifest: its project, name and setup, as
     /// rank 0's sender gave it.
     pub async fn write_manifest(&self, run_id: &str, document: &serde_json::Value) -> Result<(), Error> {
-        let path = self.root.clone().join("runs").join(run_id).join("run.json");
-        let bytes = serde_json::to_vec_pretty(document)?;
-        self.store.put(&path, PutPayload::from(Bytes::from(bytes))).await?;
+        let path = self.manifest_path(run_id);
+        let bytes = Bytes::from(serde_json::to_vec_pretty(document)?);
+        self.store.put(&path, PutPayload::from(bytes.clone())).await?;
+        self.offer(|| CatalogEvent::Manifest {
+            run_id: run_id.to_string(),
+            document: bytes,
+        });
         Ok(())
+    }
+
+    fn manifest_path(&self, run_id: &str) -> Path {
+        self.root.clone().join("runs").join(run_id).join("run.json")
     }
 
     /// Replaces `runs/<run_id>/rank=<rank>/incidents.json`, what the server's detectors found.
     pub async fn write_incidents(&self, run_id: &str, rank: i32, document: &serde_json::Value) -> Result<(), Error> {
-        let path = self.rank_dir(run_id, rank).join("incidents.json");
-        let bytes = serde_json::to_vec_pretty(document)?;
-        self.store.put(&path, PutPayload::from(Bytes::from(bytes))).await?;
+        let path = self.rank_dir(run_id, rank).join(INCIDENTS_FILE);
+        let bytes = Bytes::from(serde_json::to_vec_pretty(document)?);
+        self.store.put(&path, PutPayload::from(bytes.clone())).await?;
+        self.offer(|| CatalogEvent::Report {
+            run_id: run_id.to_string(),
+            rank,
+            document: bytes,
+        });
         Ok(())
     }
 
@@ -634,10 +778,15 @@ impl Storage {
 
     /// Replaces the rank's `attempts.json` with `order`.
     pub async fn write_attempts(&self, run_id: &str, rank: i32, order: &AttemptOrder) -> Result<(), Error> {
-        let bytes = serde_json::to_vec_pretty(&order.to_json(run_id, rank))?;
+        let bytes = Bytes::from(serde_json::to_vec_pretty(&order.to_json(run_id, rank))?);
         self.store
-            .put(&self.attempts_path(run_id, rank), PutPayload::from(Bytes::from(bytes)))
+            .put(&self.attempts_path(run_id, rank), PutPayload::from(bytes.clone()))
             .await?;
+        self.offer(|| CatalogEvent::Attempts {
+            run_id: run_id.to_string(),
+            rank,
+            document: bytes,
+        });
         Ok(())
     }
 
@@ -738,10 +887,22 @@ impl Storage {
         max_step: i64,
     ) -> Result<Path, Error> {
         let bytes = parquet_bytes(batches)?;
+        let size = bytes.len() as u64;
         let path = self
             .attempt_dir(run_id, rank, attempt)
             .join(format!("part-{min_step:08}-{max_step:08}.parquet"));
         self.store.put(&path, PutPayload::from(Bytes::from(bytes))).await?;
+        self.offer(|| CatalogEvent::Part {
+            run_id: run_id.to_string(),
+            rank,
+            attempt,
+            key: path.to_string(),
+            first_step: min_step,
+            last_step: max_step,
+            rows: batches.iter().map(|batch| batch.num_rows() as u64).sum(),
+            bytes: size,
+            layout: batches.first().and_then(|batch| layout_of(&batch.schema())),
+        });
         Ok(path)
     }
 
@@ -771,6 +932,24 @@ impl Storage {
         let path = self
             .attempt_dir(run_id, rank, attempt)
             .join(format!("{SCALARS_PREFIX}{first_seq:08}-{last_seq:08}.parquet"));
+        let written = || {
+            Some((
+                batches.iter().map(|batch| batch.num_rows() as u64).sum::<u64>(),
+                bytes.len() as u64,
+            ))
+        };
+        let offer = |written: Option<(u64, u64)>| {
+            self.offer(|| CatalogEvent::Scalars {
+                run_id: run_id.to_string(),
+                rank,
+                attempt,
+                key: path.to_string(),
+                first_seq,
+                last_seq,
+                rows: written.map(|(rows, _)| rows),
+                bytes: written.map(|(_, bytes)| bytes),
+            })
+        };
         let create = PutOptions {
             mode: PutMode::Create,
             ..PutOptions::default()
@@ -780,7 +959,10 @@ impl Storage {
             .put_opts(&path, PutPayload::from(bytes.clone()), create)
             .await
         {
-            Ok(_) => return Ok(path),
+            Ok(_) => {
+                offer(written());
+                return Ok(path);
+            }
             Err(object_store::Error::AlreadyExists { .. }) => true,
             Err(object_store::Error::NotImplemented { .. }) => match self.store.head(&path).await {
                 Ok(_) => true,
@@ -790,11 +972,15 @@ impl Storage {
             Err(error) => return Err(error.into()),
         };
         if !met {
-            self.store.put(&path, PutPayload::from(bytes)).await?;
+            self.store.put(&path, PutPayload::from(bytes.clone())).await?;
+            offer(written());
             return Ok(path);
         }
         match self.seq_range(&path).await? {
-            Some(range) if range == (first_seq, last_seq) => Ok(path),
+            Some(range) if range == (first_seq, last_seq) => {
+                offer(None);
+                Ok(path)
+            }
             held => Err(format!(
                 "{path} already exists and holds {}, not the rows of seq {first_seq} to {last_seq}; the rows are kept and nothing is replaced",
                 held.map_or_else(|| "no seq".to_string(), |(first, last)| format!("seq {first} to {last}"))
