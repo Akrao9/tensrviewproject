@@ -64,6 +64,15 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
+/// The counter is the whole process's, and cargo runs a file's tests side by side: each test holds this while
+/// it measures, so one test's peak never holds another's rows (a CI runner showed four p500 pages "holding"
+/// 403 MB while the 100 MB row's test ran beside them).
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The factors the read API's comment states: a page holds at most `FACTOR` times what it reserves, and
 /// reserves at most `OVER` times what it holds.
 const FACTOR: f64 = 1.4;
@@ -189,6 +198,7 @@ fn runtime() -> tokio::runtime::Runtime {
 /// the page holds at most `FACTOR` times what it reserves, and reserves at most `OVER` times what it holds.
 #[test]
 fn a_page_reserves_its_wide_part_wherever_it_sits() {
+    let _alone = alone();
     let runtime = runtime();
     let (dir, store) = store();
     let storage = Storage::new(store.clone(), "".into());
@@ -225,6 +235,7 @@ fn a_page_reserves_its_wide_part_wherever_it_sits() {
 /// many large parts reserves by the columns it reads, not by the parts' sizes.
 #[test]
 fn a_narrow_page_of_large_parts_reserves_little() {
+    let _alone = alone();
     let runtime = runtime();
     let (dir, store) = store();
     let storage = Storage::new(store.clone(), "".into());
@@ -261,6 +272,7 @@ fn a_narrow_page_of_large_parts_reserves_little() {
 /// budget past half), the bytes the clients' reads hold included.
 #[test]
 fn four_p500_pages_at_once_stay_within_the_memory_bound() {
+    let _alone = alone();
     let runtime = runtime();
     let (dir, store) = store();
     let storage = Storage::new(store.clone(), "".into());
@@ -324,6 +336,7 @@ fn four_p500_pages_at_once_stay_within_the_memory_bound() {
 /// printed, and the page reserves by what it reads.
 #[test]
 fn a_page_over_a_thousand_parts_reads_their_footers() {
+    let _alone = alone();
     let runtime = runtime();
     let (dir, store) = store();
     let storage = Storage::new(store.clone(), "".into());
