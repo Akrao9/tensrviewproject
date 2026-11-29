@@ -34,7 +34,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -187,21 +186,6 @@ def records_differences(records: list[dict[str, Any]], folder: Path) -> list[str
     path = folder / "held.rank0.jsonl"
     path.write_text("".join(gen.line(r) for r in records), encoding="utf-8")
     return sdk_differences(path) + raw_differences(path)
-
-
-def signature(found: list[str]) -> str:
-    """What a disagreement is, for keeping the same one while shrinking: its route and the path of
-    the first field that differs, without the values."""
-    if not found:
-        return ""
-    first = found[0].split(" ", 2)[2] if found[0].startswith("rank ") else found[0]
-    route, rest = first.split(": ", 1)
-    if rest.startswith("refused by "):
-        return f"{route}:{rest.split(':', 1)[0]}"
-    # The pattern is taken out of the f-string: a backslash inside one is a syntax error before
-    # Python 3.12, and the package supports 3.10.
-    path = re.sub(r"\[[^\]]*\]", "", rest.split(":", 1)[0]).strip()
-    return f"{route}:{path}"
 
 
 # --- the generator itself ------------------------------------------------------------------------

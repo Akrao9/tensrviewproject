@@ -18,7 +18,6 @@ import pytest
 
 from tensorquill import evidence as ev
 
-ROOT = Path(__file__).parents[2]
 FOLDER = Path(__file__).parent / "fixtures" / "rules"
 DOCUMENT = json.loads((FOLDER / "cases.json").read_text())
 CASES = DOCUMENT["cases"]

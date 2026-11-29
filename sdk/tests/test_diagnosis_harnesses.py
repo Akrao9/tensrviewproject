@@ -13,7 +13,6 @@ captures; the ground truth and its negative variants are CONSTRUCTED from the do
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import pickle

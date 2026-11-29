@@ -9,7 +9,6 @@ and runs that seeded nothing.
 
 import contextlib
 import io
-import statistics
 import sys
 from pathlib import Path
 

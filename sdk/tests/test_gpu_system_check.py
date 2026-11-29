@@ -106,7 +106,7 @@ def nvml_case(temp=60, dt=0.2, note=None):
 def test_nvml_against_nvidia_smi_by_read_at():
     checks, failed = judged(gs.check_nvml, *nvml_case())
     # ECC [N/A]: left out. Power is judged over a window, not reading by reading (lane AS-3), and this
-    # case's three samples leave two in it: not proven, which test_lane_as3_system_check.py covers.
+    # case's three samples leave two in it: not proven, which test_gpu_system_check_tolerances.py covers.
     assert not failed and len(checks.items) == 1 + 3 * 3
     assert len(checks.not_proven) == 1 and "power" in checks.not_proven[0]
     hot = judged(gs.check_nvml, *nvml_case(temp=70))[1]
