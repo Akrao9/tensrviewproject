@@ -186,8 +186,8 @@ If the lock is still held then, the server serves the read API read-only when gi
 (no Flight port, no stream, no folder, nothing written to the store, its catalog off), and otherwise
 stops with one line saying another server holds the store. While it holds the lock on a filesystem
 read as local, the server looks at `ingest.lock` every 10 s, and when the file has been removed or
-replaced it stops ingesting, within about 12 s, without a last flush: the rows not stored stay with
-their senders and in the records files.
+replaced it exits with code 1 within about 12 s, the read API with it, without a last flush: the
+rows not stored stay with their senders and in the records files.
 
 Where the lock cannot hold, one ingest server a store is not enforced, and the server says so once
 at start: on an S3 or GCS store, on a store given with `--store` on a filesystem without locks, and,
@@ -261,11 +261,11 @@ rank, attempt or step cannot be stored, a line naming another rank than its file
 longer than 64 MiB are left out and counted (`lines_left_out`); a value its column cannot hold
 travels in `extra_json`. A last line with no newline waits until its newline is written. JSON is
 read as Python reads it (`NaN` and `Infinity`, integers of up to 4,300 digits, a key given twice
-keeping its first place and its last value), with two differences: a line nested more than 900
-levels deep is skipped and counted, where Python 3.12 and later send some such lines, and on Python
-3.10.0 to 3.10.6, which have no limit on an integer's digits, the sender sends a longer integer that
-is skipped here. One thread converted 156 to 295 MB of lines a second on seven recorded captures
-(release build, Apple M1 Pro under other load, Nov 28, 2026).
+keeping its first place and its last value), with these differences among others: a line nested more
+than 900 levels deep is skipped and counted, where Python 3.12 and later send some such lines, and
+on Python 3.10.0 to 3.10.6, which have no limit on an integer's digits, the sender sends a longer
+integer that is skipped here. One thread converted 156 to 295 MB of lines a second on seven recorded
+captures (release build, Apple M1 Pro under other load, Nov 28, 2026).
 
 **When ingest refuses.** A line whose rows ingest itself refuses for their content is left out and
 counted. Any other refusal (a busy or failing ingest, a store that does not answer) leaves nothing
@@ -273,7 +273,8 @@ out, however long it lasts: the rank waits, says so once on standard error, and 
 after 1 s, doubling to 30 s, so once ingest takes rows again the rank is caught up within one wait
 and the reading after it. While a rank waits, its beat file and its end are still read and handed
 on, so the run's status shows it alive or ended; before any of its rows is taken, this holds when
-the file's first line names their attempt, as it does for a file of one session.
+the file's first line names their attempt, as it does for a file of one session; a file replaced,
+cut or rewritten from its start meanwhile has its first line read again.
 
 **The first open.** Every rank's file is read from its start, the ranks side by side, converting on
 at most half the cores the process may use. Once the files stop changing the folder costs little:
@@ -292,8 +293,8 @@ disk. It listens on loopback only (127.0.0.0/8 or ::1) until reads have a token;
 machine, reach it over an SSH tunnel, whose command the server prints when it runs under SSH.
 `127.0.0.1:0` takes a free port. Requests must name an allowed host (`localhost`, `127.0.0.1`,
 `[::1]`, and each `--allow-host NAME`, such as the name a proxy or a tunnel sends) and carry no
-foreign `Origin`; every answer refuses to be framed, and none carries a CORS header. Every path is
-`GET`:
+foreign `Origin`; every answer refuses to be framed, and none carries a CORS header. Every path
+takes `GET` (and `HEAD`):
 
 - `/healthz`, answered even past the connection cap: `503 store_unavailable` when the store does not
   answer, when its `store.json` is gone (moved, deleted or wiped), or, saying so, when the store has
@@ -321,11 +322,13 @@ always one whole version; one rewritten in place while it is checked is `503 sto
 one rewritten in place while it is sent can end the connection short, or rarely join two versions.
 
 **Memory.** Every read but a summary (a listing, a run, its ranks, its incidents) reserves its
-estimate from a 64 MiB budget before it decodes: at most half from a shared lane and the rest from
-an overdraft lane, so a read wider than the budget always leaves the others half. The read API holds
-at most the budget, the overdraft, 2.5 MiB for each of the 4 reads it runs at once and 1.8 MiB for
-each of its 128 connections: 304 MiB with no overdraft. The process can stand above that, because
-the allocator keeps freed large blocks.
+estimate from a 64 MiB budget before it decodes: at most half of the budget from a shared part, and
+the rest from an overdraft beside it, so a read wider than the budget leaves the others the shared
+half. That half is all the others have: two 16 MiB pages being built at once take a half each and
+hold the whole shared part, so a one-row page asked at that moment can be `503 busy` for a few
+seconds. The read API holds at most the budget, the overdraft, 2.5 MiB for each of the 4 reads it
+runs at once and 1.8 MiB for each of its 128 connections: 304 MiB with no overdraft. The process can
+stand above that, because the allocator keeps freed large blocks.
 
 **Errors.** Anything the store holds that cannot be read is `503 store_unavailable`, never 500. A
 listing leaves out a run it cannot read, and is `503 store_unavailable` when the store holds runs
@@ -336,15 +339,16 @@ before or none.
 health, any other request `503 busy`) and closed. A request that cannot have a read permit or its
 share of the budget waits 2 s, and up to 8 s while other reads give shares back, and is then
 `503 busy` with a `Retry-After`: the time the read it waits on needs at its client's pace, or, when
-the shared lane is what is full, the seconds waited. No client is cut for another's sake. A client
-that takes nothing of an answer for 30 s is closed with a reset, and keeps its share until then, so
-clients that take a page's head and then nothing keep the reads that need their shares `503 busy`
-for up to 30 s, while a small read can still be answered. A client that read steadily with the
-default receive buffer at 4 KiB/s or more kept its 16 MiB page for the 150 s measured (release
-build, macOS, Nov 29, 2026). A connection must send a request's head within 10 s of starting it, and
-one idle for 5 s between requests is closed. A report's or a status's first read, which checks it,
-holds a read permit, so while large ones are checked other reads can be refused. Work for a request
-whose client has gone is not cancelled.
+the shared part is what is full, the seconds waited. No client is cut for another's sake. A client
+that takes nothing of an answer is closed with a reset 30 s after its kernel last took bytes of it
+(on loopback with default buffers the kernel takes the first 1.2 to 2.6 MB at once, so 30 s after
+the answer begins), and keeps its share until then, so clients that take a page's head and then
+nothing keep the reads that need their shares `503 busy` for up to 30 s, while a small read can
+still be answered. A client that read steadily with the default receive buffer at 4 KiB/s or more
+kept its 16 MiB page for the 150 s measured (release build, macOS, Nov 29, 2026). A connection must
+send a request's head within 10 s of starting it, and one idle for 5 s between requests is closed. A
+report's or a status's first read, which checks it, holds a read permit, so while large ones are
+checked other reads can be refused. Work for a request whose client has gone is not cancelled.
 
 ## The catalog
 
@@ -366,4 +370,4 @@ catalog off (one file, one server), and so do a viewer and a read-only server.
 
 ## License
 
-Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.
+Licensed under either of Apache License, Version 2.0 or the MIT license, at your option. 
