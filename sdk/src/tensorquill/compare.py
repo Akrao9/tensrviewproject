@@ -89,6 +89,7 @@ from typing import Any, Mapping
 from . import manifest as _manifest
 from . import runs as _runs
 from .identity import MalformedRecordError
+from .sink import is_records_path, read_records
 
 COMPARE_VIEW = "compare"
 COMPARE_VIEW_VERSION = 1
@@ -621,7 +622,7 @@ def open_run(wanted: str | Path, source: str | Path | None = None, project: str 
             if lookup_error is not None:
                 raise _held_among_several(source, wanted, lookup_error)
             raise _runs.RunLookupError(f"{path} does not exist")
-        if path.is_file() and path.suffix != ".jsonl":
+        if path.is_file() and not is_records_path(path):
             return _open_evidence_file(path, rank)
         found = _runs.discover_runs(path)
         if len(found) != 1:
@@ -1281,7 +1282,7 @@ def _whole_lines(source: Path, rank: int) -> list[dict[str, Any]]:
     AO-6, BUG-22)."""
     from .identity import check, in_file
 
-    data = source.read_bytes()
+    data, _ = read_records(source)  # a `.jsonl.gz` file's complete members, a cut one as a torn line
     end = data.rfind(b"\n") + 1  # a last line with no newline is still being written
     found: list[dict[str, Any]] = []
     for number, line in enumerate(data[:end].splitlines(), 1):

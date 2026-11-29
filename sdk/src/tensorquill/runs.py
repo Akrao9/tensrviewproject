@@ -146,7 +146,20 @@ from typing import Any, Iterable, Mapping
 
 from . import manifest as _manifest
 from .identity import is_scalar_record
-from .sink import read_end_marker, records_file_parts, writers_of
+from .sink import (
+    GZIP_SUFFIX,
+    RECORDS_SUFFIX,
+    beside_records,
+    is_gzip_records,
+    is_records_path,
+    other_form,
+    read_end_marker,
+    read_members,
+    records_file_parts,
+    records_lines,
+    records_stem,
+    writers_of,
+)
 
 DEFAULT_SOURCE = "tensorquill-out"  # where `tensorquill.init` writes without a sink
 VERBS = ("runs", "compare")
@@ -166,10 +179,16 @@ class AmbiguousRunName(RunLookupError):
 
 
 def _first_record(path: Path) -> dict[str, Any] | None:
-    """The first line of a `.jsonl` file, when it is whole and within the first megabyte."""
+    """The first line of a `.jsonl` file, when it is whole and within the first megabyte (of a
+    `.jsonl.gz` file, the first line of its first complete member, `sink.read_members`)."""
     try:
         with path.open("rb") as file:
-            line = file.readline(_HEAD_BYTES)
+            if is_gzip_records(path):
+                got = read_members(file, 0, os.fstat(file.fileno()).st_size, most_lines=1)
+                end = got.data.find(b"\n")
+                line = got.data[: end + 1] if 0 <= end < _HEAD_BYTES else b""
+            else:
+                line = file.readline(_HEAD_BYTES)
     except OSError:
         return None
     if not line.endswith(b"\n"):
@@ -188,9 +207,58 @@ def _tail(path: Path) -> tuple[list[bytes], bool]:
     return lines, whole
 
 
+def _member_starts(file: Any, size: int) -> list[tuple[int, int]] | None:
+    """Each member of a gzip records file as `(start, length of its text)`, walked by the sink's fixed
+    headers alone (`sink.gzip_member`: the member's length in its header, the text's in its trailer),
+    with no member decompressed: two reads of a few bytes a member. None when a member there is not
+    one the sink wrote, or the headers do not lead from one member to the next (a cut member): the
+    file is then read whole. A last member the file ends inside is left out."""
+    starts: list[tuple[int, int]] = []
+    at = 0
+    while at < size:
+        file.seek(at)
+        header = file.read(20)
+        if len(header) < 20 or header[:4] != b"\x1f\x8b\x08\x04" or header[10:16] != b"\x08\x00TQ\x04\x00":
+            return None
+        length = int.from_bytes(header[16:20], "little")
+        if length < 30:
+            return None
+        if at + length > size:
+            return starts
+        file.seek(at + length - 4)
+        starts.append((at, int.from_bytes(file.read(4), "little")))
+        at += length
+    return starts
+
+
+def _gzip_tail_from(path: Path) -> tuple[list[bytes], bool, int]:
+    """`_tail_from` of a `.jsonl.gz` file: the lines of its last members whose text makes at least the
+    last megabyte, read whole (`sink.read_members`), and the byte where the first of them starts (a
+    member's start: every line before it is in the members the tail leaves out). A file whose members
+    cannot be walked by their headers (`_member_starts`) is read whole."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as file:
+            starts = _member_starts(file, size)
+            at = 0
+            if starts:
+                text = 0
+                for start, length in reversed(starts):
+                    at = start
+                    text += length
+                    if text >= _TAIL_BYTES:
+                        break
+            got = read_members(file, at, size, final=True)
+    except OSError:
+        return [], False, 0
+    return got.data.splitlines(keepends=False), at == 0, at
+
+
 def _tail_from(path: Path) -> tuple[list[bytes], bool, int]:
     """`_tail`, and the byte where its first line starts: every line that starts before it is
     in the part of the file the last megabyte leaves out."""
+    if is_gzip_records(path):
+        return _gzip_tail_from(path)
     try:
         size = path.stat().st_size
         with path.open("rb") as file:
@@ -339,10 +407,28 @@ def _attempts_in_file(path: Path, before: int) -> dict[int, list[tuple[str, Any]
     return _scan_file(path, before)[0]
 
 
+def _scan_gzip(file: Any, start: int, before: int, found: dict[int, dict[Any, None]]) -> int:
+    """`_scan_lines` for a `.jsonl.gz` file: the members from `start` (a member's start) to `before`
+    read a block of text at a time (`sink.read_members`, a cut member as one line no record is read
+    from), and the byte after the last member read."""
+    decoded: dict[Any, Any] = {}
+    skips: dict[bytes, Any] = {}
+    at = start
+    while at < before:
+        got = read_members(file, at, before, most_bytes=_SCAN_BLOCK, final=True)
+        if got.end <= at:
+            break
+        if got.data:
+            _scan_block(got.data, found, decoded, skips)
+        at = got.end
+    return at
+
+
 def _scan_file(path: Path, before: int) -> tuple[dict[int, list[tuple[str, Any]]], bool]:
     """`_attempts_in_file`, and whether every line that starts before `before` was read: False
     when the file could not be read, or was cut or replaced while it was, so the ranks found are
-    not all of the part's (lane AA5: the count of ranks is settled only by a whole scan)."""
+    not all of the part's (lane AA5: the count of ranks is settled only by a whole scan). For a
+    `.jsonl.gz` file the bytes are the file's own (compressed) and `before` is a member's start."""
     found: dict[int, dict[Any, None]] = {}
     end = -1
     try:
@@ -358,7 +444,7 @@ def _scan_file(path: Path, before: int) -> tuple[dict[int, list[tuple[str, Any]]
                 if file.read(held[1] - max(0, held[1] - _CHECK_BYTES)) == held[2]:
                     start = held[1]
                     found = {rank: dict(keys) for rank, keys in held[4].items()}
-            end = _scan_lines(file, start, before, found)
+            end = (_scan_gzip if is_gzip_records(path) else _scan_lines)(file, start, before, found)
             file.seek(max(0, end - _CHECK_BYTES))
             check = file.read(end - max(0, end - _CHECK_BYTES))
         _SCANNED.pop(name, None)
@@ -478,20 +564,20 @@ def _file_lines(path: Path) -> Iterable[tuple[bytes, dict[str, Any]]]:
     """Each record of a `.jsonl` file with its line, as `compare` reads the file (`_read_local`):
     every line that is a JSON object. A line that is not one (torn by a killed process) is left
     out, and then so is a last line with no newline, as the watcher reads the file; otherwise
-    that last line is read when it is whole. Read a line at a time: no file is held whole."""
+    that last line is read when it is whole. Read a line at a time: no file is held whole. A
+    `.jsonl.gz` file is read a member at a time (`sink.records_lines`), a cut member as a torn line."""
     torn = False
     held: bytes | None = None
     try:
-        with path.open("rb") as file:
-            for line in file:
-                if not line.endswith(b"\n"):
-                    held = line  # the last line, with no newline
-                    break
-                record = _record_of(line)
-                if record is None:
-                    torn = torn or bool(line.strip())
-                    continue
-                yield line, record
+        for line in records_lines(path):
+            if not line.endswith(b"\n"):
+                held = line  # the last line, with no newline
+                break
+            record = _record_of(line)
+            if record is None:
+                torn = torn or bool(line.strip())
+                continue
+            yield line, record
     except OSError:
         return
     if held is not None and not torn and (record := _record_of(held)) is not None:
@@ -628,9 +714,19 @@ def _local_runs(folder: Path, files: Iterable[Path] | None = None) -> list[dict[
     # A file given alone brings its rank's other writers' files with it (`sink.writers_of`), so a
     # rank of two writers is never read as the one file given.
     given = None if files is None else list(dict.fromkeys(p for path in files for p in writers_of(path)))
-    for path in sorted(folder.glob("*.jsonl")) if given is None else given:
+    listed = sorted([*folder.glob(f"*{RECORDS_SUFFIX}"), *folder.glob(f"*{GZIP_SUFFIX}")]) if given is None else given
+    for path in listed:
         if not path.is_file():
             continue
+        twin = other_form(path) if is_gzip_records(path) else None
+        if twin is not None and twin.is_file():
+            # The same file in both forms (`x.rank0.jsonl` and `x.rank0.jsonl.gz`): the plain one is read,
+            # this one is listed beside it and never merged with it (`sink.resolve_records_path`).
+            parts = records_file_parts(path)
+            if parts is not None:
+                run_id = _manifest.run_id_of_file(path) or parts[0]
+                entry(run_id).setdefault("other_forms", {}).setdefault(parts[1], []).append(path)
+                continue
         parts = records_file_parts(path)
         if parts is not None and parts[2] is not None:
             # `<run_id>.rank<N>.<pid>.jsonl`: a second process that wrote rank N of the run at once
@@ -641,7 +737,7 @@ def _local_runs(folder: Path, files: Iterable[Path] | None = None) -> list[dict[
         run_id = _manifest.run_id_of_file(path)
         if run_id is None:  # a file with a name of its own: its records say whose it is
             first = _first_record(path)
-            run_id = str(first["run_id"]) if first and first.get("run_id") else path.name[: -len(".jsonl")]
+            run_id = str(first["run_id"]) if first and first.get("run_id") else records_stem(path)
         found = entry(run_id)
         rank = _rank_of_file(path, first)
         if found["files"].setdefault(rank, path) != path:  # another file of this rank: kept, never left out
@@ -693,8 +789,8 @@ def discover_runs(source: str | Path) -> list[dict[str, Any]]:
     if not source.exists():
         raise FileNotFoundError(f"{source} does not exist: nothing to list")
     if source.is_file():
-        if source.suffix != ".jsonl":
-            raise ValueError(f"{source} is not a folder of runs or a .jsonl capture")
+        if not is_records_path(source):
+            raise ValueError(f"{source} is not a folder of runs or a .jsonl capture (or a .jsonl.gz one)")
         return _local_runs(source.parent, [source])
     if (source / "runs").is_dir() and not _is_run_folder(source):
         return _once(_local_runs(source), _store_runs(source / "runs"))
@@ -1044,6 +1140,23 @@ def _named_rank(path: Path) -> int | None:
 
 
 def _local_row(run: Mapping[str, Any], known: Mapping[str, Any] | None) -> dict[str, Any]:
+    """`_local_row_of`, and `other_form` when a rank's file is in the folder in both forms: the plain
+    one is the one read, and the gzip one is named, never merged into it."""
+    row = _local_row_of(run, known)
+    twins = run.get("other_forms") or {}
+    if twins:
+        names = {str(rank): [path.name for path in paths] for rank, paths in sorted(twins.items())}
+        first = next(iter(names.values()))[0]
+        row["other_form"] = {
+            "files": names,
+            "detail": (f"{first} holds a rank's records in the gzip form beside the same file in the plain form "
+                       f"({first[: -len('.gz')]}); the plain one is read and {first} is not, while both are there. "
+                       "Move one of them away"),
+        }
+    return row
+
+
+def _local_row_of(run: Mapping[str, Any], known: Mapping[str, Any] | None) -> dict[str, Any]:
     files: Mapping[int, Path] = run.get("files") or {}
     row: dict[str, Any] = {"ranks": sorted(files)}
     if run.get("other_writers"):
@@ -1332,7 +1445,7 @@ def _evidence_path(records: Path) -> Path | None:
     there (lane V4, E7: the compact file alone was listed as `missing`)."""
     found: list[tuple[float, int, Path]] = []
     for order, ending in enumerate(EVIDENCE_ENDINGS):
-        path = records.with_suffix(ending)
+        path = beside_records(records, ending) if is_records_path(records) else records.with_suffix(ending)
         try:
             found.append((path.stat().st_mtime, -order, path))
         except OSError:

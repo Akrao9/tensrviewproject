@@ -57,8 +57,9 @@ METADATA_KEY = "run_manifest"  # the key in a Flight batch's app_metadata
 MANIFEST_SEND_BYTES = 60_000
 # A rank's records file, `<run_id>.rank<N>.jsonl`, or a second writer's of the same rank,
 # `<run_id>.rank<N>.<pid>.jsonl` (`sink.JsonlSink`, lane AQ-2): read from the right, ASCII digits
-# only, as `sink.records_file_parts` reads it (lane AR-6). The run ID may hold dots.
-_RANK_FILE = re.compile(r"^(?P<run_id>.+)\.rank[0-9]+(?:\.[0-9]+)?\.jsonl$")
+# only, as `sink.records_file_parts` reads it (lane AR-6). The run ID may hold dots. Either form: the
+# gzip one ends in `.jsonl.gz` (lane GZ).
+_RANK_FILE = re.compile(r"^(?P<run_id>.+)\.rank[0-9]+(?:\.[0-9]+)?\.jsonl(?:\.gz)?$")
 
 
 # The frame that called `tensorquill.init`, on this thread, while that call runs (`at_the_caller`), or
@@ -752,7 +753,8 @@ def rank_settings_path(records_file: str | Path, run_id: str, rank: int) -> Path
     folder for a file of another name."""
     records_file = Path(records_file)
     found = _RANK_FILE.fullmatch(records_file.name)
-    stem = records_file.name[: -len(".jsonl")]
+    name = records_file.name
+    stem = name[: -len(".jsonl.gz")] if name.endswith(".jsonl.gz") else name[: -len(".jsonl")]
     if found is not None and found.group("run_id") == run_id:
         rest = stem[len(run_id):]  # `.rank<N>` or `.rank<N>.<pid>`
         if rest.split(".")[1] == f"rank{rank}":

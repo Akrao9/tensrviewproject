@@ -51,7 +51,7 @@ from . import compare as _compare
 from . import manifest as _manifest
 from . import runs as _runs
 from .identity import MalformedRecordError, check as check_identity, in_file, is_scalar_record
-from .sink import read_end_marker, writers_block
+from .sink import GZIP_SUFFIX, RECORDS_SUFFIX, is_records_path, read_end_marker, read_records, writers_block
 from .evidence import (
     with_run_end,
     with_writers,
@@ -194,7 +194,7 @@ def _complete_lines(path: Path) -> tuple[list[dict[str, Any]], int]:
     """The records in a capture that a job may still be writing, and how many lines were left
     out: the last one while it has no newline yet, and any that is not a JSON object."""
     try:
-        data = path.read_bytes()
+        data, _ = read_records(path)  # a `.jsonl.gz` capture's complete members, a cut one as a torn line
     except OSError as error:
         raise ToolError(f"{path} cannot be read ({error}).") from None
     records: list[dict[str, Any]] = []
@@ -256,7 +256,7 @@ class Source:
         if path.is_dir():
             own = rank_number(path.resolve().name)
             return ("store", path.resolve().parent, own) if own is not None else ("store", path, None)
-        return ("capture" if path.suffix == ".jsonl" else "evidence"), path, None
+        return ("capture" if is_records_path(path) else "evidence"), path, None
 
     def runs_folder(self) -> Path:
         """Where `list_runs` and `compare_runs` look: the folder given at start (`--runs`), or
@@ -287,7 +287,7 @@ class Source:
             except ValueError:
                 raise ToolError(
                     f"{path} is not a JSON document. An evidence file is one JSON object; a capture of step"
-                    " records must be named *.jsonl."
+                    " records must be named *.jsonl (or *.jsonl.gz)."
                 ) from None
             if not isinstance(found, dict) or not (
                 found.get("view") == ALL_RANKS_VIEW or isinstance(found.get("incidents"), list)
@@ -358,7 +358,7 @@ class Source:
         evidence = {**evidence, "run": _manifest.run_block(run_id, _manifest.find_manifest(path, run_id))}
         # Read at every call, not kept: the marker is written after the last record, so the file's
         # stamp does not move when it appears.
-        if path.suffix != ".jsonl":
+        if not is_records_path(path):
             return evidence
         # Another process's file of the same run ID and rank beside it (`sink.writers_block`), read at
         # every call as the marker is: this file is then one of the rank's writers, not its whole.
@@ -464,9 +464,11 @@ class Source:
             return self.records_path
         for ending in (".evidence.compact.json", ".evidence.json"):
             if path.name.endswith(ending):
-                capture = path.with_name(path.name[: -len(ending)] + ".jsonl")
-                if capture.is_file():
-                    return capture
+                # The plain form first, as every reader of a folder takes it first (`sink.records_stem`).
+                for suffix in (RECORDS_SUFFIX, GZIP_SUFFIX):
+                    capture = path.with_name(path.name[: -len(ending)] + suffix)
+                    if capture.is_file():
+                        return capture
                 break
         folder = document.get("run_folder")
         if document.get("view") == ALL_RANKS_VIEW and isinstance(folder, str) and Path(folder).is_dir():
@@ -1776,7 +1778,7 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
                     # and the file's older samples answered). This rank is read from its own
                     # records, and judged on them where they are a capture.
                     held_in = Path(origin["records"])
-                    if held_in.is_file() and held_in.suffix == ".jsonl":
+                    if held_in.is_file() and is_records_path(held_in):
                         evidence = source.capture_evidence(held_in, origin["rank"])
                     judged = _judged_rank(document)
                     other_note = (

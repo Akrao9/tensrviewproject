@@ -20,6 +20,7 @@ import math
 import numbers
 import os
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -64,11 +65,14 @@ from .flight import _without_traceback
 from .probe import ProbeState, find_head, install_head_hook, install_probe_hooks, probe_callable, run_probe
 from .beatfile import BeatFile
 from .sink import (
+    COMPRESS_ENV,
+    COMPRESS_FORMS,
     JsonlSink,
     Sink,
     clear_end_marker,
     records_file_name,
     records_file_of,
+    resolve_records_path,
     take_turn,
     write_end_marker,
     write_stop_notice,
@@ -563,6 +567,27 @@ def _auto_refusal(name: str, why: str, auto: Any) -> str:
 
 
 _log = logging.getLogger("tensorquill")
+
+# The free-space reserve (lane GZ; the coordinator's details of Nov 29, 2026, for the owner's proposal 1
+# of the ledger's section 44): capture stops itself, as when its sink fails, once the filesystem that
+# holds the records file has less than `init(min_free_bytes=...)` free, so the file it writes does not
+# take the room the job's own checkpoints need. It is looked at on the writer thread only: once as the
+# writer starts, and before a write at most once every `RESERVE_CHECK_SECONDS`. Nothing is ever deleted.
+# 1 GiB is small enough not to stop capture on a healthy disk; it is not a promise that a checkpoint
+# fits, which only the job's own numbers can say.
+DEFAULT_MIN_FREE_BYTES = 1 << 30
+RESERVE_CHECK_SECONDS = 10.0
+
+
+def _free_bytes(folder: Path) -> int:
+    """The bytes free to this user on `folder`'s filesystem (`shutil.disk_usage`: `statvfs`'s
+    `f_bavail * f_frsize` on POSIX). Tests replace it. Measured on Nov 29, 2026 (M1 Pro, macOS, local
+    APFS disk, load 9 to 30): see the lane's report; a network filesystem was not measured."""
+    return shutil.disk_usage(folder).free
+
+
+class DiskReserveError(RuntimeError):
+    """The records folder's filesystem had less free space than the reserve (`init(min_free_bytes=)`)."""
 
 
 def _sharded(model: nn.Module) -> str | None:
@@ -1735,6 +1760,7 @@ class Session:
         ends_step: Any = None,
         mirror_scalars: bool = False,
         pinned_flush: bool = False,
+        min_free_bytes: int | None = None,
         _plan: _Plan | None = None,
         _beat_seconds: float | None = None,
     ) -> None:
@@ -2108,6 +2134,14 @@ class Session:
         # stream sends (`WAVE_AS_CONTRACT.md` sections 5.1 and 9).
         self._stop_reason: str | None = None
         self._stop_step: int | None = None
+        # The free-space reserve (`_reserve_short`): the bytes to keep free (None or 0: not looked at),
+        # the folder looked at (the records file's; None for a sink with no records file), and when it
+        # was last looked at, on the writer thread only.
+        self._min_free_bytes = _min_free_bytes(min_free_bytes)
+        reserve_file = records_file_of(sink) if self._min_free_bytes else None
+        self._reserve_folder: Path | None = reserve_file.parent if reserve_file is not None else None
+        self._reserve_looked: float | None = None
+        self._reserve_unread_said = False
         # The beat file's thread (`beatfile.py`, section 5.2): every `_beat_seconds` (`init`'s
         # `heartbeat_seconds`) for a session whose sink has a records file; None with no file, with
         # `heartbeat_seconds=None`, and for a `Session` made without `init`, which passes none.
@@ -4868,7 +4902,7 @@ class Session:
 
         A streamed session's heartbeat is told (contract 3): every later beat carries
         `capture_stopped` with `reason`, a short word (`sink_error`, `writer_behind`, `close_timeout`,
-        `flush_error`), and the next beat goes at once."""
+        `flush_error`, `disk_reserve`), and the next beat goes at once."""
         if self._stopped:
             return
         if cause is self._error and self._error_said is not None and what is None:
@@ -5211,12 +5245,55 @@ class Session:
 
     # ---- writer thread ------------------------------------------------------------
 
+    def _reserve_short(self) -> bool:
+        """On the writer thread: whether the records folder's filesystem has less free space than the
+        reserve (`init(min_free_bytes=...)`), looked at now if it is due (the first call, then at most
+        once every `RESERVE_CHECK_SECONDS`). Under it, the stop is set as a sink's failure is: `_error`
+        (a `DiskReserveError`) with its words and the reason `disk_reserve`, which the training thread
+        turns into the stop, its one warning, at its next step (`_commit`), or `close()` does. A look that
+        fails (the call raises, or gives no number of bytes) is no stop: the reserve is not judged then,
+        said once on the `tensorquill` logger at INFO, never as a warning. Never raises."""
+        if self._reserve_folder is None or self._error is not None:
+            return False
+        now = time.monotonic()
+        if self._reserve_looked is not None and now - self._reserve_looked < RESERVE_CHECK_SECONDS:
+            return False
+        self._reserve_looked = now
+        try:
+            free = _free_bytes(self._reserve_folder)
+            if not isinstance(free, int) or isinstance(free, bool) or free < 0:
+                raise ValueError(f"the free space read was {free!r}, not a number of bytes")
+        except Exception as error:  # noqa: BLE001  the reserve is not judged, and nothing stops
+            if not self._reserve_unread_said:
+                self._reserve_unread_said = True
+                try:
+                    _log.info("tensorquill: the free space of %s could not be read (%s), so the min_free_bytes "
+                              "reserve is not judged for now; capture goes on.", self._reserve_folder, _short(error))
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+        if free >= self._min_free_bytes:
+            return False
+        self._error = DiskReserveError(
+            f"the filesystem of {self._reserve_folder} had {free:,} bytes free, under the reserve of "
+            f"{self._min_free_bytes:,} (min_free_bytes=)")
+        self._error_said = (
+            f"the filesystem of the records folder {self._reserve_folder} had {free:,} bytes free, under the "
+            f"min_free_bytes= reserve of {self._min_free_bytes:,}, so capture stopped to leave that room to the job's "
+            "own files (nothing was deleted)", "disk_reserve")
+        return True
+
     def _drain(self) -> None:
         """The writer thread. It never raises and never stops training: a sink that raises is kept
         as `_error`, which the training thread turns into a stop at its next step (`_commit`); the
         blocks after it are passed over. Once capture has stopped it writes what was queued before
-        the stop and ends when the queue is empty, or at the `None` that `_stop` or `close` put."""
+        the stop and ends when the queue is empty, or at the `None` that `_stop` or `close` put.
+
+        The free-space reserve is looked at here (`_reserve_short`): once as the writer starts, and before
+        a write at most once every `RESERVE_CHECK_SECONDS`. Under it, the writer stops as after a sink
+        that raised: the block is not written, and the training thread stops capture at its next step."""
         try:
+            self._reserve_short()
             while True:
                 item = self._queue.get()
                 if item is None:
@@ -5236,7 +5313,7 @@ class Session:
                     if item.source is not None:
                         item.source.transfer.drop()
                 for block in blocks:
-                    if self._error is not None:
+                    if self._error is not None or self._reserve_short():
                         break
                     if self._system is not None:
                         # NVML is asked for here, on the writer thread, and read on a thread of its own;
@@ -6057,6 +6134,35 @@ def _close_open_sessions() -> None:
             pass
 
 
+def _compress_form(compress: Any, sink: Any) -> str | None:
+    """`init(compress=...)` checked: None or `"gzip"`, `TENSORQUILL_COMPRESS` when not given (its empty
+    value is not given). Raises ValueError for another value, and for one given with `sink=`."""
+    if compress is None:
+        compress = os.environ.get(COMPRESS_ENV) or None
+        if compress is not None and sink is not None:
+            return None  # the environment's setting is for init's own file; a sink of the caller's decides
+    if compress is None:
+        return None
+    if not isinstance(compress, str) or compress not in COMPRESS_FORMS:
+        raise ValueError(f"compress must be None or one of {list(COMPRESS_FORMS)}, got {compress!r}")
+    if sink is not None:
+        raise ValueError("compress= is for init's own records file; with sink=, the sink's file decides "
+                         "(tensorquill.JsonlSink writes the gzip form for a path ending in .jsonl.gz)")
+    return compress
+
+
+def _min_free_bytes(value: Any) -> int | None:
+    """`init(min_free_bytes=...)` checked: None or 0 (never looked at, given as None) or a whole number of
+    bytes. Raises TypeError for a bool, a float or another type, ValueError for a negative number."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise TypeError(f"min_free_bytes must be None or a whole number of bytes, not {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"min_free_bytes must be None, 0 or more, got {value}")
+    return int(value) or None
+
+
 @torch.compiler.disable
 @_manifest.at_the_caller  # every warning `init` gives names the line that called it (lane AR-7)
 def init(
@@ -6095,6 +6201,8 @@ def init(
     ends_step: Any = None,
     mirror_scalars: bool = True,
     pinned_flush: bool = False,
+    compress: str | None = None,
+    min_free_bytes: int | None = DEFAULT_MIN_FREE_BYTES,
 ) -> Session:
     """Start capturing `model`. Call after `model.to(device)` and before `torch.compile`.
 
@@ -6325,9 +6433,24 @@ def init(
             Two pinned buffers of one block each (about 0.3 MB for a 7B dense model at `every=50`, 1 MB
             for Mixtral 8x7B), and more while the writer is more than two blocks behind. Still read with
             a blocking copy: a logged tensor on a device other than the session's, and the probe.
+        compress: `"gzip"` writes the default records file as `<run_id>.rank<N>.jsonl.gz`: gzip members
+            joined end to end, one for each block the writer thread writes, each holding the same JSON lines
+            as the plain file (an ordinary `.gz`: `zcat` and `gzip.open` read it). Compressed on the writer
+            thread, never on the training thread. Defaults to `TENSORQUILL_COMPRESS`, and to None (the plain
+            `.jsonl`) when neither is set. A rank whose file is already in the folder keeps that file's form,
+            said once. Not taken with `sink=`, whose own file decides (`JsonlSink` writes the gzip form for a
+            path ending in `.jsonl.gz`). Every reader here and `tensorquill-server --records` read both forms.
+        min_free_bytes: the free space, in bytes, to leave on the filesystem that holds the records file
+            (default 1 GiB). Looked at on the writer thread, once as it starts and then at most every 10 s;
+            under it, capture stops for the rest of the session as when its sink fails (one warning,
+            training goes on, the stop notice and the beat file say `disk_reserve`), and nothing is deleted.
+            A look that fails is said once at INFO and stops nothing. None or 0: never looked at. It is not a
+            promise that a checkpoint fits; for that, give the room the job's own files need.
     """
     if not isinstance(pinned_flush, bool):
         raise ValueError(f"pinned_flush must be True or False, not {pinned_flush!r}")
+    compress = _compress_form(compress, sink)
+    min_free_bytes = _min_free_bytes(min_free_bytes)
     if capture is not None:
         mode = capture
     elif isinstance(routers, str) and routers == "auto":
@@ -6373,7 +6496,11 @@ def init(
         if fitted != run.run_id:
             run = _replace(run, run_id=fitted)
         if sink is None:
-            sink = _open_default_sink(Path("tensorquill-out") / records_file_name(run.run_id, run.rank), undo)
+            path, said = resolve_records_path(Path("tensorquill-out") / records_file_name(run.run_id, run.rank),
+                                              compress)
+            if said:
+                _manifest._say(said, stacklevel=4)
+            sink = _open_default_sink(path, undo)
         # A second writer of the rank (its file was held: `<run_id>.rank<N>.<pid>.jsonl`) is not a start
         # of the run: at rank 0 it writes no run manifest (item 8, lane AR-7), and its settings go
         # beside its own file, as a second writer's of any rank.
@@ -6434,6 +6561,7 @@ def init(
             ends_step=ends_step,
             mirror_scalars=mirror_scalars,
             pinned_flush=pinned_flush,
+            min_free_bytes=min_free_bytes,
             _plan=plan,
             _beat_seconds=heartbeat_seconds,
         )
