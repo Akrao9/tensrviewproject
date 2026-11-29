@@ -554,10 +554,10 @@ async fn store_parts(store: &Store) {
         .unwrap();
 }
 
-/// Item 4: a report whose cost is more than the whole budget is not read: an error that names its size,
-/// with nothing built.
+/// Item 4, as round seven has it: a report larger than the whole budget is served, written as it is read
+/// (round six refused it with its size; round seven's item 4 reverses that: the store did not fail).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_report_larger_than_the_budget_is_refused_with_its_size() {
+async fn a_report_larger_than_the_budget_is_served_as_it_is_read() {
     let store = store();
     store_parts(&store).await;
     big_report(&store, 6_000_000);
@@ -571,15 +571,9 @@ async fn a_report_larger_than_the_budget_is_refused_with_its_size() {
     let (status, body) = get(address, "/v1/runs/an-run/ranks/0/report", Duration::from_secs(30))
         .await
         .unwrap();
-    let body: Value =
-        serde_json::from_str(&body).unwrap_or_else(|_| panic!("{status}: a body of {} bytes", body.len()));
-    assert_eq!(
-        (status, body["error"]["code"].as_str()),
-        (503, Some("store_unavailable")),
-        "{body}"
-    );
-    let message = body["error"]["message"].as_str().unwrap();
-    assert!(message.contains("bytes"), "{message}");
+    assert_eq!(status, 200, "{}", &body[..body.len().min(300)]);
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert!(report["incidents"].as_array().unwrap().len() > 1000);
 }
 
 /// Item 4: reports read one after another do not leave the process holding a copy of each: after eight

@@ -976,6 +976,24 @@ async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500(
         "runs/shape/watchdog.json",
         r#"{"written_at_ms": 8, "summary": "active", "ranks": [{"rank": 0}]}"#,
     );
+    // Round seven, finding 8: integers written as floats read as none on both paths, and a run whose status the
+    // store refuses is left out of the listing on both.
+    write(
+        "runs/floaty/watchdog.json",
+        r#"{"written_at_ms": 1E5, "summary": "active", "ranks": [{"rank": 0, "last_step": 9.0}]}"#,
+    );
+    write(
+        "runs/denied/watchdog.json",
+        r#"{"written_at_ms": 9, "summary": "active", "ranks": []}"#,
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            store_dir.join("runs/denied/watchdog.json"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+    }
     write("runs/shape/rank=0/incidents.json", "[]");
     // A part and a run folder that are links to run-a's.
     let source = std::fs::read_dir(store_dir.join("runs/run-a/rank=0/attempt=1"))
@@ -1009,7 +1027,7 @@ async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500(
             .await;
     let plain = listen(Api::new(config(), local.clone(), "".into())).await;
     let mut paths = vec!["/v1/runs".to_string()];
-    for run in ["broken", "linkpart", "linked", "skipped", "shape"] {
+    for run in ["broken", "linkpart", "linked", "skipped", "shape", "floaty"] {
         for rest in [
             "",
             "/status",
@@ -1037,6 +1055,48 @@ async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500(
     ] {
         assert_eq!(raw_status_body(plain, path).await.0, 503, "{path}");
     }
+    catalog.stop().await;
+}
+
+/// Round seven, finding 8: a store that refuses every run's status lists no run on either path, as the
+/// catalog leaves out each run its build could not read (`{"runs":[]}`), rather than 503 on one path only.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_refuses_every_runs_status_lists_none_on_both_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    let storage = Storage::new(local.clone(), "".into());
+    two_runs(&store_dir, &storage).await;
+    for run in ["run-a", "run-b"] {
+        std::fs::set_permissions(
+            store_dir.join(format!("runs/{run}/watchdog.json")),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+    }
+    let settings = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
+        ..CatalogConfig::default()
+    };
+    let (_events, inbox) = catalog::channel(settings.queue);
+    let CatalogStart::On(catalog) = Catalog::start(&settings, inbox, storage.clone(), "0123abcd", Some(&store_dir))
+        .await
+        .unwrap()
+    else {
+        panic!("the catalog is off")
+    };
+    level(&catalog).await;
+    let indexed =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
+            .await;
+    let plain = listen(Api::new(config(), local.clone(), "".into())).await;
+    let from_catalog = raw_status_body(indexed, "/v1/runs").await;
+    let from_store = raw_status_body(plain, "/v1/runs").await;
+    assert_eq!(from_catalog, from_store);
+    assert_eq!(from_store, (200, r#"{"runs":[]}"#.to_string()));
     catalog.stop().await;
 }
 
