@@ -3053,12 +3053,16 @@ fn r3_refusals_at_start_leave_nothing_behind() {
 /// nothing in the program can be earlier. Measured on this Mac (M1 Pro, debug build, Nov 28, 2026): from a Python
 /// Popen, which returns once the exec is done, a SIGTERM 0 and 2 ms later killed the process and one 5 ms or more
 /// later was a clean stop; from Rust's Command::spawn, which returns before the 100 MB debug binary is loaded, the
-/// window reaches about 20 ms. So 0, 5 and 20 ms are printed, and 50 and 100 ms asserted.
+/// window reaches about 20 ms, and under load more: with four runs of this file at once beside a release build, one
+/// signal 100 ms after the spawn of 80 still came before `main` (Nov 29, 2026). So 0, 5 and 20 ms are printed, of
+/// 50 and 100 ms three rounds of four must be clean, and a signal during the start's wait for a held lock, which is
+/// past `main` whatever the load, is always a clean stop.
 #[test]
 fn r3_a_sigterm_during_start_is_a_clean_stop() {
     let dir = homes();
     let mut seen = Vec::new();
     for delay in [0u64, 5, 20, 50, 100] {
+        let mut clean = 0;
         for round in 0..4 {
             let store = dir.path().join(format!("store-{delay}-{round}"));
             let process = server_process(
@@ -3068,8 +3072,10 @@ fn r3_a_sigterm_during_start_is_a_clean_stop() {
             std::thread::sleep(Duration::from_millis(delay));
             let (code, signal, said) = process.signal_exit();
             seen.push((delay, code, signal));
-            if delay >= 50 {
-                assert_eq!((code, signal), (Some(0), None), "{delay} ms: {said}");
+            if (code, signal) == (Some(0), None) {
+                clean += 1;
+            } else if delay >= 50 {
+                eprintln!("{delay} ms, round {round}: killed before main ({code:?}, {signal:?}): {said}");
             }
             if let Ok(text) = std::fs::read_to_string(store.join("store.json")) {
                 assert!(
@@ -3078,8 +3084,28 @@ fn r3_a_sigterm_during_start_is_a_clean_stop() {
                 );
             }
         }
+        if delay >= 50 {
+            assert!(clean >= 3, "{delay} ms: {clean} of 4 clean: {seen:?}");
+        }
     }
     println!("SIGTERM after spawn (delay ms, exit code, signal): {seen:?}");
+    // In the start's wait for a lock another server holds: always past main.
+    let store = dir.path().join("store-held");
+    let holder = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    holder.wait_said("listening on");
+    for _ in 0..4 {
+        let waiting = server_process(
+            &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+            dir.path(),
+        );
+        waiting.wait_said("waiting up to");
+        let (code, signal, said) = waiting.signal_exit();
+        assert_eq!((code, signal), (Some(0), None), "a SIGTERM in the lock's wait: {said}");
+    }
+    holder.stop();
 }
 
 /// Review finding 10: no line said at start, read-only or not enforced holds a run of spaces.
