@@ -88,7 +88,11 @@ fn header_at<R: Read + Seek>(file: &mut R, at: u64, size: u64) -> std::io::Resul
     if head.len() < 10 {
         let magic = [0x1f, 0x8b, 0x08];
         let n = head.len().min(3);
-        return Ok(if head[..n] == magic[..n] { Header::Short } else { Header::Bad });
+        return Ok(if head[..n] == magic[..n] {
+            Header::Short
+        } else {
+            Header::Bad
+        });
     }
     if head[..3] != [0x1f, 0x8b, 0x08] || head[3] & 0xE0 != 0 {
         return Ok(Header::Bad);
@@ -111,7 +115,12 @@ fn header_at<R: Read + Seek>(file: &mut R, at: u64, size: u64) -> std::io::Resul
                 return Ok(Header::Bad);
             }
             if &extra[i..i + 2] == b"TQ" && length == 4 {
-                declared = Some(u32::from_le_bytes([extra[i + 4], extra[i + 5], extra[i + 6], extra[i + 7]]));
+                declared = Some(u32::from_le_bytes([
+                    extra[i + 4],
+                    extra[i + 5],
+                    extra[i + 6],
+                    extra[i + 7],
+                ]));
             }
             i += 4 + length;
         }
@@ -314,7 +323,10 @@ pub fn is_gzip(file: &str) -> bool {
 /// `data` (whole lines) without the lines longer than `max_line` bytes, their newline counted, and how many were
 /// left out: the plain form's bound on a line (`ReadConfig::max_line_bytes`), applied to a member's text.
 pub fn without_long_lines(data: Vec<u8>, max_line: u64) -> (Vec<u8>, u64) {
-    if !data.split_inclusive(|byte| *byte == b'\n').any(|line| line.len() as u64 > max_line) {
+    if !data
+        .split_inclusive(|byte| *byte == b'\n')
+        .any(|line| line.len() as u64 > max_line)
+    {
         return (data, 0);
     }
     let mut kept = Vec::with_capacity(data.len());

@@ -222,6 +222,18 @@ def test_the_sender_reads_whole_members_and_its_offset_is_a_member_start(tmp_pat
     assert flight.read_lines(path, end2, 50, 1 << 20) == ([], end2)  # the member being written: no new line yet
 
 
+def test_the_sender_reads_each_conversion_case_s_line_alike_from_either_form(tmp_path):
+    cases = [c for c in json.loads((HERE / "fixtures" / "folder_route" / "cases.json").read_text())["cases"]
+             if c["kind"] == "conversion"]
+    assert len(cases) > 10
+    for case in cases:
+        line = (bytes.fromhex(case["line_hex"]) if "line_hex" in case else case["line"].encode()) + b"\n"
+        plain, gz = tmp_path / "c.rank0.jsonl", tmp_path / "c.rank0.jsonl.gz"
+        plain.write_bytes(line)
+        gz.write_bytes(sink.gzip_member(line))
+        assert flight.read_lines(plain, 0, 50, 4 << 20)[0] == flight.read_lines(gz, 0, 50, 4 << 20)[0], case["name"]
+
+
 def test_runs_lists_a_gzip_run_and_says_a_rank_kept_in_both_forms(tmp_path):
     text = b"".join(json.dumps(r).encode() + b"\n" for r in _records(30, run_id="lst"))
     (tmp_path / "lst.rank0.jsonl.gz").write_bytes(sink.gzip_member(text[: len(text) // 2]) +
@@ -237,6 +249,8 @@ def test_runs_lists_a_gzip_run_and_says_a_rank_kept_in_both_forms(tmp_path):
     assert [p.name for p in found[0]["other_forms"][0]] == ["lst.rank0.jsonl.gz"]
     row = runs._local_row(found[0], None)
     assert "lst.rank0.jsonl.gz" in row["other_form"]["detail"]
+    text = runs.listing_text(runs.list_runs(tmp_path), str(tmp_path), None)  # what `python -m tensorquill runs` prints
+    assert "lst.rank0.jsonl.gz holds a rank's records in the gzip form" in text
 
 
 def test_a_large_gzip_file_s_tail_is_its_last_members(tmp_path):

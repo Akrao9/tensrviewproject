@@ -16,7 +16,8 @@ pub const GZIP_SUFFIX: &str = super::gz::GZIP_SUFFIX;
 
 /// The name without its records suffix, the gzip form's first (`sink.records_stem`).
 fn without_suffix(name: &str) -> Option<&str> {
-    name.strip_suffix(GZIP_SUFFIX).or_else(|| name.strip_suffix(RECORDS_SUFFIX))
+    name.strip_suffix(GZIP_SUFFIX)
+        .or_else(|| name.strip_suffix(RECORDS_SUFFIX))
 }
 /// The end marker beside a records file (`sink.END_SUFFIX`).
 pub const END_SUFFIX: &str = ".end.json";

@@ -22,7 +22,7 @@ use tensorquill_server::folder::follow::{Follower, ReadConfig, Shared, Step};
 use tensorquill_server::folder::gz::{read_members, CUT_LINE, MEMBER_MOST_BYTES};
 use tensorquill_server::folder::names::{beside, records_name, END_SUFFIX};
 use tensorquill_server::folder::offset::{OffsetStore, Offsets};
-use tensorquill_server::folder::sink::RankKey;
+use tensorquill_server::folder::sink::{FolderSink, RankKey, RankRows, SinkError};
 use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
 use tensorquill_server::folder::{list, Progress};
 use tensorquill_server::ingest::{Ingest, IngestConfig};
@@ -91,13 +91,17 @@ fn member(text: &[u8]) -> Vec<u8> {
     while compress.total_in() < text.len() as u64 || body.len() == body.capacity() {
         body.reserve(64 * 1024);
         let at = compress.total_in() as usize;
-        compress.compress_vec(&text[at..], &mut body, FlushCompress::Finish).unwrap();
+        compress
+            .compress_vec(&text[at..], &mut body, FlushCompress::Finish)
+            .unwrap();
         if compress.total_in() as usize == text.len() && body.len() < body.capacity() {
             break;
         }
     }
     let total = (20 + body.len() + 8) as u32;
-    let mut out = vec![0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x08, 0x00, b'T', b'Q', 0x04, 0x00];
+    let mut out = vec![
+        0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x08, 0x00, b'T', b'Q', 0x04, 0x00,
+    ];
     out.extend_from_slice(&total.to_le_bytes());
     out.extend_from_slice(&body);
     let mut crc = Crc::new();
@@ -123,7 +127,10 @@ fn every_shared_case_reads_as_the_sdk_reads_it() {
             let mut file = std::io::Cursor::new(data.clone());
             let got = read_members(&mut file, 0, data.len() as u64, None, None, whole, most).unwrap();
             let name = format!("{} ({mode})", case["name"]);
-            assert!(got.data == b64(want["text"].as_str().unwrap()), "{name}: the text differs");
+            assert!(
+                got.data == b64(want["text"].as_str().unwrap()),
+                "{name}: the text differs"
+            );
             assert_eq!(got.end, want["end"].as_u64().unwrap(), "{name}");
             assert_eq!(got.cut, want["cut"].as_u64().unwrap(), "{name}");
             assert_eq!(got.members, want["members"].as_u64().unwrap(), "{name}");
@@ -148,7 +155,12 @@ fn a_member_written_here_is_read_by_the_rule_and_every_cut_of_it_waits() {
         let mut want = if cut > 0 { CUT_LINE.to_vec() } else { Vec::new() };
         want.extend_from_slice(text.as_bytes());
         assert_eq!(got.end, joined.len() as u64, "cut at {cut}");
-        assert!(got.data == want, "cut at {cut}: {} bytes read, {} wanted", got.data.len(), want.len());
+        assert!(
+            got.data == want,
+            "cut at {cut}: {} bytes read, {} wanted",
+            got.data.len(),
+            want.len()
+        );
     }
 }
 
@@ -318,7 +330,11 @@ async fn a_member_being_written_waits_and_a_cut_one_is_one_line_skipped_after_a_
     let ingest = ingest_on(&store);
     let mut f = follower(&folder, "gz-cut.rank0.jsonl.gz", ingest.clone(), &store);
     assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
-    assert_eq!(f.read_to(), first.len() as u64, "the offset waits at the member not complete");
+    assert_eq!(
+        f.read_to(),
+        first.len() as u64,
+        "the offset waits at the member not complete"
+    );
     // A new session appends after the cut member: it is passed over as one line skipped.
     append(&path, &third);
     assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
@@ -368,23 +384,42 @@ async fn a_restart_resumes_at_the_saved_member_start() {
 fn a_rank_in_both_forms_is_read_from_the_plain_file_and_the_other_listed() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("both.rank0.jsonl"), lines("both", 0..2)).unwrap();
-    std::fs::write(dir.path().join("both.rank0.jsonl.gz"), member(lines("both", 0..2).as_bytes())).unwrap();
-    std::fs::write(dir.path().join("only.rank3.jsonl.gz"), member(lines("only", 0..2).as_bytes())).unwrap();
+    std::fs::write(
+        dir.path().join("both.rank0.jsonl.gz"),
+        member(lines("both", 0..2).as_bytes()),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("only.rank3.jsonl.gz"),
+        member(lines("only", 0..2).as_bytes()),
+    )
+    .unwrap();
     let listing = list(dir.path()).unwrap();
     let files: Vec<&str> = listing.ranks.values().map(|name| name.file.as_str()).collect();
     assert_eq!(files, ["both.rank0.jsonl", "only.rank3.jsonl.gz"]);
     assert_eq!(listing.listed.len(), 1);
     assert_eq!(listing.listed[0].file, "both.rank0.jsonl.gz");
-    assert!(listing.listed[0].reason.contains("both.rank0.jsonl is read"), "{}", listing.listed[0].reason);
+    assert!(
+        listing.listed[0].reason.contains("both.rank0.jsonl is read"),
+        "{}",
+        listing.listed[0].reason
+    );
     let gz = records_name("only.rank3.jsonl.gz").unwrap();
-    assert_eq!((gz.run_id.as_str(), gz.rank, gz.stem()), ("only", 3, "only.rank3".to_string()));
+    assert_eq!(
+        (gz.run_id.as_str(), gz.rank, gz.stem()),
+        ("only", 3, "only.rank3".to_string())
+    );
     assert!(gz.is_gzip());
 }
 
 #[test]
 fn the_converter_takes_a_member_s_text_as_it_takes_the_plain_lines() {
     let text = lines("gz-conv", 0..30);
-    let joined: Vec<u8> = [member(lines("gz-conv", 0..17).as_bytes()), member(lines("gz-conv", 17..30).as_bytes())].concat();
+    let joined: Vec<u8> = [
+        member(lines("gz-conv", 0..17).as_bytes()),
+        member(lines("gz-conv", 17..30).as_bytes()),
+    ]
+    .concat();
     let mut file = std::io::Cursor::new(joined.clone());
     let read = read_members(&mut file, 0, joined.len() as u64, None, None, true, MEMBER_MOST_BYTES).unwrap();
     assert_eq!(read.data, text.as_bytes());
@@ -393,4 +428,126 @@ fn the_converter_takes_a_member_s_text_as_it_takes_the_plain_lines() {
     assert_eq!(plain.converted.batch, gz.converted.batch);
     let steps = plain.converted.batch.column_by_name("step").unwrap();
     assert_eq!(steps.as_any().downcast_ref::<Int64Array>().unwrap().len(), 30);
+}
+
+// --- A typed refusal inside a gzip batch ------------------------------------------------------------------
+
+/// A sink that refuses, with a typed refusal (`SinkError::Refused`: these rows would be refused again unchanged),
+/// every put that holds a refused step, and keeps every other put's steps; it acknowledges each put at once.
+#[derive(Default)]
+struct Refusing {
+    refused: Vec<i64>,
+    taken: Arc<std::sync::Mutex<Vec<i64>>>,
+    counted: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+}
+
+struct RefusingRows {
+    refused: Vec<i64>,
+    taken: Arc<std::sync::Mutex<Vec<i64>>>,
+    acknowledged: Option<u64>,
+}
+
+impl RankRows for RefusingRows {
+    async fn put(&mut self, batch: arrow::record_batch::RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        let steps = batch.column_by_name("step").unwrap();
+        let steps: Vec<i64> = steps.as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+        if steps.iter().any(|step| self.refused.contains(step)) {
+            return Err(SinkError::Refused(
+                "InvalidArgument: a row this sink does not take".to_string(),
+            ));
+        }
+        self.taken.lock().unwrap().extend(steps);
+        self.acknowledged = metadata["end_byte_offset"].as_u64();
+        Ok(())
+    }
+
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+}
+
+impl FolderSink for Refusing {
+    type Rows = RefusingRows;
+
+    async fn rows(&self, _key: &RankKey) -> Result<RefusingRows, SinkError> {
+        Ok(RefusingRows {
+            refused: self.refused.clone(),
+            taken: self.taken.clone(),
+            acknowledged: None,
+        })
+    }
+
+    async fn beat(&self, _key: &RankKey, _bytes: &[u8]) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn end(&self, _key: &RankKey, end: Option<&Value>, _attempt: Option<i64>) -> Result<bool, String> {
+        Ok(end.is_some())
+    }
+
+    async fn liveness(&self, _key: &RankKey, _not_checked: Option<&str>) {}
+
+    async fn lines_counted(&self, _key: &RankKey, skipped: u64, left_out: u64) {
+        self.counted.lock().unwrap().push((skipped, left_out));
+    }
+
+    fn writers(&self, _key: &RankKey, _files: &[String]) {}
+}
+
+#[derive(Default)]
+struct NoOffsets;
+
+impl Offsets for NoOffsets {
+    async fn read(&self, _records_file: &str) -> Result<Option<tensorquill_server::folder::offset::Saved>, String> {
+        Ok(None)
+    }
+
+    async fn write(&self, _saved: &tensorquill_server::folder::offset::Saved) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_line_refused_alone_inside_a_member_is_left_out_and_the_rest_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gz-ref.rank0.jsonl.gz");
+    append(&path, &member(lines("gz-ref", 0..6).as_bytes()));
+    append(&path, &member(lines("gz-ref", 6..9).as_bytes()));
+    let sink = Arc::new(Refusing {
+        refused: vec![4],
+        ..Refusing::default()
+    });
+    let name = records_name("gz-ref.rank0.jsonl.gz").unwrap();
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "gz-ref".into(),
+            rank: 0,
+        },
+        name,
+        dir.path().to_path_buf(),
+        sink.clone(),
+        Arc::new(NoOffsets),
+        Shared::new(1, u32::MAX as usize, 4),
+        read_config(),
+        Progress::default(),
+        None,
+    );
+    for _ in 0..100 {
+        if f.pass().await.unwrap() == Step::CaughtUp {
+            break;
+        }
+    }
+    assert_eq!(f.read_to(), std::fs::metadata(&path).unwrap().len());
+    let mut taken = sink.taken.lock().unwrap().clone();
+    taken.sort();
+    assert_eq!(taken, [0, 1, 2, 3, 5, 6, 7, 8]);
+    assert_eq!(sink.counted.lock().unwrap().last().copied(), Some((0, 1)));
 }

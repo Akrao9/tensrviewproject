@@ -2062,6 +2062,8 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
             evidence = row.get("evidence") or {}
             if evidence.get("detail"):
                 notes.append(f"{row['run_id']}: {evidence['detail']}")
+            if isinstance(row.get("other_form"), dict):
+                notes.append(f"{row['run_id']}: {row['other_form']['detail']}")
             elif evidence.get("state") == "ranks_unknown":
                 notes.append(f"{row['run_id']}: {evidence.get('unknown_ranks')} of its ranks have no current report "
                              f"({evidence.get('judged_ranks')} judged)")

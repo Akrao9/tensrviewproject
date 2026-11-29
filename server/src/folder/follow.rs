@@ -1632,7 +1632,9 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                     left_out += 1;
                     self.say(
                         "refused-line",
-                        format!("a line of the gzip members at byte {start} whose rows ingest refuses ({why}) is left out"),
+                        format!(
+                            "a line of the gzip members at byte {start} whose rows ingest refuses ({why}) is left out"
+                        ),
                     );
                 }
                 Err(_) => return Ok(Step::IngestWaits),
