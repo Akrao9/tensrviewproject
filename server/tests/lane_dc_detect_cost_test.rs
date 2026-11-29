@@ -93,6 +93,16 @@ fn part(rows: &RecordBatch, from: usize) -> RecordBatch {
     RecordBatch::try_new(schema, columns).unwrap()
 }
 
+/// FNV-1a over `bytes`, carried on from `hash`: a fingerprint of every report a run made, to set
+/// the reports of two builds beside each other without keeping them.
+fn fingerprint(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3)
+    })
+}
+
+const FNV_START: u64 = 0xCBF2_9CE4_8422_2325;
+
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     let n = values.len();
@@ -125,7 +135,10 @@ fn the_cost_of_one_flush_against_the_history_already_judged() {
     let mut detectors: Vec<RankDetectors> = (0..ranks).map(|_| RankDetectors::new(&thresholds)).collect();
     let mut at = vec![0usize; ranks];
     let started = Instant::now();
-    let judge = |detectors: &mut RankDetectors, at: usize| -> (f64, f64, usize) {
+    // Every report of every flush, rank 0's, as one fingerprint: the same rows give the same
+    // fingerprint on two builds only if each flush's report is the same bytes.
+    let reports = std::cell::Cell::new(FNV_START);
+    let judge = |detectors: &mut RankDetectors, at: usize, rank: usize| -> (f64, f64, usize) {
         let batch = part(&rows, at);
         let t0 = Instant::now();
         detectors.append(1, &batch);
@@ -133,12 +146,15 @@ fn the_cost_of_one_flush_against_the_history_already_judged() {
         let document = report("dccost", 0, detectors, 1);
         let text = serde_json::to_vec_pretty(&document).unwrap();
         let t2 = Instant::now();
+        if rank == 0 {
+            reports.set(fingerprint(reports.get(), &text));
+        }
         ((t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), text.len())
     };
     for size in sizes {
         for (rank, detectors) in detectors.iter_mut().enumerate() {
             while at[rank] < size {
-                judge(detectors, at[rank]);
+                judge(detectors, at[rank], rank);
                 at[rank] += PART;
             }
         }
@@ -150,7 +166,7 @@ fn the_cost_of_one_flush_against_the_history_already_judged() {
         let (mut append, mut made, mut whole, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for _ in 0..flushes {
             for (rank, detectors) in detectors.iter_mut().enumerate() {
-                let (a, r, b) = judge(detectors, at[rank]);
+                let (a, r, b) = judge(detectors, at[rank], rank);
                 at[rank] += PART;
                 append.push(a * 1e3);
                 made.push(r * 1e3);
@@ -170,6 +186,7 @@ fn the_cost_of_one_flush_against_the_history_already_judged() {
                 "held_bytes_per_step": held as f64 / (size * ranks) as f64,
                 "report_bytes": bytes,
                 "trend_computations": detectors[0].trend_computations(),
+                "reports_fingerprint": format!("{:016x}", reports.get()),
                 "elapsed_s": started.elapsed().as_secs_f64(),
             })
         );
@@ -284,12 +301,14 @@ fn the_offline_judgement_of_one_whole_rank() {
         // and reported. The first of those reports is the first to build the trends' middles.
         let mut detectors = detectors;
         let mut after = Vec::new();
+        let mut reports = fingerprint(FNV_START, &text);
         for index in 0..2 {
             let batch = part(&rows, steps + index * PART);
             let began = Instant::now();
             detectors.append(1, &batch);
-            let _ = serde_json::to_vec_pretty(&report("dccost", 0, &detectors, 1)).unwrap();
+            let next = serde_json::to_vec_pretty(&report("dccost", 0, &detectors, 1)).unwrap();
             after.push(began.elapsed().as_secs_f64() * 1e3);
+            reports = fingerprint(reports, &next);
         }
         println!(
             "{}",
@@ -300,6 +319,7 @@ fn the_offline_judgement_of_one_whole_rank() {
                 "report_s": reported,
                 "report_bytes": text.len(),
                 "next_two_flushes_ms": after,
+                "reports_fingerprint": format!("{reports:016x}"),
             })
         );
     }
