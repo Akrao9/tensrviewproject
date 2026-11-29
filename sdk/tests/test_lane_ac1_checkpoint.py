@@ -223,6 +223,11 @@ def test_a_records_case_is_what_the_python_detectors_say(name, body):
     assert (found is not None) == expected["fires"]
     if found is not None:
         assert found["changes"][0]["findings"] == expected["findings"]
+    # A pin's `today` was already its expectation; a new case's was not, so lane AC1 changed it
+    # (moved here from test_checkpoint_tensor_contract.py, whose records-case test this one held).
+    was = body["today"]["fires"] == expected["fires"] and body["today"].get("findings", []) == expected.get(
+        "findings", []) and expected["checkpoint_tensors"] is None
+    assert was == (body["status"] == "pin")
     evidence = ev.build_evidence(body["records"], detectors="python")
     assert evidence.get("checkpoint_tensors") == expected["checkpoint_tensors"]
     [hit] = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"] or [None]

@@ -871,21 +871,6 @@ def test_c12_blocks_queued_before_the_parameter_was_added_are_written_with_their
     assert records[0]["grad_norms"]["2.weight"] > 0
 
 
-def test_c12_every_parameter_frozen_at_init_then_the_head_unfrozen_records_it():
-    model = _two_layers()
-    model.requires_grad_(False)
-    opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    sink = tensorquill.MemorySink()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        with tensorquill.init(model, sink=sink, every=4, weights=1):
-            model[2].requires_grad_(True)
-            _fit(model, opt, 5)
-    records = sink.records
-    assert _step_numbers(records) == list(range(5))
-    assert all(set(r["grad_norms"]) == {"2.weight", "2.bias"} for r in records)
-
-
 def _without(records, names):
     """The records as they were written before C12: `names` in none of them, and the total gradient
     norm over the others only."""

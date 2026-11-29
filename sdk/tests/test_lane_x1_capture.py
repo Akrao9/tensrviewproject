@@ -449,6 +449,7 @@ def test_b1_an_optimizer_that_holds_only_frozen_parameters_still_ends_steps():
 
 def test_c12_every_parameter_frozen_at_init_then_the_head_unfrozen_records_every_step():
     # fail-before: with no trainable parameter at init no optimizer looked like this model's.
+    # Also holds lane AA1's twin of this test (the same run, without the warning's assertion).
     model = _two_layers()
     model.requires_grad_(False)
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
