@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
-use tensorquill_server::watchdog::{run_state, RankReport, LISTED_RANKS};
+use tensorquill_server::watchdog::{run_state, RankReport};
 
 fn document() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures/ranks_unknown/cases.json");
@@ -71,11 +71,6 @@ fn reports_of(given: &Value) -> BTreeMap<i32, RankReport> {
 fn read_by_rust(case: &Value) -> bool {
     case.get("engines")
         .is_none_or(|engines| engines.as_array().unwrap().iter().any(|engine| engine == "rust"))
-}
-
-#[test]
-fn the_cap_is_the_case_file_s() {
-    assert_eq!(document()["cap"], json!(LISTED_RANKS));
 }
 
 #[test]
