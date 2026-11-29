@@ -372,8 +372,15 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
                 .into(),
         );
     }
-    // One port given to both --listen and --http-listen can never be bound twice: refused by the flags' names, before
-    // the store is looked at (round 12; until then the start retried against its own socket for the whole wait).
+    // One port given to both --listen and --http-listen, at one address or with a wildcard address for either, is
+    // refused by the flags' names, before the store is looked at (round 12; until then the start retried against its
+    // own socket for the whole wait). At one address the second bind can never succeed. With a wildcard it depends
+    // on the system, and the start is refused on every system so that which listener answers never does: macOS binds
+    // a specific address beside the wildcard on one port and gives that address's connections to the specific
+    // listener (sockets with SO_REUSEADDR, as these are: `[::]` or `0.0.0.0` then `127.0.0.1` or `[::1]`, each
+    // bound, each connection to the loopback address taken by the second; macOS 27, Nov 29, 2026), so a sender given
+    // the loopback address would reach the other listener; Linux was not run. Two different specific addresses on
+    // one port (`127.0.0.1` and `[::1]`) are two sockets and are allowed.
     if let (true, None, Some(http)) = (listen_given, &args.records, args.http_listen) {
         let listen = args.listen;
         if http.port() != 0

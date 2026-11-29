@@ -200,7 +200,8 @@ filesystem without locks stops the start, naming `--store`.
 
 **Ports.** A port in use stops the server at once with one line that names it and the flag that
 takes a free port (`127.0.0.1:0`), before anything of the store is made or touched. One port given
-to both `--listen` and `--http-listen` is refused at the start, naming both flags. On a store
+to both `--listen` and `--http-listen` is refused at the start, naming both flags, when the two
+addresses are the same or either is a wildcard (`0.0.0.0`, `[::]`). On a store
 another server holds, or may hold (a lock file on a filesystem without locks), the server binds no
 port while it waits up to 10 s for the store, so a sender meanwhile is refused its connection rather
 than left waiting; it then tries its ports again together, holding none, until the 10 s that began
@@ -274,7 +275,8 @@ after 1 s, doubling to 30 s, so once ingest takes rows again the rank is caught 
 and the reading after it. While a rank waits, its beat file and its end are still read and handed
 on, so the run's status shows it alive or ended; before any of its rows is taken, this holds when
 the file's first line names their attempt, as it does for a file of one session; a file replaced,
-cut or rewritten from its start meanwhile has its first line read again.
+cut or rewritten from its start meanwhile has its first line read again (a rewrite in place that
+keeps the file's first 4 KiB and makes it no shorter is not seen).
 
 **The first open.** Every rank's file is read from its start, the ranks side by side, converting on
 at most half the cores the process may use. Once the files stop changing the folder costs little:

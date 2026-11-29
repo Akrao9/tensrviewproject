@@ -490,8 +490,8 @@ fn read_from(
     }
 }
 
-/// What a records file's first line names (its attempt, `None` for a line that names none, is no record, or is longer
-/// than the look's 1 MiB), and what tells the file it was read from: its device and inode, its length then, and its
+/// What a records file's first line names (its attempt, `None` for a line that names none, is no record, or has no
+/// newline within the look's 1 MiB), and what tells the file it was read from: its device and inode, its length then, and its
 /// first bytes. `complete` is false while the file is shorter than 1 MiB and has no newline yet (read again).
 #[derive(Clone, Debug)]
 struct FirstLine {
@@ -526,7 +526,7 @@ fn first_line_attempt(path: &std::path::Path, stamp: StampFn, cached: Option<Fir
     };
     let end = match find_newline(&mut file, 0, sig.len.min(LOOK)).ok()? {
         Some(end) => end,
-        // A first line longer than the look: no attempt read from it.
+        // A first line with no newline within the look: no attempt read from it.
         None if sig.len > LOOK => return Some((found(None, true), true)),
         None => return Some((found(None, false), true)),
     };
@@ -1088,9 +1088,11 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     /// session appends after the ones before it), and ingest may place it before any row of the file is taken. What
     /// the first line names is read once for the file it was read from, known by its device and inode, a length no
     /// shorter, and the same first 4 KiB, all looked at again at each call (one `fstat` and one read of at most 4 KiB);
-    /// a file replaced, truncated or rewritten from its start, even before any row of it is taken, has its first line
-    /// read again. A file shorter than the look's 1 MiB with no newline yet is read again until it has one; a first line
-    /// longer than 1 MiB names no attempt the reader reads.
+    /// a file replaced, truncated or rewritten with other bytes in its first 4 KiB, even before any row of it is taken,
+    /// has its first line read again. A file rewritten in place that keeps its first 4 KiB and is no shorter is not
+    /// told from the file it was (a first line that differs only past 4 KiB is then not read again). A file shorter
+    /// than the look's 1 MiB with no newline yet is read again until it has one; a first line of 1 MiB or more (no
+    /// newline in the file's first 1 MiB) names no attempt the reader reads.
     async fn names_first_attempt(&mut self, attempt: Option<i64>) -> bool {
         let Some(attempt) = attempt else { return false };
         let (path, stamp, cached) = (self.path.clone(), self.config.stamp, self.first_line.clone());
