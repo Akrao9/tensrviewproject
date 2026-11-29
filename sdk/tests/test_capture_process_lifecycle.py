@@ -344,9 +344,11 @@ def test_sigterm_with_a_job_handler_that_raises_closes_the_session(tmp_path):
     session:` by it: every step is written and the marker says raised.
 
     Seen once side by side with the whole suite (the gate of Nov 27, 2026, on 348ec47): exit 143 and a
-    records file with no step. It passed alone, and 980 repeats did not show it again. It is held as a
-    possible loss of records, so every assertion here prints what the job left
-    (`_sigterm_evidence`). What is asserted is unchanged."""
+    records file with no step. It passed alone, and 980 repeats did not show it again. Seen again on CI on
+    Nov 29, 2026, with standard error kept: a records file of 0 bytes, a stop notice and "its sink raised
+    IndexError", which is a SIGTERM whose handler raised while `_commit` was between two of the ring's
+    appends. That cut is forced, and no longer loses a step, in `test_capture_interrupted_step.py`; every
+    assertion here still prints what the job left (`_sigterm_evidence`). What is asserted is unchanged."""
     code, path, err = _sigterm_run_kept(tmp_path, "raise", every=50)
     said = _sigterm_evidence(tmp_path, path, code, err)
     assert code == 143, said

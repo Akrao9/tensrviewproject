@@ -1246,6 +1246,41 @@ def _queue_blocks(every: int) -> int:
     return _queue_rings(every) * (1 if every == 1 else 2)
 
 
+class _WriterQueue(queue.Queue):
+    """The writer's queue, which keeps the item the writer took last, so that the training thread can tell
+    whether an item it was handing over when an exception cut the hand-over short is in (`holds`). The item
+    is kept under the queue's lock, on the writer thread, which no signal handler runs on; it stays referenced
+    until the writer takes the next one."""
+
+    last_taken: Any = None
+
+    def _get(self) -> Any:
+        item = super()._get()
+        self.last_taken = item
+        return item
+
+    def holds(self, item: Any) -> bool:
+        """Whether `item` was put: still in the queue, or the last item the writer took. Asked only before the
+        training thread puts another item, so an item taken earlier is the last taken."""
+        with self.mutex:
+            return self.last_taken is item or any(queued is item for queued in self.queue)
+
+
+# The ring's lists, one entry per step in the ring, each as long as `_steps` once a step's commit has
+# returned (`_commit`); with the step kept back and the scalar-only records not yet queued, all a hand-over
+# to the writer changes on the training thread (`_hand_over`).
+_RING_LISTS = (
+    "_steps", "_ring_lr", "_ring_ts", "_ring_scalars", "_ring_amp", "_ring_probe", "_ring_grad_seen",
+    "_ring_weight_seen", "_ring_clip_seen", "_ring_update_seen", "_ring_no_optimizer", "_ring_spread_seen",
+    "_ring_scope", "_ring_obs_seen", "_ring_data", "_ring_checkpoint", "_ring_wait",
+)
+_RING_STATE = _RING_LISTS + ("_held", "_scalar_records")
+# The notes said once per session (why an update size or a gradient was not read, a refused router, ...),
+# each the set of what a block already queued says; a hand-over that is set back sets them back too.
+_NOTES_SAID = ("_update_why_written", "_grad_why_written", "_router_refusals_written", "_moe_source_written",
+               "_layers_not_read_written")
+
+
 def _noop_hook(*args: Any, **kwargs: Any) -> None:
     """What a stopped session's optimizer hooks become until `close()` removes them (`_stop`)."""
     return None
@@ -2125,7 +2160,8 @@ class Session:
         # queue behind, for example on a stalled network filesystem, capture stops for the
         # session (`_stop`) instead of holding every unwritten step in memory or making training
         # wait (the author's decision on C03).
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=_queue_blocks(every))
+        self._queue: _WriterQueue = _WriterQueue(maxsize=_queue_blocks(every))
+        self._handing: Any = None  # the item `_enqueue` was last given, for `_hand_over`
         # Capture stopped for the rest of the session (`_stop`), and why: the sink's exception, or
         # the writer falling a full queue behind. Training goes on either way.
         self._stopped = False
@@ -3906,8 +3942,16 @@ class Session:
         if self._probe_owed:
             self._run_owed_probe()  # the previous step's, before this one becomes the newest
         if self._held is not None:
-            self._release_held()  # the step kept back when the ring last filled: this one ends it
+            self._hand_over(self._release_held)  # the step kept back when the ring last filled: this one ends it
             if self._stopped:  # the writer was a full queue behind (`_put`)
+                self._count_stopped(step)
+                return
+        if len(self._steps) >= self.every:
+            # A full ring left unwritten by an exception raised into this thread after its last step was
+            # recorded and before its flush, or one that cut the flush short (`_hand_over`): written now,
+            # before a row past the ring's end is used.
+            self._flush(hold_newest=False)
+            if self._stopped:
                 self._count_stopped(step)
                 return
         self._say_router_problems(stacklevel=4)
@@ -3949,101 +3993,116 @@ class Session:
         # The buffers the forward hooks write; their versions are kept over the zeroing below.
         hooked = ([self._act] if has_act else []) + self._counts_list
         hooked_versions = [buf._version for buf in hooked]
-        if has_act and self._grads_recorded:
-            torch._foreach_copy_((self._ring_act[row], self._grad_ring()[row]), (self._act, self._grad))
-            torch._foreach_zero_((self._act, self._grad))
-        elif has_act:
-            self._ring_act[row].copy_(self._act)
-            self._act.zero_()
-        elif self._grads_recorded:
-            self._grad_ring()[row].copy_(self._grad)
-            self._grad.zero_()
-        self._ring_grad_seen.append(self._grads_recorded)
-        self._ring_weight_seen.append(
-            {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes} if weights_checked else False
-        )
-        if self._clip_recorded:
-            self._ring_clip[row].copy_(self._clip)
-            self._clip.zero_()
-        self._ring_clip_seen.append(self._clip_recorded)
-        if self._clip_step_calls > 1 and self._clip_recorded:
-            # Several clipping calls covered this model in the step (wave AE, section 1): the total
-            # in `clip_grad_norm` is right, but it was not made by one clip factor, so a reader must
-            # not split it by parameter. With one call, or none, or under compile, no key.
-            self._pending_amp = {**self._pending_amp, _CLIP_CALLS: self._clip_step_calls}
-        self._clip_step_calls = 0
-        self._clip_recorded = False
-        if self.updates:
-            no_optimizer = False
-            if self._update_recorded:
-                self._ring_update[row].copy_(self._update)
-                self._update.zero_()
-            elif not self.auto_step:
-                self._update_why.setdefault(
-                    UPDATES_HOOKS_OFF,
-                    "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
-                )
-            elif self._lead is None:
-                # A step ended by `scaler.update()` with no optimizer of this model seen stepping:
-                # one that steps copies of the weights, or a step the scaler skipped, where no
-                # optimizer stepped at all. Which, `flush` tells from the record's `step_skipped`.
-                no_optimizer = True
-            self._ring_no_optimizer.append(no_optimizer)
-            self._ring_update_seen.append(self._update_recorded)
-            self._update_recorded = False
-        if self._spread_recorded and self._spread is not None and self._ring_spread is not None:
-            self._ring_spread[row].copy_(self._spread)
-            self._spread.zero_()
-        self._ring_spread_seen.append(self._spread_recorded)
-        self._ring_scope.append(self._spread_scope if self._spread_recorded else None)
-        self._spread_scope = None
-        self._ring_obs_seen.append(observed)
-        if self._counts_list:
-            torch._foreach_copy_(
-                [ring[row] for ring in self._ring_counts_list], self._counts_list
+        # From the first write to the ring to `_next_step`, an exception raised into this thread part way
+        # (a signal handler's: `sys.exit` in a SIGTERM handler, Ctrl-C's KeyboardInterrupt) would leave the
+        # ring's lists of unequal lengths, and the next block of steps raising IndexError on the writer, which
+        # stopped capture and lost the whole block. So the step is taken back whole and the exception goes on:
+        # its record is not written, the next step ended takes its number, and a value pending for it may be
+        # lost with it.
+        probe_off_written = self._probe_off_written
+        try:
+            if has_act and self._grads_recorded:
+                torch._foreach_copy_((self._ring_act[row], self._grad_ring()[row]), (self._act, self._grad))
+                torch._foreach_zero_((self._act, self._grad))
+            elif has_act:
+                self._ring_act[row].copy_(self._act)
+                self._act.zero_()
+            elif self._grads_recorded:
+                self._grad_ring()[row].copy_(self._grad)
+                self._grad.zero_()
+            self._ring_grad_seen.append(self._grads_recorded)
+            self._ring_weight_seen.append(
+                {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes} if weights_checked else False
             )
-            torch._foreach_zero_(self._counts_list)
-        if hooked:
-            _restore_versions(hooked, hooked_versions)
-        self._grads_recorded = False
-        self._spread_recorded = 0
-        probe_due = self._cadence_probe()
-        self._steps.append(current)
-        self._ring_probe.append(None)
-        if self._probe_off is not None and not self._probe_off_written:
-            self._probe_off_written = True
-            self._ring_probe[-1] = {"not_run": self._probe_off}
-        self._ring_lr.append(self._pending_lr)
-        self._ring_ts.append(time.time())  # when the step ended, Unix seconds
-        self._pending_lr = None
-        self._ring_scalars.append(self._pending_scalars)
-        if caller_skipped is not None:
-            # What `step(skipped=...)` said, a Python bool beside the scaler's verdict (still on the
-            # device): the two are combined when the record is written (`_decode`).
-            self._pending_amp = {**self._pending_amp, _CALLER_SKIPPED: caller_skipped}
-        self._ring_amp.append(self._pending_amp)
-        if self._data_timing:
-            clock = time.perf_counter()
-            last, self._last_step_clock = self._last_step_clock, clock
-            # A pause that ended before this step did is left out (`set_phase`). One still under way
-            # (a phase a callback left behind) ran this step's training, so it counts, and the
-            # `set_phase("train")` below does not end it as a pause.
-            paused, self._paused_seconds, self._pause_began = self._paused_seconds, 0.0, None
-            self._ring_wait.append((self._pending_data_wait, None if last is None else max(clock - last - paused, 0.0)))
-            self._pending_data_wait = 0.0
-        else:
-            self._ring_wait.append(None)
-        self._pending_amp = {}
-        self._pending_scalars = {}
-        if self._data_step is not None:
-            self._ring_data.append(self._data_step.record())
-            self._data_step = DataStep()
-        else:
-            self._ring_data.append(None)
-        self._ring_checkpoint.append(self._pending_checkpoint or None)
-        self._pending_checkpoint = {}
-        self._next_step = current + 1
-        self._steps_committed += 1
+            if self._clip_recorded:
+                self._ring_clip[row].copy_(self._clip)
+                self._clip.zero_()
+            self._ring_clip_seen.append(self._clip_recorded)
+            if self._clip_step_calls > 1 and self._clip_recorded:
+                # Several clipping calls covered this model in the step (wave AE, section 1): the total
+                # in `clip_grad_norm` is right, but it was not made by one clip factor, so a reader must
+                # not split it by parameter. With one call, or none, or under compile, no key.
+                self._pending_amp = {**self._pending_amp, _CLIP_CALLS: self._clip_step_calls}
+            self._clip_step_calls = 0
+            self._clip_recorded = False
+            if self.updates:
+                no_optimizer = False
+                if self._update_recorded:
+                    self._ring_update[row].copy_(self._update)
+                    self._update.zero_()
+                elif not self.auto_step:
+                    self._update_why.setdefault(
+                        UPDATES_HOOKS_OFF,
+                        "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
+                    )
+                elif self._lead is None:
+                    # A step ended by `scaler.update()` with no optimizer of this model seen stepping:
+                    # one that steps copies of the weights, or a step the scaler skipped, where no
+                    # optimizer stepped at all. Which, `flush` tells from the record's `step_skipped`.
+                    no_optimizer = True
+                self._ring_no_optimizer.append(no_optimizer)
+                self._ring_update_seen.append(self._update_recorded)
+                self._update_recorded = False
+            if self._spread_recorded and self._spread is not None and self._ring_spread is not None:
+                self._ring_spread[row].copy_(self._spread)
+                self._spread.zero_()
+            self._ring_spread_seen.append(self._spread_recorded)
+            self._ring_scope.append(self._spread_scope if self._spread_recorded else None)
+            self._spread_scope = None
+            self._ring_obs_seen.append(observed)
+            if self._counts_list:
+                torch._foreach_copy_(
+                    [ring[row] for ring in self._ring_counts_list], self._counts_list
+                )
+                torch._foreach_zero_(self._counts_list)
+            if hooked:
+                _restore_versions(hooked, hooked_versions)
+            self._grads_recorded = False
+            self._spread_recorded = 0
+            probe_due = self._cadence_probe()
+            self._steps.append(current)
+            self._ring_probe.append(None)
+            if self._probe_off is not None and not self._probe_off_written:
+                self._probe_off_written = True
+                self._ring_probe[-1] = {"not_run": self._probe_off}
+            self._ring_lr.append(self._pending_lr)
+            self._ring_ts.append(time.time())  # when the step ended, Unix seconds
+            self._pending_lr = None
+            self._ring_scalars.append(self._pending_scalars)
+            if caller_skipped is not None:
+                # What `step(skipped=...)` said, a Python bool beside the scaler's verdict (still on the
+                # device): the two are combined when the record is written (`_decode`).
+                self._pending_amp = {**self._pending_amp, _CALLER_SKIPPED: caller_skipped}
+            self._ring_amp.append(self._pending_amp)
+            if self._data_timing:
+                clock = time.perf_counter()
+                last, self._last_step_clock = self._last_step_clock, clock
+                # A pause that ended before this step did is left out (`set_phase`). One still under way
+                # (a phase a callback left behind) ran this step's training, so it counts, and the
+                # `set_phase("train")` below does not end it as a pause.
+                paused, self._paused_seconds, self._pause_began = self._paused_seconds, 0.0, None
+                self._ring_wait.append((self._pending_data_wait, None if last is None else max(clock - last - paused, 0.0)))
+                self._pending_data_wait = 0.0
+            else:
+                self._ring_wait.append(None)
+            self._pending_amp = {}
+            self._pending_scalars = {}
+            if self._data_step is not None:
+                self._ring_data.append(self._data_step.record())
+                self._data_step = DataStep()
+            else:
+                self._ring_data.append(None)
+            self._ring_checkpoint.append(self._pending_checkpoint or None)
+            self._pending_checkpoint = {}
+            self._next_step = current + 1
+            self._steps_committed += 1
+        except BaseException:
+            for name in _RING_LISTS:
+                del getattr(self, name)[row:]
+            self._next_step, self._probe_off_written = current, probe_off_written
+            if hooked:
+                _restore_versions(hooked, hooked_versions)
+            raise
         if self._phase != "train":
             # A committed training step is training stepping: whatever pause was announced is over.
             # This also clears a phase left behind by a callback that missed its end.
@@ -4103,11 +4162,33 @@ class Session:
         if self._scalar_records and not self._stopped:
             try:
                 if self._pinned_mode:
-                    self._put_scalar_records_pinned()
+                    self._hand_over(self._put_scalar_records_pinned)
                     return
-                self._put(([],))
+                self._hand_over(self._put, ([],))
             except Exception as error:  # noqa: BLE001
                 self._stop(error, f"queuing the scalar-only records raised {_short(error)}", reason="flush_error")
+
+    def _hand_over(self, hand: Callable[..., None], *args: Any, **kwargs: Any) -> None:
+        """Run `hand`, which takes the ring (or the step kept back, or the scalar-only records) and queues it
+        for the writer, its put the last thing it changes. An exception raised into this thread part way (a
+        signal handler's, as in `_commit`) would leave the ring's lists part reset, or the item taken and not
+        queued: the next block then raised IndexError on the writer, or its steps were lost. So when the
+        exception came before the item was put, the ring is set back as it was, and the exception goes on: the
+        next flush (`close()`, the next step) hands it over again, with the notes said once that it had taken.
+        One that came after the put leaves the hand-over done. Host state only: a device row the hand-over had
+        changed (a held step's update row, `_hold_newest`) is not set back, and a pinned buffer taken for the
+        item is not given back. On the training thread, once a block: nineteen attributes read and five small sets copied."""
+        saved = [getattr(self, name) for name in _RING_STATE]
+        said = [getattr(self, name).copy() for name in _NOTES_SAID]
+        self._handing = None
+        try:
+            hand(*args, **kwargs)
+        except BaseException:
+            item = self._handing
+            if item is None or not self._queue.holds(item):
+                for name, value in zip(_RING_STATE + _NOTES_SAID, saved + said):
+                    setattr(self, name, value)
+            raise
 
     def _clear_ring_lists(self) -> None:
         self._steps = []
@@ -4147,7 +4228,7 @@ class Session:
         self._take_traced_late()
         self._say_new_trainable()
         try:
-            self._flush_ring(hold_newest=hold_newest)
+            self._hand_over(self._flush_ring, hold_newest=hold_newest)
         except Exception as error:  # noqa: BLE001
             self._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
 
@@ -4462,8 +4543,11 @@ class Session:
             return pending, (self._scalar_rows_one_by_one(pending), [])
 
     def _enqueue_pending(self, item: _Pending) -> None:
+        # Marked before the put, so that an exception raised into this thread just after it (`_hand_over`) cannot
+        # leave a queued item marked as not queued, whose transfer `_stop` would then give back under the writer;
+        # `_enqueue` marks it back when the queue was full.
+        item.queued = True
         self._enqueue(item)
-        item.queued = not self._stopped
 
     def _flush_ring_pinned(self, *, hold_newest: bool) -> None:
         """`_flush_ring` on the pinned path, its training-thread half: the ring's lists taken and reset, what
@@ -4827,6 +4911,7 @@ class Session:
 
     def _enqueue(self, item: Any) -> None:
         """`_put`'s hand-over, for a block or a pinned path's item (`_Pending`): never waits while training."""
+        self._handing = item
         try:
             if self._close_by is None:
                 self._queue.put_nowait(item)
@@ -4836,6 +4921,7 @@ class Session:
                 self._queue.put(item, timeout=max(self._close_by - time.monotonic(), 0.0))
         except queue.Full:
             if isinstance(item, _Pending):
+                item.queued = False
                 item.transfer.drop()
                 if item.source is not None and not item.source.queued:
                     item.source.transfer.drop()  # a one-step ring's flush, which went with its release
