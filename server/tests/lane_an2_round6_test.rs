@@ -18,7 +18,7 @@ use object_store::{
     PutOptions, PutPayload, PutResult,
 };
 use serde_json::Value;
-use tensorquill_server::http::{self, Api, HttpConfig};
+use tensorquill_server::http::{self, Api, BudgetSeen, HttpConfig};
 use tensorquill_server::storage::Storage;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -104,16 +104,36 @@ async fn answer(stream: &mut TcpStream, deadline: Duration) -> Option<(u16, Stri
 }
 
 /// Whether the server closes the connection within `within` (a read gives the end, or an error).
-/// Whether the server has closed `stream`: what it holds is read (at most 2 MiB, a small window's worth
-/// and the bytes in flight) and then its end or a reset must come, within 10 s.
+/// Whether the server has closed `stream`: what it holds is read until its end or a reset, which must come
+/// before the whole answer (its head and `Content-Length`) is read and within 20 s. The client's kernel
+/// may have taken megabytes of the answer before the close (1.2 to 2.6 MB on loopback with default
+/// buffers, Nov 29, 2026); a client that reads the whole answer was not closed.
 async fn closed_once_drained(stream: &mut TcpStream) -> bool {
     let mut buf = vec![0u8; 64 * 1024];
+    let mut seen: Vec<u8> = Vec::new();
     let mut taken = 0usize;
-    let end = Instant::now() + Duration::from_secs(10);
-    while taken < 2 << 20 && Instant::now() < end {
+    let mut whole: Option<usize> = None;
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
         match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => return true,
-            Ok(Ok(read)) => taken += read,
+            Ok(Ok(0)) | Ok(Err(_)) => return whole.is_none_or(|whole| taken < whole),
+            Ok(Ok(read)) => {
+                taken += read;
+                if whole.is_none() {
+                    seen.extend_from_slice(&buf[..read]);
+                    if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&seen[..at]).to_ascii_lowercase();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                            .unwrap_or(0);
+                        whole = Some(at + 4 + length);
+                    }
+                }
+                if whole.is_some_and(|whole| taken >= whole) {
+                    return false;
+                }
+            }
             Err(_) => return false,
         }
     }
@@ -172,6 +192,63 @@ async fn small_window(address: SocketAddr, buffer: u32, request: &[u8]) -> TcpSt
     stream
 }
 
+/// A server on a port of its own, with its `Api` kept to look at what the budget holds.
+fn listen_api(config: HttpConfig, store: Arc<dyn ObjectStore>) -> (SocketAddr, Arc<Api>) {
+    let listener = http::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let api = Arc::new(Api::new(config, store, "".into()));
+    std::mem::forget(http::start(listener, Arc::clone(&api)).unwrap());
+    (address, api)
+}
+
+/// The status of the answer that begins on `stream`, seen without taking any of its bytes (a peek), when
+/// its head's first 12 bytes have come within `within`.
+async fn head_status(stream: &mut TcpStream, within: Duration) -> Option<u16> {
+    let end = Instant::now() + within;
+    let mut head = [0u8; 12];
+    while Instant::now() < end {
+        match tokio::time::timeout(Duration::from_secs(1), stream.peek(&mut head)).await {
+            Ok(Ok(12)) => return String::from_utf8_lossy(&head[9..12]).parse().ok(),
+            Ok(Ok(0)) | Ok(Err(_)) => return None,
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    None
+}
+
+/// A connection asking `path` through a receive buffer of `buffer` bytes whose answer began `200`, asked
+/// again while it is refused (a holder can be `503 busy` while another's page is built), for at most 60 s;
+/// and when its answer's head came.
+async fn holder(address: SocketAddr, buffer: u32, path: &str) -> (TcpStream, Instant) {
+    let began = Instant::now();
+    loop {
+        let mut stream = small_window(address, buffer, &get_request(path)).await;
+        if head_status(&mut stream, Duration::from_secs(30)).await == Some(200) {
+            return (stream, Instant::now());
+        }
+        assert!(began.elapsed() < Duration::from_secs(60), "no answer began 200 in 60 s");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// When what the budget holds first meets `ready`, looked at every 20 ms until `until`; none by then.
+async fn budget_when(api: &Api, until: Instant, ready: impl Fn(&BudgetSeen) -> bool) -> Option<Instant> {
+    while Instant::now() < until {
+        if ready(&api.budget_seen()) {
+            return Some(Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
+/// The write timeout closes a connection `write_timeout` after its client's kernel last took bytes, which
+/// it does at once on loopback (the receive buffer fills as the answer begins), looked at once a second
+/// while a write waits; and its share comes back as hyper drops the answer. `CLOSE_SLACK` is what a
+/// runner slower than this Mac (a 4-core Linux runner, two to three times slower) may add to that
+/// second's look and the drop by its scheduling.
+const CLOSE_SLACK: Duration = Duration::from_secs(10);
+
 fn get_request(path: &str) -> Vec<u8> {
     format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").into_bytes()
 }
@@ -221,7 +298,7 @@ const ONE_ROW: &str = "/v1/runs/an-run/ranks/0/rows?columns=grad_norm&page_size=
 async fn a_one_row_page_is_answered_while_three_wide_pages_are_read_slowly() {
     let store = store();
     wide_rows(&store).await;
-    let address = listen_on(
+    let (address, api) = listen_api(
         HttpConfig {
             idle_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(60),
@@ -229,17 +306,23 @@ async fn a_one_row_page_is_answered_while_three_wide_pages_are_read_slowly() {
         },
         store.store.clone(),
     );
+    // The three readers hold their shares before the one-row pages are asked, each asked until its answer
+    // begins: while two 16 MiB pages are built at once they hold the whole shared lane (each half of it,
+    // what such a page holds: 36.4 MB measured), and a one-row page is then rightly refused (round nine,
+    // under four copies of this file at once).
     let mut readers = Vec::new();
     for _ in 0..3 {
-        let stream = small_window(address, 65536, &get_request(WIDE)).await;
+        let (stream, _) = holder(address, 65536, WIDE).await;
         readers.push(tokio::spawn(trickle(
             stream,
             100 * 1024,
             16 * 1024,
-            Duration::from_secs(22),
+            // Past the test's end: the readers are stopped there.
+            Duration::from_secs(120),
         )));
     }
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let held = api.budget_seen();
+    assert_eq!(held.holders, 3, "{held:?}");
     let waiting = tokio::spawn(async move {
         let began = Instant::now();
         while began.elapsed() < Duration::from_secs(20) {
@@ -261,6 +344,11 @@ async fn a_one_row_page_is_answered_while_three_wide_pages_are_read_slowly() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     waiting.abort();
+    assert_eq!(
+        api.budget_seen().holders,
+        3,
+        "a reader's share came back during the test"
+    );
     for reader in readers {
         reader.abort();
     }
@@ -611,38 +699,68 @@ async fn reports_read_one_after_another_leave_no_memory_behind() {
 /// Item 5 (a), as round eight's one rule has it: with three holders that take nothing and one page that
 /// waits, no holder is cut for the waiter, which is `503 busy`; the three are closed by the write timeout,
 /// and the page is then served. (Before round eight one holder, the stalest, was cut for the waiter.)
+///
+/// The waiter must be refused only while the three shares are held through its whole ask (three answers
+/// of 16.77 MB hold 50.3 MB of the shared lane, and a 16 MiB page takes half of 64 MiB from it: 83.9 MB
+/// do not fit in 67.1 MB). The test checks that they were (`Api::budget_seen`: three holders before
+/// and after, nothing given back between); where they were not, the runner took longer than the write
+/// timeout to open the three, and the scene is set again with twice the timeout. Round nine: on CI a
+/// runner that slow served the waiter beside holders already closed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiter_cuts_no_holder() {
     let store = store();
     wide_rows(&store).await;
-    let address = listen_on(
-        HttpConfig {
-            write_timeout: Duration::from_secs(5),
-            idle_timeout: Duration::from_secs(60),
-            busy_after: Duration::from_secs(1),
-            ..quick()
-        },
-        store.store.clone(),
-    );
-    let mut holders = Vec::new();
-    for _ in 0..3 {
-        holders.push(small_window(address, 4096, &get_request(WIDE)).await);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut write_timeout = Duration::from_secs(5);
+    for _ in 0..4 {
+        let (address, api) = listen_api(
+            HttpConfig {
+                write_timeout,
+                idle_timeout: Duration::from_secs(60),
+                busy_after: Duration::from_secs(1),
+                ..quick()
+            },
+            store.store.clone(),
+        );
+        let mut holders = Vec::new();
+        let mut last_head = Instant::now();
+        for _ in 0..3 {
+            let (stream, head) = holder(address, 4096, WIDE).await;
+            holders.push(stream);
+            last_head = head;
+        }
+        let held = api.budget_seen();
+        let refused = get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s);
+        let after = api.budget_seen();
+        if held.holders < 3 || after.holders < 3 || after.given_back != held.given_back {
+            eprintln!(
+                "set again: {held:?} then {after:?}, {:?} from the last head to the answer",
+                last_head.elapsed()
+            );
+            write_timeout *= 2;
+            continue;
+        }
+        assert_eq!(refused, Some(503), "a holder was cut for the waiter: {held:?}");
+        let closed = budget_when(
+            &api,
+            last_head + write_timeout + Duration::from_secs(2) + CLOSE_SLACK,
+            |seen| seen.holders == 0 && seen.used == 0,
+        )
+        .await;
+        assert!(
+            closed.is_some(),
+            "a holder outlived the write timeout: {:?}",
+            api.budget_seen()
+        );
+        for holder in &mut holders {
+            assert!(closed_once_drained(holder).await, "a holder was not closed");
+        }
+        assert_eq!(
+            get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s),
+            Some(200)
+        );
+        return;
     }
-    for holder in &mut holders {
-        let mut first = [0u8; 1];
-        let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
-    }
-    let refused = get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s);
-    assert_eq!(refused, Some(503), "a holder was cut for the waiter");
-    tokio::time::sleep(Duration::from_secs(12)).await;
-    for holder in &mut holders {
-        assert!(closed_once_drained(holder).await, "a holder outlived the write timeout");
-    }
-    assert_eq!(
-        get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s),
-        Some(200)
-    );
+    panic!("no try held three shares through the waiter's ask, up to a write timeout of {write_timeout:?}");
 }
 
 /// Item 5 (b): three clients that read their pages steadily through a small receive buffer (8 KiB, 16
@@ -684,25 +802,36 @@ async fn steady_readers_with_a_small_window_keep_their_shares() {
 }
 
 /// Item 5 (c), as round eight's one rule has it: a holder closed by the write timeout sees a reset, not a
-/// clean end it could only tell by counting. (Before round eight: a holder cut for a waiter.)
+/// clean end it could only tell by counting. (Before round eight: a holder cut for a waiter.) Round nine:
+/// the close is waited for as the server gives the share back (`Api::budget_seen`), within the rule's
+/// time and `CLOSE_SLACK`, before the holder reads anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_holder_closed_by_the_write_timeout_sees_a_reset() {
     let store = store();
     wide_rows(&store).await;
-    let address = listen_on(
+    let write_timeout = Duration::from_secs(2);
+    let (address, api) = listen_api(
         HttpConfig {
             body_budget: 17 * 1024 * 1024,
-            write_timeout: Duration::from_secs(2),
+            write_timeout,
             idle_timeout: Duration::from_secs(60),
             busy_after: Duration::from_secs(5),
             ..quick()
         },
         store.store.clone(),
     );
-    let mut holder = small_window(address, 4096, &get_request(WIDE)).await;
-    let mut first = [0u8; 1];
-    let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (mut holder, head) = holder(address, 4096, WIDE).await;
+    let closed = budget_when(
+        &api,
+        head + write_timeout + Duration::from_secs(2) + CLOSE_SLACK,
+        |seen| seen.holders == 0 && seen.used == 0,
+    )
+    .await;
+    assert!(
+        closed.is_some(),
+        "the holder outlived the write timeout: {:?}",
+        api.budget_seen()
+    );
     let mut buf = vec![0u8; 1 << 20];
     let ended = loop {
         match tokio::time::timeout(Duration::from_secs(5), holder.read(&mut buf)).await {
@@ -985,36 +1114,39 @@ async fn a_series_over_small_parts_fetches_each_part_once() {
 /// Item 5 (b), as round eight's one rule has it: a holder whose client takes nothing is closed at the
 /// write timeout (6 s here), not before, though its kernel still takes a few bytes at a time (zero-window
 /// probes, about 80 bytes in 5 s): those are not progress (`PROGRESS_BYTES`). (Before round eight: cut
-/// for a waiter after `reclaim_after`, 6 s.)
+/// for a waiter after `reclaim_after`, 6 s.) Round nine: the close is when the server gives the share
+/// back (`Api::budget_seen`), looked at every 20 ms: not before the write timeout from the answer's
+/// head (less 0.5 s, the head being seen after the server's first write), nor after it by more than the
+/// rule's look and `CLOSE_SLACK`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_holder_whose_kernel_only_probes_is_closed_at_the_write_timeout() {
     let store = store();
     wide_rows(&store).await;
-    let address = listen_on(
+    let write_timeout = Duration::from_secs(6);
+    let (address, api) = listen_api(
         HttpConfig {
             body_budget: 17 * 1024 * 1024,
-            write_timeout: Duration::from_secs(6),
+            write_timeout,
             idle_timeout: Duration::from_secs(60),
             busy_after: Duration::from_secs(1),
             ..quick()
         },
         store.store.clone(),
     );
-    let mut holder = small_window(address, 4096, &get_request(WIDE)).await;
-    let mut first = [0u8; 1];
-    let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
-    // Still held 3 s in, under the write timeout: a page that needs the share is refused.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(
-        get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s),
-        Some(503),
-        "closed before the write timeout"
-    );
-    tokio::time::sleep(Duration::from_secs(12)).await;
+    let (mut holder, head) = holder(address, 4096, WIDE).await;
+    let closed = budget_when(
+        &api,
+        head + write_timeout + Duration::from_secs(2) + CLOSE_SLACK,
+        |seen| seen.holders == 0 && seen.used == 0,
+    )
+    .await
+    .expect("the holder outlived the write timeout");
+    let after = closed.duration_since(head);
     assert!(
-        closed_once_drained(&mut holder).await,
-        "the holder outlived the write timeout"
+        after + Duration::from_millis(500) >= write_timeout,
+        "closed {after:?} after its head: before the write timeout"
     );
+    assert!(closed_once_drained(&mut holder).await, "the holder was not closed");
 }
 
 /// Item 3: a scalar series over a thousand small scalars objects (the writer's one a flush) and one whose

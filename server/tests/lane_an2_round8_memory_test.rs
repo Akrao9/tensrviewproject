@@ -147,8 +147,38 @@ fn a_page_of_rows_reserves_within_twice_what_it_holds() {
             storage.write_part(RUN, 0, 1, &[written], first, last).await.unwrap();
         }
     });
+    // Like the tests' `wide_rows`: three parts of 400 rows of 20,000 bytes of repeated digits.
+    std::fs::create_dir_all(dir.path().join("runs/wide")).unwrap();
+    std::fs::write(
+        dir.path().join("runs/wide/watchdog.json"),
+        br#"{"written_at_ms": 5, "summary": "active", "ranks": [{"rank": 0, "last_step": 1199}]}"#,
+    )
+    .unwrap();
+    runtime.block_on(async {
+        for first in [0i64, 400, 800] {
+            let written = batch(first..first + 400, |step| format!("{step:08}").repeat(2_500));
+            storage
+                .write_part("wide", 0, 1, &[written], first, first + 399)
+                .await
+                .unwrap();
+        }
+    });
     let reader = StoreReader::new(store.clone(), "".into());
     let mut report = Vec::new();
+    {
+        let query = RowsQuery::parse(&Query::parse(Some("columns=blob&page_size=10000"))).unwrap();
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        let estimate = runtime.block_on(async {
+            let prepared = reader.rows_estimate("wide", 0, &query).await.unwrap();
+            let estimate = prepared.cost();
+            let _ = reader.rows_prepared("wide", 0, &query, None, prepared).await.unwrap();
+            estimate
+        });
+        let held = PEAK.load(Ordering::Relaxed) - before;
+        println!("CASE wide 16 MiB page of 20,000-byte rows: estimate {estimate} held {held}");
+        report.push(("a 16 MiB page of 20,000-byte rows".to_string(), estimate, held));
+    }
     for case in [
         "columns=grad_norm&page_size=5",
         "columns=blob&from_step=100&page_size=1000",

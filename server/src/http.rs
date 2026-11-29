@@ -66,18 +66,23 @@
 //!
 //! **Fairness, for one user on loopback.** No client is cut for another read's sake: a client that holds a share of
 //! the budget keeps it until its answer is written or the write timeout closes it. The one rule is that timeout: a
-//! connection whose client has taken nothing of an answer for `write_timeout` (30 s) is closed abortively
-//! (`SO_LINGER` 0, no FIN), its writer woken as well as its reader so that hyper drops it at once and its client
-//! reads a reset. A client is seen to take bytes when those its TCP acknowledges grow by `PROGRESS_BYTES`
-//! (`send_queue`, looked at once a second while a write waits). A request that cannot be given its share waits at
-//! most `busy_after` (2 s), longer while shares come back, and is then `503 busy` with a `Retry-After` that says
-//! what the wait stands for (the time the overdraft lane's holder needs at its client's pace, when that lane is
-//! what is not free; else the seconds waited). So clients that take an answer's head and then nothing keep the
-//! reads that need their shares refused until the timeout closes them: with 64 such clients on 16 MiB pages (3 of
-//! them given one), another 16 MiB page was `503 busy` for 30 s and then served, while a one-row page was answered
-//! throughout. Clients that read steadily with the default receive buffer kept their pages for 150 s at 4, 16 and
-//! 64 KiB/s, and at 1 MB/s took their 16 MiB page whole (release build, this Mac, Nov 29, 2026); at 1 KiB/s one was
-//! closed at 36 s (Nov 28): the server saw no 4 KiB more acknowledged for 30 s, why was not isolated.
+//! connection whose writes wait is closed abortively (`SO_LINGER` 0, no FIN) `write_timeout` (30 s) after the later
+//! of when its write began to wait and when its client's kernel last took `PROGRESS_BYTES` more (the bytes its TCP
+//! acknowledges, `send_queue`, looked at once a second while a write waits); a write the socket takes ends the
+//! wait. Its writer is woken as well as its reader, so that hyper drops it at once and its client reads a reset. So
+//! a client that takes nothing of an answer is closed 30 s after its kernel last took bytes into its receive
+//! buffer, which on loopback with default buffers takes 1.2 to 2.6 MB at once: with a 4 s timeout the close came
+//! 4.002 to 4.006 s after the answer's first byte in 40 runs (this Mac, Nov 29, 2026). Over a slower link the
+//! kernel takes those bytes at the link's pace, and the 30 s count from when its buffer is full; on Linux the buffer
+//! grows to `tcp_rmem`'s most (6 MB by default) in the same way (not run). A request that cannot be given its share
+//! waits at most `busy_after` (2 s), longer while shares come back, and is then `503 busy` with a `Retry-After`
+//! that says what the wait stands for (the time the overdraft lane's holder needs at its client's pace, when that
+//! lane is what is not free; else the seconds waited). So clients that take an answer's head and then nothing keep
+//! the reads that need their shares refused until the timeout closes them: with 64 such clients on 16 MiB pages (3
+//! of them given one), another 16 MiB page was `503 busy` for 30 s and then served, while a one-row page was
+//! answered throughout. Clients that read steadily with the default receive buffer kept their pages for 150 s at 4,
+//! 16 and 64 KiB/s, and at 1 MB/s took their 16 MiB page whole (release build, this Mac, Nov 29, 2026); at 1 KiB/s
+//! one was closed at 36 s (Nov 28): the server saw no 4 KiB more acknowledged for 30 s, why was not isolated.
 //!
 //! **Who may read.** Every request but `/healthz` is checked for its host and `Origin` (D23, Q23, Q24):
 //! the host is the request target's authority when the target is in absolute form (RFC 9112, section
@@ -328,6 +333,16 @@ pub struct Api {
     health: std::sync::Mutex<HealthSeen>,
 }
 
+/// What the bodies' budget holds at one moment (`Api::budget_seen`): the shared lane's bytes and the
+/// overdraft lane's, the answers being written that hold a share, and the bytes given back since the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BudgetSeen {
+    pub used: usize,
+    pub over: usize,
+    pub holders: usize,
+    pub given_back: u64,
+}
+
 /// What `/healthz` has seen of the store since the server started: whether its `store.json` was ever
 /// there, and the last state it said in the log (each change is said once, not each request).
 #[derive(Default)]
@@ -389,6 +404,18 @@ impl Api {
     pub fn with_index(mut self, index: Arc<dyn Index>) -> Self {
         self.index = index;
         self
+    }
+
+    /// What the bodies' budget holds now, for tests and diagnostics (`BudgetSeen`).
+    pub fn budget_seen(&self) -> BudgetSeen {
+        let mut state = self.budget.lock();
+        state.holders.retain(|(_, connection, _)| connection.strong_count() > 0);
+        BudgetSeen {
+            used: state.used,
+            over: state.over,
+            holders: state.holders.len(),
+            given_back: self.budget.released_bytes(),
+        }
     }
 
     /// The source of `held`: lane FR-4's counters at the seam.
