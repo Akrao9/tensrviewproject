@@ -295,7 +295,7 @@ def test_the_rerun_export_leaves_out_a_value_too_large_for_a_float(tmp_path, mon
 
 
 def _flight_recorder_hang(directory: Path) -> Path:
-    """`test_lane_u7_evidence.py`'s two-rank dump: rank 1 never entered all_reduce #2."""
+    """`test_evidence_detector_edge_cases.py`'s two-rank dump: rank 1 never entered all_reduce #2."""
     import pickle
 
     def entry(record_id, seq, state="completed"):

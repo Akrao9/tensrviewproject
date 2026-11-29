@@ -118,8 +118,8 @@ def test_l21_a_rank_seen_only_in_the_middle_is_counted_and_the_file_is_one_of_se
 
 
 def test_l21_a_small_rank_file_holding_another_rank_is_counted_too(tmp_path):
-    """Fail before: `rank_count` None (`test_lane_y3_readers.py::test_xc5_a_rank_file_holding_
-    another_ranks_rows_is_not_counted_as_one_rank` allows either). A file under a megabyte is
+    """Fail before: `rank_count` None (`test_runs_listing_replaced_attempts.py::test_xc5_a_rank_file_
+    holding_another_ranks_rows_is_not_counted_as_one_rank` allows either). A file under a megabyte is
     read on every line, so the count is the ranks its lines name."""
     write(tmp_path / "job.rank0.jsonl", [row(0, rank=0, run="job"), row(0, rank=1, run="job"), row(1, rank=0, run="job")])
     found = only_row(tmp_path)

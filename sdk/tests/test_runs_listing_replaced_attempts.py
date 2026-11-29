@@ -194,7 +194,7 @@ def test_xc5_a_large_rank_file_with_no_world_size_is_counted_from_every_line(tmp
     # reason). Rank 1's row is in the middle, which the listing scans for each line's rank (L21):
     # every line is read, so the file holds ranks 0 and 1 and the count is settled without a
     # manifest. Where the scan cannot read every line the count is still not known
-    # (`test_lane_aa5_readers.py`).
+    # (`test_runs_listing_rank_counts.py`).
     big_rank_file(tmp_path / f"{RUN}.rank0.jsonl", other_rank_at=2)
     found = only_row(tmp_path)
     assert (found["ranks"], found["rank_count"]) == ([0, 1], 2) and "rank_count_not_known" not in found
