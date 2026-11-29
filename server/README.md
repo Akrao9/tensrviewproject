@@ -318,19 +318,25 @@ point in range; a logged scalar stored out of step order is sorted at 20 bytes a
 64 MiB budget for one read (about 3.3 million points), and refused past that with
 `503 store_unavailable`. A page of rows is cut at `page_size` rows or 16 MiB and continues with
 `page_token`; a row wider than 16 MiB is a page of its own. A page reads only the columns asked for,
-a row group at a time, and reserves what it will hold. A run's status and a rank's report are sent
-as the store holds them, compact, a piece at a time, whatever their size: one replaced by rename is
-always one whole version; one rewritten in place while it is checked is `503 store_unavailable`; and
-one rewritten in place while it is sent can end the connection short, or rarely join two versions.
+a row group at a time, and reserves about what it will hold: each part it reads is sized from its
+footer, and in the cases measured a page held at most 1.4 times what it reserved. A
+dictionary-encoded column is sized as stored, and a row group of rows of very unequal widths by its
+average row; either can hold many times what it reserves. A run's status and a rank's report are
+sent as the store holds them, compact, a piece at a time, whatever their size: one replaced by
+rename is always one whole version; one rewritten in place while it is checked is
+`503 store_unavailable`; and one rewritten in place while it is sent can end the connection short,
+or rarely join two versions.
 
 **Memory.** Every read but a summary (a listing, a run, its ranks, its incidents) reserves its
 estimate from a 64 MiB budget before it decodes: at most half of the budget from a shared part, and
 the rest from an overdraft beside it, so a read wider than the budget leaves the others the shared
-half. That half is all the others have: two 16 MiB pages being built at once take a half each and
-hold the whole shared part, so a one-row page asked at that moment can be `503 busy` for a few
-seconds. The read API holds at most the budget, the overdraft, 2.5 MiB for each of the 4 reads it
-runs at once and 1.8 MiB for each of its 128 connections: 304 MiB with no overdraft. The process can
-stand above that, because the allocator keeps freed large blocks.
+half. That half is all the others have: while two reads that each take a half (a 16 MiB page does)
+are being built, the shared part is full and a smaller read waits for a share. It is `503 busy` only
+when none comes back within its 2 s wait, as when the two pages are built from a store whose every
+read of their parts takes 2 s; on local disk a 16 MiB page is built in about a tenth of a second and
+the wait ends served. The read API holds at most the budget, the overdraft, 2.5 MiB for each of the
+4 reads it runs at once and 1.8 MiB for each of its 128 connections: 304 MiB with no overdraft. The
+process can stand above that, because the allocator keeps freed large blocks.
 
 **Errors.** Anything the store holds that cannot be read is `503 store_unavailable`, never 500. A
 listing leaves out a run it cannot read, and is `503 store_unavailable` when the store holds runs

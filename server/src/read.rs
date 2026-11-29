@@ -564,8 +564,9 @@ struct PartShape {
 /// of a page of five narrow rows from a part of 50, against a counting allocator (Nov 29, 2026).
 const DECODE_FLOOR_BYTES: usize = 1024 * 1024;
 
-/// The footers a page's estimate reads at most; parts past them are sized as the largest read.
-const ESTIMATE_FOOTERS: usize = 16;
+/// The footers a page's estimate reads at once, ahead of its walk over the parts. A page reads at most
+/// `page_size` and one parts (each holds a row at least), and its estimate reads each one's footer.
+const FOOTERS_AT_ONCE: usize = 16;
 
 impl RowsPrepared {
     pub fn cost(&self) -> usize {
@@ -3873,14 +3874,25 @@ impl StoreReader {
                 Some(key_of(attempt, step))
             });
         parts.retain(|part| after.is_none_or(|after| key_of(part.attempt, part.last) > after));
-        // The parts the page reads, in order, until its rows and its bytes are filled, each sized from its
-        // footer (`part_shape`); past `ESTIMATE_FOOTERS` parts the rest are taken as the largest read.
+        // The parts the page reads, in order, until its rows and its bytes are filled, each sized from its own
+        // footer (`part_shape`), `FOOTERS_AT_ONCE` of them read ahead of the walk: every part the page reads
+        // is sized, wherever its wide part sits among them.
         // As the writer takes them: rows while the page has room (its first row whatever its size), then
         // one row past them, which tells it a token is owed.
         let (mut written, mut size) = (0u64, 0u64);
         let mut page = 0usize;
         let mut largest = PartShape::default();
-        for (at, part) in parts.iter().enumerate() {
+        let columns = &query.columns;
+        let pending: Vec<BoxFuture<'_, Result<PartShape, ReadError>>> = parts
+            .iter()
+            .map(|part| self.part_shape(part, columns).boxed())
+            .collect();
+        let mut shapes = futures::stream::iter(pending).buffered(FOOTERS_AT_ONCE);
+        for part in parts.iter() {
+            let Some(shape) = shapes.next().await else {
+                break;
+            };
+            let shape = shape?;
             let mut first = query.from_step.map_or(part.first, |from| part.first.max(from));
             if let Some((position, step)) = after {
                 if key_of(part.attempt, first) <= (position, step) {
@@ -3889,11 +3901,6 @@ impl StoreReader {
             }
             let last = query.to_step.map_or(part.last, |to| part.last.min(to - 1));
             let in_part = (last - first + 1).max(0) as u64;
-            let shape = if at < ESTIMATE_FOOTERS {
-                self.part_shape(part, &query.columns).await?
-            } else {
-                largest
-            };
             largest = PartShape {
                 width: largest.width.max(shape.width),
                 fetch: largest.fetch.max(shape.fetch),
@@ -3916,6 +3923,7 @@ impl StoreReader {
                 break;
             }
         }
+        drop(shapes);
         let page = page + PAGE_WRAPPER_BYTES;
         // While it scans: the rows kept (a page and a quarter), the row group fetched and a decoded batch,
         // the batch's pages decompressed beside it; while it writes: the rows and the body they are copied
