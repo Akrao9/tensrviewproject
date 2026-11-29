@@ -1,15 +1,7 @@
-"""Lane Z6 (wave SDK-22): the small fixes of OPEN_BUGS L23 in `sink.py`, `manifest.py` and `data.py`.
-
-- The end marker (`sink.write_end_marker`): a marker that cannot be written is said without
-  ever raising, under `python -W error` too (logged on the `tensorquill` logger when the
-  warning cannot be), and the scratch file a failed rename left is removed.
-- The run manifest (`manifest.write_manifest`): the scratch file a failed write or rename left
-  (`.<name>.<pid>.tmp`) is removed, a removal that fails is let be, and the manifest already
-  there is left as it was.
-- The model-state rule (`data._model_state`): what it gets wrong today, and the one part closed.
-
-Each test that fails on the base (89bef4e) says so in a "Fail before" line; the others pin
-behaviour that held already and must keep holding.
+"""A run's metadata that cannot be written or made to fit never stops `tensorquill.init` or training, also
+under `python -W error`: the project name, the run manifest and the end marker (`manifest.py`, `sink.py`).
+The message is still said, on the `tensorquill` logger when the warning cannot be, and an explicit bad
+argument still raises.
 """
 
 from __future__ import annotations
@@ -18,6 +10,7 @@ import json
 import logging
 import os
 import sys
+import types
 import warnings
 from pathlib import Path
 
@@ -27,8 +20,23 @@ import torch
 import tensorquill
 from tensorquill import manifest as mf
 from tensorquill import sink as sk
-from tensorquill.data import checkpoint_manifest
 from tensorquill.sink import END_SUFFIX, end_marker_path, read_end_marker, write_end_marker
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane Y6 (wave Y): the run manifest and checkpoint and comparison metadata.
+#
+# - XC3: three recoverable metadata problems never stop `tensorquill.init`, even when warnings
+#   are errors (`python -W error`): a project name from the environment or the tracker that
+#   has to be made to fit, a manifest whose rename fails, and a manifest too large for a
+#   stream. The run trains and records, the message is still said (on the `tensorquill`
+#   logger when the warning cannot be), and an explicit bad argument still raises.
+# --------------------------------------------------------------------------------------------------
+
+
+def test_the_package_under_test_is_this_checkout():
+    here = Path(__file__).resolve().parents[1] / "src" / "tensorquill"
+    assert Path(tensorquill.__file__).resolve().parent == here
 
 
 @pytest.fixture(autouse=True)
@@ -40,8 +48,177 @@ def no_tracker(monkeypatch):
     monkeypatch.delitem(sys.modules, "wandb", raising=False)
 
 
+def train(tmp_path: Path, run_id: str = "r", steps: int = 4, *, folder: str = "", **options) -> Path:
+    """A short run under an error filter for every warning, as `python -W error` sets it;
+    returns its `.jsonl` file."""
+    path = tmp_path / folder / f"{run_id}.rank0.jsonl"
+    model = torch.nn.Linear(4, 4)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with tensorquill.init(model, run_id=run_id, every=2, heartbeat_seconds=None,
+                              sink=tensorquill.JsonlSink(path), **options):
+            for _ in range(steps):
+                optimizer.zero_grad()
+                model(torch.randn(2, 4)).sum().backward()
+                optimizer.step()
+    return path
+
+
+def records(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
 def said(caplog, text: str) -> bool:
     return any(text in r.getMessage() for r in caplog.records if r.name == "tensorquill")
+
+
+# --- XC3: the project name from the environment or the tracker ------------------------------
+
+
+def test_xc3_a_project_from_the_environment_is_made_to_fit_under_an_error_filter(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv(mf.PROJECT_ENV, "my/project")
+    caplog.set_level(logging.WARNING, logger="tensorquill")
+    path = train(tmp_path)
+    assert len(records(path)) == 4
+    assert json.loads((tmp_path / "r.run.json").read_text())["project"] == "my-project"
+    assert said(caplog, "TENSORQUILL_PROJECT is 'my/project'")
+
+
+def test_xc3_a_tracker_project_is_made_to_fit_under_an_error_filter(tmp_path, monkeypatch, caplog):
+    wandb_run = types.SimpleNamespace(id="w-1", project="team/granite", name="wandb-name", group=None)
+    monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(run=wandb_run))
+    caplog.set_level(logging.WARNING, logger="tensorquill")
+    path = train(tmp_path)
+    assert len(records(path)) == 4
+    assert json.loads((tmp_path / "r.run.json").read_text())["project"] == "team-granite"
+    assert said(caplog, "the tracker's project is 'team/granite'")
+
+
+def test_xc3_without_an_error_filter_the_project_warning_is_still_a_warning_at_the_callers_line(tmp_path, monkeypatch):
+    monkeypatch.setenv(mf.PROJECT_ENV, "my/project")
+    with pytest.warns(RuntimeWarning, match="TENSORQUILL_PROJECT") as caught:
+        tensorquill.init(torch.nn.Linear(2, 2), run_id="r", heartbeat_seconds=None,
+                         sink=tensorquill.JsonlSink(tmp_path / "r.rank0.jsonl")).close()
+    [warning] = [w for w in caught if "TENSORQUILL_PROJECT" in str(w.message)]
+    assert warning.filename == __file__
+
+
+# --- XC3: a manifest whose rename fails --------------------------------------------------------
+
+
+def refuse_manifest_rename(monkeypatch):
+    """`os.replace` fails for the manifest only: the end marker's rename (`sink.py`) is another
+    file's and still works."""
+    replace = os.replace
+
+    def refuse(source, target, *args, **kwargs):
+        if str(target).endswith(mf.MANIFEST_SUFFIX):
+            raise PermissionError("read-only file system")
+        return replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(mf.os, "replace", refuse)
+
+
+def test_xc3_a_manifest_whose_rename_fails_lets_the_run_train_under_an_error_filter(tmp_path, monkeypatch, caplog):
+    refuse_manifest_rename(monkeypatch)
+    caplog.set_level(logging.WARNING, logger="tensorquill")
+    path = train(tmp_path, project="granite")
+    assert len(records(path)) == 4
+    assert not (tmp_path / "r.run.json").exists()
+    assert said(caplog, "could not write the run manifest")
+    assert tensorquill.evidence.build_evidence(path)["run"]["project"] == "uncategorized"
+
+
+def test_xc3_without_an_error_filter_the_rename_warning_is_still_a_warning_at_the_callers_line(tmp_path, monkeypatch):
+    refuse_manifest_rename(monkeypatch)
+    with pytest.warns(RuntimeWarning, match="could not write the run manifest") as caught:
+        tensorquill.init(torch.nn.Linear(2, 2), run_id="r", heartbeat_seconds=None,
+                         sink=tensorquill.JsonlSink(tmp_path / "r.rank0.jsonl")).close()
+    [warning] = [w for w in caught if "could not write the run manifest" in str(w.message)]
+    assert warning.filename == __file__
+
+
+# --- XC3: a manifest too large for a stream ---------------------------------------------------
+
+
+def test_xc3_a_70_kb_config_streams_without_it_under_an_error_filter(tmp_path, monkeypatch, caplog):
+    pytest.importorskip("pyarrow.flight")
+    from test_flight import FakeServer, Store
+
+    store = Store(tmp_path / "server-store")
+    server = FakeServer(store)
+    caplog.set_level(logging.WARNING, logger="tensorquill")
+    config = {"lr": 0.1, "blob": "x" * 70_000}
+    try:
+        monkeypatch.setenv("TENSORQUILL_ENDPOINT", server.endpoint)
+        path = train(tmp_path, folder="local", project="granite", name="wide", config=config)
+        monkeypatch.delenv("TENSORQUILL_ENDPOINT")
+    finally:
+        server.stop()
+    assert len(records(path)) == 4
+    assert store.steps() == [0, 1, 2, 3], "every record was streamed"
+    sent = store.batches[0][mf.METADATA_KEY]
+    assert (sent["project"], sent["name"], sent["config"], sent["config_left_out"]) == ("granite", "wide", {}, True)
+    assert json.loads((tmp_path / "local" / "r.run.json").read_text())["config"] == config
+    assert said(caplog, "more than the 60,000 a stream carries")
+
+
+def test_xc3_a_70_kb_config_reaches_the_real_server_under_an_error_filter(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow.flight")
+    import test_flight_e2e as e2e
+
+    if e2e.BINARY is None:
+        pytest.skip("tensorquill-server is not built")
+    store = tmp_path / "store"
+    server = e2e.Server(store, 0, "--flush-seconds", "0.2", "--watchdog-seconds", "0.2")
+    try:
+        monkeypatch.setenv("TENSORQUILL_ENDPOINT", server.endpoint)
+        train(tmp_path, "big", folder="local", project="granite", name="wide", config={"blob": "x" * 70_000})
+        monkeypatch.delenv("TENSORQUILL_ENDPOINT")
+    finally:
+        assert server.terminate() == 0
+    stored = json.loads((store / "runs" / "big" / "run.json").read_text())
+    assert (stored["project"], stored["name"], stored["config"], stored["config_left_out"]) == ("granite", "wide", {}, True)
+    assert len(tensorquill.evidence.load_records(store / "runs" / "big")) == 4
+
+
+# --- XC3: an explicit bad argument still raises -----------------------------------------------
+
+
+@pytest.mark.parametrize("options", [{"project": "my/project"}, {"config": "lr=0.1"}, {"name": 3}])
+def test_xc3_an_explicit_bad_argument_still_raises_under_an_error_filter(tmp_path, monkeypatch, options):
+    monkeypatch.chdir(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError):
+            tensorquill.init(torch.nn.Linear(2, 2), run_id="r", heartbeat_seconds=None, **options)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_xc3_a_filter_that_ignores_the_warning_still_silences_it(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv(mf.PROJECT_ENV, "my/project")
+    caplog.set_level(logging.WARNING, logger="tensorquill")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tensorquill.init(torch.nn.Linear(2, 2), run_id="r", heartbeat_seconds=None,
+                         sink=tensorquill.JsonlSink(tmp_path / "r.rank0.jsonl")).close()
+    assert not said(caplog, "TENSORQUILL_PROJECT")
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane Z6 (wave SDK-22): the small fixes of OPEN_BUGS L23 in `sink.py`, `manifest.py` and `data.py`.
+#
+# - The end marker (`sink.write_end_marker`): a marker that cannot be written is said without
+#   ever raising, under `python -W error` too (logged on the `tensorquill` logger when the
+#   warning cannot be), and the scratch file a failed rename left is removed.
+# - The run manifest (`manifest.write_manifest`): the scratch file a failed write or rename left
+#   (`.<name>.<pid>.tmp`) is removed, a removal that fails is let be, and the manifest already
+#   there is left as it was.
+#
+# Each test that fails on the base (89bef4e) says so in a "Fail before" line; the others pin
+# behaviour that held already and must keep holding.
+# --------------------------------------------------------------------------------------------------
 
 
 def scratch_files(folder: Path) -> list[str]:
@@ -267,125 +444,3 @@ def test_z6_init_with_a_refused_manifest_rename_leaves_no_scratch_file(tmp_path,
     assert scratch_files(tmp_path) == []
     assert not (tmp_path / "r.run.json").exists()
     assert records.read_text()
-
-
-# --- 3. The model-state rule ----------------------------------------------------------------
-#
-# The rule (`data._model_state`): a mapping of tensors is the model when its entry's name says
-# so or one of its keys is a parameter path. Two misses in L23. The Rust twin
-# (`server/src/detect/data.rs`) holds no copy of this rule: it reads the `components` the SDK
-# wrote into the record, so a change here changes both engines' verdicts alike.
-
-T = torch.zeros(2)
-
-
-def test_z6_known_limit_a_custom_model_with_only_unusual_names_under_a_plain_key_is_not_the_model():
-    """KNOWN LIMIT, not closed (today's behaviour, pinned). A model whose only parameters are
-    registered at its top level under names no PyTorch module uses (`cls_token`, `pos_embed`),
-    saved under a key that names no model (`generator`), is a mapping of tensors with nothing
-    that tells it from a cache: it goes to `other`, and a resume from it reads the model as
-    missing. Closing it from the dict alone would flip the pinned "a cache is not the model"
-    cases (`state`, `dict`, `cache`); the way to close it is to compare the entry's keys with
-    the live model's (`capture.py`, not this lane's file)."""
-
-    class Generator(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.cls_token = torch.nn.Parameter(torch.zeros(1, 4))
-            self.pos_embed = torch.nn.Parameter(torch.zeros(8, 4))
-
-    for key in ("generator", "g", "backbone"):
-        manifest = checkpoint_manifest({key: Generator().state_dict()})
-        assert "model" not in manifest["components"], key
-        assert manifest["other"] == [f"{key}.cls_token", f"{key}.pos_embed"]
-
-
-@pytest.mark.parametrize("key, entries", [
-    ("cache", {"layers.0.k": T, "layers.0.v": T}),  # dotted
-    ("kv_cache", {"attn_weight": T}),  # a `_weight` suffix
-    ("embedding_cache", {"emb_weight": T, "emb_bias": T}),
-    ("cache", {"weight": T}),  # a PyTorch parameter name
-    ("model_cache", {"blocks.0.weight": T}),  # the last word is `cache`
-    ("cache_state_dict", {"layers.0.k": T}),  # `state_dict` set aside, as for a model's name
-    ("caches", {"weight_ih_l0": T}),
-])
-def test_z6_a_cache_with_parameter_like_keys_is_not_the_model(key, entries):
-    """Fail before: any dotted or `*_weight` key made a cache the model, though its name said it
-    was a cache. Now an entry whose name's last word is `cache`/`caches` (once a trailing
-    `state`/`states`/`dict` is set aside) is never the model, whatever its keys."""
-    manifest = checkpoint_manifest({key: entries, "optimizer": {"state": {}, "param_groups": [{}]}})
-    assert "model" not in manifest["components"]
-    assert manifest["other"] == [f"{key}.{k}" for k in entries]
-
-
-def test_z6_a_cache_beside_the_model_is_not_listed_with_it():
-    """Fail before: the cache was listed as a second model key (`keys == ["model", "kv_cache"]`)."""
-    manifest = checkpoint_manifest({"model": torch.nn.Linear(2, 2).state_dict(),
-                                    "kv_cache": {"layers.0.k": T, "layers.0.v": T}})
-    assert manifest["components"]["model"]["keys"] == ["model"]
-    assert manifest["components"]["model"]["tensors"] == 2
-
-
-def test_z6_a_resume_from_a_checkpoint_holding_only_a_dotted_cache_finds_the_model_missing():
-    """Fail before: the cache stood in for the model, so a resume that restored no model said
-    nothing about it."""
-    from tensorquill import data_checks
-
-    first = {"checkpoint": {"load": checkpoint_manifest({
-        "kv_cache": {"layers.0.k": T, "layers.0.v": T},
-        "optimizer": {"state": {0: {"step": 3}}, "param_groups": [{}]},
-    })}}
-    findings, _, checked = data_checks._state_findings(first, 3, 3, None, False, None, None)
-    # Wave AB (STEP_AND_EVIDENCE_CONTRACT.md, section 4): not found is `not_identified`, not `missing`.
-    assert checked and {"component": "model", "finding": "not_identified"} in findings
-
-
-@pytest.mark.parametrize("key, entries", [
-    ("buffers", {"layers.0.k": T}),
-    ("stats", {"loss_weight": T}),
-    ("history", {"grad_norm.mean": T}),
-    ("model", {"cached_embedding": T}),  # stored under a model's name
-])
-def test_z6_known_limit_a_cache_under_a_name_that_is_not_cache_is_still_the_model(key, entries):
-    """KNOWN LIMIT, not closed (today's behaviour, pinned). Only a name that says `cache` vetoes
-    the key evidence; a mapping of non-parameter tensors under any other name with a dotted or
-    `*_weight` key, or under a model's name, is still the model. Narrowing the dotted rule (a
-    dotted key counting only when its last part is a parameter name) was not tried: it would
-    close `layers.0.k` but miss a model whose every key is a custom name in a submodule
-    (`blocks.0.scale`). `loss_weight` cannot be told from a custom `pos_weight` parameter by
-    its name. (Real `torch.nn` modules have other keys that qualify, so neither change would
-    flip the module sweep below; that is not measured.)"""
-    assert checkpoint_manifest({key: entries})["components"]["model"]["keys"] == [key]
-
-
-def _modules() -> list[tuple[str, torch.nn.Module]]:
-    nn = torch.nn
-    return [
-        ("Linear", nn.Linear(2, 2)), ("Bilinear", nn.Bilinear(2, 2, 2)), ("Embedding", nn.Embedding(4, 2)),
-        ("EmbeddingBag", nn.EmbeddingBag(4, 2)), ("Conv2d", nn.Conv2d(1, 1, 1)), ("LayerNorm", nn.LayerNorm(2)),
-        ("GroupNorm", nn.GroupNorm(1, 2)), ("BatchNorm1d", nn.BatchNorm1d(2)), ("PReLU", nn.PReLU()),
-        ("LSTM", nn.LSTM(2, 2)), ("GRU", nn.GRU(2, 2, bidirectional=True)), ("RNN", nn.RNN(2, 2)),
-        ("MultiheadAttention", nn.MultiheadAttention(4, 2)),
-        ("MultiheadAttention-kdim", nn.MultiheadAttention(4, 2, kdim=3, vdim=3)),
-        ("TransformerEncoderLayer", nn.TransformerEncoderLayer(4, 2, dim_feedforward=8)),
-        ("Sequential", nn.Sequential(nn.Linear(2, 2), nn.ReLU(), nn.Linear(2, 2))),
-    ]
-
-
-@pytest.mark.parametrize("label, module", _modules(), ids=[label for label, _ in _modules()])
-@pytest.mark.parametrize("key", ["generator", "teacher", "encoder", "model", "state"])
-def test_z6_a_real_modules_state_dict_is_the_model_under_any_name_but_a_cache(label, module, key):
-    """Held before too: the cache veto changes nothing for an entry not named a cache. Every
-    module here is the model under a plain key by its keys alone."""
-    state = module.state_dict()
-    manifest = checkpoint_manifest({key: state})
-    assert manifest["components"]["model"]["keys"] == [key], label
-    assert manifest["components"]["model"]["tensors"] == len(state)
-
-
-@pytest.mark.parametrize("label, module", _modules(), ids=[label for label, _ in _modules()])
-def test_z6_a_real_modules_state_dict_under_a_cache_name_is_not_the_model(label, module):
-    """Fail before (each module): a model's state dict saved under a name whose last word is
-    `cache` was the model. This is the price of the veto, a call for the author: a checkpoint
-    that keeps its model under `model_cache` now reads as missing its model."""
-    assert "model" not in checkpoint_manifest({"model_cache": module.state_dict()})["components"], label

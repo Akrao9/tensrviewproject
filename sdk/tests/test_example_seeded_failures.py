@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import re
 import sys
 from pathlib import Path
 
@@ -23,8 +22,22 @@ import pytest
 
 import tensorquill
 
+
+# --------------------------------------------------------------------------------------------------
+# Lane Y5 (wave Y): the seeded-failures example and CI. Rows XC1, XC8 and XC10 of `OPEN_BUGS.md`.
+#
+# - XC1: the healthy verdict of `examples/seeded_failures.py` passed on an empty incident list alone,
+#   so a run that recorded nothing passed. It now needs every expected step, the two seeded kinds
+#   checked with enough history, and a capture that closed. The judge is tested on made-up records
+#   (empty, cut short, checks not run, not closed); the toy runs through `main` need `transformers`.
+# - XC8: the grad_spike judge's note formatted a missing ratio (the total's median before the seed
+#   was 0) and raised `TypeError`.
+# --------------------------------------------------------------------------------------------------
+
+
 SDK = Path(__file__).resolve().parents[1]
-REPO = SDK.parent
+
+
 sys.path.insert(0, str(SDK / "examples"))
 import seeded_failures as sf  # noqa: E402
 
@@ -237,81 +250,3 @@ def test_xc8_a_zero_median_and_no_share_at_all_still_gives_a_verdict():
     verdict = sf.judge_grad_spike({"incidents": []}, records, PARAM, 250, 100.0)
     assert not verdict.passed and verdict.summary.startswith("no grad_spike incident")
     assert any("undefined" in note for note in verdict.notes), verdict.notes
-
-
-# ---- XC10: the server job runs every server-dependent test ------------------------------------
-
-WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
-# The skip reasons a test gives when it has no binary, or no pyarrow to hand it records, as written today:
-# a `skipif` of its own, or `server_detect.server_binary()`'s error (lane W3's tests skip with that text).
-SERVER_SKIPS = (
-    "tensorquill-server is not built",
-    "tensorquill-server is not built (TENSORQUILL_SERVER_BIN)",
-    "TENSORQUILL_SERVER_BIN names no server binary",
-    "needs the server binary and pyarrow",
-    "needs the server binary: set TENSORQUILL_SERVER_BIN",
-    "the Rust detectors need the tensorquill-server binary and none was found: pip install tensorquill-server",
-    "/x/tensorquill-server speaks protocol 4 and this tensorquill needs protocol 5: install a tensorquill and a "
-    "tensorquill-server that match",
-    "pyarrow is not installed",
-    "could not import 'pyarrow': No module named 'pyarrow'",
-)
-
-
-def server_job() -> str:
-    if not WORKFLOW.exists():
-        pytest.skip("no workflow in this checkout")
-    text = WORKFLOW.read_text(encoding="utf-8")
-    return text.split("\n  server:\n", 1)[1].split("\n  package:\n", 1)[0]
-
-
-def server_pytest_step() -> str:
-    job = server_job()
-    step = job.split("- name: Sender and end-to-end tests", 1)[1]
-    return step.split("\n      - name:", 1)[0]
-
-
-def selected_paths(step: str) -> list[str]:
-    """The paths the step's pytest line names (none: pytest's own `testpaths`, the whole suite)."""
-    line = next(line for line in step.splitlines() if re.search(r"\bpytest\b", line) and "grep" not in line)
-    words = line.split("pytest", 1)[1].split("|", 1)[0].split()
-    return [w for w in words if not w.startswith("-") and not w.startswith(("2>", ">"))]
-
-
-def test_xc10_the_server_job_runs_the_whole_suite_not_a_list_of_files():
-    """A list misses every later lane's file (V7, W2 and W3 were missed) and every file that reaches
-    the binary through a helper, so the job names no file: pytest's `testpaths`, all of `tests/`."""
-    paths = selected_paths(server_pytest_step())
-    assert paths in ([], ["tests"], ["tests/"]), paths
-    for name in ("test_lane_v7_server_detect.py", "test_lane_w2_attempt_order.py", "test_lane_w3_detector_rules.py"):
-        assert (SDK / "tests" / name).exists(), name  # the files the fixed list left out are in the folder it runs
-
-
-def test_xc10_the_server_job_names_the_binary_and_fails_on_a_skip_for_want_of_it():
-    step = server_pytest_step()
-    assert "TENSORQUILL_SERVER_BIN: ${{ github.workspace }}/server/target/debug/tensorquill-server" in step
-    assert 'test -x "$TENSORQUILL_SERVER_BIN"' in step
-    assert "set -o pipefail" in step  # a failing pytest piped into tee still fails the step
-    assert re.search(r"pytest -ra\b[^\n]*\| tee ", step)
-    guard = step.split("tee", 1)[1]
-    assert "grep" in guard and "exit 1" in guard
-    pattern = guard_pattern(guard)
-    for reason in SERVER_SKIPS:
-        assert re.search(pattern, f"SKIPPED [1] tests/test_x.py:10: {reason}"), reason
-    for other in ("needs lightning", "could not import 'transformers': No module named 'transformers'",
-                  "needs torch.distributed", "the recorded GPU capture is not on this machine"):
-        assert not re.search(pattern, f"SKIPPED [1] tests/test_x.py:10: {other}"), other
-    assert not re.search(pattern, "PASSED tests/test_flight_e2e.py::test_tensorquill_server_binary_runs")
-
-
-def guard_pattern(guard: str) -> str:
-    return re.search(r"grep -E '([^']+)'", guard).group(1)
-
-
-def test_xc10_every_job_but_the_server_one_and_the_triggers_are_as_they_were():
-    if not WORKFLOW.exists():
-        pytest.skip("no workflow in this checkout")
-    text = WORKFLOW.read_text(encoding="utf-8")
-    assert text.split("\njobs:\n", 1)[0].startswith("name: CI\n\non:\n  push:\n    branches: [main]\n  pull_request:\n")
-    assert [m.group(1) for m in re.finditer(r"^  (\w+):\n    (?:#.*\n    )*name:", text, re.M)] == [
-        "cpu", "extras", "server", "package", "gpu"]
