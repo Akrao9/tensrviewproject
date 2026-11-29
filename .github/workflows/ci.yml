@@ -34,12 +34,13 @@ defaults:
 
 env:
   # How the sharded jobs below (extras and server) split the SDK suite, run by each shard before its tests. Every
-  # test file under tests/ is given to one shard, a whole file at a time, the heaviest first, each to the shard with
-  # the least planned time; a file's weight is its measured seconds from the job's table, or else its size in bytes
-  # times the job's seconds a byte (so a new file is placed without anyone editing a list). The plan is the same in
-  # every shard of a job, and each shard runs pytest over the whole of `testpaths` with every other shard's files
-  # ignored: a file the plan did not know would run in every shard, never in none, and the shards-check job fails on
-  # it. The weights only balance the shards; which tests run is checked by the shards-check job.
+  # test file pytest would collect under tests/ (test_*.py or *_test.py, in any folder) is given to one shard, a
+  # whole file at a time, the largest first, each to the shard with the least planned time; a file's weight is its
+  # size in bytes times the job's seconds a byte. No file is named anywhere, so files renamed, moved or merged are
+  # placed by the same rule. The plan is the same in every shard of a job, and each shard runs pytest over the whole
+  # of `testpaths` with every other shard's files ignored: a file the plan did not know would run in every shard,
+  # never in none, and the shards-check job fails on it. The weights only balance the shards; which tests run is
+  # checked by the shards-check job.
   SHARD_PLAN: |
     import os, shlex
     from pathlib import Path
@@ -47,18 +48,13 @@ env:
     total, index = int(os.environ["SHARD_TOTAL"]), int(os.environ["SHARD_INDEX"])
     tests = Path("tests").resolve()
     files = sorted({path for pattern in ("test_*.py", "*_test.py") for path in tests.rglob(pattern)})
-    seconds = {}
-    for line in os.environ.get("SHARD_SECONDS", "").splitlines():
-        if line.strip():
-            value, file_name = line.split()
-            seconds[file_name] = float(value)
     per_byte = float(os.environ["SHARD_SECONDS_PER_BYTE"])
 
     def name(path):
         return path.relative_to(tests.parent).as_posix()
 
     def weight(path):
-        return seconds.get(name(path), path.stat().st_size * per_byte)
+        return path.stat().st_size * per_byte
 
     load = [0.0] * total
     load[0] = float(os.environ.get("SHARD_HEAD_START", "0"))
@@ -163,31 +159,9 @@ jobs:
           SHARD_INDEX: ${{ matrix.shard }}
           # Shard 1 also runs the steps after the tests, about 100 s.
           SHARD_HEAD_START: 100
-          # Seconds a file took in this job on 8f1d9b4 (run 46263403248, Nov 29, 2026, read from the log's line
-          # times), for the files of 20 s or more; the others are weighed by their size.
-          SHARD_SECONDS_PER_BYTE: "0.00015"
-          SHARD_SECONDS: |
-            100 tests/test_mcp_server.py
-            93 tests/test_lane_af_c_identity.py
-            86 tests/test_wave_af_seams.py
-            85 tests/test_lane_z4_driver.py
-            79 tests/test_runs_compare.py
-            77 tests/test_overhead_harness.py
-            73 tests/test_lane_ai2_frameworks.py
-            72 tests/test_compact.py
-            64 tests/test_lane_aa1_writer.py
-            61 tests/test_run_id_ranks.py
-            50 tests/test_lane_af_e_docs.py
-            48 tests/test_lane_fr3_end_and_beat.py
-            39 tests/test_lane_ab4_driver.py
-            37 tests/test_thresholds_line.py
-            31 tests/test_lane_ai1_compiler_gate.py
-            30 tests/test_wave_ai_loader_delay.py
-            28 tests/test_lane_ad6_huggingface.py
-            23 tests/test_lane_ad3_capture.py
-            23 tests/test_seeded_failures.py
-            22 tests/test_lane_aa6_driver.py
-            20 tests/test_lane_ar5_second_writer.py
+          # The job's whole suite in seconds over the test files' bytes, on 8f1d9b4 (run 46263403248, Nov 29, 2026);
+          # it only puts a head start, if any, on the same scale as the files.
+          SHARD_SECONDS_PER_BYTE: "0.00037"
         run: python -c "$SHARD_PLAN"
       - name: List every test and this shard's tests
         env:
@@ -351,43 +325,9 @@ jobs:
         env:
           SHARD_TOTAL: 4
           SHARD_INDEX: ${{ matrix.shard }}
-          # Seconds a file took in this job on 8f1d9b4 (run 46263403248, Nov 29, 2026, read from the log's line
-          # times), for the files of 20 s or more; the others are weighed by their size.
-          SHARD_SECONDS_PER_BYTE: "0.00018"
-          SHARD_SECONDS: |
-            251 tests/test_trigger.py
-            173 tests/test_lane_af_c_identity.py
-            170 tests/test_lane_af_w_watch.py
-            166 tests/test_wave_af_seams.py
-            161 tests/test_lane_z4_driver.py
-            102 tests/test_mcp_server.py
-            88 tests/test_thresholds_line.py
-            80 tests/test_compact.py
-            77 tests/test_all_ranks_rust.py
-            74 tests/test_overhead_harness.py
-            72 tests/test_runs_compare.py
-            69 tests/test_watch_all_ranks.py
-            68 tests/test_reader_thresholds.py
-            64 tests/test_lane_af_e_docs.py
-            63 tests/test_lane_aa1_writer.py
-            57 tests/test_lane_ab4_driver.py
-            55 tests/test_starting_bound.py
-            54 tests/test_two_ranks_e2e.py
-            53 tests/test_run_id_ranks.py
-            51 tests/test_wave_ah_mcp_lookup.py
-            48 tests/test_flight_e2e.py
-            47 tests/test_lane_aa6_driver.py
-            47 tests/test_lane_fr3_end_and_beat.py
-            43 tests/test_lane_ae7_server.py
-            43 tests/test_server_detect.py
-            31 tests/test_lane_ai1_compiler_gate.py
-            30 tests/test_wave_ai_loader_delay.py
-            25 tests/test_lane_ad2_server.py
-            23 tests/test_watch_rust.py
-            22 tests/test_lane_ad3_capture.py
-            21 tests/test_object_store_e2e.py
-            20 tests/test_fsdp_probe_guard.py
-            20 tests/test_lane_ar5_second_writer.py
+          # The job's whole suite in seconds over the test files' bytes, on 8f1d9b4 (run 46263403248, Nov 29, 2026);
+          # it only puts a head start, if any, on the same scale as the files.
+          SHARD_SECONDS_PER_BYTE: "0.00065"
         run: python -c "$SHARD_PLAN"
       - name: List every test and this shard's tests
         env:
