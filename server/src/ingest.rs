@@ -3191,6 +3191,10 @@ impl Ingest {
         self.write_watchdog().await;
         let now = Instant::now();
         let live = self.watchdog.statuses(now, true);
+        #[cfg(test)]
+        if let Some(run) = injected::run_between_views(self as *const Self as usize) {
+            self.watchdog.stream_opened(&(run, 0), now);
+        }
         let mut stopped = self.with_data(self.watchdog.statuses(now, false));
         stopped.retain(|run_id, _| live[run_id]["summary"] != "finished");
         self.write_statuses(stopped, &std::collections::HashSet::new()).await;
@@ -4486,6 +4490,20 @@ mod injected {
     /// that run at once do not set off each other's.
     pub(super) fn arm(run: &str, point: Point) {
         locked(&ARMED).push((run.to_string(), point));
+    }
+
+    /// Lane FR-4, round 7: a run whose first rank the next `write_watchdog_stopped` of the ingest at `ingest` (its
+    /// address) takes between its two looks at the ranks, once.
+    static BETWEEN_VIEWS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+    pub(super) fn arm_run_between_views(ingest: usize, run: &str) {
+        locked(&BETWEEN_VIEWS).push((ingest, run.to_string()));
+    }
+
+    pub(super) fn run_between_views(ingest: usize) -> Option<String> {
+        let mut armed = locked(&BETWEEN_VIEWS);
+        let at = armed.iter().position(|(armed, _)| *armed == ingest)?;
+        Some(armed.remove(at).1)
     }
 
     pub(super) fn here(run: &str, point: Point) {

@@ -3474,3 +3474,296 @@ async fn a_beat_after_a_stop_notice_or_naming_no_attempt_is_news_for_a_settled_r
         assert_eq!(ranks_named(&status.to_string()), ranks, "{run}");
     }
 }
+
+// --- round 7 of the lane's review --------------------------------------------------------------------------
+
+/// A beat file as the SDK writes it but naming no attempt (the reader takes it as it is), with the stop it
+/// carries when \`stop\` is given.
+fn beat_naming_no_attempt(run: &str, rank: i32, stop: Option<&str>) -> FolderBeat {
+    let mut text = json!({"marker": "tensorquill_beat", "version": 1, "run_id": run, "rank": rank, "phase": "train",
+                          "work": 5, "beat": 9, "interval_seconds": 15.0});
+    if let Some(reason) = stop {
+        text["capture_stopped"] = json!(reason);
+        text["capture_stopped_step"] = json!(3);
+    }
+    let beat = read_beat_file(text.to_string().as_bytes(), run, rank).unwrap();
+    assert_eq!(beat.attempt, None);
+    beat
+}
+
+/// Round 7, item 1 (the coordinator's decision): no beat moves a settled rank's state backwards. After a restart,
+/// for runs settled before any beat of theirs was looked at, a beat file naming no attempt is nothing new, whether
+/// the rank finished over a stream, was closed by its end marker, or was ended by a stop notice (the run then
+/// abandoned); so is the stop-noticed rank's own beat of its attempt, carrying its stop; and so is a beat naming
+/// an attempt older than the one the rank settled with (placed before it in the store's \`attempts.json\`, as an
+/// attempt that does not own the rank is never taken: contract 1). Each run stays let go of and its watchdog.json
+/// byte-equal. Until round 7 the beat naming no attempt brought the run back as a resume: the rank read
+/// \`starting\` with no last step and no end, the run \`active\`, and a stop-noticed run no longer abandoned; the
+/// older attempt's beat did the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_beat_moves_a_settled_rank_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = || IngestConfig {
+        abandon_after: Duration::from_millis(300),
+        ..let_go_config()
+    };
+    let (streamed, closed, stopped, older) = ("fr4-r7-streamed", "fr4-r7-closed", "fr4-r7-stopped", "fr4-r7-older");
+    {
+        let server = start(dir.path(), config()).await;
+        let ingest = &server.ingest;
+        finish_rank(&server, streamed, 0, ATTEMPT).await;
+        finish_rank(&server, older, 0, ATTEMPT).await;
+        finish_rank(&server, older, 0, RESUMED).await;
+        for (run, end) in [
+            (closed, RankEnd::closed("closed", None)),
+            (stopped, RankEnd::capture_stopped("sink_error", Some(3))),
+        ] {
+            let mut rows = ingest.folder_rows(run, 0).unwrap();
+            rows.put(batch_of(run, 0, ATTEMPT, 0..5), fmeta(run, 0, &(0..5), 50).as_bytes())
+                .await
+                .unwrap();
+            rows.close().await.unwrap();
+            ingest.folder_end(run, 0, Some(end), Some(ATTEMPT)).await.unwrap();
+            ingest.folder_liveness(run, 0, None).await.unwrap();
+        }
+        let started = Instant::now();
+        while !ingest.watchdog_statuses().is_empty() {
+            assert!(
+                started.elapsed() < BOUND,
+                "not let go of: {:?}",
+                ingest.watchdog_statuses()
+            );
+            ingest.write_watchdog().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let runs = [streamed, closed, stopped, older];
+    let texts: Vec<String> = runs.iter().map(|run| status_text(dir.path(), run)).collect();
+    let settled: Value = serde_json::from_str(&texts[3]).unwrap();
+    assert_eq!(settled["ranks"][0]["attempt"], RESUMED, "{settled}");
+    for restart in 0..2 {
+        let server = start(dir.path(), config()).await;
+        let ingest = &server.ingest;
+        ingest.restore_watchdog().await.unwrap();
+        let mut stop_beat = beat_of(stopped, 0, ATTEMPT, 9);
+        stop_beat.capture_stopped = Some("sink_error".into());
+        let looks = [
+            (streamed, beat_naming_no_attempt(streamed, 0, None)),
+            (closed, beat_naming_no_attempt(closed, 0, None)),
+            (stopped, beat_naming_no_attempt(stopped, 0, Some("sink_error"))),
+            (stopped, stop_beat),
+            (older, beat_of(older, 0, ATTEMPT, 7)),
+        ];
+        for (run, beat) in &looks {
+            assert!(
+                !ingest.folder_beat(run, 0, beat).await.unwrap(),
+                "restart {restart}: {run} took {beat:?}"
+            );
+        }
+        ingest.write_watchdog().await;
+        ingest.write_watchdog().await;
+        for (run, before) in runs.iter().zip(&texts) {
+            assert!(
+                !ingest.watchdog_statuses().contains_key(*run),
+                "restart {restart}: {run} came back"
+            );
+            assert_eq!(
+                &status_text(dir.path(), run),
+                before,
+                "restart {restart}: {run} was rewritten"
+            );
+        }
+    }
+}
+
+/// A folder's batch with no \`step\` column: refused for its key column (RS10) whatever its rows.
+fn batch_without_steps(run: &str, rank: i32) -> RecordBatch {
+    let rows = batch_of(run, rank, ATTEMPT, 5..8);
+    let kept: Vec<usize> = (0..rows.num_columns())
+        .filter(|at| rows.schema().field(*at).name() != "step")
+        .collect();
+    rows.project(&kept).unwrap()
+}
+
+/// A folder reader's replay of a rank whose file holds a line refused for its key column: rows 0..5, the refused
+/// batch, then (a new \`FolderRows\`, as after a refusal) rows 5..8. Whether the refused batch was refused.
+async fn replay_with_a_refusal(ingest: &Arc<Ingest>, run: &str) -> bool {
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    rows.put(batch_of(run, 0, ATTEMPT, 0..5), fmeta(run, 0, &(0..5), 50).as_bytes())
+        .await
+        .unwrap();
+    let refused = rows
+        .put(batch_without_steps(run, 0), fmeta(run, 0, &(5..8), 80).as_bytes())
+        .await
+        .is_err_and(|status| status.code() == tonic::Code::InvalidArgument);
+    drop(rows);
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    rows.put(batch_of(run, 0, ATTEMPT, 5..8), fmeta(run, 0, &(5..8), 110).as_bytes())
+        .await
+        .unwrap();
+    rows.close().await.unwrap();
+    refused
+}
+
+/// Round 7, item 2: a batch refused for good is counted once (DETECTOR_RULES part 8), also when it is sent again
+/// after a restart: the rank's last refusal is carried in its status, so a restarted server knows it. For a settled
+/// run let go of, the replay of the reader that started again (the rows, the refused batch, the rows after it,
+/// the beat, the end) is nothing new: the run stays let go of and its watchdog.json byte-equal, restart after
+/// restart. For a run still held (no end yet), the batch sent again after each of three restarts leaves
+/// \`refused_batch_keys\` at one. Until round 7 the count was kept in the rank's buffer, which a restart or a
+/// letting go throws away: it went 1, 2, 3, 4, and the settled run came back at each restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_batch_sent_again_after_restarts_is_counted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (settled, held) = ("fr4-r7-refused-settled", "fr4-r7-refused-held");
+    {
+        let server = start(dir.path(), let_go_config()).await;
+        let ingest = &server.ingest;
+        for run in [settled, held] {
+            assert!(replay_with_a_refusal(ingest, run).await, "{run}: not refused");
+            ingest.folder_beat(run, 0, &beat_of(run, 0, ATTEMPT, 5)).await.unwrap();
+        }
+        ingest
+            .folder_end(settled, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+        ingest.write_watchdog().await;
+        ingest.write_watchdog().await;
+        assert!(!ingest.watchdog_statuses().contains_key(settled));
+        assert!(ingest.watchdog_statuses().contains_key(held));
+    }
+    let before = status_text(dir.path(), settled);
+    let first: Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(first["ranks"][0]["refused_batch_keys"], json!({"step": 1}), "{first}");
+    for restart in 0..3 {
+        let server = start(dir.path(), let_go_config()).await;
+        let ingest = &server.ingest;
+        ingest.restore_watchdog().await.unwrap();
+        for run in [settled, held] {
+            assert!(
+                replay_with_a_refusal(ingest, run).await,
+                "restart {restart}: {run} not refused"
+            );
+        }
+        ingest
+            .folder_beat(settled, 0, &beat_of(settled, 0, ATTEMPT, 5))
+            .await
+            .unwrap();
+        ingest
+            .folder_end(settled, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+            .await
+            .unwrap();
+        ingest.write_watchdog().await;
+        ingest.write_watchdog().await;
+        assert!(
+            !ingest.watchdog_statuses().contains_key(settled),
+            "restart {restart}: came back"
+        );
+        assert_eq!(status_text(dir.path(), settled), before, "restart {restart}: rewritten");
+        let entry = &ingest.watchdog_statuses()[held]["ranks"][0];
+        assert_eq!(
+            entry["refused_batch_keys"],
+            json!({"step": 1}),
+            "restart {restart}: {entry}"
+        );
+        eprintln!(
+            "restart {restart}: the held rank's rows_not_newer {} (its replay's rows already stored)",
+            entry["rows_not_newer"]
+        );
+    }
+}
+
+/// Round 7, item 6: with its standard error a pipe nobody reads (closed at the start), the server serves as
+/// before: a stream's rows are acknowledged and stored and its rank finishes, a refused stream's call ends with
+/// its refusal, and the server still serves and stops cleanly. The lines it cannot write are dropped
+/// (\`say_err!\`): until round 7 the line written as a stream ended (on the stream's own task) panicked there,
+/// and the refusal it was to send after it never went.
+#[test]
+fn a_server_whose_standard_error_is_closed_serves_as_before() {
+    use std::io::BufRead;
+    let dir = tempfile::Builder::new()
+        .prefix("fr4-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let store = dir.path().join("store");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .args(["--listen", "127.0.0.1:0", "--store"])
+        .arg(&store)
+        .args(["--watchdog-seconds", "0.5", "--catalog", "off"])
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .env("XDG_CACHE_HOME", dir.path().join("cache"))
+        .env("TMPDIR", dir.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let address = loop {
+        let line = lines.next().expect("the server ended before it listened").unwrap();
+        if let Some(address) = line.strip_prefix("tensorquill-server listening on ") {
+            break format!("http://{address}");
+        }
+    };
+    std::thread::spawn(move || for _ in lines {});
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let run = "fr4-r7-stderr";
+        let end = json!({"state": "closed", "outcome": "closed"});
+        for rank in 0..2 {
+            let mut all = msgs_of(
+                run,
+                rank,
+                batch_of(run, rank, ATTEMPT, 0..5),
+                &meta_of(run, rank, &(0..5), 50, ATTEMPT, None),
+                true,
+            );
+            all.extend(msgs_of(
+                run,
+                rank,
+                batch(run, 0..0),
+                &meta_of(run, rank, &(0..0), 50, ATTEMPT, Some(&end)),
+                false,
+            ));
+            let (acks, status) = put(&address, all).await;
+            assert_eq!(
+                (acks.last().copied(), status.map(|s| s.code())),
+                (Some(50), None),
+                "rank {rank}"
+            );
+        }
+        let refused = msgs_of(
+            run,
+            2,
+            batch_without_steps(run, 2),
+            &meta_of(run, 2, &(5..8), 80, ATTEMPT, None),
+            true,
+        );
+        let (_, status) = put(&address, refused).await;
+        assert_eq!(
+            status.map(|s| s.code()),
+            Some(tonic::Code::InvalidArgument),
+            "the refusal"
+        );
+        let path = store.join("runs").join(run).join("watchdog.json");
+        until("both ranks finished", || {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .is_some_and(|status| (0..2).all(|rank| status["ranks"][rank]["state"] == "finished"))
+        })
+        .await;
+        let again = msgs_of(
+            "fr4-r7-after",
+            0,
+            batch_of("fr4-r7-after", 0, ATTEMPT, 0..3),
+            &meta_of("fr4-r7-after", 0, &(0..3), 30, ATTEMPT, None),
+            true,
+        );
+        assert_eq!(put(&address, again).await.0.last().copied(), Some(30), "served after");
+    });
+    assert_eq!(stored_steps(&store, "fr4-r7-stderr"), [0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
+    // SAFETY: a signal sent to the child this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}

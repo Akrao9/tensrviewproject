@@ -137,3 +137,72 @@ async fn a_panic_s_reset_of_the_buffer_leaves_nothing_held() {
         })
     );
 }
+
+// --- round 7 of the lane's review ------------------------------------------------------------------------
+
+/// Round 7, item 4: the last write before a stop takes the stopped statuses and the live ones from two looks at
+/// the ranks; a run whose first rank is taken between them is in the one and not the other. It is written as
+/// stopped (a run missing from the live view is not finished), and the write never panics: until round 7 the
+/// live view was indexed by the stopped view's keys, "no entry found for key", and the server exited 101 at its
+/// stop (once in five runs of lane FR-2's restart test).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_taken_between_the_two_looks_of_the_last_write_is_written_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+    let config = IngestConfig {
+        detect: false,
+        flush_interval: Duration::from_secs(3600),
+        ..IngestConfig::default()
+    };
+    let ingest = Ingest::new(Storage::new(store, "".into()), config);
+    ingest
+        .watchdog
+        .stream_opened(&("fr4-before".to_string(), 0), std::time::Instant::now());
+    injected::arm_run_between_views(Arc::as_ptr(&ingest) as usize, "fr4-between");
+    ingest.write_watchdog_stopped().await;
+    for run in ["fr4-before", "fr4-between"] {
+        let status = ingest.storage.read_status(run).await.unwrap().unwrap();
+        assert_eq!(status["server_running"], false, "{run}: {status}");
+    }
+}
+
+/// Round 7, item 3: making room in what is remembered of the runs let go of costs the same whatever the number of
+/// runs pinned meanwhile: 2,000 runs inserted, pinned and unpinned past a cap of 64 take under 4 times as long
+/// (and 200 ms) with 6,400 runs pinned as with 200 (until round 7 each insert and unpin walked every pinned run: a mass
+/// comeback of 10,000 runs took 113 s where the base took 58 s). The pinned runs all stay.
+#[test]
+fn making_room_in_the_memory_costs_the_same_whatever_the_runs_pinned() {
+    fn cpu() -> Duration {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid timespec for the calling thread's CPU clock.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+    let measure = |pinned: usize| {
+        let mut runs = super::LetGoRuns::new(64, usize::MAX);
+        for i in 0..pinned {
+            let run = format!("pinned-{i}");
+            runs.pin(&run);
+            runs.insert(run, None);
+        }
+        let started = cpu();
+        for i in 0..2000 {
+            let run = format!("new-{i}");
+            runs.pin(&run);
+            runs.insert(run.clone(), None);
+            runs.unpin(&run);
+        }
+        let took = cpu() - started;
+        assert!(
+            (0..pinned).all(|i| runs.contains(&format!("pinned-{i}"))),
+            "a pinned run was forgotten"
+        );
+        assert_eq!(runs.len(), pinned.max(64));
+        took
+    };
+    let (few, many) = (measure(200), measure(6_400));
+    assert!(
+        many < few * 4 + Duration::from_millis(200),
+        "200 pinned: {few:?}; 6,400 pinned: {many:?}"
+    );
+}
