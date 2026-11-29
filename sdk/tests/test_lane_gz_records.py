@@ -1,0 +1,341 @@
+"""Lane GZ: the records file in gzip members (the owner's decision of Nov 28, 2026).
+
+- The form: `<run_id>.rank<N>.jsonl.gz`, gzip members joined end to end, one for each `write` of the sink (each
+  batch the writer thread flushes), each holding the same JSON lines; an ordinary `.gz` (`gzip.decompress` reads
+  it). `init(compress="gzip")` or `TENSORQUILL_COMPRESS=gzip` asks for it; the plain `.jsonl` stays the default.
+- The one reading rule (`sink.read_members`), held to the shared cases the server's folder reader is held to
+  (`fixtures/gz_members/cases.json`): a member being written is waited on, a cut one a later member follows is
+  one line that is not JSON (`sink.CUT_LINE`), counted where a torn line is.
+- Every reader takes both forms, the side files keep the stem `<run_id>.rank<N>`, and a rank with both forms
+  in one folder is read from the plain file and said, never merged.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import io
+import json
+import os
+import random
+import sys
+import warnings
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+import tensorquill
+from tensorquill import beatfile, compare, evidence, flight, manifest, mcp_server, runs, sink
+
+HERE = Path(__file__).resolve().parent
+CASES = json.loads((HERE / "fixtures" / "gz_members" / "cases.json").read_text())
+sys.path.insert(0, str(HERE))
+import record_generator  # noqa: E402
+
+
+def _case(name: str) -> dict:
+    return next(case for case in CASES["cases"] if case["name"] == name)
+
+
+def _read(data: bytes, final: bool, most: int = sink.MEMBER_MOST_BYTES) -> sink.MembersRead:
+    return sink.read_members(io.BytesIO(data), 0, len(data), final=final, most=most)
+
+
+# --- The reading rule -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", [case["name"] for case in CASES["cases"]])
+def test_each_shared_case_reads_as_written_down(name):
+    case = _case(name)
+    data = base64.b64decode(case["bytes"])
+    for mode, final in (("live", False), ("whole", True)):
+        got = _read(data, final, case["most"])
+        want = case[mode]
+        assert (got.end, got.cut, got.members, got.waiting) == (want["end"], want["cut"], want["members"],
+                                                                 want["waiting"]), (name, mode)
+        assert got.data == base64.b64decode(want["text"]), (name, mode)
+
+
+def test_the_named_cases_hold_what_their_names_say():
+    three = base64.b64decode(_case("three_members")["bytes"])
+    assert _read(three, False).data == gzip.decompress(three)  # an ordinary .gz, read whole by Python's gzip
+    cut = base64.b64decode(_case("last_cut_at_75")["bytes"])
+    live, whole = _read(cut, False), _read(cut, True)
+    assert live.waiting and live.cut == 0 and live.members == 2
+    assert whole.cut == 1 and whole.data.endswith(sink.CUT_LINE) and whole.end == len(cut)
+    after = _read(base64.b64decode(_case("cut_then_member_10")["bytes"]), False)
+    assert after.cut == 1 and not after.waiting and after.data.count(sink.CUT_LINE) == 1
+    assert _read(base64.b64decode(_case("python_gzip_module")["bytes"]), False).members == 2
+    assert _read(base64.b64decode(_case("no_newline_member")["bytes"]), False).data.count(b"\n") == 2
+    with pytest.raises(EOFError):  # Python's gzip refuses a cut file, which is why every reader goes by members
+        gzip.decompress(cut)
+
+
+def test_every_cut_of_a_member_waits_live_and_is_one_cut_line_once_a_member_follows():
+    one = sink.gzip_member(b"".join(record_generator.line({"run_id": "r", "rank": 0, "attempt": 1, "step": s}).encode()
+                                    + b"\n" for s in range(9)))
+    for at in range(1, len(one)):
+        live = _read(one[:at], False)
+        assert live.waiting and live.end == 0 and live.members == 0, at
+        joined = _read(one[:at] + one, False)
+        assert (joined.cut, joined.members, joined.end) == (1, 1, at + len(one)), at
+        assert joined.data.startswith(sink.CUT_LINE)
+
+
+def test_a_member_over_the_bound_is_read_no_further_than_it():
+    big = sink.gzip_member(b"x" * 5000 + b"\n")
+    got = _read(big + sink.gzip_member(b"{}\n"), False, most=1000)
+    assert got.cut == 1 and got.data == sink.CUT_LINE + b"{}\n"
+
+
+# --- The writer -------------------------------------------------------------------------------------------
+
+
+def _records(n: int, run_id: str = "gzw", start: int = 0) -> list[dict]:
+    return [{"schema_version": 1, "run_id": run_id, "rank": 0, "attempt": 1, "step": step, "ts": 1.5,
+             "grad_norm": step / 7, "loss": float("nan") if step == 3 else 0.5} for step in range(start, start + n)]
+
+
+def test_the_sink_writes_one_member_a_write_and_the_same_lines_as_the_plain_form(tmp_path):
+    plain, gz = sink.JsonlSink(tmp_path / "a.rank0.jsonl"), sink.JsonlSink(tmp_path / "a.rank0.jsonl.gz")
+    assert (plain.compress, gz.compress) == (None, "gzip")
+    for block in (_records(49), _records(1, start=49), _records(7, start=50)):
+        plain.write(block)
+        gz.write(block)
+    plain.close()
+    gz.close()
+    data = (tmp_path / "a.rank0.jsonl.gz").read_bytes()
+    assert gzip.decompress(data) == (tmp_path / "a.rank0.jsonl").read_bytes()
+    assert _read(data, False).members == 3
+
+
+def test_a_write_past_the_member_size_is_split_at_line_ends(tmp_path, monkeypatch):
+    monkeypatch.setattr(sink, "MEMBER_WRITE_BYTES", 500)
+    path = tmp_path / "s.rank0.jsonl.gz"
+    written = sink.JsonlSink(path)
+    written.write(_records(40))
+    written.close()
+    got = _read(path.read_bytes(), False)
+    assert got.members > 1 and got.cut == 0
+    assert [json.loads(line)["step"] for line in got.data.splitlines()] == list(range(40))
+
+
+def test_a_bad_level_is_refused():
+    with pytest.raises(ValueError):
+        sink.JsonlSink("x.rank0.jsonl.gz", level=0)
+
+
+# --- Names: one stem for both forms -----------------------------------------------------------------------
+
+
+def test_the_files_beside_keep_the_stem_in_both_forms(tmp_path):
+    for name in ("run.a.rank3.jsonl", "run.a.rank3.jsonl.gz"):
+        path = tmp_path / name
+        assert sink.records_stem(path) == "run.a.rank3"
+        assert sink.end_marker_path(path).name == "run.a.rank3.end.json"
+        assert sink.stop_notice_path(path).name == "run.a.rank3.stop.json"
+        assert beatfile.beat_file_path(path).name == "run.a.rank3.beat.json"
+        assert flight.offset_path(path).name == "run.a.rank3.offset"
+        assert manifest.rank_settings_path(path, "run.a", 3).name == "run.a.rank3.settings.json"
+        assert manifest.run_id_of_file(path) == "run.a"
+        assert sink.records_file_parts(path) == ("run.a", 3, None)
+        assert evidence.default_evidence_path(path, []).name == "run.a.rank3.evidence.json"
+    assert sink.records_file_parts("x.rank0.77.jsonl.gz") == ("x", 0, 77)
+    assert sink.records_file_name("x", 2, compress="gzip") == "x.rank2.jsonl.gz"
+    assert flight.offset_path("other.json").name == "other.offset"
+
+
+# --- Every reader takes both forms ------------------------------------------------------------------------
+
+
+def _both(tmp_path: Path, text: bytes, members: int = 4, seed: int = 0) -> tuple[Path, Path]:
+    """`text` as a plain file and as gzip members cut at random line ends, in two folders."""
+    rng = random.Random(seed)
+    (tmp_path / "plain").mkdir(exist_ok=True)
+    (tmp_path / "gz").mkdir(exist_ok=True)
+    name = "run.rank0"
+    plain, gz = tmp_path / "plain" / f"{name}.jsonl", tmp_path / "gz" / f"{name}.jsonl.gz"
+    plain.write_bytes(text)
+    lines = text.splitlines(keepends=True)
+    cuts = sorted(rng.sample(range(1, max(len(lines), 2)), min(members - 1, max(len(lines) - 1, 0))))
+    pieces = [b"".join(lines[a:b]) for a, b in zip([0, *cuts], [*cuts, len(lines)])]
+    gz.write_bytes(b"".join(sink.gzip_member(piece) for piece in pieces if piece))
+    return plain, gz
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4])
+def test_the_evidence_of_a_gzip_file_is_the_plain_file_s(tmp_path, seed):
+    case = record_generator.generate(seed)
+    text = next(iter(case.files().values())).encode()
+    plain, gz = _both(tmp_path, text, members=5, seed=seed)
+    assert evidence.read_jsonl(plain) == evidence.read_jsonl(gz)
+    assert evidence.load_records(plain, all_attempts=True) == evidence.load_records(gz, all_attempts=True)
+    one, two = evidence.build_evidence(plain), evidence.build_evidence(gz)
+    for kept in (one, two):
+        kept.pop("run", None)
+        kept.pop("source", None)
+    assert json.dumps(one, sort_keys=True, default=str) == json.dumps(two, sort_keys=True, default=str)
+
+
+def test_a_cut_member_is_one_line_left_out_for_every_whole_file_reader(tmp_path):
+    first = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(5)))
+    second = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(5, start=5)))
+    path = tmp_path / "gzw.rank0.jsonl.gz"
+    path.write_bytes(first + second[: len(second) // 2] + second)
+    records, left_out = evidence.read_jsonl(path)
+    assert [r["step"] for r in records] == list(range(10)) and left_out == 1
+    with pytest.raises(ValueError):  # as for a torn line: callers read the whole lines and count it
+        evidence.load_records(path)
+    assert evidence.build_evidence(path)["lines_left_out"] == 1
+    found, skipped = mcp_server._complete_lines(path)
+    assert len(found) == 10 and skipped == 1
+    assert [r["step"] for r in compare._whole_lines(path, 0)] == list(range(10))
+    assert [record["step"] for _, record in runs._file_lines(path)] == list(range(10))
+
+
+def test_the_watcher_reads_a_member_once_it_is_complete(tmp_path):
+    path = tmp_path / "gzw.rank0.jsonl.gz"
+    member = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(4)))
+    path.write_bytes(member[:10])
+    tail = evidence._Tail(path, None)
+    assert not tail.poll() and tail.records == []
+    with path.open("ab") as file:
+        file.write(member[10:])
+    assert tail.poll() and [r["step"] for r in tail.records] == [0, 1, 2, 3]
+    with path.open("ab") as file:
+        file.write(sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(2, start=4))))
+    assert tail.poll() and [r["step"] for r in tail.records] == [0, 1, 2, 3, 4, 5]
+    assert tail.restarts == 0
+
+
+def test_the_sender_reads_whole_members_and_its_offset_is_a_member_start(tmp_path):
+    path = tmp_path / "gzw.rank0.jsonl.gz"
+    members = [sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(n, start=s)))
+               for s, n in ((0, 3), (3, 2), (5, 6))]
+    path.write_bytes(b"".join(members) + members[0][:9])
+    lines, end, raw = flight.read_batch(path, 0, 4, 1 << 20)
+    assert len(lines) == 5 and end == len(members[0]) + len(members[1]) and raw == members[0] + members[1]
+    lines, end2, _ = flight.read_batch(path, end, 50, 1 << 20)
+    assert len(lines) == 6 and end2 == sum(map(len, members))
+    assert flight.read_lines(path, end2, 50, 1 << 20) == ([], end2)  # the member being written: no new line yet
+
+
+def test_the_sender_reads_each_conversion_case_s_line_alike_from_either_form(tmp_path):
+    cases = [c for c in json.loads((HERE / "fixtures" / "folder_route" / "cases.json").read_text())["cases"]
+             if c["kind"] == "conversion"]
+    assert len(cases) > 10
+    for case in cases:
+        line = (bytes.fromhex(case["line_hex"]) if "line_hex" in case else case["line"].encode()) + b"\n"
+        plain, gz = tmp_path / "c.rank0.jsonl", tmp_path / "c.rank0.jsonl.gz"
+        plain.write_bytes(line)
+        gz.write_bytes(sink.gzip_member(line))
+        assert flight.read_lines(plain, 0, 50, 4 << 20)[0] == flight.read_lines(gz, 0, 50, 4 << 20)[0], case["name"]
+
+
+def test_runs_lists_a_gzip_run_and_says_a_rank_kept_in_both_forms(tmp_path):
+    text = b"".join(json.dumps(r).encode() + b"\n" for r in _records(30, run_id="lst"))
+    (tmp_path / "lst.rank0.jsonl.gz").write_bytes(sink.gzip_member(text[: len(text) // 2]) +
+                                                 sink.gzip_member(text[len(text) // 2:]))
+    found = runs.discover_runs(tmp_path)
+    assert [run["run_id"] for run in found] == ["lst"]
+    assert found[0]["files"][0].name == "lst.rank0.jsonl.gz"
+    assert runs._first_record(tmp_path / "lst.rank0.jsonl.gz")["step"] == 0
+    assert runs._last_record(tmp_path / "lst.rank0.jsonl.gz")["step"] == 29
+    (tmp_path / "lst.rank0.jsonl").write_bytes(text)
+    found = runs.discover_runs(tmp_path)
+    assert found[0]["files"][0].name == "lst.rank0.jsonl"
+    assert [p.name for p in found[0]["other_forms"][0]] == ["lst.rank0.jsonl.gz"]
+    row = runs._local_row(found[0], None)
+    assert "lst.rank0.jsonl.gz" in row["other_form"]["detail"]
+    text = runs.listing_text(runs.list_runs(tmp_path), str(tmp_path), None)  # what `python -m tensorquill runs` prints
+    assert "lst.rank0.jsonl.gz holds a rank's records in the gzip form" in text
+
+
+def test_a_large_gzip_file_s_tail_is_its_last_members(tmp_path):
+    lines = [json.dumps({**r, "pad": "y" * 3000}).encode() + b"\n" for r in _records(600, run_id="big")]
+    path = tmp_path / "big.rank0.jsonl.gz"
+    path.write_bytes(b"".join(sink.gzip_member(b"".join(lines[at:at + 50])) for at in range(0, 600, 50)))
+    tail, whole, at = runs._tail_from(path)
+    assert not whole and at > 0
+    assert json.loads(tail[-1])["step"] == 599 and len(tail) < 600
+    attempts, complete = runs._scan_file(path, at)
+    assert complete and attempts == {0: [("big", 1)]}
+
+
+def test_compare_and_the_mcp_server_take_a_gzip_capture(tmp_path):
+    case = record_generator.generate(7)
+    text = next(iter(case.files().values())).encode()
+    plain, gz = _both(tmp_path, text, members=3)
+    source = mcp_server.Source(gz)
+    assert source.locate()[0] == "capture"
+    assert source.capture(gz)[0] == source.capture(plain)[0]
+    assert compare._read_local(gz) == compare._read_local(plain)
+    beside = gz.with_name("run.rank0.evidence.json")
+    beside.write_text("{}")
+    assert mcp_server.Source(beside)._records_beside(beside, {}) == gz
+
+
+# --- init: the setting ------------------------------------------------------------------------------------
+
+
+def _model() -> nn.Module:
+    torch.manual_seed(0)
+    return nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 1))
+
+
+def _train(session, model, steps: int) -> None:
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    for _ in range(steps):
+        model(torch.randn(2, 4)).sum().backward()
+        opt.step()
+        opt.zero_grad()
+    session.close()
+
+
+def test_init_writes_the_gzip_form_when_asked_and_keeps_a_rank_s_form_after(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    model = _model()
+    _train(tensorquill.init(model, run_id="gzi", every=3, compress="gzip", heartbeat_seconds=None), model, 7)
+    out = tmp_path / "tensorquill-out"
+    assert (out / "gzi.rank0.jsonl.gz").exists() and not (out / "gzi.rank0.jsonl").exists()
+    assert (out / "gzi.rank0.end.json").exists()
+    assert sink.read_end_marker(out / "gzi.rank0.jsonl.gz")["state"] == "closed"
+    assert len(evidence.read_jsonl(out / "gzi.rank0.jsonl.gz")[0]) == 7
+    # A resumed session without compress= keeps the gzip form, and says so once.
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        _train(tensorquill.init(model, run_id="gzi", every=3, heartbeat_seconds=None), model, 2)
+    assert any("keeps one form" in str(w.message) for w in said)
+    assert not (out / "gzi.rank0.jsonl").exists()
+    assert len(evidence.read_jsonl(out / "gzi.rank0.jsonl.gz")[0]) == 9
+    monkeypatch.setenv("TENSORQUILL_COMPRESS", "gzip")
+    _train(tensorquill.init(model, run_id="gze", every=3, heartbeat_seconds=None), model, 2)
+    assert (out / "gze.rank0.jsonl.gz").exists()
+
+
+def test_an_environment_value_it_does_not_know_is_said_and_the_plain_form_written(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TENSORQUILL_COMPRESS", "zstd")
+    model = _model()
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        _train(tensorquill.init(model, run_id="envbad", every=3, heartbeat_seconds=None), model, 2)
+    assert any("TENSORQUILL_COMPRESS is 'zstd'" in str(w.message) for w in said)
+    assert (tmp_path / "tensorquill-out" / "envbad.rank0.jsonl").exists()
+
+
+def test_a_gzip_file_given_by_name_is_read_even_beside_its_plain_twin(tmp_path):
+    text = b"".join(json.dumps(r).encode() + b"\n" for r in _records(4, run_id="twin"))
+    (tmp_path / "twin.rank0.jsonl").write_bytes(text)
+    (tmp_path / "twin.rank0.jsonl.gz").write_bytes(sink.gzip_member(text))
+    (found,) = runs.discover_runs(tmp_path / "twin.rank0.jsonl.gz")
+    assert found["files"][0].name == "twin.rank0.jsonl.gz"
+
+
+def test_init_refuses_a_form_it_does_not_know_and_compress_with_a_sink(tmp_path):
+    with pytest.raises(ValueError):
+        tensorquill.init(_model(), run_id="bad", compress="zstd")
+    with pytest.raises(ValueError):
+        tensorquill.init(_model(), run_id="bad", compress="gzip", sink=sink.MemorySink())

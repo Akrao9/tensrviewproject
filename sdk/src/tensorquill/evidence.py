@@ -33,7 +33,15 @@ from . import manifest as _manifest
 from .identity import (
     MAX_EXPECTED_RANKS, MalformedRecordError, check as check_identity, in_file, in_list, in_part, is_scalar_record,
 )
-from .sink import read_end_marker, writers_block
+from .sink import (
+    beside_records,
+    is_gzip_records,
+    is_records_path,
+    read_end_marker,
+    read_members,
+    read_records,
+    writers_block,
+)
 from .data_checks import (
     CHANGES_LISTED,
     DATA_STALL_STEPS,
@@ -2604,7 +2612,9 @@ def load_records(
 ) -> list[dict[str, Any]]:
     """Read captured step records.
 
-    `source` is a `.jsonl` file from `tensorquill.init`, a directory of the Parquet parts
+    `source` is a `.jsonl` file from `tensorquill.init` (or its gzip form, `.jsonl.gz`, read by
+    `sink.read_records`: a gzip member cut short is one line that is not JSON, as a torn line is), a
+    directory of the Parquet parts
     `tensorquill-server` wrote (a run's `runs/<run_id>` directory, or a `rank=<rank>`
     directory inside it), one `.parquet` part, or an iterable of dicts. Reading Parquet
     needs `pyarrow` (`pip install pyarrow`) and gives the same dicts as the
@@ -2638,7 +2648,7 @@ def load_records(
             records = _checked_part(path)
         else:
             records = []
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for number, line in enumerate(read_records(path)[0].decode("utf-8").splitlines(), 1):
                 if line.strip():
                     record = json.loads(line)
                     check_identity(record, in_file(path, number))
@@ -2766,8 +2776,10 @@ def read_jsonl(path: str | Path) -> tuple[list[dict[str, Any]], int]:
     a JSON object: a line torn by a killed process, which a restarted writer then appends after
     (the writer keeps the fragment on a line of its own, lane U4), or a last line still being
     written. The records after such a line are read (lane U7, Nov 19, 2026: a plain read raised
-    on it and gave no evidence at all). A whole last line with no newline is read, as before."""
-    data = Path(path).read_bytes()
+    on it and gave no evidence at all). A whole last line with no newline is read, as before. A
+    `.jsonl.gz` file is read by `sink.read_records`: each gzip member cut short (by a killed write) is
+    one line left out here, and a last member not complete is one too, as a torn last line is."""
+    data, _ = read_records(path)
     records: list[dict[str, Any]] = []
     left_out = 0
     for number, line in enumerate(data.splitlines(), 1):  # `number`: the line in the file, from 1
@@ -3350,6 +3362,45 @@ class _Tail:
             return True
         return head != self._head or last != self._last
 
+    def _poll_gzip(self) -> list[dict[str, Any]]:
+        """The records of the gzip members written since the last read (`sink.read_members`): the
+        offset counts the file's bytes and stays at a member's start, so a member still being written
+        is read once it is complete. A cut member passed over is one line left out, as a torn line is.
+        The windows compared for a rewrite (`_jsonl_changed`) are of the file's own bytes."""
+        new: list[dict[str, Any]] = []
+        with self.source.open("rb") as file:
+            found = os.fstat(file.fileno())
+            got = read_members(file, self._offset, found.st_size)
+            if got.end > self._offset:
+                start = max(self._offset, got.end - self.CHECKED_BYTES)
+                file.seek(start)
+                last = file.read(got.end - start)
+                head = b""
+                if not self._offset:
+                    file.seek(0)
+                    head = file.read(min(got.end, self.CHECKED_BYTES))
+        self._size_and_time = (found.st_size, found.st_mtime_ns)
+        whole = got.data.splitlines()
+        for number, line in enumerate(whole, self._lines + 1):
+            if line.strip():
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    record = None
+                if isinstance(record, dict):
+                    check_identity(record, in_file(self.source, number))
+                    new.append(record)
+                else:
+                    self.left_out += 1  # a cut member, or a line torn inside one: counted, and said
+        self._lines += len(whole)
+        if got.end > self._offset:
+            if not self._offset:
+                self._file = (found.st_dev, found.st_ino)
+                self._head = head
+            self._offset = got.end
+            self._last = (self._last + last)[-self.CHECKED_BYTES:]
+        return new
+
     def poll(self) -> bool:
         """Add newly written records; return whether there were any, or whether what was read was
         read again from the start."""
@@ -3370,6 +3421,11 @@ class _Tail:
                     new.extend(_checked_part(part))  # each row's identity (section 1)
                     self._seen.add(part)
                     self._stats[part] = stat if stat is not None else (-1, -1, -1)
+        elif self.source.exists() and is_gzip_records(self.source):
+            if self._jsonl_changed():
+                self._restart()
+                restarted = True
+            new.extend(self._poll_gzip())
         elif self.source.exists():
             if self._jsonl_changed():
                 self._restart()
@@ -5288,7 +5344,7 @@ def watch(
                         waiting_since, was_current, last_current_report = None, False, None
                         adopted = {}
                 # The end marker appears after the last record: its arrival alone is news.
-                ended = read_end_marker(source) if source.suffix == ".jsonl" else None
+                ended = read_end_marker(source) if is_records_path(source) else None
                 # The thresholds taken from the rank's report are part of it (wave AF-W, the author's
                 # follow-up): a server that now applies others (its report says so) is news with no new
                 # record, and the parts are judged again under them. Before, nothing was written until
@@ -6801,11 +6857,14 @@ def watch_all_ranks(
 
 
 def default_evidence_path(source: Path, records: list[dict[str, Any]]) -> Path:
-    """`<file>.evidence.json` next to a `.jsonl` file; `<run_id>.evidence.json` in the
-    current directory for a directory of Parquet parts."""
+    """`<file>.evidence.json` next to a `.jsonl` file (`<stem>.evidence.json` for either form of a
+    records file, `sink.records_stem`); `<run_id>.evidence.json` in the current directory for a
+    directory of Parquet parts."""
     if source.is_dir():
         run_id = str(records[0]["run_id"]) if records and records[0].get("run_id") else source.name
         return Path(f"{run_id}.evidence.json")
+    if is_records_path(source):
+        return beside_records(source, ".evidence.json")
     return source.with_suffix(".evidence.json")
 
 
@@ -8478,7 +8537,7 @@ def with_run_end(evidence: Mapping[str, Any], run_end: Mapping[str, Any]) -> dic
 def _records_file(source: Any, records_file: Any) -> Path | None:
     """The local `.jsonl` file whose end marker the evidence reports, if there is one."""
     for candidate in (records_file, source):
-        if isinstance(candidate, (str, Path)) and Path(candidate).suffix == ".jsonl":
+        if isinstance(candidate, (str, Path)) and is_records_path(candidate):
             return Path(candidate)
     return None
 
@@ -10004,7 +10063,7 @@ def _main() -> None:
     parser.add_argument(
         "input",
         type=Path,
-        help="captured .jsonl file from tensorquill.init, or a directory of Parquet parts "
+        help="captured .jsonl (or .jsonl.gz) file from tensorquill.init, or a directory of Parquet parts "
         "written by tensorquill-server (runs/<run_id>, or a rank=<rank> directory in it; "
         "the run directory with --rank all)",
     )

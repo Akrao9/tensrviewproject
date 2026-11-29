@@ -6,7 +6,9 @@
 //!   or removed. The offsets, the parts and the status files are in the derived store (section 1.2).
 //! - **The listing** (section 1.1): the folder itself and not folders below it, read again every
 //!   [`FolderConfig::list_interval`] (1 s, F6), so a rank that starts later is taken up. `<run_id>.rank<N>.jsonl`
-//!   is a rank's records, followed by a [`follow::Follower`]. A second writer's `<run_id>.rank<N>.<pid>.jsonl`
+//!   is a rank's records, followed by a [`follow::Follower`]; so is its gzip form `<run_id>.rank<N>.jsonl.gz`
+//!   (`gz`, lane GZ), read a member at a time, and a rank with both is read from the plain file, the other listed
+//!   with the reason. A second writer's `<run_id>.rank<N>.<pid>.jsonl`
 //!   is listed and never stored (section 7, Q12 a). A rank of 100,000 or more (`watchdog::MAX_RANKS`), or a
 //!   run ID ingest does not take as a folder's name, is listed with the reason and nothing of it is read.
 //! - **Following** (`follow`): from the offset saved in the store (`offset`), moved only once the rows are stored
@@ -41,6 +43,7 @@
 
 pub mod beside;
 pub mod follow;
+pub mod gz;
 pub mod names;
 pub mod offset;
 pub mod sha256;
@@ -401,12 +404,16 @@ pub fn list(folder: &Path) -> std::io::Result<Listing> {
             listing.writers.entry(key).or_default().push(name.clone());
             continue;
         }
-        let canonical = |file: &str| file == format!("{}.rank{}.jsonl", records.run_id, records.rank);
+        // The name as the SDK writes it, the plain form before the gzip one: a rank whose file is in the folder in
+        // both forms (a copy made by hand) is read from the plain one, and the other listed with the reason.
+        let plain = format!("{}.rank{}{}", records.run_id, records.rank, names::RECORDS_SUFFIX);
+        let gz = format!("{plain}.gz");
+        let canonical = |file: &str| if file == plain { 2 } else { u8::from(file == gz) };
         match listing.ranks.get(&key).cloned() {
             None => {
                 listing.ranks.insert(key, records);
             }
-            Some(kept) if canonical(&name) && !canonical(&kept.file) => {
+            Some(kept) if canonical(&name) > canonical(&kept.file) => {
                 listed(
                     &mut listing,
                     &kept.file,

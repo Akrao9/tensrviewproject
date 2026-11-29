@@ -8,11 +8,13 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Iterator, NamedTuple, Protocol
 
 from .manifest import _say
 
@@ -81,9 +83,63 @@ def _ends_torn(path: Path) -> bool:
 # of the same run ID and rank writes `<run_id>.rank<N>.<pid>.jsonl` (`JsonlSink`, `lock=True`). A run
 # ID may hold dots (`run-slurm1234.0`), so the name is read from the right, and the rank and the
 # pid are ASCII digits only: `x.rank0.bak.jsonl`, a copy, is no records file of `init`'s.
+#
+# The gzip form (`init(compress="gzip")`, lane GZ) is the same name with `.gz` after it:
+# `<run_id>.rank<N>.jsonl.gz`. Both forms share one stem, the name without `.jsonl` or `.jsonl.gz`
+# (`records_stem`), so the files beside a records file keep their names whatever its form:
+# `<stem>.end.json`, `<stem>.stop.json`, `<stem>.beat.json`, `<stem>.offset`, `<stem>.settings.json`
+# and `<stem>.evidence.json`. A folder that holds both forms of one rank's file (`x.rank0.jsonl` and
+# `x.rank0.jsonl.gz`: a copy made by hand, as `gzip -k` makes one) is read from the plain one, and every
+# reader that lists the folder says so; the two are never merged.
 
 RECORDS_SUFFIX = ".jsonl"
-_RECORDS_NAME = re.compile(r"^(?P<run_id>.+)\.rank(?P<rank>[0-9]+)(?:\.(?P<pid>[0-9]+))?\.jsonl$")
+GZIP_SUFFIX = ".jsonl.gz"
+RECORDS_SUFFIXES = (GZIP_SUFFIX, RECORDS_SUFFIX)  # the longer first, so a gzip name is read as one
+_RECORDS_NAME = re.compile(r"^(?P<run_id>.+)\.rank(?P<rank>[0-9]+)(?:\.(?P<pid>[0-9]+))?\.jsonl(?P<gz>\.gz)?$")
+
+
+def records_suffix(path: str | Path) -> str | None:
+    """`.jsonl.gz` or `.jsonl` when `path`'s name ends so, else None. The one test of a records file's
+    form: `Path.suffix` of a gzip records file is `.gz`."""
+    name = Path(path).name
+    for suffix in RECORDS_SUFFIXES:
+        if name.endswith(suffix) and len(name) > len(suffix):
+            return suffix
+    return None
+
+
+def is_records_path(path: str | Path) -> bool:
+    """Whether `path` is named as a records file of either form (`.jsonl` or `.jsonl.gz`)."""
+    return records_suffix(path) is not None
+
+
+def is_gzip_records(path: str | Path) -> bool:
+    """Whether `path` is named as a records file in the gzip form (`.jsonl.gz`)."""
+    return records_suffix(path) == GZIP_SUFFIX
+
+
+def records_stem(path: str | Path) -> str:
+    """The name of `path` without `.jsonl.gz` or `.jsonl`: what the files beside it start with. A
+    name of neither form is returned whole."""
+    name = Path(path).name
+    suffix = records_suffix(name)
+    return name[: -len(suffix)] if suffix else name
+
+
+def beside_records(path: str | Path, ending: str) -> Path:
+    """`<stem><ending>` in `path`'s folder (`records_stem`), for either form."""
+    path = Path(path)
+    return path.with_name(records_stem(path) + ending)
+
+
+def other_form(path: str | Path) -> Path | None:
+    """The same records file in the other form (`x.jsonl` for `x.jsonl.gz` and back), None for a
+    name of neither form."""
+    path = Path(path)
+    suffix = records_suffix(path)
+    if suffix is None:
+        return None
+    return path.with_name(records_stem(path) + (RECORDS_SUFFIX if suffix == GZIP_SUFFIX else GZIP_SUFFIX))
 
 
 def _descriptor_ends_torn(file: Any) -> bool:
@@ -102,9 +158,11 @@ def _descriptor_ends_torn(file: Any) -> bool:
         return False
 
 
-def records_file_name(run_id: str, rank: int, pid: int | None = None) -> str:
-    """`<run_id>.rank<rank>.jsonl`, or `<run_id>.rank<rank>.<pid>.jsonl` for a second writer."""
-    return f"{run_id}.rank{rank}" + (f".{pid}" if pid is not None else "") + RECORDS_SUFFIX
+def records_file_name(run_id: str, rank: int, pid: int | None = None, *, compress: str | None = None) -> str:
+    """`<run_id>.rank<rank>.jsonl`, or `<run_id>.rank<rank>.<pid>.jsonl` for a second writer; with
+    `compress="gzip"`, the same with `.jsonl.gz`."""
+    suffix = GZIP_SUFFIX if compress == "gzip" else RECORDS_SUFFIX
+    return f"{run_id}.rank{rank}" + (f".{pid}" if pid is not None else "") + suffix
 
 
 def records_file_parts(path: str | Path) -> tuple[str, int, int | None] | None:
@@ -118,23 +176,26 @@ def records_file_parts(path: str | Path) -> tuple[str, int, int | None] | None:
 
 
 def writers_of(path: str | Path) -> list[Path]:
-    """Every file in `path`'s folder that `init` wrote for the same run ID and rank as `path`: the
-    first writer's `<run_id>.rank<N>.jsonl` first, when it is there, then each second writer's
-    `<run_id>.rank<N>.<pid>.jsonl` by pid. `[path]` for a file of another name, and for one whose
+    """Every file in `path`'s folder that `init` wrote for the same run ID and rank as `path`, in
+    `path`'s form: the first writer's `<run_id>.rank<N>.jsonl` first, when it is there, then each second
+    writer's `<run_id>.rank<N>.<pid>.jsonl` by pid (`.jsonl.gz` for a gzip file; a second writer writes
+    the form its first writer's file has). `[path]` for a file of another name, and for one whose
     folder cannot be read. Never raises."""
     path = Path(path)
     parts = records_file_parts(path)
     if parts is None:
         return [path]
     run_id, rank, _ = parts
+    suffix = records_suffix(path) or RECORDS_SUFFIX
     try:
-        names = glob.glob(glob.escape(str(path.parent / f"{run_id}.rank{rank}")) + "*" + RECORDS_SUFFIX)
+        names = glob.glob(glob.escape(str(path.parent / f"{run_id}.rank{rank}")) + "*" + suffix)
     except Exception:  # noqa: BLE001
         return [path]
     found: list[tuple[int, Path]] = []
     for name in names:
         theirs = records_file_parts(name)
-        if theirs is not None and theirs[:2] == (run_id, rank) and Path(name).is_file():
+        if (theirs is not None and theirs[:2] == (run_id, rank) and records_suffix(name) == suffix
+                and Path(name).is_file()):
             found.append((-1 if theirs[2] is None else theirs[2], path.parent / Path(name).name))
     found.sort()
     files = [file for _, file in found]
@@ -158,6 +219,338 @@ def writers_block(path: str | Path) -> dict[str, Any] | None:
                    "process its own rank (start it under torchrun or srun, or set RANK and WORLD_SIZE) or its own "
                    "run_id="),
     }
+
+
+# --- The gzip form: members (lane GZ; the owner's decision of Nov 28, 2026) -----------------------
+#
+# A gzip records file is gzip members joined end to end, one member for each `write` (each batch the
+# writer thread flushes), each holding the same JSON lines as the plain form, unchanged. A file of
+# joined members is an ordinary `.gz`: `zcat`, `gzip.open` and pandas read it whole. Each member the
+# sink writes has a fixed header of 20 bytes with one extra field (RFC 1952 section 2.3.1.1), subfield
+# `TQ` of 4 bytes: the member's whole length in bytes, little-endian, header and trailer included. A
+# reader that knows nothing of it passes over it, as the RFC says. It is what lets a reader tell a
+# member still being written from one a killed job left cut short (below) without waiting for more.
+#
+# One reading rule, in every reader here and in the server's folder reader (`server/src/folder/gz.rs`):
+#
+# - A member starts at the file's start or where the one before it ended. It is complete when its
+#   deflate data ends exactly where its header's length says (or, for a member with no `TQ` field, a
+#   `gzip` tool's, where its deflate data ends), and its trailer's CRC-32 and length match the text.
+#   Its text is at most `MEMBER_MOST_BYTES` (256 MiB, the converter's largest batch); one longer is not
+#   complete, and is read no further than that, so a hostile or broken file cannot make a reader hold
+#   more. A complete member whose text does not end in a newline (no writer of ours makes one) is read
+#   with one added, so its last line never runs into the next member's first.
+# - A member that is not complete is cut when a complete member that the sink wrote (its fixed header,
+#   found by its first 4 bytes and its `TQ` field) starts after it: a writer writes each member whole and
+#   in order, so the one before can no longer be finished. That is what a new session leaves when it
+#   appends after a killed job's cut member. The bytes from the cut member to the next complete member
+#   are passed over and stand as ONE line that is not a JSON object (`CUT_LINE`), in its place among the
+#   lines: every reader counts it as it counts a line torn by a killed process in the plain form (the
+#   same counters: `read_jsonl`'s lines left out, the sender's `skipped_lines`, the server's
+#   `lines_skipped`), and no reader parses it as a record.
+# - A member that is not complete with no complete member after it is still being written, or is the
+#   last thing a killed job wrote: a live reader (the sender, the watcher, the server's folder reader)
+#   waits there, its offset at that member's start, as it waits on a last line with no newline; a
+#   reader of the whole file counts it as one cut line, as it counts a torn last line.
+#
+# So a live reader's offset counts the file's (compressed) bytes and is always at a member's start;
+# the bytes before it never change in an append-only file, and the identity windows (`flight.py`'s
+# offset file, the server's offsets object) are taken over those bytes unchanged.
+
+COMPRESS_FORMS = ("gzip",)
+COMPRESS_ENV = "TENSORQUILL_COMPRESS"
+# The level the sink compresses at (zlib's 1 to 9). Measured on Nov 29, 2026 (M1 Pro, macOS, load 7 to 10), on
+# protocol 5 records of a CPU run of 400 steps at every=50, the writer's median time for a block of 49 lines and
+# the file's size against the plain form: a wide model (21.7 KB a line) plain 17 ms; level 1 22 ms and 32.2%;
+# 3 27 ms and 30.3%; 6 40 ms and 27.8%; 9 74 ms and 26.9%. A small model (730 bytes a line): plain 0.9 ms; 1 1.0 ms
+# and 32.3%; 6 1.5 ms and 28.9%; 9 1.8 ms and 28.6%. Level 6, gzip's own default, takes most of what 9 saves for
+# about half its time; the writer runs off the training thread.
+GZIP_LEVEL = 6
+# A write's text goes into members of at most this many bytes, cut at line ends (one line longer than
+# this is a member of its own): far below `MEMBER_MOST_BYTES`, so a reader's bound is never reached by
+# a file the sink wrote.
+MEMBER_WRITE_BYTES = 16 << 20
+MEMBER_MOST_BYTES = 256 << 20
+# What stands for the bytes of a cut member among the lines (see above): not JSON, not blank.
+CUT_LINE = b"tensorquill: a gzip member cut short (a killed write) was passed over here\n"
+_TQ_MAGIC = b"\x1f\x8b\x08\x04"  # ID1 ID2, CM deflate, FLG with FEXTRA alone
+_TQ_EXTRA = b"\x08\x00TQ\x04\x00"  # XLEN 8, subfield TQ of 4 bytes
+_TQ_HEADER = 20
+_HEADER_MOST = 128 * 1024  # a member header longer than this (a name or comment that never ends) is not one
+_READ_BLOCK = 1 << 20
+
+
+def gzip_member(text: bytes, level: int = GZIP_LEVEL) -> bytes:
+    """`text` as one gzip member with the sink's fixed header (its whole length in the `TQ` field)."""
+    compressor = zlib.compressobj(level, zlib.DEFLATED, -15)
+    body = compressor.compress(text) + compressor.flush()
+    total = _TQ_HEADER + len(body) + 8
+    header = _TQ_MAGIC + b"\x00\x00\x00\x00" + b"\x00\xff" + _TQ_EXTRA + struct.pack("<I", total)
+    return header + body + struct.pack("<II", zlib.crc32(text) & 0xFFFFFFFF, len(text) & 0xFFFFFFFF)
+
+
+def gzip_members(text: bytes, level: int = GZIP_LEVEL, most: int | None = None) -> list[bytes]:
+    """`text` (whole lines) as members of at most `most` (`MEMBER_WRITE_BYTES`) bytes of text each, cut at line
+    ends; one line longer than that is a member of its own."""
+    most = MEMBER_WRITE_BYTES if most is None else most
+    members: list[bytes] = []
+    start = 0
+    while start < len(text):
+        end = len(text)
+        if end - start > most:
+            cut = text.rfind(b"\n", start, start + most)
+            end = cut + 1 if cut >= 0 else (text.find(b"\n", start + most) + 1 or len(text))
+        members.append(gzip_member(text[start:end], level))
+        start = end
+    return members
+
+
+class MembersRead(NamedTuple):
+    """What `read_members` read: the text of the complete members, a `CUT_LINE` in place of each cut
+    one; the offset after the last member read or passed over (a member's start); how many cut members
+    were passed over; how many complete members were read; and whether it stopped at a member that is
+    not complete and may still be (a live reader waits there)."""
+
+    data: bytes
+    end: int
+    cut: int
+    members: int
+    waiting: bool
+
+
+def _read_at(file: Any, at: int, size: int) -> bytes:
+    file.seek(at)
+    return file.read(size)
+
+
+def _header_at(file: Any, at: int, size: int) -> tuple[str, int, int | None]:
+    """The member header at `at`: `("ok", its length, the TQ length or None)`, `("short", 0, None)`
+    when the file ends inside it, or `("bad", 0, None)` when it is not a gzip member's header."""
+    head = _read_at(file, at, min(size - at, _HEADER_MOST))
+    whole = at + len(head) >= size  # the read reached the file's end
+    if len(head) < 10:
+        return ("short", 0, None) if b"\x1f\x8b\x08".startswith(head[:3]) else ("bad", 0, None)
+    if head[:3] != b"\x1f\x8b\x08" or head[3] & 0xE0:
+        return "bad", 0, None
+    flags, pos, declared = head[3], 10, None
+    if flags & 0x04:
+        if len(head) < pos + 2:
+            return ("short", 0, None) if whole else ("bad", 0, None)
+        (xlen,) = struct.unpack_from("<H", head, pos)
+        pos += 2
+        if len(head) < pos + xlen:
+            return ("short", 0, None) if whole else ("bad", 0, None)
+        extra, i = head[pos:pos + xlen], 0
+        while i + 4 <= xlen:
+            (length,) = struct.unpack_from("<H", extra, i + 2)
+            if i + 4 + length > xlen:
+                return "bad", 0, None
+            if extra[i:i + 2] == b"TQ" and length == 4:
+                (declared,) = struct.unpack_from("<I", extra, i + 4)
+            i += 4 + length
+        pos += xlen
+    for flag in (0x08, 0x10):  # FNAME, FCOMMENT: text ending in a zero byte
+        if flags & flag:
+            nul = head.find(b"\x00", pos)
+            if nul < 0:
+                return ("short", 0, None) if whole else ("bad", 0, None)
+            pos = nul + 1
+    if flags & 0x02:  # FHCRC
+        pos += 2
+        if len(head) < pos:
+            return ("short", 0, None) if whole else ("bad", 0, None)
+    if declared is not None and declared < pos + 10:
+        return "bad", 0, None
+    return "ok", pos, declared
+
+
+def _inflate(file: Any, at: int, stop: int, most: int) -> tuple[str, bytes, int]:
+    """Raw deflate data from `at`, read no further than `stop`: `("done", text, the offset after the
+    deflate data)`, `("short", b"", 0)` when `stop` came first, or `("bad", b"", 0)` for data that is not
+    deflate or a text longer than `most`. At most `most` + 1 bytes of text are ever held."""
+    inflater = zlib.decompressobj(-15)
+    pieces: list[bytes] = []
+    total = 0
+    pos = at
+    while pos < stop:
+        chunk = _read_at(file, pos, min(_READ_BLOCK, stop - pos))
+        if not chunk:
+            break
+        try:
+            piece = inflater.decompress(chunk, most + 1 - total)
+        except zlib.error:
+            return "bad", b"", 0
+        total += len(piece)
+        pieces.append(piece)
+        if total > most or inflater.unconsumed_tail:
+            return "bad", b"", 0  # past the bound: read no further
+        if inflater.eof:
+            return "done", b"".join(pieces), pos + len(chunk) - len(inflater.unused_data)
+        pos += len(chunk)
+    return "short", b"", 0
+
+
+def _member_at(file: Any, at: int, size: int, most: int) -> tuple[str, bytes, int]:
+    """The member at `at`: `("done", its text, its end)`, `("short", b"", 0)` (not complete, and the file
+    ends inside it) or `("bad", b"", 0)` (not complete, and more bytes will not make it so)."""
+    state, length, declared = _header_at(file, at, size)
+    if state != "ok":
+        return state, b"", 0
+    if declared is not None:
+        if at + declared > size:
+            return "short", b"", 0
+        stop = at + declared - 8
+        state, text, ended = _inflate(file, at + length, stop, most)
+        if state != "done" or ended != stop:
+            return "bad", b"", 0
+    else:
+        state, text, stop = _inflate(file, at + length, size, most)
+        if state != "done":
+            return state, b"", 0
+        if stop + 8 > size:
+            return "short", b"", 0
+    trailer = _read_at(file, stop, 8)
+    if len(trailer) != 8:
+        return "short", b"", 0
+    crc, length_mod = struct.unpack("<II", trailer)
+    if crc != zlib.crc32(text) & 0xFFFFFFFF or length_mod != len(text) & 0xFFFFFFFF:
+        return "bad", b"", 0
+    return "done", text, stop + 8
+
+
+def _next_member(file: Any, after: int, size: int, most: int) -> tuple[int, bytes, int] | None:
+    """The first complete member the sink wrote (its fixed header) that starts at or after `after`:
+    `(start, text, end)`, or None. The bytes are searched a block at a time for its first 4 bytes."""
+    pos = after
+    while pos < size:
+        window = _read_at(file, pos, min(_READ_BLOCK, size - pos))
+        if len(window) < len(_TQ_MAGIC):
+            return None
+        found = window.find(_TQ_MAGIC)
+        while found >= 0:
+            start = pos + found
+            header = _read_at(file, start, _TQ_HEADER)
+            if len(header) == _TQ_HEADER and header[10:16] == _TQ_EXTRA:
+                state, text, end = _member_at(file, start, size, most)
+                if state == "done":
+                    return start, text, end
+            found = window.find(_TQ_MAGIC, found + 1)
+        if pos + len(window) >= size:
+            return None
+        pos += len(window) - (len(_TQ_MAGIC) - 1)  # a magic across two blocks is found in the second
+    return None
+
+
+def read_members(
+    file: Any, offset: int, size: int, *, most_bytes: int | None = None, most_lines: int | None = None,
+    final: bool = False, most: int = MEMBER_MOST_BYTES,
+) -> MembersRead:
+    """The members of a gzip records file `file` (opened for reading in binary) from `offset`, a member's
+    start, to `size`, by the reading rule above: complete members until their text reaches `most_bytes` or
+    `most_lines` lines (at least one member is read), a `CUT_LINE` for each cut member passed over. With
+    `final` (a reader of the whole file), a member that is not complete at the end counts as one cut
+    line and the end is `size`; without it the read stops there, `waiting`. Raises what reading raises."""
+    pieces: list[bytes] = []
+    total = lines = members = cut = 0
+    at = offset
+    waiting = False
+    while at < size:
+        if members and ((most_bytes is not None and total >= most_bytes)
+                        or (most_lines is not None and lines >= most_lines)):
+            break
+        state, text, end = _member_at(file, at, size, most)
+        if state != "done":
+            found = _next_member(file, at + 1, size, most)
+            if found is None:
+                if final:
+                    pieces.append(CUT_LINE)
+                    cut += 1
+                    at = size
+                else:
+                    waiting = True
+                break
+            pieces.append(CUT_LINE)
+            cut += 1
+            total += len(CUT_LINE)
+            lines += 1
+            _, text, end = found
+        if text and not text.endswith(b"\n"):
+            text += b"\n"
+        pieces.append(text)
+        total += len(text)
+        lines += text.count(b"\n")
+        members += 1
+        at = end
+    return MembersRead(b"".join(pieces), at, cut, members, waiting)
+
+
+def read_records(path: str | Path) -> tuple[bytes, int]:
+    """A records file's text, either form, and how many gzip members were cut (0 for a plain file):
+    the plain form's bytes as they are; the gzip form's complete members, each cut one standing as one
+    `CUT_LINE` (see the reading rule above), read to the file's end. The one reader of a whole records
+    file. Raises what reading raises."""
+    path = Path(path)
+    if not is_gzip_records(path):
+        return path.read_bytes(), 0
+    with path.open("rb") as file:
+        found = read_members(file, 0, os.fstat(file.fileno()).st_size, final=True)
+    return found.data, found.cut
+
+
+def records_lines(path: str | Path) -> Iterator[bytes]:
+    """The lines of a records file, either form, a line at a time with its newline (a last line with
+    none as it is): the plain form read a line at a time, the gzip form a member at a time, each cut
+    member as one `CUT_LINE`. No more than one member's text is held. Raises what opening raises."""
+    path = Path(path)
+    if not is_gzip_records(path):
+        with path.open("rb") as file:
+            yield from file
+        return
+    with path.open("rb") as file:
+        size = os.fstat(file.fileno()).st_size
+        at = 0
+        while at < size:
+            found = read_members(file, at, size, most_bytes=1, final=True)
+            if found.end <= at:
+                return
+            yield from found.data.splitlines(keepends=True)
+            at = found.end
+
+
+def records_size(path: str | Path) -> int:
+    """The size of a records file on disk (for the gzip form, its compressed bytes): what an end marker
+    and a stop notice record as `records_bytes`. Raises OSError."""
+    return Path(path).stat().st_size
+
+
+def resolve_records_path(path: str | Path, compress: str | None) -> tuple[Path, str | None]:
+    """The records file a session writes for `path` (a name in the plain form) and `compress`, and what
+    to say once when it is not the form asked for: the form a rank's file already has is kept (a
+    session that appends to a rank's file keeps its form, so the file is one form or the other); when
+    both forms are there, the plain one, which every reader reads first. None to say when the file
+    is new or of the form asked for."""
+    plain = Path(path)
+    if records_suffix(plain) == GZIP_SUFFIX:
+        plain = plain.with_name(records_stem(plain) + RECORDS_SUFFIX)
+    gz = plain.with_name(records_stem(plain) + GZIP_SUFFIX)
+    wanted = gz if compress == "gzip" else plain
+    try:
+        has_plain, has_gz = plain.exists(), gz.exists()
+    except OSError:
+        return wanted, None
+    if has_plain and has_gz:
+        return plain, (f"tensorquill.init found both {plain.name} and {gz.name} for this rank, so this session "
+                       f"appends to {plain.name}, the one every reader reads; {gz.name} is not read while both "
+                       "are there. Move one of them away.")
+    if compress == "gzip" and has_plain:
+        return plain, (f"tensorquill.init was asked for compress='gzip', but {plain.name} is already this rank's "
+                       f"records file in the plain form, so this session appends to it in that form: a rank's file "
+                       "keeps one form.")
+    if compress != "gzip" and has_gz:
+        return gz, (f"tensorquill.init found {gz.name}, this rank's records file in the gzip form, so this session "
+                    "appends gzip members to it although compress= was not given: a rank's file keeps one form.")
+    return wanted, None
+
 
 
 def _try_lock(file: Any) -> tuple[str, BaseException | None]:
@@ -206,12 +599,24 @@ class JsonlSink:
     (the process died just before the newline) becomes a whole line again. With `lock=True` the
     newline is written only once the lock is held, so it never cuts a line another writer is
     still writing; a file written unlocked is repaired as before, and if another process is
-    still writing that line, the newline cuts it in two and its step is lost."""
+    still writing that line, the newline cuts it in two and its step is lost.
 
-    def __init__(self, path: str | Path, *, lock: bool = False) -> None:
+    A path named in the gzip form (`<name>.jsonl.gz`, `records_suffix`) is written as gzip members, one
+    for each `write` (more for one whose text passes `MEMBER_WRITE_BYTES`), each compressed at `level`
+    in memory on the calling thread (the writer thread, for `init`'s sink) and appended by unbuffered
+    writes, so a member is complete in the file when `write` returns. Nothing is repaired at opening:
+    a member a killed job left cut short is passed over by every reader once a member follows it (the
+    reading rule above `read_members`), so the file is only ever appended to here too."""
+
+    def __init__(self, path: str | Path, *, lock: bool = False, level: int = GZIP_LEVEL) -> None:
         self.path = Path(path)
         self.locked = False
         self.other_writer: Path | None = None  # set when another writer holds `path` (`_take_lock`)
+        self.compress = "gzip" if is_gzip_records(self.path) else None
+        if self.compress is not None and not (isinstance(level, int) and not isinstance(level, bool)
+                                              and 1 <= level <= 9):
+            raise ValueError(f"level must be an integer from 1 to 9, got {level!r}")
+        self.level = level
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.created = not self.path.exists()
         # Locked, the file is opened for reading too, so the torn-line checks read it through this
@@ -222,13 +627,16 @@ class JsonlSink:
         repair = True
         if lock:
             repair = self._take_lock()
-        if repair and self._ends_torn():
+        if repair and self.compress is None and self._ends_torn():
             self._file.write("\n")
             self._file.flush()
 
     def _open(self, path: Path) -> Any:
         """`path` opened for appending, and for reading too when locked; a file this process may
-        write and not read is opened for appending alone, and read by its path (`_ends_torn`)."""
+        write and not read is opened for appending alone, and read by its path (`_ends_torn`). The
+        gzip form is opened in binary with no buffer (each member goes to the file as it is written)."""
+        if self.compress is not None:
+            return path.open("ab", buffering=0)
         if self._mode == "a+":
             try:
                 return path.open("a+", encoding="utf-8")
@@ -257,8 +665,9 @@ class JsonlSink:
                      "ID and rank into it would not be noticed.", stacklevel=5)
                 return True
             first = self.path
-            second = first.with_name(first.name[: -len(RECORDS_SUFFIX)] + f".{os.getpid()}{RECORDS_SUFFIX}"
-                                     if first.name.endswith(RECORDS_SUFFIX) else f"{first.name}.{os.getpid()}")
+            suffix = records_suffix(first)
+            second = first.with_name(records_stem(first) + f".{os.getpid()}{suffix}"
+                                     if suffix else f"{first.name}.{os.getpid()}")
             created = not second.exists()
             file = self._open(second)
         except Exception as failure:  # noqa: BLE001  nothing here may stop a run
@@ -290,7 +699,22 @@ class JsonlSink:
         write that raised can be lost, never those of a write that returned. Before (lane AD4,
         measured with a file-size limit), a record larger than Python's 8 KiB buffer lost its unwritten
         rest at the failure, and the next record written was appended onto the fragment: a write
-        that returned, whose record no reader could read."""
+        that returned, whose record no reader could read.
+
+        In the gzip form the records' text is made into members first, then each member is written
+        whole (a short write is followed by the rest); a write that raises may leave part of a member,
+        which the next member written passes over for every reader (a cut member)."""
+        if self.compress is not None:
+            text = b"".join(json.dumps(_finite(record), separators=(",", ":"), allow_nan=False).encode("utf-8")
+                            + b"\n" for record in records)
+            for member in gzip_members(text, self.level):
+                view = memoryview(member)
+                while view:
+                    written = self._file.write(view)
+                    if not written:
+                        raise OSError(errno.EIO, f"{self.path}: a write took no byte")
+                    view = view[written:]
+            return
         if self._failed:
             self._file.flush()
             if self._ends_torn():
@@ -376,9 +800,8 @@ def _as_records_file(given: Any) -> tuple[Path | None, str]:
 
 
 def end_marker_path(records_file: str | Path) -> Path:
-    """`<name>.end.json` beside `<name>.jsonl`."""
-    path = Path(records_file)
-    return path.with_name((path.name[: -len(".jsonl")] if path.name.endswith(".jsonl") else path.name) + END_SUFFIX)
+    """`<name>.end.json` beside `<name>.jsonl` (or `<name>.jsonl.gz`: `records_stem`)."""
+    return beside_records(records_file, END_SUFFIX)
 
 
 def clear_end_marker(records_file: str | Path) -> None:
@@ -503,11 +926,11 @@ def _write_beside(path: Path, document: dict[str, Any], *, turn: tuple[Any, Any]
 STOP_SUFFIX = ".stop.json"
 STOP_MARKER = "tensorquill_capture_stopped"
 # The stop's short words (`Session._stop`), as the heartbeat and the beat file say them.
-STOP_REASONS = ("sink_error", "writer_behind", "close_timeout", "flush_error")
+STOP_REASONS = ("sink_error", "writer_behind", "close_timeout", "flush_error", "disk_reserve")
 
 
 def _stem(path: Path) -> str:
-    return path.name[: -len(RECORDS_SUFFIX)] if path.name.endswith(RECORDS_SUFFIX) else path.name
+    return records_stem(path)
 
 
 def stop_notice_path(records_file: str | Path) -> Path:

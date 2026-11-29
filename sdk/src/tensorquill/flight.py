@@ -29,7 +29,7 @@ from .identity import (
     BOUNDS, MAX_EXPECTED_RANKS, SCALAR_VERSION, SCHEMA_VERSIONS, MalformedRecordError, _shown, check, is_scalar_record,
 )
 from .manifest import METADATA_KEY as MANIFEST_KEY, _say, manifest_to_send
-from .sink import _finite, records_file_of
+from .sink import _finite, beside_records, is_gzip_records, is_records_path, read_members, records_file_of
 
 # The numbers of `WAVE_AL_CONTRACT.md` section 3, kept apart. `SCHEMA_VERSION` is the batch metadata's
 # (`app_metadata`): 2 for protocol 5's layout. A server that reads only 1 refuses the stream with
@@ -819,7 +819,11 @@ _MAP_COLUMNS = frozenset(
 
 
 def offset_path(jsonl_path: str | Path) -> Path:
-    """`<run_id>.rank<rank>.jsonl` -> `<run_id>.rank<rank>.offset`."""
+    """`<run_id>.rank<rank>.jsonl` -> `<run_id>.rank<rank>.offset`; the gzip form's
+    `<run_id>.rank<rank>.jsonl.gz` -> the same `<run_id>.rank<rank>.offset` (one stem for both forms,
+    `sink.records_stem`). Another name has its last suffix replaced, as before."""
+    if is_records_path(jsonl_path):
+        return beside_records(jsonl_path, ".offset")
     return Path(jsonl_path).with_suffix(".offset")
 
 
@@ -933,7 +937,40 @@ def write_offset(path: Path, offset: int, binding: Mapping[str, Any] | None = No
 def read_lines(path: Path, offset: int, max_lines: int, max_bytes: int) -> tuple[list[bytes], int]:
     """Up to `max_lines` complete lines starting at byte `offset`, and the offset just after
     them. A trailing line with no newline yet is never returned: the writer may still be in
-    the middle of it. One line longer than `max_bytes` is returned alone."""
+    the middle of it. One line longer than `max_bytes` is returned alone.
+
+    A `.jsonl.gz` file is read a whole member at a time (`read_batch`): the offset counts the file's
+    bytes and is always a member's start, so `max_lines` and `max_bytes` are reached at the end of
+    the member that reaches them, and a member still being written is no new line yet."""
+    return read_batch(path, offset, max_lines, max_bytes)[:2]
+
+
+def read_batch(path: Path, offset: int, max_lines: int, max_bytes: int) -> tuple[list[bytes], int, bytes]:
+    """`read_lines`, and the file's bytes those lines were read from, `[offset, end)`: the lines and
+    their newlines for a plain file, the members' own (compressed) bytes for a `.jsonl.gz` file, which
+    the offset file's identity windows are taken over (`FlightSender._sent`). A gzip member cut short
+    is passed over once a member follows it, as one line that is not JSON (`sink.CUT_LINE`): the
+    sender skips and counts it as it does a torn line (`skipped_lines`)."""
+    if is_gzip_records(path):
+        try:
+            with open(path, "rb") as file:
+                got = read_members(file, offset, os.fstat(file.fileno()).st_size, most_bytes=max_bytes,
+                                   most_lines=max_lines)
+                if got.end <= offset:
+                    return [], offset, b""
+                file.seek(offset)
+                raw = file.read(got.end - offset)
+        except OSError:
+            return [], offset, b""
+        if len(raw) != got.end - offset:
+            return [], offset, b""
+        return got.data.split(b"\n")[:-1], got.end, raw
+    lines, end = _read_plain_lines(path, offset, max_lines, max_bytes)
+    return lines, end, b"".join(line + b"\n" for line in lines)
+
+
+def _read_plain_lines(path: Path, offset: int, max_lines: int, max_bytes: int) -> tuple[list[bytes], int]:
+    """`read_lines` of a plain `.jsonl` file."""
     try:
         with open(path, "rb") as file:
             file.seek(offset)
@@ -1779,6 +1816,9 @@ class FlightSender:
             index, field, value = refused[0]
             line_index = places[index]
             offset = start + sum(len(line) + 1 for line in lines[:line_index])
+            where = f"byte {offset}"
+            if is_gzip_records(self.path):  # the offset counts the file's own bytes: a member's, not a line's
+                where = f"line {line_index + 1} of the gzip members from byte {start}"
             step = steps[index]
             found = "absent" if value is MalformedRecordError.ABSENT else _shown(value)
             if field == "schema_version":
@@ -1790,7 +1830,7 @@ class FlightSender:
                 why = "its column in the stream cannot hold it"
             shown_step = "" if step is MalformedRecordError.ABSENT else f" (step {_shown(step)})"
             print(
-                f"tensorquill: the line at byte {offset} of {self.path}{shown_step} is not sent to {self.endpoint}: "
+                f"tensorquill: the line at {where} of {self.path}{shown_step} is not sent to {self.endpoint}: "
                 f"its {field} is {found}, and {why}. The lines after it are sent, and the file keeps it as written. "
                 "Said once; sender.skipped_lines counts such lines.",
                 file=sys.stderr,
@@ -1979,11 +2019,14 @@ class FlightSender:
                 # the server's status (such as "ingest buffer full") is raised by close().
                 while not ended.is_set():
                     closing = self._closing.is_set()  # read before the file, so nothing is missed
-                    lines, end = read_lines(self.path, sent, self._batch_steps, self._batch_bytes)
+                    lines, end, raw = read_batch(self.path, sent, self._batch_steps, self._batch_bytes)
                     now = time.monotonic()
                     if lines and waiting_since is None:
                         waiting_since = now
-                    full = len(lines) >= self._batch_steps or end - sent >= self._batch_bytes
+                    # The lines' bytes, not the file's: a gzip file's offsets count its compressed bytes, and its
+                    # batch is whole members (`read_batch`), so it may pass the step and byte caps by one member.
+                    full = (len(lines) >= self._batch_steps
+                            or sum(len(line) + 1 for line in lines) >= self._batch_bytes)
                     if lines and (full or closing or now - waiting_since >= self._batch_seconds):
                         places: list[int] = []
                         records, skipped = parse_lines(lines, self.run_id, places)
@@ -1997,7 +2040,7 @@ class FlightSender:
                         if refused:
                             self._say_skipped(sent, lines, places, refused,
                                               [r.get("step", MalformedRecordError.ABSENT) for r in records])
-                        start = self._sent(b"".join(line + b"\n" for line in lines), end, left_out)
+                        start = self._sent(raw, end, left_out)
                         metadata = metadata_for(end, steps, start=start)
                         writer.write_with_metadata(batch, pa.py_buffer(metadata))
                         sent = life["sent"] = end

@@ -1,0 +1,553 @@
+//! Lane GZ: the gzip form of a records file (`<run_id>.rank<N>.jsonl.gz`, gzip members joined end to end, one a
+//! batch the SDK's writer flushes), read by the folder reader (`folder::gz`, `folder::follow`).
+//!
+//! - The member reading rule, held to the shared cases the SDK's reader is held to
+//!   (`sdk/tests/fixtures/gz_members/cases.json`, written by its `make_cases.py`).
+//! - The folder reader follows a gzip file as a plain one: rows stored equal the plain file's, line for line; its
+//!   offset is a member's start; a member being written is no new line; a cut member a new session appended after
+//!   is one line skipped; a restart resumes at the saved offset (not from byte 0).
+//! - A rank with both forms in the folder is read from the plain file, the other listed.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow::array::{Array, Int64Array};
+use flate2::{Compress, Compression, Crc, FlushCompress};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use serde_json::Value;
+use tensorquill_server::convert::convert_chunk;
+use tensorquill_server::folder::follow::{Follower, ReadConfig, Shared, Step};
+use tensorquill_server::folder::gz::{read_members, CUT_LINE, MEMBER_MOST_BYTES};
+use tensorquill_server::folder::names::{beside, records_name, END_SUFFIX};
+use tensorquill_server::folder::offset::{OffsetStore, Offsets};
+use tensorquill_server::folder::sink::{FolderSink, RankKey, RankRows, SinkError};
+use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
+use tensorquill_server::folder::{list, Progress};
+use tensorquill_server::ingest::{Ingest, IngestConfig};
+use tensorquill_server::storage::Storage;
+
+fn cases() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures/gz_members/cases.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Standard base64 (RFC 4648, with padding), as Python's `base64.b64encode` writes it.
+fn b64(text: &str) -> Vec<u8> {
+    let value = |c: u8| -> u32 {
+        match c {
+            b'A'..=b'Z' => u32::from(c - b'A'),
+            b'a'..=b'z' => u32::from(c - b'a') + 26,
+            b'0'..=b'9' => u32::from(c - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("not base64: {c}"),
+        }
+    };
+    let mut out = Vec::new();
+    for group in text.as_bytes().chunks(4) {
+        let pad = group.iter().filter(|c| **c == b'=').count();
+        let mut word = 0u32;
+        for (i, c) in group.iter().enumerate() {
+            word |= if *c == b'=' { 0 } else { value(*c) } << (18 - 6 * i);
+        }
+        let bytes = word.to_be_bytes();
+        out.extend_from_slice(&bytes[1..4 - pad]);
+    }
+    out
+}
+
+/// The end marker of a session that closed the file at its size now, as the SDK writes it beside either form.
+fn end_marker(path: &Path) {
+    let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+    let document = serde_json::json!({"marker": "tensorquill_run_end", "version": 1, "run_id": name.run_id,
+        "rank": 0, "attempt": 1, "closed_at": 1.0, "records_bytes": std::fs::metadata(path).unwrap().len(),
+        "outcome": "closed"});
+    let target = path.with_file_name(beside(&name, END_SUFFIX));
+    let scratch = path.with_file_name(".end.tmp");
+    std::fs::write(&scratch, document.to_string()).unwrap();
+    std::fs::rename(&scratch, target).unwrap();
+}
+
+/// Passes until the file is read to its end and its end marker taken: the rows are closed, so all are stored.
+async fn to_the_end(f: &mut Follower<Fr4Sink, OffsetStore>, path: &Path) {
+    end_marker(path);
+    for _ in 0..10_000 {
+        match f.pass().await.unwrap() {
+            Step::Ended => return,
+            Step::Read(_) => continue,
+            _ => f.look_now().await,
+        }
+    }
+    panic!("never ended");
+}
+
+/// A member as the SDK's sink writes one (`sink.gzip_member`): the fixed header with its length in the TQ field.
+fn member(text: &[u8]) -> Vec<u8> {
+    let mut compress = Compress::new(Compression::new(6), false);
+    let mut body = Vec::with_capacity(text.len() + 64);
+    compress.compress_vec(text, &mut body, FlushCompress::Finish).unwrap();
+    while compress.total_in() < text.len() as u64 || body.len() == body.capacity() {
+        body.reserve(64 * 1024);
+        let at = compress.total_in() as usize;
+        compress
+            .compress_vec(&text[at..], &mut body, FlushCompress::Finish)
+            .unwrap();
+        if compress.total_in() as usize == text.len() && body.len() < body.capacity() {
+            break;
+        }
+    }
+    let total = (20 + body.len() + 8) as u32;
+    let mut out = vec![
+        0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x08, 0x00, b'T', b'Q', 0x04, 0x00,
+    ];
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&body);
+    let mut crc = Crc::new();
+    crc.update(text);
+    out.extend_from_slice(&crc.sum().to_le_bytes());
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out
+}
+
+// --- The reading rule, as the SDK reads it ----------------------------------------------------------------
+
+#[test]
+fn every_shared_case_reads_as_the_sdk_reads_it() {
+    let document = cases();
+    assert_eq!(document["cut_line"].as_str().unwrap().as_bytes(), CUT_LINE);
+    let all = document["cases"].as_array().unwrap();
+    assert!(all.len() >= 27, "{}", all.len());
+    for case in all {
+        let data = b64(case["bytes"].as_str().unwrap());
+        let most = case["most"].as_u64().unwrap() as usize;
+        for (mode, whole) in [("live", false), ("whole", true)] {
+            let want = &case[mode];
+            let mut file = std::io::Cursor::new(data.clone());
+            let got = read_members(&mut file, 0, data.len() as u64, None, None, whole, most).unwrap();
+            let name = format!("{} ({mode})", case["name"]);
+            assert!(
+                got.data == b64(want["text"].as_str().unwrap()),
+                "{name}: the text differs"
+            );
+            assert_eq!(got.end, want["end"].as_u64().unwrap(), "{name}");
+            assert_eq!(got.cut, want["cut"].as_u64().unwrap(), "{name}");
+            assert_eq!(got.members, want["members"].as_u64().unwrap(), "{name}");
+            assert_eq!(got.waiting, want["waiting"].as_bool().unwrap(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_member_written_here_is_read_by_the_rule_and_every_cut_of_it_waits() {
+    let text = lines("gz-unit", 0..40);
+    let one = member(text.as_bytes());
+    for cut in 0..one.len() {
+        let mut file = std::io::Cursor::new(one[..cut].to_vec());
+        let got = read_members(&mut file, 0, cut as u64, None, None, false, MEMBER_MOST_BYTES).unwrap();
+        assert_eq!((got.end, got.members, got.waiting), (0, 0, cut > 0), "cut at {cut}");
+        // A new session's member after the cut one: one cut line, then its lines.
+        let mut joined = one[..cut].to_vec();
+        joined.extend_from_slice(&one);
+        let mut file = std::io::Cursor::new(joined.clone());
+        let got = read_members(&mut file, 0, joined.len() as u64, None, None, false, MEMBER_MOST_BYTES).unwrap();
+        let mut want = if cut > 0 { CUT_LINE.to_vec() } else { Vec::new() };
+        want.extend_from_slice(text.as_bytes());
+        assert_eq!(got.end, joined.len() as u64, "cut at {cut}");
+        assert!(
+            got.data == want,
+            "cut at {cut}: {} bytes read, {} wanted",
+            got.data.len(),
+            want.len()
+        );
+    }
+}
+
+// --- The folder reader on a gzip file ---------------------------------------------------------------------
+
+fn records_line(run_id: &str, attempt: i64, step: i64) -> String {
+    format!(
+        "{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":0,\"attempt\":{attempt},\"step\":{step},\"ts\":1.5,\"grad_norm\":{}}}\n",
+        0.25 + step as f64 / 7.0
+    )
+}
+
+fn lines(run_id: &str, steps: std::ops::Range<i64>) -> String {
+    steps.map(|step| records_line(run_id, 1, step)).collect()
+}
+
+fn append(path: &Path, bytes: &[u8]) {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+fn ingest_on(store: &Path) -> Arc<Ingest> {
+    std::fs::create_dir_all(store).unwrap();
+    let objects = object_store::local::LocalFileSystem::new_with_prefix(store).unwrap();
+    Ingest::new(
+        Storage::new(Arc::new(objects), "".into()),
+        IngestConfig {
+            flush_steps: 7,
+            flush_interval: Duration::from_secs(3600),
+            ..IngestConfig::default()
+        },
+    )
+}
+
+fn read_config() -> ReadConfig {
+    ReadConfig {
+        batch_lines: 5,
+        batch_bytes: 1024 * 1024,
+        max_line_bytes: 64 * 1024 * 1024,
+        poll: Duration::ZERO,
+        verify_interval: Duration::from_secs(30),
+        stamp: tensorquill_server::folder::file_stamp,
+    }
+}
+
+fn follower(folder: &Path, file: &str, ingest: Arc<Ingest>, store: &Path) -> Follower<Fr4Sink, OffsetStore> {
+    let name = records_name(file).unwrap();
+    Follower::new(
+        RankKey {
+            run_id: name.run_id.clone(),
+            rank: 0,
+        },
+        name,
+        folder.to_path_buf(),
+        Arc::new(Fr4Sink::new(ingest)),
+        Arc::new(OffsetStore::local(store).unwrap()),
+        Shared::new(1, u32::MAX as usize, 4),
+        read_config(),
+        Progress::default(),
+        None,
+    )
+}
+
+async fn catch_up(f: &mut Follower<Fr4Sink, OffsetStore>) -> Step {
+    for _ in 0..10_000 {
+        match f.pass().await.unwrap() {
+            Step::Read(_) => continue,
+            other => return other,
+        }
+    }
+    panic!("never caught up");
+}
+
+/// Every stored row of the run as JSON text, sorted: each column's value, so two stores compare row for row.
+fn stored_rows(store: &Path, run_id: &str) -> Vec<String> {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|e| e == "parquet") {
+                found.push(path);
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    walk(&store.join("runs").join(run_id), &mut parts);
+    let mut rows = Vec::new();
+    for part in parts {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&part).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let mut writer = arrow::json::ArrayWriter::new(Vec::new());
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            let values: Vec<Value> = serde_json::from_slice(&writer.into_inner()).unwrap();
+            rows.extend(values.into_iter().map(|row| row.to_string()));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+fn steps_stored(store: &Path, run_id: &str) -> Vec<i64> {
+    let mut steps: Vec<i64> = stored_rows(store, run_id)
+        .iter()
+        .map(|row| serde_json::from_str::<Value>(row).unwrap()["step"].as_i64().unwrap())
+        .collect();
+    steps.sort();
+    steps
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gzip_file_stores_the_rows_its_plain_twin_stores_with_members_off_the_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain_dir, gz_dir) = (dir.path().join("plain"), dir.path().join("gz"));
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::create_dir_all(&gz_dir).unwrap();
+    let text = lines("gz-eq", 0..53);
+    std::fs::write(plain_dir.join("gz-eq.rank0.jsonl"), &text).unwrap();
+    // Members of 3, 1, 11, 7, ... lines: never on the reader's batches of 5.
+    let all: Vec<&str> = text.split_inclusive('\n').collect();
+    let (mut at, mut sizes) = (0usize, [3usize, 1, 11, 7, 2, 13].iter().cycle());
+    let mut members = Vec::new();
+    while at < all.len() {
+        let n = (*sizes.next().unwrap()).min(all.len() - at);
+        members.extend(member(all[at..at + n].concat().as_bytes()));
+        at += n;
+    }
+    std::fs::write(gz_dir.join("gz-eq.rank0.jsonl.gz"), &members).unwrap();
+    let mut stores = Vec::new();
+    for (folder, file) in [(&plain_dir, "gz-eq.rank0.jsonl"), (&gz_dir, "gz-eq.rank0.jsonl.gz")] {
+        let store = dir.path().join(format!("store-{file}"));
+        let ingest = ingest_on(&store);
+        let mut f = follower(folder, file, ingest.clone(), &store);
+        assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+        assert_eq!(f.read_to(), std::fs::metadata(folder.join(file)).unwrap().len());
+        to_the_end(&mut f, &folder.join(file)).await;
+        stores.push(store);
+    }
+    let (plain, gz) = (stored_rows(&stores[0], "gz-eq"), stored_rows(&stores[1], "gz-eq"));
+    assert_eq!(plain.len(), 53);
+    assert_eq!(plain, gz);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_being_written_waits_and_a_cut_one_is_one_line_skipped_after_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("gz-cut.rank0.jsonl.gz");
+    let (first, second, third) = (
+        member(lines("gz-cut", 0..4).as_bytes()),
+        member(lines("gz-cut", 4..9).as_bytes()),
+        member(lines("gz-cut", 9..12).as_bytes()),
+    );
+    append(&path, &first);
+    append(&path, &second[..second.len() / 2]);
+    let ingest = ingest_on(&store);
+    let mut f = follower(&folder, "gz-cut.rank0.jsonl.gz", ingest.clone(), &store);
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert_eq!(
+        f.read_to(),
+        first.len() as u64,
+        "the offset waits at the member not complete"
+    );
+    // A new session appends after the cut member: it is passed over as one line skipped.
+    append(&path, &third);
+    assert_eq!(catch_up(&mut f).await, Step::CaughtUp);
+    assert_eq!(f.read_to(), std::fs::metadata(&path).unwrap().len());
+    to_the_end(&mut f, &path).await;
+    assert_eq!(steps_stored(&store, "gz-cut"), [0, 1, 2, 3, 9, 10, 11]);
+    let saved = OffsetStore::local(&store)
+        .unwrap()
+        .read("gz-cut.rank0.jsonl.gz")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.offset, std::fs::metadata(&path).unwrap().len());
+    assert_eq!(saved.lines_skipped, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_resumes_at_the_saved_member_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("gz-re.rank0.jsonl.gz");
+    for range in [0..6, 6..9, 9..20] {
+        append(&path, &member(lines("gz-re", range).as_bytes()));
+    }
+    let saved_at = {
+        let ingest = ingest_on(&store);
+        let mut f = follower(&folder, "gz-re.rank0.jsonl.gz", ingest.clone(), &store);
+        catch_up(&mut f).await;
+        to_the_end(&mut f, &path).await;
+        f.stored_offset().unwrap()
+    };
+    assert_eq!(saved_at, std::fs::metadata(&path).unwrap().len());
+    std::fs::remove_file(path.with_file_name("gz-re.rank0.end.json")).unwrap();
+    append(&path, &member(lines("gz-re", 20..25).as_bytes()));
+    let ingest = ingest_on(&store);
+    let mut f = follower(&folder, "gz-re.rank0.jsonl.gz", ingest.clone(), &store);
+    // The first pass starts from the saved offset: the bytes before it match, so nothing is read again.
+    let first = f.pass().await.unwrap();
+    assert_eq!(first, Step::Read(std::fs::metadata(&path).unwrap().len() - saved_at));
+    catch_up(&mut f).await;
+    to_the_end(&mut f, &path).await;
+    assert_eq!(steps_stored(&store, "gz-re"), (0..25).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_rank_in_both_forms_is_read_from_the_plain_file_and_the_other_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("both.rank0.jsonl"), lines("both", 0..2)).unwrap();
+    std::fs::write(
+        dir.path().join("both.rank0.jsonl.gz"),
+        member(lines("both", 0..2).as_bytes()),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("only.rank3.jsonl.gz"),
+        member(lines("only", 0..2).as_bytes()),
+    )
+    .unwrap();
+    let listing = list(dir.path()).unwrap();
+    let files: Vec<&str> = listing.ranks.values().map(|name| name.file.as_str()).collect();
+    assert_eq!(files, ["both.rank0.jsonl", "only.rank3.jsonl.gz"]);
+    assert_eq!(listing.listed.len(), 1);
+    assert_eq!(listing.listed[0].file, "both.rank0.jsonl.gz");
+    assert!(
+        listing.listed[0].reason.contains("both.rank0.jsonl is read"),
+        "{}",
+        listing.listed[0].reason
+    );
+    let gz = records_name("only.rank3.jsonl.gz").unwrap();
+    assert_eq!(
+        (gz.run_id.as_str(), gz.rank, gz.stem()),
+        ("only", 3, "only.rank3".to_string())
+    );
+    assert!(gz.is_gzip());
+}
+
+#[test]
+fn the_converter_takes_a_member_s_text_as_it_takes_the_plain_lines() {
+    let text = lines("gz-conv", 0..30);
+    let joined: Vec<u8> = [
+        member(lines("gz-conv", 0..17).as_bytes()),
+        member(lines("gz-conv", 17..30).as_bytes()),
+    ]
+    .concat();
+    let mut file = std::io::Cursor::new(joined.clone());
+    let read = read_members(&mut file, 0, joined.len() as u64, None, None, true, MEMBER_MOST_BYTES).unwrap();
+    assert_eq!(read.data, text.as_bytes());
+    let plain = convert_chunk(text.as_bytes(), "gz-conv", usize::MAX, text.len()).unwrap();
+    let gz = convert_chunk(&read.data, "gz-conv", usize::MAX, read.data.len()).unwrap();
+    assert_eq!(plain.converted.batch, gz.converted.batch);
+    let steps = plain.converted.batch.column_by_name("step").unwrap();
+    assert_eq!(steps.as_any().downcast_ref::<Int64Array>().unwrap().len(), 30);
+}
+
+// --- A typed refusal inside a gzip batch ------------------------------------------------------------------
+
+/// A sink that refuses, with a typed refusal (`SinkError::Refused`: these rows would be refused again unchanged),
+/// every put that holds a refused step, and keeps every other put's steps; it acknowledges each put at once.
+#[derive(Default)]
+struct Refusing {
+    refused: Vec<i64>,
+    taken: Arc<std::sync::Mutex<Vec<i64>>>,
+    counted: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+}
+
+struct RefusingRows {
+    refused: Vec<i64>,
+    taken: Arc<std::sync::Mutex<Vec<i64>>>,
+    acknowledged: Option<u64>,
+}
+
+impl RankRows for RefusingRows {
+    async fn put(&mut self, batch: arrow::record_batch::RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        let steps = batch.column_by_name("step").unwrap();
+        let steps: Vec<i64> = steps.as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+        if steps.iter().any(|step| self.refused.contains(step)) {
+            return Err(SinkError::Refused(
+                "InvalidArgument: a row this sink does not take".to_string(),
+            ));
+        }
+        self.taken.lock().unwrap().extend(steps);
+        self.acknowledged = metadata["end_byte_offset"].as_u64();
+        Ok(())
+    }
+
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        Ok(self.acknowledged)
+    }
+}
+
+impl FolderSink for Refusing {
+    type Rows = RefusingRows;
+
+    async fn rows(&self, _key: &RankKey) -> Result<RefusingRows, SinkError> {
+        Ok(RefusingRows {
+            refused: self.refused.clone(),
+            taken: self.taken.clone(),
+            acknowledged: None,
+        })
+    }
+
+    async fn beat(&self, _key: &RankKey, _bytes: &[u8]) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn end(&self, _key: &RankKey, end: Option<&Value>, _attempt: Option<i64>) -> Result<bool, String> {
+        Ok(end.is_some())
+    }
+
+    async fn liveness(&self, _key: &RankKey, _not_checked: Option<&str>) {}
+
+    async fn lines_counted(&self, _key: &RankKey, skipped: u64, left_out: u64) {
+        self.counted.lock().unwrap().push((skipped, left_out));
+    }
+
+    fn writers(&self, _key: &RankKey, _files: &[String]) {}
+}
+
+#[derive(Default)]
+struct NoOffsets;
+
+impl Offsets for NoOffsets {
+    async fn read(&self, _records_file: &str) -> Result<Option<tensorquill_server::folder::offset::Saved>, String> {
+        Ok(None)
+    }
+
+    async fn write(&self, _saved: &tensorquill_server::folder::offset::Saved) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_line_refused_alone_inside_a_member_is_left_out_and_the_rest_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gz-ref.rank0.jsonl.gz");
+    append(&path, &member(lines("gz-ref", 0..6).as_bytes()));
+    append(&path, &member(lines("gz-ref", 6..9).as_bytes()));
+    let sink = Arc::new(Refusing {
+        refused: vec![4],
+        ..Refusing::default()
+    });
+    let name = records_name("gz-ref.rank0.jsonl.gz").unwrap();
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "gz-ref".into(),
+            rank: 0,
+        },
+        name,
+        dir.path().to_path_buf(),
+        sink.clone(),
+        Arc::new(NoOffsets),
+        Shared::new(1, u32::MAX as usize, 4),
+        read_config(),
+        Progress::default(),
+        None,
+    );
+    for _ in 0..100 {
+        if f.pass().await.unwrap() == Step::CaughtUp {
+            break;
+        }
+    }
+    assert_eq!(f.read_to(), std::fs::metadata(&path).unwrap().len());
+    let mut taken = sink.taken.lock().unwrap().clone();
+    taken.sort();
+    assert_eq!(taken, [0, 1, 2, 3, 5, 6, 7, 8]);
+    assert_eq!(sink.counted.lock().unwrap().last().copied(), Some((0, 1)));
+}
