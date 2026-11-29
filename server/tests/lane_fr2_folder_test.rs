@@ -2812,7 +2812,7 @@ fn seam_records_with_the_default_store_and_a_second_server_read_only() {
     // A viewer of the same store: read-only at once (it is not asked to ingest), serving the read API.
     let viewer_args = ["--store", folder.to_str().unwrap(), "--http-listen", "127.0.0.1:0"];
     let second = server_process(&viewer_args, dir.path());
-    second.wait_said("read-only");
+    second.wait_said("a viewer of the store");
     let (code, said) = second.stop();
     assert_eq!(code, Some(0), "{said}");
     let (code, said) = first.stop();
@@ -3142,7 +3142,7 @@ fn r3_no_start_line_holds_two_spaces() {
         &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
         dir.path(),
     );
-    reader.wait_said("read-only");
+    reader.wait_said("a viewer of the store");
     std::thread::sleep(Duration::from_millis(300));
     let (_, said) = reader.stop();
     let (_, held) = holder.stop();
@@ -3569,7 +3569,7 @@ fn r4_a_viewer_of_a_held_store_never_binds_flight() {
         &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
         dir.path(),
     );
-    let said = viewer.wait_said("read-only");
+    let said = viewer.wait_said("a viewer of the store");
     std::thread::sleep(Duration::from_millis(300));
     let (code, said_all) = viewer.stop();
     holder.stop();
@@ -3601,7 +3601,7 @@ fn r4_the_lock_is_held_on_a_network_or_unknown_filesystem() {
             dir.path(),
             &env,
         );
-        second.wait_said("read-only");
+        second.wait_said("a viewer of the store");
         second.stop();
         // The first holds the lock file still.
         let file = std::fs::OpenOptions::new()
@@ -4011,59 +4011,6 @@ async fn r4_kills_between_probes_keep_exactly_the_refused_lines_missing() {
     );
     let saved = offsets.read("fr-refuse.rank0.jsonl").await.unwrap().unwrap();
     assert_eq!(saved.lines_left_out, refused.len() as u64);
-}
-
-/// Review finding 1: a port in use on a store folder that exists is tried again for the lock wait's whole time, and
-/// only then refused with the page's line; the lock file this start made is removed again and nothing else is left.
-#[test]
-fn r4_a_port_in_use_is_refused_after_the_wait_leaving_nothing() {
-    let dir = homes();
-    let store = dir.path().join("store");
-    std::fs::create_dir_all(&store).unwrap();
-    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = busy.local_addr().unwrap().to_string();
-    let before = tree_of(dir.path());
-    let started = std::time::Instant::now();
-    let mut process = server_process(&["--store", store.to_str().unwrap(), "--listen", &port], dir.path());
-    assert_eq!(
-        process.exits_within(Duration::from_secs(30)),
-        Some(1),
-        "{}",
-        process.said()
-    );
-    let took = started.elapsed();
-    assert!(
-        took >= Duration::from_millis(9_500),
-        "refused after {took:?}: {}",
-        process.said()
-    );
-    let line = format!("tensorquill-server: {port} is in use; to take a free port, give --listen 127.0.0.1:0");
-    assert!(process.said().lines().any(|said| said == line), "{}", process.said());
-    assert_eq!(tree_of(dir.path()), before, "{}", process.said());
-}
-
-/// Review finding 9 (c): the server with its standard output closed stops with the error said, no panic.
-#[test]
-fn r4_the_server_into_a_closed_stdout_says_so() {
-    let dir = homes();
-    let store = dir.path().join("store");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
-        .args(["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"])
-        .env("XDG_STATE_HOME", dir.path().join("state"))
-        .env("XDG_CACHE_HOME", dir.path().join("cache"))
-        .env("TMPDIR", dir.path())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(child.stdout.take());
-    let out = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.contains("cannot write to standard output") && !stderr.contains("panicked"),
-        "{stderr}"
-    );
 }
 
 /// Review finding 7: on a filesystem that keeps whole seconds (the stamp seam), a records file rewritten in place
@@ -4964,4 +4911,462 @@ async fn r6_a_waiting_rank_with_two_attempts_names_none_before_its_rows() {
             .collect::<Vec<_>>()
     );
     assert_eq!(done["ranks"][0]["attempt"], json!(2), "{done}");
+}
+
+// --- Round 7: the owner's decisions of Nov 29 on the start ---------------------------------------------------------
+
+fn http_get(address: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    // A connect can find this machine's ephemeral ports spent for a moment (EADDRNOTAVAIL, seen once beside the
+    // other tests of the file): tried again.
+    let mut stream = (0..20)
+        .find_map(|_| match std::net::TcpStream::connect(address) {
+            Ok(stream) => Some(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                std::thread::sleep(Duration::from_millis(250));
+                None
+            }
+            Err(error) => panic!("{address}: {error}"),
+        })
+        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    answer
+}
+
+/// Whether Flight answers at `address`: a DoGet, which the server refuses as UNIMPLEMENTED (it takes DoPut only).
+fn flight_answers(address: &str) -> bool {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let Ok(channel) = tonic::transport::Channel::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+        else {
+            return false;
+        };
+        let mut client = arrow_flight::FlightClient::new(channel);
+        match client.do_get(arrow_flight::Ticket::new("x")).await {
+            Err(arrow_flight::error::FlightError::Tonic(status)) => status.code() == tonic::Code::Unimplemented,
+            _ => false,
+        }
+    })
+}
+
+/// The address a line of a server's names after `prefix`.
+fn address_after(said: &str, prefix: &str) -> String {
+    said.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// A viewer started first, then an ingest server: the ingest server takes the store at once, twelve times.
+#[test]
+fn r7_a_viewer_then_an_ingest_server_takes_the_store() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    for round in 0..12 {
+        let viewer = server_process(
+            &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+            dir.path(),
+        );
+        let said = viewer.wait_said("a viewer of the store");
+        let started = std::time::Instant::now();
+        let ingest = server_process(
+            &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+            dir.path(),
+        );
+        let ingest_said = ingest.wait_said("listening on");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "round {round}: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !ingest_said.contains("read-only") && !ingest_said.contains("waiting up to"),
+            "{ingest_said}"
+        );
+        let (code, ingest_said) = ingest.stop();
+        assert_eq!(code, Some(0), "{ingest_said}");
+        let (code, viewer_said) = viewer.stop();
+        assert_eq!(code, Some(0), "{viewer_said}");
+        assert!(
+            !viewer_said.contains("listening on") && !said.contains("read-only:"),
+            "{viewer_said}"
+        );
+    }
+}
+
+/// An ingest server started first, then a viewer: the viewer serves reads at once, takes no lock and waits for none.
+#[test]
+fn r7_an_ingest_server_then_a_viewer_serves_at_once() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let ingest = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    ingest.wait_said("listening on");
+    let started = std::time::Instant::now();
+    let viewer = server_process(
+        &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    let said = viewer.wait_said("http://");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        !said.contains("waiting up to") && said.contains("a viewer of the store"),
+        "{said}"
+    );
+    let address = address_after(&said, "tensorquill-server http on ");
+    assert!(http_get(&address, "/healthz").starts_with("HTTP/1.1 200"), "{said}");
+    assert_eq!(viewer.stop().0, Some(0));
+    assert_eq!(ingest.stop().0, Some(0));
+}
+
+/// Two viewers of one store: both serve, and neither writes anything to it.
+#[test]
+fn r7_two_viewers_serve_and_write_nothing() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let before = tree_of(&store);
+    let one = server_process(
+        &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    let two = server_process(
+        &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    for viewer in [&one, &two] {
+        let said = viewer.wait_said("http://");
+        let address = address_after(&said, "tensorquill-server http on ");
+        // A store no server has written answers no health yet (the read API's section 6.3), and its runs are none.
+        assert!(http_get(&address, "/v1/runs").starts_with("HTTP/1.1 200"), "{said}");
+    }
+    assert_eq!(one.stop().0, Some(0));
+    assert_eq!(two.stop().0, Some(0));
+    assert_eq!(tree_of(&store), before, "a viewer wrote into the store");
+}
+
+/// A viewer of a store not made yet: it serves, never makes the folder, and an ingest server started beside it makes
+/// the store and takes it.
+#[test]
+fn r7_a_viewer_of_a_store_not_made_yet() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let viewer = server_process(
+        &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    let said = viewer.wait_said("http://");
+    let address = address_after(&said, "tensorquill-server http on ");
+    let health = http_get(&address, "/healthz");
+    let runs = http_get(&address, "/v1/runs");
+    eprintln!("a viewer of a store not made yet: /healthz {health:?}\n/v1/runs {runs:?}");
+    // The read API's rule (its page, section 6.3): 503 while the store has not answered; its runs, none.
+    assert!(health.starts_with("HTTP/1.1 503"), "{health}");
+    assert!(runs.starts_with("HTTP/1.1 200"), "{runs}");
+    assert!(!store.exists(), "the viewer made the store's folder");
+    let ingest = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    let ingest_said = ingest.wait_said("listening on");
+    assert!(!ingest_said.contains("read-only"), "{ingest_said}");
+    assert!(store.join(store_lock::LOCK_FILE).is_file());
+    let health = http_get(&address, "/healthz");
+    eprintln!("once the store is made: /healthz {:?}", health.lines().next());
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    assert_eq!(ingest.stop().0, Some(0));
+    assert_eq!(viewer.stop().0, Some(0));
+}
+
+/// A viewer's start lines: the read API's two on standard output, and one on standard error that says it is a viewer.
+#[test]
+fn r7_the_viewer_start_lines() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let viewer = server_process_with(
+        &["--store", store.to_str().unwrap(), "--http-listen", "127.0.0.1:0"],
+        dir.path(),
+        &[("SSH_CONNECTION", ""), ("SSH_TTY", "")],
+    );
+    viewer.wait_said("a viewer of the store");
+    viewer.wait_said("http://");
+    std::thread::sleep(Duration::from_millis(300));
+    let (code, said) = viewer.stop();
+    assert_eq!(code, Some(0), "{said}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 3, "{said}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("tensorquill-server http on 127.0.0.1:")),
+        "{said}"
+    );
+    assert!(lines.iter().any(|line| line.starts_with("http://127.0.0.1:")), "{said}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("tensorquill-server: a viewer of the store ")
+                && line.contains("takes no ingest role")),
+        "{said}"
+    );
+}
+
+/// --help says what --listen and --http-listen make of a server.
+#[test]
+fn r7_help_says_who_ingests() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&out.stdout).replace('\n', " ");
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains("the server ingests, and takes the store's ingest lock"),
+        "{help}"
+    );
+    assert!(
+        help.contains("Without --listen and without --records the server is a viewer"),
+        "{help}"
+    );
+}
+
+/// A port in use is one line, exit 1, at once, on an existing store (one a server has used, its ingest.lock left)
+/// and on a new one: nothing of the store touched, no lock file made.
+#[test]
+fn r7_a_busy_port_is_one_line_at_once() {
+    let dir = homes();
+    let used = dir.path().join("used");
+    let first = server_process(
+        &["--store", used.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    first.wait_said("listening on");
+    assert_eq!(first.stop().0, Some(0));
+    let bare = dir.path().join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().to_string();
+    for store in [used.clone(), bare.clone(), dir.path().join("new")] {
+        let s = store.to_str().unwrap().to_string();
+        for (args, flag) in [
+            (vec!["--store", &s, "--listen", &port], "--listen"),
+            (
+                vec!["--store", &s, "--listen", "127.0.0.1:0", "--http-listen", &port],
+                "--http-listen",
+            ),
+            (vec!["--store", &s, "--http-listen", &port], "--http-listen"),
+        ] {
+            let before = tree_of(dir.path());
+            let modified = std::fs::metadata(&store).ok().and_then(|found| found.modified().ok());
+            let started = std::time::Instant::now();
+            let mut process = server_process(&args, dir.path());
+            assert_eq!(
+                process.exits_within(Duration::from_secs(10)),
+                Some(1),
+                "{args:?}: {}",
+                process.said()
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{args:?}: {:?}",
+                started.elapsed()
+            );
+            let line = format!("tensorquill-server: {port} is in use; to take a free port, give {flag} 127.0.0.1:0");
+            assert_eq!(process.said(), line, "{args:?}");
+            assert_eq!(tree_of(dir.path()), before, "{args:?}");
+            assert_eq!(
+                std::fs::metadata(&store).ok().and_then(|found| found.modified().ok()),
+                modified,
+                "{args:?}"
+            );
+        }
+    }
+    assert!(!bare.join(store_lock::LOCK_FILE).exists());
+}
+
+fn spawn_piped(args: &[&str], homes: &Path) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .args(args)
+        .env("XDG_STATE_HOME", homes.join("state"))
+        .env("XDG_CACHE_HOME", homes.join("cache"))
+        .env("TMPDIR", homes.join("tmp"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn stop_child(child: std::process::Child) -> (Option<i32>, String) {
+    // SAFETY: a signal sent to the child this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let out = child.wait_with_output().unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// `tensorquill-server ... | head -1`: the address line read, the pipe closed, the server goes on serving: Flight and
+/// /healthz answer 5 s later; the dropped lines are said once on standard error.
+#[test]
+fn r7_head_one_keeps_the_server_serving() {
+    use std::io::BufRead;
+    let dir = homes();
+    let store = dir.path().join("store");
+    let http = format!("127.0.0.1:{}", free_port());
+    let mut child = spawn_piped(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--http-listen",
+            &http,
+        ],
+        dir.path(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let flight = address_after(&first, "tensorquill-server listening on ");
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(child.try_wait().unwrap().is_none(), "the server stopped");
+    assert!(http_get(&http, "/healthz").starts_with("HTTP/1.1 200"));
+    assert!(flight_answers(&flight));
+    let (code, stderr) = stop_child(child);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.matches("standard output cannot be written").count() <= 1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// The pipe closed before the first line: the server serves all the same, and says it once.
+#[test]
+fn r7_a_pipe_closed_before_the_first_line_keeps_the_server_serving() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let http = format!("127.0.0.1:{}", free_port());
+    let mut child = spawn_piped(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--http-listen",
+            &http,
+        ],
+        dir.path(),
+    );
+    drop(child.stdout.take());
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(child.try_wait().unwrap().is_none(), "the server stopped");
+    assert!(http_get(&http, "/healthz").starts_with("HTTP/1.1 200"));
+    let (code, stderr) = stop_child(child);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stderr.matches("standard output cannot be written").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+/// `detect ... | true` and `detect ... | head -c 1`: a quiet exit 0, nothing on standard error.
+#[test]
+fn r7_detect_into_a_closed_pipe_is_a_quiet_exit() {
+    use std::io::{Read, Write};
+    let lines: String = (0..200).map(|step| line_of("fr-detect", 0, 1, step)).collect();
+    let chunk = tensorquill_server::convert::convert_chunk(lines.as_bytes(), "fr-detect", 1000, 1 << 24).unwrap();
+    let batch = chunk.converted.batch;
+    let mut stream = Vec::new();
+    {
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut stream, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+    for (args, read_one) in [
+        (vec!["detect"], false),
+        (vec!["detect"], true),
+        (vec!["detect", "--run"], false),
+        (vec!["detect", "--run"], true),
+    ] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        if !read_one {
+            drop(stdout);
+            child.stdin.take().unwrap().write_all(&stream).unwrap();
+        } else {
+            child.stdin.take().unwrap().write_all(&stream).unwrap();
+            let mut one = [0u8; 1];
+            stdout.read_exact(&mut one).unwrap();
+            drop(stdout);
+        }
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            (out.status.code(), stderr.as_ref()),
+            (Some(0), ""),
+            "{args:?}, one byte read {read_one}"
+        );
+    }
+}
+
+/// The owner's decision of Nov 29: ingest.lock on a filesystem without locks (forced by the debug build's seam) is
+/// kept only if it is removed on exit: on a clean stop (SIGINT) and on SIGTERM it is gone; a SIGKILL leaves it, and
+/// the next start, which finds no lock in it either way, runs and removes it at its own exit.
+#[test]
+fn r7_a_lock_file_without_locks_is_removed_on_exit() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let file = store.join(store_lock::LOCK_FILE);
+    let env = [("TENSORQUILL_TEST_STORE_NO_LOCKS", "1")];
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGKILL] {
+        let mut process = server_process_with(
+            &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+            dir.path(),
+            &env,
+        );
+        let said = process.wait_said("listening on");
+        assert!(said.contains("without file locks"), "{said}");
+        assert!(file.is_file());
+        // SAFETY: a signal sent to the child this test started.
+        unsafe { libc::kill(process.child.id() as i32, signal) };
+        let status = process.child.wait().unwrap();
+        if signal == libc::SIGKILL {
+            assert!(file.is_file(), "a SIGKILL leaves the lock file");
+        } else {
+            assert_eq!(status.code(), Some(0), "{}", process.said());
+            assert!(!file.exists(), "signal {signal}: the lock file is left");
+        }
+    }
+    // The next start after the SIGKILL: runs, and removes the file at its exit.
+    let next = server_process_with(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+        &env,
+    );
+    next.wait_said("listening on");
+    assert_eq!(next.stop().0, Some(0));
+    assert!(!file.exists());
 }

@@ -53,8 +53,9 @@ const PROTOCOL: u32 = 5;
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Address to listen on. Anything but loopback needs TENSORQUILL_TOKEN or --allow-unauthenticated.
-    /// Not with --records, which has no Flight listener in this version.
+    /// Address to listen on for senders (Arrow Flight DoPut): the server ingests, and takes the store's ingest lock.
+    /// The default is used when neither --listen nor --http-listen is given. Anything but loopback needs
+    /// TENSORQUILL_TOKEN or --allow-unauthenticated. Not with --records, which has no Flight listener in this version.
     #[arg(long, default_value = "127.0.0.1:50051")]
     listen: SocketAddr,
     /// A folder of the SDK's rank files (tensorquill-out/<run_id>.rank<N>.jsonl) to read and store, as a
@@ -66,7 +67,9 @@ struct Args {
     /// Serve the read API (HTTP/1.1, JSON, GET only) on this address, beside the Flight listener: the
     /// runs, their reports and status, a bounded series and a paged scan of a rank's stored rows. Off
     /// unless given. Loopback only (127.0.0.0/8 or ::1) until reads have a token; a store on local disk
-    /// only. 127.0.0.1:0 takes a free port; the address taken is printed.
+    /// only. 127.0.0.1:0 takes a free port; the address taken is printed. Without --listen and without --records
+    /// the server is a viewer: it binds no Flight port, takes no ingest lock and never writes to the store, and an
+    /// ingest server started beside it, before or after, takes the store.
     #[arg(long, value_name = "ADDR")]
     http_listen: Option<SocketAddr>,
     /// A Host name the read API answers besides localhost, 127.0.0.1 and [::1] (with any port), such
@@ -246,7 +249,7 @@ fn detect(
         if !inputs.is_empty() && inputs.iter().any(|path| path.as_os_str() != "-") {
             return Err("--follow reads its frames from standard input only".into());
         }
-        let out = std::io::BufWriter::new(std::io::stdout().lock());
+        let out = std::io::BufWriter::new(ClosedAware(std::io::stdout().lock()));
         detect_follow(std::io::stdin().lock(), thresholds, samples, out)?;
         return Ok(());
     }
@@ -271,7 +274,8 @@ fn detect(
                 }
             })?);
         }
-        println!("{}", detect_run(&batches, thresholds)?);
+        let report = detect_run(&batches, thresholds)?;
+        writeln!(ClosedAware(std::io::stdout().lock()), "{report}")?;
         return Ok(());
     }
     let input: Box<dyn std::io::Read> = match named[..] {
@@ -284,12 +288,13 @@ fn detect(
         }
     };
     if samples {
-        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        let mut out = std::io::BufWriter::new(ClosedAware(std::io::stdout().lock()));
         detect_stream_samples(input, thresholds, &mut out)?;
         writeln!(out)?;
         out.flush()?;
     } else {
-        println!("{}", detect_stream(input, thresholds)?);
+        let report = detect_stream(input, thresholds)?;
+        writeln!(ClosedAware(std::io::stdout().lock()), "{report}")?;
     }
     Ok(())
 }
@@ -462,61 +467,72 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     // a network filesystem, or naming a folder or another program's file. The catalog's own refusal at its
     // start (Catalog::start) is left only for a path that changed between this look and that one.
     Catalog::check_flag(&catalog_config, store_root.as_deref())?;
-    // The role is known before any port can refuse (section 4). A store folder that exists may be held by a server
-    // that is stopping (a restart with the same flags): its lock comes first, waited for by a server asked to ingest
-    // (--listen given, or --records) so that the restart becomes the ingest server, and then the ports, each tried
-    // again while the wait's time remains (the old server is closing them); only after that is a port in use a
-    // refusal, which lets the lock go and removes a lock file this start made. A server that is read-only never binds
-    // Flight. A store folder that does not exist is held by nobody: the ports first, so that one in use stops the
-    // server before the store is made, with nothing left behind. No locks where the default store is: stopped,
-    // naming --store; read-only with no read API to serve: stopped.
-    let asked_to_ingest = listen_given || records.is_some();
     let kind = store_kind();
-    let wait = if asked_to_ingest {
-        store_lock::WAIT_AT_START
-    } else {
-        Duration::ZERO
-    };
-    let (lock, listener, http_listener) = if store_root.as_deref().is_some_and(std::path::Path::exists) {
-        let until = tokio::time::Instant::now() + wait;
-        let lock = tokio::select! {
-            lock = store_lock::take_waiting(&store, chosen, until, kind) => lock?,
-            _ = stop.received() => return Ok(()),
-        };
-        refused_by_lock(&lock, &store, args.http_listen.is_some())?;
-        let flight = records.is_none() && lock.mode != Mode::ReadOnly;
-        let bound = tokio::select! {
-            bound = bind_ports(args.listen, flight, args.http_listen, until) => bound.map(Some),
-            _ = stop.received() => Ok(None),
-        };
-        match bound {
-            Ok(Some((listener, http_listener))) => (lock, listener, http_listener),
-            stopped_or_refused => {
-                lock.release();
-                return stopped_or_refused.map(|_| ()).map_err(Into::into);
+    // A viewer (the owner's decision of Nov 29): --http-listen without --listen and without --records is asked to
+    // serve reads only. It binds no Flight port, takes no ingest lock and writes nothing to the store (not even its
+    // folder), so an ingest server started beside it, before or after, takes the store at once. Its port in use is the
+    // page's one line (D20), at once.
+    if records.is_none() && !listen_given {
+        if let Some(address) = args.http_listen {
+            let http_listener = bind_now(address, "--http-listen")?;
+            if stop.came() {
+                return Ok(());
+            }
+            eprintln!(
+                "tensorquill-server: a viewer of the store {}: --http-listen without --listen or --records serves reads \
+                 and takes no ingest role; its catalog is off, reads are answered from the store (give --listen to \
+                 ingest)",
+                store_name(&store)
+            );
+            return run_read_only(Some(http_listener), allow_hosts, &store, &options, stop, true).await;
+        }
+    }
+    // Every other server is asked to ingest: --listen given, --records given, or neither --listen nor --http-listen
+    // (the bare server, on the default address). Its ports are tried first, before the store is made, read or locked,
+    // so a port in use stops it at once with the page's one line (D20) and nothing made. The one exception is a
+    // restart beside the server it replaces: a port in use on a store folder whose lock another server holds now is that
+    // server closing it, so the lock is waited for (up to 10 s), then the ports are tried again while the wait's time
+    // remains, and only then is the port a refusal, which lets the lock go and removes a lock file this start made.
+    let flight = records.is_none();
+    let (lock, listener, http_listener) = match bind_ports_now(args.listen, flight, args.http_listen) {
+        Ok((listener, http_listener)) => {
+            if stop.came() {
+                return Ok(());
+            }
+            if let Some(made) = &made {
+                make_default_store(made)?;
+            }
+            let until = tokio::time::Instant::now() + store_lock::WAIT_AT_START;
+            let lock = tokio::select! {
+                lock = store_lock::take_waiting(&store, chosen, until, kind) => lock?,
+                _ = stop.received() => return Ok(()),
+            };
+            refused_by_lock(&lock, &store, http_listener.is_some())?;
+            (lock, listener, http_listener)
+        }
+        Err(Bind::InUse(_))
+            if store_root.as_deref().is_some_and(std::path::Path::exists) && store_lock::held_by_another(&store) =>
+        {
+            let until = tokio::time::Instant::now() + store_lock::WAIT_AT_START;
+            let lock = tokio::select! {
+                lock = store_lock::take_waiting(&store, chosen, until, kind) => lock?,
+                _ = stop.received() => return Ok(()),
+            };
+            refused_by_lock(&lock, &store, args.http_listen.is_some())?;
+            let flight = flight && lock.mode != Mode::ReadOnly;
+            let bound = tokio::select! {
+                bound = bind_ports(args.listen, flight, args.http_listen, until) => bound.map(Some),
+                _ = stop.received() => Ok(None),
+            };
+            match bound {
+                Ok(Some((listener, http_listener))) => (lock, listener, http_listener),
+                stopped_or_refused => {
+                    lock.release();
+                    return stopped_or_refused.map(|_| ()).map_err(Into::into);
+                }
             }
         }
-    } else {
-        let (listener, http_listener) = bind_ports(
-            args.listen,
-            records.is_none(),
-            args.http_listen,
-            tokio::time::Instant::now(),
-        )
-        .await?;
-        if stop.came() {
-            return Ok(());
-        }
-        if let Some(made) = &made {
-            make_default_store(made)?;
-        }
-        let until = tokio::time::Instant::now() + wait;
-        let lock = tokio::select! {
-            lock = store_lock::take_waiting(&store, chosen, until, kind) => lock?,
-            _ = stop.received() => return Ok(()),
-        };
-        refused_by_lock(&lock, &store, http_listener.is_some())?;
-        (lock, listener, http_listener)
+        Err(Bind::InUse(line) | Bind::Other(line)) => return Err(line.into()),
     };
     let read_only = lock.mode == Mode::ReadOnly;
     if let Some(line) = &lock.line {
@@ -535,11 +551,13 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     if read_only {
         // A read-only server took no Flight listener (`flight` above).
         drop(listener);
-        return run_read_only(http_listener, allow_hosts, &store, &options, stop).await;
+        return run_read_only(http_listener, allow_hosts, &store, &options, stop, false).await;
     }
     // The lock is held for the server's life wherever it was taken (dropped when `run` returns); it is watched only
     // where it is enforced, on a filesystem read as local.
     let watched = lock.watched;
+    // On a filesystem without locks, the lock file is removed when `run` returns (a clean stop or SIGTERM).
+    let _unlocked_file = lock.unlocked_file;
     let held_lock = lock.lock.map(Arc::new);
     // The catalog's channel, before the first put: every put of the store offers its event on it
     // (section 1.4).
@@ -595,14 +613,14 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     }
     // Scripts and tests that ask for port 0 read the real address from this line.
     if let Some(listener) = &listener {
-        say_out(&format!("tensorquill-server listening on {}", listener.local_addr()?))?;
+        say_out(&format!("tensorquill-server listening on {}", listener.local_addr()?));
     }
     // The read API's start lines, after Flight's (section 2.1): its bound address for scripts that ask
     // for port 0, its URL, and the SSH tunnel hint when started over SSH.
     let http_server = match http_listener {
         Some(http_listener) => {
             for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
-                say_out(&line)?;
+                say_out(&line);
             }
             let config = HttpConfig {
                 listen: http_listener.local_addr()?,
@@ -731,15 +749,18 @@ async fn run_read_only(
     store: &str,
     options: &StoreOptions,
     mut stop: StopSignals,
+    viewer: bool,
 ) -> Result<(), Error> {
     let http_server = match http_listener {
         Some(http_listener) => {
             for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
-                say_out(&line)?;
+                say_out(&line);
             }
-            eprintln!(
-                "tensorquill-server: the catalog is off: this server is read-only; reads are answered from the store"
-            );
+            if !viewer {
+                eprintln!(
+                    "tensorquill-server: the catalog is off: this server is read-only; reads are answered from the store"
+                );
+            }
             let config = HttpConfig {
                 listen: http_listener.local_addr()?,
                 allow_hosts,
@@ -748,8 +769,20 @@ async fn run_read_only(
                 protocol: PROTOCOL,
                 ..HttpConfig::default()
             };
-            let storage = Storage::open(store, std::env::vars(), options)?;
-            let (read_store, root) = storage.object_store();
+            // A local store folder not made yet is read where it will be, and never made here: a read-only server
+            // writes nothing, not even the folder (reads of it answer as for an empty store until an ingest server
+            // makes it).
+            let (read_store, root) = match catalog::place::local_store_root(store) {
+                Some(folder) if !folder.exists() => {
+                    let absolute = std::path::absolute(&folder)?;
+                    let root = object_store::path::Path::from_absolute_path(&absolute)
+                        .map_err(|error| format!("bad store path {store}: {error}"))?;
+                    let local: Arc<dyn object_store::ObjectStore> =
+                        Arc::new(object_store::local::LocalFileSystem::new());
+                    (local, root)
+                }
+                _ => Storage::open(store, std::env::vars(), options)?.object_store(),
+            };
             let api = Arc::new(Api::new(config, read_store, root).with_index(Arc::new(NoIndex)));
             Some(http::start(http_listener, api)?)
         }
@@ -762,8 +795,8 @@ async fn run_read_only(
     Ok(())
 }
 
-/// One line on standard output, where scripts and tests read the server's addresses: every line the server writes
-/// there goes through here, so a closed pipe is an error, never a panic.
+/// One line on standard output: an error to the caller (a closed pipe among them), never a panic. `protocol` takes
+/// a closed pipe as a quiet exit 0.
 fn write_out(line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -771,12 +804,45 @@ fn write_out(line: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-/// [`write_out`] for the server, which stops with the error said on standard error (exit 1). Its first line comes
-/// once the store is opened, its ID read or written and the catalog started, so a server whose standard output is
-/// closed (`tensorquill-server ... | true`) leaves the store as any server that started does: that is meant, and
-/// nothing of the start is undone.
-fn say_out(line: &str) -> Result<(), String> {
-    write_out(line).map_err(|error| format!("cannot write to standard output: {error}"))
+/// A line of the server's on standard output, where scripts and tests read its addresses (the owner's decision of
+/// Nov 29): one that cannot be written there (a closed pipe, `... | head -1`, or any other error of the write) is
+/// dropped and the server goes on serving. Said once on standard error, the first time, since the lines after it
+/// (the read API's address among them) are then missing from standard output; SIGPIPE stays ignored, as Rust starts a
+/// program, so a write into a closed pipe is the error `EPIPE`, never a signal.
+fn say_out(line: &str) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Err(error) = write_out(line) {
+        if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            eprintln!(
+                "tensorquill-server: standard output cannot be written ({error}); its lines are dropped and the server \
+                 goes on"
+            );
+        }
+    }
+}
+
+/// Standard output closed under a writer of `detect`: once set, the command's error is a quiet exit 0.
+static STDOUT_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A writer that notes a closed pipe (`EPIPE`) in [`STDOUT_CLOSED`] and passes every error on.
+struct ClosedAware<W: std::io::Write>(W);
+
+impl<W: std::io::Write> std::io::Write for ClosedAware<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        noted(self.0.write(bytes))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        noted(self.0.flush())
+    }
+}
+
+fn noted<T>(result: std::io::Result<T>) -> std::io::Result<T> {
+    if let Err(error) = &result {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            STDOUT_CLOSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    result
 }
 
 /// The kind of the store's filesystem as the platform reports it; in a debug build, `TENSORQUILL_TEST_STORE_FS_KIND`
@@ -835,7 +901,56 @@ async fn bind_retrying(
     }
 }
 
-/// Flight's listener when `flight`, and the read API's when asked for (see `run`).
+/// Why a port could not be bound at once: in use (the page's line, D20), or another error (its own line).
+enum Bind {
+    InUse(String),
+    Other(String),
+}
+
+/// A port bound at once, or the line to stop with (D20's for a port in use, with the flag that takes a free port).
+fn bind_once(address: SocketAddr, flag: &str) -> Result<std::net::TcpListener, Bind> {
+    std::net::TcpListener::bind(address).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AddrInUse {
+            Bind::InUse(format!(
+                "{address} is in use; to take a free port, give {flag} 127.0.0.1:0"
+            ))
+        } else if flag == "--listen" {
+            Bind::Other(format!("cannot listen on {address} (--listen): {error}"))
+        } else {
+            Bind::Other(format!("cannot listen on {address} for the read API: {error}"))
+        }
+    })
+}
+
+fn bind_now(address: SocketAddr, flag: &str) -> Result<std::net::TcpListener, String> {
+    bind_once(address, flag).map_err(|(Bind::InUse(line) | Bind::Other(line))| line)
+}
+
+/// Flight's listener when `flight` and the read API's when asked for, bound at once (see `run`).
+fn bind_ports_now(
+    listen: SocketAddr,
+    flight: bool,
+    http_listen: Option<SocketAddr>,
+) -> Result<(Option<TcpListener>, Option<std::net::TcpListener>), Bind> {
+    let listener = if flight {
+        let bound = bind_once(listen, "--listen")?;
+        let listener = bound
+            .set_nonblocking(true)
+            .and_then(|()| TcpListener::from_std(bound))
+            .map_err(|error| Bind::Other(format!("cannot listen on {listen} (--listen): {error}")))?;
+        Some(listener)
+    } else {
+        None
+    };
+    let http_listener = match http_listen {
+        Some(address) => Some(bind_once(address, "--http-listen")?),
+        None => None,
+    };
+    Ok((listener, http_listener))
+}
+
+/// Flight's listener when `flight`, and the read API's when asked for, each tried again while in use until `until`
+/// (the restart beside the server that is stopping, see `run`).
 async fn bind_ports(
     listen: SocketAddr,
     flight: bool,
@@ -942,6 +1057,8 @@ async fn start_main() -> ExitCode {
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
+        // `detect` into a closed pipe (`detect ... | head -c 1`): a quiet exit 0, nothing said.
+        Err(_) if STDOUT_CLOSED.load(std::sync::atomic::Ordering::SeqCst) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("tensorquill-server: {error}");
             ExitCode::FAILURE
