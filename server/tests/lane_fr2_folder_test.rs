@@ -4770,3 +4770,163 @@ fn r5_a_wait_with_nothing_to_put_after_it_does_not_spin() {
     .unwrap();
     assert!(used < Duration::from_millis(300), "{used:?} of a thread's time in 3 s");
 }
+
+// --- Round 6: a rank that waits before any row of it is taken -----------------------------------------------------
+
+/// A sink over real ingest that refuses every put of rows (untyped: ingest not taking rows now) while `refuse` is
+/// set; beats, ends and liveness go through.
+struct RefuseRows {
+    inner: Fr4Sink,
+    refuse: Arc<AtomicBool>,
+}
+
+struct RefuseRowsRows {
+    inner: <Fr4Sink as FolderSink>::Rows,
+    refuse: Arc<AtomicBool>,
+}
+
+impl RankRows for RefuseRowsRows {
+    async fn put(&mut self, batch: RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        if self.refuse.load(Ordering::SeqCst) && batch.num_rows() > 0 {
+            return Err(SinkError::Failed("Unavailable: no row is taken now".to_string()));
+        }
+        self.inner.put(batch, metadata).await
+    }
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        self.inner.acknowledged()
+    }
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        self.inner.flush().await
+    }
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        self.inner.close().await
+    }
+}
+
+impl FolderSink for RefuseRows {
+    type Rows = RefuseRowsRows;
+    async fn rows(&self, key: &RankKey) -> Result<RefuseRowsRows, SinkError> {
+        Ok(RefuseRowsRows {
+            inner: self.inner.rows(key).await?,
+            refuse: self.refuse.clone(),
+        })
+    }
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        self.inner.beat(key, bytes).await
+    }
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
+        self.inner.end(key, end, attempt).await
+    }
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.inner.liveness(key, not_checked).await
+    }
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.inner.lines_counted(key, skipped, left_out).await
+    }
+    fn writers(&self, key: &RankKey, files: &[String]) {
+        self.inner.writers(key, files)
+    }
+}
+
+/// A folder of one rank (`attempts`: the attempt of each line, in file order), its beat file of `beat_attempt`
+/// and its end marker, read through real ingest that takes no row for 4 s: the run's status (watchdog.json) then,
+/// and once rows are taken and the folder read whole, with the steps stored.
+async fn waiting_from_the_first_put(attempts: &[i64], beat_attempt: i64) -> (Value, Value, Vec<(i64, i64)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-end.rank0.jsonl");
+    let text: String = attempts
+        .iter()
+        .enumerate()
+        .map(|(step, attempt)| line_of("fr-end", 0, *attempt, step as i64))
+        .collect();
+    std::fs::write(&path, text).unwrap();
+    beat_file(&path, beat_attempt, 1, json!({}));
+    end_marker(&path, "closed", size(&path));
+    // The end marker names the session that wrote it last, as the beat does.
+    let end_path = records.join("fr-end.rank0.end.json");
+    let mut end: Value = serde_json::from_slice(&std::fs::read(&end_path).unwrap()).unwrap();
+    end["attempt"] = json!(beat_attempt);
+    write_beside(&end_path, &end.to_string());
+    let ingest = ingest_live(&store);
+    let _flusher = ingest.spawn_flusher();
+    let refuse = Arc::new(AtomicBool::new(true));
+    let sink = Arc::new(RefuseRows {
+        inner: Fr4Sink::new(ingest.clone()),
+        refuse: refuse.clone(),
+    });
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-end".into(),
+            rank: 0,
+        },
+        records_name("fr-end.rank0.jsonl").unwrap(),
+        records.clone(),
+        sink,
+        Arc::new(Memory::default()),
+        shared(),
+        read_config(500),
+        Progress::default(),
+        None,
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < until {
+        let _ = f.pass().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    ingest.write_watchdog().await;
+    let status = |store: &Path| -> Value {
+        serde_json::from_slice(&std::fs::read(store.join("runs/fr-end/watchdog.json")).unwrap()).unwrap()
+    };
+    let waiting = status(&store);
+    refuse.store(false, Ordering::SeqCst);
+    drive_until(&mut f, Duration::from_secs(40), size(&path)).await;
+    ingest.write_watchdog().await;
+    (waiting, status(&store), stored(&store, "fr-end"))
+}
+
+/// The review of round 5: a rank whose rows ingest refuses from the first put hands on its beat and its end while
+/// it waits, when the file's first line names the attempt they name (so placing it first cannot put it ahead of an
+/// older attempt's rows). The status then reads the rank as ended with its beat, and once rows are taken it holds
+/// them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r6_a_rank_waiting_before_any_row_hands_on_its_beat_and_end() {
+    let (waiting, done, steps) = waiting_from_the_first_put(&[1; 50], 1).await;
+    let rank = &waiting["ranks"][0];
+    eprintln!("while waiting: {rank}");
+    eprintln!("once read: {}", done["ranks"][0]);
+    assert_eq!(rank["attempt"], json!(1), "{waiting}");
+    assert!(
+        !rank["ended"].is_null(),
+        "the end is handed on while the rank waits: {waiting}"
+    );
+    assert!(
+        !rank["heartbeat_age_seconds"].is_null(),
+        "the beat is handed on while the rank waits: {waiting}"
+    );
+    assert_eq!(steps, (0..50).map(|step| (1, step)).collect::<Vec<_>>());
+    assert_eq!(done["ranks"][0]["last_step"], json!(49), "{done}");
+    assert!(!done["ranks"][0]["ended"].is_null(), "{done}");
+}
+
+/// The same with two attempts in the file and the beat of the second: nothing names an attempt for the rank while
+/// no row is taken (the second placed first would be ahead of the first's rows), so the status still reads it
+/// starting; once read, both attempts are stored in their order and the second is the rank's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r6_a_waiting_rank_with_two_attempts_names_none_before_its_rows() {
+    let attempts: Vec<i64> = (0..50).map(|step| if step < 25 { 1 } else { 2 }).collect();
+    let (waiting, done, steps) = waiting_from_the_first_put(&attempts, 2).await;
+    eprintln!("while waiting: {}", waiting["ranks"][0]);
+    eprintln!("once read: {}", done["ranks"][0]);
+    assert!(waiting["ranks"][0]["ended"].is_null(), "{waiting}");
+    assert!(waiting["ranks"][0]["heartbeat_age_seconds"].is_null(), "{waiting}");
+    assert_eq!(
+        steps,
+        (0..50)
+            .map(|step| (if step < 25 { 1 } else { 2 }, step))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(done["ranks"][0]["attempt"], json!(2), "{done}");
+}
