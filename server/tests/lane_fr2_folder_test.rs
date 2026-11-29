@@ -3557,6 +3557,7 @@ fn r4_thirty_restarts_with_the_same_flags() {
 /// it never binds the default Flight port, here held by the test (or by something else).
 #[test]
 fn r4_a_viewer_of_a_held_store_never_binds_flight() {
+    let _port = default_port();
     let _held = std::net::TcpListener::bind("127.0.0.1:50051");
     let dir = homes();
     let store = dir.path().join("store");
@@ -5373,11 +5374,18 @@ fn r7_a_lock_file_without_locks_is_removed_on_exit() {
 
 // --- Round 8: the review of round 7 -----------------------------------------------------------------------------------
 
-/// The tests that start a server on the default Flight port, 127.0.0.1:50051, one at a time within this file.
-static DEFAULT_PORT: Mutex<()> = Mutex::new(());
-
-fn default_port() -> std::sync::MutexGuard<'static, ()> {
-    DEFAULT_PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+/// The tests that start a server on the default Flight port, 127.0.0.1:50051, or hold it, one at a time: within
+/// this file and across copies of it run at once (a lock on a file of the target's temporary folder, held while the
+/// returned file is open).
+fn default_port() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(Path::new(env!("CARGO_TARGET_TMPDIR")).join("fr2-default-port.lock"))
+        .unwrap();
+    file.lock().unwrap();
+    file
 }
 
 /// Whether a connection to `address` is accepted now.
