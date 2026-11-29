@@ -18,6 +18,7 @@ use tensorquill_server::folder::{self, FolderConfig, Progress};
 use tensorquill_server::http::{self, Api, HttpConfig};
 use tensorquill_server::ingest::{Ingest, IngestConfig, DEFAULT_FLUSH_STEPS, DEFAULT_QUOTA_BYTES};
 use tensorquill_server::read::{CatalogIndex, Index, NoIndex};
+use tensorquill_server::say_err;
 use tensorquill_server::server::{check_bind, serve, Tls};
 use tensorquill_server::storage::{Error, Storage, StoreOptions};
 use tensorquill_server::store_lock::{self, Chosen, Mode};
@@ -355,7 +356,7 @@ fn store_name(store: &str) -> String {
     }
 }
 
-async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
+async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Result<(), Error> {
     // The stop signals first of all: a SIGTERM at any moment of the start is then an ordinary stop, never the
     // default action (exit 143 to a supervisor). Every step of the start below that writes is followed by a look
     // at them, and a signal seen there ends the start cleanly, with nothing half-written.
@@ -370,6 +371,21 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
                     (a job streaming live and a folder read cannot feed one store); leave out --listen"
                 .into(),
         );
+    }
+    // A viewer is given no flag only an ingest server uses (the coordinator's decision of round 8): refused at start,
+    // before any port is bound or any line written on standard output.
+    if args.records.is_none() && !listen_given && args.http_listen.is_some() && !ingest_flags.is_empty() {
+        return Err(format!(
+            "a viewer (--http-listen without --listen or --records) serves reads only, and {} {} for an ingest \
+             server: give --listen to ingest",
+            ingest_flags.join(", "),
+            if ingest_flags.len() == 1 {
+                "is a flag"
+            } else {
+                "are flags"
+            }
+        )
+        .into());
     }
     // The store: given, or the records folder's default store (section 3).
     let (store, chosen, made, records) = match (&args.records, args.store.clone()) {
@@ -391,6 +407,12 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         (None, Some(store)) => (store, Chosen::Flag, None, None),
         (None, None) => return Err("--store is required (or --records)".into()),
     };
+    // A store path that names a file is refused, naming it, before anything is bound or printed.
+    if let Some(root) = catalog::place::local_store_root(&store) {
+        if std::fs::metadata(&root).is_ok_and(|found| !found.is_dir()) {
+            return Err(format!("--store {}: a file is there, not a folder", root.display()).into());
+        }
+    }
     // Nothing the server writes may be in the folder of records (section 1.1): the store (above), --catalog PATH, and
     // the catalog's default places.
     if let Some(real) = &records {
@@ -420,8 +442,9 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         .collect::<Result<Vec<_>, _>>()?;
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(certificate), Some(key)) => Some(Tls {
-            certificate_pem: std::fs::read(certificate)?,
-            key_pem: std::fs::read(key)?,
+            certificate_pem: std::fs::read(certificate)
+                .map_err(|error| format!("--tls-cert {}: {error}", certificate.display()))?,
+            key_pem: std::fs::read(key).map_err(|error| format!("--tls-key {}: {error}", key.display()))?,
         }),
         _ => None,
     };
@@ -478,41 +501,43 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
             if stop.came() {
                 return Ok(());
             }
-            eprintln!(
-                "tensorquill-server: a viewer of the store {}: --http-listen without --listen or --records serves reads \
-                 and takes no ingest role; its catalog is off, reads are answered from the store (give --listen to \
-                 ingest)",
-                store_name(&store)
-            );
             return run_read_only(Some(http_listener), allow_hosts, &store, &options, stop, true).await;
         }
     }
     // Every other server is asked to ingest: --listen given, --records given, or neither --listen nor --http-listen
-    // (the bare server, on the default address). Its ports are tried first, before the store is made, read or locked,
-    // so a port in use stops it at once with the page's one line (D20) and nothing made. The one exception is a
-    // restart beside the server it replaces: a port in use on a store folder whose lock another server holds now is that
-    // server closing it, so the lock is waited for (up to 10 s), then the ports are tried again while the wait's time
-    // remains, and only then is the port a refusal, which lets the lock go and removes a lock file this start made.
+    // (the bare server, on the default address). No port of it is ever bound and left unserved (the decisions of round
+    // 8). On a store whose lock is free, or with no lock file at all, its ports are bound first, before the store is
+    // made, read or locked, so a port in use stops it at once with the page's one line (D20) and nothing made. On a
+    // store whose lock another server holds, or may hold (`store_lock::Probe`: a lock file there that the filesystem
+    // cannot say of), the ports are only checked by binding and let go at once; the lock is waited for (up to 10 s)
+    // with no listener, so a sender meanwhile is refused its connection; and the ports are bound, tried again while the
+    // wait's time remains (the old server is closing them), only once the lock is got, or read-only the read API's
+    // alone. Only then is a port in use a refusal, which lets the lock go and removes a lock file this start made.
     let flight = records.is_none();
-    let (lock, listener, http_listener) = match bind_ports_now(args.listen, flight, args.http_listen) {
-        Ok((listener, http_listener)) => {
-            if stop.came() {
-                return Ok(());
-            }
-            if let Some(made) = &made {
-                make_default_store(made)?;
-            }
-            let until = tokio::time::Instant::now() + store_lock::WAIT_AT_START;
-            let lock = tokio::select! {
-                lock = store_lock::take_waiting(&store, chosen, until, kind) => lock?,
-                _ = stop.received() => return Ok(()),
-            };
-            refused_by_lock(&lock, &store, http_listener.is_some())?;
-            (lock, listener, http_listener)
+    let mut bound_now = None;
+    if !store_lock::probe(&store).contested() {
+        let (listener, http_listener) = bind_ports_now(args.listen, flight, args.http_listen).map_err(Bind::line)?;
+        if stop.came() {
+            return Ok(());
         }
-        Err(Bind::InUse(_))
-            if store_root.as_deref().is_some_and(std::path::Path::exists) && store_lock::held_by_another(&store) =>
-        {
+        if let Some(made) = &made {
+            make_default_store(made)?;
+        }
+        let lock = store_lock::take_with(&store, chosen, kind)?;
+        if lock.mode != Mode::ReadOnly {
+            refused_by_lock(&lock, &store, http_listener.is_some())?;
+            bound_now = Some((lock, listener, http_listener));
+        }
+        // Taken by another server between the look and the take: as below, the listeners let go first.
+    } else {
+        match bind_ports_now(args.listen, flight, args.http_listen) {
+            Ok(_) | Err(Bind::InUse(_)) => {}
+            Err(Bind::Other(line)) => return Err(line.into()),
+        }
+    }
+    let (lock, listener, http_listener) = match bound_now {
+        Some(bound) => bound,
+        None => {
             let until = tokio::time::Instant::now() + store_lock::WAIT_AT_START;
             let lock = tokio::select! {
                 lock = store_lock::take_waiting(&store, chosen, until, kind) => lock?,
@@ -532,14 +557,13 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
                 }
             }
         }
-        Err(Bind::InUse(line) | Bind::Other(line)) => return Err(line.into()),
     };
     let read_only = lock.mode == Mode::ReadOnly;
     if let Some(line) = &lock.line {
-        eprintln!("{line}");
+        say_err!("{line}");
     }
     if let Some(real) = &records {
-        eprintln!(
+        say_err!(
             "tensorquill-server: records {}, store {}",
             real.display(),
             store_name(&store)
@@ -573,7 +597,7 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         .await
         .map_err(|error| format!("cannot read the store {}: {error}", store_name(&store)))?;
     if resumed > 0 {
-        eprintln!("tensorquill-server: watching {resumed} unfinished runs from the last server's status");
+        say_err!("tensorquill-server: watching {resumed} unfinished runs from the last server's status");
     }
     // The store's ID (L3), read from store.json at the store root or written there now, before any
     // batch: every acknowledgement carries it.
@@ -581,7 +605,7 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         .store_id()
         .await
         .map_err(|error| format!("cannot read or write the store ID of {}: {error}", store_name(&store)))?;
-    eprintln!("tensorquill-server: store ID {store_id}");
+    say_err!("tensorquill-server: store ID {store_id}");
     if stop.came() {
         return Ok(());
     }
@@ -597,11 +621,11 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     .await?
     {
         CatalogStart::Off { line, .. } => {
-            eprintln!("{line}");
+            say_err!("{line}");
             None
         }
         CatalogStart::On(catalog) => {
-            eprintln!("{}", catalog.start_line());
+            say_err!("{}", catalog.start_line());
             Some(catalog)
         }
     };
@@ -619,11 +643,9 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
     // for port 0, its URL, and the SSH tunnel hint when started over SSH.
     let http_server = match http_listener {
         Some(http_listener) => {
-            for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
-                say_out(&line);
-            }
+            let bound = http_listener.local_addr()?;
             let config = HttpConfig {
-                listen: http_listener.local_addr()?,
+                listen: bound,
                 allow_hosts,
                 store_retry: options.retry_timeout,
                 store_id: Some(store_id.clone()),
@@ -638,7 +660,12 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
             // The rows each rank's stream holds and has not stored (section 4), from the ingest's counters.
             let held: Arc<dyn tensorquill_server::read::HeldRows> = ingest.clone();
             let api = Arc::new(Api::new(config, read_store, root).with_index(index).with_held(held));
-            Some(http::start(http_listener, api)?)
+            let started = http::start(http_listener, api)?;
+            // The start lines once the read API serves, so none is printed by a server that then fails to start.
+            for line in http::start_lines(bound, |key| std::env::var(key).ok()) {
+                say_out(&line);
+            }
+            Some(started)
         }
         None => None,
     };
@@ -697,8 +724,8 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
                 // Another server may hold the store now: nothing more is written to it, not even the last parts
                 // and statuses. The rows not stored are not acknowledged, so their senders send them again, and a
                 // records folder's lines stay in its files for the server that holds the store.
-                eprintln!("{line}");
-                eprintln!("tensorquill-server: stopped without a last flush: the rows not stored stay with their senders and in the records' files");
+                say_err!("{line}");
+                say_err!("tensorquill-server: stopped without a last flush: the rows not stored stay with their senders and in the records' files");
                 std::process::exit(1);
             }
             error = folder_ended => {
@@ -718,16 +745,16 @@ async fn run(args: Args, listen_given: bool) -> Result<(), Error> {
         let _ = stop_folder.send(());
         match tokio::time::timeout(Duration::from_secs(10), task).await {
             Ok(Ok(Ok(stopped))) => folder_rows = Some(stopped),
-            Ok(Ok(Err(error))) => eprintln!("tensorquill-server: --records: {error}"),
-            Ok(Err(error)) => eprintln!("tensorquill-server: --records: the folder reader failed: {error}"),
-            Err(_) => eprintln!("tensorquill-server: --records: the folder reader did not stop within 10 s"),
+            Ok(Ok(Err(error))) => say_err!("tensorquill-server: --records: {error}"),
+            Ok(Err(error)) => say_err!("tensorquill-server: --records: the folder reader failed: {error}"),
+            Err(_) => say_err!("tensorquill-server: --records: the folder reader did not stop within 10 s"),
         }
     }
     let stopped = ingest.stop([flusher, watchdog]).await;
     drop(folder_rows);
     if let Some(reads_stopped) = reads_stopped {
         if !reads_stopped.await.unwrap_or(false) {
-            eprintln!("tensorquill-server: the read API's last reads were dropped at its grace");
+            say_err!("tensorquill-server: the read API's last reads were dropped at its grace");
         }
     }
     stopped?;
@@ -753,16 +780,9 @@ async fn run_read_only(
 ) -> Result<(), Error> {
     let http_server = match http_listener {
         Some(http_listener) => {
-            for line in http::start_lines(http_listener.local_addr()?, |key| std::env::var(key).ok()) {
-                say_out(&line);
-            }
-            if !viewer {
-                eprintln!(
-                    "tensorquill-server: the catalog is off: this server is read-only; reads are answered from the store"
-                );
-            }
+            let bound = http_listener.local_addr()?;
             let config = HttpConfig {
-                listen: http_listener.local_addr()?,
+                listen: bound,
                 allow_hosts,
                 store_retry: options.retry_timeout,
                 store_id: None,
@@ -770,8 +790,9 @@ async fn run_read_only(
                 ..HttpConfig::default()
             };
             // A local store folder not made yet is read where it will be, and never made here: a read-only server
-            // writes nothing, not even the folder (reads of it answer as for an empty store until an ingest server
-            // makes it).
+            // writes nothing, not even the folder. Until an ingest server makes it, the read API answers its runs as
+            // none and /healthz 503 (store_unavailable, "the store's root holds no store.json: it was moved, deleted
+            // or wiped"), and says a line on standard error for such a request (the read API's own rule).
             let (read_store, root) = match catalog::place::local_store_root(store) {
                 Some(folder) if !folder.exists() => {
                     let absolute = std::path::absolute(&folder)?;
@@ -781,10 +802,29 @@ async fn run_read_only(
                         Arc::new(object_store::local::LocalFileSystem::new());
                     (local, root)
                 }
-                _ => Storage::open(store, std::env::vars(), options)?.object_store(),
+                _ => Storage::open(store, std::env::vars(), options)
+                    .map_err(|error| format!("cannot open the store {}: {error}", store_name(store)))?
+                    .object_store(),
             };
             let api = Arc::new(Api::new(config, read_store, root).with_index(Arc::new(NoIndex)));
-            Some(http::start(http_listener, api)?)
+            let started = http::start(http_listener, api)?;
+            // The start lines once the read API serves, so none is printed by a server that then fails to start.
+            for line in http::start_lines(bound, |key| std::env::var(key).ok()) {
+                say_out(&line);
+            }
+            if viewer {
+                say_err!(
+                    "tensorquill-server: a viewer of the store {}: --http-listen without --listen or --records serves \
+                     reads and takes no ingest role; its catalog is off, reads are answered from the store (give \
+                     --listen to ingest)",
+                    store_name(store)
+                );
+            } else {
+                say_err!(
+                    "tensorquill-server: the catalog is off: this server is read-only; reads are answered from the store"
+                );
+            }
+            Some(started)
         }
         None => None,
     };
@@ -813,7 +853,7 @@ fn say_out(line: &str) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if let Err(error) = write_out(line) {
         if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            eprintln!(
+            say_err!(
                 "tensorquill-server: standard output cannot be written ({error}); its lines are dropped and the server \
                  goes on"
             );
@@ -887,7 +927,7 @@ async fn bind_retrying(
                     ));
                 }
                 if !std::mem::replace(&mut said, true) {
-                    eprintln!(
+                    say_err!(
                         "tensorquill-server: {address} is in use; tried again for up to {} s (a server that is stopping \
                          may still hold it)",
                         until.duration_since(now).as_secs_f64().ceil() as u64
@@ -923,7 +963,15 @@ fn bind_once(address: SocketAddr, flag: &str) -> Result<std::net::TcpListener, B
 }
 
 fn bind_now(address: SocketAddr, flag: &str) -> Result<std::net::TcpListener, String> {
-    bind_once(address, flag).map_err(|(Bind::InUse(line) | Bind::Other(line))| line)
+    bind_once(address, flag).map_err(Bind::line)
+}
+
+impl Bind {
+    fn line(self) -> String {
+        match self {
+            Bind::InUse(line) | Bind::Other(line) => line,
+        }
+    }
 }
 
 /// Flight's listener when `flight` and the read API's when asked for, bound at once (see `run`).
@@ -1001,12 +1049,36 @@ fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("tensorquill-server: cannot start the runtime: {error}");
+            say_err!("tensorquill-server: cannot start the runtime: {error}");
             return ExitCode::FAILURE;
         }
     };
     runtime.block_on(start_main())
 }
+
+/// The flags an ingest server reads and a viewer never does (its own are --store, --http-listen, --allow-host,
+/// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token), the
+/// ingest's (--quota-mib, --flush-steps, --flush-seconds, --abandon-hours), the watchdog's (--silent-seconds,
+/// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds) and the detectors'
+/// (--no-detect, --thresholds). --listen and --records make a server no viewer at all.
+const INGEST_ONLY: [&str; 16] = [
+    "tls_cert",
+    "tls_key",
+    "allow_unauthenticated",
+    "token",
+    "quota_mib",
+    "flush_steps",
+    "flush_seconds",
+    "abandon_hours",
+    "silent_seconds",
+    "silent_factor",
+    "critical_seconds",
+    "pause_seconds",
+    "start_seconds",
+    "watchdog_seconds",
+    "no_detect",
+    "thresholds",
+];
 
 async fn start_main() -> ExitCode {
     // --help and --version print here and exit 0, quietly into a closed standard output; any other error of the
@@ -1023,6 +1095,18 @@ async fn start_main() -> ExitCode {
         }
     };
     let listen_given = matches.value_source("listen") == Some(ValueSource::CommandLine);
+    // The flags only an ingest server uses, given on the command line (a viewer refuses them; an environment variable
+    // such as TENSORQUILL_TOKEN is not counted).
+    let mut ingest_flags: Vec<String> = INGEST_ONLY
+        .iter()
+        .filter(|id| matches.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|id| format!("--{}", id.replace('_', "-")))
+        .collect();
+    if matches.value_source("catalog") == Some(ValueSource::CommandLine)
+        && matches.get_one::<String>("catalog").is_some_and(|value| value != "off")
+    {
+        ingest_flags.push("--catalog PATH".to_string());
+    }
     let mut args = match Args::from_arg_matches(&matches) {
         Ok(args) => args,
         Err(error) => error.exit(),
@@ -1053,14 +1137,14 @@ async fn start_main() -> ExitCode {
             Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
             written => written.map_err(|error| format!("cannot write to standard output: {error}").into()),
         },
-        None => run(args, listen_given).await,
+        None => run(args, listen_given, ingest_flags).await,
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         // `detect` into a closed pipe (`detect ... | head -c 1`): a quiet exit 0, nothing said.
         Err(_) if STDOUT_CLOSED.load(std::sync::atomic::Ordering::SeqCst) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("tensorquill-server: {error}");
+            say_err!("tensorquill-server: {error}");
             ExitCode::FAILURE
         }
     }

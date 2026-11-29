@@ -36,6 +36,17 @@
 //! by hand.
 
 use std::fs::{File, OpenOptions, TryLockError};
+
+/// One line on standard error, as `eprintln!` writes it, but never a panic: a standard error that is closed or
+/// fails drops the line (lane FR-2, round 8: `eprintln!` panics there, and a server must not stop for it). For the
+/// lines of `main.rs`, `store_lock.rs` and `folder/`.
+#[macro_export]
+macro_rules! say_err {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -281,7 +292,7 @@ pub async fn watch(lock: std::sync::Arc<StoreLock>, every: std::time::Duration) 
             .unwrap_or_else(|error| Evidence::Error(error.to_string()));
         match seen.take(&lock.path, evidence) {
             Ok(None) => {}
-            Ok(Some(line)) => eprintln!("{line}"),
+            Ok(Some(line)) => crate::say_err!("{line}"),
             Err(line) => return line,
         }
     }
@@ -315,16 +326,47 @@ impl Drop for UnlockedFile {
     }
 }
 
-/// Whether another open file holds the store's lock now: a look that makes nothing (no folder, no file), for a start
-/// whose port is in use to tell a server that is stopping on this store from a stranger on the port.
-pub fn held_by_another(location: &str) -> bool {
+/// What a look at the store's lock file says, making nothing (no folder, no file): for a start that must know, before
+/// it binds its ports, whether another server may be on the store (lane FR-2, round 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// No lock file (or no folder, or an object store): no server has the store.
+    Absent,
+    /// The lock file is there and nothing holds it.
+    Free,
+    /// Another open file holds it: another server.
+    Held,
+    /// The lock file is there and the filesystem cannot say (no locks, or any other answer of the lock call): it may
+    /// be held, as on a filesystem without locks every server's file is (the coordinator's decision of round 8).
+    Unknown,
+}
+
+impl Probe {
+    /// Held or may be: the start waits for the lock with no listener.
+    pub fn contested(self) -> bool {
+        matches!(self, Probe::Held | Probe::Unknown)
+    }
+}
+
+/// Looks at the store's lock: its file opened read-only and its lock tried (and let go at once).
+pub fn probe(location: &str) -> Probe {
     let Some(root) = local_store_root(location) else {
-        return false;
+        return Probe::Absent;
     };
-    let Ok(file) = File::open(root.join(LOCK_FILE)) else {
-        return false;
+    let file = match File::open(root.join(LOCK_FILE)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Probe::Absent,
+        Err(_) => return Probe::Unknown,
     };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TENSORQUILL_TEST_STORE_NO_LOCKS").is_some() {
+        return Probe::Unknown;
+    }
+    match file.try_lock() {
+        Ok(()) => Probe::Free,
+        Err(TryLockError::WouldBlock) => Probe::Held,
+        Err(TryLockError::Error(_)) => Probe::Unknown,
+    }
 }
 
 impl Start {
@@ -357,7 +399,7 @@ pub async fn take_waiting(
             return Ok(start);
         }
         if !std::mem::replace(&mut said, true) {
-            eprintln!(
+            crate::say_err!(
                 "tensorquill-server: another ingest server holds the store's lock ({LOCK_FILE} in {}); waiting up to \
                  {} s for it to stop",
                 shown(location),

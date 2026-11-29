@@ -3557,6 +3557,7 @@ fn r4_thirty_restarts_with_the_same_flags() {
 /// it never binds the default Flight port, here held by the test (or by something else).
 #[test]
 fn r4_a_viewer_of_a_held_store_never_binds_flight() {
+    let _port = default_port();
     let _held = std::net::TcpListener::bind("127.0.0.1:50051");
     let dir = homes();
     let store = dir.path().join("store");
@@ -5369,4 +5370,327 @@ fn r7_a_lock_file_without_locks_is_removed_on_exit() {
     next.wait_said("listening on");
     assert_eq!(next.stop().0, Some(0));
     assert!(!file.exists());
+}
+
+// --- Round 8: the review of round 7 -----------------------------------------------------------------------------------
+
+/// The tests that start a server on the default Flight port, 127.0.0.1:50051, or hold it, one at a time: within
+/// this file and across copies of it run at once (a lock on a file of the target's temporary folder, held while the
+/// returned file is open).
+fn default_port() -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(Path::new(env!("CARGO_TARGET_TMPDIR")).join("fr2-default-port.lock"))
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
+
+/// Whether a connection to `address` is accepted now.
+fn accepts(address: &str) -> bool {
+    std::net::TcpStream::connect_timeout(&address.parse().unwrap(), Duration::from_millis(200)).is_ok()
+}
+
+/// Review of round 7, finding 1: a restart with the same flags on a store without locks (forced) becomes the ingest
+/// server: the lock file there may be held, so the port is tried again for the wait's 10 s.
+#[test]
+fn r8_a_same_flags_restart_without_locks_becomes_the_ingest_server() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let port = format!("127.0.0.1:{}", free_port());
+    let args = [
+        "--store",
+        store.to_str().unwrap(),
+        "--listen",
+        &port,
+        "--catalog",
+        "off",
+    ];
+    let env = [("TENSORQUILL_TEST_STORE_NO_LOCKS", "1")];
+    let first = server_process_with(&args, dir.path(), &env);
+    first.wait_said("listening on");
+    let mut second = server_process_with(&args, dir.path(), &env);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        second.child.try_wait().unwrap(),
+        None,
+        "the restart stopped: {}",
+        second.said()
+    );
+    assert_eq!(first.stop().0, Some(0));
+    let said = second.wait_said("listening on");
+    assert!(!said.contains("is in use; to take a free port"), "{said}");
+    assert_eq!(second.stop().0, Some(0));
+}
+
+/// Review of round 7, finding 2: a server asked to ingest on a store another server holds binds no port while it waits
+/// for the lock (a sender is refused its connection, never left hanging), and after the wait serves reads read-only.
+#[test]
+fn r8_no_port_is_held_unserved_while_the_lock_is_waited_for() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let holder = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    holder.wait_said("listening on");
+    let (flight, http) = (
+        format!("127.0.0.1:{}", free_port()),
+        format!("127.0.0.1:{}", free_port()),
+    );
+    let waiting = server_process(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            &flight,
+            "--http-listen",
+            &http,
+        ],
+        dir.path(),
+    );
+    waiting.wait_said("waiting up to");
+    let started = std::time::Instant::now();
+    let mut accepted = Vec::new();
+    while started.elapsed() < Duration::from_millis(9_000) {
+        for address in [&flight, &http] {
+            if accepts(address) {
+                accepted.push(address.clone());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        accepted.is_empty(),
+        "connections accepted during the wait: {accepted:?}"
+    );
+    let said = waiting.wait_said("http on");
+    assert!(said.contains("read-only"), "{said}");
+    assert!(http_get(&http, "/v1/runs").starts_with("HTTP/1.1 200"), "{said}");
+    assert!(!accepts(&flight), "a read-only server binds no Flight port");
+    assert_eq!(waiting.stop().0, Some(0));
+    assert_eq!(holder.stop().0, Some(0));
+}
+
+/// Review of round 7, finding 3: the bare server (--store alone) on a store another server holds binds nothing while
+/// it waits, then stops with one line that names the store and says another server holds it.
+#[test]
+fn r8_the_bare_server_on_a_held_store_holds_no_port_and_stops_with_one_line() {
+    let _port = default_port();
+    let dir = homes();
+    let store = dir.path().join("store");
+    let holder = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    holder.wait_said("listening on");
+    let mut bare = server_process(&["--store", store.to_str().unwrap()], dir.path());
+    bare.wait_said("waiting up to");
+    std::thread::sleep(Duration::from_millis(2_000));
+    assert!(
+        !accepts("127.0.0.1:50051"),
+        "the bare server holds the default port while it waits"
+    );
+    assert_eq!(bare.exits_within(Duration::from_secs(20)), Some(1), "{}", bare.said());
+    let said = bare.said();
+    let lines: Vec<&str> = said.lines().filter(|line| !line.contains("waiting up to")).collect();
+    assert_eq!(lines.len(), 1, "{said}");
+    assert!(
+        lines[0].contains("another ingest server holds the store's lock") && lines[0].contains(store.to_str().unwrap()),
+        "{said}"
+    );
+    assert_eq!(holder.stop().0, Some(0));
+}
+
+/// Review of round 7, finding 3: twenty bare restarts in a row, each beside the bare server it replaces, become the
+/// ingest server.
+#[test]
+fn r8_twenty_bare_restarts_become_the_ingest_server() {
+    let _port = default_port();
+    let dir = homes();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let mut current = server_process(&args, dir.path());
+    current.wait_said("listening on 127.0.0.1:50051");
+    for round in 0..20 {
+        let next = server_process(&args, dir.path());
+        std::thread::sleep(Duration::from_millis(300 + (round % 5) * 400));
+        assert_eq!(current.stop().0, Some(0), "round {round}");
+        let said = next.wait_said("listening on 127.0.0.1:50051");
+        assert!(!said.contains("read-only"), "round {round}: {said}");
+        current = next;
+    }
+    assert_eq!(current.stop().0, Some(0));
+}
+
+/// Review of round 7, finding 4: a viewer given a flag only an ingest server uses is refused at start, before any
+/// port or line on standard output, naming the flag; --catalog off is a viewer's own.
+#[test]
+fn r8_a_viewer_refuses_the_flags_of_an_ingest_server() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let s = store.to_str().unwrap();
+    let cert = dir.path().join("cert.pem");
+    std::fs::write(&cert, "x").unwrap();
+    let c = cert.to_str().unwrap();
+    for (extra, named) in [
+        (vec!["--catalog", "/tmp/fr2-catalog.sqlite3"], "--catalog PATH"),
+        (vec!["--silent-seconds", "5"], "--silent-seconds"),
+        (vec!["--no-detect"], "--no-detect"),
+        (vec!["--quota-mib", "8"], "--quota-mib"),
+        (vec!["--flush-seconds", "1"], "--flush-seconds"),
+        (vec!["--token", "t"], "--token"),
+        (vec!["--allow-unauthenticated"], "--allow-unauthenticated"),
+        (vec!["--tls-cert", c, "--tls-key", c], "--tls-cert, --tls-key"),
+        (
+            vec!["--watchdog-seconds", "1", "--no-detect"],
+            "--watchdog-seconds, --no-detect",
+        ),
+    ] {
+        let http = format!("127.0.0.1:{}", free_port());
+        let mut args = vec!["--store", s, "--http-listen", &http];
+        args.extend(extra.iter().copied());
+        let mut process = server_process(&args, dir.path());
+        assert_eq!(
+            process.exits_within(Duration::from_secs(10)),
+            Some(1),
+            "{args:?}: {}",
+            process.said()
+        );
+        let said = process.said();
+        assert_eq!(said.lines().count(), 1, "{args:?}: {said}");
+        assert!(
+            said.contains(named) && said.contains("give --listen to ingest"),
+            "{args:?}: {said}"
+        );
+        assert!(
+            std::net::TcpListener::bind(&http).is_ok(),
+            "{args:?}: its port was bound"
+        );
+    }
+    let viewer = server_process(
+        &["--store", s, "--http-listen", "127.0.0.1:0", "--catalog", "off"],
+        dir.path(),
+    );
+    viewer.wait_said("a viewer of the store");
+    assert_eq!(viewer.stop().0, Some(0));
+}
+
+/// Review of round 7, finding 4: every start error names its path, and a server that fails to start writes nothing
+/// on standard output: a store path that is a file (for a viewer and for an ingest server), TLS files not there.
+#[test]
+fn r8_start_errors_name_their_path_and_print_nothing_on_standard_output() {
+    let dir = homes();
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, "x").unwrap();
+    let f = file.to_str().unwrap();
+    let missing = dir.path().join("no-cert.pem");
+    let m = missing.to_str().unwrap();
+    let store = dir.path().join("store");
+    let s = store.to_str().unwrap();
+    for (args, path) in [
+        (vec!["--store", f, "--http-listen", "127.0.0.1:0"], f),
+        (vec!["--store", f, "--listen", "127.0.0.1:0"], f),
+        (
+            vec!["--store", s, "--listen", "127.0.0.1:0", "--tls-cert", m, "--tls-key", m],
+            m,
+        ),
+    ] {
+        let child = spawn_piped(&args, dir.path());
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(path), "{args:?}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
+    }
+}
+
+/// Review of round 7, check 10 (by reading, confirmed here): with working locks, a start that fails on a store.json
+/// it cannot read leaves ingest.lock in the store, by design (the file is the lock's, not a state), and the next start
+/// on a good store.json takes it.
+#[test]
+fn r8_a_start_that_fails_on_a_bad_store_json_leaves_the_lock_file() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("store.json"), "{not json").unwrap();
+    let mut process = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    assert_eq!(
+        process.exits_within(Duration::from_secs(20)),
+        Some(1),
+        "{}",
+        process.said()
+    );
+    assert!(store.join(store_lock::LOCK_FILE).is_file());
+    std::fs::remove_file(store.join("store.json")).unwrap();
+    let next = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    let said = next.wait_said("listening on");
+    assert!(!said.contains("read-only"), "{said}");
+    assert_eq!(next.stop().0, Some(0));
+}
+
+/// Review of round 7, finding 6: standard error closed from the start, alone and with standard output: the server
+/// serves, a sender's rows are stored, and SIGTERM is a clean stop.
+#[test]
+fn r8_a_closed_standard_error_does_not_stop_the_server() {
+    for both in [false, true] {
+        let dir = homes();
+        let store = dir.path().join("store");
+        let port: u16 = free_port();
+        let listen = format!("127.0.0.1:{port}");
+        let mut child = spawn_piped(
+            &[
+                "--store",
+                store.to_str().unwrap(),
+                "--listen",
+                &listen,
+                "--flush-seconds",
+                "0.2",
+            ],
+            dir.path(),
+        );
+        drop(child.stderr.take());
+        if both {
+            drop(child.stdout.take());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !accepts(&listen) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never listened (both closed: {both})"
+            );
+            assert_eq!(
+                child.try_wait().unwrap(),
+                None,
+                "the server stopped (both closed: {both})"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let sender = flight_sender(port, "fr-stderr");
+        std::thread::sleep(Duration::from_millis(1_000));
+        let last = sender.finish(Duration::from_secs(30));
+        assert_eq!(
+            stored_steps(&store, "fr-stderr"),
+            (0..=last).collect::<Vec<_>>(),
+            "both closed: {both}"
+        );
+        assert_eq!(
+            child.try_wait().unwrap(),
+            None,
+            "the server stopped (both closed: {both})"
+        );
+        // SAFETY: a signal sent to the child this test started.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "both closed: {both}");
+    }
 }
