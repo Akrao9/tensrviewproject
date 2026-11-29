@@ -190,8 +190,10 @@ def test_under_python_w_error_the_stop_is_never_raised(tmp_path):
         session.close()
         print("trained 8 steps")
     """)
-    done = subprocess.run([sys.executable, "-W", "error", "-c", script], cwd=tmp_path, capture_output=True,
-                          text=True, timeout=300)
+    # Without NumPy, importing PyTorch itself warns ("Failed to initialize NumPy"), which `-W error` would turn
+    # into a failed import before TensorQuill runs. Only that message is let through; every other warning is an error.
+    done = subprocess.run([sys.executable, "-W", "error", "-W", "ignore:Failed to initialize NumPy", "-c", script],
+                          cwd=tmp_path, capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stderr[-2000:]
     assert "trained 8 steps" in done.stdout
     assert "stopped capturing" in done.stderr  # logged on the tensorquill logger, as every such warning is
