@@ -620,8 +620,10 @@ fn listed_reason(progress: &Progress, file: &str) -> Option<String> {
 
 /// The review's sequence (round 2): a rank's file is followed; its twin in the other form appears; the followed file
 /// grows. The followed file stays the one read until the server stops, its new rows stored at the usual interval, and
-/// the twin is listed as not read, with the file read and "until the server is restarted"; after a restart the plain
-/// file is read, as at any start, and no step is stored twice. Both orders.
+/// the twin is listed as not read, with the file read, and with "until the server is restarted" where a restart would
+/// read the other file (the gzip file followed, the plain twin beside it) and without it where it would not (the
+/// plain file followed); after a restart the plain file is read, as at any start, with no word of a restart however
+/// many listings pass, and no step is stored twice. Both orders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_twin_that_appears_beside_a_followed_file_waits_for_a_restart_and_the_followed_file_is_still_stored() {
     for gzip_first in [true, false] {
@@ -660,7 +662,8 @@ async fn a_twin_that_appears_beside_a_followed_file_waits_for_a_restart_and_the_
         );
         let reason = listed_reason(&progress, twin_name).expect("the twin is listed");
         assert!(
-            reason.contains(&format!("{first_name} is read")) && reason.contains("until the server is restarted"),
+            reason.contains(&format!("{first_name} is read"))
+                && reason.contains("until the server is restarted") == gzip_first,
             "{reason}"
         );
         assert!(listed_reason(&progress, first_name).is_none());
@@ -683,6 +686,8 @@ async fn a_twin_that_appears_beside_a_followed_file_waits_for_a_restart_and_the_
             wait_for(plain_read, Duration::from_secs(30)).await,
             "gzip first: {gzip_first}"
         );
+        // Several listings later (one every 50 ms here), with the plain file now the one followed.
+        tokio::time::sleep(Duration::from_millis(400)).await;
         let reason = listed_reason(&progress, "tw.rank0.jsonl.gz").expect("the gzip twin is listed");
         assert!(
             reason.contains("tw.rank0.jsonl is read") && !reason.contains("restarted"),

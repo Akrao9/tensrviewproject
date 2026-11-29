@@ -1616,9 +1616,11 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
              are put one at a time"
         )));
         let (mut skipped, mut left_out) = (0u64, long);
-        // Each line's put ends at a position of its own inside the members' span, never at or past its end (whose
-        // acknowledgement stores the offset): ingest counts a refused batch once for its column and end
-        // (`refused_batches`), so two lines refused alike with one end would be counted once.
+        // Each line's put ends at a position inside the members' span, never at or past its end (whose
+        // acknowledgement stores the offset), and at one of its own while the span has more bytes than lines:
+        // ingest counts a refused batch once for its column and end (`refused_batches`), so two lines refused
+        // alike with one end are counted once, which the lines past the span's last byte still are (under one
+        // compressed byte a line: 1,000 identical lines in a 238-byte span, by the review of Nov 29, 2026).
         let span = (end - start).max(1);
         for (index, line) in data.split_inclusive(|byte| *byte == b'\n').enumerate() {
             let within = (index as u64 + 1).min(span - 1);

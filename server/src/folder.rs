@@ -10,8 +10,10 @@
 //!   (`gz`, lane GZ), read a member at a time. Two files that name one rank (both forms, or `r.rank07.jsonl` beside
 //!   `r.rank7.jsonl`): at a server's start the one written as the SDK writes it is read, the plain form before the
 //!   gzip one; a file that comes later beside the one a follower already follows is not read until the server is
-//!   restarted, whichever form it is, and is listed with a reason that says which file is read and that it is so
-//!   until a restart, while the followed file's rows go on being stored ([`list_following`]). A second writer's
+//!   restarted, whichever form it is, and is listed with a reason that says which file is read, and that it is so
+//!   until a restart where a restart would read the other file, while the followed file's rows go on being stored;
+//!   when the followed file is gone from the folder the reason says so, and nothing of the rank is read until a
+//!   restart ([`list_following`]). A second writer's
 //!   `<run_id>.rank<N>.<pid>.jsonl`
 //!   is listed and never stored (section 7, Q12 a). A rank of 100,000 or more (`watchdog::MAX_RANKS`), or a
 //!   run ID ingest does not take as a folder's name, is listed with the reason and nothing of it is read.
@@ -350,8 +352,9 @@ pub fn list(folder: &Path) -> std::io::Result<Listing> {
 
 /// [`list`], with the file each rank in `followed` is already followed from: that file stays the rank's while it is
 /// in the folder, and another file that names the rank is listed as not read, with a reason that names the file read
-/// and says it is so until the server is restarted. A rank whose followed file is no longer there is listed with
-/// none (its follower is woken to see it gone), and the other file that names it is still not read.
+/// and, where a server starting now would read another file than that one, says it is so until the server is
+/// restarted. A rank whose followed file is no longer there is listed with none (its follower is woken to see it
+/// gone), and the other file that names it is still not read, with a reason that says the followed file is gone.
 pub fn list_following(folder: &Path, followed: &BTreeMap<RankKey, String>) -> std::io::Result<Listing> {
     let mut listing = Listing::default();
     let mut candidates: BTreeMap<RankKey, Vec<RecordsName>> = BTreeMap::new();
@@ -439,10 +442,21 @@ pub fn list_following(folder: &Path, followed: &BTreeMap<RankKey, String>) -> st
             if Some(at) == chosen {
                 continue;
             }
+            // What a server starting now would read: the reason says "until the server is restarted" only where
+            // a restart would read another file than the one followed, and never says a file gone is read.
+            let best = files.iter().map(|name| canonical(&name.file)).max().unwrap_or(0);
+            let at_start = files.iter().find(|name| canonical(&name.file) == best);
             let reason = match (followed, chosen) {
-                (Some(file), _) => format!(
+                (Some(file), Some(at)) if at_start.is_some_and(|first| first.file == files[at].file) => {
+                    format!("another file names {key}: {file} is read")
+                }
+                (Some(file), Some(_)) => format!(
                     "another file names {key}: {file} is read, as the file already followed for it, until the server \
                      is restarted"
+                ),
+                (Some(file), None) => format!(
+                    "another file names {key}: {file} was the file followed for it and is no longer in the folder; \
+                     nothing of the rank is read until the server is restarted"
                 ),
                 (None, Some(at)) => format!("another file names {key}: {} is read", files[at].file),
                 (None, None) => unreachable!("a rank listed with no file followed has one chosen"),
