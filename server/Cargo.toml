@@ -65,3 +65,12 @@ gcs = ["object_store/gcp"]
 
 [dev-dependencies]
 tempfile = "3"
+
+# The debug build and the test programs carry line tables only for this crate (a panic's backtrace keeps
+# file and line; a debugger shows no variables) and no debug information for the dependencies: the debug
+# information was most of what a debug build wrote and linked into each of the test programs.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

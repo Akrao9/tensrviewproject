@@ -132,8 +132,16 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: sdk/pyproject.toml
+      # The downloaded crates and the compiled dependencies, restored from the cache the last run on main saved
+      # (v2.9.3, pinned to its commit). Saved on main only: a gate run is on a branch of its own, whose cache no
+      # later run could read. The crate's own code and its test programs are compiled every run.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: server -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Server tests
-        run: cargo test --manifest-path ../server/Cargo.toml
+        # Every test program runs even after one fails, so one run names every failing test.
+        run: cargo test --manifest-path ../server/Cargo.toml --no-fail-fast
       - name: Lint the default build, with the S3 and GCS stores
         run: cargo clippy --manifest-path ../server/Cargo.toml --all-targets --all-features -- -D warnings
       - name: Local-only build (no S3 or GCS) still lints and passes
