@@ -1,9 +1,11 @@
 # tensorquill-server
 
 The server and offline detector binary for TensorQuill (the `tensorquill` package),
-a debugger for PyTorch training runs. It takes a run's readings over Arrow Flight and writes
-partitioned Parquet to local disk, S3 or GCS, and its `detect` subcommand reads a recorded run and
-reports what went wrong in it. The `tensorquill` Python package runs that subcommand for you.
+a debugger for PyTorch training runs. It takes a run's readings over Arrow Flight, or reads the
+SDK's records folder itself ("Following a records folder"), and writes partitioned Parquet to local
+disk, S3 or GCS; it judges each rank as its rows arrive, serves what it stored over a read-only HTTP
+API ("The read API"), and its `detect` subcommand reads a recorded run and reports what went wrong
+in it. The `tensorquill` Python package runs that subcommand for you.
 
 ```
 pip install tensorquill-server
@@ -60,8 +62,7 @@ protocol 5, its scalar-only records as `scalars-*.parquet` objects of their own,
 reads. Beside them, each rank's folder in the store holds `incidents.json` (what the
 detectors found) and `attempts.json` (the order in which the job's attempts were first seen,
 which decides which attempt owns the rank after a restart). The run's `watchdog.json` says
-whether each rank is making progress; a rank whose capture stopped while training went on
-reads `capture_stopped`, which is neither a hang nor finished.
+whether each rank is making progress ("Rank states", below).
 
 A run has at most 100,000 ranks (`watchdog::MAX_RANKS`). A stream of rank 100,000 or more, a batch
 whose `world_size` is over 100,000 and a heartbeat of such a rank are refused with
@@ -70,15 +71,6 @@ stored or walked; the SDK checks the same limit before it streams and starts no 
 A status names at most the lowest 1,000 ranks that never connected in `missing_ranks` and counts
 the others in `missing_ranks_omitted` (absent when none is left out), and the run state's
 `ranks_unknown` lists its lowest 1,000 and counts the rest in `ranks_omitted`.
-
-A rank reads `reconnecting` for `--silent-seconds` after its stream drops without ending, and
-`lost` after that. `reconnecting` is the state of the connection. A rank that was healthy at the
-drop has no severity for that time and counts as active. A rank that was already `silent` or
-`unresponsive` at the drop keeps its severity, on the clock it had, and stays in the run's
-`rank_silent` or `job_stalled`; its entry says what it was in `stopped_as`. Opening a stream
-again clears nothing, a new step recovers the rank, and a newer attempt that takes the rank
-starts it afresh. A restart of the server does not carry the kept stall over: every unfinished
-rank gets a fresh window from the restart.
 
 At the store root the server keeps `store.json`, which names the store with a random ID written
 once, by the first server to find none. Every acknowledgement carries it,
@@ -94,5 +86,284 @@ once on an empty store agree on one. Local disk and GCS always support that, and
 the ID is provisioned: put a `store.json` at the store root holding
 `{"store_id": "<32 lowercase hex digits>"}` (for example from `openssl rand -hex 16`), once, or turn
 conditional writes back on. An existing `store.json` is used on any backend.
+
+Beside `store.json`, a local store's root holds `ingest.lock`, the lock of its one ingest server
+("Starting the server"), and a store fed from a records folder holds `folder/`, the reader's
+offsets, and in a default store `source.json`, which names the records folder ("Following a records
+folder").
+
+## Rank states
+
+The run's `watchdog.json` says, for each rank, whether it is making progress: `active`, `starting`,
+`paused`, `silent`, `unresponsive`, `reconnecting`, `lost`, `finished`, or `capture_stopped`
+(capture stopped while training went on: neither a hang nor finished).
+
+A rank reads `reconnecting` for `--silent-seconds` after its stream drops without ending, and `lost`
+after that. `reconnecting` is the state of the connection. A rank that was healthy at the drop has
+no severity for that time and counts as active. A rank that was already `silent` or `unresponsive`
+at the drop keeps its severity, on the clock it had, and stays in the run's `rank_silent` or
+`job_stalled`; its entry says what it was in `stopped_as`. Opening a stream again clears nothing, a
+new step recovers the rank, and a newer attempt that takes the rank starts it afresh. A restart of
+the server does not carry the kept stall over: every unfinished rank gets a fresh window from the
+restart.
+
+**The end of a rank on its stream.** A sender that sends the end message (the `tensorquill` package
+from this version on) says `end_version` on every batch and, at its own close, sends the rank's end
+as `rank_end` on an empty last batch. The end counts once the stream has ended without error and its
+rows are stored, and the server writes it in the rank's entry as `ended`. A closed end reads
+`finished`; a capture stopped reads `capture_stopped` with its reason and step, also when every beat
+that said so was lost. A stream that declared the end message and closed cleanly with no end it can
+read is a dropped stream, `reconnecting` and then `lost`, with `ended`
+`{"state": "without_notice", "seen": "clean_close_without_end"}`. A clean close from an older
+sender, which sends no `end_version`, reads `finished` as before, and an end on a stream that then
+ends in an error is no end. An end that came on a stream closed cleanly stays when an older
+connection of the rank ends after it, in an error or not. `ended` is cleared when a stream of the
+rank opens again or a newer attempt owns the rank, and is kept over a restart.
+
+**A rank read from a records folder.** With `--records` (see "Following a records folder") a rank
+has no stream: its liveness is its beat file, judged by this server's own clock, and no time inside
+the file or of the file is read. A change of the file's attempt or beat counter is a heartbeat. Once
+no beat has been seen for three of the file's intervals, and at least 30 s (or half
+`--silent-seconds` if that is shorter), the rank reads as a stream that dropped then:
+`reconnecting`, and `lost` after `--silent-seconds`. A killed job therefore reads `lost` within that
+window plus `--silent-seconds` after its last beat, never `finished`. The end marker and the stop
+notice beside the records file give the rank's end as a stream's end does; when the file no longer
+matches them (it was written again after them), the end is withdrawn and the rank's clocks start
+afresh, as at a restart. A rank with no beat file, or one whose beat file the server cannot read,
+and every rank of a folder on a network filesystem or on one whose type cannot be read, has a
+liveness the server does not judge: it reads `finished` or `capture_stopped` when the folder says so
+and `active` otherwise, never `silent`, `reconnecting` or `lost`. Until it ends, its entry says
+`liveness: "not_checked"` with `liveness_reason`, and the run state has the `degraded` reason
+`liveness_not_checked`, naming `rank_silent` and `job_stalled`. The lines the reader skipped and
+left out are on the rank's entry as `lines_skipped` and `lines_left_out`, when not zero.
+
+**Runs let go of.** A run that is finished or abandoned, and whose status was written so, is let go
+of from the server's memory an hour after that status is written; its files stay. The server
+remembers each run it let go of, up to 1,024 runs and 64 MiB of statuses, and past that reads a
+run's status from the store, so a folder's look or rows that show nothing new (a restart, a reader
+starting again behind what is stored) change nothing and write nothing. News brings the run back
+with every rank it named: new rows, a stream, a Flight heartbeat, a withdrawn end marker, a new
+session's beat file, or a batch refused that was not the rank's last refusal. On a resume the other
+ranks get a fresh window, as at a restart; news of the same attempt keeps their settled states. A
+folder beat looked at after its run settled never moves a settled rank back: a beat naming no
+attempt is never news, nor is an ended rank's first beat of the attempt that ended, nor a beat
+naming an attempt the store's order places before the rank's; only a beat of a newer attempt brings
+the run back.
+
+Its limits:
+
+- On a store with no `attempts.json` for the rank there is no order to place an attempt by, so an
+  older attempt's folder beat brings a settled run back, its rank `starting`.
+- A Flight heartbeat that names no attempt, or an older attempt, brings a run let go of back as a
+  resume.
+- A run that comes back reads `run_state` `unknown` from then on: its detectors' verdicts are not
+  taken up again.
+- Every teller of a run (a stream's opening, a heartbeat, a folder's look or rows) waits for the
+  whole pass that lets runs go, which takes longer the more runs it lets go of at once.
+
+**Refused batches counted.** A batch refused because its key column is missing or of another type is
+counted in the rank's `refused_batches` and `refused_batch_keys`, and the same batch sent again
+after its stream ended is not counted again. Only the rank's last refused batch is carried across a
+restart or a letting go: sent again, that one is not counted again, but two different refused
+batches sent again in turn after a restart are each counted again.
+
+## Starting the server
+
+**Which server ingests.** A server given `--listen`, one given `--records`, and one given neither
+`--listen` nor `--http-listen` (the bare `tensorquill-server --store S`, on 127.0.0.1:50051) ingest.
+A server given `--http-listen` without `--listen` or `--records` is a viewer: it serves the read API
+from the store, binds no Flight port, takes no ingest lock and never writes to the store, not even
+its folder, and an ingest server started beside it, before or after, takes the store. A viewer
+refuses at start the flags only an ingest server reads (`--catalog PATH`, `--token`,
+`--allow-unauthenticated`, the TLS flags, and the quota, flush, watchdog, abandon and detector
+flags), and its catalog is off.
+
+**One ingest server a store.** An ingest server takes an advisory lock on `ingest.lock` at a local
+store's root and holds it for its life; the lock goes with the process, so a server killed by
+SIGKILL leaves no lock held. A server started on a store whose lock another server holds waits up to
+10 s for it, so a restart with the same flags becomes the ingest server while the old process stops.
+If the lock is still held then, the server serves the read API read-only when given `--http-listen`
+(no Flight port, no stream, no folder, nothing written to the store, its catalog off), and otherwise
+stops with one line saying another server holds the store. While it holds the lock on a filesystem
+read as local, the server looks at `ingest.lock` every 10 s, and when the file has been removed or
+replaced it stops ingesting, within about 12 s, without a last flush: the rows not stored stay with
+their senders and in the records files.
+
+Where the lock cannot hold, one ingest server a store is not enforced, and the server says so once
+at start: on an S3 or GCS store, on a store given with `--store` on a filesystem without locks, and,
+across machines, on a store given with `--store` on a network filesystem or on one whose type cannot
+be read. Run only one ingest server on such a store: two live ingest servers on a store whose
+filesystem has no locks are not supported. On a filesystem without locks `ingest.lock` is still
+written, and removed when the ingest server stops; a killed server leaves it, which costs the next
+start one 10 s wait if something else holds its port. The default store of `--records` on a
+filesystem without locks stops the start, naming `--store`.
+
+**Ports.** A port in use stops the server at once with one line that names it and the flag that
+takes a free port (`127.0.0.1:0`), before anything of the store is made or touched. One port given
+to both `--listen` and `--http-listen` is refused at the start, naming both flags. On a store
+another server holds, or may hold (a lock file on a filesystem without locks), the server binds no
+port while it waits up to 10 s for the store, so a sender meanwhile is refused its connection rather
+than left waiting; it then tries its ports again together, holding none, until the 10 s that began
+with the wait for the store are over. After that it takes the store, serves reads read-only, or
+stops: with the line for a port still in use, after one saying it tried again, or with one line
+saying another server holds the store.
+
+**Start errors and start lines.** A start that fails names the flag and the path it is about, such
+as TLS files that are not a PEM certificate and key, a `--store` that names a file, or a `--records`
+folder that cannot be listed, and writes nothing on standard output; only a failure while serving
+comes after the start lines. The start lines, on standard output, are written once the server
+serves: `tensorquill-server listening on ADDR` for Flight, then, with `--http-listen`,
+`tensorquill-server http on ADDR` and the read API's URL, and under SSH the tunnel command to run on
+your own machine. A port given as 0 is shown as the port taken. Everything else the server says goes
+to standard error.
+
+**Standard output and standard error.** A line the server cannot write to standard output or
+standard error, such as one into a closed pipe (`tensorquill-server ... | head -1`), is dropped and
+the server goes on; a standard output that cannot be written is said once on standard error.
+`detect` into a closed pipe exits 0 quietly. A pipe that is open and that nobody reads is not that:
+once it is full, a write to it waits, and the server's work waits with it. Read both, or send them
+to a file.
+
+## Following a records folder
+
+`tensorquill-server --records DIR` reads a folder of the SDK's rank files (`<run_id>.rank<N>.jsonl`,
+which the SDK writes to `tensorquill-out/` by default) and stores what a streaming sender would send
+for them, so the training job needs no `endpoint=` and no `pyarrow`, and a machine that only views
+needs no Python. The folder is never written into. It is listed every second, its own entries only
+and not the folders below it, so a rank that starts later is taken up. A second writer's file
+(`<run_id>.rank<N>.<pid>.jsonl`) is listed and not stored, and a rank of 100,000 or more, or a run
+ID the server does not take as a folder name, is listed with the reason and not read. `--records`
+has no Flight listener in this version and is refused with `--listen`: a job that streams live and a
+folder read cannot feed one store. Give `--http-listen` to read what it stores through the read API.
+
+**The store.** Without `--store` the parts go to a store of the folder's own in your cache folder,
+`$XDG_CACHE_HOME/tensorquill/stores/<folder name>-<key>`, or
+`~/Library/Caches/tensorquill/stores/...` on macOS and `~/.cache/tensorquill/stores/...` elsewhere,
+named on standard error at start. The key is 16 hex digits of the SHA-256 of the records folder's
+real path, with the machine's name added when the cache folder is on a network filesystem or on one
+whose type cannot be read, so two machines never share one; the store's `source.json` names the
+records folder. With no home folder named, or a cache folder under the temporary folder or inside
+the records folder, there is no default store and the start stops, naming `--store`. A store or a
+`--catalog` inside the records folder is refused, and so is a records folder inside the store.
+
+**Offsets.** Each records file is read from an offset kept in the store,
+`folder/<records file name>.json` at its root, with the file's identity at that offset as the sender
+keeps it in its own offset file. The offset moves only once the rows before it are stored, so a
+restart resumes each file from its saved offset and stores no step twice. A file whose bytes before
+the offset changed (deleted and written again, rewritten in place, cut shorter) is read again from
+its start, the step watermark dropping what is already stored; a file rewritten in place is noticed
+even on a filesystem that keeps whole-second times.
+
+**Lines.** Each complete line is converted the way the Python sender converts it, so a folder read
+and a file sent with `send_file` give the same store. A blank line is passed over. A line that is
+not JSON, not an object, or of another run is skipped and counted (`lines_skipped`). A record whose
+rank, attempt or step cannot be stored, a line naming another rank than its file's, and a line
+longer than 64 MiB are left out and counted (`lines_left_out`); a value its column cannot hold
+travels in `extra_json`. A last line with no newline waits until its newline is written. JSON is
+read as Python reads it (`NaN` and `Infinity`, integers of up to 4,300 digits, a key given twice
+keeping its first place and its last value), with two differences: a line nested more than 900
+levels deep is skipped and counted, where Python 3.12 and later send some such lines, and on Python
+3.10.0 to 3.10.6, which have no limit on an integer's digits, the sender sends a longer integer that
+is skipped here. One thread converted 156 to 295 MB of lines a second on seven recorded captures
+(release build, Apple M1 Pro under other load, Nov 28, 2026).
+
+**When ingest refuses.** A line whose rows ingest itself refuses for their content is left out and
+counted. Any other refusal (a busy or failing ingest, a store that does not answer) leaves nothing
+out, however long it lasts: the rank waits, says so once on standard error, and tries one line again
+after 1 s, doubling to 30 s, so once ingest takes rows again the rank is caught up within one wait
+and the reading after it. While a rank waits, its beat file and its end are still read and handed
+on, so the run's status shows it alive or ended; before any of its rows is taken, this holds when
+the file's first line names their attempt, as it does for a file of one session.
+
+**The first open.** Every rank's file is read from its start, the ranks side by side, converting on
+at most half the cores the process may use. Once the files stop changing the folder costs little:
+2,000 ranks whose files no longer changed used under 1% of a core after the first minute (release
+build, Apple M1 Pro, Nov 28, 2026).
+
+**Liveness and ends.** Beside each records file the SDK keeps a beat file
+(`<run_id>.rank<N>.beat.json`), and at its close an end marker (`.end.json`) or a stop notice
+(`.stop.json`); the SDK's README says what each holds ("Closed or stopped"). How the server reads
+them is in "Rank states" above. On a folder on a network filesystem no rank's beat is judged.
+
+## The read API
+
+`--http-listen ADDR` serves a read-only JSON API over HTTP/1.1 beside Flight, from a store on local
+disk. It listens on loopback only (127.0.0.0/8 or ::1) until reads have a token; from another
+machine, reach it over an SSH tunnel, whose command the server prints when it runs under SSH.
+`127.0.0.1:0` takes a free port. Requests must name an allowed host (`localhost`, `127.0.0.1`,
+`[::1]`, and each `--allow-host NAME`, such as the name a proxy or a tunnel sends) and carry no
+foreign `Origin`; every answer refuses to be framed, and none carries a CORS header. Every path is
+`GET`:
+
+- `/healthz`, answered even past the connection cap: `503 store_unavailable` when the store does not
+  answer, when its `store.json` is gone (moved, deleted or wiped), or, saying so, when the store has
+  not been made yet (an ingest server makes it).
+- `/v1/status`: the server's version, its protocol, the read API's number, the store's ID and the
+  catalog's state.
+- `/v1/runs` (`project`, `state`, `limit` from 1 to 1,000, 100 by default, `page_token`),
+  `/v1/runs/{run_id}`, `/v1/runs/{run_id}/ranks` (`limit` from 1 to 10,000, 1,000 by default,
+  `page_token`) and `/v1/runs/{run_id}/incidents`.
+- `/v1/runs/{run_id}/status` (the run's `watchdog.json`) and `/v1/runs/{run_id}/ranks/{rank}/report`
+  (the rank's `incidents.json`).
+- `/v1/runs/{run_id}/ranks/{rank}/series` (`kind`, `name`, `from_step`, `to_step`, `points` from 5
+  to 10,000, 1,000 by default, `attempts`) and `/v1/runs/{run_id}/ranks/{rank}/rows` (`columns`,
+  `from_step`, `to_step`, `page_size` from 1 to 10,000, 1,000 by default, `page_token`, `attempts`).
+
+**What a read returns.** A series is read whole and returned as at most `points` points (the
+buckets' lowest, highest and first non-finite values, with the first and last), `of` counting every
+point in range; a logged scalar stored out of step order is sorted at 20 bytes a point, at most the
+64 MiB budget for one read (about 3.3 million points), and refused past that with
+`503 store_unavailable`. A page of rows is cut at `page_size` rows or 16 MiB and continues with
+`page_token`; a row wider than 16 MiB is a page of its own. A page reads only the columns asked for,
+a row group at a time, and reserves what it will hold. A run's status and a rank's report are sent
+as the store holds them, compact, a piece at a time, whatever their size: one replaced by rename is
+always one whole version; one rewritten in place while it is checked is `503 store_unavailable`; and
+one rewritten in place while it is sent can end the connection short, or rarely join two versions.
+
+**Memory.** Every read but a summary (a listing, a run, its ranks, its incidents) reserves its
+estimate from a 64 MiB budget before it decodes: at most half from a shared lane and the rest from
+an overdraft lane, so a read wider than the budget always leaves the others half. The read API holds
+at most the budget, the overdraft, 2.5 MiB for each of the 4 reads it runs at once and 1.8 MiB for
+each of its 128 connections: 304 MiB with no overdraft. The process can stand above that, because
+the allocator keeps freed large blocks.
+
+**Errors.** Anything the store holds that cannot be read is `503 store_unavailable`, never 500. A
+listing leaves out a run it cannot read, and is `503 store_unavailable` when the store holds runs
+and gives none of them; with the catalog on, a listing is what the catalog indexed, the runs it read
+before or none.
+
+**Busy, slow and gone clients.** One connection past the 128 is answered at once (`/healthz` as
+health, any other request `503 busy`) and closed. A request that cannot have a read permit or its
+share of the budget waits 2 s, and up to 8 s while other reads give shares back, and is then
+`503 busy` with a `Retry-After`: the time the read it waits on needs at its client's pace, or, when
+the shared lane is what is full, the seconds waited. No client is cut for another's sake. A client
+that takes nothing of an answer for 30 s is closed with a reset, and keeps its share until then, so
+clients that take a page's head and then nothing keep the reads that need their shares `503 busy`
+for up to 30 s, while a small read can still be answered. A client that read steadily with the
+default receive buffer at 4 KiB/s or more kept its 16 MiB page for the 150 s measured (release
+build, macOS, Nov 29, 2026). A connection must send a request's head within 10 s of starting it, and
+one idle for 5 s between requests is closed. A report's or a status's first read, which checks it,
+holds a read permit, so while large ones are checked other reads can be refused. Work for a request
+whose client has gone is not cancelled.
+
+## The catalog
+
+The read API answers what it can from the catalog, a small SQLite index of the store on this
+machine's own disk: `catalog-<store_id>-v1.sqlite3` in the state folder,
+`$XDG_STATE_HOME/tensorquill/` or `~/.local/state/tensorquill/`. If that folder is on a network
+filesystem (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, 9P, FUSE mounts and others), or its type
+cannot be read, the file goes in `$TMPDIR/tensorquill-<uid>/` (`/tmp/tensorquill-<uid>/` without
+`TMPDIR`) instead, a folder only you can read; if neither is on a local disk, the server runs
+without the catalog and says so in one line at start. 9P counts as network on purpose: it is how a
+container or a virtual machine often sees its host's folders. `--catalog PATH` names the file
+yourself; a path under the store, on a network filesystem or one whose type cannot be read, in a
+folder that does not exist, or that holds anything other than a TensorQuill catalog is refused and
+the server does not start, and the file is left as it is. `--catalog off` turns it off, and the read
+API then answers from the store with the same bodies. The catalog is only an index: deleting it
+loses nothing, and the server rebuilds it from the store at the next start; while it is being built,
+listings are answered from the store. A second server on the same machine and store runs with its
+catalog off (one file, one server), and so do a viewer and a read-only server.
+
+## License
 
 Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.
