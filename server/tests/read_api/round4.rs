@@ -24,7 +24,7 @@ use tensorquill_server::storage::Storage;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 const RUN: &str = "an-run";
 
@@ -381,7 +381,7 @@ async fn a_half_closed_connection_is_answered() {
 }
 
 /// Item 9: a connection past the cap is told `503 busy` (round six: `/healthz` past the cap is
-/// answered as health is, in `lane_an2_round6_test`).
+/// answered as health is, in `health_is_answered_over_the_connection_cap`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_past_the_cap_is_answered_busy() {
     let store = store();

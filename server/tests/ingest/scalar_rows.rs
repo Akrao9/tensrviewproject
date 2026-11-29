@@ -19,7 +19,7 @@
 //! map column, and a nullable Int64 `seq`, null on a step row. Lane AL-1′ adds `seq` to the Python
 //! sender in parallel; nothing here uses it.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::collections::BTreeMap;
 use std::io::Cursor;

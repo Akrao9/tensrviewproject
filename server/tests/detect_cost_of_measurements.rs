@@ -2,7 +2,7 @@
 //! rank's detectors on the live path, measured, not estimated. Ignored: run it on a release build,
 //!
 //! ```text
-//! cargo test --release --test lane_ad10_cost_test -- --ignored --nocapture --test-threads=1
+//! cargo test --release --test detect_cost_of_measurements -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! A counting allocator (this test binary's own) gives the heap the detectors hold, and the peak

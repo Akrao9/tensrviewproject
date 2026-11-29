@@ -1,6 +1,6 @@
 //! Lane D of wave AF (Nov 21, 2026): what a live report costs, measured in-process on a release
 //! build, before and after the trend memoization. Ignored: run with
-//! `cargo test --release --test lane_af_d_trend_cost_test -- --ignored --nocapture`.
+//! `cargo test --release --test ingest trend_cost -- --ignored --nocapture`.
 //! It uses only what the base (`62fce96`) has (`RankDetectors::new`, `append`, `detect::report`), so
 //! the same file measures both trees. It asserts nothing about the numbers.
 //!

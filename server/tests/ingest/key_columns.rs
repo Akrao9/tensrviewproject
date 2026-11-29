@@ -4,7 +4,7 @@
 //! named none, as `flight.py` writes it, and 1) is dropped and counted, and the batch's valid rows
 //! are stored and acknowledged.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::sync::Arc;
 

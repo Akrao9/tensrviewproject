@@ -15,7 +15,7 @@
 //! a real server (`sdk/tests/test_lane_al2b_v2_under_v1.py`); here the count is read from the
 //! server's own counter and the rank's entry.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};

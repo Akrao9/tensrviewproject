@@ -8,7 +8,7 @@
 //! equal once the keys only a live server can have are removed (`LIVE_ONLY`). A key that differs and
 //! is not on that list fails the test.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::path::Path;
 use std::process::{Command, Stdio};

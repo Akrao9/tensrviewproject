@@ -955,7 +955,7 @@ async fn ao02_a_batch_cut_and_sent_again_reads_as_taken_at_once_but_for_rows_sen
 }
 
 /// The case of `an_offset_is_acknowledged_only_when_the_part_and_then_the_scalars_object_are_stored`
-/// (`lane_al2b_scalars_test.rs`), which the hand-over note of this lane first counted among AO-02's:
+/// (`scalar_rows.rs`), which the hand-over note of this lane first counted among AO-02's:
 /// a server that writes each batch (`flush_steps` 1) takes steps 0 to 2 and one scalar-only row
 /// whole, tells the watchdog, and only its last flush stores the part and fails at the scalars
 /// object. The status already read `last_step` 2 on `8c77d06`; pinned here with the batch sent again.

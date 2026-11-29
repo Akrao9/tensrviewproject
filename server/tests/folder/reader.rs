@@ -1838,7 +1838,7 @@ fn an_offset_written_before_its_part_would_lose_steps() {
 /// each rank's file holds `FR2_MB` megabytes; `FR2_RANKS` ranks. Prints the time to the first listing (what the
 /// read API can show first), to the first offset stored, to every line read and to every rank stored, and the MB of
 /// lines a second read, over all and a worker. Fails past `FR2_DEADLINE` seconds (600). Run with
-/// `cargo test --release --test lane_fr2_folder_test first_open_measured -- --ignored --nocapture`.
+/// `cargo test --release --test folder first_open_measured -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn first_open_measured() {

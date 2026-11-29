@@ -9,7 +9,7 @@
 //!   builds them from the store and when a later batch continues the rows held in memory.
 //! - After a restart, the detectors rebuilt from the stored parts read the same.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

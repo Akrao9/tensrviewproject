@@ -5,7 +5,7 @@
 //! metadata may now claim where it begins (`start_byte_offset`), and a server that holds nothing for
 //! the rank names the range from there, acknowledging only what it holds itself.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::sync::Arc;
 use std::time::Duration;

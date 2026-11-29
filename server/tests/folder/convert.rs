@@ -736,7 +736,7 @@ fn f3_convert_a_records_file() {
 
 /// F2: MB of lines a second on one core, converting each records file named in `FR1_RECORDS` (separated
 /// by `:`) whole, in the sender's batches and in batches of 500 lines, five times each; the best and the
-/// median. Run in a release build: `cargo test --release --test lane_fr1_convert_test -- --ignored f2`.
+/// median. Run in a release build: `cargo test --release --test folder -- --ignored f2`.
 #[test]
 #[ignore = "run by hand in a release build: needs records files (contract F2)"]
 fn f2_conversion_rate() {

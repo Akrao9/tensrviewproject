@@ -9,7 +9,7 @@
 //! its state and last step do not move. The count can only reach `watchdog.json` by a write that
 //! compares it: nothing else in the status changed, and the periodic write is an hour off.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::path::Path;
 use std::sync::Arc;

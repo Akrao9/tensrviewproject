@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! DC_ROWS=<rows.arrows> DC_STEPS=1000,10000,100000 \
-//!     cargo test --release --test lane_dc_detect_cost_test -- --ignored --nocapture --test-threads=1
+//!     cargo test --release --test detect_cost_as_history_grows -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! `DC_ROWS` is an Arrow IPC stream of one rank's real protocol 5 rows, as

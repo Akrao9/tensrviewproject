@@ -12,7 +12,7 @@
 //!   record that is not a scalar-only record) is dropped and counted, never stored as a training
 //!   step in a part that every Python reader then refuses.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};

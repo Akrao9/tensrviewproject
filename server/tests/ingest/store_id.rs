@@ -4,7 +4,7 @@
 //! store wiped and recreated behind the same address gets a new one; two addresses that reach one
 //! store return the same one. Each is shown with the real binary.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::path::Path;
 use std::sync::Arc;

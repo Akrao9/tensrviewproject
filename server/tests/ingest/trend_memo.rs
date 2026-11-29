@@ -11,7 +11,7 @@
 //! 3. The same across a restart of the server, and across a resume below the last step (a second
 //!    attempt): each rebuilds B from the store, and the report is `detect`'s.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::path::Path;
 use std::sync::Arc;

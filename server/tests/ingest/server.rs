@@ -2205,7 +2205,7 @@ async fn restoring_many_runs_is_one_listing_and_concurrent_small_reads() {
 }
 
 /// Prints what a remote store's latency costs (simulated with sleeps, not measured against S3).
-/// `cargo test --release --test ingest_test simulated_latency -- --ignored --nocapture`
+/// `cargo test --release --test ingest simulated_latency -- --ignored --nocapture`
 #[tokio::test]
 #[ignore = "a measurement, not a check"]
 async fn simulated_latency_report() {

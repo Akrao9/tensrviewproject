@@ -3,7 +3,7 @@
 //! when they are called directly and not inside `decode_guard::offline` as `main` calls them.
 //!
 //! The input is lane AR-4's AQ5-R1 stream (a record batch whose body is cut to half of what its header
-//! names), built here as in `lane_ar4_decode_guard_test.rs`. On `266c4ee` each of these calls panicked
+//! names), built here as in `undecodable_batches.rs`. On `266c4ee` each of these calls panicked
 //! inside `arrow-buffer`; the command did not, because `main` wraps it in `offline`.
 
 use std::io::Cursor;

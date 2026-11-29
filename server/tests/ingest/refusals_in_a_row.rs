@@ -7,7 +7,7 @@
 //! Each batch states the start it claims (`start_byte_offset`), as the SDK's sender does from wave AE
 //! on, and its end. A refused batch has a `step` column of text.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::path::Path;
 use std::sync::Arc;

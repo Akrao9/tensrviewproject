@@ -16,7 +16,7 @@
 //! as `experiments/protocol-v5/prototype.py` lays them out. No test here depends on a layer being
 //! judged from a typed column: that is lane AL-3's reader.
 
-mod lane_aa3_support;
+use crate::lane_aa3_support;
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -446,7 +446,7 @@ async fn rows_of_versions_0_1_and_2_are_stored_and_any_other_is_dropped_and_coun
     rows = RecordBatch::try_new(rows.schema(), columns).unwrap();
     // Under metadata 2, protocol 5's: the versions its batch may hold are 0, 1 and 2. Under metadata 1
     // a row of version 2 is dropped too (the owner's decision of Nov 25, 2026, tested in
-    // `lane_al2b_v2_under_v1_test.rs`).
+    // `row_versions_under_v1.rs`).
     assert_eq!(send_one(&server, rows, 2, 100).await.unwrap(), 100);
     let stored: Vec<i64> = parts(dir.path())
         .iter()
