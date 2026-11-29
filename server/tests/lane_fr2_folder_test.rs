@@ -6034,3 +6034,231 @@ fn r11_ports_tried_again_on_ipv6_are_held_by_none_then_served() {
     assert!(flight_answers(&flight));
     assert_eq!(process.stop().0, Some(0));
 }
+
+// --- Round 12: the review of rounds 9 to 11 ---------------------------------------------------------------------------
+
+/// A records file for rank 0 of fr-end, of `attempt`'s lines `steps` (the first padded to `pad` bytes), with its beat
+/// file and, when `end`, its end marker, all of `attempt`; written by a rename over the path unless `in_place`.
+fn session_file(path: &Path, attempt: i64, steps: std::ops::Range<i64>, pad: usize, end: bool, in_place: bool) {
+    let mut text = String::new();
+    for step in steps {
+        if text.is_empty() && pad > 0 {
+            text.push_str(&format!(
+                "{{\"schema_version\":1,\"run_id\":\"fr-end\",\"rank\":0,\"attempt\":{attempt},\"step\":{step},\"ts\":1.5,\"pad\":\"{}\"}}\n",
+                "x".repeat(pad)
+            ));
+        } else {
+            text.push_str(&line_of("fr-end", 0, attempt, step));
+        }
+    }
+    if in_place {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    } else {
+        let scratch = path.with_extension("scratch");
+        std::fs::write(&scratch, text).unwrap();
+        std::fs::rename(&scratch, path).unwrap();
+    }
+    beat_file(path, attempt, 1, json!({}));
+    let end_path = path.with_file_name("fr-end.rank0.end.json");
+    if end {
+        end_marker(path, "closed", size(path));
+        let mut marker: Value = serde_json::from_slice(&std::fs::read(&end_path).unwrap()).unwrap();
+        marker["attempt"] = json!(attempt);
+        write_beside(&end_path, &marker.to_string());
+    } else {
+        let _ = std::fs::remove_file(&end_path);
+    }
+}
+
+/// Passes of a follower whose rows ingest refuses (untyped) for `within`; the attempts of the ends it handed on.
+async fn waiting_passes<S: FolderSink, O: Offsets>(f: &mut Follower<S, O>, within: Duration) {
+    let until = std::time::Instant::now() + within;
+    while std::time::Instant::now() < until {
+        let _ = f.pass().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn ends_handed(sink: &StandIn) -> Vec<Option<i64>> {
+    sink.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::End(_, Some(_), attempt) => Some(attempt),
+            _ => None,
+        })
+        .collect()
+}
+
+fn waiting_follower(dir: &Path) -> (Arc<StandIn>, Follower<StandIn, Memory>) {
+    let sink = Arc::new(StandIn::default());
+    sink.refuse_all.store(true, Ordering::SeqCst);
+    let f = Follower::new(
+        RankKey {
+            run_id: "fr-end".into(),
+            rank: 0,
+        },
+        records_name("fr-end.rank0.jsonl").unwrap(),
+        dir.to_path_buf(),
+        sink.clone(),
+        Arc::new(Memory::default()),
+        shared(),
+        read_config(500),
+        Progress::default(),
+        None,
+    );
+    (sink, f)
+}
+
+/// Review of rounds 9 to 11, findings 1 and 2: a rank waiting with no row taken whose records file is replaced (its
+/// first line over 1 MiB, then a short one) hands on the replacing file's end while it waits, as the page has it.
+#[tokio::test]
+async fn r12_a_replaced_file_has_its_first_line_read_again_while_waiting() {
+    for pad in [2 * 1024 * 1024, 0] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fr-end.rank0.jsonl");
+        session_file(&path, 1, 0..5, pad, false, false);
+        let (sink, mut f) = waiting_follower(dir.path());
+        waiting_passes(&mut f, Duration::from_millis(1_500)).await;
+        assert!(ends_handed(&sink).is_empty());
+        session_file(&path, 2, 0..3, 0, true, false);
+        waiting_passes(&mut f, Duration::from_millis(1_500)).await;
+        assert_eq!(ends_handed(&sink), vec![Some(2)], "first line of {pad} bytes replaced");
+        assert!(watermarked(&sink).is_empty(), "no row taken while ingest refuses them");
+    }
+}
+
+/// The same with a file replaced by one whose first line names the same attempt: nothing changes, its end is handed
+/// on once.
+#[tokio::test]
+async fn r12_a_file_replaced_by_the_same_attempt_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-end.rank0.jsonl");
+    session_file(&path, 1, 0..5, 0, true, false);
+    let (sink, mut f) = waiting_follower(dir.path());
+    waiting_passes(&mut f, Duration::from_millis(1_500)).await;
+    assert_eq!(ends_handed(&sink), vec![Some(1)]);
+    session_file(&path, 1, 0..5, 0, true, false);
+    waiting_passes(&mut f, Duration::from_millis(1_500)).await;
+    assert_eq!(ends_handed(&sink), vec![Some(1)]);
+    assert_eq!(f.first_line_reads(), 2, "read again for the file that replaced it");
+}
+
+/// A file truncated to nothing and written again in place (the same inode) by another attempt, and a file replaced
+/// twice between two passes: the last file's first line is the one read.
+#[tokio::test]
+async fn r12_a_file_rewritten_in_place_or_replaced_twice_is_read_as_it_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fr-end.rank0.jsonl");
+    session_file(&path, 1, 0..5, 0, false, false);
+    let (sink, mut f) = waiting_follower(dir.path());
+    waiting_passes(&mut f, Duration::from_millis(1_000)).await;
+    std::fs::write(&path, "").unwrap();
+    waiting_passes(&mut f, Duration::from_millis(300)).await;
+    session_file(&path, 2, 0..5, 0, true, true);
+    waiting_passes(&mut f, Duration::from_millis(1_500)).await;
+    assert_eq!(
+        ends_handed(&sink),
+        vec![Some(2)],
+        "truncated and written again in place"
+    );
+    session_file(&path, 3, 0..4, 0, false, false);
+    session_file(&path, 4, 0..2, 0, true, false);
+    waiting_passes(&mut f, Duration::from_millis(1_500)).await;
+    assert_eq!(
+        ends_handed(&sink),
+        vec![Some(2), Some(4)],
+        "replaced twice between two passes"
+    );
+}
+
+/// Review of rounds 9 to 11, item 3: one port given to --listen and --http-listen is refused by the flags' names at
+/// once, before the store is looked at.
+#[test]
+fn r12_one_port_for_flight_and_the_read_api_is_refused_at_once() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let port = format!("127.0.0.1:{}", free_port());
+    let before = tree_of(dir.path());
+    let started = std::time::Instant::now();
+    let mut process = server_process(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            &port,
+            "--http-listen",
+            &port,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        process.exits_within(Duration::from_secs(10)),
+        Some(1),
+        "{}",
+        process.said()
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let said = process.said();
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(
+        said.contains("--listen") && said.contains("--http-listen") && said.contains("name one port"),
+        "{said}"
+    );
+    assert_eq!(tree_of(dir.path()), before);
+}
+
+/// Round 12, measured by hand (`--ignored --nocapture`, alone): 50 ranks whose rows ingest refuses, each file's first
+/// line 2 MiB with a beat file of its attempt, followed for 30 s with the server's 1 s poll: the process's CPU time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn r12_fifty_waiting_ranks_measured() {
+    fn cpu() -> f64 {
+        // SAFETY: a valid, writable rusage for getrusage(2) to fill.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        let t = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6;
+        t(usage.ru_utime) + t(usage.ru_stime)
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut tasks = Vec::new();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    for rank in 0..50 {
+        let folder = dir.path().join(format!("r{rank}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("fr-end.rank0.jsonl");
+        session_file(&path, 1, 0..5, 2 * 1024 * 1024, false, false);
+        let sink = Arc::new(StandIn::default());
+        sink.refuse_all.store(true, Ordering::SeqCst);
+        let mut config = read_config(500);
+        config.poll = Duration::from_secs(1);
+        let f = Follower::new(
+            RankKey {
+                run_id: "fr-end".into(),
+                rank: 0,
+            },
+            records_name("fr-end.rank0.jsonl").unwrap(),
+            folder,
+            sink,
+            Arc::new(Memory::default()),
+            shared(),
+            config,
+            Progress::default(),
+            None,
+        );
+        tasks.push(tokio::spawn(f.with_stop(stopped.clone()).run()));
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = cpu();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let used = cpu() - before;
+    stop.send(true).unwrap();
+    for task in tasks {
+        let _ = task.await;
+    }
+    println!("50 waiting ranks, first lines of 2 MiB: {used:.2} s of CPU in 30 s");
+}
