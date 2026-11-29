@@ -236,10 +236,11 @@ fn big_report(store: &Store, bytes: usize) {
     put(store.dir.path(), "runs/an-run/rank=0/incidents.json", &text);
 }
 
-/// Item 1: a page served after its request waited longer than `reclaim_after` for its share is not cut
-/// for that wait: its clock starts when its answer starts. Three requests wait behind a page read
-/// steadily; each, once served, pauses half a second (under `reclaim_after`) through a small window, then
-/// reads its whole page.
+/// Item 1: a page served after its request waited longer than the write timeout for its share is not
+/// closed for that wait: its clock starts when a write of its answer waits. Three requests wait behind a
+/// page read steadily; each, once served, pauses half a second through a small window, then reads its
+/// whole page. (Round eight: the wait was longer than `reclaim_after`, now gone; it is now longer than
+/// `write_timeout`.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_served_after_a_long_wait_is_not_cut_for_the_wait() {
     let store = store();
@@ -247,9 +248,8 @@ async fn a_page_served_after_a_long_wait_is_not_cut_for_the_wait() {
     let address = listen_on(
         HttpConfig {
             body_budget: 17 * 1024 * 1024,
-            reclaim_after: Duration::from_secs(1),
             busy_after: Duration::from_secs(15),
-            write_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(3),
             idle_timeout: Duration::from_secs(60),
             ..quick()
         },

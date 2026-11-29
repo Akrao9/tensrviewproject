@@ -1058,11 +1058,13 @@ async fn unreadable_store_content_gives_the_same_bytes_on_both_paths_and_no_500(
     catalog.stop().await;
 }
 
-/// Round seven, finding 8: a store that refuses every run's status lists no run on either path, as the
-/// catalog leaves out each run its build could not read (`{"runs":[]}`), rather than 503 on one path only.
+/// Round eight, finding 6 (round seven's finding 8 undone for this one case): a store that holds runs and
+/// refuses every one's status answers the listing `503 store_unavailable` from the store, which cannot
+/// be told from a store with none otherwise. The catalog lists what it indexed: the runs it read before
+/// they were refused (their own routes then refused), none when it was built after.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_store_that_refuses_every_runs_status_lists_none_on_both_paths() {
+async fn a_store_that_refuses_every_runs_status_is_unavailable_from_the_store() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("store");
@@ -1070,6 +1072,25 @@ async fn a_store_that_refuses_every_runs_status_lists_none_on_both_paths() {
     let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
     let storage = Storage::new(local.clone(), "".into());
     two_runs(&store_dir, &storage).await;
+    let start = |name: &'static str| {
+        let settings = CatalogConfig {
+            setting: CatalogSetting::Path(dir.path().join(name)),
+            ..CatalogConfig::default()
+        };
+        let (storage, store_dir) = (storage.clone(), store_dir.clone());
+        async move {
+            let (events, inbox) = catalog::channel(settings.queue);
+            let CatalogStart::On(catalog) = Catalog::start(&settings, inbox, storage, "0123abcd", Some(&store_dir))
+                .await
+                .unwrap()
+            else {
+                panic!("the catalog is off")
+            };
+            level(&catalog).await;
+            (catalog, events)
+        }
+    };
+    let (before, _before_events) = start("before.sqlite3").await;
     for run in ["run-a", "run-b"] {
         std::fs::set_permissions(
             store_dir.join(format!("runs/{run}/watchdog.json")),
@@ -1077,27 +1098,27 @@ async fn a_store_that_refuses_every_runs_status_lists_none_on_both_paths() {
         )
         .unwrap();
     }
-    let settings = CatalogConfig {
-        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
-        ..CatalogConfig::default()
-    };
-    let (_events, inbox) = catalog::channel(settings.queue);
-    let CatalogStart::On(catalog) = Catalog::start(&settings, inbox, storage.clone(), "0123abcd", Some(&store_dir))
-        .await
-        .unwrap()
-    else {
-        panic!("the catalog is off")
-    };
-    level(&catalog).await;
-    let indexed =
-        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
-            .await;
+    let (after, _after_events) = start("after.sqlite3").await;
     let plain = listen(Api::new(config(), local.clone(), "".into())).await;
-    let from_catalog = raw_status_body(indexed, "/v1/runs").await;
-    let from_store = raw_status_body(plain, "/v1/runs").await;
-    assert_eq!(from_catalog, from_store);
-    assert_eq!(from_store, (200, r#"{"runs":[]}"#.to_string()));
-    catalog.stop().await;
+    let (status, body) = raw_status_body(plain, "/v1/runs").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("store_unavailable"), "{body}");
+    let indexed_before =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(before.reader()))))
+            .await;
+    let (status, body) = raw_status_body(indexed_before, "/v1/runs").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("run-a") && body.contains("run-b"), "{body}");
+    assert_eq!(raw_status_body(indexed_before, "/v1/runs/run-a/status").await.0, 503);
+    let indexed_after =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(after.reader()))))
+            .await;
+    assert_eq!(
+        raw_status_body(indexed_after, "/v1/runs").await,
+        (200, r#"{"runs":[]}"#.to_string())
+    );
+    before.stop().await;
+    after.stop().await;
 }
 
 /// A status and a body as text, whatever the status.

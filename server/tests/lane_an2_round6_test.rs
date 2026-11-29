@@ -104,16 +104,20 @@ async fn answer(stream: &mut TcpStream, deadline: Duration) -> Option<(u16, Stri
 }
 
 /// Whether the server closes the connection within `within` (a read gives the end, or an error).
-async fn closed_within(stream: &mut TcpStream, within: Duration) -> bool {
-    let mut buf = [0u8; 4096];
-    let end = tokio::time::Instant::now() + within;
-    loop {
-        match tokio::time::timeout_at(end, stream.read(&mut buf)).await {
-            Err(_) => return false,
+/// Whether the server has closed `stream`: what it holds is read (at most 2 MiB, a small window's worth
+/// and the bytes in flight) and then its end or a reset must come, within 10 s.
+async fn closed_once_drained(stream: &mut TcpStream) -> bool {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut taken = 0usize;
+    let end = Instant::now() + Duration::from_secs(10);
+    while taken < 2 << 20 && Instant::now() < end {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
             Ok(Ok(0)) | Ok(Err(_)) => return true,
-            Ok(Ok(_)) => continue,
+            Ok(Ok(read)) => taken += read,
+            Err(_) => return false,
         }
     }
+    false
 }
 
 /// Rows of a part, one row a step, with a 20,000-byte string each.
@@ -307,7 +311,6 @@ async fn pages_of_a_row_wider_than_the_budget_are_each_answered() {
             // the waits here are long so that what is shown is that none deadlocks (on a54b24b two such
             // requests each held a share and waited for the other's).
             busy_after: Duration::from_secs(10),
-            reclaim_after: Duration::from_secs(60),
             write_timeout: Duration::from_secs(30),
             ..quick()
         },
@@ -605,18 +608,18 @@ async fn reports_read_one_after_another_leave_no_memory_behind() {
     );
 }
 
-/// Item 5 (a): with three holders that take nothing and one page that waits, one holder is cut (the one
-/// that has made the least progress for the longest), not all three.
+/// Item 5 (a), as round eight's one rule has it: with three holders that take nothing and one page that
+/// waits, no holder is cut for the waiter, which is `503 busy`; the three are closed by the write timeout,
+/// and the page is then served. (Before round eight one holder, the stalest, was cut for the waiter.)
 #[tokio::test(flavor = "multi_thread")]
-async fn one_waiter_cuts_one_holder_not_all() {
+async fn a_waiter_cuts_no_holder() {
     let store = store();
     wide_rows(&store).await;
     let address = listen_on(
         HttpConfig {
-            reclaim_after: Duration::from_secs(1),
-            write_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(60),
-            busy_after: Duration::from_secs(6),
+            busy_after: Duration::from_secs(1),
             ..quick()
         },
         store.store.clone(),
@@ -626,34 +629,31 @@ async fn one_waiter_cuts_one_holder_not_all() {
         holders.push(small_window(address, 4096, &get_request(WIDE)).await);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // Every holder's page is built (its share shrunk to its body) before the waiter asks: under load a
-    // holder still building holds its whole estimate, and the waiter then rightly cuts a second.
     for holder in &mut holders {
         let mut first = [0u8; 1];
         let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let waited = get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s);
-    assert_eq!(waited, Some(200));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let mut cut = 0;
+    let refused = get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s);
+    assert_eq!(refused, Some(503), "a holder was cut for the waiter");
+    tokio::time::sleep(Duration::from_secs(12)).await;
     for holder in &mut holders {
-        if closed_within(holder, Duration::from_millis(300)).await {
-            cut += 1;
-        }
+        assert!(closed_once_drained(holder).await, "a holder outlived the write timeout");
     }
-    assert_eq!(cut, 1, "holders cut");
+    assert_eq!(
+        get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s),
+        Some(200)
+    );
 }
 
 /// Item 5 (b): three clients that read their pages steadily through a small receive buffer (8 KiB, 16
-/// KiB/s, as the review ran them) keep their shares while other pages wait: none is cut.
+/// KiB/s, as the review ran them) keep their shares while other pages wait: none is cut. (Unchanged in
+/// round eight but for the setting of `reclaim_after`, which is gone.)
 #[tokio::test(flavor = "multi_thread")]
 async fn steady_readers_with_a_small_window_keep_their_shares() {
     let store = store();
     wide_rows(&store).await;
     let address = listen_on(
         HttpConfig {
-            reclaim_after: Duration::from_secs(5),
             write_timeout: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(60),
             busy_after: Duration::from_secs(1),
@@ -683,16 +683,16 @@ async fn steady_readers_with_a_small_window_keep_their_shares() {
     assert!(ends.iter().all(|(_, ended)| ended.is_none()), "readers cut: {ends:?}");
 }
 
-/// Item 5 (c): a holder cut for a waiter sees a reset, not a clean end it could only tell by counting.
+/// Item 5 (c), as round eight's one rule has it: a holder closed by the write timeout sees a reset, not a
+/// clean end it could only tell by counting. (Before round eight: a holder cut for a waiter.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cut_holder_sees_a_reset() {
+async fn a_holder_closed_by_the_write_timeout_sees_a_reset() {
     let store = store();
     wide_rows(&store).await;
     let address = listen_on(
         HttpConfig {
             body_budget: 17 * 1024 * 1024,
-            reclaim_after: Duration::from_secs(1),
-            write_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(60),
             busy_after: Duration::from_secs(5),
             ..quick()
@@ -702,11 +702,7 @@ async fn a_cut_holder_sees_a_reset() {
     let mut holder = small_window(address, 4096, &get_request(WIDE)).await;
     let mut first = [0u8; 1];
     let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s),
-        Some(200)
-    );
+    tokio::time::sleep(Duration::from_secs(6)).await;
     let mut buf = vec![0u8; 1 << 20];
     let ended = loop {
         match tokio::time::timeout(Duration::from_secs(5), holder.read(&mut buf)).await {
@@ -717,6 +713,10 @@ async fn a_cut_holder_sees_a_reset() {
         }
     };
     assert_eq!(ended, Some(std::io::ErrorKind::ConnectionReset));
+    assert_eq!(
+        get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s),
+        Some(200)
+    );
 }
 
 /// Item 6: with every connection held on a partial head, a new `/healthz` is answered 200 (over the cap,
@@ -982,20 +982,20 @@ async fn a_series_over_small_parts_fetches_each_part_once() {
     );
 }
 
-/// Item 5 (b): a holder whose client takes nothing is cut once it has taken nothing for `reclaim_after`
-/// (6 s here), though its kernel still takes a few bytes at a time (zero-window probes, about 80 bytes
-/// in 5 s): those are not progress (`PROGRESS_BYTES`).
+/// Item 5 (b), as round eight's one rule has it: a holder whose client takes nothing is closed at the
+/// write timeout (6 s here), not before, though its kernel still takes a few bytes at a time (zero-window
+/// probes, about 80 bytes in 5 s): those are not progress (`PROGRESS_BYTES`). (Before round eight: cut
+/// for a waiter after `reclaim_after`, 6 s.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_holder_whose_kernel_only_probes_is_cut_after_reclaim_after() {
+async fn a_holder_whose_kernel_only_probes_is_closed_at_the_write_timeout() {
     let store = store();
     wide_rows(&store).await;
     let address = listen_on(
         HttpConfig {
             body_budget: 17 * 1024 * 1024,
-            reclaim_after: Duration::from_secs(6),
-            write_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(6),
             idle_timeout: Duration::from_secs(60),
-            busy_after: Duration::from_secs(10),
+            busy_after: Duration::from_secs(1),
             ..quick()
         },
         store.store.clone(),
@@ -1003,20 +1003,17 @@ async fn a_holder_whose_kernel_only_probes_is_cut_after_reclaim_after() {
     let mut holder = small_window(address, 4096, &get_request(WIDE)).await;
     let mut first = [0u8; 1];
     let _ = tokio::time::timeout(Duration::from_secs(30), holder.peek(&mut first)).await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let began = Instant::now();
+    // Still held 3 s in, under the write timeout: a page that needs the share is refused.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s),
-        Some(200)
+        Some(503),
+        "closed before the write timeout"
     );
-    let waited = began.elapsed();
+    tokio::time::sleep(Duration::from_secs(12)).await;
     assert!(
-        closed_within(&mut holder, Duration::from_secs(2)).await,
-        "the holder was not cut"
-    );
-    assert!(
-        waited >= Duration::from_millis(1500),
-        "cut after {waited:?}: before reclaim_after"
+        closed_once_drained(&mut holder).await,
+        "the holder outlived the write timeout"
     );
 }
 

@@ -551,6 +551,22 @@ pub struct RowsPrepared {
     cost: usize,
 }
 
+/// A part as a page's estimate sizes it (`StoreReader::part_shape`): a row's JSON width, the bytes a scan
+/// fetches of its largest row group, and a decoded batch.
+#[derive(Clone, Copy, Default)]
+struct PartShape {
+    width: usize,
+    fetch: usize,
+    batch: usize,
+}
+
+/// What decoding a part holds whatever its size (its readers' and codec's buffers): 0.95 MB live at the peak
+/// of a page of five narrow rows from a part of 50, against a counting allocator (Nov 29, 2026).
+const DECODE_FLOOR_BYTES: usize = 1024 * 1024;
+
+/// The footers a page's estimate reads at most; parts past them are sized as the largest read.
+const ESTIMATE_FOOTERS: usize = 16;
+
 impl RowsPrepared {
     pub fn cost(&self) -> usize {
         self.cost
@@ -715,8 +731,11 @@ impl Compactor {
     }
 }
 
-/// Where a document checked by `check_document` is read again to be written: the same open file (a file
-/// put again since is a new one, so this is the version checked), or the version the store named.
+/// Where a document checked by `check_document` is read again to be written: the same open file, or the
+/// version the store named. A document replaced by rename (as the server and `object_store` write one) is
+/// always written as one whole version: the open file is the one checked. One rewritten in place by an
+/// outside writer is refused when its version changed during the check (`file_version`), but a rewrite
+/// between the start of the copy and its end is not seen: such a body can join two versions.
 enum Checked {
     #[cfg(not(target_arch = "wasm32"))]
     File(std::fs::File, std::ops::Range<u64>),
@@ -754,6 +773,24 @@ impl<R: std::io::Read> std::io::Read for Counting<R> {
         self.behind_length += self.scratch.len() as u64;
         Ok(n)
     }
+}
+
+/// A file's version as `object_store`'s local store names it (its `e_tag`: the inode, the modification
+/// time in microseconds and the size), from the open file's own metadata.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_version(metadata: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(metadata);
+    #[cfg(not(unix))]
+    let inode = 0u64;
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_micros();
+    let size = metadata.len();
+    format!("\"{inode:x}-{mtime:x}-{size:x}\"")
 }
 
 /// What a document stream reads and writes at a time.
@@ -1927,20 +1964,25 @@ fn run_summary(
 type ListedRun = (String, Option<Json>, Option<Json>);
 
 /// The runs a listing read, those the store refused to give left out (each cause logged), as the catalog
-/// leaves out a run its build could not read: when it refused every one the listing is empty on both paths
-/// (`/healthz` and each run's own route still give the store's refusal).
+/// leaves out a run its build could not read; the store's error when it refused every one, so that a store
+/// that holds runs and gives none of them is not read as a store with none.
 fn left_out_if_refused<T>(read: Vec<Result<T, ReadError>>) -> Result<Vec<T>, ReadError> {
     let mut kept = Vec::with_capacity(read.len());
+    let mut first: Option<ReadError> = None;
     for one in read {
         match one {
             Ok(one) => kept.push(one),
             Err(error) if error.code == "store_unavailable" => {
-                eprintln!("tensorquill-server: the read API leaves a run out of a listing: {error}");
+                crate::say_err!("tensorquill-server: the read API leaves a run out of a listing: {error}");
+                first.get_or_insert(error);
             }
             Err(error) => return Err(error),
         }
     }
-    Ok(kept)
+    match first {
+        Some(error) if kept.is_empty() => Err(error),
+        _ => Ok(kept),
+    }
 }
 
 /// A run's place in the listing: newest status first, a run with no status after every run with one, then
@@ -1983,9 +2025,7 @@ impl StoreReader {
     pub async fn probe(&self) -> Result<(), String> {
         match self.store.head(&self.root.clone().join(STORE_FILE)).await {
             Ok(_) => Ok(()),
-            Err(object_store::Error::NotFound { .. }) => Err(format!(
-                "the store has no {STORE_FILE} at its root: it was moved, deleted or wiped since the server started"
-            )),
+            Err(object_store::Error::NotFound { .. }) => Err(format!("the store has no {STORE_FILE} at its root")),
             Err(error) => Err(format!("the store refused the request: {error}")),
         }
     }
@@ -2396,6 +2436,15 @@ impl StoreReader {
                     };
                     file.seek(std::io::SeekFrom::Start(range.start))
                         .map_err(|error| ReadError::store(format!("{location}: {error}")))?;
+                    // The copy starts from this file: it must still be the version opened.
+                    let now = file
+                        .metadata()
+                        .map_err(|error| ReadError::store(format!("{location}: {error}")))?;
+                    if e_tag.is_some() && Some(file_version(&now)) != e_tag {
+                        return Err(ReadError::store(format!(
+                            "{location}: it was rewritten while it was read"
+                        )));
+                    }
                     (parsed, Checked::File(file, range))
                 }
                 object_store::GetResultPayload::Stream(stream) => {
@@ -3055,6 +3104,50 @@ fn decode(bytes: Bytes, wanted: &[String], mut each: impl FnMut(&RecordBatch) ->
     Ok(names)
 }
 
+/// A part as a page's scan reads it: its bytes whole, or by ranges, a row group's columns asked at a time.
+enum Source {
+    Whole(Bytes),
+    Ranges(StoreFile, tokio::runtime::Handle),
+}
+
+impl Source {
+    /// As `decode`: the columns `wanted` batch by batch to `each`, and the part's top-level column names.
+    /// On the blocking pool (a part read by ranges waits there for its row groups).
+    fn decode(self, wanted: &[String], mut each: impl FnMut(&RecordBatch) -> bool) -> Result<Vec<String>, String> {
+        let (file, handle) = match self {
+            Source::Whole(bytes) => return decode(bytes, wanted, each),
+            Source::Ranges(file, handle) => (file, handle),
+        };
+        let builder = handle
+            .block_on(parquet::arrow::ParquetRecordBatchStreamBuilder::new(file))
+            .map_err(|error| error.to_string())?;
+        let names: Vec<String> = builder
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        let kept: Vec<usize> = names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| wanted.iter().any(|wanted| wanted == *name))
+            .map(|(index, _)| index)
+            .collect();
+        let mask = ProjectionMask::roots(builder.parquet_schema(), kept);
+        let mut stream = builder
+            .with_projection(mask)
+            .with_batch_size(SCAN_BATCH_ROWS)
+            .build()
+            .map_err(|error| error.to_string())?;
+        while let Some(batch) = handle.block_on(stream.next()) {
+            if !each(&batch.map_err(|error| error.to_string())?) {
+                break;
+            }
+        }
+        Ok(names)
+    }
+}
+
 /// Runs `work` on the blocking pool of the runtime the read is on (the read API's own).
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, ReadError> {
     tokio::task::spawn_blocking(work).await.map_err(ReadError::internal)
@@ -3150,7 +3243,7 @@ impl Plan {
     /// The rows of one part this page can use, each written as JSON into a string of its own, in the
     /// part's order, at most a page of them (rows and bytes) while the part's rows come in order; added
     /// to `scanned`. Gives the part's columns.
-    fn scan(&self, bytes: Bytes, attempt: i64, scanned: &mut Scanned) -> Result<Vec<String>, String> {
+    fn scan(&self, source: Source, attempt: i64, scanned: &mut Scanned) -> Result<Vec<String>, String> {
         let mut rows: Vec<ScanRow> = Vec::new();
         let mut size = 0usize;
         // Once the rows kept fill a page, the last of them bounds the rows worth making.
@@ -3158,7 +3251,7 @@ impl Plan {
         let mut wanted: Vec<String> = IDENTITY.iter().map(|name| name.to_string()).collect();
         wanted.extend(self.columns.iter().cloned());
         let mut last_len = 256usize;
-        let names = decode(bytes, &wanted, |batch| {
+        let names = source.decode(&wanted, |batch| {
             let Some(steps) = batch.column_by_name("step") else {
                 return true;
             };
@@ -3737,12 +3830,12 @@ impl StoreReader {
             .concat())
     }
 
-    /// What a page of rows will hold, from the rank's listing and the footers of the first parts it
-    /// reads, before any value is decoded: the rows it can take (`page_size` and one, at most the rows
-    /// the parts' names give in range), each as wide as those footers' uncompressed bytes a row of the
-    /// columns asked, written as JSON (`json_width`); a page and a quarter of that (the rows a scan
-    /// holds, the body written from them as they are given back), the largest part it may read (a part
-    /// is read whole) and a decoded batch.
+    /// What a page of rows will hold, from the rank's listing and the footers of the parts it reads, before
+    /// any value is decoded: the rows it takes of each part (`page_size` and one in all, as many as the
+    /// page's bytes take, at most the rows the part's name gives in range), each as wide as the part's
+    /// footer gives a row of the columns asked written as JSON (`json_width`); a page and a quarter of
+    /// that (the rows a scan holds), the largest row group's columns asked as stored (only they are
+    /// fetched) and a batch of them decoded, twice; or twice the page, while the body is written.
     pub async fn rows_estimate(&self, run_id: &str, rank: i32, query: &RowsQuery) -> Result<RowsPrepared, ReadError> {
         let view = self.rank_view(run_id, rank).await?;
         let mut parts: Vec<&RankObject> = view
@@ -3760,38 +3853,83 @@ impl StoreReader {
             })
             .collect();
         let positions = view.positions();
-        parts.sort_by_key(|part| {
-            (
-                if query.all {
-                    positions.get(&part.attempt).copied().unwrap_or(usize::MAX)
-                } else {
-                    0
-                },
-                part.first,
-            )
-        });
-        let in_range: u64 = parts
-            .iter()
-            .map(|part| {
-                let first = query.from_step.map_or(part.first, |from| part.first.max(from));
-                let last = query.to_step.map_or(part.last, |to| part.last.min(to - 1));
-                (last - first + 1).max(0) as u64
-            })
-            .sum();
-        let rows = (query.page_size as u64 + 1).min(in_range) as usize;
-        let mut width = 0usize;
-        for part in parts.iter().take(2) {
-            width = width.max(self.row_width(part, &query.columns).await?);
+        let key_of = |attempt: i64, step: i64| {
+            if query.all {
+                (positions.get(&attempt).copied().unwrap_or(usize::MAX), step)
+            } else {
+                (0, step)
+            }
+        };
+        parts.sort_by_key(|part| key_of(part.attempt, part.first));
+        // A page after a token starts past the token's row, as `rows_prepared` reads it (a token it refuses
+        // is refused there).
+        let after: Option<(usize, i64)> = query
+            .page_token
+            .as_deref()
+            .and_then(|token| token_from(token).ok())
+            .and_then(|document| {
+                let attempt = document.get("a").and_then(Json::as_i64)?;
+                let step = document.get("s").and_then(Json::as_i64)?;
+                Some(key_of(attempt, step))
+            });
+        parts.retain(|part| after.is_none_or(|after| key_of(part.attempt, part.last) > after));
+        // The parts the page reads, in order, until its rows and its bytes are filled, each sized from its
+        // footer (`part_shape`); past `ESTIMATE_FOOTERS` parts the rest are taken as the largest read.
+        // As the writer takes them: rows while the page has room (its first row whatever its size), then
+        // one row past them, which tells it a token is owed.
+        let (mut written, mut size) = (0u64, 0u64);
+        let mut page = 0usize;
+        let mut largest = PartShape::default();
+        for (at, part) in parts.iter().enumerate() {
+            let mut first = query.from_step.map_or(part.first, |from| part.first.max(from));
+            if let Some((position, step)) = after {
+                if key_of(part.attempt, first) <= (position, step) {
+                    first = first.max(step + 1);
+                }
+            }
+            let last = query.to_step.map_or(part.last, |to| part.last.min(to - 1));
+            let in_part = (last - first + 1).max(0) as u64;
+            let shape = if at < ESTIMATE_FOOTERS {
+                self.part_shape(part, &query.columns).await?
+            } else {
+                largest
+            };
+            largest = PartShape {
+                width: largest.width.max(shape.width),
+                fetch: largest.fetch.max(shape.fetch),
+                batch: largest.batch.max(shape.batch),
+            };
+            let width = shape.width.max(1) as u64;
+            let room = (query.page_size as u64).saturating_sub(written);
+            let fits = if written == 0 {
+                (PAGE_BYTES as u64 / width).max(1)
+            } else {
+                (PAGE_BYTES as u64).saturating_sub(size) / width
+            };
+            let take = in_part.min(room).min(fits);
+            written += take;
+            size += take * width;
+            page += (take * width) as usize;
+            if take < in_part {
+                // The row past the page's, from this part.
+                page += width as usize;
+                break;
+            }
         }
-        let page = (rows.saturating_mul(width)).min(PAGE_BYTES + width) + PAGE_WRAPPER_BYTES;
-        let largest = parts.iter().map(|part| part.size as usize).max().unwrap_or(0);
-        let cost = page + page / 4 + largest + SCAN_BATCH_ROWS * width + RESERVE_FLOOR_BYTES;
+        let page = page + PAGE_WRAPPER_BYTES;
+        // While it scans: the rows kept (a page and a quarter), the row group fetched and a decoded batch,
+        // the batch's pages decompressed beside it; while it writes: the rows and the body they are copied
+        // into. Measured against a counting allocator (`lane_an2_round8_memory_test`).
+        let scan = page + page / 4 + largest.fetch + 2 * largest.batch;
+        let cost = scan.max(2 * page) + DECODE_FLOOR_BYTES;
         Ok(RowsPrepared { view, cost })
     }
 
-    /// A row's JSON width in a part, from its footer: the columns asked (with the identity) by their
-    /// uncompressed bytes a row, each `json_width` times, and their names.
-    async fn row_width(&self, part: &RankObject, columns: &[String]) -> Result<usize, ReadError> {
+    /// A part's shape for a page, from its footer: a row's JSON width (the columns asked by their
+    /// uncompressed bytes a row, each `json_width` times, and their names, with the identity); the largest
+    /// row group's columns read (the asked and the identity) as stored, which a scan fetches (a small part
+    /// is fetched whole); and a batch of them decoded (`SCAN_BATCH_ROWS` of that row group's rows).
+    async fn part_shape(&self, part: &RankObject, columns: &[String]) -> Result<PartShape, ReadError> {
         let metadata = ParquetMetaDataReader::new()
             .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
             .load_via_suffix_and_finish(FooterSuffixFetch {
@@ -3804,12 +3942,17 @@ impl StoreReader {
         let rows = metadata.file_metadata().num_rows().max(1) as f64;
         let schema = metadata.file_metadata().schema_descr();
         let mut bytes = 0f64;
+        let mut read: Vec<usize> = Vec::new();
         for at in 0..schema.num_columns() {
             let column = schema.column(at);
             let Some(root) = column.path().parts().first() else {
                 continue;
             };
-            if !columns.iter().any(|name| name == root) {
+            let asked = columns.iter().any(|name| name == root);
+            if asked || IDENTITY.contains(&root.as_str()) {
+                read.push(at);
+            }
+            if !asked {
                 continue;
             }
             let uncompressed: i64 = metadata
@@ -3820,7 +3963,22 @@ impl StoreReader {
             bytes += uncompressed.max(0) as f64 * json_width(column.physical_type());
         }
         let names: usize = columns.iter().map(|name| name.len() + 4).sum();
-        Ok((bytes / rows) as usize + names + ROW_IDENTITY_BYTES)
+        let (mut fetch, mut batch) = (0usize, 0usize);
+        for group in metadata.row_groups() {
+            let stored: i64 = read.iter().map(|at| group.column(*at).compressed_size().max(0)).sum();
+            let decoded: i64 = read.iter().map(|at| group.column(*at).uncompressed_size().max(0)).sum();
+            let group_rows = group.num_rows().max(1) as usize;
+            fetch = fetch.max(stored as usize);
+            batch = batch.max(decoded as usize / group_rows * group_rows.min(SCAN_BATCH_ROWS));
+        }
+        if part.size <= SMALL_PART {
+            fetch = part.size as usize;
+        }
+        Ok(PartShape {
+            width: (bytes / rows) as usize + names + ROW_IDENTITY_BYTES,
+            fetch,
+            batch,
+        })
     }
 
     /// `GET .../rows` with what `rows_estimate` read.
@@ -3902,11 +4060,23 @@ impl StoreReader {
             if full && last_key.is_some_and(|last| key_of(part.attempt, part.first) > last) {
                 break;
             }
-            let bytes = self.object_bytes(part).await?;
+            // A small part is fetched whole; a larger one by the row groups' columns the page reads.
+            let source = if part.size <= SMALL_PART {
+                Source::Whole(self.object_bytes(part).await?)
+            } else {
+                Source::Ranges(
+                    StoreFile {
+                        store: Arc::clone(&self.store),
+                        path: part.location.clone(),
+                        size: part.size,
+                    },
+                    tokio::runtime::Handle::current(),
+                )
+            };
             let (plan, attempt, mut holding) = (Arc::clone(&plan), part.attempt, std::mem::take(&mut scanned));
             let page_size = query.page_size;
             let (names, kept, now_full) = blocking(move || {
-                let names = plan.scan(bytes, attempt, &mut holding)?;
+                let names = plan.scan(source, attempt, &mut holding)?;
                 let full = holding.trim(page_size);
                 Ok::<_, String>((names, holding, full))
             })
