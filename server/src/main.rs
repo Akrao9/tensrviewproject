@@ -949,6 +949,147 @@ fn check_tls(tls: &Tls, certificate: &std::path::Path, key: &std::path::Path) ->
         })
 }
 
+/// A socket bound to a port and not listening yet: it holds the port and takes no connection.
+struct Quiet(std::net::TcpListener);
+
+impl Quiet {
+    fn listen(self) -> std::io::Result<std::net::TcpListener> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: listen(2) on the socket this value owns, with the system's largest backlog.
+            if unsafe { libc::listen(self.0.as_raw_fd(), libc::SOMAXCONN) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(self.0)
+    }
+}
+
+/// [`bind_once`] without listen(2) on Unix (the socket made and bound as the standard library does, SO_REUSEADDR and
+/// close-on-exec, but not listening): a port in use is its error, at the bind. Elsewhere a bound listener.
+fn bind_quiet(address: SocketAddr, flag: &str) -> Result<Quiet, Bind> {
+    let in_use = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::AddrInUse {
+            Bind::InUse(format!(
+                "{address} is in use; to take a free port, give {flag} 127.0.0.1:0"
+            ))
+        } else if flag == "--listen" {
+            Bind::Other(format!("cannot listen on {address} (--listen): {error}"))
+        } else {
+            Bind::Other(format!("cannot listen on {address} for the read API: {error}"))
+        }
+    };
+    #[cfg(unix)]
+    {
+        unbound_socket(address).map(Quiet).map_err(in_use)
+    }
+    #[cfg(not(unix))]
+    {
+        std::net::TcpListener::bind(address).map(Quiet).map_err(in_use)
+    }
+}
+
+#[cfg(unix)]
+fn unbound_socket(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let last = std::io::Error::last_os_error;
+    let domain = if address.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    // SAFETY: socket(2) with constant arguments; the descriptor is owned at once.
+    let raw = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return Err(last());
+    }
+    // SAFETY: `raw` is a descriptor this call just made and nothing else owns.
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fd = socket.as_raw_fd();
+    let one: libc::c_int = 1;
+    // SAFETY: fcntl(2) and setsockopt(2) on the owned socket, with a pointer to a live c_int and its size.
+    unsafe {
+        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
+            return Err(last());
+        }
+        if libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) != 0
+        {
+            return Err(last());
+        }
+    }
+    let bound = match address {
+        SocketAddr::V4(v4) => {
+            // SAFETY: an all-zero sockaddr_in is valid; its fields are set below.
+            let mut found: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                found.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            found.sin_family = libc::AF_INET as libc::sa_family_t;
+            found.sin_port = v4.port().to_be();
+            found.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(v4.ip().octets()),
+            };
+            // SAFETY: bind(2) with a pointer to a live sockaddr_in and its size.
+            unsafe {
+                libc::bind(
+                    fd,
+                    (&found as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+        SocketAddr::V6(v6) => {
+            // SAFETY: an all-zero sockaddr_in6 is valid; its fields are set below.
+            let mut found: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                found.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            }
+            found.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            found.sin6_port = v6.port().to_be();
+            found.sin6_flowinfo = v6.flowinfo();
+            found.sin6_addr = libc::in6_addr {
+                s6_addr: v6.ip().octets(),
+            };
+            found.sin6_scope_id = v6.scope_id();
+            // SAFETY: bind(2) with a pointer to a live sockaddr_in6 and its size.
+            unsafe {
+                libc::bind(
+                    fd,
+                    (&found as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+    if bound != 0 {
+        return Err(last());
+    }
+    Ok(std::net::TcpListener::from(socket))
+}
+
 /// Why a port could not be bound at once: in use (the page's line, D20), or another error (its own line).
 enum Bind {
     InUse(String),
@@ -1017,17 +1158,31 @@ async fn bind_ports(
 ) -> Result<(Option<TcpListener>, Option<std::net::TcpListener>), String> {
     let mut said = false;
     loop {
+        // Each port bound without listening first, then both made to listen: no connection is taken on one while the
+        // other is in use (a bound socket that does not listen refuses a connection).
         let tried = (|| {
             let listener = if flight {
-                Some(bind_once(listen, "--listen")?)
+                Some(bind_quiet(listen, "--listen")?)
             } else {
                 None
             };
             let http_listener = match http_listen {
-                Some(address) => Some(bind_once(address, "--http-listen")?),
+                Some(address) => Some(bind_quiet(address, "--http-listen")?),
                 None => None,
             };
-            Ok::<_, Bind>((listener, http_listener))
+            let listen_now = |quiet: Quiet, address: SocketAddr, flag: &str| {
+                quiet
+                    .listen()
+                    .map_err(|error| Bind::Other(format!("cannot listen on {address} ({flag}): {error}")))
+            };
+            Ok::<_, Bind>((
+                listener
+                    .map(|quiet| listen_now(quiet, listen, "--listen"))
+                    .transpose()?,
+                http_listener
+                    .map(|quiet| listen_now(quiet, http_listen.expect("given"), "--http-listen"))
+                    .transpose()?,
+            ))
         })();
         let busy = match tried {
             Ok((listener, http_listener)) => {
