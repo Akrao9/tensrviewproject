@@ -731,8 +731,11 @@ impl Compactor {
     }
 }
 
-/// Where a document checked by `check_document` is read again to be written: the same open file (a file
-/// put again since is a new one, so this is the version checked), or the version the store named.
+/// Where a document checked by `check_document` is read again to be written: the same open file, or the
+/// version the store named. A document replaced by rename (as the server and `object_store` write one) is
+/// always written as one whole version: the open file is the one checked. One rewritten in place by an
+/// outside writer is refused when its version changed during the check (`file_version`), but a rewrite
+/// between the start of the copy and its end is not seen: such a body can join two versions.
 enum Checked {
     #[cfg(not(target_arch = "wasm32"))]
     File(std::fs::File, std::ops::Range<u64>),
@@ -770,6 +773,24 @@ impl<R: std::io::Read> std::io::Read for Counting<R> {
         self.behind_length += self.scratch.len() as u64;
         Ok(n)
     }
+}
+
+/// A file's version as `object_store`'s local store names it (its `e_tag`: the inode, the modification
+/// time in microseconds and the size), from the open file's own metadata.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_version(metadata: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(metadata);
+    #[cfg(not(unix))]
+    let inode = 0u64;
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_micros();
+    let size = metadata.len();
+    format!("\"{inode:x}-{mtime:x}-{size:x}\"")
 }
 
 /// What a document stream reads and writes at a time.
@@ -1943,20 +1964,25 @@ fn run_summary(
 type ListedRun = (String, Option<Json>, Option<Json>);
 
 /// The runs a listing read, those the store refused to give left out (each cause logged), as the catalog
-/// leaves out a run its build could not read: when it refused every one the listing is empty on both paths
-/// (`/healthz` and each run's own route still give the store's refusal).
+/// leaves out a run its build could not read; the store's error when it refused every one, so that a store
+/// that holds runs and gives none of them is not read as a store with none.
 fn left_out_if_refused<T>(read: Vec<Result<T, ReadError>>) -> Result<Vec<T>, ReadError> {
     let mut kept = Vec::with_capacity(read.len());
+    let mut first: Option<ReadError> = None;
     for one in read {
         match one {
             Ok(one) => kept.push(one),
             Err(error) if error.code == "store_unavailable" => {
-                eprintln!("tensorquill-server: the read API leaves a run out of a listing: {error}");
+                crate::say_err!("tensorquill-server: the read API leaves a run out of a listing: {error}");
+                first.get_or_insert(error);
             }
             Err(error) => return Err(error),
         }
     }
-    Ok(kept)
+    match first {
+        Some(error) if kept.is_empty() => Err(error),
+        _ => Ok(kept),
+    }
 }
 
 /// A run's place in the listing: newest status first, a run with no status after every run with one, then
@@ -1999,9 +2025,7 @@ impl StoreReader {
     pub async fn probe(&self) -> Result<(), String> {
         match self.store.head(&self.root.clone().join(STORE_FILE)).await {
             Ok(_) => Ok(()),
-            Err(object_store::Error::NotFound { .. }) => Err(format!(
-                "the store has no {STORE_FILE} at its root: it was moved, deleted or wiped since the server started"
-            )),
+            Err(object_store::Error::NotFound { .. }) => Err(format!("the store has no {STORE_FILE} at its root")),
             Err(error) => Err(format!("the store refused the request: {error}")),
         }
     }
@@ -2412,6 +2436,15 @@ impl StoreReader {
                     };
                     file.seek(std::io::SeekFrom::Start(range.start))
                         .map_err(|error| ReadError::store(format!("{location}: {error}")))?;
+                    // The copy starts from this file: it must still be the version opened.
+                    let now = file
+                        .metadata()
+                        .map_err(|error| ReadError::store(format!("{location}: {error}")))?;
+                    if e_tag.is_some() && Some(file_version(&now)) != e_tag {
+                        return Err(ReadError::store(format!(
+                            "{location}: it was rewritten while it was read"
+                        )));
+                    }
                     (parsed, Checked::File(file, range))
                 }
                 object_store::GetResultPayload::Stream(stream) => {
