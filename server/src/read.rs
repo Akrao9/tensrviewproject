@@ -511,6 +511,26 @@ pub const KEEP_BYTES: usize = 16 * 1024 * 1024;
 /// A point held in memory (its step, its value and their place in a vector), taken as this many bytes.
 pub const POINT_BYTES: usize = 64;
 
+/// What a series may hold of points to sort (objects whose steps go back, or a store read with every
+/// point held): at most `cap` bytes at once, counted for the whole read, not for each object; each new
+/// most is told to `charge` while it is held, which the read API overdraws on the read's share
+/// (`http.rs`), so those bytes are counted in the budget while the series holds them.
+#[derive(Clone)]
+pub struct SortHold {
+    pub cap: usize,
+    pub charge: Arc<dyn Fn(usize) + Send + Sync>,
+}
+
+impl SortHold {
+    /// At most `cap` bytes, charged to nothing.
+    pub fn uncharged(cap: usize) -> Self {
+        Self {
+            cap,
+            charge: Arc::new(|_| {}),
+        }
+    }
+}
+
 /// A point of a scalars object whose steps go back, held to be sorted: its step, its number and its
 /// place (a value that is not a number is held beside, in a map).
 pub const SORTED_POINT_BYTES: usize = 20;
@@ -3342,7 +3362,7 @@ impl StoreReader {
         held: Option<Held>,
     ) -> Result<String, ReadError> {
         let prepared = self.series_estimate(run_id, rank, query).await?;
-        self.series_prepared(run_id, rank, query, held, prepared, usize::MAX)
+        self.series_prepared(run_id, rank, query, held, prepared, SortHold::uncharged(usize::MAX))
             .await
     }
 
@@ -3375,13 +3395,13 @@ impl StoreReader {
         query: &SeriesQuery,
         held: Option<Held>,
         prepared: SeriesPrepared,
-        cap: usize,
+        cap: SortHold,
     ) -> Result<String, ReadError> {
         let _ = (run_id, rank);
         let reader = self.clone();
         let query = query.clone();
         let handle = tokio::runtime::Handle::current();
-        blocking(move || reader.series_blocking(&handle, &query, held, prepared.view, cap)).await?
+        blocking(move || reader.series_blocking(&handle, &query, held, prepared.view, &cap)).await?
     }
 
     fn series_blocking(
@@ -3390,7 +3410,7 @@ impl StoreReader {
         query: &SeriesQuery,
         held: Option<Held>,
         view: RankView,
-        cap: usize,
+        cap: &SortHold,
     ) -> Result<String, ReadError> {
         let plan = SeriesPlan {
             kind: query.kind.clone(),
@@ -3654,8 +3674,9 @@ impl StoreReader {
         parts: &[RankObject],
         scalars: &[RankObject],
         wanted: usize,
-        cap: usize,
+        hold: &SortHold,
     ) -> Result<SeriesHeld, ReadError> {
+        let cap = hold.cap;
         let scalar = matches!(plan.kind, Kind::Scalar(_));
         let objects: Vec<(&RankObject, bool)> = parts
             .iter()
@@ -3680,6 +3701,7 @@ impl StoreReader {
             if points.len().saturating_mul(POINT_BYTES) > cap {
                 return Err(ReadError::out_of_order(points.len(), cap));
             }
+            (hold.charge)(points.len().saturating_mul(POINT_BYTES));
         }
         let position = |attempt: i64| plan.position(attempt);
         let keep = |_: i64, _: i64| true;
@@ -4442,8 +4464,11 @@ impl<'a> ScalarMerge<'a> {
         objects: &[RankObject],
         small: &SmallScalars,
         sorted_whole: &BTreeSet<usize>,
-        cap: usize,
+        hold: &SortHold,
     ) -> Result<Self, ReadError> {
+        let cap = hold.cap;
+        // What the objects read whole hold together, for the read's one cap.
+        let mut held = 0usize;
         let mut opened = Vec::with_capacity(objects.len());
         for (at, object) in objects.iter().enumerate() {
             if let Some(points) = small.0.get(&at) {
@@ -4461,7 +4486,7 @@ impl<'a> ScalarMerge<'a> {
                 let mut points = 0usize;
                 plan.points(bytes, object.attempt, true, |step, _, value| {
                     points += 1;
-                    if points.saturating_mul(SORTED_POINT_BYTES) > cap {
+                    if held.saturating_add(points.saturating_mul(SORTED_POINT_BYTES)) > cap {
                         return;
                     }
                     match value {
@@ -4474,9 +4499,11 @@ impl<'a> ScalarMerge<'a> {
                     steps.push(step);
                 })
                 .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
-                if points.saturating_mul(SORTED_POINT_BYTES) > cap {
+                if held.saturating_add(points.saturating_mul(SORTED_POINT_BYTES)) > cap {
                     return Err(ReadError::out_of_order(points, cap));
                 }
+                held += points.saturating_mul(SORTED_POINT_BYTES);
+                (hold.charge)(held);
                 let mut order: Vec<u32> = (0..steps.len() as u32).collect();
                 order.sort_by_key(|at| steps[*at as usize]);
                 opened.push(ObjectPoints::Compact {

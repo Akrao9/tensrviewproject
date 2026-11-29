@@ -27,40 +27,41 @@
 //! connection is closed at the header timeout rather than at the client's end.
 //!
 //! **Bounded memory.** Every read but a summary takes from the bodies' budget (`body_budget`), in one
-//! acquisition before it decodes anything, an estimate of what it will hold: under a read permit it reads
-//! what sizes it (the rank's listing, a few footers) and gives its working memory and its body. A page of
-//! rows: the rows it can take (`page_size` and one, at most the rows in range) as wide as the first parts'
-//! footers say a row of the columns asked is once written as JSON, a page and a quarter of that, the
-//! largest part it may read and a decoded batch. A series: the parts it reads at once, what its first
-//! pass keeps of small parts, each scalars object's largest row group, its points. A status and a report
-//! are written as they are read, compact (`read::DocumentStream`): a few pieces of 256 KiB, whatever the
-//! document's size. The budget has two lanes (`Budget`): a read takes at most half of it from the shared
-//! lane, and what is past that half from the overdraft lane, which holds at most `body_budget` in all, or
-//! one read's excess alone when that is larger; so a read wider than the budget runs beside the others and
-//! always leaves them half. A share is waited for holding nothing; if it is not free the permit and what
-//! was read are given back, the share is waited for (at most `busy_after`, longer while shares come back,
-//! then `503 busy` having built nothing), and the estimate is made again. The invariant (`Holding`, a
-//! debug assertion): a request waits for the budget holding neither a share nor a permit, and a permit's
-//! holder never waits for the budget, so no two requests can each hold what the other waits for. A read
-//! that finds it holds more than its estimate (a row wider than its footer said) overdraws the overdraft
-//! lane without waiting. When the body is built the share is shrunk to it and travels with it until the
-//! connection has taken it. A summary (a listing, a run, its ranks, its incidents) reserves nothing: it
-//! reads each document as a stream into a digest of the keys it needs, a few at once, under its permit. So
-//! the bytes the read API holds are at most (`memory_bound`):
+//! acquisition before it decodes anything, an estimate of what it will hold: under a read permit it reads what
+//! sizes it (the rank's listing, a few footers) and gives its working memory and its body. A page of rows: the
+//! rows it can take (`page_size` and one, at most the rows in range) as wide as the first parts' footers say a
+//! row of the columns asked is once written as JSON, a page and a quarter of that, the largest part it may read
+//! and a decoded batch. A series: the parts it reads at once, what its first pass keeps of small parts, each
+//! scalars object's largest row group, its points; what it holds to sort points whose steps go back
+//! (`read::SortHold`, 20 bytes a point, at most `body_budget` for the read, refused past it with
+//! `503 store_unavailable`) is overdrawn on the overdraft lane while it is held. A status and a report are written
+//! as they are read, compact (`read::DocumentStream`): a few pieces of 256 KiB, whatever the document's size.
+//! The budget has two lanes (`Budget`): a read takes at most half of it from the shared lane, and what is past
+//! that half from the overdraft lane, which holds at most `body_budget` in all, or one read's excess alone when
+//! that is larger; so a read wider than the budget runs beside the others and always leaves them half. A share
+//! is waited for holding nothing; if it is not free the permit and what was read are given back, the share is
+//! waited for (at most `busy_after`, longer while shares come back, then `503 busy` having built nothing), and
+//! the estimate is made again. The invariant (`Holding`, a debug assertion): a request waits for the budget
+//! holding neither a share nor a permit, and a permit's holder never waits for the budget, so no two requests
+//! can each hold what the other waits for. A read that finds it holds more than its estimate (a row wider than
+//! its footer said) overdraws the overdraft lane without waiting. When the body is built the share is shrunk to
+//! it and travels with it until the connection has taken it. A summary (a listing, a run, its ranks, its
+//! incidents) reserves nothing: it reads each document as a stream into a digest of the keys it needs, a few at
+//! once, under its permit. So the bytes the read API holds are at most (`memory_bound`):
 //!
 //! `body_budget + overdraft + max_reads × D + max_connections × (SMALL_BODY + 2 × 408 KiB)`
 //!
-//! where `D` (`read::DIGESTS_AT_ONCE_BYTES`, 2.5 MiB) is a summary's digests at once, 408 KiB hyper's
-//! read and write buffers of a connection (its default `max_buf_size`, 417,792 bytes), and `overdraft` the
-//! overdraft lane: at most `body_budget`, or one read's excess over half the budget when that is larger
-//! (a page of one 100 MB row), and what estimates fell short by (a row wider than its footers', a
-//! dictionary-encoded column, which footers give at its encoded size: a 469 KB part whose strings decode to
-//! 1.8 GB). With the defaults and no overdraft: 64 + 4 × 2.5 + 128 × 1.8 = 304 MiB. These are the bytes the
-//! read API holds, not the process's footprint: this Mac's allocator keeps freed large blocks (the
-//! decoders' among them) in a cache it does not give back, so the process can stand well above them (a
-//! client looping on a 100 MB row: 4.5 GB peak, 3.9 GB 5 s after, against 338 MB and 4.5 MB with
-//! `MallocLargeCache=0`, Nov 28, 2026). Bodies are written in pieces of 1 MiB (`read::Pieces`), so the
-//! bodies themselves do not grow that cache.
+//! where `D` (`read::DIGESTS_AT_ONCE_BYTES`, 2.5 MiB) is a summary's digests at once, 408 KiB hyper's read and
+//! write buffers of a connection (its default `max_buf_size`, 417,792 bytes), and `overdraft` the overdraft
+//! lane: at most `body_budget`, or one read's excess over half the budget when that is larger (a page of one
+//! 100 MB row), what series hold to sort (at most `body_budget` each, `max_reads` at once), and what estimates
+//! fell short by (a row wider than its footers', a dictionary-encoded column, which footers give at its encoded
+//! size: a 469 KB part whose strings decode to 1.8 GB). With the defaults and no overdraft: 64 + 4 × 2.5 +
+//! 128 × 1.8 = 304 MiB. These are the bytes the read API holds, not the process's footprint: this Mac's allocator
+//! keeps freed large blocks (the decoders' among them) in a cache it does not give back, so the process can
+//! stand well above them (a client looping on a 100 MB row: 4.5 GB peak, 3.9 GB 5 s after, against 338 MB and
+//! 4.5 MB with `MallocLargeCache=0`, Nov 28, 2026). Bodies are written in pieces of 1 MiB (`read::Pieces`), so
+//! the bodies themselves do not grow that cache.
 //!
 //! **Fairness, for one user on loopback.** The read API promises that no client keeps the others from
 //! reading for long by not reading. A client holding a share may be cut only for bytes it has been given
@@ -636,6 +637,58 @@ impl Budget {
         self.given_back
             .fetch_add((within + over) as u64, std::sync::atomic::Ordering::Relaxed);
         self.released.notify_waiters();
+    }
+}
+
+/// What a series holds to sort points (`read::SortHold`), charged to the overdraft lane while it is held:
+/// each new most is overdrawn at once, without waiting (as `Grant::overdraw`), and all of it is given back
+/// when this is dropped, after the series is built or when its request is dropped first; a charge made
+/// after that (the series' thread still running) is not taken.
+struct SortCharge {
+    budget: Arc<Budget>,
+    charged: Arc<std::sync::Mutex<(usize, bool)>>,
+}
+
+impl SortCharge {
+    fn new(budget: &Arc<Budget>) -> Self {
+        Self {
+            budget: Arc::clone(budget),
+            charged: Arc::new(std::sync::Mutex::new((0, false))),
+        }
+    }
+
+    fn hold(&self, cap: usize) -> crate::read::SortHold {
+        let budget = Arc::clone(&self.budget);
+        let charged = Arc::clone(&self.charged);
+        crate::read::SortHold {
+            cap,
+            charge: Arc::new(move |most| {
+                let mut state = budget.lock();
+                let mut charged = charged.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !charged.1 && most > charged.0 {
+                    state.over += most - charged.0;
+                    charged.0 = most;
+                }
+            }),
+        }
+    }
+}
+
+impl Drop for SortCharge {
+    fn drop(&mut self) {
+        let mut state = self.budget.lock();
+        let mut charged = self.charged.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        charged.1 = true;
+        let back = std::mem::take(&mut charged.0);
+        state.over = state.over.saturating_sub(back);
+        drop(charged);
+        drop(state);
+        if back > 0 {
+            self.budget
+                .given_back
+                .fetch_add(back as u64, std::sync::atomic::Ordering::Relaxed);
+            self.budget.released.notify_waiters();
+        }
     }
 }
 
@@ -2002,11 +2055,19 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
                         Ok((prepared.cost(), prepared))
                     },
                     |prepared, _| async move {
-                        Ok(Answer::json(
-                            reader
-                                .series_prepared(run_id, rank, series, api.held(run_id, rank), prepared, api.budget.cap)
-                                .await?,
-                        ))
+                        let charge = SortCharge::new(&api.budget);
+                        let body = reader
+                            .series_prepared(
+                                run_id,
+                                rank,
+                                series,
+                                api.held(run_id, rank),
+                                prepared,
+                                charge.hold(api.budget.cap),
+                            )
+                            .await;
+                        drop(charge);
+                        Ok(Answer::json(body?))
                     },
                 )
                 .await
@@ -2039,6 +2100,27 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_series_holds_to_sort_is_in_the_overdraft_lane_while_held_and_given_back_once() {
+        let budget = Arc::new(Budget::new(100, Duration::from_secs(5)));
+        let charge = SortCharge::new(&budget);
+        let hold = charge.hold(100);
+        (hold.charge)(30);
+        assert_eq!(budget.lock().over, 30);
+        (hold.charge)(10);
+        assert_eq!(budget.lock().over, 30, "a smaller most charges nothing more");
+        (hold.charge)(60);
+        assert_eq!(budget.lock().over, 60);
+        drop(charge);
+        assert_eq!(budget.lock().over, 0);
+        (hold.charge)(80);
+        assert_eq!(
+            budget.lock().over,
+            0,
+            "a charge after the request is dropped is not taken"
+        );
+    }
 
     #[test]
     fn only_a_loopback_address_is_taken() {

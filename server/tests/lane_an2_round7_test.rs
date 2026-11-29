@@ -524,6 +524,81 @@ async fn a_large_scalars_object_out_of_step_order_is_sorted_within_the_budget() 
     assert_eq!(series["of"], n);
 }
 
+/// A scalars object of `n` points whose steps go back, from `first` (its `seq`s) and `top` (its first step).
+fn reversed_scalars(first: i64, top: i64, n: usize) -> RecordBatch {
+    use arrow::array::{Float64Builder, MapBuilder, StringBuilder};
+    let mut scalars = MapBuilder::new(None, StringBuilder::new(), Float64Builder::new());
+    for at in 0..n {
+        scalars.keys().append_value("loss");
+        scalars.values().append_value((at % 1009) as f64);
+        scalars.append(true).unwrap();
+    }
+    let scalars = scalars.finish();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("run_id", DataType::Utf8, false),
+        Field::new("rank", DataType::Int32, false),
+        Field::new("attempt", DataType::Int64, false),
+        Field::new("step", DataType::Int64, false),
+        Field::new("scalars", scalars.data_type().clone(), true),
+        Field::new("seq", DataType::Int64, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec![RUN; n])),
+            Arc::new(Int32Array::from(vec![0; n])),
+            Arc::new(Int64Array::from(vec![1; n])),
+            Arc::new(Int64Array::from((0..n as i64).map(|at| top - at).collect::<Vec<i64>>())),
+            Arc::new(scalars),
+            Arc::new(Int64Array::from((first..first + n as i64).collect::<Vec<i64>>())),
+        ],
+    )
+    .unwrap()
+}
+
+/// Item 4: what objects out of step order hold to be sorted is counted for the read, not for each object:
+/// two objects of 600,000 points each (12 MB held each at 20 bytes a point) are within a 16 MiB budget
+/// one at a time and past it together, so the series is refused (`store_unavailable`) rather than held.
+#[tokio::test(flavor = "multi_thread")]
+async fn objects_out_of_step_order_are_held_against_one_budget_together() {
+    let store = store();
+    let storage = Storage::new(store.store.clone(), "".into());
+    storage.write_part(RUN, 0, 1, &[wide_batch(&[0])], 0, 0).await.unwrap();
+    let n = 600_000usize;
+    storage
+        .write_scalars(RUN, 0, 1, &[reversed_scalars(0, n as i64, n)], 0, n as i64 - 1)
+        .await
+        .unwrap();
+    storage
+        .write_scalars(
+            RUN,
+            0,
+            1,
+            &[reversed_scalars(n as i64, 2 * n as i64, n)],
+            n as i64,
+            2 * n as i64 - 1,
+        )
+        .await
+        .unwrap();
+    let address = listen_on(
+        HttpConfig {
+            body_budget: 16 * 1024 * 1024,
+            idle_timeout: Duration::from_secs(60),
+            ..quick()
+        },
+        store.store.clone(),
+    );
+    let (status, body) = get(
+        address,
+        "/v1/runs/an-run/ranks/0/series?kind=scalar&name=loss&points=20",
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("out of step order"), "{body}");
+}
+
 /// Item 5: `/healthz` past the cap is answered while the refusal places fill again and again with heads
 /// that begin as health's and never end (`GET /heal`, a fresh batch every 250 ms): such a head gives way
 /// to a new connection, oldest first; a whole `/healthz` head keeps its place.
