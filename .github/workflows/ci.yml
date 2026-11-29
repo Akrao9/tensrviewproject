@@ -203,6 +203,8 @@ jobs:
           path: ${{ runner.temp }}/ids/
           retention-days: 7
           if-no-files-found: error
+          # A job run again replaces what its first attempt uploaded.
+          overwrite: true
       - name: Tests
         env:
           PYTEST_ADDOPTS: ${{ steps.shard.outputs.addopts }}
@@ -215,6 +217,7 @@ jobs:
           name: pytest-log-extras-${{ matrix.shard }}
           path: ${{ runner.temp }}/pytest.log
           retention-days: 7
+          overwrite: true
       - name: Gate 1 fixtures through the SDK pipeline
         if: matrix.shard == 1
         run: pytest -ra ../experiments/moe-bakeoff/test_fixtures.py ../experiments/gate1/test_gate1.py
@@ -233,7 +236,9 @@ jobs:
 
   server-binary:
     # The debug binary the SDK suite's shards (the server job) run against, built once and handed to them as an
-    # artifact. The same binary `cargo test` built for the integration tests: the dev profile, default features.
+    # artifact: `cargo build`'s binary, the one CLAUDE.md names for the Python tests (dev profile, default features).
+    # It differs from the binary `cargo test` builds for the integration tests in one feature only, read with
+    # `cargo tree` on Nov 29, 2026: there the dev-dependencies also turn on bitflags' `std`.
     name: Server binary for the end-to-end shards
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -253,8 +258,10 @@ jobs:
         with:
           name: tensorquill-server-debug
           path: server/target/debug/tensorquill-server
-          retention-days: 1
+          # Kept as long as the shards' lists, so a shard can be run again within the week.
+          retention-days: 7
           if-no-files-found: error
+          overwrite: true
 
   server-rust:
     name: Server tests and lints
@@ -295,6 +302,7 @@ jobs:
           name: nextest-junit
           path: server/target/nextest/ci/junit.xml
           retention-days: 7
+          overwrite: true
       - name: Lint the default build, with the S3 and GCS stores
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path ../server/Cargo.toml --all-targets --all-features -- -D warnings
@@ -396,6 +404,8 @@ jobs:
           path: ${{ runner.temp }}/ids/
           retention-days: 7
           if-no-files-found: error
+          # A job run again replaces what its first attempt uploaded.
+          overwrite: true
       - name: Sender and end-to-end tests
         # The whole suite, with the binary, a shard at a time: a list of files left out every server-dependent test
         # file added after it (lanes V7, W2 and W3: XC10), so no file is named here; the run collects all of
@@ -418,6 +428,7 @@ jobs:
           name: pytest-log-server-${{ matrix.shard }}
           path: ${{ runner.temp }}/server-pytest.log
           retention-days: 7
+          overwrite: true
 
   shards-check:
     # Each shard of the extras and server jobs listed every test pytest collects there and the tests of its own
