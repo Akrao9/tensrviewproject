@@ -967,7 +967,7 @@ def test_the_watch_command_s_follow_child_ends_when_the_watcher_is_killed(tmp_pa
 
     def table() -> list[str]:
         # -ww: whole lines. On Linux CI (981fe6c) no child was found here; the cause is not known (see
-        # test_lane_af_w_watch), so a failure below says what the table held.
+        # test_watch_follow), so a failure below says what the table held.
         return subprocess.run(["ps", "-A", "-ww", "-o", "pid=,ppid=,command="], capture_output=True,
                               text=True).stdout.splitlines()
 

@@ -1,15 +1,6 @@
-"""Lane AK-3 of wave AK: two documentation changes, each checked against the code.
-
-1. Dual-MCP correlation (the plan's Phase 1 item 2; the architecture page, section 6). The agent
-   instructions tell a coding agent that also has the team's W&B or MLflow MCP server how to go from a
-   TensorQuill incident to the tracker's run: by the run ID, and only where the run ID came from that
-   tracker. The page names the keys a capture really has (read here from a capture `tensorquill.init`
-   writes on the CPU), and the source words it lists are exactly the words the code can write (read
-   from `tracker.py` itself, so a later change to either side fails here).
-2. Rerun's usage analytics (the plan's Phase 7 item 4 and its risk table). The README says, beside the
-   no-telemetry statement and in the section that installs the `rerun` extra, that Rerun's own viewer
-   and command line send anonymous usage analytics unless `rerun analytics disable` is run, for the
-   Rerun version the extra pins.
+"""Statements of the user pages (`sdk/README.md`, `sdk/RUN_ON_YOUR_JOB.md`, `sdk/AGENT_INSTRUCTIONS.md`,
+`GPU_RUN_SHEET.md`) and of docstrings, each read as text and held beside the code, number or refusal it
+describes.
 """
 
 from __future__ import annotations
@@ -26,11 +17,31 @@ import pytest
 import torch
 from torch import nn
 
+import conftest
 import tensorquill
 from tensorquill import compact as compact_mod
+from tensorquill import evidence
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
 from tensorquill import tracker
+from tensorquill.identity import BOUNDS, MalformedRecordError, check
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane AK-3 of wave AK: two documentation changes, each checked against the code.
+#
+# 1. Dual-MCP correlation (the plan's Phase 1 item 2; the architecture page, section 6). The agent
+#    instructions tell a coding agent that also has the team's W&B or MLflow MCP server how to go from a
+#    TensorQuill incident to the tracker's run: by the run ID, and only where the run ID came from that
+#    tracker. The page names the keys a capture really has (read here from a capture `tensorquill.init`
+#    writes on the CPU), and the source words it lists are exactly the words the code can write (read
+#    from `tracker.py` itself, so a later change to either side fails here).
+# 2. Rerun's usage analytics (the plan's Phase 7 item 4 and its risk table). The README says, beside the
+#    no-telemetry statement and in the section that installs the `rerun` extra, that Rerun's own viewer
+#    and command line send anonymous usage analytics unless `rerun analytics disable` is run, for the
+#    Rerun version the extra pins.
+# --------------------------------------------------------------------------------------------------
+
 
 SDK = Path(__file__).resolve().parents[1]
 AGENT = (SDK / "AGENT_INSTRUCTIONS.md").read_text(encoding="utf-8")
@@ -263,3 +274,166 @@ def test_the_telemetry_statement_says_what_was_verified_for_the_pinned_rerun():
                    "writing an `.rrd` file", "web viewer"):
         assert phrase in text, phrase
     assert "have their own settings" not in text  # the sentence this one replaces
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane AK-4 (wave AK): the loader delay, documented.
+#
+# The delay of one `next()` (bug list, section 14) was measured to be the interpreter's one owed full
+# garbage collection, brought forward by the capture's per-flush allocations and run on the
+# `tensorquill-writer` thread (the lane's findings, Nov 24, 2026). The coordinator chose, for the
+# owner, to leave the collector alone and say so: TensorQuill changes no collector setting, and a
+# user who needs the pause gone calls `gc.collect()` after `tensorquill.init(...)`. This pins that the
+# README's "GPU memory, NVML and data wait" section, where a reader looking at one slow `data_wait`
+# or `step_time` reads, says it, with the scope that was measured.
+# --------------------------------------------------------------------------------------------------
+
+
+def test_the_data_wait_section_says_what_the_one_slow_step_is_and_how_to_remove_it():
+    text = flat(section(README, "GPU memory, NVML and data wait"))
+    start = text.index("**One slow step from the garbage collector.**")
+    passage = text[start:text.index("- **", start + 10)]
+    # What runs it, and where.
+    assert "full garbage collection" in passage and "`tensorquill-writer`" in passage
+    assert "interpreter lock" in passage
+    # The scope that was measured, with its limits.
+    assert "once per run" in passage and "20,000 steps" in passage
+    assert "45 to 110 ms" in passage and "Python 3.12" in passage
+    assert "A100" in passage and "owes" in passage
+    # The remedy is the user's, and TensorQuill sets nothing itself.
+    assert "`gc.collect()` after `tensorquill.init(...)`" in passage
+    assert "`gc.freeze()`" in passage and "never collected" in passage
+    assert "TensorQuill does not change the collector's settings" in passage
+
+
+# --------------------------------------------------------------------------------------------------
+# Wave AK, the merge's seams: three statements the lanes left for the merge, each outside the
+# lane that made it untrue or incomplete (bug list, section 20).
+#
+# - Lane AK-2 made a checkpoint folder's load read the `.safetensors` headers; the Accelerate
+#   adapter's docstring and the agent instructions still described a folder as file names only.
+# - Lane AK-3 put Rerun's analytics opt-out in the README; `RUN_ON_YOUR_JOB.md` introduces the
+#   `rerun` extra and suggests the web viewer, which the opt-out does not reach, and said neither.
+#
+# Documents and a docstring only: no behaviour is tested here. The docstring is read from the
+# adapter's source, not by importing it: the module imports `accelerate`, which the plain CI jobs do
+# not install, and a page test should run there too.
+# --------------------------------------------------------------------------------------------------
+
+
+GUIDE = (SDK / "RUN_ON_YOUR_JOB.md").read_text()
+INSTRUCTIONS = (SDK / "AGENT_INSTRUCTIONS.md").read_text()
+
+
+def line_with(text: str, start: str) -> str:
+    """The one line of a page that starts with `start`."""
+    found = [line for line in text.splitlines() if line.startswith(start)]
+    assert len(found) == 1, (start, len(found))
+    return found[0]
+
+
+def docstring_of(source: Path, function: str) -> str:
+    """A top-level function's docstring, read from the file without importing it."""
+    for node in ast.parse(source.read_text()).body:
+        if isinstance(node, ast.FunctionDef) and node.name == function:
+            return ast.get_docstring(node) or ""
+    raise AssertionError(f"{function} is not a top-level function of {source.name}")
+
+
+def test_the_accelerate_adapter_says_a_folder_load_reads_the_safetensors_headers():
+    said = flat(docstring_of(SDK / "src" / "tensorquill" / "accelerator.py", "watch_accelerator"))
+    assert "recorded from its file names (`session.checkpoint_files`)" in said
+    # At a load the model's weights are compared too, from headers alone (lane AK-2).
+    assert "at a load the model's tensors are also compared, from the folder's `.safetensors` headers alone" in said
+    assert "no tensor is read" in said
+
+
+def test_the_agent_instructions_say_what_entry_is_for_a_checkpoint_folder():
+    bullet = line_with(INSTRUCTIONS, "- **`checkpoint_tensors`**")
+    # A folder is no longer always unavailable: its `.safetensors` file or index is the entry.
+    assert "for a checkpoint folder, `entry` is the `.safetensors` file or index that was read" in bullet
+    assert "a checkpoint folder whose weights are not in readable `.safetensors` files" in bullet
+    assert "(a checkpoint folder, an ambiguous source" not in bullet
+
+
+def test_the_guide_gives_reruns_opt_out_where_it_introduces_the_extra():
+    extra = line_with(GUIDE, "- `rerun`:")
+    assert "`rerun analytics disable`" in extra
+    assert "TensorQuill sends none" in extra
+    assert "README.md#no-telemetry" in extra
+
+
+def test_the_guide_says_the_opt_out_does_not_reach_the_web_viewer():
+    viewer = line_with(GUIDE, "The second command opens the recording in the Rerun viewer.")
+    assert "`rerun --web-viewer <file>.rrd`" in viewer
+    assert "`rerun analytics disable` does not reach the web viewer" in viewer
+    assert "open the file in the native viewer" in viewer
+
+
+# --------------------------------------------------------------------------------------------------
+# Wave AS, the merge's seams: what the lanes left for the merge, each outside the lane that made
+# it untrue or incomplete.
+#
+# - Lane AS-6 bounded a scalar-only record's `seq` at Int64 in `identity.check`.
+#   `WAVE_AF_CONTRACT.md` section 12 still said `seq` is not bounded there, and the README's identity
+#   table, its streaming section and `WAVE_AL_CONTRACT.md` section 4.2 named no upper bound.
+# - Lane AS-1 made Python's `ranks_unknown` list the lowest 1,000 ranks and count the others. The
+#   README still said the Python run state names every rank, up to 100,000.
+# - Lane AS-3 changed what `examples/gpu_system_check.py` holds the data wait and the NVML power
+#   to. The row of `GPU_RUN_SHEET.md` still said the data wait equals the injected sleep.
+#
+# The pages are read as text, and each page statement stands beside the code's own number or refusal.
+# --------------------------------------------------------------------------------------------------
+
+
+ROOT = SDK.parent
+
+
+# --- Lane AS-6's seam: the pages on a `seq` past Int64 ------------------------------------------------
+
+
+def test_the_pages_say_identity_check_bounds_seq_at_int64_as_it_does():
+    scalar = {"schema_version": 2, "record": "scalars", "rank": 0, "attempt": 1, "step": 3, "scalars": {"a": 1.0}}
+    check({**scalar, "seq": BOUNDS["seq"][0]})
+    with pytest.raises(MalformedRecordError) as refused:
+        check({**scalar, "seq": BOUNDS["seq"][0] + 1})
+    reason = "a scalar-only record needs a seq, an integer of 0 or more that Int64 holds"
+    assert reason in str(refused.value)
+    for words in ('`"record": "scalars"` and a `seq` that is an integer of 0 or more that Int64 holds |',
+                  "or without a `seq` that is an integer of 0 or more that Int64 holds, is not valid",
+                  "So is one whose `seq` is past Int64, the column's type; a reader of the local file refuses the "
+                  "whole file on such a line, as on a negative step (`identity.check`, Nov 27, 2026)."):
+        assert words in README, words
+    # The two contract pages last: with no page in the checkout, the checks above have run.
+    contract = conftest.contract_page("WAVE_AF_CONTRACT.md")
+    assert "`seq` is not bounded by `identity.check`" not in contract
+    assert ("a scalar-only record's `seq` is bounded by `identity.check` at Int64 too, with the reason "
+            f'"{reason}"') in contract
+    assert "- `seq` is an integer of 0 or more that Int64 holds, counted per session" in conftest.contract_page(
+        "WAVE_AL_CONTRACT.md")
+
+
+# --- Lane AS-1's seam: the README on Python's `ranks_unknown` ------------------------------------------
+
+
+def test_the_readme_says_python_lists_the_lowest_ranks_and_counts_the_others():
+    assert evidence.LISTED_RANKS == 1_000
+    assert "its run state names every rank the status counts as never connected" not in README
+    assert ("and its run state's `ranks_unknown` has the server's shape (Nov 27, 2026): the lowest 1,000 of its ranks "
+            "listed, the others counted in `ranks_omitted`, and the whole count in its `detail`, over every rank the "
+            "status counts as never connected, up to 100,000.") in README
+
+
+# --- Lane AS-3's seam: the run sheet's row for the system check --------------------------------------
+
+
+def test_the_run_sheet_says_what_the_system_check_holds_the_data_wait_and_power_to():
+    row = [line for line in (ROOT / "GPU_RUN_SHEET.md").read_text(encoding="utf-8").splitlines()
+           if line.startswith("| system-check |")]
+    assert len(row) == 1
+    assert "data wait equals a known injected sleep" not in row[0]
+    assert ("TensorQuill's data wait is at most 15 ms over a known injected sleep plus the loader's own delay, "
+            "measured with capture off in the same run, on 98% of steps, and equals the script's own timer") in row[0]
+    assert "power as medians over a steady window" in row[0]
+    script = (SDK / "examples" / "gpu_system_check.py").read_text(encoding="utf-8")
+    assert 'parser.add_argument("--wait-slack-ms", type=float, default=15.0' in script and "WITHIN_SLACK = 0.98" in script

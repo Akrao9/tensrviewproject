@@ -37,7 +37,7 @@ import pytest
 from tensorquill import evidence as ev
 from tensorquill import server_detect as sd
 
-from test_lane_af_w_watch import RUN, _binary_or_skip, _children_left, records, write_jsonl  # noqa: E402
+from test_watch_follow import RUN, _binary_or_skip, _children_left, records, write_jsonl  # noqa: E402
 
 SRC = Path(__file__).parents[1] / "src"
 FIRST_CUT = 40  # a frame holding a record of this step or later is sent cut short
@@ -157,7 +157,7 @@ _COMMAND = textwrap.dedent('''
     import runpy, sys
     sys.path.insert(0, sys.argv[1])
     from tensorquill import server_detect as sd
-    from test_lane_as2_watch_malformed_frame import cut_short, _holds_a_late_step
+    from test_watch_follow_malformed_frame import cut_short, _holds_a_late_step
     real = sd.records_stream
     def records_stream(given):
         listed = list(given)
