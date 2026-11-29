@@ -59,7 +59,7 @@ struct Args {
     /// TENSORQUILL_TOKEN or --allow-unauthenticated. Not with --records, which has no Flight listener in this version.
     #[arg(long, default_value = "127.0.0.1:50051")]
     listen: SocketAddr,
-    /// A folder of the SDK's rank files (tensorquill-out/<run_id>.rank<N>.jsonl) to read and store, as a
+    /// A folder of the SDK's rank files (tensorquill-out/<run_id>.rank<N>.jsonl or .jsonl.gz) to read and store, as a
     /// sender would send them; the folder is never written into. Without --store the parts go to a store
     /// in your cache folder, one per records folder, printed at start. No Flight listener: a job that
     /// streams live (endpoint=) and a folder read cannot feed one server in this version.

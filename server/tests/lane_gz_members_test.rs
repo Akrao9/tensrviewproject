@@ -17,14 +17,16 @@ use arrow::array::{Array, Int64Array};
 use flate2::{Compress, Compression, Crc, FlushCompress};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::Value;
+use tensorquill_server::catalog::place::FsKind;
 use tensorquill_server::convert::convert_chunk;
 use tensorquill_server::folder::follow::{Follower, ReadConfig, Shared, Step};
 use tensorquill_server::folder::gz::{read_members, CUT_LINE, MEMBER_MOST_BYTES};
 use tensorquill_server::folder::names::{beside, records_name, END_SUFFIX};
 use tensorquill_server::folder::offset::{OffsetStore, Offsets};
 use tensorquill_server::folder::sink::{FolderSink, RankKey, RankRows, SinkError};
+use tensorquill_server::folder::to_ingest_fr4::Fr4Rows;
 use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
-use tensorquill_server::folder::{list, Progress};
+use tensorquill_server::folder::{list, run, FolderConfig, Progress};
 use tensorquill_server::ingest::{Ingest, IngestConfig};
 use tensorquill_server::storage::Storage;
 
@@ -550,4 +552,297 @@ async fn a_line_refused_alone_inside_a_member_is_left_out_and_the_rest_taken() {
     taken.sort();
     assert_eq!(taken, [0, 1, 2, 3, 5, 6, 7, 8]);
     assert_eq!(sink.counted.lock().unwrap().last().copied(), Some((0, 1)));
+}
+
+// --- Round 2: a rank whose file gains a twin while it is followed ---------------------------------------------
+
+fn ingest_timed(store: &Path) -> Arc<Ingest> {
+    std::fs::create_dir_all(store).unwrap();
+    let objects = object_store::local::LocalFileSystem::new_with_prefix(store).unwrap();
+    Ingest::new(
+        Storage::new(Arc::new(objects), "".into()),
+        IngestConfig {
+            flush_steps: 10_000,
+            flush_interval: Duration::from_millis(200),
+            ..IngestConfig::default()
+        },
+    )
+}
+
+async fn wait_for(what: impl Fn() -> bool, within: Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    while std::time::Instant::now() < deadline {
+        if what() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    what()
+}
+
+/// The folder reader run in this process on `records`, polling every 50 ms, into real ingest on `store`; stopped
+/// by the sender returned.
+fn reader(
+    records: &Path,
+    ingest: &Arc<Ingest>,
+    store: &Path,
+    progress: &Progress,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<tensorquill_server::folder::Stopped<Fr4Sink>, String>>,
+) {
+    let mut config = FolderConfig::new(records);
+    config.list_interval = Duration::from_millis(50);
+    config.poll_interval = Duration::from_millis(50);
+    config.cores = Some(2);
+    config.filesystem = Some(FsKind::Local);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run(
+        config,
+        Arc::new(Fr4Sink::new(ingest.clone())),
+        Arc::new(OffsetStore::local(store).unwrap()),
+        progress.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    (stop, task)
+}
+
+fn listed_reason(progress: &Progress, file: &str) -> Option<String> {
+    progress
+        .snapshot()
+        .listed
+        .iter()
+        .find(|listed| listed.file == file)
+        .map(|listed| listed.reason.clone())
+}
+
+/// The review's sequence (round 2): a rank's file is followed; its twin in the other form appears; the followed file
+/// grows. The followed file stays the one read until the server stops, its new rows stored at the usual interval, and
+/// the twin is listed as not read, with the file read and "until the server is restarted"; after a restart the plain
+/// file is read, as at any start, and no step is stored twice. Both orders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_twin_that_appears_beside_a_followed_file_waits_for_a_restart_and_the_followed_file_is_still_stored() {
+    for gzip_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+        std::fs::create_dir_all(&records).unwrap();
+        let (gz, plain) = (records.join("tw.rank0.jsonl.gz"), records.join("tw.rank0.jsonl"));
+        let (first, twin) = if gzip_first { (&gz, &plain) } else { (&plain, &gz) };
+        let grow = |path: &Path, steps: std::ops::Range<i64>| {
+            if path == gz.as_path() {
+                append(path, &member(lines("tw", steps).as_bytes()));
+            } else {
+                append(path, lines("tw", steps).as_bytes());
+            }
+        };
+        grow(first, 0..10);
+        let ingest = ingest_timed(&store);
+        let flusher = ingest.spawn_flusher();
+        let progress = Progress::default();
+        let (stop, task) = reader(&records, &ingest, &store, &progress);
+        assert!(wait_for(|| steps_stored(&store, "tw").len() == 10, Duration::from_secs(30)).await);
+        // The twin appears (`gunzip -k`, or a resumed job of another SDK), then the followed file grows.
+        grow(twin, 0..10);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        grow(first, 10..15);
+        let started = std::time::Instant::now();
+        let all = || steps_stored(&store, "tw") == (0..15).collect::<Vec<_>>();
+        assert!(wait_for(all, Duration::from_secs(10)).await, "gzip first: {gzip_first}");
+        eprintln!(
+            "gzip first {gzip_first}: the followed file's new rows stored {:.2} s after its growth",
+            started.elapsed().as_secs_f64()
+        );
+        let (first_name, twin_name) = (
+            first.file_name().unwrap().to_str().unwrap(),
+            twin.file_name().unwrap().to_str().unwrap(),
+        );
+        let reason = listed_reason(&progress, twin_name).expect("the twin is listed");
+        assert!(
+            reason.contains(&format!("{first_name} is read")) && reason.contains("until the server is restarted"),
+            "{reason}"
+        );
+        assert!(listed_reason(&progress, first_name).is_none());
+        stop.send(()).unwrap();
+        drop(task.await.unwrap().unwrap());
+        ingest.stop([flusher]).await.unwrap();
+        // A restart: the plain file is read, whichever came first, and nothing is stored twice.
+        let ingest = ingest_timed(&store);
+        let flusher = ingest.spawn_flusher();
+        let progress = Progress::default();
+        let (stop, task) = reader(&records, &ingest, &store, &progress);
+        let plain_read = || {
+            progress
+                .snapshot()
+                .ranks
+                .iter()
+                .any(|rank| rank.file == "tw.rank0.jsonl" && rank.caught_up)
+        };
+        assert!(
+            wait_for(plain_read, Duration::from_secs(30)).await,
+            "gzip first: {gzip_first}"
+        );
+        let reason = listed_reason(&progress, "tw.rank0.jsonl.gz").expect("the gzip twin is listed");
+        assert!(
+            reason.contains("tw.rank0.jsonl is read") && !reason.contains("restarted"),
+            "{reason}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.send(()).unwrap();
+        drop(task.await.unwrap().unwrap());
+        ingest.stop([flusher]).await.unwrap();
+        assert_eq!(steps_stored(&store, "tw"), (0..15).collect::<Vec<_>>());
+    }
+}
+
+// --- Round 2: a typed refusal from real ingest, counted against the plain form --------------------------------
+
+/// Fr4Sink whose rows send a batch that holds one of the given steps with its `step` column as text: real ingest then
+/// refuses the batch with its typed refusal (`tensorquill-refused: rows`, column `step`) and counts it under
+/// `refused_batches`, as it does a stream's batch of that column's wrong type. (A negative step is refused typed too,
+/// but names no column, so ingest counts no refused batch for it.)
+struct Negating {
+    inner: Fr4Sink,
+    steps: Vec<i64>,
+}
+
+struct NegatingRows {
+    inner: Fr4Rows,
+    steps: Vec<i64>,
+}
+
+impl RankRows for NegatingRows {
+    async fn put(&mut self, batch: arrow::record_batch::RecordBatch, metadata: Value) -> Result<(), SinkError> {
+        let at = batch.schema().index_of("step").unwrap();
+        let steps = batch.column(at).as_any().downcast_ref::<Int64Array>().unwrap();
+        if !steps.iter().flatten().any(|step| self.steps.contains(&step)) {
+            return self.inner.put(batch, metadata).await;
+        }
+        let text: arrow::array::StringArray = steps.iter().map(|step| step.map(|step| step.to_string())).collect();
+        let mut fields: Vec<arrow::datatypes::Field> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        fields[at] = arrow::datatypes::Field::new("step", arrow::datatypes::DataType::Utf8, true);
+        let mut columns = batch.columns().to_vec();
+        columns[at] = Arc::new(text);
+        let schema = Arc::new(arrow::datatypes::Schema::new(fields));
+        let batch = arrow::record_batch::RecordBatch::try_new(schema, columns).unwrap();
+        self.inner.put(batch, metadata).await
+    }
+
+    fn acknowledged(&mut self) -> Result<Option<u64>, SinkError> {
+        self.inner.acknowledged()
+    }
+
+    async fn flush(&mut self) -> Result<Option<u64>, SinkError> {
+        self.inner.flush().await
+    }
+
+    async fn close(self) -> Result<Option<u64>, SinkError> {
+        self.inner.close().await
+    }
+}
+
+impl FolderSink for Negating {
+    type Rows = NegatingRows;
+
+    async fn rows(&self, key: &RankKey) -> Result<NegatingRows, SinkError> {
+        Ok(NegatingRows {
+            inner: self.inner.rows(key).await?,
+            steps: self.steps.clone(),
+        })
+    }
+
+    async fn beat(&self, key: &RankKey, bytes: &[u8]) -> Result<bool, String> {
+        self.inner.beat(key, bytes).await
+    }
+
+    async fn end(&self, key: &RankKey, end: Option<&Value>, attempt: Option<i64>) -> Result<bool, String> {
+        self.inner.end(key, end, attempt).await
+    }
+
+    async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
+        self.inner.liveness(key, not_checked).await
+    }
+
+    async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
+        self.inner.lines_counted(key, skipped, left_out).await
+    }
+
+    fn writers(&self, key: &RankKey, files: &[String]) {
+        self.inner.writers(key, files)
+    }
+}
+
+/// Two lines refused for one column inside one gzip member, through real ingest: the rank's `refused_batches` and
+/// the follower's lines left out, against the plain form of the same lines. The lines left out and the rows stored
+/// are the plain form's. `refused_batches` cannot be: it counts each batch refused, and the plain form's halving
+/// sends batches the gzip form does not (7 here, on Nov 29, 2026), where the gzip form counts the members' batch and
+/// each refused line once (3; before round 2 the second refused line was not counted, 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_refused_lines_in_one_member_are_each_counted_and_left_out_as_in_the_plain_form() {
+    let mut found = Vec::new();
+    for file in ["neg.rank0.jsonl", "neg.rank0.jsonl.gz"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+        std::fs::create_dir_all(&records).unwrap();
+        let path = records.join(file);
+        if file.ends_with(".gz") {
+            append(&path, &member(lines("neg", 0..10).as_bytes()));
+            append(&path, &member(lines("neg", 10..14).as_bytes()));
+        } else {
+            append(&path, lines("neg", 0..14).as_bytes());
+        }
+        let ingest = ingest_on(&store);
+        let sink = Arc::new(Negating {
+            inner: Fr4Sink::new(ingest.clone()),
+            steps: vec![3, 6],
+        });
+        let name = records_name(file).unwrap();
+        let mut f = Follower::new(
+            RankKey {
+                run_id: "neg".into(),
+                rank: 0,
+            },
+            name,
+            records.clone(),
+            sink,
+            Arc::new(OffsetStore::local(&store).unwrap()),
+            Shared::new(1, u32::MAX as usize, 4),
+            ReadConfig {
+                batch_lines: 500,
+                ..read_config()
+            },
+            Progress::default(),
+            None,
+        );
+        end_marker(&path);
+        for _ in 0..10_000 {
+            match f.pass().await.unwrap() {
+                Step::Ended => break,
+                Step::Read(_) => continue,
+                _ => f.look_now().await,
+            }
+        }
+        let status = ingest.watchdog_statuses();
+        let rank = status["neg"]["ranks"][0].clone();
+        found.push((
+            file,
+            rank["refused_batches"].as_u64().unwrap_or(0),
+            rank["lines_left_out"].as_u64().unwrap_or(0),
+            steps_stored(&store, "neg"),
+        ));
+    }
+    eprintln!("refused_batches and lines_left_out, plain then gzip: {found:?}");
+    let want: Vec<i64> = (0..14).filter(|step| *step != 3 && *step != 6).collect();
+    for (file, _, left_out, stored) in &found {
+        assert_eq!(*left_out, 2, "{file}");
+        assert_eq!(stored, &want, "{file}");
+    }
+    assert_eq!(found[1].1, 3, "refused_batches of the gzip form: {found:?}");
+    assert!(found[0].1 >= 2, "refused_batches of the plain form: {found:?}");
 }
