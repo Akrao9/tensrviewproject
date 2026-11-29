@@ -314,8 +314,17 @@ fn the_lock_is_taken_once_and_a_second_server_is_read_only() {
         assert!(second.line.unwrap().contains("read-only"));
     }
     drop(first);
-    // The lock goes with its holder: the next server takes it.
-    let third = store_lock::take(location, Chosen::Flag).unwrap();
+    // The lock goes with its holder: the next server takes it. A child that another test of this process forks in
+    // the same moment holds a copy of the handle until its exec closes it (O_CLOEXEC), and the lock with it: seen
+    // once in 20 runs of this file four at a time, so the take is tried again for a second.
+    let mut third = store_lock::take(location, Chosen::Flag).unwrap();
+    for _ in 0..50 {
+        if third.mode == Mode::Ingest {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        third = store_lock::take(location, Chosen::Flag).unwrap();
+    }
     assert_eq!(third.mode, Mode::Ingest);
     // An object store has no file to lock: it runs and says so.
     let cloud = store_lock::take("s3://bucket/prefix", Chosen::Flag).unwrap();
