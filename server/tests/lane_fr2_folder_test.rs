@@ -3062,10 +3062,10 @@ fn r3_refusals_at_start_leave_nothing_behind() {
 /// nothing in the program can be earlier. Measured on this Mac (M1 Pro, debug build, Nov 28, 2026): from a Python
 /// Popen, which returns once the exec is done, a SIGTERM 0 and 2 ms later killed the process and one 5 ms or more
 /// later was a clean stop; from Rust's Command::spawn, which returns before the 100 MB debug binary is loaded, the
-/// window reaches about 20 ms, and under load more: with four runs of this file at once beside a release build, one
-/// signal 100 ms after the spawn of 80 still came before `main` (Nov 29, 2026). So 0, 5 and 20 ms are printed, of
-/// 50 and 100 ms three rounds of four must be clean, and a signal during the start's wait for a held lock, which is
-/// past `main` whatever the load, is always a clean stop.
+/// window reaches about 20 ms, and under load much more: with four runs of this file at once on a machine at a load
+/// average of 35 to 48, half the signals 100 ms after the spawn still came before `main` (Nov 29, 2026). So the
+/// delays are printed, and a signal during the start's wait for a held lock, which is past `main` whatever the load,
+/// is always a clean stop.
 #[test]
 fn r3_a_sigterm_during_start_is_a_clean_stop() {
     let dir = homes();
@@ -3093,9 +3093,9 @@ fn r3_a_sigterm_during_start_is_a_clean_stop() {
                 );
             }
         }
-        if delay >= 50 {
-            assert!(clean >= 3, "{delay} ms: {clean} of 4 clean: {seen:?}");
-        }
+        // Printed only: under a load average of 35 to 48 (Nov 29, 2026) half the signals 100 ms after the spawn still
+        // came before main. The start's own window is held by the signal in the lock's wait below.
+        println!("{delay} ms: {clean} of 4 clean");
     }
     println!("SIGTERM after spawn (delay ms, exit code, signal): {seen:?}");
     // In the start's wait for a lock another server holds: always past main.
