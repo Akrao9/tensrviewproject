@@ -1,3 +1,6 @@
+//! What the detectors read of a checkpoint's record: the tensors a load compared, and which
+//! `checkpoint_json` counts as a checkpoint.
+//!
 //! Lane AC2 of wave AC (Nov 21, 2026): the server's side of `CHECKPOINT_TENSOR_CONTRACT.md`,
 //! section 4 (TrainCheck's B14). The SDK compares a checkpoint's tensors with the model's at a
 //! load and writes `tensors` into the load's manifest; the server only reads it, for two findings
@@ -358,4 +361,43 @@ fn keys_the_block_does_not_carry_stay_in_the_record() {
         report["checkpoint_tensors"]["entries"][0],
         json!({"step": 10, "rank": 0, "attempt": 2000, "state": "compared", "entry": "model", "by": "loader"})
     );
+}
+
+mod checkpoint_object {
+    //! Lane V7's tests (Nov 19, 2026): one test per row of `OPEN_BUGS.md` this lane fixed in the
+    //! detectors, each failing on the lane's base commit (66b52d7). Here RS11.
+
+    use std::sync::Arc;
+
+    use arrow::array::StringArray;
+
+    use crate::detect::judge;
+    use crate::detect::test_support::{batch, keys, usual};
+
+    // --- RS11 ----------------------------------------------------------------------------------
+
+    /// RS11: only a `checkpoint_json` that is a JSON object counts as a checkpoint for
+    /// `resume_incomplete`: Python counts `isinstance(record["checkpoint"], Mapping)`.
+    #[test]
+    fn rs11_only_a_checkpoint_that_parses_to_an_object_counts() {
+        let steps = [0, 1, 2, 3, 4];
+        let mut columns = keys(&steps);
+        columns.push((
+            "checkpoint_json",
+            Arc::new(StringArray::from(vec![
+                Some("{ broken"),
+                Some("{}"),
+                Some("[1]"),
+                None,
+                Some("\"{ not an object\""),
+            ])),
+        ));
+        let detectors = judge(0, &[batch(columns)], &usual()).unwrap();
+        let checks = detectors.kind_checks();
+        assert_eq!(
+            checks["resume_incomplete"]["records"], 1,
+            "{}",
+            checks["resume_incomplete"]
+        );
+    }
 }

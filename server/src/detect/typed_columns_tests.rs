@@ -26,6 +26,7 @@ use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::record_batch::RecordBatch;
 use serde_json::{json, Map, Value};
 
+use super::test_support::stream;
 use super::{detect_follow, detect_run, detect_stream, detect_stream_samples, judge, report, Thresholds};
 
 /// One entry of a struct map as a record holds it: an object's fields in the record's order, or a
@@ -842,17 +843,6 @@ fn moe_run(stats: impl Fn(i64) -> Option<Entry>) -> Vec<Rec> {
             ..Rec::default()
         })
         .collect()
-}
-
-fn stream(batches: &[RecordBatch]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut out, &batches[0].schema()).unwrap();
-    for batch in batches {
-        writer.write(batch).unwrap();
-    }
-    writer.finish().unwrap();
-    drop(writer);
-    out
 }
 
 /// Each sample's diversity, in step order, as `detect --samples` gives it.

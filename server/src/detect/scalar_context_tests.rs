@@ -18,11 +18,8 @@ use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 
-use super::{judge, RankDetectors, Thresholds};
-
-fn usual() -> Arc<Thresholds> {
-    Arc::default()
-}
+use super::test_support::usual;
+use super::{judge, RankDetectors};
 
 /// One row: its step, its scalars (None for a null column), its MoE counts and its `extra_json`.
 struct Row {
@@ -257,5 +254,116 @@ fn d7_the_column_when_there_is_one() {
         .imbalanced()];
     for got in contexts(&rows, "moe_imbalance") {
         assert_eq!(got, json!({"acc": {"value": 0.5, "median_before": null}}));
+    }
+}
+
+// --- a repeated step's scalars (lane V7) ---------------------------------------------------------
+
+mod repeated_steps {
+    //! Lane V7's tests (Nov 19, 2026): one test per row of `OPEN_BUGS.md` this lane fixed in the
+    //! detectors, each failing on the lane's base commit (66b52d7). Here RS12.
+
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Float64Builder, Int64Array, MapBuilder, StringBuilder};
+    use serde_json::{json, Value};
+
+    use crate::detect::test_support::{batch, keys, usual};
+    use crate::detect::{judge, RankDetectors};
+
+    /// One `train/loss` scalar per row.
+    fn losses(values: &[f64]) -> ArrayRef {
+        let mut scalars = MapBuilder::new(None, StringBuilder::new(), Float64Builder::new());
+        for value in values {
+            scalars.keys().append_value("train/loss");
+            scalars.values().append_value(*value);
+            scalars.append(true).unwrap();
+        }
+        Arc::new(scalars.finish())
+    }
+
+    fn repeated(detectors: &RankDetectors) -> Value {
+        detectors
+            .incidents()
+            .into_iter()
+            .find(|incident| incident["kind"] == "repeated_steps")
+            .expect("a repeated_steps incident")
+    }
+
+    // --- RS12 / RUST-06 ------------------------------------------------------------------------
+
+    /// RS12: a step written again within one attempt shows the scalars of its first writing, as
+    /// Python's `scalar_context` gives them (the first record with that step, and the median of
+    /// the records before it).
+    #[test]
+    fn rs12_a_repeated_step_shows_what_its_first_writing_logged() {
+        // The audit's case: losses 1 then 9 at the first step. Python: 1, and no median before it.
+        let steps = [0, 0, 1, 2];
+        let mut columns = keys(&steps);
+        columns.push(("scalars", losses(&[1.0, 9.0, 3.0, 3.0])));
+        let found = repeated(&judge(0, &[batch(columns)], &usual()).unwrap());
+        assert_eq!(
+            found["scalars"],
+            json!({"train/loss": {"value": 1.0, "median_before": null}}),
+            "{found}"
+        );
+
+        // T6's case (rust06.py): steps 0..10 at 2.0, step 5 again at 7.0 and a third time at 9.0.
+        let mut steps: Vec<i64> = (0..10).collect();
+        steps.extend([5, 5]);
+        steps.extend(10..20);
+        let mut values = vec![2.0; 10];
+        values.extend([7.0, 9.0]);
+        values.extend([2.0; 10]);
+        let mut columns = keys(&steps);
+        columns.push(("scalars", losses(&values)));
+        let found = repeated(&judge(0, &[batch(columns)], &usual()).unwrap());
+        assert_eq!(found["step"], 5);
+        assert_eq!(
+            found["scalars"],
+            json!({"train/loss": {"value": 2.0, "median_before": 2.0}}),
+            "{found}"
+        );
+
+        // A lower step repeated later: its own first writing, not the row that repeated it.
+        let mut steps: Vec<i64> = (0..10).collect();
+        steps.extend([5, 3]);
+        let mut values: Vec<f64> = (0..10).map(|step| step as f64).collect();
+        values.extend([50.0, 30.0]);
+        let mut columns = keys(&steps);
+        columns.push(("scalars", losses(&values)));
+        let found = repeated(&judge(0, &[batch(columns)], &usual()).unwrap());
+        assert_eq!(found["step"], 3);
+        assert_eq!(
+            found["scalars"],
+            json!({"train/loss": {"value": 3.0, "median_before": 1.0}}),
+            "{found}"
+        );
+    }
+
+    /// RS12: a step an attempt restarting the numbering writes again shows that attempt's first
+    /// writing of it, the only one that counts, also when that attempt writes it a third time.
+    #[test]
+    fn rs12_a_restarted_step_keeps_its_first_counted_writing() {
+        let first = {
+            let steps: Vec<i64> = (0..5).collect();
+            let mut columns = keys(&steps);
+            columns.push(("scalars", losses(&[1.0; 5])));
+            batch(columns)
+        };
+        let restart = {
+            let steps = [0, 0, 1];
+            let mut columns = keys(&steps);
+            columns[2].1 = Arc::new(Int64Array::from(vec![2, 2, 2]));
+            columns.push(("scalars", losses(&[4.0, 5.0, 6.0])));
+            batch(columns)
+        };
+        let found = repeated(&judge(0, &[first, restart], &usual()).unwrap());
+        assert_eq!(found["step"], 0);
+        assert_eq!(
+            found["scalars"],
+            json!({"train/loss": {"value": 4.0, "median_before": null}}),
+            "{found}"
+        );
     }
 }

@@ -6,41 +6,14 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::record_batch::RecordBatch;
 use object_store::local::LocalFileSystem;
 use serde_json::json;
 
 use super::injected::{self, Point};
+use super::test_support::schema;
 use super::{Held, Ingest, IngestConfig};
 use crate::storage::Storage;
-
-fn schema() -> Arc<Schema> {
-    let scalars = DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            DataType::Struct(Fields::from(vec![
-                Field::new("key", DataType::Utf8, false),
-                Field::new("value", DataType::Float64, true),
-            ])),
-            false,
-        )),
-        false,
-    );
-    Arc::new(Schema::new(vec![
-        Field::new("schema_version", DataType::Int32, true),
-        Field::new("run_id", DataType::Utf8, true),
-        Field::new("rank", DataType::Int32, true),
-        Field::new("attempt", DataType::Int64, true),
-        Field::new("step", DataType::Int64, true),
-        Field::new("ts", DataType::Float64, true),
-        Field::new("grad_norm", DataType::Float64, true),
-        Field::new("scalars", scalars, true),
-        Field::new("seq", DataType::Int64, true),
-        Field::new("record_version", DataType::Int32, true),
-        Field::new("extra_json", DataType::Utf8, true),
-    ]))
-}
 
 fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     let text: String = steps

@@ -10,20 +10,15 @@
 //! by name: a score's `display` and the `moe_source` `words` (the Python reader's words), and the
 //! all-ranks union of `parameters_not_judged` (`combine_rank_evidence`). For that last case each
 //! rank's own list is checked here instead. The eight cases of the score's arithmetic are in
-//! `lane_ad8_score_tests.rs`, and the three `capture_stopped_*` cases, which are the live status
-//! and not a report, in `watchdog/lane_ad8_tests.rs`.
+//! the module `score` below, and the three `capture_stopped_*` cases, which are the live status
+//! and not a report, in `watchdog/capture_stopped_tests.rs`.
 
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, BooleanArray, Float64Array, Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder,
-    ListBuilder, MapBuilder, StringArray, StringBuilder,
-};
-use arrow::datatypes::{Field, Schema};
-use arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 
 use super::data::detect_run;
+use super::test_support::{stored, through_run};
 use super::{judge, report, Thresholds};
 
 fn cases() -> serde_json::Map<String, Value> {
@@ -36,186 +31,10 @@ fn of(part: &str) -> Vec<(String, Value)> {
     cases().into_iter().filter(|(_, body)| body["part"] == part).collect()
 }
 
-/// A number as a case writes it; `"nan"` and the like as the strings the capture writes.
-fn number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.parse().ok(),
-        _ => None,
-    }
-}
-
-/// The record keys with a column of their own, as `_FIELDS` in `flight.py` names them, that these
-/// cases hold; and the key columns. Every other key travels in `extra_json`.
-const OWN: [&str; 16] = [
-    "run_id",
-    "rank",
-    "attempt",
-    "step",
-    "grad_norm",
-    "clip_grad_norm",
-    "step_skipped",
-    "grad_norms",
-    "update_rms",
-    "weight_norms",
-    "lr",
-    "layers",
-    "moe",
-    "moe_top_k",
-    "scalars",
-    "probe",
-];
-
-fn float_map(records: &[Value], key: &str) -> ArrayRef {
-    let mut map = MapBuilder::new(None, StringBuilder::new(), Float64Builder::new());
-    for record in records {
-        match record.get(key).and_then(Value::as_object) {
-            Some(table) => {
-                for (name, value) in table {
-                    map.keys().append_value(name);
-                    map.values().append_option(number(value));
-                }
-                map.append(true).unwrap();
-            }
-            None => map.append(false).unwrap(),
-        }
-    }
-    Arc::new(map.finish())
-}
-
-/// One rank's records stored as the server stores them.
-pub(super) fn stored(records: &[Value]) -> RecordBatch {
-    let n = records.len();
-    let float = |key: &str| -> ArrayRef {
-        Arc::new(Float64Array::from(
-            records.iter().map(|r| r.get(key).and_then(number)).collect::<Vec<_>>(),
-        ))
-    };
-    let mut lr = ListBuilder::new(Float64Builder::new());
-    let mut counts = MapBuilder::new(None, StringBuilder::new(), ListBuilder::new(Int64Builder::new()));
-    let mut top_k = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
-    let mut extra = Vec::new();
-    for record in records {
-        match record.get("lr").and_then(Value::as_array) {
-            Some(rates) => {
-                for rate in rates {
-                    lr.values().append_option(number(rate));
-                }
-                lr.append(true);
-            }
-            None => lr.append(false),
-        }
-        match record.get("moe").and_then(Value::as_object) {
-            Some(routers) => {
-                for (name, experts) in routers {
-                    counts.keys().append_value(name);
-                    for count in experts.as_array().unwrap() {
-                        counts.values().values().append_value(count.as_i64().unwrap());
-                    }
-                    counts.values().append(true);
-                }
-                counts.append(true).unwrap();
-            }
-            None => counts.append(false).unwrap(),
-        }
-        match record.get("moe_top_k").and_then(Value::as_object) {
-            Some(routers) => {
-                for (name, k) in routers {
-                    top_k.keys().append_value(name);
-                    top_k.values().append_value(k.as_i64().unwrap() as i32);
-                }
-                top_k.append(true).unwrap();
-            }
-            None => top_k.append(false).unwrap(),
-        }
-        let rest: serde_json::Map<String, Value> = record
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(key, _)| !OWN.contains(&key.as_str()))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        extra.push((!rest.is_empty()).then(|| Value::Object(rest).to_string()));
-    }
-    let columns: Vec<(&str, ArrayRef)> = vec![
-        ("run_id", Arc::new(StringArray::from(vec!["ad8"; n]))),
-        (
-            "rank",
-            Arc::new(Int32Array::from_iter_values(
-                records.iter().map(|r| r["rank"].as_i64().unwrap_or(0) as i32),
-            )),
-        ),
-        (
-            "attempt",
-            Arc::new(Int64Array::from_iter_values(
-                records.iter().map(|r| r["attempt"].as_i64().unwrap_or(0)),
-            )),
-        ),
-        (
-            "step",
-            Arc::new(Int64Array::from_iter_values(
-                records.iter().map(|r| r["step"].as_i64().unwrap()),
-            )),
-        ),
-        ("grad_norm", float("grad_norm")),
-        ("clip_grad_norm", float("clip_grad_norm")),
-        (
-            "step_skipped",
-            Arc::new(BooleanArray::from(
-                records
-                    .iter()
-                    .map(|r| r.get("step_skipped").and_then(Value::as_bool))
-                    .collect::<Vec<_>>(),
-            )),
-        ),
-        ("grad_norms", float_map(records, "grad_norms")),
-        ("update_rms", float_map(records, "update_rms")),
-        ("scalars", float_map(records, "scalars")),
-        ("weight_norms", float_map(records, "weight_norms")),
-        ("lr", Arc::new(lr.finish())),
-        (
-            "layers_json",
-            Arc::new(StringArray::from(
-                records
-                    .iter()
-                    .map(|r| r.get("layers").map(Value::to_string))
-                    .collect::<Vec<_>>(),
-            )),
-        ),
-        (
-            "probe_json",
-            Arc::new(StringArray::from(
-                records
-                    .iter()
-                    .map(|r| r.get("probe").map(Value::to_string))
-                    .collect::<Vec<_>>(),
-            )),
-        ),
-        ("moe_counts", Arc::new(counts.finish())),
-        ("moe_top_k", Arc::new(top_k.finish())),
-        ("extra_json", Arc::new(StringArray::from(extra))),
-    ];
-    let fields: Vec<Field> = columns
-        .iter()
-        .map(|(name, array)| Field::new(*name, array.data_type().clone(), *name != "run_id"))
-        .collect();
-    RecordBatch::try_new(
-        Arc::new(Schema::new(fields)),
-        columns.into_iter().map(|(_, array)| array).collect(),
-    )
-    .unwrap()
-}
-
 /// The rank's report on `records`, as the server writes it.
 fn judged(records: &[Value]) -> Value {
     let detectors = judge(0, &[stored(records)], &Arc::new(Thresholds::default())).unwrap();
     report("ad8", 0, &detectors, 0)
-}
-
-/// The same report as `tensorquill-server detect --run` writes it, in the run's `reports`.
-fn through_run(records: &[Value]) -> Value {
-    let run = detect_run(&[stored(records)], &Arc::new(Thresholds::default())).unwrap();
-    run["reports"][0].clone()
 }
 
 /// Where `got` differs from `expected`: numbers to one part in 1e12, everything else exactly, an
@@ -483,7 +302,7 @@ fn parts_4_and_5_every_learning_rate_and_parameters_not_judged_case_holds() {
     hold(&["evidence"], 4, &[], judged);
 }
 
-/// The three `capture_stopped_*` cases are the live status, in `watchdog/lane_ad8_tests.rs`.
+/// The three `capture_stopped_*` cases are the live status, in `watchdog/capture_stopped_tests.rs`.
 const LIVE: [&str; 3] = [
     "capture_stopped_at_step_0",
     "capture_stopped_before_any_step",
@@ -576,4 +395,99 @@ fn the_attention_kinds_score_against_their_few_probes_and_uniform_has_no_score()
         uniform.get("score").is_none() && uniform.get("score_note").is_none(),
         "{uniform}"
     );
+}
+
+// --- part 1, the score's arithmetic -------------------------------------------------------------
+
+mod score {
+    //! Lane AD8 (Nov 21, 2026): the eight cases of the score's arithmetic, `DETECTOR_RULES_CONTRACT.md`
+    //! part 1, `"part": "score"` in `sdk/tests/fixtures/rules/cases.json`, held to [`Score::of`]. A
+    //! case's `display` is what a reader shows, and the server writes no words: it is not checked here.
+    //! The cases over records, where the score sits beside each ratio, are in the module above.
+
+    use serde_json::{json, Value};
+
+    use crate::detect::Score;
+
+    fn cases() -> Vec<(String, Value)> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures/rules/cases.json");
+        let document: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("the page's cases")).unwrap();
+        document["cases"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["part"] == "score")
+            .map(|(name, body)| (name.clone(), body.clone()))
+            .collect()
+    }
+
+    /// The score as a report writes it beside a ratio: `score`, and `score_note` when it is null.
+    fn written(score: Score) -> Value {
+        let mut hit = json!({});
+        score.put(&mut hit);
+        hit
+    }
+
+    #[test]
+    fn every_case_of_the_scores_arithmetic_holds() {
+        let all = cases();
+        assert_eq!(all.len(), 8, "part 1 has eight cases of its arithmetic");
+        let mut wrong = Vec::new();
+        for (name, body) in &all {
+            // A window entry that is not a number (`"nan"`, null) is not a finite value: NaN here.
+            let window: Vec<f64> = body["window"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_f64().unwrap_or(f64::NAN))
+                .collect();
+            let got = written(Score::of(body["value"].as_f64().unwrap(), window, &mut Vec::new()));
+            let mut expected = body["expected"].clone();
+            expected.as_object_mut().unwrap().remove("display");
+            let same = match (got["score"].as_f64(), expected["score"].as_f64()) {
+                (Some(a), Some(b)) => {
+                    (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0) && got.as_object().unwrap().len() == 1
+                }
+                _ => got == expected,
+            };
+            if !same {
+                wrong.push(format!("{name}: {got} expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The number is the reference's to the last bit where it is a number: the same order of
+    /// arithmetic (`_median`, the MAD as the median of the distances, `1.4826 * MAD`).
+    #[test]
+    fn a_score_is_the_references_to_the_last_bit() {
+        for (name, body) in cases() {
+            let Some(expected) = body["expected"]["score"].as_f64() else {
+                continue;
+            };
+            let window: Vec<f64> = body["window"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_f64)
+                .collect();
+            let Score::Number(got) = Score::of(body["value"].as_f64().unwrap(), window, &mut Vec::new()) else {
+                panic!("{name}: no number");
+            };
+            assert_eq!(got.to_bits(), expected.to_bits(), "{name}: {got} expected {expected}");
+        }
+    }
+
+    /// The window's order does not change the score: the median selects, it does not depend on order.
+    #[test]
+    fn the_order_of_the_earlier_values_does_not_matter() {
+        let window: Vec<f64> = (0..50).map(|i| 10.0 + 0.1 * ((i * 3) % 7) as f64).collect();
+        let mut reversed = window.clone();
+        reversed.reverse();
+        let mut scratch = Vec::new();
+        assert_eq!(
+            Score::of(25.0, window, &mut scratch),
+            Score::of(25.0, reversed, &mut scratch)
+        );
+    }
 }

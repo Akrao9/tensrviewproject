@@ -4598,13 +4598,16 @@ mod injected {
 }
 
 #[cfg(test)]
-mod lane_ar4_tests;
+mod stream_panic_tests;
 
 #[cfg(test)]
-mod lane_an_t_tests;
+mod poisoned_lock_tests;
 
 #[cfg(test)]
-mod lane_fr4_tests;
+mod held_tests;
+
+#[cfg(test)]
+mod test_support;
 
 /// Returns whether a cached watchdog status older than `elapsed` should be rewritten.
 ///
