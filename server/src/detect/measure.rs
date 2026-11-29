@@ -19,7 +19,13 @@
 //!   as the series grows: one step and one value per row with a total gradient norm, and per
 //!   attention module one per probe that read its largest logit. Every path keeps them, the live
 //!   server's detectors too (the author's decision of Nov 21, 2026), so the live report's blocks
-//!   are `detect`'s on the same rows, with the same absence rules.
+//!   are `detect`'s on the same rows, with the same absence rules. Beside them each series keeps the
+//!   values of its two thirds once more, split at their middles ([`Middle`]), from its second report
+//!   on, so that a report finds the medians from the points added since the last one (lane DC, Nov
+//!   29, 2026). Measured with a counting allocator on rows of a step, a loss and a total gradient
+//!   norm, each norm distinct: a rank held 16.8 MB at 1,000,000 steps before (16 bytes a point, its
+//!   step and its value) and 31.9 MB after, so the middles add about 15 bytes a point; both grow with
+//!   the points held, and nothing bounds them but the run's length.
 //! - `update_trends` keeps each parameter's last [`WINDOW`] finite update sizes and its lowest
 //!   ratio so far, and `weight_jumps` the previous weight check's norms and each tensor's largest
 //!   change so far. Both are bounded by the number of parameters.
@@ -50,21 +56,68 @@ const KEEP_TREND_SERIES: bool = true;
 /// step numbers, which are the series' actual steps. None under [`TREND_MIN`] points, or when the
 /// two thirds' step medians do not increase. `growth` and `per_100_steps` are null when the first
 /// third's median is not above zero.
-fn trend(steps: &[i64], values: &[f64], scratch: &mut Vec<f64>) -> Option<serde_json::Map<String, Value>> {
+///
+/// This is the whole-series form, each median found again over its whole third. [`Series::trend`]
+/// takes it for a series' first trend, and from its second finds the same four medians from what it
+/// kept since its last report; this form is the oracle its tests compare that with, bit for bit.
+pub(super) fn trend(steps: &[i64], values: &[f64], scratch: &mut Vec<f64>) -> Option<serde_json::Map<String, Value>> {
     let n = values.len();
     if n < TREND_MIN {
         return None;
     }
-    let k = (n / 3).max(1);
-    let mut middle = |of: &mut dyn Iterator<Item = f64>| {
-        scratch.clear();
-        scratch.extend(of);
-        median(scratch)
-    };
-    let left_step = middle(&mut steps[..k].iter().map(|step| *step as f64));
-    let left = middle(&mut values[..k].iter().copied());
-    let right_step = middle(&mut steps[n - k..].iter().map(|step| *step as f64));
-    let right = middle(&mut values[n - k..].iter().copied());
+    let k = third(n);
+    let (left_step, right_step) = step_middles(steps, k, scratch);
+    let left = whole_median(&mut values[..k].iter().copied(), scratch);
+    let right = whole_median(&mut values[n - k..].iter().copied(), scratch);
+    line(steps, n, [left_step, left, right_step, right])
+}
+
+/// The length of a third of a series of `n` points, as `trend` in `make_cases.py` takes it: at least
+/// one point. A series of no point has no third.
+fn third(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        (n / 3).max(1)
+    }
+}
+
+/// [`median`] of the values `of` gives, copied into `scratch`.
+fn whole_median(of: &mut dyn Iterator<Item = f64>, scratch: &mut Vec<f64>) -> f64 {
+    scratch.clear();
+    scratch.extend(of);
+    median(scratch)
+}
+
+/// The medians of the steps of the first and the last `k` points, each as [`median`] finds it
+/// over the steps as `f64`.
+fn step_middles(steps: &[i64], k: usize, scratch: &mut Vec<f64>) -> (f64, f64) {
+    let n = steps.len();
+    (
+        whole_median(&mut steps[..k].iter().map(|step| *step as f64), scratch),
+        whole_median(&mut steps[n - k..].iter().map(|step| *step as f64), scratch),
+    )
+}
+
+/// [`median`] of `steps` as `f64`, read off steps that never go down: the middle one, or the
+/// mean of the middle two in [`median`]'s order, the lower first. A cast from `i64` to `f64`
+/// never reverses two steps' order, so the middle of the sorted casts is the cast of the middle.
+fn sorted_step_median(steps: &[i64]) -> f64 {
+    let mid = steps.len() / 2;
+    if steps.len() % 2 == 1 {
+        steps[mid] as f64
+    } else {
+        (steps[mid - 1] as f64 + steps[mid] as f64) / 2.0
+    }
+}
+
+/// The trend's block from its four medians `[left_step, left, right_step, right]`, or None when
+/// the two thirds' step medians do not increase.
+fn line(
+    steps: &[i64],
+    n: usize,
+    [left_step, left, right_step, right]: [f64; 4],
+) -> Option<serde_json::Map<String, Value>> {
     if right_step - left_step <= 0.0 {
         return None;
     }
@@ -85,6 +138,183 @@ fn trend(steps: &[i64], values: &[f64], scratch: &mut Vec<f64>) -> Option<serde_
     }
 }
 
+/// A value's place in `f64::total_cmp`'s order, as an integer: two values compare as their keys do,
+/// and two values with one key have the same bits. The same transformation `total_cmp` makes, and
+/// it is its own inverse ([`value_of`]).
+fn key(value: f64) -> i64 {
+    let bits = value.to_bits() as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+/// The value whose [`key`] is `key`.
+fn value_of(key: i64) -> f64 {
+    f64::from_bits((key ^ (((key >> 63) as u64) >> 1) as i64) as u64)
+}
+
+/// A multiset of values split at its middle, in `f64::total_cmp`'s order, so that its [`median`]
+/// is read without a pass over it: `lower` holds the smallest `len / 2` values and `upper` the
+/// rest, each value by its [`key`] with a count. Adding or taking out one value costs a few steps
+/// of two B-trees, whatever the length; each value held takes one entry (or one more count).
+#[derive(Default)]
+pub(super) struct Middle {
+    lower: BTreeMap<i64, u32>,
+    upper: BTreeMap<i64, u32>,
+    lower_len: usize,
+    upper_len: usize,
+}
+
+impl Middle {
+    /// A middle holding `values`, built from them sorted: for a series taken up from nothing or
+    /// after a gap as long as a third, which would otherwise be put in one value at a time.
+    pub(super) fn of(values: &[f64]) -> Self {
+        let mut keys: Vec<i64> = values.iter().copied().map(key).collect();
+        keys.sort_unstable();
+        let counted = |keys: &[i64]| -> BTreeMap<i64, u32> {
+            let mut counts: Vec<(i64, u32)> = Vec::new();
+            for key in keys {
+                match counts.last_mut() {
+                    Some((last, count)) if last == key => *count += 1,
+                    _ => counts.push((*key, 1)),
+                }
+            }
+            counts.into_iter().collect()
+        };
+        let lower_len = keys.len() / 2;
+        Self {
+            lower: counted(&keys[..lower_len]),
+            upper: counted(&keys[lower_len..]),
+            lower_len,
+            upper_len: keys.len() - lower_len,
+        }
+    }
+
+    fn add(half: &mut BTreeMap<i64, u32>, key: i64) {
+        *half.entry(key).or_insert(0) += 1;
+    }
+
+    fn take(half: &mut BTreeMap<i64, u32>, key: i64) {
+        match half.get_mut(&key) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                half.remove(&key);
+            }
+            None => unreachable!("a value taken out of a middle is in it"),
+        }
+    }
+
+    /// Whether a value of `key` belongs in (or is held in) `lower`: every value there is at or
+    /// below its largest, every value in `upper` at or above it.
+    fn in_lower(&self, key: i64) -> bool {
+        self.lower.last_key_value().is_some_and(|(largest, _)| key <= *largest)
+    }
+
+    /// Adds `value`; `visited` counts it and each value moved between the halves.
+    pub(super) fn insert(&mut self, value: f64, visited: &mut u64) {
+        let key = key(value);
+        if self.in_lower(key) {
+            Self::add(&mut self.lower, key);
+            self.lower_len += 1;
+        } else {
+            Self::add(&mut self.upper, key);
+            self.upper_len += 1;
+        }
+        *visited += 1;
+        self.balance(visited);
+    }
+
+    /// Takes out one value with `value`'s bits, which the middle holds; `visited` counts it and
+    /// each value moved between the halves.
+    pub(super) fn remove(&mut self, value: f64, visited: &mut u64) {
+        let key = key(value);
+        if self.in_lower(key) {
+            Self::take(&mut self.lower, key);
+            self.lower_len -= 1;
+        } else {
+            Self::take(&mut self.upper, key);
+            self.upper_len -= 1;
+        }
+        *visited += 1;
+        self.balance(visited);
+    }
+
+    /// Moves values between the halves until `lower` holds `len / 2` of them.
+    fn balance(&mut self, visited: &mut u64) {
+        let target = (self.lower_len + self.upper_len) / 2;
+        while self.lower_len > target {
+            let (&largest, _) = self.lower.last_key_value().expect("lower holds a value");
+            Self::take(&mut self.lower, largest);
+            Self::add(&mut self.upper, largest);
+            self.lower_len -= 1;
+            self.upper_len += 1;
+            *visited += 1;
+        }
+        while self.lower_len < target {
+            let (&smallest, _) = self.upper.first_key_value().expect("upper holds a value");
+            Self::take(&mut self.upper, smallest);
+            Self::add(&mut self.lower, smallest);
+            self.upper_len -= 1;
+            self.lower_len += 1;
+            *visited += 1;
+        }
+    }
+
+    /// [`median`] of the values held, which are at least one: the smallest of `upper` when the
+    /// length is odd, and otherwise the mean of the largest of `lower` and the smallest of `upper`,
+    /// in that order, as [`median`] adds them.
+    pub(super) fn median(&self) -> f64 {
+        let (&high, _) = self
+            .upper
+            .first_key_value()
+            .expect("a middle of no value has no median");
+        if (self.lower_len + self.upper_len) % 2 == 1 {
+            return value_of(high);
+        }
+        let (&low, _) = self.lower.last_key_value().expect("an even length is at least two");
+        (value_of(low) + value_of(high)) / 2.0
+    }
+}
+
+/// What [`Series::trend`] keeps to find the two thirds' value medians without a pass over them:
+/// the values of the first third and of the last, of the series as it was at its first `taken`
+/// points. The first third only gains points as the series grows (its length, [`third`], never
+/// goes down), and both ends of the last third only move on.
+#[derive(Default)]
+struct Thirds {
+    taken: usize,
+    first: Middle,
+    last: Middle,
+}
+
+impl Thirds {
+    /// Brings the two thirds to the series' first `values.len()` points; returns the values
+    /// visited. From nothing, or past a gap of a third or more, both are built again from their
+    /// values sorted, which costs less than putting each value in (on an Apple M1 Pro, 1,000,000
+    /// points taken up one at a time took 340 ms).
+    fn take_up(&mut self, values: &[f64]) -> u64 {
+        let (was, now) = (self.taken, values.len());
+        let (k_was, k_now) = (third(was), third(now));
+        if was == 0 || now - was >= k_now {
+            self.first = Middle::of(&values[..k_now]);
+            self.last = Middle::of(&values[now - k_now..]);
+            self.taken = now;
+            return 2 * k_now as u64;
+        }
+        let mut visited = 0;
+        for value in &values[k_was..k_now] {
+            self.first.insert(*value, &mut visited);
+        }
+        // The new points join the last third before the oldest leave it, so no half runs dry.
+        for value in &values[was..now] {
+            self.last.insert(*value, &mut visited);
+        }
+        for value in &values[was - k_was..now - k_now] {
+            self.last.remove(*value, &mut visited);
+        }
+        self.taken = now;
+        visited
+    }
+}
+
 /// Python's order of two keys that are never NaN: equal values (0.0 and -0.0 among them) are
 /// equal, and the name then decides.
 fn by(a: f64, b: f64) -> Ordering {
@@ -99,29 +329,51 @@ type Found = (usize, Option<serde_json::Map<String, Value>>);
 /// The trend is memoized (wave AF, after lane D's server changes): a series only grows at its end
 /// between [`clear`](Self::clear)s, so its length says which points the trend was found from, and a
 /// report finds the trend again only for a series that received a point since. A series that did
-/// receive one needs the whole calculation again: the median of its first third moves as it grows.
+/// receive one has new medians, since the median of its first third moves as it grows. Since lane DC
+/// (Nov 29, 2026) they are found from [`Thirds`], which takes up only the points added since the
+/// last report, from the series' second trend on (its first is found from the whole series); a pass
+/// over the whole thirds at every report made each report's work grow with the rank's history.
 #[derive(Default)]
-struct Series {
+pub(super) struct Series {
     steps: Vec<i64>,
     values: Vec<f64>,
+    /// Whether a step was pushed below the one before it. The steps' medians are then found from a
+    /// pass over each third, as before lane DC, at a cost that grows with the series. No path seen
+    /// gives that: the server stores a row only when its step is above the attempt's last
+    /// (`keep_new_rows` in `ingest.rs`), a rebuild reads the rows that count attempt by attempt with
+    /// each earlier attempt cut at a later one's first step, and `judge` puts each attempt's rows in
+    /// step order ([`RankDetectors::observe`](super::RankDetectors::observe)).
+    unordered: bool,
     found: RefCell<Option<Found>>,
+    /// None until the series' first trend is found, which is found from the whole series: a series
+    /// judged once (`tensorquill-server detect`, a rebuild's report) then builds no middles.
+    thirds: RefCell<Option<Thirds>>,
 }
 
 impl Series {
-    fn push(&mut self, step: i64, value: f64) {
+    pub(super) fn push(&mut self, step: i64, value: f64) {
+        self.unordered |= self.steps.last().is_some_and(|last| step < *last);
         self.steps.push(step);
         self.values.push(value);
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.steps.clear();
         self.values.clear();
+        self.unordered = false;
         self.found.replace(None);
+        self.thirds.replace(None);
     }
 
-    /// [`trend`] of the series, found again only when it has points it did not have when it was
-    /// last found; `computed` counts the times it is.
-    fn trend(&self, scratch: &mut Vec<f64>, computed: &Cell<u64>) -> Option<serde_json::Map<String, Value>> {
+    /// The trend of the series, as [`trend`] finds it from the whole series, found again only when
+    /// the series has points it did not have when it was last found; `computed` counts the times it
+    /// is, and `visited` the values the two thirds' middles took in, gave up or moved.
+    pub(super) fn trend(
+        &self,
+        scratch: &mut Vec<f64>,
+        computed: &Cell<u64>,
+        visited: &Cell<u64>,
+    ) -> Option<serde_json::Map<String, Value>> {
         let n = self.values.len();
         if let Some((at, found)) = self.found.borrow().as_ref() {
             if *at == n {
@@ -129,10 +381,58 @@ impl Series {
             }
         }
         computed.set(computed.get() + 1);
-        let found = trend(&self.steps, &self.values, scratch);
+        let found = self.find(scratch, visited);
         self.found.replace(Some((n, found.clone())));
         found
     }
+
+    fn find(&self, scratch: &mut Vec<f64>, visited: &Cell<u64>) -> Option<serde_json::Map<String, Value>> {
+        let n = self.values.len();
+        if n < TREND_MIN {
+            return None;
+        }
+        #[cfg(test)]
+        if WHOLE_SERIES.with(Cell::get) {
+            return trend(&self.steps, &self.values, scratch);
+        }
+        let mut thirds = self.thirds.borrow_mut();
+        if thirds.is_none() {
+            // The first trend: one pass over the thirds costs less than building their middles,
+            // and a series judged once is never asked again.
+            *thirds = Some(Thirds::default());
+            visited.set(visited.get() + 4 * third(n) as u64);
+            return trend(&self.steps, &self.values, scratch);
+        }
+        drop(thirds);
+        line(&self.steps, n, self.middles(scratch, visited))
+    }
+
+    /// The four medians of the trend, `[left_step, left, right_step, right]`, of a series of at
+    /// least one point: of the steps and of the values of the first third and of the last.
+    pub(super) fn middles(&self, scratch: &mut Vec<f64>, visited: &Cell<u64>) -> [f64; 4] {
+        let n = self.values.len();
+        let k = third(n);
+        let (left_step, right_step) = if self.unordered {
+            visited.set(visited.get() + 2 * k as u64);
+            step_middles(&self.steps, k, scratch)
+        } else {
+            (
+                sorted_step_median(&self.steps[..k]),
+                sorted_step_median(&self.steps[n - k..]),
+            )
+        };
+        let mut thirds = self.thirds.borrow_mut();
+        let thirds = thirds.get_or_insert_with(Thirds::default);
+        visited.set(visited.get() + thirds.take_up(&self.values));
+        [left_step, thirds.first.median(), right_step, thirds.last.median()]
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by lane DC's tests on their own thread: every trend is then found by the whole-series
+    /// form ([`trend`]), so that a report can be set beside the one the incremental form gives.
+    pub(super) static WHOLE_SERIES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A parameter's update sizes: its last [`WINDOW`] finite values, and its lowest ratio so far as
@@ -174,6 +474,9 @@ pub(super) struct Measurements {
     /// How many times a report found a series' trend (each call of [`trend`] at report time), for
     /// the test that a report finds no trend again for a series with no new point.
     computed: Cell<u64>,
+    /// How many points of the two trends' series the reports have visited, for lane DC's test that a
+    /// report's work does not grow with the rank's history.
+    visited: Cell<u64>,
 }
 
 impl Measurements {
@@ -314,7 +617,7 @@ impl Measurements {
 
     /// The block `gradient_trend`, or None under [`TREND_MIN`] points.
     fn gradient_trend(&self, scratch: &mut Vec<f64>) -> Option<Value> {
-        let mut found = self.gradient.trend(scratch, &self.computed)?;
+        let mut found = self.gradient.trend(scratch, &self.computed, &self.visited)?;
         let series = if self.clips { "clip_grad_norm" } else { "grad_norm" };
         found.insert("series".into(), json!(series));
         Some(Value::Object(found))
@@ -327,7 +630,7 @@ impl Measurements {
             .attention
             .iter()
             .filter_map(|(module, series)| {
-                let mut found = series.trend(scratch, &self.computed)?;
+                let mut found = series.trend(scratch, &self.computed, &self.visited)?;
                 let growth = found["growth"].as_f64();
                 found.insert("module".into(), json!(module));
                 Some((growth, module.as_str(), found))
@@ -392,6 +695,13 @@ impl Measurements {
     /// How many times a report found a series' trend, since these measurements were made.
     pub(super) fn trend_computations(&self) -> u64 {
         self.computed.get()
+    }
+
+    /// How many points of the two trends' series the reports have visited, since these measurements
+    /// were made.
+    #[cfg(test)]
+    pub(super) fn trend_visits(&self) -> u64 {
+        self.visited.get()
     }
 
     /// The blocks the rows hold, by their report keys, in the page's order.
