@@ -6,9 +6,18 @@
 //!   rank (and a pid) after it, which [`records_name`] finds by trying each `.rank` from the right.
 //! - `<stem>.end.json`, `<stem>.stop.json`, `<stem>.beat.json` beside each, `<stem>` being the records file's
 //!   name without `.jsonl`; `<run_id>.run.json`, the run's manifest.
+//! - The gzip form (lane GZ, `folder::gz`): the same names with `.gz` after `.jsonl`, and the same stem, so the
+//!   files beside it keep their names (`sink.records_stem`).
 
 /// A records file's suffix (`sink.RECORDS_SUFFIX`).
 pub const RECORDS_SUFFIX: &str = ".jsonl";
+/// The gzip form's suffix (`sink.GZIP_SUFFIX`).
+pub const GZIP_SUFFIX: &str = super::gz::GZIP_SUFFIX;
+
+/// The name without its records suffix, the gzip form's first (`sink.records_stem`).
+fn without_suffix(name: &str) -> Option<&str> {
+    name.strip_suffix(GZIP_SUFFIX).or_else(|| name.strip_suffix(RECORDS_SUFFIX))
+}
 /// The end marker beside a records file (`sink.END_SUFFIX`).
 pub const END_SUFFIX: &str = ".end.json";
 /// The stop notice beside a records file (section 5.1).
@@ -33,9 +42,14 @@ pub struct RecordsName {
 }
 
 impl RecordsName {
-    /// The name without `.jsonl`, which the files beside it start with (`sink._stem`).
+    /// The name without `.jsonl` (or `.jsonl.gz`), which the files beside it start with (`sink._stem`).
     pub fn stem(&self) -> String {
-        self.file.strip_suffix(RECORDS_SUFFIX).unwrap_or(&self.file).to_string()
+        without_suffix(&self.file).unwrap_or(&self.file).to_string()
+    }
+
+    /// Whether the file is in the gzip form (`folder::gz`).
+    pub fn is_gzip(&self) -> bool {
+        super::gz::is_gzip(&self.file)
     }
 }
 
@@ -51,7 +65,7 @@ fn digits(text: &str) -> Option<u128> {
 /// `(run_id, rank, pid)` of a records file's name, as `sink.records_file_parts` reads it; none for any other
 /// name (`names_records_and_second_writer`). Python's `.+` takes any character but a newline.
 pub fn records_name(name: &str) -> Option<RecordsName> {
-    let stem = name.strip_suffix(RECORDS_SUFFIX)?;
+    let stem = without_suffix(name)?;
     if stem.contains('\n') {
         return None;
     }

@@ -51,6 +51,9 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 # which would add crates the lock does not hold. Already compiled into the binary through tonic.
 # Nothing uses it until that lane lands.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+# The gzip form of a records file (lane GZ): members inflated by flate2's raw Decompress on its default
+# pure-Rust backend (miniz_oxide); the header, the trailer and the members' ends are read in folder/gz.rs.
+flate2 = "1.1.10"
 # Reads a filesystem's type (`statfs`), to keep the catalog off a network filesystem (lane AN-1).
 # Already in the lock. Nothing uses it until that lane lands.
 libc = "0.2"

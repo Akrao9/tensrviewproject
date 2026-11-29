@@ -81,6 +81,16 @@
 //! then, but for what it waits for itself (a batch not acknowledged, a look beside the file, a refusal being halved,
 //! a wait on ingest, a failure to retry). While it waits on ingest it passes once a poll, so the end, the beat and
 //! the liveness are still handed on, and puts nothing before the wait is over. The comparison of the bytes before the offset is so made only for a rank whose files change.
+//!
+//! **The gzip form** (`<run_id>.rank<N>.jsonl.gz`, lane GZ, `super::gz`). The offset counts the file's own
+//! (compressed) bytes and is always a member's start: a pass reads whole members from it (until `batch_lines` lines
+//! or `batch_bytes` bytes of text, at least one member; one while ingest is waited on), hands their lines to the
+//! converter unchanged, and moves the offset to the end of the last member once the put is taken. The fingerprint is
+//! fed the members' own bytes. A member not complete yet is no new line, as a last line with no newline is; a cut
+//! member passed over is one line skipped and counted (`gz::CUT_LINE`). A line of a member longer than
+//! `max_line_bytes` is left out and counted. A typed refusal of a batch of members' lines is not halved: its lines are
+//! put one at a time, each refused alone left out and counted, and the offset moves to the members' end on an empty
+//! batch stored at once. The first line's attempt is read from the first complete member.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -94,6 +104,7 @@ use serde_json::{json, Value};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use super::beside::{look, FolderEnd, Look, Small};
+use super::gz;
 use super::names::{RecordsName, MANIFEST_SUFFIX};
 use super::offset::{self, read_full, Fingerprint, Identity, Offsets, Resume, Saved, OFFSET_VERSION};
 use super::sink::{FolderSink, RankKey, RankRows, SinkError};
@@ -287,6 +298,8 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     wait: Option<SinkWait>,
     /// What the records file's first line names, and the file it was read from (see `Self::names_first_attempt`).
     first_line: Option<FirstLine>,
+    /// The records file is in the gzip form (`super::gz`).
+    gzip: bool,
     /// How many times the first line was read for that (for a test).
     first_line_reads: u64,
     ended: Option<u64>,
@@ -510,6 +523,7 @@ const FIRST_LINE_HEAD: u64 = 4096;
 /// None when the file cannot be opened.
 fn first_line_attempt(path: &std::path::Path, stamp: StampFn, cached: Option<FirstLine>) -> Option<(FirstLine, bool)> {
     const LOOK: u64 = 1024 * 1024;
+    let gzip = path.file_name().and_then(|name| name.to_str()).is_some_and(gz::is_gzip);
     let (mut file, sig) = open_records(path, stamp).ok()?;
     let head = read_range(&mut file, 0, sig.len.min(FIRST_LINE_HEAD)).ok()?;
     if let Some(cached) = cached {
@@ -524,6 +538,19 @@ fn first_line_attempt(path: &std::path::Path, stamp: StampFn, cached: Option<Fir
         attempt,
         complete,
     };
+    if gzip {
+        // The first line of the first complete member (or the cut line before it, which names no attempt).
+        let read = gz::read_members(&mut file, 0, sig.len, None, Some(1), false, gz::MEMBER_MOST_BYTES).ok()?;
+        if read.members == 0 {
+            return Some((found(None, false), true));
+        }
+        let end = read.data.iter().position(|byte| *byte == b'\n');
+        let Some(end) = end.filter(|end| (*end as u64) < LOOK) else {
+            return Some((found(None, true), true));
+        };
+        let value: Value = serde_json::from_slice(&read.data[..end]).ok().unwrap_or(Value::Null);
+        return Some((found(value.get("attempt").and_then(Value::as_i64), true), true));
+    }
     let end = match find_newline(&mut file, 0, sig.len.min(LOOK)).ok()? {
         Some(end) => end,
         // A first line with no newline within the look: no attempt read from it.
@@ -617,6 +644,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         folder_not_checked: Option<String>,
     ) -> Self {
         let (sender, stop) = watch::channel(false);
+        let gzip = name.is_gzip();
         Self {
             key,
             path: folder.join(&name.file),
@@ -648,6 +676,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             suspect: None,
             wait: None,
             first_line: None,
+            gzip,
             first_line_reads: 0,
             ended: None,
             caught_up_once: false,
@@ -1422,6 +1451,9 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     /// Reads from the offset through the pass's handle, converts what it read, and sends it.
     async fn read_and_send(&mut self, file: std::fs::File, sig: FileSig) -> Result<Step, String> {
+        if self.gzip {
+            return self.read_and_send_members(file, sig).await;
+        }
         let mut file = file;
         if let Some((start, end)) = self.suspect.filter(|(start, _)| *start == self.read_to) {
             return self.halve(file, start, end).await;
@@ -1478,6 +1510,152 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             Ok(_) => Ok(Step::Read(consumed)),
             Err(error) => self.after_refusal(error, start, &sent).await,
         }
+    }
+
+    /// The gzip form's pass (see the module): whole members from the offset read through the pass's handle, their
+    /// lines converted and sent, and the offset moved to the members' end once the put is taken.
+    async fn read_and_send_members(&mut self, file: std::fs::File, sig: FileSig) -> Result<Step, String> {
+        let mut file = file;
+        let (offset, size) = (self.read_to, sig.len);
+        let lines = if self.wait.is_some() {
+            1
+        } else {
+            self.config.batch_lines
+        };
+        let (batch_bytes, max_line) = (self.config.batch_bytes, self.config.max_line_bytes);
+        let mut fingerprint = self.fingerprint.clone();
+        let (read, fingerprint) = self
+            .blocking(move || -> std::io::Result<(gz::MembersRead, Fingerprint)> {
+                let read = gz::read_members(
+                    &mut file,
+                    offset,
+                    size,
+                    Some(batch_bytes),
+                    Some(lines),
+                    false,
+                    gz::MEMBER_MOST_BYTES,
+                )?;
+                if read.end > offset {
+                    feed_range(&mut file, offset, read.end, &mut fingerprint)?;
+                }
+                Ok((read, fingerprint))
+            })
+            .await?
+            .map_err(|error| format!("{}: {error}", self.name.file))?;
+        if read.end <= offset {
+            // A member not complete yet: no new line, until the file changes.
+            self.no_newline_until = size;
+            return Ok(Step::CaughtUp);
+        }
+        let end = read.end;
+        let (data, long) = gz::without_long_lines(read.data, max_line);
+        if long > 0 {
+            self.say(
+                "oversize",
+                format!("a line of more than {max_line} bytes in the members at byte {offset} is left out"),
+            );
+        }
+        if data.is_empty() {
+            self.left_out += long;
+            return self.pass_over(end, fingerprint, "gzip members that hold no line").await;
+        }
+        let count = data.iter().filter(|byte| **byte == b'\n').count();
+        let (chunk, data) = self.convert(data, count.max(1)).await?;
+        let start = self.read_to;
+        let (batch, others) = rows_of_rank(chunk.converted.batch, self.key.rank);
+        if others > 0 {
+            self.say(
+                "other-rank",
+                format!("a line naming another rank than {} is left out", self.key.rank),
+            );
+        }
+        let steps = if others > 0 {
+            training_steps(&batch)
+        } else {
+            chunk.converted.training_steps
+        };
+        let budget = self.budget(data.len()).await?;
+        let metadata = self.metadata(start, end, &steps);
+        match self.put(batch, metadata).await {
+            Ok(()) => {}
+            Err(SinkError::Refused(why)) => {
+                return self
+                    .members_line_by_line(start, end, data, fingerprint, long, &why)
+                    .await
+            }
+            Err(_) => return Ok(Step::IngestWaits),
+        }
+        self.fingerprint = fingerprint;
+        self.read_to = end;
+        self.no_newline_until = end;
+        self.skipped += chunk.converted.lines_skipped;
+        self.left_out += chunk.converted.lines_left_out + others + long;
+        self.push_pending(self.position(end), Some(budget));
+        self.progress.rank(&self.key, &self.name.file, |rank| {
+            rank.bytes_read = end;
+            rank.problem = None;
+        });
+        Ok(Step::Read(end - start))
+    }
+
+    /// A typed refusal of the lines of members `[start, end)`: each line put alone (positions not moved), one refused
+    /// alone left out and counted, then the offset moved to the members' end on an empty batch stored at once. Any
+    /// other refusal on the way is ingest not taking rows: the rank waits, and the members are read again from the
+    /// offset stored (the step watermark drops what was taken).
+    async fn members_line_by_line(
+        &mut self,
+        start: u64,
+        end: u64,
+        data: Vec<u8>,
+        fingerprint: Fingerprint,
+        long: u64,
+        why: &str,
+    ) -> Result<Step, String> {
+        self.note(Some(format!(
+            "ingest refused the lines of the gzip members at bytes {start} to {end} for their rows ({why}); they \
+             are put one at a time"
+        )));
+        let (mut skipped, mut left_out) = (0u64, long);
+        for line in data.split_inclusive(|byte| *byte == b'\n') {
+            let (chunk, _) = self.convert(line.to_vec(), 1).await?;
+            let (batch, others) = rows_of_rank(chunk.converted.batch, self.key.rank);
+            skipped += chunk.converted.lines_skipped;
+            left_out += chunk.converted.lines_left_out + others;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let steps = training_steps(&batch);
+            let metadata = self.metadata(start, start, &steps);
+            match self.put(batch, metadata).await {
+                Ok(()) => {}
+                Err(SinkError::Refused(why)) => {
+                    left_out += 1;
+                    self.say(
+                        "refused-line",
+                        format!("a line of the gzip members at byte {start} whose rows ingest refuses ({why}) is left out"),
+                    );
+                }
+                Err(_) => return Ok(Step::IngestWaits),
+            }
+        }
+        let metadata = self.metadata(start, end, &[]);
+        let empty = RecordBatch::new_empty(crate::convert::schema());
+        match self.put(empty, metadata).await {
+            Ok(()) => {}
+            Err(_) => return Ok(Step::IngestWaits),
+        }
+        self.fingerprint = fingerprint;
+        self.read_to = end;
+        self.no_newline_until = end;
+        self.skipped += skipped;
+        self.left_out += left_out;
+        self.push_pending(self.position(end), None);
+        if self.flush_now().await.is_err() && self.wait.is_some() {
+            return Ok(Step::IngestWaits);
+        }
+        self.progress
+            .rank(&self.key, &self.name.file, |rank| rank.bytes_read = end);
+        Ok(Step::Read(end - start))
     }
 
     /// The stretch `[start, end)` holds a line whose rows ingest refuses (a typed refusal): its first half of
