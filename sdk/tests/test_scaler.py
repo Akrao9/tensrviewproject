@@ -1,8 +1,13 @@
-import pytest
+"""The loss scaler and `auto_step`.
+"""
+
+from __future__ import annotations
+
 import torch
 from torch import nn
 
 import tensorquill
+from tensorquill import capture
 
 
 def _run(scaler_steps, overflow_at, auto_step=True):
@@ -53,3 +58,33 @@ def test_loss_scale_trouble_detector():
     assert tensorquill.detect_loss_scale_trouble(collapsed)["reason"] == "scale"
     summary = tensorquill.incident_summary(tensorquill.build_evidence(base))
     assert "Loss scaling in trouble at step 19" in summary
+
+
+# ==== Lane V1 (wave V): SDK-26 ====================================================================
+# SDK-26: `init`'s docstring for `auto_step` agrees with `scaler`.
+
+
+# --- SDK-26: the auto_step docstring ------------------------------------------------------------------
+
+
+def _arg(doc: str, name: str) -> str:
+    # By each line's indent relative to the argument's own line, not by a fixed number of spaces:
+    # Python 3.13 strips a docstring's common indentation when it compiles it.
+    lines = doc.splitlines()
+
+    def indent(line: str) -> int:
+        return len(line) - len(line.lstrip())
+
+    start = next(i for i, line in enumerate(lines) if line.strip().startswith(f"{name}:"))
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip() and indent(lines[i]) <= indent(lines[start])),
+               len(lines))
+    return " ".join(line.strip() for line in lines[start:end])
+
+
+def test_init_docstring_auto_step_agrees_with_scaler():
+    doc = tensorquill.init.__doc__
+    auto_step = _arg(doc, "auto_step")
+    assert "scaler=" in auto_step and "scaler.update()" in auto_step
+    assert "Pass False and call `session.step()` yourself when using `torch.amp.GradScaler`" not in auto_step
+    step_doc = " ".join(capture.Session.step.__doc__.split())
+    assert "scaler=" in step_doc

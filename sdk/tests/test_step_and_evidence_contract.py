@@ -16,7 +16,6 @@ import pytest
 
 from tensorquill import evidence as ev
 
-ROOT = Path(__file__).parents[2]
 DOCUMENT = json.loads((Path(__file__).parent / "fixtures" / "behaviour" / "cases.json").read_text())
 CASES = DOCUMENT["cases"]
 PINS = [(name, body) for name, body in CASES.items() if body["status"] == "pin"]

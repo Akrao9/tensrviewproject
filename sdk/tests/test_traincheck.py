@@ -1,8 +1,6 @@
 import json
 import sys
 
-import pytest
-
 import tensorquill
 from tensorquill.invariants import read_traincheck, traincheck_incident
 
