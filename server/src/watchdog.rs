@@ -473,6 +473,12 @@ pub struct Progress {
     dropped_rows: BTreeMap<String, u64>,
     /// Batches refused because a key column was missing or of another type (RS10), by the column.
     refused_batches: BTreeMap<String, u64>,
+    /// The rank's last batch refused for its key column, as its column and the end offset it claimed: the same
+    /// batch sent again (a sender or a folder's reader that starts again from an offset before it) is not
+    /// counted again, also after a restart or a letting go, which read it back from the status's `restart`
+    /// carry (round 7 of lane FR-4; DETECTOR_RULES part 8, "a batch refused for good is counted once"). Until
+    /// then it was kept in the rank's buffer alone, and counted again at each restart.
+    last_refused: Option<(String, i64)>,
     /// Rows received with their keys readable and not stored because their step was not above the
     /// highest step kept for their attempt (L30, wave AE): replays and late steps alike, a row sent
     /// again counted again.
@@ -683,6 +689,7 @@ impl Progress {
             superseded_rows: 0,
             dropped_rows: BTreeMap::new(),
             refused_batches: BTreeMap::new(),
+            last_refused: None,
             rows_not_newer: 0,
             late_steps_confirmed: 0,
             scalars_not_newer: 0,
@@ -1123,6 +1130,9 @@ impl Progress {
         if let Some(clock) = &self.beat_file {
             carry["beat"] = json!([clock.last.0, clock.last.1]);
         }
+        if let Some((column, end)) = &self.last_refused {
+            carry["last_refused"] = json!([column, end]);
+        }
         carry
     }
 
@@ -1232,6 +1242,8 @@ impl Progress {
             dropped_rows: counts(&carry["dropped_rows"]),
             // Absent from a status written before Nov 20, 2026: none refused.
             refused_batches: counts(&carry["refused_batches"]),
+            // Absent from a status written before round 7 of lane FR-4: no refusal known.
+            last_refused: refusal(carry),
             // Absent from a status written before wave AE, or that counted none: none.
             rows_not_newer: carry["rows_not_newer"].as_u64().unwrap_or(0),
             late_steps_confirmed: carry["late_steps_confirmed"].as_u64().unwrap_or(0),
@@ -1671,11 +1683,20 @@ impl Watchdog {
     }
 
     /// A batch of the rank none of whose rows could be read was refused (RS10), for its key `column`.
-    pub fn refused(&self, key: &Key, column: &str, now: Instant) {
+    ///
+    /// `end_byte_offset` is the end the batch claimed: the rank's last refusal again (the same column and end)
+    /// is the same batch sent again, and is not counted (`Progress::last_refused`). Returns whether it was.
+    pub fn refused(&self, key: &Key, column: &str, end_byte_offset: i64, now: Instant) -> bool {
         self.with(key, now, |p| {
+            let this = (column.to_string(), end_byte_offset);
+            if p.last_refused.as_ref() == Some(&this) {
+                return false;
+            }
+            p.last_refused = Some(this);
             let held = p.refused_batches.entry(column.to_string()).or_default();
             *held = held.saturating_add(1);
-        });
+            true
+        })
     }
 
     /// A stream counted as the rank's turned out to belong to an attempt that does not own the rank
@@ -2126,6 +2147,8 @@ impl Watchdog {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LetGo {
     attempt: i64,
+    /// The rank's last batch refused for its key column (`Progress::last_refused`).
+    refused: Option<(String, i64)>,
     ended: Option<RankEnd>,
     beat: Option<(i64, i64)>,
     liveness_not_checked: Option<String>,
@@ -2138,20 +2161,31 @@ impl LetGo {
         self.attempt
     }
 
-    /// The beat file's `(attempt, beat)` is the last one seen; or, for a rank closed by its end marker
-    /// (`finished`) whose status holds no beat (the run settled before its first beat was looked at, or it
-    /// finished over a stream), the beat names the attempt that closed: a session's beat thread stops at its
-    /// `close()`, before the end marker is written, so a beat of it first seen now is nothing new (round 5 of
-    /// lane FR-4). Only for a close (round 6 of the lane's review): a rank whose stop notice or dropped stream
-    /// ended it, and a beat that names no attempt (an older sender's file, which cannot be told from a newer
-    /// session's), are news, as on the base. The SDK writes its stop notice at `close()` too, after the beat
-    /// file's close, but a stop is what a beat file carries while training goes on, and a beat taken as news
-    /// costs a comeback, where one taken as nothing new would hide a process still beating.
+    /// Whether a beat looked at after the run settled is nothing new about this rank, which never moves a settled
+    /// rank's state backwards (round 7 of lane FR-4, the coordinator's decision): a beat that names no attempt
+    /// is never news (it cannot say which session it is, and taking it as one brought a finished rank back as a
+    /// resume, `starting` with no last step and no end); one that names an attempt is nothing new when its
+    /// `(attempt, beat)` is the last one seen, or, for a rank that ended (closed by its end marker, ended by a
+    /// stop notice, or a stream dropped after declaring its end) whose status holds no beat (the run settled
+    /// before its first beat was looked at, or it finished over a stream), when it names the attempt that
+    /// ended: the SDK's beat thread stops at `close()`, before the end marker or the stop notice is written,
+    /// so a beat of that session first seen now is nothing new. A beat naming an attempt older than the
+    /// rank's is nothing new too, by the store's order (`Ingest::folder_beat`).
     pub fn beat_unchanged(&self, beat: &FolderBeat) -> bool {
+        let Some(attempt) = beat.attempt else {
+            return true;
+        };
         match self.beat {
-            Some(seen) => seen == (beat.attempt.unwrap_or(0), beat.beat),
-            None => matches!(self.ended, Some(RankEnd::Closed { .. })) && beat.attempt == Some(self.attempt),
+            Some(seen) => seen == (attempt, beat.beat),
+            None => self.ended.is_some() && attempt == self.attempt,
         }
+    }
+
+    /// The same batch refused for its key column as the rank's last refusal: sent again, nothing new.
+    pub fn refusal_unchanged(&self, column: &str, end_byte_offset: i64) -> bool {
+        self.refused
+            .as_ref()
+            .is_some_and(|(refused, end)| refused == column && *end == end_byte_offset)
     }
 
     /// The same end of the same attempt (`Some`), or no end where it had none (`None`).
@@ -2173,6 +2207,12 @@ impl LetGo {
 
 /// Each rank's [`LetGo`] in `status`, by rank; none when the status is not of a settled run (finished or
 /// abandoned): such a run is taken up again by a restarted server, and every look at it is news.
+/// The rank's last batch refused for its key column, from its `restart` carry (`Progress::last_refused`).
+fn refusal(carry: &Value) -> Option<(String, i64)> {
+    let pair = carry["last_refused"].as_array()?;
+    Some((pair.first()?.as_str()?.to_string(), pair.get(1)?.as_i64()?))
+}
+
 pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
     if !(status["summary"] == "finished" || status["abandoned"] == true) {
         return None;
@@ -2194,6 +2234,7 @@ pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
             .and_then(|pair| Some((pair.first()?.as_i64()?, pair.get(1)?.as_i64()?)));
         ranks.entry(rank).or_insert(LetGo {
             attempt: entry["attempt"].as_i64().unwrap_or(0),
+            refused: refusal(carry),
             ended: entry.get("ended").and_then(|end| RankEnd::read(end, true)),
             beat,
             liveness_not_checked: carry["liveness_not_checked"].as_str().map(liveness_reason),
@@ -2676,7 +2717,10 @@ pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bo
     }
     let mut checks: Vec<String> = Vec::new();
     for rank in &judged {
-        for check in &reports[rank].not_checked {
+        for check in reports
+            .get(rank)
+            .map_or(&[][..], |report| report.not_checked.as_slice())
+        {
             if !checks.contains(check) {
                 checks.push(check.clone());
             }
