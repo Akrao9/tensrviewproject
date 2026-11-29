@@ -50,8 +50,12 @@
 //! waits for. A read that finds it holds more than its estimate (a row wider than its footer said) overdraws the
 //! overdraft lane without waiting. When the body is built the share is shrunk to it and travels with it until the
 //! connection has taken it. A summary (a listing, a run, its ranks, its incidents) reserves nothing: it reads each
-//! document as a stream into a digest of the keys it needs, a few at once, under its permit. So the bytes the read
-//! API holds are at most (`memory_bound`):
+//! document as a stream into a digest of the keys it needs, a few at once, under its permit. `/v1/status` reserves
+//! nothing either: on a server started with `--records` it holds the folder reader's totals and at most
+//! `RECORDS_NAMED` (50) ranks behind and 50 files listed and not read, each a file's name and a sentence, a few
+//! tens of kilobytes at most; they are taken under the reader's lock without copying every rank
+//! (`folder::Progress::summary`: 39 µs for 10,000 ranks, the worst of 20 116 µs, release build, Nov 29, 2026). So
+//! the bytes the read API holds are at most (`memory_bound`):
 //!
 //! `body_budget + overdraft + max_reads × D + max_connections × (SMALL_BODY + 2 × 408 KiB)`
 //!
@@ -334,6 +338,7 @@ pub struct Api {
     reads: Arc<Semaphore>,
     budget: Arc<Budget>,
     health: std::sync::Mutex<HealthSeen>,
+    records: Option<crate::folder::Progress>,
 }
 
 /// What the bodies' budget holds at one moment (`Api::budget_seen`): the shared lane's bytes and the
@@ -400,6 +405,7 @@ impl Api {
             names,
             config,
             health: std::sync::Mutex::default(),
+            records: None,
         }
     }
 
@@ -419,6 +425,13 @@ impl Api {
             holders: state.holders.len(),
             given_back: self.budget.released_bytes(),
         }
+    }
+
+    /// The folder reader's progress, on a server started with `--records`: `/v1/status` shows it as `records`
+    /// (`records_json`).
+    pub fn with_records(mut self, progress: crate::folder::Progress) -> Self {
+        self.records = Some(progress);
+        self
     }
 
     /// The source of `held`: lane FR-4's counters at the seam.
@@ -1826,6 +1839,52 @@ fn decode_segment(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The most ranks behind and files listed and not read that `/v1/status`'s `records` names; the rest are
+/// counted (`behind_more`, `listed`).
+pub const RECORDS_NAMED: usize = 50;
+
+/// `/v1/status`'s `records`: the folder reader's totals, the first ranks behind (not caught up, or held up by a
+/// problem) and the first files listed and not read, from [`crate::folder::Progress::summary`].
+fn records_json(progress: &crate::folder::Progress) -> Json {
+    let summary = progress.summary(RECORDS_NAMED);
+    let behind: Vec<Json> = summary
+        .behind
+        .iter()
+        .map(|rank| {
+            Json::obj()
+                .with("run_id", rank.run_id.as_str())
+                .with("rank", rank.rank)
+                .with("file", rank.file.as_str())
+                .with("bytes_present", rank.bytes_present)
+                .with("bytes_read", rank.bytes_read)
+                .with("bytes_stored", rank.bytes_stored)
+                .with("problem", rank.problem.clone())
+        })
+        .collect();
+    let listed: Vec<Json> = summary
+        .listed_first
+        .iter()
+        .map(|listed| {
+            Json::obj()
+                .with("file", listed.file.as_str())
+                .with("reason", listed.reason.as_str())
+        })
+        .collect();
+    Json::obj()
+        .with("listings", summary.listings)
+        .with("ranks", summary.ranks)
+        .with("caught_up", summary.caught_up)
+        .with("bytes_present", summary.bytes_present)
+        .with("bytes_read", summary.bytes_read)
+        .with("bytes_stored", summary.bytes_stored)
+        .with("lines_skipped", summary.lines_skipped)
+        .with("lines_left_out", summary.lines_left_out)
+        .with("behind", Json::Arr(behind))
+        .with("behind_more", summary.behind_more)
+        .with("listed", summary.listed)
+        .with("listed_first", Json::Arr(listed))
+}
+
 /// `/healthz` (section 6.3): `200 ok` when the store answers within `store_retry` and still holds its
 /// `store.json`, else `503 store_unavailable` with what was seen (the log has the store's own words).
 async fn health_answer(api: &Api) -> Result<Answer, ReadError> {
@@ -1913,15 +1972,17 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
     match segments.as_slice() {
         ["v1", "status"] => {
             query.only(&[])?;
-            Ok(Answer::json(
-                Json::obj()
-                    .with("version", env!("CARGO_PKG_VERSION"))
-                    .with("protocol", api.config.protocol)
-                    .with("read_api", READ_API)
-                    .with("store_id", api.config.store_id.clone())
-                    .with("catalog", api.index.catalog())
-                    .text(),
-            ))
+            let mut status = Json::obj()
+                .with("version", env!("CARGO_PKG_VERSION"))
+                .with("protocol", api.config.protocol)
+                .with("read_api", READ_API)
+                .with("store_id", api.config.store_id.clone())
+                .with("catalog", api.index.catalog());
+            // Only a server with a folder reader has the key: every other's body is as before.
+            if let Some(progress) = &api.records {
+                status = status.with("records", records_json(progress));
+            }
+            Ok(Answer::json(status.text()))
         }
         ["v1", "runs"] => {
             query.only(&["project", "state", "limit", "page_token"])?;

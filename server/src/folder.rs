@@ -214,6 +214,39 @@ impl Progress {
         }
     }
 
+    /// What the read API shows of the reader (`/v1/status`'s `records`), taken under the lock without copying
+    /// every rank: the totals summed, and only the first `most` ranks behind (not caught up, or with a
+    /// problem, in run and rank order) and the first `most` files listed and not read copied out, the rest
+    /// counted.
+    pub fn summary(&self, most: usize) -> ProgressSummary {
+        let inner = self.inner();
+        let mut summary = ProgressSummary {
+            listings: inner.listings,
+            ranks: inner.ranks.len() as u64,
+            listed: inner.listed.len() as u64,
+            listed_first: inner.listed.values().take(most).cloned().collect(),
+            ..ProgressSummary::default()
+        };
+        for rank in inner.ranks.values() {
+            summary.bytes_present += rank.bytes_present;
+            summary.bytes_read += rank.bytes_read;
+            summary.bytes_stored += rank.bytes_stored;
+            summary.lines_skipped += rank.lines_skipped;
+            summary.lines_left_out += rank.lines_left_out;
+            if rank.caught_up {
+                summary.caught_up += 1;
+            }
+            if !rank.caught_up || rank.problem.is_some() {
+                if summary.behind.len() < most {
+                    summary.behind.push(rank.clone());
+                } else {
+                    summary.behind_more += 1;
+                }
+            }
+        }
+        summary
+    }
+
     fn rank(&self, key: &RankKey, file: &str, change: impl FnOnce(&mut RankProgress)) {
         let mut inner = self.inner();
         let rank = inner.ranks.entry(key.clone()).or_insert_with(|| RankProgress {
@@ -238,6 +271,23 @@ impl Progress {
     fn listing_done(&self) {
         self.inner().listings += 1;
     }
+}
+
+/// [`Progress::summary`]: the reader's totals, and the first ranks behind and files listed and not read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProgressSummary {
+    pub listings: u64,
+    pub ranks: u64,
+    pub caught_up: u64,
+    pub bytes_present: u64,
+    pub bytes_read: u64,
+    pub bytes_stored: u64,
+    pub lines_skipped: u64,
+    pub lines_left_out: u64,
+    pub behind: Vec<RankProgress>,
+    pub behind_more: u64,
+    pub listed: u64,
+    pub listed_first: Vec<Listed>,
 }
 
 /// What one listing found.
