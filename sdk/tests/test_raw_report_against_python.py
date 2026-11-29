@@ -258,7 +258,30 @@ def test_the_raw_rust_stall_streak_beside_a_refused_gradient(name: str) -> None:
     assert found == expected
 
 
+# --- The replica `[]` coverage through the raw run report --------------------------------------
+# Its twin on the same records, `test_unreadable_map_entries.py`, finds the binary only through
+# TENSORQUILL_SERVER_BIN or server/target; this one also finds an installed one, so both stay.
+
 REPLICA_CASES = Path(__file__).parent / "fixtures" / "replica" / "incident_cases.json"
+
+
+@pytest.mark.parametrize("bad", ["invalid", []], ids=["text", "empty"])
+def test_an_unreadable_spread_entry_does_not_cover_drift_in_the_raw_run_report(bad: Any) -> None:
+    """Lane AJ-2's case (`test_unreadable_map_entries.py`): with each rank's gathered spread
+    saying nothing readable of `w`, the observations' drift on `w` is raised from `replica`."""
+    missing = _rust_missing()
+    if missing:
+        pytest.skip(missing)
+    from tensorquill.server_detect import server_run_report
+
+    document = json.loads(REPLICA_CASES.read_text())
+    records = copy.deepcopy(document["cases"]["explicit_spread_and_observations_on_one_step"]["records"])
+    for record in records:
+        record["replica_spread"]["w"] = bad
+    replica = server_run_report(records)["replica"]
+    assert replica["steps"][0]["gathered"] == ["b"]
+    assert replica["replica_drift"] == [{"step": 99, "parameters": ["w"], "source": "replica",
+                                         "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47", "group": [0, 1]}]
 
 
 # --- a number too large for a float in `extra_json` (the author, Nov 22, 2026) ----------------
