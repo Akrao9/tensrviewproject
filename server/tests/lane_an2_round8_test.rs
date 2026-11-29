@@ -153,3 +153,39 @@ fn closed_standard_error(broken_pipe: bool) {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Round eight, item 5: a store whose `store.json` was there when the server started and is gone before any
+/// `/healthz` reads "moved, deleted or wiped", not "not made yet".
+#[test]
+fn health_of_a_store_gone_after_the_start_says_it_was_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("store.json"), br#"{"store_id": "0123abcd"}"#).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .env("XDG_STATE_HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path())
+        .args(["--http-listen", &address, "--store"])
+        .arg(&store)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let began = Instant::now();
+    while TcpStream::connect(&address).is_err() {
+        assert!(began.elapsed() < Duration::from_secs(30), "the server never listened");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_file(store.join("store.json")).unwrap();
+    let answer = get(&address, "/healthz");
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert!(answer.contains("moved, deleted or wiped"), "{answer}");
+}

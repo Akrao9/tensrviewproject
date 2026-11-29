@@ -25,28 +25,30 @@
 //! a body, which this API never takes, leaves its body's bytes read as a head begun: after its answer the
 //! connection is closed at the header timeout rather than at the client's end.
 //!
-//! **Bounded memory.** Every read but a summary takes from the bodies' budget (`body_budget`), in one
-//! acquisition before it decodes anything, an estimate of what it will hold: under a read permit it reads what
-//! sizes it (the rank's listing, a few footers) and gives its working memory and its body. A page of rows: the
-//! rows it can take (`page_size` and one, at most the rows in range) as wide as the first parts' footers say a
-//! row of the columns asked is once written as JSON, a page and a quarter of that, the largest part it may read
-//! and a decoded batch. A series: the parts it reads at once, what its first pass keeps of small parts, each
-//! scalars object's largest row group, its points; what it holds to sort points whose steps go back
-//! (`read::SortHold`, 20 bytes a point, at most `body_budget` for the read, refused past it with
+//! **Bounded memory.** Every read but a summary takes from the bodies' budget (`body_budget`), in one acquisition
+//! before it decodes anything, an estimate of what it will hold: under a read permit it reads what sizes it (the
+//! rank's listing, a few footers) and gives its working memory and its body. A page of rows: the rows it takes of
+//! each part it reads, as wide as that part's footer says a row of the columns asked is once written as JSON, a
+//! page and a quarter of that, the largest row group's columns asked as stored (a large part is read by those, a
+//! small one whole) and a decoded batch of them twice, or twice the page while its body is written
+//! (`read::StoreReader::rows_estimate`; within a factor of 1.3 of what a counting allocator saw held for pages of 5
+//! narrow rows and of 1 MiB, 16 MiB and 100 MB rows). A series: the parts it reads at once, what its first pass
+//! keeps of small parts, each scalars object's largest row group, its points; what it holds to sort points whose
+//! steps go back (`read::SortHold`, 20 bytes a point, at most `body_budget` for the read, refused past it with
 //! `503 store_unavailable`) is overdrawn on the overdraft lane while it is held. A status and a report are written
-//! as they are read, compact (`read::DocumentStream`): a few pieces of 256 KiB, whatever the document's size.
-//! The budget has two lanes (`Budget`): a read takes at most half of it from the shared lane, and what is past
-//! that half from the overdraft lane, which holds at most `body_budget` in all, or one read's excess alone when
-//! that is larger; so a read wider than the budget runs beside the others and always leaves them half. A share
-//! is waited for holding nothing; if it is not free the permit and what was read are given back, the share is
-//! waited for (at most `busy_after`, longer while shares come back, then `503 busy` having built nothing), and
-//! the estimate is made again. The invariant (`Holding`, a debug assertion): a request waits for the budget
-//! holding neither a share nor a permit, and a permit's holder never waits for the budget, so no two requests
-//! can each hold what the other waits for. A read that finds it holds more than its estimate (a row wider than
-//! its footer said) overdraws the overdraft lane without waiting. When the body is built the share is shrunk to
-//! it and travels with it until the connection has taken it. A summary (a listing, a run, its ranks, its
-//! incidents) reserves nothing: it reads each document as a stream into a digest of the keys it needs, a few at
-//! once, under its permit. So the bytes the read API holds are at most (`memory_bound`):
+//! as they are read, compact (`read::DocumentStream`): a few pieces of 256 KiB, whatever the document's size. The
+//! budget has two lanes (`Budget`): a read takes at most half of it from the shared lane, and what is past that
+//! half from the overdraft lane, which holds at most `body_budget` in all, or one read's excess alone when that is
+//! larger; so a read wider than the budget runs beside the others and always leaves them half. A share is waited
+//! for holding nothing; if it is not free the permit and what was read are given back, the share is waited for (at
+//! most `busy_after`, longer while shares come back, then `503 busy` having built nothing), and the estimate is
+//! made again. The invariant (`Holding`, a debug assertion): a request waits for the budget holding neither a share
+//! nor a permit, and a permit's holder never waits for the budget, so no two requests can each hold what the other
+//! waits for. A read that finds it holds more than its estimate (a row wider than its footer said) overdraws the
+//! overdraft lane without waiting. When the body is built the share is shrunk to it and travels with it until the
+//! connection has taken it. A summary (a listing, a run, its ranks, its incidents) reserves nothing: it reads each
+//! document as a stream into a digest of the keys it needs, a few at once, under its permit. So the bytes the read
+//! API holds are at most (`memory_bound`):
 //!
 //! `body_budget + overdraft + max_reads × D + max_connections × (SMALL_BODY + 2 × 408 KiB)`
 //!
@@ -62,17 +64,20 @@
 //! 4.5 MB with `MallocLargeCache=0`, Nov 28, 2026). Bodies are written in pieces of 1 MiB (`read::Pieces`), so
 //! the bodies themselves do not grow that cache.
 //!
-//! **Fairness, for one user on loopback.** No client is cut for another read's sake: a client that holds
-//! a share of the budget keeps it until its answer is written or the write timeout closes it. The one rule
-//! is that timeout: a connection whose client has taken nothing of an answer for `write_timeout` (30 s) is
-//! closed abortively (`SO_LINGER` 0, no FIN), its writer woken as well as its reader so that hyper drops it
-//! at once and its client reads a reset. A client is seen to take bytes when those its TCP acknowledges
-//! grow by `PROGRESS_BYTES` (`send_queue`, looked at once a second while a write waits). A request that
-//! cannot be given its share waits at most `busy_after` (2 s), longer while shares come back, and is then
-//! `503 busy` with a `Retry-After` that says what the wait stands for (the time the overdraft lane's
-//! holder needs at its client's pace, when that lane is what is not free; else the seconds waited). So
-//! clients that take an answer's head and then nothing keep the others refused until the timeout closes
-//! them (FLOOR_FIGURES).
+//! **Fairness, for one user on loopback.** No client is cut for another read's sake: a client that holds a share of
+//! the budget keeps it until its answer is written or the write timeout closes it. The one rule is that timeout: a
+//! connection whose client has taken nothing of an answer for `write_timeout` (30 s) is closed abortively
+//! (`SO_LINGER` 0, no FIN), its writer woken as well as its reader so that hyper drops it at once and its client
+//! reads a reset. A client is seen to take bytes when those its TCP acknowledges grow by `PROGRESS_BYTES`
+//! (`send_queue`, looked at once a second while a write waits). A request that cannot be given its share waits at
+//! most `busy_after` (2 s), longer while shares come back, and is then `503 busy` with a `Retry-After` that says
+//! what the wait stands for (the time the overdraft lane's holder needs at its client's pace, when that lane is
+//! what is not free; else the seconds waited). So clients that take an answer's head and then nothing keep the
+//! reads that need their shares refused until the timeout closes them: with 64 such clients on 16 MiB pages (3 of
+//! them given one), another 16 MiB page was `503 busy` for 30 s and then served, while a one-row page was answered
+//! throughout. Clients that read steadily with the default receive buffer kept their pages for 150 s at 4, 16 and
+//! 64 KiB/s, and at 1 MB/s took their 16 MiB page whole (release build, this Mac, Nov 29, 2026); at 1 KiB/s one was
+//! closed at 36 s (Nov 28), its kernel acknowledging nothing for 30 s while it filled its receive buffer.
 //!
 //! **Who may read.** Every request but `/healthz` is checked for its host and `Origin` (D23, Q23, Q24):
 //! the host is the request target's authority when the target is in absolute form (RFC 9112, section
@@ -741,15 +746,21 @@ pub fn start(listener: std::net::TcpListener, api: Arc<Api>) -> std::io::Result<
     listener.set_nonblocking(true)?;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let grace = api.config.shutdown_grace;
-    // Whether the store's `store.json` is there as the server starts, for what `/healthz` says later.
-    let looked = Arc::clone(&api);
-    runtime.spawn(async move {
-        if looked.reader.probe().await.is_ok() {
-            let mut seen = looked.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            seen.made = true;
-            seen.said.get_or_insert_with(|| "the store answers".to_string());
-        }
+    // Whether the store's `store.json` is there as the server starts, for what `/healthz` says later:
+    // looked at once before the first request is taken, waiting at most a second.
+    // On a thread of its own: `start` may be called from within another runtime.
+    let found = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                runtime.block_on(async { tokio::time::timeout(Duration::from_secs(1), api.reader.probe()).await })
+            })
+            .join()
     });
+    if matches!(found, Ok(Ok(Ok(())))) {
+        let mut seen = api.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.made = true;
+        seen.said.get_or_insert_with(|| "the store answers".to_string());
+    }
     let served = runtime.spawn(async move {
         let listener = match TcpListener::from_std(listener) {
             Ok(listener) => listener,

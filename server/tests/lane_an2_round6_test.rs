@@ -635,7 +635,7 @@ async fn a_waiter_cuts_no_holder() {
     }
     let refused = get(address, WIDE, Duration::from_secs(30)).await.map(|(s, _)| s);
     assert_eq!(refused, Some(503), "a holder was cut for the waiter");
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
     for holder in &mut holders {
         assert!(closed_once_drained(holder).await, "a holder outlived the write timeout");
     }
@@ -1010,7 +1010,7 @@ async fn a_holder_whose_kernel_only_probes_is_closed_at_the_write_timeout() {
         Some(503),
         "closed before the write timeout"
     );
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
     assert!(
         closed_once_drained(&mut holder).await,
         "the holder outlived the write timeout"

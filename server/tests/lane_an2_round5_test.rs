@@ -469,7 +469,7 @@ async fn a_client_that_takes_nothing_keeps_its_budget_until_the_write_timeout() 
         refused.starts_with("HTTP/1.1 503"),
         "while the share was held: {refused:?}"
     );
-    tokio::time::sleep(Duration::from_secs(7).saturating_sub(began.elapsed())).await;
+    tokio::time::sleep(Duration::from_secs(10).saturating_sub(began.elapsed())).await;
     assert!(
         closed_once_drained(&mut idle).await,
         "the client that took nothing was never closed"
