@@ -124,7 +124,7 @@ impl FolderSink for Fr4Sink {
 
     async fn liveness(&self, key: &RankKey, not_checked: Option<&str>) {
         if let Err(status) = self.ingest.folder_liveness(&key.run_id, key.rank, not_checked).await {
-            eprintln!(
+            crate::say_err!(
                 "tensorquill-server: {key}: its liveness cannot be said ({})",
                 said(status)
             );
@@ -133,7 +133,7 @@ impl FolderSink for Fr4Sink {
 
     async fn lines_counted(&self, key: &RankKey, skipped: u64, left_out: u64) {
         if let Err(status) = self.ingest.folder_lines(&key.run_id, key.rank, skipped, left_out).await {
-            eprintln!(
+            crate::say_err!(
                 "tensorquill-server: {key}: its line counts cannot be said ({})",
                 said(status)
             );

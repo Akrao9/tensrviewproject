@@ -708,7 +708,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
             }
             Err(error) if !said_listing => {
                 said_listing = true;
-                eprintln!(
+                crate::say_err!(
                     "tensorquill-server: --records {}: cannot be listed ({error}); tried again",
                     folder.display()
                 );
@@ -727,7 +727,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(_) => {
-                eprintln!(
+                crate::say_err!(
                     "tensorquill-server: --records: {} ranks still busy {STOP_WITHIN:?} after the stop are left",
                     tasks.len()
                 );

@@ -664,7 +664,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     fn say(&mut self, kind: &str, line: String) {
         if self.said.len() < MAX_SAID && self.said.insert(kind.to_string()) {
-            eprintln!("tensorquill-server: {}: {line}", self.name.file);
+            crate::say_err!("tensorquill-server: {}: {line}", self.name.file);
         }
     }
 
