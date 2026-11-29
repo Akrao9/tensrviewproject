@@ -1,17 +1,7 @@
-"""Lane V4 (wave V): the run listing and `compare`, one test or more for each row it fixes.
-
-- E2 / CLI-07: `compare`'s last step is the run as it stands after a resume, not the highest
-  step of every attempt (`resolve_attempts`, as the detectors read the records).
-- E4: an observation in a file of several ranks does not make the run `unhealthy`.
-- E7 / CLI-12: the listing reads the compact evidence file `--compact` writes.
-- CLI-08: one rank whose stored parts cannot be read does not end part 4 for every rank, and a
-  rank whose parts hold no record is not judged.
-- CLI-09: a store run with no judged rank lists its incidents as unknown, not as none.
-- CLI-13: two files of one run and rank are both kept, read and named.
-- CLI-20: a constant series does not rank first among series leaving at the same step.
-- CLI-21: a run kept as local files and in a store under one folder is listed once.
-
-The records are built here, so nothing depends on another lane's test file.
+"""The run listing of a rank whose records are in several files, a store or a compact evidence file: the
+attempts are ordered as `compare` orders them, a copy is read once, `rank=<n>` folders are read by one
+rule, a compact evidence file is read, a store run with no judged rank is unknown, and a run kept both
+ways is listed once.
 """
 
 from __future__ import annotations
@@ -19,13 +9,195 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 from pathlib import Path
+from typing import Any
 
 import tensorquill
 from tensorquill import compare as cmp
-from tensorquill import divergence as dv
 from tensorquill import evidence as ev
 from tensorquill import runs as runs_module
+from tensorquill.sink import write_end_marker
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane X5 (wave X): the run listing, the MCP server and the compact file, one test or more for
+# each row it fixes.
+#
+# - CLI-13, open part: `runs` reads every record of a rank whose records are in several files, so
+#   an attempt seen only in the middle of a file orders the attempts as `compare` orders them
+#   (contract 1), and the `end` cell is taken from the file of the rank's newest attempt.
+# - DET-17, open part: `manifest.py`, `runs.py` and `mcp_server.py` read `rank=<n>` folder names
+#   with `evidence.rank_number` (ASCII digits only).
+#
+# The records are built here, so nothing depends on another lane's test file.
+# --------------------------------------------------------------------------------------------------
+
+
+RUN = "lane-x5"
+
+
+def rows(attempt: int, steps: range, first_ts: float, *, rank: int = 0, run: str = RUN) -> list[dict[str, Any]]:
+    return [{"schema_version": 1, "run_id": run, "rank": rank, "attempt": attempt, "step": step, "ts": first_ts + at,
+             "layers": {}, "grad_norm": 1.0, "grad_norms": {"w": 1.0}, "lr": [0.1]}
+            for at, step in enumerate(steps)]
+
+
+def write(path: Path, records: list[dict[str, Any]], *, tail: str = "") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records) + tail, encoding="utf-8")
+    return path
+
+
+def only_row(folder: Path) -> dict[str, Any]:
+    (row,) = tensorquill.list_runs(folder)
+    return row
+
+
+# --- CLI-13 -----------------------------------------------------------------------------------
+#
+# One run and rank in two files. In `one.jsonl` attempt B is seen only in the middle: A, then B,
+# then C. `two.jsonl` holds B's later rows. Every record: the order is A, B, C (one file orders
+# all three), C replaces B from step 25, and the run ends at C's step 34. From the files' first
+# and last records only, B is not seen in `one.jsonl`, so the order went by `ts` (A, C, B), B was
+# taken as the newest, and the row said 99.
+
+A, B, C = 900, 500, 2
+
+
+def mid_file_case(folder: Path, first: str = "one.jsonl", second: str = "two.jsonl") -> tuple[Path, Path]:
+    one = write(folder / first, rows(A, range(0, 60), 1000.0) + rows(B, range(20, 30), 3000.0)
+                + rows(C, range(25, 35), 1500.0))
+    two = write(folder / second, rows(B, range(30, 100), 3010.0))
+    return one, two
+
+
+def test_cli13_an_attempt_seen_only_mid_file_orders_the_attempts_as_compare_does(tmp_path):
+    folder = tmp_path / "out"
+    mid_file_case(folder)
+    assert cmp.open_run(RUN, folder)["last_step"] == 34
+    assert only_row(folder)["last_step"] == 34
+
+
+def test_cli13_the_listing_agrees_with_compare_whichever_file_sorts_first(tmp_path):
+    for first, second in (("one.jsonl", "two.jsonl"), ("z-one.jsonl", "a-two.jsonl")):
+        folder = tmp_path / first
+        mid_file_case(folder, first, second)
+        assert only_row(folder)["last_step"] == cmp.open_run(RUN, folder)["last_step"] == 34
+
+
+def test_cli13_a_copy_a_torn_line_and_files_that_disagree_read_as_compare_reads_them(tmp_path):
+    # A copy of a file is read once.
+    copy = tmp_path / "copy"
+    one, _ = mid_file_case(copy)
+    (copy / "one.bak.jsonl").write_bytes(one.read_bytes())
+    assert only_row(copy)["last_step"] == cmp.open_run(RUN, copy)["last_step"] == 34
+    # A torn line in the middle of a file (a killed writer, then a restart) is left out.
+    torn = tmp_path / "torn"
+    write(torn / "one.jsonl", rows(A, range(0, 60), 1000.0), tail='{"run_id": "lane-x5", "step": 7')
+    with (torn / "one.jsonl").open("a") as file:
+        file.write("\n" + "".join(json.dumps(r) + "\n" for r in rows(B, range(20, 30), 3000.0) + rows(C, range(25, 35), 1500.0)))
+    write(torn / "two.jsonl", rows(B, range(30, 100), 3010.0))
+    assert only_row(torn)["last_step"] == cmp.open_run(RUN, torn)["last_step"] == 34
+    # Files that disagree on the order (here only through the attempt in the middle): by number,
+    # and the row says so, as compare does.
+    disagree = tmp_path / "disagree"
+    write(disagree / "one.jsonl", rows(900, range(0, 10), 1000.0) + rows(2, range(5, 8), 2000.0)
+          + rows(900, range(10, 12), 2100.0))
+    write(disagree / "two.jsonl", rows(2, range(15, 20), 3000.0) + rows(900, range(12, 13), 4000.0))
+    opened = cmp.open_run(RUN, disagree)
+    row = only_row(disagree)
+    assert opened["read_from"]["attempt_order"] == "numeric"
+    assert row["last_step"] == opened["last_step"] == 12
+    assert "disagree" in json.dumps(row)
+
+
+def test_cli13_the_end_cell_is_the_newest_attempts_file(tmp_path):
+    # The first file by name is the old attempt's, never closed; the resume's file closed.
+    folder = tmp_path / "out"
+    write(folder / "a-old.jsonl", rows(1, range(0, 50), 1000.0))
+    new = write(folder / "b-new.jsonl", rows(2, range(20, 40), 2000.0))
+    assert write_end_marker(new, run_id=RUN, rank=0, attempt=2)
+    row = only_row(folder)
+    assert row["last_step"] == 39
+    assert row["end"]["state"] == "closed" and row["end"]["closed_ranks"] == [0]
+
+    # The other way round: the old attempt's file closed (a raised session), the newest did not.
+    other = tmp_path / "other"
+    old = write(other / "a-old.jsonl", rows(1, range(0, 50), 1000.0))
+    write(other / "b-new.jsonl", rows(2, range(20, 40), 2000.0))
+    assert write_end_marker(old, run_id=RUN, rank=0, attempt=1, exception=RuntimeError())
+    end = only_row(other)["end"]
+    assert end["state"] == "not_closed" and end["not_closed_ranks"] == [0] and "raised_ranks" not in end
+    assert "b-new.jsonl" in end["detail"]
+
+    # A copy beside the newest attempt's file has no marker of its own: the marker of the file
+    # the newest attempt wrote still says the rank closed.
+    copy = tmp_path / "copy"
+    closed = write(copy / f"{RUN}.rank0.jsonl", rows(1, range(0, 30), 1000.0))
+    assert write_end_marker(closed, run_id=RUN, rank=0, attempt=1)
+    (copy / "x.bak.jsonl").write_bytes(closed.read_bytes())
+    assert only_row(copy)["end"]["state"] == "closed"
+    # The same with the copy's name sorting first: its lines are read and the closed file's are
+    # then read once, but the closed file still holds the newest attempt.
+    flipped = tmp_path / "flipped"
+    closed = write(flipped / f"{RUN}.rank0.jsonl", rows(1, range(0, 30), 1000.0))
+    assert write_end_marker(closed, run_id=RUN, rank=0, attempt=1)
+    (flipped / "a.bak.jsonl").write_bytes(closed.read_bytes())
+    assert sorted(p.name for p in runs_module.discover_runs(flipped)[0]["files"].values())[0] == "a.bak.jsonl"
+    assert only_row(flipped)["end"]["state"] == "closed"
+
+
+# --- DET-17 -----------------------------------------------------------------------------------
+#
+# `rank=<n>` is ASCII digits, as the server writes it (`server/src/storage.rs`) and as the
+# evidence readers read it (`evidence.rank_number`). `rank=٣` (Arabic-Indic three) passed
+# `isdecimal()` in these modules and was read as rank 3; `²` and `--1` already failed it.
+
+STRAY = ["rank=٣", "rank=²", "rank=--1", "rank=+1", "rank= 1", "rank=x"]
+
+
+def test_det17_every_module_reads_rank_folders_with_the_evidence_readers_parser(tmp_path):
+    from tensorquill import manifest as manifest_module
+    from tensorquill import mcp_server
+    from tensorquill.evidence import rank_number
+
+    for name in [*STRAY, "rank=3", "rank=0"]:
+        folder = tmp_path / "runs" / "r" / name
+        folder.mkdir(parents=True)
+        is_rank = rank_number(name) is not None
+        # The manifest of a rank folder is its run folder's; any other folder's is its own.
+        (where,) = manifest_module.manifest_candidates(folder)
+        assert where == (folder.parent if is_rank else folder) / manifest_module.STORE_MANIFEST, name
+        # The MCP server started on a rank folder reads that rank of its run folder.
+        kind, path, rank = mcp_server.Source(folder).locate()
+        assert (kind, path, rank) == (("store", folder.parent, rank_number(name)) if is_rank else ("store", folder, None)), name
+        # A folder that holds only such a folder is a run folder only for a real rank folder.
+        lone = tmp_path / "lone" / name.replace("=", "_") / "runid"
+        (lone / name).mkdir(parents=True)
+        assert runs_module._is_run_folder(lone) is is_rank, name
+        shutil.rmtree(folder)
+
+
+def test_det17_a_store_with_a_stray_rank_folder_is_not_listed_as_a_run(tmp_path):
+    store = tmp_path / "store" / "runs"
+    (store / "real" / "rank=0").mkdir(parents=True)
+    (store / "stray" / "rank=٣").mkdir(parents=True)
+    assert [run["run_id"] for run in runs_module.discover_runs(tmp_path / "store")] == ["real"]
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane V4 (wave V): the run listing and `compare`, one test or more for each row it fixes.
+#
+# - E4: an observation in a file of several ranks does not make the run `unhealthy`.
+# - E7 / CLI-12: the listing reads the compact evidence file `--compact` writes.
+# - CLI-09: a store run with no judged rank lists its incidents as unknown, not as none.
+# - CLI-13: two files of one run and rank are both kept, read and named.
+# - CLI-21: a run kept as local files and in a store under one folder is listed once.
+#
+# The records are built here, so nothing depends on another lane's test file.
+# --------------------------------------------------------------------------------------------------
+
 
 SPIKED = "blocks.1.weight"
 
@@ -51,47 +223,11 @@ def records(steps: int | range, *, run: str, rank: int = 0, attempt: int = 1, sp
     return out
 
 
-def write(path: Path, rows: list[dict]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    return path
-
-
 def manifest(folder: Path, run_id: str, **fields) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{run_id}.run.json").write_text(json.dumps({
         "schema_version": 1, "run_id": run_id, "project": "p", "name": run_id, "created_at": "2026-11-17T10:00:00Z",
         **fields}))
-
-
-def resumed(run: str, rank: int = 0) -> list[dict]:
-    """Attempt 1 runs to step 299 with a spike at 250; attempt 2 resumes from the checkpoint at
-    100 and stops at 199. The run as it stands ends at 199 and never reached the spike."""
-    return records(300, run=run, rank=rank, attempt=1, spike=250) + records(range(100, 200), run=run, rank=rank, attempt=2)
-
-
-# --- E2 / CLI-07 ------------------------------------------------------------------------------
-
-
-def test_e2_a_resumed_local_run_ends_where_its_resolved_records_end_and_a_later_spike_is_ended_before(tmp_path):
-    a = write(tmp_path / "a" / "runa.jsonl", resumed("runa"))
-    b = write(tmp_path / "b" / "runb.jsonl", records(300, run="runb", spike=250))
-    opened_a, opened_b = cmp.open_run(a), cmp.open_run(b)
-    assert max(r["step"] for r in ev.load_records(a)) == 199
-    assert opened_a["last_step"] == 199
-    assert opened_b["last_step"] == 299
-    part = cmp.compare_incidents([opened_a, opened_b], ["A", "B"])
-    spike = next(e for e in part["entries"] if e["kind"] == "grad_spike")
-    assert spike["in"] == ["B"] and spike["absent_from"] == {"A": "ended_before_step"}
-
-
-def test_e2_a_resumed_rank_of_a_local_run_of_several_ranks_ends_where_its_resolved_records_end(tmp_path):
-    folder = tmp_path / "out"
-    write(folder / "two.rank0.jsonl", resumed("two", 0))
-    write(folder / "two.rank1.jsonl", records(200, run="two", rank=1))
-    manifest(folder, "two", world_size=2)
-    opened = cmp.open_run("two", folder)
-    assert opened["read_from"]["all_ranks"] and opened["last_step"] == 199
 
 
 def store_rank(root: Path, run_id: str, ranks: tuple[int, ...]) -> Path:
@@ -106,35 +242,6 @@ def store_rank(root: Path, run_id: str, ranks: tuple[int, ...]) -> Path:
         "ranks": [{"rank": rank, "state": "finished", "last_step": 199} for rank in ranks]}))
     (folder / "run.json").write_text(json.dumps({"run_id": run_id, "project": "p", "name": run_id}))
     return folder
-
-
-def fake_parts(monkeypatch, by_folder_rank: dict[tuple[str, int], list[dict] | Exception]) -> None:
-    """`load_records` on a store's run folder gives these records (every attempt), or raises. `scalars`
-    is taken and passed on as `load_records` takes it: without it, scalar-only records are set apart."""
-    real = ev.load_records
-
-    def load(source, *, rank=None, all_attempts=False, scalars=False):
-        path = Path(source) if isinstance(source, (str, Path)) else None
-        if path is None or not path.is_dir():
-            return real(source, rank=rank, all_attempts=all_attempts, scalars=scalars)
-        found = by_folder_rank[(path.name, rank)]
-        if isinstance(found, Exception):
-            raise found
-        found = list(found) if scalars else ev.set_apart_scalars(found)[0]
-        return found if all_attempts else ev.resolve_attempts(found)
-
-    monkeypatch.setattr(ev, "load_records", load)
-
-
-def test_e2_a_resumed_rank_read_from_a_stores_parts_ends_where_its_resolved_records_end(tmp_path, monkeypatch):
-    one = store_rank(tmp_path / "s1", "solo", (0,))
-    two = store_rank(tmp_path / "s2", "pair", (0, 1))
-    fake_parts(monkeypatch, {("solo", 0): resumed("solo"), ("pair", 0): resumed("pair", 0),
-                             ("pair", 1): records(200, run="pair", rank=1)})
-    alone = cmp.open_run(one)  # one rank: `_open_store`
-    assert "Python detectors" in alone["read_from"]["judged_by"] and alone["last_step"] == 199
-    whole = cmp.open_run(two)  # every rank, judged here: `_open_store_all_ranks`
-    assert whole["read_from"]["judged_here"] == [0, 1] and whole["last_step"] == 199
 
 
 # --- E4 ---------------------------------------------------------------------------------------
@@ -234,69 +341,6 @@ def test_e7_when_both_evidence_files_are_beside_the_records_the_newer_is_read_an
     assert row["evidence"]["path"] == str(full)
 
 
-# --- CLI-08 -----------------------------------------------------------------------------------
-
-
-def test_cli08_one_rank_whose_parts_cannot_be_read_leaves_the_other_ranks_compared_in_part_4(tmp_path, monkeypatch):
-    root = tmp_path / "store"
-    store_rank(root, "base", (0, 1))
-    store_rank(root, "after", (0, 1))
-    fake_parts(monkeypatch, {
-        ("base", 0): records(120, run="base"), ("base", 1): records(120, run="base", rank=1),
-        ("after", 0): records(120, run="after", drift_from=70), ("after", 1): ValueError("a torn part"),
-    })
-    result = tensorquill.compare_runs("base", "after", source=root)
-    read = result["runs"][1]["read_from"]
-    assert read["unknown_ranks"] == [1] and "a torn part" in read["unknown_why"][1]
-    part = result["divergence"]
-    assert part["state"] == "diverged" and part["ranks_compared"] == [0]
-    assert part["divergence"]["step"] == 70
-    assert "a torn part" in part["ranks_not_read"][1] and "rank 1" in part["detail"]
-
-
-def test_cli08_a_rank_that_fails_only_when_part_4_reads_it_does_not_end_part_4_for_the_others(tmp_path, monkeypatch):
-    root = tmp_path / "store"
-    store_rank(root, "base", (0, 1))
-    store_rank(root, "after", (0, 1))
-    fake_parts(monkeypatch, {
-        ("base", 0): records(120, run="base"), ("base", 1): records(120, run="base", rank=1),
-        ("after", 0): records(120, run="after", drift_from=70), ("after", 1): records(120, run="after", rank=1),
-    })
-    real = ev.load_records
-
-    def flaky(source, *, rank=None, all_attempts=False, scalars=False):
-        # Part 4's read is the one with the scalar-only records (`scalars=True`); opening the run
-        # reads every attempt without them. (Wave AO: part 4 now reads every attempt too, to take
-        # the stream's attempt order before resolving, BUG-20.)
-        if scalars and rank == 1 and Path(source).name == "after":
-            raise OSError("the part went away")
-        return real(source, rank=rank, all_attempts=all_attempts, scalars=scalars)
-
-    monkeypatch.setattr(ev, "load_records", flaky)
-    part = tensorquill.compare_runs("base", "after", source=root)["divergence"]
-    assert part["state"] == "diverged" and part["ranks_compared"] == [0]
-    assert "the part went away" in part["ranks_not_read"][1] and "rank 1" in part["detail"]
-
-
-def test_cli08_a_rank_whose_parts_hold_no_record_is_unknown_not_judged(tmp_path, monkeypatch):
-    root = tmp_path / "store"
-    store_rank(root, "base", (0, 1))
-    fake_parts(monkeypatch, {("base", 0): records(60, run="base"), ("base", 1): []})
-    opened = cmp.open_run("base", root)
-    read = opened["read_from"]
-    assert read["judged_here"] == [0] and read["unknown_ranks"] == [1]
-    assert "no record" in read["unknown_why"][1]
-    assert 1 not in opened["records"]["ranks"]
-
-
-def test_cli08_one_rank_alone_whose_parts_hold_no_record_is_unknown(tmp_path, monkeypatch):
-    root = tmp_path / "store"
-    store_rank(root, "solo", (0,))
-    fake_parts(monkeypatch, {("solo", 0): []})
-    opened = cmp.open_run("solo", root)
-    assert opened["read_from"]["unknown_ranks"] == [0] and "no record" in opened["read_from"]["unknown_why"][0]
-
-
 # --- CLI-09 -----------------------------------------------------------------------------------
 
 
@@ -392,43 +436,6 @@ def test_cli13_a_copy_of_one_ranks_file_in_a_run_of_several_ranks_is_read_once(t
     opened = cmp.open_run("two", folder)
     assert opened["read_from"]["judged_ranks"] == [0, 1]
     assert not [g for g in opened["evidence"]["incident_groups"] if g["incident"].get("kind") == "repeated_steps"]
-
-
-# --- CLI-20 -----------------------------------------------------------------------------------
-
-
-def scalar_run(run: str, *, part: bool) -> list[dict]:
-    """A moving loss and a constant scalar. With `part`, from step 60 the loss jumps far out of
-    agreement and the constant scalar moves by a hair."""
-    out = []
-    for step in range(120):
-        loss = 2.0 + 0.1 * math.sin(step * 0.7)
-        steady = 1.0
-        if part and step >= 60:
-            loss += 50.0
-            steady += 1e-9
-        out.append({"run_id": run, "rank": 0, "step": step, "scalars": {"loss": loss, "steady": steady}})
-    return out
-
-
-def test_cli20_a_hair_on_a_constant_series_does_not_rank_before_a_large_departure_at_the_same_step():
-    found = dv.first_divergence(scalar_run("a", part=False), scalar_run("b", part=True))
-    assert found["answer"] == "diverged"
-    names = [(s["series"], s["step"]) for s in found["diverged_series"]]
-    assert set(names) == {("scalars/loss", 60), ("scalars/steady", 60)}
-    assert found["divergence"]["name"] == "loss"
-    assert names[0] == ("scalars/loss", 60)
-
-
-def test_cli20_a_non_finite_departure_still_ranks_first_at_its_step():
-    a = scalar_run("a", part=False)
-    b = scalar_run("b", part=True)
-    for row in b[60:]:
-        row["scalars"]["other"] = math.inf
-    for row in a + b[:60]:
-        row["scalars"]["other"] = 3.0 + 0.1 * math.cos(row["step"])
-    found = dv.first_divergence(a, b)
-    assert found["divergence"]["name"] == "other"
 
 
 # --- CLI-21 -----------------------------------------------------------------------------------

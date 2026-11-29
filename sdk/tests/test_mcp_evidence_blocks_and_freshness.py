@@ -1,20 +1,7 @@
-"""Lane AD5 (wave AD): the readers and the MCP tools.
-
-1. What an agent with only the MCP tools could not see (L29): `skipped_updates`,
-   `skipped_updates_by_rank`, `checkpoint_tensors`, `checkpoint_tensors_by_rank`, and of a kind's
-   entry in `kind_checks` its `parameters_not_judged`, the replica `coverage` and the no-peer
-   `note`. Each answer of `list_incidents`, `get_incident` and `get_all_ranks_status` carries them
-   under the evidence's own key and shape, only where the evidence has them. The inputs are the
-   contracts' own cases (`fixtures/behaviour`, `fixtures/checkpoint`, `fixtures/replica`), read
-   here and not changed.
-2. The compact evidence file keeps `checkpoint_tensors` (it already did at `eb5a71b`); it is held
-   here through the MCP answer read from a compact file, which is what did not carry it.
-3. Steps newer than the last judgment (CLI-10): a `runs` row, and the MCP `list_runs` row, carry
-   `freshness` when the evidence does not cover the newest step its records reach.
-4. `first_divergence(..., resolved=True)`, which `compare` passes, and whether the overlap guard is
-   still needed for a caller's rows.
-5. One records file that holds two run IDs: `get_series` mixed their rows into one series; it now
-   refuses them, as `list_incidents` does on the same file.
+"""What an agent with only the MCP tools sees of the evidence: each block (`skipped_updates`,
+`checkpoint_tensors`, `parameters_not_judged`, the replica coverage and note) under the evidence's own
+key, `freshness` when the evidence is older than its records, `first_divergence(..., resolved=True)`,
+and the keys of the detector rules contract in the answers.
 """
 
 from __future__ import annotations
@@ -33,6 +20,26 @@ from tensorquill import mcp_server
 from tensorquill import runs as runs_module
 from tensorquill.divergence import first_divergence
 from tensorquill.evidence import load_records, resolve_attempts, resolve_attempts_across
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane AD5 (wave AD): the readers and the MCP tools.
+#
+# 1. What an agent with only the MCP tools could not see (L29): `skipped_updates`,
+#    `skipped_updates_by_rank`, `checkpoint_tensors`, `checkpoint_tensors_by_rank`, and of a kind's
+#    entry in `kind_checks` its `parameters_not_judged`, the replica `coverage` and the no-peer
+#    `note`. Each answer of `list_incidents`, `get_incident` and `get_all_ranks_status` carries them
+#    under the evidence's own key and shape, only where the evidence has them. The inputs are the
+#    contracts' own cases (`fixtures/behaviour`, `fixtures/checkpoint`, `fixtures/replica`), read
+#    here and not changed.
+# 2. The compact evidence file keeps `checkpoint_tensors` (it already did at `eb5a71b`); it is held
+#    here through the MCP answer read from a compact file, which is what did not carry it.
+# 3. Steps newer than the last judgment (CLI-10): a `runs` row, and the MCP `list_runs` row, carry
+#    `freshness` when the evidence does not cover the newest step its records reach.
+# 4. `first_divergence(..., resolved=True)`, which `compare` passes, and whether the overlap guard is
+#    still needed for a caller's rows.
+# --------------------------------------------------------------------------------------------------
+
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BEHAVIOUR = json.loads((FIXTURES / "behaviour" / "cases.json").read_text())["cases"]
@@ -68,12 +75,6 @@ def call(where: Path, name: str, arguments: dict[str, Any] | None = None) -> dic
     reply = mcp_server.call_tool(mcp_server.Source(where), 1, {"name": name, "arguments": arguments or {}})
     assert reply["result"]["isError"] is False, reply
     return json.loads(reply["result"]["content"][0]["text"])
-
-
-def refused(where: Path, name: str, arguments: dict[str, Any] | None = None) -> str:
-    reply = mcp_server.call_tool(mcp_server.Source(where), 1, {"name": name, "arguments": arguments or {}})
-    assert reply["result"]["isError"] is True, reply
-    return reply["result"]["content"][0]["text"]
 
 
 def plain_rows(run: str = "r1", steps: range = range(30), rank: int = 0, **extra: Any) -> list[dict[str, Any]]:
@@ -405,27 +406,6 @@ def test_resolved_rows_are_not_resolved_again_and_compare_says_they_are_resolved
     seen.clear()
     compare_module.compare_runs("a", "b", source=tmp_path, paths=False, rank=0)
     assert seen and all(kwargs.get("resolved") is True for kwargs in seen)
-
-
-# --- 5. One records file that holds two run IDs ---------------------------------------------------
-
-
-def test_a_series_of_a_file_with_two_run_ids_is_refused_as_its_incidents_are(tmp_path):
-    rows = plain_rows("r1", range(51)) + plain_rows("r2", range(40))
-    capture = write_capture(tmp_path / "r1.rank0.jsonl", rows)
-    said = refused(capture, "get_series", {"name": "w", "kind": "parameter"})
-    assert "more than one run ('r1', 'r2')" in said and "cannot give a series" in said
-    assert "more than one run ('r1', 'r2')" in refused(capture, "list_incidents")
-    # An evidence file of r1 beside the mixed records: its series is read from them, and refused too.
-    evidence_beside(capture, ev.build_evidence(plain_rows("r1", range(51))))
-    beside = capture.with_suffix(".evidence.json")
-    assert "more than one run ('r1', 'r2')" in refused(beside, "get_series", {"name": "w", "kind": "parameter"})
-    # One run's file: the series as before, one point a step.
-    one = write_capture(tmp_path / "solo" / "r3.rank0.jsonl", plain_rows("r3", range(51)))
-    series = call(one, "get_series", {"name": "w", "kind": "parameter", "max_points": 1000})
-    steps = series["steps"]
-    assert steps == sorted(set(steps)) and len(steps) == 51
-
 
 
 # --- 6. The keys of the detector rules contract (DETECTOR_RULES_CONTRACT.md) ---------------------

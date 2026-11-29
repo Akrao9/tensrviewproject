@@ -1,22 +1,6 @@
-"""Lane AB5 (wave AB): the readers' follow-ups of wave AA.
-
-1. Refused batches. Since wave AA the server writes `refused_batches` and `refused_batch_keys` on
-   a rank's entry of `watchdog.json` for a batch it refused whole because a key column was absent
-   or of another type (RS10). They are shown wherever dropped rows are (`runs.dropped_rows` and the
-   listing's note, `compare`, the MCP answers), under their own key and in their own words, and
-   are never added to the rows dropped. One fixture holds a refused batch, rows dropped for a null
-   key and rows dropped for an unsupported `schema_version`, with counts whose sums appear nowhere,
-   so no two of them can be combined by accident. A run with none of them reads as before.
-2. The MCP wording: no tool description says every dropped row had a null key; the descriptions
-   are pinned by an invariant over what each tool answers, so they cannot go stale silently.
-3. The store path of `compare`, end to end against a real `tensorquill-server` built in this
-   tree: rows sent over Flight (a null-key row, a row of schema version 7, a batch with no `step`
-   column and one with a text `attempt` column), the server's own `watchdog.json` and reports,
-   then `runs`, `compare` (from the reports alone, and with a rank's parts judged here), the
-   command line, the MCP `compare_runs`, and `tensorquill-server detect --run` over the stored rows.
-
-The hand-written statuses follow `server/src/watchdog.rs` (near line 1391), and the end-to-end test
-checks that the real server writes the same keys, so the fixture cannot drift from the server.
+"""The batches a server refused whole for a bad key column (`refused_batches` and `refused_batch_keys` on
+a rank's entry of `watchdog.json`, RS10), in every reader and in the evidence's `watchdog` block, kept
+apart from the rows it dropped, and end to end against a real server.
 """
 
 from __future__ import annotations
@@ -36,7 +20,32 @@ import pytest
 import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
+from tensorquill import runs
 from tensorquill import runs as runs_module
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane AB5 (wave AB): the readers' follow-ups of wave AA.
+#
+# 1. Refused batches. Since wave AA the server writes `refused_batches` and `refused_batch_keys` on
+#    a rank's entry of `watchdog.json` for a batch it refused whole because a key column was absent
+#    or of another type (RS10). They are shown wherever dropped rows are (`runs.dropped_rows` and the
+#    listing's note, `compare`, the MCP answers), under their own key and in their own words, and
+#    are never added to the rows dropped. One fixture holds a refused batch, rows dropped for a null
+#    key and rows dropped for an unsupported `schema_version`, with counts whose sums appear nowhere,
+#    so no two of them can be combined by accident. A run with none of them reads as before.
+# 2. The MCP wording: no tool description says every dropped row had a null key; the descriptions
+#    are pinned by an invariant over what each tool answers, so they cannot go stale silently.
+# 3. The store path of `compare`, end to end against a real `tensorquill-server` built in this
+#    tree: rows sent over Flight (a null-key row, a row of schema version 7, a batch with no `step`
+#    column and one with a text `attempt` column), the server's own `watchdog.json` and reports,
+#    then `runs`, `compare` (from the reports alone, and with a rank's parts judged here), the
+#    command line, the MCP `compare_runs`, and `tensorquill-server detect --run` over the stored rows.
+#
+# The hand-written statuses follow `server/src/watchdog.rs` (near line 1391), and the end-to-end test
+# checks that the real server writes the same keys, so the fixture cannot drift from the server.
+# --------------------------------------------------------------------------------------------------
+
 
 # Counts chosen so that no sum of two or three of them is any one of them, or any other count here.
 NULL_ROWS = 3  # rank 0, rows dropped for a null `step`
@@ -516,3 +525,54 @@ def test_compare_of_a_live_servers_store_shows_its_dropped_rows_and_refused_batc
     assert [report["rank"] for report in document["reports"]] == [0, 1]
     assert [report["last_step"] for report in document["reports"]] == [13, 11]
     assert "dropped_rows" not in json.dumps(document) and "refused" not in json.dumps(document)
+
+
+# --------------------------------------------------------------------------------------------------
+# Where the lanes of wave AB meet, on the tree that holds all of them.
+#
+# Lane AB5 added `runs.refused_batches`, the batches the server refused whole for a bad key column,
+# and shows them in the listing, `compare` and the MCP answers. The `watchdog` block of the evidence
+# (the all-ranks view's, and one rank's built from a server report) is built in `evidence.py`, lane
+# AB1's file, from `runs.dropped_rows` alone, and neither lane could change the other's file.
+#
+# Fail before (the trial tree without the change in `evidence.py`): neither block has
+# `refused_batches`, and a change in refused batches is no news to the watch loop's stamp.
+# --------------------------------------------------------------------------------------------------
+
+
+def _status(*entries: dict) -> dict:
+    return {"ranks": list(entries)}
+
+
+REFUSED = {"rank": 1, "refused_batches": 2, "refused_batch_keys": {"step": 2}}
+DROPPED = {"rank": 0, "dropped_rows": 5, "dropped_row_keys": {"step": 2, "unsupported_schema_version": 3}}
+
+
+def test_the_all_ranks_block_shows_refused_batches_apart_from_dropped_rows():
+    said = ev._dropped_rows_said(_status(DROPPED, REFUSED))
+    assert said["dropped_rows"]["rows"] == 5 and said["dropped_rows"]["rank_ranges"] == ev._rank_ranges([0], 8)
+    refused = said["refused_batches"]
+    assert refused == {"batches": 2, "by_key": {"step": 2}, "rank_ranges": ev._rank_ranges([1], 8),
+                       "note": runs.REFUSED_BATCHES_NOTE}
+    # A count of batches, of which the server counts one sent again once: not an upper bound,
+    # and in no count of rows.
+    assert "upper_bound" not in refused and "rows" not in refused
+
+
+def test_a_run_with_refused_batches_alone_has_that_key_and_no_dropped_rows():
+    said = ev._dropped_rows_said(_status({"rank": 0}, REFUSED))
+    assert set(said) == {"refused_batches"} and said["refused_batches"]["batches"] == 2
+
+
+def test_a_run_with_neither_has_a_block_as_before():
+    assert ev._dropped_rows_said(_status({"rank": 0}, {"rank": 1})) == {}
+    assert ev._dropped_rows_said(None) == {}
+    assert ev._rank_dropped_rows_said(_status({"rank": 0}), 0) == {}
+
+
+def test_one_ranks_block_carries_its_own_refused_batches_only():
+    status = _status({**DROPPED, **{k: v for k, v in REFUSED.items() if k != "rank"}}, {"rank": 1, "refused_batches": 7})
+    own = ev._rank_dropped_rows_said(status, 0)
+    assert own["dropped_rows"]["rows"] == 5
+    assert own["refused_batches"] == {"batches": 2, "by_key": {"step": 2}, "note": runs.REFUSED_BATCHES_NOTE}
+    assert ev._rank_dropped_rows_said(status, 1) == {"refused_batches": {"batches": 7, "note": runs.REFUSED_BATCHES_NOTE}}

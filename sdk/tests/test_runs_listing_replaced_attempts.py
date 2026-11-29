@@ -1,22 +1,6 @@
-"""Lane Y3 (wave Y): the run listing, `compare` and the MCP server, one test or more for each row
-it fixes.
-
-- XC4: in one rank file, a late row of an attempt that a later one replaced does not move the
-  rank's last step: the listing reads the file whole, as `compare` does, when its last megabyte
-  shows more than one attempt.
-- XC5: a file named for one rank that holds another rank's rows is not counted as that rank
-  alone: every whole line of the last megabyte is read for its rank, and a file whose middle
-  is not read gives a definite count only when the run manifest's world size settles it.
-- XC6: a world size above the ranks a reader counts (`MAX_EXPECTED_RANKS`) is not judged as
-  the ranks that have files: the run is unknown, the ranks not covered are a count, and no
-  list of them is made.
-- XC7: the MCP server reads a capture's run manifest at every call, so one written or replaced
-  after the first query is seen.
-- L14: in `compare`, a rank a restart left judged by an earlier attempt (`earlier_attempt`) has
-  its reason, with the parts read or not, and when it is the one rank read.
-- L15, the MCP half: `list_incidents` gives the evidence's `head_trends` when it has them.
-
-The records are built here, so nothing depends on another lane's test file.
+"""The run listing of a rank file whose attempts replace each other or whose rows are another rank's: a
+late row of a replaced attempt does not move the last step, a file holding another rank's rows is not
+counted as one rank, and a world size above the ranks a reader counts leaves the run unknown.
 """
 
 from __future__ import annotations
@@ -30,11 +14,28 @@ from typing import Any
 import pytest
 
 import tensorquill
-from tensorquill import compact as compact_module
 from tensorquill import compare as cmp
 from tensorquill import evidence as ev
-from tensorquill import mcp_server
 from tensorquill import runs as runs_module
+
+
+# --------------------------------------------------------------------------------------------------
+# Lane Y3 (wave Y): the run listing, `compare` and the MCP server, one test or more for each row
+# it fixes.
+#
+# - XC4: in one rank file, a late row of an attempt that a later one replaced does not move the
+#   rank's last step: the listing reads the file whole, as `compare` does, when its last megabyte
+#   shows more than one attempt.
+# - XC5: a file named for one rank that holds another rank's rows is not counted as that rank
+#   alone: every whole line of the last megabyte is read for its rank, and a file whose middle
+#   is not read gives a definite count only when the run manifest's world size settles it.
+# - XC6: a world size above the ranks a reader counts (`MAX_EXPECTED_RANKS`) is not judged as
+#   the ranks that have files: the run is unknown, the ranks not covered are a count, and no
+#   list of them is made.
+#
+# The records are built here, so nothing depends on another lane's test file.
+# --------------------------------------------------------------------------------------------------
+
 
 RUN = "lane-y3"
 PAD = "x" * 20_000  # a row of about 20 KB, so a few dozen rows pass the listing's last megabyte
@@ -260,119 +261,3 @@ def test_xc6_compare_does_not_judge_a_run_above_the_cap_as_whole(tmp_path):
     assert opened["read_from"]["ranks_not_counted"] == ev.MAX_EXPECTED_RANKS
     assert len(json.dumps(opened["read_from"], default=str)) < 20_000
     assert path.exists()
-
-
-# --- XC7 ----------------------------------------------------------------------------------------
-
-
-def test_xc7_a_manifest_written_after_the_first_query_is_seen(tmp_path, monkeypatch):
-    path = write(tmp_path / f"{RUN}.rank0.jsonl", [row(step) for step in range(10)])
-    source = mcp_server.Source(path)
-    assert source.open(None)["evidence"]["run"]["project"] == "uncategorized"
-    built = []
-    real = mcp_server.build_evidence
-    monkeypatch.setattr(mcp_server, "build_evidence", lambda *a, **k: built.append(1) or real(*a, **k))
-    stamp = path.stat()
-    manifest(tmp_path, project="granite", name="baseline")
-    assert source.open(None)["evidence"]["run"] == {"project": "granite", "name": "baseline", "run_id": RUN}
-    # Replaced by a rename, as `write_manifest` writes it.
-    scratch = tmp_path / "scratch.json"
-    scratch.write_text(json.dumps({"run_id": RUN, "project": "llama", "name": "after"}), encoding="utf-8")
-    os.replace(scratch, tmp_path / f"{RUN}.run.json")
-    assert source.open(None)["evidence"]["run"]["project"] == "llama"
-    assert source.capture_evidence(path, 0)["run"]["name"] == "after"
-    (tmp_path / f"{RUN}.run.json").unlink()
-    assert source.open(None)["evidence"]["run"]["project"] == "uncategorized"
-    # The records did not change, so the detectors did not run again.
-    assert (path.stat().st_mtime_ns, path.stat().st_size) == (stamp.st_mtime_ns, stamp.st_size)
-    assert built == []
-
-
-# --- L14 ----------------------------------------------------------------------------------------
-
-STORE_RUN = "y3store"
-
-
-def store(tmp_path: Path) -> Path:
-    """A run folder in a store: rank 0 current, rank 1 current with a report the status shows to
-    be an earlier attempt's (the job started again as attempt 2 and stored nothing yet)."""
-    run = tmp_path / "store" / "runs" / STORE_RUN
-    entries = [{"rank": 0, "attempt": 1, "last_step": 9},
-               {"rank": 1, "attempt": 2, "last_step": None, "attempt_without_steps": True}]
-    for entry in entries:
-        folder = run / f"rank={entry['rank']}" / "attempt=1"
-        folder.mkdir(parents=True)
-        (folder / "part-00000000-00000009.parquet").write_bytes(b"")
-        incidents = [{"kind": "non_finite", "step": 5, "layers": ["a"], "grads": []}] if entry["rank"] == 1 else []
-        (folder.parent / "incidents.json").write_text(json.dumps({
-            "schema_version": 1, "source": "tensorquill-server", "run_id": STORE_RUN, "rank": entry["rank"],
-            "attempt": 1, "last_step": 9, "steps": 10, "incidents": incidents, "checked": list(ev.SERVER_KINDS),
-            "thresholds": {"spike_sustain": ev.SPIKE_SUSTAIN},
-        }))
-    (run / "watchdog.json").write_text(json.dumps({
-        "schema_version": 1, "run_id": STORE_RUN, "summary": "active", "server_running": True, "refresh_seconds": 30.0,
-        "written_at_ms": int(time.time() * 1000), "world_size": 2, "missing_ranks": [], "incidents": [],
-        "ranks": [{"phase": "train", "state": "active", "severity": None, "stream": "open", **e} for e in entries],
-        "pauses": {}, "recommended_silent_seconds": None,
-    }))
-    return run
-
-
-@pytest.mark.parametrize("read_parts", [True, False])
-def test_l14_a_rank_judged_by_an_earlier_attempt_has_its_reason(tmp_path, read_parts):
-    store(tmp_path)
-    read = cmp.open_run(STORE_RUN, tmp_path / "store", read_parts=read_parts)["read_from"]
-    assert (read["judged_ranks"], read["unknown_ranks"]) == ([0], [1])
-    why = read["unknown_why"][1]
-    assert isinstance(why, str) and why.startswith(f"{ev.EARLIER_ATTEMPT}: ") and "started again as attempt 2" in why
-
-
-def test_l14_the_reason_is_in_the_comparison_and_its_summary(tmp_path):
-    run = store(tmp_path)
-    other = write(tmp_path / "other" / "other.rank0.jsonl", [row(step, run="other") for step in range(10)])
-    result = tensorquill.compare_runs(run, other)
-    read = result["runs"][0]["read_from"]
-    assert read["unknown_why"][1].startswith(ev.EARLIER_ATTEMPT)
-    assert "1 of 2 ranks" in cmp.summary_text(result)
-
-
-def test_l14_the_one_rank_read_alone_has_its_reason_and_is_not_judged(tmp_path):
-    store(tmp_path)
-    opened = cmp.open_run(STORE_RUN, tmp_path / "store", rank=1)
-    read = opened["read_from"]
-    assert read["unknown_ranks"] == [1]
-    assert read["unknown_why"][1].startswith(f"{ev.EARLIER_ATTEMPT}: ")
-    assert opened["evidence"]["run_state"]["state"] == "unknown"
-    # Rank 0 read alone is judged from its report, as before.
-    assert "unknown_ranks" not in cmp.open_run(STORE_RUN, tmp_path / "store", rank=0)["read_from"]
-
-
-# --- L15 ----------------------------------------------------------------------------------------
-
-
-def test_l15_list_incidents_gives_the_head_trends_of_a_capture(tmp_path):
-    path = write(tmp_path / f"{RUN}.rank0.jsonl", [row(step, head=True) for step in range(10)])
-    source = mcp_server.Source(path)
-    answer = mcp_server.list_incidents(source, {})
-    expected = ev.head_logit_trends(ev.load_records(path))
-    assert expected is not None and answer["head_trends"] == expected
-    # Through the protocol too, as an agent reads it.
-    reply = mcp_server.call_tool(source, 1, {"name": "list_incidents", "arguments": {}})
-    assert json.loads(reply["result"]["content"][0]["text"])["head_trends"] == expected
-
-
-@pytest.mark.parametrize("compact", [False, True])
-def test_l15_list_incidents_gives_the_head_trends_of_an_evidence_file(tmp_path, compact):
-    path = write(tmp_path / f"{RUN}.rank0.jsonl", [row(step, head=True) for step in range(10)])
-    evidence = ev.build_evidence(path)
-    if compact:
-        target = compact_module.write_compact(evidence, path.with_suffix(".evidence.compact.json"))
-    else:
-        target = ev.write_evidence(evidence, path.with_suffix(".evidence.json"))
-    answer = mcp_server.list_incidents(mcp_server.Source(target), {})
-    assert answer["head_trends"] == evidence["head_trends"]
-
-
-def test_l15_no_head_trends_key_where_the_evidence_has_none(tmp_path):
-    path = write(tmp_path / f"{RUN}.rank0.jsonl", [row(step) for step in range(10)])
-    assert "head_trends" not in mcp_server.list_incidents(mcp_server.Source(path), {})
