@@ -72,5 +72,13 @@ tempfile = "3"
 [profile.dev]
 debug = "line-tables-only"
 
+# The release binary, which is what the wheels carry: optimized across crates (thin LTO, one code
+# generation unit) and stripped of its symbols, so it is smaller and a panic's backtrace names no
+# function (its message still gives the file and line). A release build takes longer for it.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
 [profile.dev.package."*"]
 debug = false
