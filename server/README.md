@@ -237,6 +237,25 @@ ID the server does not take as a folder name, is listed with the reason and not 
 has no Flight listener in this version and is refused with `--listen`: a job that streams live and a
 folder read cannot feed one store. Give `--http-listen` to read what it stores through the read API.
 
+**The gzip form.** A rank's file in the gzip form, `<run_id>.rank<N>.jsonl.gz` (the SDK's
+`compress="gzip"`), is read a member at a time and gives the same lines, rows and counts as the
+plain form. Its offset counts the file's own compressed bytes and is always at a member's start, and
+the reader's progress counts those bytes too. A member not yet complete is no new line: the rank
+waits on it, as on a last line with no newline. A member a killed job left cut is passed over as one
+line skipped and counted (`lines_skipped`) once a complete member follows it; while nothing follows,
+it is waited on and not counted. A member whose text would pass 256 MiB is never complete and is
+read no further than that (the SDK writes members of at most 16 MiB). A server from before this form
+does not take a `.jsonl.gz` file up.
+
+**Two files of one rank.** When two files name one rank (both forms, or `r.rank07.jsonl` beside
+`r.rank7.jsonl`), a server at its start reads the one named as the SDK writes it, the plain form
+before the gzip one, and lists the other with the reason; the two are never merged. A file that
+comes later beside the one a rank is already followed from is not read while the server runs,
+whichever form it is: the followed file stays the rank's until the server stops, and the newcomer is
+listed as not read, with the file that is read and, where a restart would read the other one, that
+it is so until the server is restarted. If the followed file leaves the folder, nothing of the rank
+is read until a restart, and the listing says so.
+
 **The store.** Without `--store` the parts go to a store of the folder's own in your cache folder,
 `$XDG_CACHE_HOME/tensorquill/stores/<folder name>-<key>`, or
 `~/Library/Caches/tensorquill/stores/...` on macOS and `~/.cache/tensorquill/stores/...` elsewhere,
