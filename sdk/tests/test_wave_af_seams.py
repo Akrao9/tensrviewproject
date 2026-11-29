@@ -4,11 +4,16 @@ the page names, on the merged tree with its own server binary.
 No lane could run this: lane F built the check, lane C the readers and the command line, lane D
 the offline `detect`, each against the base's other halves. Each case's `expected` is the page's;
 nothing here is recomputed from the base.
+
+Two boundaries are held where the lane that built them tests them, on the same input with more
+asserted: `build_evidence` with either engine by test_lane_af_c_identity.py
+(`test_each_case_with_build_evidence`, which also asserts where the record is), and the offline
+`detect`, with and without `--run`, by test_lane_af_d_detect.py
+(`test_a_malformed_identity_field_is_refused_with_one_line_naming_it`).
 """
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import subprocess
@@ -40,22 +45,6 @@ def one_file(tmp_path: Path, body: dict) -> Path:
     path = tmp_path / "one.jsonl"
     path.write_text(json.dumps(body["given"]["record"]) + "\n")
     return path
-
-
-@pytest.mark.parametrize("name,body", ONE, ids=[n for n, _ in ONE])
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_a_reader_reads_a_valid_record_and_refuses_another_by_name(name, body, engine, tmp_path):
-    if engine == "rust":
-        binary()
-    expected = body["expected"][engine]
-    path = one_file(tmp_path, body)
-    if expected.get("reads"):
-        assert isinstance(ev.build_evidence(path, detectors=engine), dict)
-        return
-    with pytest.raises(identity.MalformedRecordError) as caught:
-        ev.build_evidence(path, detectors=engine)
-    assert caught.value.field == expected["field"]
-    assert expected["field"] in str(caught.value) and "one.jsonl" in str(caught.value)
 
 
 # Every case goes through a fresh `python -m tensorquill` in test_lane_af_c_identity.py
@@ -96,25 +85,6 @@ def test_the_row_is_refused_before_moved_is_touched(name, body):
     with pytest.raises(identity.MalformedRecordError):
         flight.record_to_row({**body["given"]["record"], "moe_top_k": 10**400}, moved=moved)
     assert moved == []
-
-
-@pytest.mark.parametrize("name,body", [(n, b) for n, b in ONE if "detect" in b["expected"]],
-                         ids=[n for n, b in ONE if "detect" in b["expected"]])
-@pytest.mark.parametrize("run", [False, True])
-def test_the_offline_detect_refuses_the_row_by_name(name, body, run):
-    pa = pytest.importorskip("pyarrow")  # the plain CPU jobs have none: the raw `detect` stream needs it
-
-    expected, field = body["expected"]["detect"], body["field"]
-    schema = flight.flight_schema()
-    row = flight.record_to_row(GOOD)
-    row[field] = body["given"]["record"][field]
-    out = io.BytesIO()
-    with pa.ipc.new_stream(out, schema) as writer:
-        writer.write_batch(pa.RecordBatch.from_pylist([row], schema=schema))
-    done = subprocess.run([binary(), "detect", *(["--run"] if run else [])], input=out.getvalue(),
-                          capture_output=True, timeout=60)
-    assert done.returncode == expected["exit"], done.stderr
-    assert expected["names"] in done.stderr.decode().strip().splitlines()[-1]
 
 
 def test_first_divergence_refuses_a_malformed_record_and_lists_no_provenance_key():

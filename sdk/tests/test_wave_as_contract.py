@@ -14,8 +14,10 @@ The page states how `tensorquill-server` reads a folder of the SDK's rank files 
   rules, written plainly below as functions. They are the page in code, not product code.
 - Targets, strict expected failures that name their lane and check the product path they name: the server's
   `--records` and what it stores, the restart through it and the folder never written into (lanes FR-1 and
-  FR-2); the stop notice, the beat file, the end batch on the stream and the `atexit` close (lane FR-3). The
-  lane turns each into an ordinary test by removing its mark when its change makes it pass.
+  FR-2); the stop notice, the beat file and the `atexit` close (lane FR-3). The lane turns each into an
+  ordinary test by removing its mark when its change makes it pass. The end batch on the stream is held by
+  lane FR-3's own test (test_lane_fr3_end_and_beat.py, `test_a_closed_session_s_stream_ends_with_its_end`),
+  which runs the same session and asserts more.
 
 The targets that need the server binary skip without it; those that need pyarrow skip without it. CI's server
 job has both.
@@ -35,7 +37,6 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import warnings
 from pathlib import Path
@@ -632,58 +633,6 @@ def test_the_folder_and_the_stream_say_the_same_end():
     assert by_name["folder_closed_reads_finished"]["expect"] == by_name["end_closed"]["expect"]
     assert (by_name["folder_stop_notice_reads_capture_stopped"]["expect"]
             == by_name["end_capture_stopped_every_beat_lost"]["expect"])
-
-
-def _metadata_server():
-    """An in-process stand-in for the server that keeps every batch's metadata and acknowledges it."""
-    pa = pytest.importorskip("pyarrow")
-    pflight = pytest.importorskip("pyarrow.flight")
-
-    class Server(pflight.FlightServerBase):
-        def __init__(self):
-            super().__init__("grpc://127.0.0.1:0")
-            self.metadata = []
-            self.rows = []
-            self.lock = threading.Lock()
-
-        def do_action(self, context, action):
-            return iter(())
-
-        def do_put(self, context, descriptor, reader, writer):
-            while True:
-                try:
-                    chunk = reader.read_chunk()
-                except StopIteration:
-                    return
-                metadata = json.loads(chunk.app_metadata.to_pybytes())
-                with self.lock:
-                    self.metadata.append(metadata)
-                    self.rows.append(0 if chunk.data is None else chunk.data.num_rows)
-                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"]}).encode()))
-
-    return Server()
-
-
-def test_a_closed_session_sends_its_end_on_the_stream(tmp_path):
-    server = _metadata_server()
-    try:
-        model = nn.Linear(4, 4)
-        opt = torch.optim.SGD(model.parameters(), lr=0.1)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            session = tensorquill.init(model, run_id="fr-end", every=1, sink=sink.JsonlSink(tmp_path / "fr-end.rank0.jsonl"),
-                                       endpoint=f"grpc://127.0.0.1:{server.port}", heartbeat_seconds=60.0)
-            _steps(model, opt, 3)
-            session.close()
-        batches = list(server.metadata)
-    finally:
-        server.shutdown()
-    assert batches, "the session sent no batch"
-    key, end = NAMES["end_version_key"], NAMES["end_key"]
-    assert all(b.get(key) == 1 for b in batches), f"a batch without {key}: 1"
-    assert end in batches[-1], f"the stream's last batch has no {end}"
-    assert batches[-1][end] == {"state": "closed", "outcome": "closed"}
-    assert server.rows[-1] == 0
 
 
 def test_a_script_that_ends_without_close_leaves_an_end_marker(tmp_path):

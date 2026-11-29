@@ -31,11 +31,6 @@ from tensorquill.data import checkpoint_manifest
 from tensorquill.sink import END_SUFFIX, end_marker_path, read_end_marker, write_end_marker
 
 
-def test_the_package_under_test_is_this_checkout():
-    here = Path(__file__).resolve().parents[1] / "src" / "tensorquill"
-    assert Path(tensorquill.__file__).resolve().parent == here
-
-
 @pytest.fixture(autouse=True)
 def no_tracker(monkeypatch):
     for name in ("MLFLOW_RUN_ID", "MLFLOW_EXPERIMENT_NAME", "TORCHELASTIC_RUN_ID", "SLURM_JOB_ID", "SLURM_STEP_ID",

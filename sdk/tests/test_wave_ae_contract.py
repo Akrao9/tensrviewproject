@@ -1,8 +1,9 @@
 """The cases of `WAVE_AE_CONTRACT.md`: separately clipped groups, a stall and a resume, several
 optimizers through one scaler, and an input that holds several run IDs.
 
-A `pin` is run here against the Python code of the tree, so behaviour the page keeps cannot move
-unnoticed. A `new` case is not built on the base: this file checks only that it is named on the
+A `pin` is run against the Python code of the tree through `answer` and `matches` below, by
+test_lane_ae6_detectors.py (sections 1, 2 and 4) and test_lane_ae8_readers.py (section 5), so
+behaviour the page keeps cannot move unnoticed. A `new` case is not built on the base: this file checks only that it is named on the
 page and well formed, and that its `today` (a record of the base, never recomputed) is not its
 target. The lane that builds a rule turns each new case into a test of its own engine.
 """
@@ -78,12 +79,6 @@ def test_the_file_holds_the_cases_the_page_names():
         assert f"`{name}`" in page, f"{name} is not named on the page"
         assert body["section"] in (1, 2, 4, 5) and body["says"] and body["given"] and body["expected"]
         assert ("today" in body) == (body["status"] == "new"), name
-
-
-@pytest.mark.parametrize("name,body", PINS, ids=[n for n, _ in PINS])
-def test_a_pin_holds_on_this_tree(name, body):
-    found = answer(body)
-    assert matches(found, body["expected"]), f"{found} is not {body['expected']}"
 
 
 @pytest.mark.parametrize("name,body", NEW, ids=[n for n, _ in NEW])

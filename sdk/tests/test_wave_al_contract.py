@@ -21,11 +21,12 @@ What runs here, on the base and on every lane's tree:
   has not landed). The lane named in its reason turns it into an ordinary test by removing the mark
   when its change makes it pass; a target that passes before that fails the run (strict).
 - Section 4 (step 2, merged at 0826958): the readers take a file with scalar-only records, which are
-  never a training step, on the Python path, both Rust paths, and a live server fed by `send_file`
+  never a training step, on both Rust paths (the Python path is test_lane_al4b_scalar_readers.py's), and a live server fed by `send_file`
   (the cases that name it but no lane's server test reads: `scalar_record_keys`,
   `scalar_not_a_training_step`).
-- Section 4.8, on `tensorquill.init` and `Session.log` themselves: a value logged late inside a compiled
-  function before the flush for a newly trainable parameter, and its eager twin.
+- Section 4.8, on `tensorquill.init` and `Session.log` themselves (a value logged late inside a compiled
+  function before the flush for a newly trainable parameter, and its eager twin): held by
+  `test_lane_al5b_late_drain.py`, which runs the same scenario and asserts more.
 
 Since step 2 landed every target of the wave's two steps passes on the joined tree (0826958) and is an
 ordinary test. The owner's two turns of lane AL-5's decisions (Nov 24; contract rows S9 and S10) and
@@ -251,11 +252,20 @@ def _engine(path: str, records: list[dict], kinds: list[str]) -> dict:
             "kind_checks": {k: (report["kind_checks"].get(k) or {}).get("value") for k in kinds}}
 
 
+# Engine paths another test runs on the same records with the same comparison, and so not run here:
+# `rust_raw` on every case, by test_lane_al3_typed_detect.py (`detect` on `records_stream`, one case
+# more); `python` on the three cases of section 1.5's layers, by test_lane_al4b_layers.py.
+HELD_ELSEWHERE = {"rust_raw"}
+PYTHON_HELD_ELSEWHERE = {"layers_entry_not_object", "layers_value_not_object", "layers_only_entries_not_object"}
+
+
 def _engine_params():
     out = []
     for case in ROWS:
         for path in ("python", "rust_raw", "rust_raw_v4"):
             if path not in case["paths"] or path not in case["expect"]:
+                continue
+            if path in HELD_ELSEWHERE or (path == "python" and case["name"] in PYTHON_HELD_ELSEWHERE):
                 continue
             pinned = case["today"].get(path) == case["expect"][path]
             landed = (case["name"], path) in LANDED
@@ -308,108 +318,7 @@ def test_each_engine_reports_what_the_clean_records_give(case, path):
         assert got["run_state"] == want["run_state"]
 
 
-@pytest.mark.parametrize("case", [c for c in SCALAR if "python" in c["paths"]],
-                         ids=[c["name"] for c in SCALAR if "python" in c["paths"]])
-def test_a_scalar_record_is_read_and_never_a_training_step(case):
-    """The readers take a file with scalar-only records (section 4): never a step judged, never
-    `repeated_steps`; the evidence equals the evidence of the training records alone. Step 2's target,
-    an ordinary test since it landed (lane AL-4', 0826958)."""
-    records = copy.deepcopy(case["records"])
-    training = [r for r in records if r.get("schema_version") != 2]
-    built = evidence.build_evidence(records, detectors="python")
-    alone = evidence.build_evidence(copy.deepcopy(training), detectors="python")
-    assert [i["kind"] for i in built["incidents"]] == [i["kind"] for i in alone["incidents"]]
-    assert built["kind_checks"] == alone["kind_checks"]
-    assert "repeated_steps" not in [i["kind"] for i in built["incidents"]]
-
-
 LEFT_OUT = "left out the scalar"
-UNFROZEN = "frozen when the session started"
-
-
-def _late_before_unfreeze(compiled: bool, every: int):
-    """Section 4.8's scenario: the first layer frozen at `init`; steps 0 and 1, each followed by an
-    evaluation under "eval" that logs `eval/x`; the layer is made trainable, so step 2's pre-step hook
-    flushes the ring (`_take_unfrozen`) before step 2 ends. Returns step 1's scalars, the value logged
-    after step 1 and the warnings. The evaluation is mirrored on wave AK's compiled tests, which run
-    unguarded on CI's whole matrix (torch 2.6 to 2.15).
-
-    Raises `RuntimeError`, never `AssertionError`, when the scenario itself is not reached (the
-    evaluation not compiled as one frame, or no unfreeze flush), so the strict target below cannot
-    pass for a wrong reason or fail for one."""
-    import warnings
-
-    import torch
-    from torch import nn
-
-    import tensorquill
-
-    torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 1))
-    model[0].requires_grad_(False)
-    sink = tensorquill.MemorySink()
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    session = None
-
-    def evaluate(x):
-        with torch.no_grad():
-            value = model(x).pow(2).mean()
-        session.log({"eval/x": value})
-        return value
-
-    counter = None
-    if compiled:
-        from torch._dynamo.testing import CompileCounter
-
-        torch._dynamo.reset()
-        counter = CompileCounter()
-        evaluate = torch.compile(evaluate, backend=counter, fullgraph=True)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        session = tensorquill.init(model, sink=sink, every=every, weights=1, updates=True, run_id="al_late",
-                                   heartbeat_seconds=None, stack_seconds=None)
-        try:
-            for step in range(3):
-                if step == 2:
-                    model[0].requires_grad_(True)  # trainable now: this step's pre-step hook flushes the ring
-                model(torch.randn(8, 4)).pow(2).mean().backward()
-                opt.step()  # the TensorQuill step ends here (auto_step)
-                opt.zero_grad()
-                if step in (0, 1):  # twice, so one frame for both shows nothing recompiled (section 4.8, item 3)
-                    with session.phase("eval"):
-                        logged = evaluate(torch.full((8, 4), float(step + 1))).item()
-        finally:
-            session.close()
-            if compiled:
-                torch._dynamo.reset()
-    messages = [str(w.message) for w in caught]
-    if compiled and counter.frame_count != 1:
-        raise RuntimeError(f"the evaluation compiled {counter.frame_count} frames, not one: the traced path was not taken")
-    if sum(UNFROZEN in m for m in messages) != 1:
-        raise RuntimeError(f"no flush for a newly trainable parameter: {messages}")
-    step_1 = next(r for r in sink.records if r["step"] == 1).get("scalars", {})
-    return step_1, logged, messages
-
-
-@pytest.mark.parametrize("every", [1, 4])
-def test_the_same_value_logged_eagerly_reaches_its_step(every):
-    """Case `scalar_eager_late_before_unfreeze`, pinned: the reference the compiled run must match."""
-    step_1, logged, messages = _late_before_unfreeze(False, every)
-    assert step_1.get("eval/x") == pytest.approx(logged)
-    assert not [m for m in messages if LEFT_OUT in m]
-
-
-@pytest.mark.parametrize("every", [1, 4])
-def test_a_value_logged_late_inside_a_compiled_function_reaches_its_step(every):
-    """Case `scalar_compiled_late_before_unfreeze`: on step 1's own record, as eagerly, and no left-out
-    warning. Lane AL-5's target (landed at 0826958): at the base the flush for the unfrozen layer wrote
-    step 1 without draining `_late_traced`, and the value was left out with a warning that named the
-    wrong cause."""
-    step_1, logged, messages = _late_before_unfreeze(True, every)
-    assert not [m for m in messages if LEFT_OUT in m]
-    assert step_1.get("eval/x") == pytest.approx(logged)
-
-
 # --- Section 4 on the Rust paths and a live server (step 2, merged at 0826958) -------------------------
 
 
