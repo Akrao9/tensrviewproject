@@ -21,6 +21,7 @@ import numbers
 import os
 import queue
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -662,6 +663,28 @@ def _warn(message: str, stacklevel: int = 2) -> None:
             pass
 
 
+def _from_signal_handler(error: BaseException) -> bool:
+    """Whether `error` was raised by a Python signal handler installed now (its traceback passes through one), not
+    by the code the signal interrupted: an `Exception` a handler raises inside a hand-over to the writer (an alarm's
+    `TimeoutError`) is the job's, raised on, not a failure of capture's that stops it. Asked only on the exception
+    path; never raises."""
+    try:
+        handlers = set()
+        for signum in signal.valid_signals():
+            handler = signal.getsignal(signum)
+            code = getattr(handler, "__code__", None) or getattr(getattr(handler, "__func__", None), "__code__", None)
+            if code is not None:
+                handlers.add(code)
+        tb = error.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code in handlers:
+                return True
+            tb = tb.tb_next
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def _short(error: BaseException) -> str:
     # One bounded line: it is written into a record and printed in the evidence, which joins
     # several routers' reasons with "; ".
@@ -1250,7 +1273,12 @@ class _WriterQueue(queue.Queue):
     """The writer's queue, which keeps the item the writer took last, so that the training thread can tell
     whether an item it was handing over when an exception cut the hand-over short is in (`holds`). The item
     is kept under the queue's lock, on the writer thread, which no signal handler runs on; it stays referenced
-    until the writer takes the next one."""
+    until the writer takes the next one.
+
+    The training thread puts through `offer`, which waits for the queue's lock at most `QUEUE_LOCK_SECONDS`: an
+    exception raised into the training thread inside `queue.Queue.put` (at the return of `Condition.__enter__`)
+    can leave the lock taken for good, and `put_nowait` would then wait on it for ever. The writer holds the
+    lock for a few microseconds a block, so a lock not free within that bound is taken as lost."""
 
     last_taken: Any = None
 
@@ -1259,11 +1287,55 @@ class _WriterQueue(queue.Queue):
         self.last_taken = item
         return item
 
-    def holds(self, item: Any) -> bool:
-        """Whether `item` was put: still in the queue, or the last item the writer took. Asked only before the
-        training thread puts another item, so an item taken earlier is the last taken."""
+    def _lock_lost(self) -> bool:
+        """Whether the lock stayed taken for `QUEUE_LOCK_SECONDS`. Only the training thread, the one signal handlers
+        run on, can lose it, so once it is seen free the `with` that follows waits at most for the writer's few
+        microseconds. The `with` takes it in C, with no point between its taking and the block where an exception
+        raised into this thread could come; `acquire(timeout=...)` returns to Python first, which has one (read
+        from CPython 3.12's bytecode, where handlers run at a call's return, a function's start and a backward jump;
+        the other versions CI runs are not read)."""
+        if not self.mutex.locked():
+            return False
+        for _ in range(100):  # the writer's hold: a few microseconds, so yield the interpreter first
+            time.sleep(0)
+            if not self.mutex.locked():
+                return False
+        ends = time.monotonic() + QUEUE_LOCK_SECONDS
+        while self.mutex.locked():
+            if time.monotonic() >= ends:
+                return True
+            time.sleep(0.0005)
+        return False
+
+    def holds(self, item: Any) -> bool | None:
+        """Whether `item` was put: still in the queue, or the last item the writer took; None when the queue's lock
+        stayed taken (`_lock_lost`). Asked only before the training thread puts another item, so an item taken
+        earlier is the last taken. Never waits longer than `QUEUE_LOCK_SECONDS` for a lost lock."""
+        if self._lock_lost():
+            return None
         with self.mutex:
             return self.last_taken is item or any(queued is item for queued in self.queue)
+
+    def offer(self, item: Any, timeout: float = 0.0) -> str:
+        """`put` that never waits on a lost lock: "put", "full" (no room within `timeout` seconds, none by default),
+        or "locked" (the lock stayed taken, `_lock_lost`; nothing was put)."""
+        if self._lock_lost():
+            return "locked"
+        with self.mutex:
+            ends = time.monotonic() + timeout
+            while self.maxsize > 0 and self._qsize() >= self.maxsize:
+                left = ends - time.monotonic()
+                if left <= 0:
+                    return "full"
+                self.not_full.wait(left)
+            self._put(item)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+            return "put"
+
+
+# How long the training thread waits for the writer queue's lock before it takes the lock as lost (`_WriterQueue`).
+QUEUE_LOCK_SECONDS = 1.0
 
 
 # The ring's lists, one entry per step in the ring, each as long as `_steps` once a step's commit has
@@ -1751,11 +1823,16 @@ def _install_scaler_watch(scaler: Any) -> _ScalerWatch:
     watch = _ScalerWatch(scaler.update, had_attribute)
 
     def update(*args: Any, **kwargs: Any) -> Any:
-        sessions = list(watch.sessions)
-        ends = [session._scaler_before_update(scaler) for session in sessions]
-        out = watch.original(*args, **kwargs)
-        for session, end in zip(sessions, ends):
-            session._scaler_after_update(end)
+        try:
+            sessions = list(watch.sessions)
+            ends = [session._scaler_before_update(scaler) for session in sessions]
+            out = watch.original(*args, **kwargs)
+            for session, end in zip(sessions, ends):
+                session._scaler_after_update(end)
+        except BaseException:
+            for session in list(watch.sessions):
+                session._take_back_step()  # an exception raised into this thread cut the step's end short
+            raise
         return out
 
     update = torch.compiler.disable(update)  # eagerly, as the optimizer hooks run (`Session._install`)
@@ -2162,6 +2239,12 @@ class Session:
         # wait (the author's decision on C03).
         self._queue: _WriterQueue = _WriterQueue(maxsize=_queue_blocks(every))
         self._handing: Any = None  # the item `_enqueue` was last given, for `_hand_over`
+        self._lock_gone = False  # the queue's lock stayed taken (`_queue_lost`): nothing puts again
+        # The step `_commit` is writing into the ring, until it is committed (`_take_back_step`).
+        self._commit_cut: tuple[int, int, int, bool] | None = None
+        self._launched: Any = None  # the pinned transfer the hand-over now running started (`_hand_over`)
+        self._update_moved = False  # the hand-over now running moved the newest update row to row 0 (`_hand_over`)
+        self._update_spare: torch.Tensor | None = None  # row 0 of `_ring_update` as it was before that move
         # Capture stopped for the rest of the session (`_stop`), and why: the sink's exception, or
         # the writer falling a full queue behind. Training goes on either way.
         self._stopped = False
@@ -2504,59 +2587,65 @@ class Session:
             self.record_grads()
 
     def _after_optimizer_step(self, optimizer: Any, args: Any, kwargs: Any) -> None:
-        if self._closed or not self._owns(optimizer):
-            return
-        if self._step_depth > 1:
-            self._step_depth -= 1
-            return
-        self._step_depth, self._outer_frame = 0, None
-        self._stepped = True
-        if (
-            not self._leading and self._ends_step is None
-            and callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
-        ):
-            # Under `step(closure)` the backward runs inside the step, after `_before_optimizer_step`
-            # judged whether this optimizer replaces the lead (L9): judged again now that it has run.
-            lead = self._lead() if self._lead is not None else None
-            if lead is not None and self._backward_since_lead() and self._shares_with_lead(optimizer, lead):
-                self._lead, self._leading, self._followers = weakref.ref(optimizer), True, False
-                self._since_lead.clear()
-        if self._leading:
-            self._mark_lead_grad(optimizer)
-        if self._stopped:
-            if self._leading and not self._commit_on_update:
-                self._count_stopped(None)
-            return
-        # An optimizer that steps after the lead ended the step (two optimizers on one model,
-        # `opt1.step(); opt2.step()`: Muon and AdamW, a GAN's two halves in one module) belongs to
-        # that step, which is still the newest in the ring (when it filled the ring, `_commit` kept
-        # it back): what it changes is written on that step's record, not the next one's. Under a
-        # loss scaler, `scaler.update()` ends the step after every optimizer has stepped, so
-        # nothing follows there; nor under `ends_step`, where another optimizer's step belongs to the
-        # step that ends next, so what it brings stays pending until then.
-        follows = not self._leading and not self._commit_on_update and bool(self._steps) and self._ends_step is None
-        if self.updates:
-            # Every optimizer that holds some of this model's parameters, not only the lead.
-            if follows and not self._update_recorded:
-                self._read_late_updates(optimizer)
-            else:
-                self._read_updates(optimizer)
-        if follows:
-            self._follow()
-        if not self._leading:
-            return
-        if self._grads_after_step and not self._grads_recorded and self._grads_wanted():
-            self.record_grads()
-        if self._snapshot_due and self._snapshot_before is not None:
-            self._snapshot_due = False
-            self._pending_checkpoint["optimizer"] = {
-                "entries_before": self._snapshot_before,
-                "entries_after": optimizer_entries(optimizer),
-                "step_after": optimizer_step_value(optimizer),
-            }
-        self._pending_lr = _learning_rates(optimizer)
-        if not self._commit_on_update:
-            self._commit(None)
+        try:
+            if self._closed or not self._owns(optimizer):
+                return
+            if self._step_depth > 1:
+                self._step_depth -= 1
+                return
+            self._step_depth, self._outer_frame = 0, None
+            self._stepped = True
+            if (
+                not self._leading and self._ends_step is None
+                and callable(kwargs.get("closure", args[1] if len(args) > 1 else None))
+            ):
+                # Under `step(closure)` the backward runs inside the step, after `_before_optimizer_step`
+                # judged whether this optimizer replaces the lead (L9): judged again now that it has run.
+                lead = self._lead() if self._lead is not None else None
+                if lead is not None and self._backward_since_lead() and self._shares_with_lead(optimizer, lead):
+                    self._lead, self._leading, self._followers = weakref.ref(optimizer), True, False
+                    self._since_lead.clear()
+            if self._leading:
+                self._mark_lead_grad(optimizer)
+            if self._stopped:
+                if self._leading and not self._commit_on_update:
+                    self._count_stopped(None)
+                return
+            # An optimizer that steps after the lead ended the step (two optimizers on one model,
+            # `opt1.step(); opt2.step()`: Muon and AdamW, a GAN's two halves in one module) belongs to
+            # that step, which is still the newest in the ring (when it filled the ring, `_commit` kept
+            # it back): what it changes is written on that step's record, not the next one's. Under a
+            # loss scaler, `scaler.update()` ends the step after every optimizer has stepped, so
+            # nothing follows there; nor under `ends_step`, where another optimizer's step belongs to the
+            # step that ends next, so what it brings stays pending until then.
+            follows = not self._leading and not self._commit_on_update and bool(self._steps) and self._ends_step is None
+            if self.updates:
+                # Every optimizer that holds some of this model's parameters, not only the lead.
+                if follows and not self._update_recorded:
+                    self._read_late_updates(optimizer)
+                else:
+                    self._read_updates(optimizer)
+            if follows:
+                self._follow()
+            if not self._leading:
+                return
+            if self._grads_after_step and not self._grads_recorded and self._grads_wanted():
+                self.record_grads()
+            if self._snapshot_due and self._snapshot_before is not None:
+                self._snapshot_due = False
+                self._pending_checkpoint["optimizer"] = {
+                    "entries_before": self._snapshot_before,
+                    "entries_after": optimizer_entries(optimizer),
+                    "step_after": optimizer_step_value(optimizer),
+                }
+            self._pending_lr = _learning_rates(optimizer)
+            if not self._commit_on_update:
+                self._commit(None)
+        except BaseException:
+            # A cut here takes the step in progress back (`_take_back_step`). One in a follower's read of an update
+            # for the step already committed (`follows`) leaves that record as far as it had got (a limit).
+            self._take_back_step()
+            raise
 
     def _takes_lead(self, optimizer: Any, lead: Any) -> bool:
         """Whether `optimizer`, which is not the lead, replaces it from this step on (L9): it holds a
@@ -2776,13 +2865,17 @@ class Session:
         return ends
 
     def _scaler_after_update(self, ends: bool) -> None:
-        if ends and self._commit_on_update and not self._closed and self._stopped:
-            self._count_stopped(None)
-            return
-        if ends and self._commit_on_update and not self._closed:
-            if self._pending_lr is None and self._lead is not None and self._lead() is not None:
-                self._pending_lr = _learning_rates(self._lead())
-            self._commit(None)
+        try:
+            if ends and self._commit_on_update and not self._closed and self._stopped:
+                self._count_stopped(None)
+                return
+            if ends and self._commit_on_update and not self._closed:
+                if self._pending_lr is None and self._lead is not None and self._lead() is not None:
+                    self._pending_lr = _learning_rates(self._lead())
+                self._commit(None)
+        except BaseException:
+            self._take_back_step()  # an exception raised into this thread cut the step's end short
+            raise
 
     def _record_scaler(self, scaler: Any) -> bool:
         # Read before `update()` resets them: whether any optimizer's gradients had an Inf
@@ -3799,19 +3892,24 @@ class Session:
             # the step is recorded. A bool only: not 1 or 0, and not a tensor, whose truth would be a
             # device sync (and so is its repr: the message names the type alone).
             raise TypeError(f"skipped must be True, False or None, not {type(skipped).__name__}")
-        if not self._grads_recorded and self._should_record_grads():
-            self.record_grads()
-        if lr is not None:
-            self._pending_lr = [float(lr)] if isinstance(lr, (int, float)) else [float(v) for v in lr]
-        if self._scaler is not None:
-            # An optimizer went through `scaler.step` (or `unscale_`) and `scaler.update()` has not
-            # run yet: its verdict, when it comes, is of the update this call ends. Read on the
-            # host, from the scaler's own dict, as a stopped session reads it (`_scaler_before_update`).
-            self._scaler_verdict_late = any(
-                state.get("found_inf_per_device")
-                for state in getattr(self._scaler, "_per_optimizer_states", {}).values()
-            )
-        self._commit(step, caller_skipped=skipped)
+        rates = None if lr is None else [float(lr)] if isinstance(lr, (int, float)) else [float(v) for v in lr]
+        try:
+            if not self._grads_recorded and self._should_record_grads():
+                self.record_grads()
+            if rates is not None:
+                self._pending_lr = rates
+            if self._scaler is not None:
+                # An optimizer went through `scaler.step` (or `unscale_`) and `scaler.update()` has not
+                # run yet: its verdict, when it comes, is of the update this call ends. Read on the
+                # host, from the scaler's own dict, as a stopped session reads it (`_scaler_before_update`).
+                self._scaler_verdict_late = any(
+                    state.get("found_inf_per_device")
+                    for state in getattr(self._scaler, "_per_optimizer_states", {}).values()
+                )
+            self._commit(step, caller_skipped=skipped)
+        except BaseException:
+            self._take_back_step()
+            raise
 
     def _router_refusals(self) -> dict[str, str]:
         """Each refused router's reason: why, and the fixes for how it was named (`_refusal`). On the
@@ -3993,116 +4091,106 @@ class Session:
         # The buffers the forward hooks write; their versions are kept over the zeroing below.
         hooked = ([self._act] if has_act else []) + self._counts_list
         hooked_versions = [buf._version for buf in hooked]
-        # From the first write to the ring to `_next_step`, an exception raised into this thread part way
-        # (a signal handler's: `sys.exit` in a SIGTERM handler, Ctrl-C's KeyboardInterrupt) would leave the
-        # ring's lists of unequal lengths, and the next block of steps raising IndexError on the writer, which
-        # stopped capture and lost the whole block. So the step is taken back whole and the exception goes on:
-        # its record is not written, the next step ended takes its number, and a value pending for it may be
-        # lost with it.
-        probe_off_written = self._probe_off_written
-        try:
-            if has_act and self._grads_recorded:
-                torch._foreach_copy_((self._ring_act[row], self._grad_ring()[row]), (self._act, self._grad))
-                torch._foreach_zero_((self._act, self._grad))
-            elif has_act:
-                self._ring_act[row].copy_(self._act)
-                self._act.zero_()
-            elif self._grads_recorded:
-                self._grad_ring()[row].copy_(self._grad)
-                self._grad.zero_()
-            self._ring_grad_seen.append(self._grads_recorded)
-            self._ring_weight_seen.append(
-                {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes} if weights_checked else False
-            )
-            if self._clip_recorded:
-                self._ring_clip[row].copy_(self._clip)
-                self._clip.zero_()
-            self._ring_clip_seen.append(self._clip_recorded)
-            if self._clip_step_calls > 1 and self._clip_recorded:
-                # Several clipping calls covered this model in the step (wave AE, section 1): the total
-                # in `clip_grad_norm` is right, but it was not made by one clip factor, so a reader must
-                # not split it by parameter. With one call, or none, or under compile, no key.
-                self._pending_amp = {**self._pending_amp, _CLIP_CALLS: self._clip_step_calls}
-            self._clip_step_calls = 0
-            self._clip_recorded = False
-            if self.updates:
-                no_optimizer = False
-                if self._update_recorded:
-                    self._ring_update[row].copy_(self._update)
-                    self._update.zero_()
-                elif not self.auto_step:
-                    self._update_why.setdefault(
-                        UPDATES_HOOKS_OFF,
-                        "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
-                    )
-                elif self._lead is None:
-                    # A step ended by `scaler.update()` with no optimizer of this model seen stepping:
-                    # one that steps copies of the weights, or a step the scaler skipped, where no
-                    # optimizer stepped at all. Which, `flush` tells from the record's `step_skipped`.
-                    no_optimizer = True
-                self._ring_no_optimizer.append(no_optimizer)
-                self._ring_update_seen.append(self._update_recorded)
-                self._update_recorded = False
-            if self._spread_recorded and self._spread is not None and self._ring_spread is not None:
-                self._ring_spread[row].copy_(self._spread)
-                self._spread.zero_()
-            self._ring_spread_seen.append(self._spread_recorded)
-            self._ring_scope.append(self._spread_scope if self._spread_recorded else None)
-            self._spread_scope = None
-            self._ring_obs_seen.append(observed)
-            if self._counts_list:
-                torch._foreach_copy_(
-                    [ring[row] for ring in self._ring_counts_list], self._counts_list
+        # From here to the store of `_commit_cut = None` below the step is not committed: an exception raised
+        # into this thread in between (a signal handler's: `sys.exit` in a SIGTERM handler, Ctrl-C) takes it back
+        # whole (`_take_back_step`, called by the hooks and `step()` that end a step).
+        self._commit_cut = (row, current, self._steps_committed, self._probe_off_written)
+        if has_act and self._grads_recorded:
+            torch._foreach_copy_((self._ring_act[row], self._grad_ring()[row]), (self._act, self._grad))
+            torch._foreach_zero_((self._act, self._grad))
+        elif has_act:
+            self._ring_act[row].copy_(self._act)
+            self._act.zero_()
+        elif self._grads_recorded:
+            self._grad_ring()[row].copy_(self._grad)
+            self._grad.zero_()
+        self._ring_grad_seen.append(self._grads_recorded)
+        self._ring_weight_seen.append(
+            {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes} if weights_checked else False
+        )
+        if self._clip_recorded:
+            self._ring_clip[row].copy_(self._clip)
+            self._clip.zero_()
+        self._ring_clip_seen.append(self._clip_recorded)
+        if self._clip_step_calls > 1 and self._clip_recorded:
+            # Several clipping calls covered this model in the step (wave AE, section 1): the total
+            # in `clip_grad_norm` is right, but it was not made by one clip factor, so a reader must
+            # not split it by parameter. With one call, or none, or under compile, no key.
+            self._pending_amp = {**self._pending_amp, _CLIP_CALLS: self._clip_step_calls}
+        self._clip_step_calls = 0
+        self._clip_recorded = False
+        if self.updates:
+            no_optimizer = False
+            if self._update_recorded:
+                self._ring_update[row].copy_(self._update)
+                self._update.zero_()
+            elif not self.auto_step:
+                self._update_why.setdefault(
+                    UPDATES_HOOKS_OFF,
+                    "the optimizer hooks are off, so call session.record_updates(optimizer) after each optimizer.step()",
                 )
-                torch._foreach_zero_(self._counts_list)
-            if hooked:
-                _restore_versions(hooked, hooked_versions)
-            self._grads_recorded = False
-            self._spread_recorded = 0
-            probe_due = self._cadence_probe()
-            self._steps.append(current)
-            self._ring_probe.append(None)
-            if self._probe_off is not None and not self._probe_off_written:
-                self._probe_off_written = True
-                self._ring_probe[-1] = {"not_run": self._probe_off}
-            self._ring_lr.append(self._pending_lr)
-            self._ring_ts.append(time.time())  # when the step ended, Unix seconds
-            self._pending_lr = None
-            self._ring_scalars.append(self._pending_scalars)
-            if caller_skipped is not None:
-                # What `step(skipped=...)` said, a Python bool beside the scaler's verdict (still on the
-                # device): the two are combined when the record is written (`_decode`).
-                self._pending_amp = {**self._pending_amp, _CALLER_SKIPPED: caller_skipped}
-            self._ring_amp.append(self._pending_amp)
-            if self._data_timing:
-                clock = time.perf_counter()
-                last, self._last_step_clock = self._last_step_clock, clock
-                # A pause that ended before this step did is left out (`set_phase`). One still under way
-                # (a phase a callback left behind) ran this step's training, so it counts, and the
-                # `set_phase("train")` below does not end it as a pause.
-                paused, self._paused_seconds, self._pause_began = self._paused_seconds, 0.0, None
-                self._ring_wait.append((self._pending_data_wait, None if last is None else max(clock - last - paused, 0.0)))
-                self._pending_data_wait = 0.0
-            else:
-                self._ring_wait.append(None)
-            self._pending_amp = {}
-            self._pending_scalars = {}
-            if self._data_step is not None:
-                self._ring_data.append(self._data_step.record())
-                self._data_step = DataStep()
-            else:
-                self._ring_data.append(None)
-            self._ring_checkpoint.append(self._pending_checkpoint or None)
-            self._pending_checkpoint = {}
-            self._next_step = current + 1
-            self._steps_committed += 1
-        except BaseException:
-            for name in _RING_LISTS:
-                del getattr(self, name)[row:]
-            self._next_step, self._probe_off_written = current, probe_off_written
-            if hooked:
-                _restore_versions(hooked, hooked_versions)
-            raise
+            elif self._lead is None:
+                # A step ended by `scaler.update()` with no optimizer of this model seen stepping:
+                # one that steps copies of the weights, or a step the scaler skipped, where no
+                # optimizer stepped at all. Which, `flush` tells from the record's `step_skipped`.
+                no_optimizer = True
+            self._ring_no_optimizer.append(no_optimizer)
+            self._ring_update_seen.append(self._update_recorded)
+            self._update_recorded = False
+        if self._spread_recorded and self._spread is not None and self._ring_spread is not None:
+            self._ring_spread[row].copy_(self._spread)
+            self._spread.zero_()
+        self._ring_spread_seen.append(self._spread_recorded)
+        self._ring_scope.append(self._spread_scope if self._spread_recorded else None)
+        self._spread_scope = None
+        self._ring_obs_seen.append(observed)
+        if self._counts_list:
+            torch._foreach_copy_(
+                [ring[row] for ring in self._ring_counts_list], self._counts_list
+            )
+            torch._foreach_zero_(self._counts_list)
+        if hooked:
+            _restore_versions(hooked, hooked_versions)
+        self._grads_recorded = False
+        self._spread_recorded = 0
+        probe_due = self._cadence_probe()
+        self._steps.append(current)
+        self._ring_probe.append(None)
+        if self._probe_off is not None and not self._probe_off_written:
+            self._probe_off_written = True
+            self._ring_probe[-1] = {"not_run": self._probe_off}
+        self._ring_lr.append(self._pending_lr)
+        self._ring_ts.append(time.time())  # when the step ended, Unix seconds
+        self._pending_lr = None
+        self._ring_scalars.append(self._pending_scalars)
+        if caller_skipped is not None:
+            # What `step(skipped=...)` said, a Python bool beside the scaler's verdict (still on the
+            # device): the two are combined when the record is written (`_decode`).
+            self._pending_amp = {**self._pending_amp, _CALLER_SKIPPED: caller_skipped}
+        self._ring_amp.append(self._pending_amp)
+        if self._data_timing:
+            clock = time.perf_counter()
+            last, self._last_step_clock = self._last_step_clock, clock
+            # A pause that ended before this step did is left out (`set_phase`). One still under way
+            # (a phase a callback left behind) ran this step's training, so it counts, and the
+            # `set_phase("train")` below does not end it as a pause.
+            paused, self._paused_seconds, self._pause_began = self._paused_seconds, 0.0, None
+            self._ring_wait.append((self._pending_data_wait, None if last is None else max(clock - last - paused, 0.0)))
+            self._pending_data_wait = 0.0
+        else:
+            self._ring_wait.append(None)
+        self._pending_amp = {}
+        self._pending_scalars = {}
+        if self._data_step is not None:
+            self._ring_data.append(self._data_step.record())
+            self._data_step = DataStep()
+        else:
+            self._ring_data.append(None)
+        self._ring_checkpoint.append(self._pending_checkpoint or None)
+        self._pending_checkpoint = {}
+        self._next_step = current + 1
+        self._steps_committed += 1
+        self._commit_cut = None  # the step is committed: this store is the point (`_take_back_step`)
         if self._phase != "train":
             # A committed training step is training stepping: whatever pause was announced is over.
             # This also clears a phase left behind by a callback that missed its end.
@@ -4123,6 +4211,65 @@ class Session:
             # the lead (`_after_optimizer_step`), is written on its own record. A run that hangs
             # or is killed in the next step has one step fewer on disk, never a block.
             self._flush(hold_newest=True)
+
+    def _take_back_step(self) -> None:
+        """An exception raised into the training thread (a signal handler's: `sys.exit` in a SIGTERM handler,
+        Ctrl-C's KeyboardInterrupt) cut short the end of a step: in the optimizer hook, `scaler.update()` or
+        `step()`, from where it reads the step's values to where `_commit` commits it. The rule: the step is
+        taken back whole and the exception goes on. Its record is not written and the next step ended takes its
+        number; what was pending for it is thrown away, so the next record holds only the next step's own values:
+        the ring rows and lists it had written are trimmed, the buffers the hooks and `record_grads` fill are
+        zeroed in place on the device (no sync) and their flags cleared, the pending learning rate, scaler
+        verdict, caller's skip, clip-call count, logged values, checkpoint, data step and data wait are reset,
+        and the step clock restarts, so the next record has no `step_time` (it would span two steps). A value
+        logged for the cut step is lost and said so in a warning. An exception out of the job's own
+        `scaler.update()` takes the step back too (that step did not end). A cut after the commit (in the probe or
+        the flush that follows it) leaves the step written; what is thrown away then is only the next step's
+        start, so its record has no `step_time`. Not covered: a cut in the training code itself (the forward, the backward) or in PyTorch's own code between
+        the optimizer's update and its hooks, whose partial values are carried into the step that ends next, as
+        before; and a cut in `step()` before its arguments are checked and converted. Never raises: the host
+        stores cannot fail, and a device buffer that cannot be zeroed is said in a warning (`_warn` never raises)."""
+        cut, self._commit_cut = self._commit_cut, None
+        if cut is not None:
+            row, current, steps_committed, probe_off_written = cut
+            for name in _RING_LISTS:
+                del getattr(self, name)[row:]
+            self._next_step, self._steps_committed, self._probe_off_written = current, steps_committed, probe_off_written
+        # The host's pending values first: plain stores, which cannot fail.
+        self._grads_recorded = self._clip_recorded = self._update_recorded = False
+        self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
+        self._stepped = self._foreign_stepped = False
+        lost = sorted(self._pending_scalars)
+        self._pending_lr, self._pending_amp, self._pending_scalars, self._pending_checkpoint = None, {}, {}, {}
+        if self._data_step is not None:
+            self._data_step = DataStep()
+        self._pending_data_wait, self._paused_seconds, self._last_step_clock = 0.0, 0.0, None
+        # Then the device's, each buffer on its own, so one that fails leaves the others zeroed. A buffer left
+        # unzeroed is said once, and its flag is already cleared, so it is not read for the next step.
+        failed = []
+        try:
+            hooked = [buf for buf in [self._act, *self._counts_list] if buf is not None and buf.numel() > 0]
+            versions = [buf._version for buf in hooked]
+            others = [getattr(self, name, None) for name in ("_grad", "_clip", "_update", "_spread")]
+        except Exception as error:  # noqa: BLE001  the training's own exception is what goes on
+            hooked, versions, others = [], [], []
+            failed.append(error)
+        for buf in hooked + others:
+            if isinstance(buf, torch.Tensor) and buf.numel() > 0:
+                try:
+                    buf.zero_()
+                except Exception as error:  # noqa: BLE001
+                    failed.append(error)
+        if hooked:
+            _restore_versions(hooked, versions)
+        if failed:
+            _warn(f"TensorQuill could not clear a buffer of the step it took back ({_short(failed[0])}); the next "
+                  "step's activation statistics or router counts may include that step's.", stacklevel=3)
+        if lost:
+            shown = ", ".join(repr(n) for n in lost[:5]) + (f" and {len(lost) - 5} more" if len(lost) > 5 else "")
+            _warn(f"TensorQuill left out the scalar{'s' if len(lost) != 1 else ''} {shown}, logged for step "
+                  f"{self._next_step}: an exception raised during that step's end (as a signal handler's) cut it short, "
+                  "so its record is not written and the next step ended takes its number.", stacklevel=3)
 
     def _cadence_probe(self) -> bool:
         return self._probe_fn is not None and self._cadence(self.probe_every)
@@ -4166,6 +4313,8 @@ class Session:
                     return
                 self._hand_over(self._put, ([],))
             except Exception as error:  # noqa: BLE001
+                if _from_signal_handler(error):
+                    raise  # the job's own, not the queuing's (`_flush`)
                 self._stop(error, f"queuing the scalar-only records raised {_short(error)}", reason="flush_error")
 
     def _hand_over(self, hand: Callable[..., None], *args: Any, **kwargs: Any) -> None:
@@ -4173,21 +4322,37 @@ class Session:
         for the writer, its put the last thing it changes. An exception raised into this thread part way (a
         signal handler's, as in `_commit`) would leave the ring's lists part reset, or the item taken and not
         queued: the next block then raised IndexError on the writer, or its steps were lost. So when the
-        exception came before the item was put, the ring is set back as it was, and the exception goes on: the
-        next flush (`close()`, the next step) hands it over again, with the notes said once that it had taken.
-        One that came after the put leaves the hand-over done. Host state only: a device row the hand-over had
-        changed (a held step's update row, `_hold_newest`) is not set back, and a pinned buffer taken for the
-        item is not given back. On the training thread, once a block: nineteen attributes read and five small sets copied."""
+        exception came before the item was put, the ring is set back as it was, with the notes said once that
+        the hand-over had taken, row 0 of the update ring if the hand-over had moved the newest step's row there
+        (`_hold_newest`), and the pinned transfer it had started given back; the exception goes on, and the next
+        flush (`close()`, the next step) hands the ring over again. One that came after the put leaves the
+        hand-over done. When the queue's lock stayed taken, whether the item is in cannot be known: nothing is
+        set back, so no step can be written twice nor a value land on another step's record, and capture stops
+        (`_queue_lost`), so the block may be lost.
+
+        Limits: a second exception raised into this thread while the ring is being set back leaves it part set
+        back. On the training thread, once a block: nineteen attributes read and five small sets copied."""
         saved = [getattr(self, name) for name in _RING_STATE]
         said = [getattr(self, name).copy() for name in _NOTES_SAID]
-        self._handing = None
+        self._handing = self._launched = None
+        self._update_moved = False
         try:
             hand(*args, **kwargs)
         except BaseException:
             item = self._handing
-            if item is None or not self._queue.holds(item):
+            held = None if item is None else self._queue.holds(item)
+            if held is None and item is not None:
+                self._queue_lost()
+            elif not held:
                 for name, value in zip(_RING_STATE + _NOTES_SAID, saved + said):
                     setattr(self, name, value)
+                try:
+                    if self._update_moved and self._update_spare is not None:
+                        self._ring_update[0].copy_(self._update_spare)
+                    if self._launched is not None:
+                        self._launched.drop()
+                except Exception:  # noqa: BLE001  the training's own exception is what goes on
+                    pass
             raise
 
     def _clear_ring_lists(self) -> None:
@@ -4230,6 +4395,8 @@ class Session:
         try:
             self._hand_over(self._flush_ring, hold_newest=hold_newest)
         except Exception as error:  # noqa: BLE001
+            if _from_signal_handler(error):
+                raise  # the job's own (an alarm's timeout), not the flush's: set back and raised on (`_hand_over`)
             self._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
 
     def _take_unfrozen(self) -> None:
@@ -4591,7 +4758,7 @@ class Session:
         # A one-step ring that is held (`every=1`) puts no block now: the scalar-only records wait for the
         # release, as they do on the blocking path.
         records = None if hold_newest and n == 1 else self._gather_scalar_records(moves)
-        transfer = self._launch(moves)  # before the ring changes below (`_ring_update[0]`)
+        transfer = self._launched = self._launch(moves)  # before the ring changes below (`_ring_update[0]`)
         no_optimizer, grad_seen, weight_seen = self._ring_no_optimizer, self._ring_grad_seen, self._ring_weight_seen
         steps, lrs, stamps, data_rows, waits, probes = (self._steps, self._ring_lr, self._ring_ts, self._ring_data,
                                                         self._ring_wait, self._ring_probe)
@@ -4630,7 +4797,7 @@ class Session:
             self._ring_update_seen = update_seen[-1:]
             self._ring_obs_seen, self._ring_scope = obs_seen[-1:], scopes[-1:]
             if self.updates and n > 1:
-                self._ring_update[0].copy_(self._ring_update[n - 1])
+                self._move_newest_update(n)
             if n == 1:
                 return  # queued with its release (`_settle_release`), so the queue counts one block a step
         self._enqueue_pending(item)
@@ -4658,7 +4825,7 @@ class Session:
             "grad_why": self._new_grad_why(),
         }
         data["records"] = self._gather_scalar_records(moves)
-        transfer = self._launch(moves)
+        transfer = self._launched = self._launch(moves)
         self._clear_ring_lists()
         self._enqueue_pending(_Pending("release", data, transfer, source=held["source"]))
 
@@ -4667,7 +4834,8 @@ class Session:
         moves = _Moves()
         records = self._gather_scalar_records(moves)
         if records is not None:
-            self._enqueue_pending(_Pending("records", {"records": records}, self._launch(moves)))
+            transfer = self._launched = self._launch(moves)
+            self._enqueue_pending(_Pending("records", {"records": records}, transfer))
 
     def _new_update_why(self, snapshot: Mapping[str, str]) -> dict[str, str]:
         """The update notes not yet written: the training thread's as gathered, then the writer's own."""
@@ -4805,8 +4973,20 @@ class Session:
         self._ring_update_seen = block["update_seen"][-1:]
         self._ring_obs_seen, self._ring_scope = block["obs_seen"][-1:], block["scopes"][-1:]
         if self.updates and n > 1:
-            self._ring_update[0].copy_(self._ring_update[n - 1])
+            self._move_newest_update(n)
         return None if last else first
+
+    def _move_newest_update(self, n: int) -> None:
+        """Row `n - 1` of the update ring, the step kept back, moved to row 0, its row now. Row 0 as it was is kept
+        first (`_update_spare`), so a hand-over cut after the move and before its put sets it back (`_hand_over`):
+        the block handed over again reads its first step's own update size. Two device copies of one row, no sync,
+        once a block with `updates=True`."""
+        row = self._ring_update[0]
+        if self._update_spare is None or self._update_spare.shape != row.shape:
+            self._update_spare = torch.empty_like(row)
+        self._update_spare.copy_(row)
+        self._update_moved = True
+        row.copy_(self._ring_update[n - 1])
 
     def _split_newest(self, block: dict[str, Any], act_size: int) -> tuple[dict[str, Any], dict[str, Any]]:
         """`_hold_newest`'s split of a block already on the CPU: the steps but the newest, and the newest.
@@ -4912,31 +5092,41 @@ class Session:
     def _enqueue(self, item: Any) -> None:
         """`_put`'s hand-over, for a block or a pinned path's item (`_Pending`): never waits while training."""
         self._handing = item
-        try:
-            if self._close_by is None:
-                self._queue.put_nowait(item)
-            else:
-                # In `close()` no training step waits, and a writer that is slow but working gets
-                # until the close's deadline to make room for the last block.
-                self._queue.put(item, timeout=max(self._close_by - time.monotonic(), 0.0))
-        except queue.Full:
-            if isinstance(item, _Pending):
-                item.queued = False
-                item.transfer.drop()
-                if item.source is not None and not item.source.queued:
-                    item.source.transfer.drop()  # a one-step ring's flush, which went with its release
-            blocks = self._queue.maxsize
-            if self._close_by is not None:
-                self._stop(RuntimeError(f"the writer had not made room for the last block within {CLOSE_SECONDS:g} s "
-                                        "at close"), reason="close_timeout")
-                return
-            # The writer never waits for NVML (system.py, the author's decision on L2): only the sink.
-            cause = ("for example on a stalled network filesystem (pass sink=tensorquill.JsonlSink(path) on "
-                     "local disk)")
-            self._stop(RuntimeError(
-                f"the writer fell {blocks} blocks ({_queue_rings(self.every) * self.every} steps) behind training, "
-                f"{cause}"
-            ), reason="writer_behind")
+        # In `close()` no training step waits, and a writer that is slow but working gets until the close's
+        # deadline to make room for the last block.
+        done = self._queue.offer(item, 0.0 if self._close_by is None else max(self._close_by - time.monotonic(), 0.0))
+        if done == "put":
+            return
+        if isinstance(item, _Pending):
+            item.queued = False
+            item.transfer.drop()
+            if item.source is not None and not item.source.queued:
+                item.source.transfer.drop()  # a one-step ring's flush, which went with its release
+        if done == "locked":
+            self._queue_lost()
+            return
+        blocks = self._queue.maxsize
+        if self._close_by is not None:
+            self._stop(RuntimeError(f"the writer had not made room for the last block within {CLOSE_SECONDS:g} s "
+                                    "at close"), reason="close_timeout")
+            return
+        # The writer never waits for NVML (system.py, the author's decision on L2): only the sink.
+        cause = ("for example on a stalled network filesystem (pass sink=tensorquill.JsonlSink(path) on "
+                 "local disk)")
+        self._stop(RuntimeError(
+            f"the writer fell {blocks} blocks ({_queue_rings(self.every) * self.every} steps) behind training, "
+            f"{cause}"
+        ), reason="writer_behind")
+
+    def _queue_lost(self) -> None:
+        """The writer queue's lock stayed taken (`_WriterQueue._lock_lost`): capture stops, with one warning, and
+        nothing waits on that lock again (`_stop` and `close()` put through `offer`). The writer, a daemon
+        thread, stays blocked on it, and `close()` waits for it only within its bound: the writer never ends, so no
+        stop notice is written and the file reads as cut off (`not_closed`), never as closed."""
+        self._lock_gone = True
+        self._stop(RuntimeError(
+            f"the writer queue's lock stayed taken for {QUEUE_LOCK_SECONDS:g} s, as an exception raised into the "
+            "training thread inside the queue's put can leave it"), reason="flush_error")
 
     def _scalar_rows_one_by_one(self, pending: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The scalar-only records' values when moving them off the device together raised: each tensor
@@ -5017,10 +5207,8 @@ class Session:
             source.transfer.drop()  # a one-step ring's flush that waited for its release (pinned path)
         self._probe_owed = False
         self._scalar_records = []  # lost with the steps not yet handed to the writer (contract section 4.2)
-        try:  # an idle writer ends now; a busy one ends once the queue is empty (`_drain`)
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        if not self._lock_gone:
+            self._queue.offer(None)  # an idle writer ends now; a busy one ends once the queue is empty (`_drain`)
         for undo in (lambda: _unwatch_clipping(self), lambda: datawait.unwatch(self), self._unwatch_mirror):
             try:
                 undo()
@@ -5247,9 +5435,10 @@ class Session:
             # none at all): a block with no steps does (`_decode`).
             self._put_scalar_records()
         if not self._stopped:
-            try:
-                self._queue.put(None, timeout=max(deadline - time.monotonic(), 0.0))
-            except queue.Full:
+            done = self._queue.offer(None, max(deadline - time.monotonic(), 0.0))
+            if done == "locked":
+                self._queue_lost()
+            elif done == "full":
                 self._stop(RuntimeError(f"the writer had not taken what was left within {budget:g} s at close"),
                            reason="close_timeout")
         left = max(deadline - time.monotonic(), 0.0)
