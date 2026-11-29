@@ -5992,3 +5992,45 @@ fn r10_a_start_that_gave_up_leaves_the_live_servers_lock_file() {
         "the ingest server's exit removes it"
     );
 }
+
+/// Round 11: the ports tried again on IPv6 ([::1]): no connection taken on Flight while the read API's port is held by
+/// a stranger, then, once it is let go, both bound and served.
+#[test]
+fn r11_ports_tried_again_on_ipv6_are_held_by_none_then_served() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(store_lock::LOCK_FILE), "").unwrap();
+    let stranger = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let http = stranger.local_addr().unwrap().to_string();
+    let flight = std::net::TcpListener::bind("[::1]:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let mut process = server_process_with(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            &flight,
+            "--http-listen",
+            &http,
+            "--catalog",
+            "off",
+        ],
+        dir.path(),
+        &[("TENSORQUILL_TEST_STORE_NO_LOCKS", "1")],
+    );
+    let accepted = accepted_while_running(&mut process, &flight, Duration::from_secs(3));
+    assert_eq!(
+        accepted, 0,
+        "Flight accepted {accepted} connections on [::1] while --http-listen was tried again"
+    );
+    drop(stranger);
+    let said = process.wait_said("http on");
+    assert!(said.contains(&format!("listening on {flight}")), "{said}");
+    assert!(http_get(&http, "/healthz").starts_with("HTTP/1.1 200"), "{said}");
+    assert!(flight_answers(&flight));
+    assert_eq!(process.stop().0, Some(0));
+}
