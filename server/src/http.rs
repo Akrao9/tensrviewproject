@@ -76,10 +76,12 @@
 //! `busy_after` (2 s), longer while shares come back, and is then `503 busy` with a `Retry-After` that
 //! says what the wait stands for (the time the overdraft lane's holder needs at its client's pace, when
 //! that lane is what is not free; else the seconds waited). On this Mac a client that reads steadily but
-//! slowly is still closed by the write timeout, at 34 to 38 s, when its kernel lets the window open only in bursts
-//! more than 30 s apart: reading 1 KiB at a time from a 50 s answer, 1 KiB/s was closed with the default receive
-//! buffer (which grew to 1.7 MB) and 4 KiB/s and faster were kept; through an 8 KiB `SO_RCVBUF` (grown to 280
-//! to 520 KB), 8 and 16 KiB/s were closed and 24 KiB/s and faster were kept (release build, Nov 28, 2026).
+//! slowly can still be closed by the write timeout, at 34 to 38 s, the server having seen no 4 KiB more
+//! acknowledged for 30 s while the client's kernel grew its receive buffer (to 0.2 to 1.7 MB); why the
+//! acknowledgements stop that long was not isolated. Reading a 16 MiB page 1 KiB at a time (release build,
+//! Nov 28, 2026): closed were 1 KiB/s with the default receive buffer, 8 KiB/s through a 4 or 8 KiB
+//! `SO_RCVBUF`, and 16 KiB/s through 8 KiB once of two; kept over 150 s were 4 KiB/s with the default
+//! buffer, 16 to 32 KiB/s through 4 KiB and 24 KiB/s through 8 KiB.
 //!
 //! **Who may read.** Every request but `/healthz` is checked for its host and `Origin` (D23, Q23, Q24):
 //! the host is the request target's authority when the target is in absolute form (RFC 9112, section

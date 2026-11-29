@@ -597,6 +597,10 @@ async fn objects_out_of_step_order_are_held_against_one_budget_together() {
     .unwrap();
     assert_eq!(status, 503, "{body}");
     assert!(body.contains("out of step order"), "{body}");
+    assert!(
+        body.contains("would hold 1200000 points"),
+        "the read's count, both objects': {body}"
+    );
 }
 
 /// Item 5: `/healthz` past the cap is answered while the refusal places fill again and again with heads

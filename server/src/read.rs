@@ -4496,7 +4496,8 @@ impl<'a> ScalarMerge<'a> {
                 })
                 .map_err(|cause| ReadError::unreadable(&object.location, cause))?;
                 if held.saturating_add(points.saturating_mul(SORTED_POINT_BYTES)) > cap {
-                    return Err(ReadError::out_of_order(points, cap));
+                    // The read's count: the objects sorted before this one and this one's.
+                    return Err(ReadError::out_of_order(held / SORTED_POINT_BYTES + points, cap));
                 }
                 held += points.saturating_mul(SORTED_POINT_BYTES);
                 (hold.charge)(held);
