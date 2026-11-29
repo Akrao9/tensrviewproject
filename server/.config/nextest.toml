@@ -1,0 +1,27 @@
+# cargo-nextest's settings for this crate. CI's server-rust job runs `cargo nextest run --profile ci`.
+#
+# nextest runs each test in a process of its own, as many at a time as the machine has cores, across every test
+# program, where `cargo test` runs one test program at a time with its tests as threads of one process. What that
+# changes here, read on Nov 29, 2026:
+# - the counting allocators of lane_an2_round8_memory_test.rs and lane_an2_round10_memory_test.rs count one test's
+#   process only, so their tests no longer see each other's rows (the round-ten file's ONE_AT_A_TIME mutex is then
+#   not needed, and is harmless);
+# - the tests of lane_fr2_folder_test.rs that use the default Flight port take a file lock in the target's temporary
+#   folder, which holds across processes as it did across threads;
+# - lane_fr4_end_and_beat_test.rs keeps its two heaviest tests apart with a mutex (HEAVY), which separate processes
+#   do not share: the group below keeps them apart instead.
+
+[profile.ci]
+fail-fast = false
+# Each ignored test is named in the log as skipped, as `cargo test` names it as ignored.
+status-level = "skip"
+
+[profile.ci.junit]
+path = "junit.xml"
+
+[test-groups]
+fr4-heavy = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary(=lane_fr4_end_and_beat_test) & (test(=ranks_of_a_run_let_go_of_that_come_back_at_once_bring_every_rank_back) | test(=letting_go_of_many_runs_in_one_pass_is_linear))'
+test-group = 'fr4-heavy'
