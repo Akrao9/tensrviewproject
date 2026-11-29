@@ -370,4 +370,4 @@ catalog off (one file, one server), and so do a viewer and a read-only server.
 
 ## License
 
-Licensed under either of Apache License, Version 2.0 or the MIT license, at your option. 
+Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.
