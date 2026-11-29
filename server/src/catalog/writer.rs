@@ -356,7 +356,7 @@ impl Writer {
             }
             Message::Failed { runs, error } => {
                 self.wait_for_tick = true;
-                eprintln!("tensorquill-server: the catalog is behind the store ({error}); it reads them again at its next tick");
+                crate::say_err!("tensorquill-server: the catalog is behind the store ({error}); it reads them again at its next tick");
                 match runs {
                     Some(runs) => runs.iter().for_each(|run| self.shared.dropped(run)),
                     None => self.shared.dropped(""),
@@ -442,7 +442,7 @@ impl Writer {
         if let Some(why) = failed {
             self.memo.discard();
             self.wait_for_tick = true;
-            eprintln!(
+            crate::say_err!(
                 "tensorquill-server: the catalog could not apply {} messages ({why}); their runs are read again from the store at its next tick",
                 messages.len()
             );

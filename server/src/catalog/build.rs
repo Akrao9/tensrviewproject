@@ -140,7 +140,7 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
         match read_doc(&storage, &["runs", &run, "watchdog.json"]).await {
             Ok(status) => statuses.push((run, status, status_seq)),
             Err(error) => {
-                eprintln!("tensorquill-server: the catalog cannot read the status of {run}: {error}");
+                crate::say_err!("tensorquill-server: the catalog cannot read the status of {run}: {error}");
                 failed.push(run);
             }
         }
@@ -171,7 +171,7 @@ pub(crate) async fn sweep(storage: Storage, sender: mpsc::Sender<Message>, share
                 }
             }
             Err(error) => {
-                eprintln!("tensorquill-server: the catalog cannot read {run} from the store: {error}");
+                crate::say_err!("tensorquill-server: the catalog cannot read {run} from the store: {error}");
                 failed.push(run);
             }
         }

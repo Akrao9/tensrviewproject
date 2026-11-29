@@ -39,7 +39,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 
 /// One line on standard error, as `eprintln!` writes it, but never a panic: a standard error that is closed or
 /// fails drops the line (lane FR-2, round 8: `eprintln!` panics there, and a server must not stop for it). For the
-/// lines of `main.rs`, `store_lock.rs` and `folder/`.
+/// lines of every module of the server: none of them writes to standard error with `eprintln!`.
 #[macro_export]
 macro_rules! say_err {
     ($($arg:tt)*) => {{

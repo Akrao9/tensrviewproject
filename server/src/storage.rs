@@ -771,7 +771,7 @@ impl Storage {
                     .ok()
                     .and_then(|document| AttemptOrder::from_json(&document));
                 if order.is_none() {
-                    eprintln!(
+                    crate::say_err!(
                         "tensorquill-server: {ATTEMPTS_FILE} of {run_id} rank {rank} cannot be read; its attempts are taken in numeric order"
                     );
                 }
