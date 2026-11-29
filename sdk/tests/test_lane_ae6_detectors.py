@@ -71,7 +71,7 @@ def test_each_case_gives_its_expected_answer(name):
 
 @pytest.mark.parametrize("name", NAMES)
 def test_each_case_gives_its_expected_answer_through_build_evidence(name):
-    body, expected = CASES[name], CASES[name]["expected"]
+    expected = CASES[name]["expected"]
     evidence = _evidence(name)
     if "update_spike_step" in expected:
         hit = _incident(evidence, "update_spike")
