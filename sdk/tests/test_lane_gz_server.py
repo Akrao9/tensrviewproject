@@ -51,7 +51,8 @@ def _env(tmp_path: Path) -> dict:
 
 class _Listening:
     def __init__(self, tmp_path: Path, store: Path) -> None:
-        self.process = subprocess.Popen([str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store)],
+        self.process = subprocess.Popen([str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store),
+                                         "--watchdog-seconds", "0.5"],
                                         stdout=subprocess.PIPE, text=True, env=_env(tmp_path))
         line = self.process.stdout.readline()
         self.endpoint = f"grpc://127.0.0.1:{int(line.rsplit(':', 1)[1])}"
@@ -216,3 +217,60 @@ def test_the_disk_reserve_reason_passes_through_the_folder_route(tmp_path):
     assert '"capture_stopped"' in found and '"disk_reserve"' in found
     run_state = evidence.build_evidence(store / "runs" / "gzr")["run_state"]
     assert run_state["state"] != "healthy" and "disk_reserve" in json.dumps(run_state)
+
+
+def _train(model, session, steps: int) -> None:
+    import torch
+
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    for step in range(steps):
+        optimizer.zero_grad()
+        model(torch.randn(16, 8)).pow(2).mean().backward()
+        session.log({"train/loss": float(step)})
+        optimizer.step()
+
+
+def test_a_live_gzip_session_streams_every_record_to_the_server(tmp_path, toy_moe, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    store = tmp_path / "store"
+    server = _Listening(tmp_path, store)
+    try:
+        session = tensorquill.init(toy_moe, run_id="gzlive", every=10, capture="full", routers={"router": 4},
+                                   weights=5, compress="gzip", endpoint=server.endpoint)
+        _train(toy_moe, session, 130)
+        session.close()
+        path = tmp_path / "tensorquill-out" / "gzlive.rank0.jsonl.gz"
+        written = tensorquill.load_records(path)
+        assert [r["step"] for r in written] == list(range(130))
+        # close() returned only after the server confirmed the whole file, to its last member's end.
+        assert flight.read_offset(flight.offset_path(path)) == path.stat().st_size
+        parts = sorted((store / "runs" / "gzlive" / "rank=0").glob("attempt=*/part-*.parquet"))
+        stored = [flight.row_to_record(row) for part in parts for row in pq.read_table(part, partitioning=None).to_pylist()]
+        assert stored == written
+    finally:
+        server.stop()
+
+
+def test_a_disk_reserve_stop_reaches_the_server_by_the_stream(tmp_path, toy_moe, monkeypatch):
+    from tensorquill import capture
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(capture, "_free_bytes", lambda folder: 10 << 30)
+    monkeypatch.setattr(capture, "RESERVE_CHECK_SECONDS", 0.0)
+    store = tmp_path / "store"
+    server = _Listening(tmp_path, store)
+    try:
+        session = tensorquill.init(toy_moe, run_id="gzres", every=5, routers={"router": 4}, compress="gzip",
+                                   endpoint=server.endpoint, heartbeat_seconds=0.5)
+        _train(toy_moe, session, 12)
+        session.flush()
+        monkeypatch.setattr(capture, "_free_bytes", lambda folder: 1)
+        with pytest.warns(RuntimeWarning, match="min_free_bytes"):
+            _train(toy_moe, session, 12)
+        status = store / "runs" / "gzres" / "watchdog.json"
+        assert _wait(lambda: status.exists() and "disk_reserve" in status.read_text(), 30), "no stop by heartbeat"
+        session.close()
+    finally:
+        server.stop()
+    assert session.writer_error is not None
+    assert '"disk_reserve"' in status.read_text()

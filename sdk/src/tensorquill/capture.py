@@ -568,8 +568,8 @@ def _auto_refusal(name: str, why: str, auto: Any) -> str:
 
 _log = logging.getLogger("tensorquill")
 
-# The free-space reserve (lane GZ; the coordinator's details of Nov 29, 2026, for the owner's proposal 1
-# of the ledger's section 44): capture stops itself, as when its sink fails, once the filesystem that
+# The free-space reserve (lane GZ; taken into 0.1.0 by the owner on Nov 29, 2026, its details the
+# coordinator's): capture stops itself, as when its sink fails, once the filesystem that
 # holds the records file has less than `init(min_free_bytes=...)` free, so the file it writes does not
 # take the room the job's own checkpoints need. It is looked at on the writer thread only: once as the
 # writer starts, and before a write at most once every `RESERVE_CHECK_SECONDS`. Nothing is ever deleted.
@@ -582,7 +582,8 @@ RESERVE_CHECK_SECONDS = 10.0
 def _free_bytes(folder: Path) -> int:
     """The bytes free to this user on `folder`'s filesystem (`shutil.disk_usage`: `statvfs`'s
     `f_bavail * f_frsize` on POSIX). Tests replace it. Measured on Nov 29, 2026 (M1 Pro, macOS, local
-    APFS disk, load 9 to 30): see the lane's report; a network filesystem was not measured."""
+    APFS disk, load about 8): 22.8 us a call, the median of 200 calls; a network filesystem was not
+    measured, and a hung one would hold the writer thread here, never the training thread."""
     return shutil.disk_usage(folder).free
 
 
@@ -6136,13 +6137,19 @@ def _close_open_sessions() -> None:
 
 def _compress_form(compress: Any, sink: Any) -> str | None:
     """`init(compress=...)` checked: None or `"gzip"`, `TENSORQUILL_COMPRESS` when not given (its empty
-    value is not given). Raises ValueError for another value, and for one given with `sink=`."""
+    value is not given; another value is said once and the plain form written). Raises ValueError for
+    another value given here, and for one given with `sink=`."""
     if compress is None:
-        compress = os.environ.get(COMPRESS_ENV) or None
-        if compress is not None and sink is not None:
+        given = os.environ.get(COMPRESS_ENV) or None
+        if given is None or sink is not None:
             return None  # the environment's setting is for init's own file; a sink of the caller's decides
-    if compress is None:
-        return None
+        if given not in COMPRESS_FORMS:
+            # As a project name from the environment is made to fit (`manifest.resolve_project`): a value
+            # TensorQuill was never given in the call does not stop a run from starting.
+            _manifest._say(f"{COMPRESS_ENV} is {given!r}, not one of {list(COMPRESS_FORMS)}, so this session writes "
+                           "the plain .jsonl records file. Pass compress= to choose.", stacklevel=4)
+            return None
+        return given
     if not isinstance(compress, str) or compress not in COMPRESS_FORMS:
         raise ValueError(f"compress must be None or one of {list(COMPRESS_FORMS)}, got {compress!r}")
     if sink is not None:

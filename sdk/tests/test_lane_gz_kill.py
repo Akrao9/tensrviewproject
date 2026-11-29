@@ -103,7 +103,7 @@ def test_two_hundred_kills_while_members_are_written(tmp_path):
                                    "--flush-seconds", "0.2", "--watchdog-seconds", "0.5"],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     events: list[object] = []  # each complete member's text, and "cut" for a cut one, in file order
-    cuts = 0
+    cuts = torn_by_kill = appended = 0
     sent_offset, sent_lines = 0, []
     tail = evidence._Tail(path, None)
     try:
@@ -116,7 +116,11 @@ def test_two_hundred_kills_while_members_are_written(tmp_path):
             child.send_signal(signal.SIGKILL)
             child.wait(30)
             child.stdout.close()
+            killed_at = path.stat().st_size
+            if _oracle(path.read_bytes()[before:killed_at])[1]:
+                torn_by_kill += 1  # the kill itself left part of a member
             if rng.random() < 0.25:  # what a write torn by the kill leaves: part of a member
+                appended += 1
                 torn = sink.gzip_member(b"".join(json.dumps({"schema_version": 1, "run_id": "kill", "rank": 0,
                                                              "attempt": kill + 1, "step": -1 - s}).encode() + b"\n"
                                                  for s in range(rng.randint(1, 30))))
@@ -156,7 +160,8 @@ def test_two_hundred_kills_while_members_are_written(tmp_path):
     live = whole[:-1] if trailing else list(whole)
     passed_over = live.count(sink.CUT_LINE)
     steps = [json.loads(line)["step"] for line in whole if line != sink.CUT_LINE]
-    print(f"{KILLS} kills: {cuts} left a cut member ({passed_over} runs of cut bytes passed over, "
+    print(f"{KILLS} kills: {torn_by_kill} cut a member themselves, {appended} torn writes appended after a kill; "
+          f"{cuts} sessions end in a cut member ({passed_over} runs of cut bytes passed over, "
           f"{'one' if trailing else 'none'} at the end); {len(steps)} steps in complete members; "
           f"file {path.stat().st_size:,} bytes")
     assert len(steps) == len(set(steps)) and steps == sorted(steps)

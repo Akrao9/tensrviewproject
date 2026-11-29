@@ -346,9 +346,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_member_cut_at_its_last_byte_waits_and_reads_once_whole() {
-        // The fixture's first two members, as the SDK writes them, are read by the integration tests; here the
-        // bound alone: a member whose text passes it is cut, whatever follows.
+    fn an_empty_file_reads_nothing_and_two_bytes_of_a_header_wait_or_are_one_cut_line() {
+        // The shared cases (sdk/tests/fixtures/gz_members/cases.json) are read in server/tests/lane_gz_members_test.rs;
+        // here the two smallest files: no byte, and the first two bytes of a header.
         let mut file = std::io::Cursor::new(Vec::<u8>::new());
         let read = read_members(&mut file, 0, 0, None, None, false, MEMBER_MOST_BYTES).unwrap();
         assert_eq!((read.end, read.cut, read.members, read.waiting), (0, 0, 0, false));

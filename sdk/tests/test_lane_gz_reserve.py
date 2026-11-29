@@ -1,5 +1,5 @@
-"""Lane GZ, part 2: the free-space reserve (the owner's proposal 1 of the ledger's section 44, taken into 0.1.0 on
-Nov 29, 2026, with its details the coordinator's).
+"""Lane GZ, part 2: the free-space reserve (taken into 0.1.0 by the owner on Nov 29, 2026, with its details the
+coordinator's).
 
 `init(min_free_bytes=...)`, 1 GiB by default: on the writer thread, once as it starts and before a write at most
 once every `capture.RESERVE_CHECK_SECONDS` (10 s), the free space of the records folder's filesystem is read;

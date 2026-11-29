@@ -259,7 +259,12 @@ def writers_block(path: str | Path) -> dict[str, Any] | None:
 
 COMPRESS_FORMS = ("gzip",)
 COMPRESS_ENV = "TENSORQUILL_COMPRESS"
-# The level the sink compresses at (zlib's 1 to 9): see the lane's measurements in `GZIP_LEVEL`'s use.
+# The level the sink compresses at (zlib's 1 to 9). Measured on Nov 29, 2026 (M1 Pro, macOS, load 7 to 10), on
+# protocol 5 records of a CPU run of 400 steps at every=50, the writer's median time for a block of 49 lines and
+# the file's size against the plain form: a wide model (21.7 KB a line) plain 17 ms; level 1 22 ms and 32.2%;
+# 3 27 ms and 30.3%; 6 40 ms and 27.8%; 9 74 ms and 26.9%. A small model (730 bytes a line): plain 0.9 ms; 1 1.0 ms
+# and 32.3%; 6 1.5 ms and 28.9%; 9 1.8 ms and 28.6%. Level 6, gzip's own default, takes most of what 9 saves for
+# about half its time; the writer runs off the training thread.
 GZIP_LEVEL = 6
 # A write's text goes into members of at most this many bytes, cut at line ends (one line longer than
 # this is a member of its own): far below `MEMBER_MOST_BYTES`, so a reader's bound is never reached by

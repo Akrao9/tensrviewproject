@@ -1,4 +1,4 @@
-"""Lane GZ: the records file in gzip members (the owner's decision of Nov 28, 2026, ledger section 42).
+"""Lane GZ: the records file in gzip members (the owner's decision of Nov 28, 2026).
 
 - The form: `<run_id>.rank<N>.jsonl.gz`, gzip members joined end to end, one for each `write` of the sink (each
   batch the writer thread flushes), each holding the same JSON lines; an ordinary `.gz` (`gzip.decompress` reads
@@ -313,6 +313,25 @@ def test_init_writes_the_gzip_form_when_asked_and_keeps_a_rank_s_form_after(tmp_
     monkeypatch.setenv("TENSORQUILL_COMPRESS", "gzip")
     _train(tensorquill.init(model, run_id="gze", every=3, heartbeat_seconds=None), model, 2)
     assert (out / "gze.rank0.jsonl.gz").exists()
+
+
+def test_an_environment_value_it_does_not_know_is_said_and_the_plain_form_written(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TENSORQUILL_COMPRESS", "zstd")
+    model = _model()
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        _train(tensorquill.init(model, run_id="envbad", every=3, heartbeat_seconds=None), model, 2)
+    assert any("TENSORQUILL_COMPRESS is 'zstd'" in str(w.message) for w in said)
+    assert (tmp_path / "tensorquill-out" / "envbad.rank0.jsonl").exists()
+
+
+def test_a_gzip_file_given_by_name_is_read_even_beside_its_plain_twin(tmp_path):
+    text = b"".join(json.dumps(r).encode() + b"\n" for r in _records(4, run_id="twin"))
+    (tmp_path / "twin.rank0.jsonl").write_bytes(text)
+    (tmp_path / "twin.rank0.jsonl.gz").write_bytes(sink.gzip_member(text))
+    (found,) = runs.discover_runs(tmp_path / "twin.rank0.jsonl.gz")
+    assert found["files"][0].name == "twin.rank0.jsonl.gz"
 
 
 def test_init_refuses_a_form_it_does_not_know_and_compress_with_a_sink(tmp_path):

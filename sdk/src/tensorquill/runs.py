@@ -718,7 +718,8 @@ def _local_runs(folder: Path, files: Iterable[Path] | None = None) -> list[dict[
     for path in listed:
         if not path.is_file():
             continue
-        twin = other_form(path) if is_gzip_records(path) else None
+        # Only when the folder is listed: a gzip file given by name is read, as `build_evidence` of it reads it.
+        twin = other_form(path) if given is None and is_gzip_records(path) else None
         if twin is not None and twin.is_file():
             # The same file in both forms (`x.rank0.jsonl` and `x.rank0.jsonl.gz`): the plain one is read,
             # this one is listed beside it and never merged with it (`sink.resolve_records_path`).

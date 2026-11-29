@@ -1850,3 +1850,48 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.rows
     }
 }
+
+#[cfg(test)]
+mod gzip_first_line_tests {
+    use super::*;
+
+    /// A member as the SDK's sink writes one (`sink.gzip_member`).
+    fn member(text: &[u8]) -> Vec<u8> {
+        let mut compress = flate2::Compress::new(flate2::Compression::new(6), false);
+        let mut body = Vec::with_capacity(text.len() + 1024);
+        compress
+            .compress_vec(text, &mut body, flate2::FlushCompress::Finish)
+            .unwrap();
+        let mut out = vec![
+            0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x08, 0x00, b'T', b'Q', 0x04, 0x00,
+        ];
+        out.extend_from_slice(&((20 + body.len() + 8) as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        let mut crc = flate2::Crc::new();
+        crc.update(text);
+        out.extend_from_slice(&crc.sum().to_le_bytes());
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn attempt_of(bytes: &[u8]) -> (Option<i64>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.rank0.jsonl.gz");
+        std::fs::write(&path, bytes).unwrap();
+        let (found, read) = first_line_attempt(&path, super::super::file_stamp, None).unwrap();
+        assert!(read);
+        (found.attempt, found.complete)
+    }
+
+    #[test]
+    fn the_first_line_s_attempt_is_read_from_the_first_complete_member() {
+        let first = member(b"{\"run_id\":\"r\",\"rank\":0,\"attempt\":7,\"step\":0}\n{\"attempt\":8}\n");
+        let second = member(b"{\"run_id\":\"r\",\"rank\":0,\"attempt\":9,\"step\":1}\n");
+        // Complete: its first line's attempt.
+        assert_eq!(attempt_of(&[first.clone(), second.clone()].concat()), (Some(7), true));
+        // Not complete yet: no attempt, and read again later.
+        assert_eq!(attempt_of(&first[..first.len() - 3]), (None, false));
+        // A cut first member with a member after it: the first line is the cut line, which names no attempt.
+        assert_eq!(attempt_of(&[&first[..10], &second[..]].concat()), (None, true));
+    }
+}

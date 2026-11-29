@@ -2023,7 +2023,10 @@ class FlightSender:
                     now = time.monotonic()
                     if lines and waiting_since is None:
                         waiting_since = now
-                    full = len(lines) >= self._batch_steps or end - sent >= self._batch_bytes
+                    # The lines' bytes, not the file's: a gzip file's offsets count its compressed bytes, and its
+                    # batch is whole members (`read_batch`), so it may pass the step and byte caps by one member.
+                    full = (len(lines) >= self._batch_steps
+                            or sum(len(line) + 1 for line in lines) >= self._batch_bytes)
                     if lines and (full or closing or now - waiting_since >= self._batch_seconds):
                         places: list[int] = []
                         records, skipped = parse_lines(lines, self.run_id, places)
