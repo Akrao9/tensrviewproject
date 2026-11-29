@@ -3124,3 +3124,353 @@ async fn letting_go_of_many_runs_in_one_pass_is_linear() {
 
 /// The two heaviest tests of the file take it in turn: timing one beside the other measures the other.
 static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// --- round 6 of the lane's review --------------------------------------------------------------------------
+
+/// Ranks 0..5 of \`run\` and \`rank\`, then the rank's end, on one stream of \`channel\`.
+async fn finish_on(channel: &Channel, run: &str, rank: i32, attempt: i64) {
+    let end = json!({"state": "closed", "outcome": "closed"});
+    let mut all = msgs_of(
+        run,
+        rank,
+        batch_of(run, rank, attempt, 0..5),
+        &meta_of(run, rank, &(0..5), 50, attempt, None),
+        true,
+    );
+    all.extend(msgs_of(
+        run,
+        rank,
+        batch(run, 0..0),
+        &meta_of(run, rank, &(0..0), 50, attempt, Some(&end)),
+        false,
+    ));
+    put_on(channel, all).await;
+}
+
+/// A heartbeat of \`run\` and \`rank\` naming \`attempt\`, on \`channel\`.
+async fn heartbeat_on(channel: &Channel, run: &str, rank: i32, attempt: i64) {
+    let mut flight = FlightClient::new(channel.clone());
+    let body = json!({"run_id": run, "rank": rank, "phase": "train", "interval_seconds": 1.0, "attempt": attempt});
+    let replies = flight
+        .do_action(Action::new("heartbeat", body.to_string()))
+        .await
+        .unwrap();
+    replies.try_collect::<Vec<_>>().await.unwrap();
+}
+
+/// Round 6, item 1: past the cap on what is remembered, every rank of more settled runs than the cap replayed
+/// at once after a restart (rows all not newer, then a beat, an end, lines and liveness that show nothing
+/// new, as a records folder's reader does with its offsets gone) rewrites no run's watchdog.json: what a
+/// folder's entry recalled from the store is what it decides from, never pushed out by another's recall
+/// before it is used. 40 runs of two ranks, a cap of 16, 20 restarts (the review's in-process probe; 5 or 6
+/// runs of 800 rewritten on 05d8470).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn past_the_cap_replays_of_more_runs_than_it_at_once_rewrite_none() {
+    let (runs, cap, rounds) = (40, 16, 20);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || IngestConfig {
+        let_go_runs: cap,
+        detect: false,
+        ..let_go_config()
+    };
+    let names: Vec<String> = (0..runs).map(|r| format!("fr4-thrash-{r:03}")).collect();
+    {
+        let server = start(dir.path(), cfg()).await;
+        for run in &names {
+            settle_folder(&server.ingest, run, 2).await;
+        }
+    }
+    let texts: Vec<String> = names.iter().map(|run| status_text(dir.path(), run)).collect();
+    let mut rewritten = Vec::new();
+    for round in 0..rounds {
+        let server = start(dir.path(), cfg()).await;
+        server.ingest.restore_watchdog().await.unwrap();
+        let mut tasks = Vec::new();
+        for (j, run) in names.iter().enumerate() {
+            for rank in 0..2 {
+                let ingest = server.ingest.clone();
+                let run = run.clone();
+                tasks.push(tokio::spawn(async move {
+                    let wait = ((j * 7 + rank as usize * 3 + round) % 50) as u64 * 100;
+                    tokio::time::sleep(Duration::from_micros(wait)).await;
+                    let mut rows = ingest.folder_rows(&run, rank).unwrap();
+                    rows.put(
+                        batch_of(&run, rank, ATTEMPT, 0..5),
+                        fmeta(&run, rank, &(0..5), 50).as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                    rows.close().await.unwrap();
+                    ingest
+                        .folder_beat(&run, rank, &beat_of(&run, rank, ATTEMPT, 5))
+                        .await
+                        .unwrap();
+                    ingest
+                        .folder_end(&run, rank, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+                        .await
+                        .unwrap();
+                    ingest.folder_lines(&run, rank, 0, 0).await.unwrap();
+                    ingest.folder_liveness(&run, rank, None).await.unwrap();
+                }));
+            }
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        server.ingest.write_watchdog().await;
+        server.ingest.write_watchdog().await;
+        for (run, text) in names.iter().zip(&texts) {
+            let now = status_text(dir.path(), run);
+            if &now != text {
+                rewritten.push(format!("round {round} {run}: ranks {:?}", ranks_named(&now)));
+                std::fs::write(dir.path().join("runs").join(run).join("watchdog.json"), text).unwrap();
+            }
+        }
+    }
+    assert!(
+        rewritten.is_empty(),
+        "{} of {} runs rewritten: {:?}",
+        rewritten.len(),
+        runs * rounds,
+        &rewritten[..rewritten.len().min(5)]
+    );
+}
+
+/// Round 6, item 2: a run is let go of only as its status was written. News told while a pass writes the
+/// statuses (the store slow), between the pass's snapshot and its letting go, keeps the run held, and the
+/// next pass writes it: a folder's lines left out (20 of 20 let go of with the news unwritten on 05d8470), and
+/// a folder's new rows of a run brought back by a look of the same attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn news_told_while_a_pass_writes_is_written_before_its_run_is_let_go() {
+    let throttled = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let server = start_on_store(
+        throttled.clone(),
+        IngestConfig {
+            detect: false,
+            ..let_go_config()
+        },
+    )
+    .await;
+    let channel = Channel::from_shared(server.address.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let storage = Storage::new(throttled.clone(), "".into());
+    let mut stale = Vec::new();
+    for i in 0..20 {
+        let run = format!("fr4-lines-between-{i}");
+        throttled.config_mut(|c| c.wait_put_per_call = Duration::ZERO);
+        settle_folder(&server.ingest, &run, 2).await;
+        // Back by a look of the same attempt: held, and settled as it was.
+        server.ingest.folder_lines(&run, 1, 1, 0).await.unwrap();
+        throttled.config_mut(|c| c.wait_put_per_call = Duration::from_millis(60));
+        let ingest = server.ingest.clone();
+        let pass = tokio::spawn(async move { ingest.write_watchdog().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        server.ingest.folder_lines(&run, 0, 0, 3).await.unwrap();
+        pass.await.unwrap();
+        throttled.config_mut(|c| c.wait_put_per_call = Duration::ZERO);
+        server.ingest.write_watchdog().await;
+        server.ingest.write_watchdog().await;
+        let stored = storage.read_status(&run).await.unwrap().unwrap();
+        if stored["ranks"][0]["lines_left_out"] != json!(3) {
+            stale.push((run, stored["ranks"][0]["lines_left_out"].clone()));
+        }
+    }
+    let mut seed = 5u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    for i in 0..100 {
+        let run = format!("fr4-rows-between-{i}");
+        throttled.config_mut(|c| c.wait_put_per_call = Duration::ZERO);
+        for rank in 0..2 {
+            finish_on(&channel, &run, rank, ATTEMPT).await;
+        }
+        server.ingest.write_watchdog().await;
+        server
+            .ingest
+            .folder_liveness(&run, 1, Some("network filesystem"))
+            .await
+            .unwrap();
+        throttled.config_mut(|c| c.wait_put_per_call = Duration::from_millis(5));
+        let ingest = server.ingest.clone();
+        let pass = tokio::spawn(async move { ingest.write_watchdog().await });
+        tokio::time::sleep(Duration::from_micros(next(12_000))).await;
+        let mut rows = server.ingest.folder_rows(&run, 0).unwrap();
+        rows.put(batch_of(&run, 0, ATTEMPT, 5..8), fmeta(&run, 0, &(5..8), 80).as_bytes())
+            .await
+            .unwrap();
+        rows.close().await.unwrap();
+        pass.await.unwrap();
+        throttled.config_mut(|c| c.wait_put_per_call = Duration::ZERO);
+        server.ingest.write_watchdog().await;
+        server.ingest.write_watchdog().await;
+        let stored = storage.read_status(&run).await.unwrap().unwrap();
+        if stored["ranks"][0]["last_step"] != json!(7) {
+            stale.push((run, stored["ranks"][0]["last_step"].clone()));
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "{} let go of with a status behind: {stale:?}",
+        stale.len()
+    );
+}
+
+/// Round 6, item 3: news that finds its rank held and then waits on the store (placing a new attempt) while a
+/// pass lets the run go brings the run back with every rank it named when it is told: a heartbeat, a folder's
+/// beat and a folder's end of a new attempt (20 of 20 each left the run naming rank 0 alone on 05d8470; the
+/// run a new attempt's end finished again is let go of again, naming every rank).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn news_that_waits_on_the_store_while_its_run_is_let_go_brings_every_rank_back() {
+    for kind in ["heartbeat", "look", "end"] {
+        let throttled = Arc::new(ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let server = start_on_store(
+            throttled.clone(),
+            IngestConfig {
+                detect: false,
+                ..let_go_config()
+            },
+        )
+        .await;
+        let channel = Channel::from_shared(server.address.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut wrong = Vec::new();
+        for i in 0..10 {
+            let run = format!("fr4-across-{kind}-{i}");
+            throttled.config_mut(|c| c.wait_put_per_call = Duration::ZERO);
+            for rank in 0..3 {
+                finish_on(&channel, &run, rank, ATTEMPT).await;
+            }
+            throttled.config_mut(|c| c.wait_put_per_call = Duration::from_millis(40));
+            let ingest = server.ingest.clone();
+            let pass = tokio::spawn(async move { ingest.write_watchdog().await });
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let fresh = RESUMED + i;
+            match kind {
+                "heartbeat" => heartbeat_on(&channel, &run, 0, fresh).await,
+                "look" => {
+                    server
+                        .ingest
+                        .folder_beat(&run, 0, &beat_of(&run, 0, fresh, 1))
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    server
+                        .ingest
+                        .folder_end(&run, 0, Some(RankEnd::closed("closed", None)), Some(fresh))
+                        .await
+                        .unwrap();
+                }
+            }
+            pass.await.unwrap();
+            throttled.config_mut(|c| c.wait_put_per_call = Duration::ZERO);
+            server.ingest.write_watchdog().await;
+            // Held, or (a new attempt's end: the run finished again) let go of again as written.
+            let stored = Storage::new(throttled.clone(), "".into())
+                .read_status(&run)
+                .await
+                .unwrap();
+            let named = server
+                .ingest
+                .watchdog_statuses()
+                .get(&run)
+                .cloned()
+                .or(stored)
+                .map(|status| ranks_named(&status.to_string()));
+            if named.as_deref() != Some(&[0, 1, 2][..]) {
+                wrong.push((run, named));
+            }
+        }
+        assert!(wrong.is_empty(), "{kind}: {wrong:?}");
+    }
+}
+
+/// Round 6, item 4: the rule that a beat of an ended session first seen after its run settled is nothing new
+/// holds for a close only (an end marker: \`finished\`). A rank whose stop notice ended it, its process seen
+/// beating after the run settled, is news, and so is a beat file that names no attempt (an older sender's,
+/// which cannot be told from a newer session's): the run comes back, every rank with it. A closed session's
+/// beat of its own attempt is still nothing new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_beat_after_a_stop_notice_or_naming_no_attempt_is_news_for_a_settled_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stopped, unnamed) = ("fr4-stop-noticed", "fr4-beat-no-attempt");
+    // A rank whose capture stopped reads neither hung nor finished: its run settles once abandoned.
+    let config = || IngestConfig {
+        abandon_after: Duration::from_millis(300),
+        ..let_go_config()
+    };
+    {
+        let server = start(dir.path(), config()).await;
+        let ingest = &server.ingest;
+        for (run, rank) in [(stopped, 0), (stopped, 1), (unnamed, 0)] {
+            let mut rows = ingest.folder_rows(run, rank).unwrap();
+            rows.put(
+                batch_of(run, rank, ATTEMPT, 0..5),
+                fmeta(run, rank, &(0..5), 50).as_bytes(),
+            )
+            .await
+            .unwrap();
+            rows.close().await.unwrap();
+            let end = if (run, rank) == (stopped, 0) {
+                RankEnd::capture_stopped("queue_full", Some(3))
+            } else {
+                RankEnd::closed("closed", None)
+            };
+            ingest.folder_end(run, rank, Some(end), Some(ATTEMPT)).await.unwrap();
+            ingest.folder_liveness(run, rank, None).await.unwrap();
+        }
+        let started = Instant::now();
+        while !ingest.watchdog_statuses().is_empty() {
+            assert!(
+                started.elapsed() < BOUND,
+                "not let go of: {:?}",
+                ingest.watchdog_statuses()
+            );
+            ingest.write_watchdog().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let stored: Value = serde_json::from_str(&status_text(dir.path(), stopped)).unwrap();
+    assert_eq!(stored["ranks"][0]["ended"]["state"], "capture_stopped", "{stored}");
+    let server = start(dir.path(), config()).await;
+    let ingest = &server.ingest;
+    ingest.restore_watchdog().await.unwrap();
+    assert!(!ingest
+        .folder_beat(stopped, 1, &beat_of(stopped, 1, ATTEMPT, 1))
+        .await
+        .unwrap());
+    assert!(!ingest.watchdog_statuses().contains_key(stopped));
+    let mut beat = beat_of(stopped, 0, ATTEMPT, 40);
+    beat.capture_stopped = Some("queue_full".into());
+    assert!(
+        ingest.folder_beat(stopped, 0, &beat).await.unwrap(),
+        "a stopped rank's beat"
+    );
+    let text = json!({"marker": "tensorquill_beat", "version": 1, "run_id": unnamed, "rank": 0, "phase": "train",
+                      "work": 3, "beat": 2, "interval_seconds": 15.0});
+    let beat = read_beat_file(text.to_string().as_bytes(), unnamed, 0).unwrap();
+    assert_eq!(beat.attempt, None);
+    assert!(
+        ingest.folder_beat(unnamed, 0, &beat).await.unwrap(),
+        "a beat naming no attempt"
+    );
+    let statuses = ingest.watchdog_statuses();
+    for (run, ranks) in [(stopped, vec![0, 1]), (unnamed, vec![0])] {
+        let status = statuses.get(run).unwrap_or_else(|| panic!("{run} did not come back"));
+        assert_eq!(ranks_named(&status.to_string()), ranks, "{run}");
+    }
+}
