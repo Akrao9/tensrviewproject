@@ -3325,7 +3325,8 @@ async fn news_told_while_a_pass_writes_is_written_before_its_run_is_let_go() {
 
 /// Round 6, item 3: news that finds its rank held and then waits on the store (placing a new attempt) while a
 /// pass lets the run go brings the run back with every rank it named when it is told: a heartbeat, a folder's
-/// beat and a folder's end of a new attempt (20 of 20 each left the run naming rank 0 alone on 05d8470).
+/// beat and a folder's end of a new attempt (20 of 20 each left the run naming rank 0 alone on 05d8470; the
+/// run a new attempt's end finished again is let go of again, naming every rank).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn news_that_waits_on_the_store_while_its_run_is_let_go_brings_every_rank_back() {
     for kind in ["heartbeat", "look", "end"] {
@@ -3378,10 +3379,17 @@ async fn news_that_waits_on_the_store_while_its_run_is_let_go_brings_every_rank_
             pass.await.unwrap();
             throttled.config_mut(|c| c.wait_put_per_call = Duration::ZERO);
             server.ingest.write_watchdog().await;
+            // Held, or (a new attempt's end: the run finished again) let go of again as written.
+            let stored = Storage::new(throttled.clone(), "".into())
+                .read_status(&run)
+                .await
+                .unwrap();
             let named = server
                 .ingest
                 .watchdog_statuses()
                 .get(&run)
+                .cloned()
+                .or(stored)
                 .map(|status| ranks_named(&status.to_string()));
             if named.as_deref() != Some(&[0, 1, 2][..]) {
                 wrong.push((run, named));

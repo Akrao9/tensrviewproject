@@ -1918,14 +1918,24 @@ impl Watchdog {
     /// it was let go of, or nothing of it was held.
     pub fn evict(&self, run_id: &str, now: Instant) -> bool {
         let runs = std::collections::HashSet::from([run_id.to_string()]);
-        self.evict_many(&runs, now).contains_key(run_id)
+        self.evict_many(&runs, now, None).contains_key(run_id)
     }
 
     /// [`Watchdog::evict`] for a set of runs in one sweep over the ranks (round 5 of lane FR-4: one call a
     /// run walked every rank, so letting go of thousands of runs in one pass was quadratic): the runs let
     /// go of, each with the status it was let go of with, none when nothing of it was held. Holds the ranks
     /// lock for the sweep: every beat, batch and stream's opening or end waits for it.
-    pub fn evict_many(&self, runs: &std::collections::HashSet<String>, now: Instant) -> HashMap<String, Option<Value>> {
+    ///
+    /// `as_written`, when given, is what of each run's status was last written (its [`status_key`]): a run
+    /// held is then let go of only when its status as of `now` has that key, decided under the ranks lock, so
+    /// news told after the status was made (while it was being written) keeps the run for the next pass, which
+    /// writes it (round 6 of lane FR-4). A run it does not name is kept. `None` with no status file written.
+    pub fn evict_many(
+        &self,
+        runs: &std::collections::HashSet<String>,
+        now: Instant,
+        as_written: Option<&HashMap<String, String>>,
+    ) -> HashMap<String, Option<Value>> {
         let mut ranks = locked(&self.ranks);
         for ((run, _), progress) in ranks.iter_mut() {
             if runs.contains(run) {
@@ -1950,7 +1960,8 @@ impl Watchdog {
                     }
                     held.sort_by_key(|(rank, _)| *rank);
                     let status = run_status(run_id, held, now, 0, &self.config, true);
-                    if status["summary"] == "finished" || status["abandoned"] == true {
+                    let written = as_written.is_none_or(|keys| keys.get(run_id) == Some(&status_key(&status)));
+                    if written && (status["summary"] == "finished" || status["abandoned"] == true) {
                         evicted.insert(run_id.clone(), Some(status));
                     }
                 }
@@ -2127,14 +2138,19 @@ impl LetGo {
         self.attempt
     }
 
-    /// The beat file's `(attempt, beat)` is the last one seen; or, for a rank that ended and whose status
-    /// holds no beat (the run settled before its first beat was looked at, or it finished over a stream),
-    /// the beat is of the attempt that ended (or names none): a session never beats again after its close,
-    /// so a beat of it first seen now is nothing new (round 5 of lane FR-4).
+    /// The beat file's `(attempt, beat)` is the last one seen; or, for a rank closed by its end marker
+    /// (`finished`) whose status holds no beat (the run settled before its first beat was looked at, or it
+    /// finished over a stream), the beat names the attempt that closed: a session's beat thread stops at its
+    /// `close()`, before the end marker is written, so a beat of it first seen now is nothing new (round 5 of
+    /// lane FR-4). Only for a close (round 6 of the lane's review): a rank whose stop notice or dropped stream
+    /// ended it, and a beat that names no attempt (an older sender's file, which cannot be told from a newer
+    /// session's), are news, as on the base. The SDK writes its stop notice at `close()` too, after the beat
+    /// file's close, but a stop is what a beat file carries while training goes on, and a beat taken as news
+    /// costs a comeback, where one taken as nothing new would hide a process still beating.
     pub fn beat_unchanged(&self, beat: &FolderBeat) -> bool {
         match self.beat {
             Some(seen) => seen == (beat.attempt.unwrap_or(0), beat.beat),
-            None => self.ended.is_some() && beat.attempt.is_none_or(|attempt| attempt == self.attempt),
+            None => matches!(self.ended, Some(RankEnd::Closed { .. })) && beat.attempt == Some(self.attempt),
         }
     }
 
@@ -2188,6 +2204,26 @@ pub fn let_go_ranks(status: &Value) -> Option<HashMap<i32, LetGo>> {
         });
     }
     Some(ranks)
+}
+
+/// What of a run's status the watchdog makes that a status pass compares with what it wrote last (the clock
+/// fields, which change at every pass, are not in it): the summary, the missing ranks, the pauses, whether it
+/// was abandoned, and each rank's state, stream, last step, phase, severity, stack, attempt, counts, end,
+/// liveness and lines. Part of `Ingest`'s signature of a written status; a run is let go of only when its
+/// status has the key of the one last written ([`Watchdog::evict_many`]).
+pub fn status_key(status: &Value) -> String {
+    json!({
+        "summary": status["summary"],
+        "running": status["server_running"],
+        "missing": status["missing_ranks"],
+        "missing_omitted": status["missing_ranks_omitted"],
+        "pauses": status["pauses"],
+        "abandoned": status["abandoned"],
+        "ranks": status["ranks"].as_array().map(|ranks| {
+            ranks.iter().map(|r| (r["rank"].clone(), r["state"].clone(), r["stream"].clone(), r["last_step"].clone(), r["phase"].clone(), r["severity"].clone(), r["stack"].is_object(), (r["attempt"].clone(), r["attempt_without_steps"].clone(), r["superseded_rows"].clone(), r["capture_stopped"]["reason"].clone()), r["dropped_row_keys"].clone(), (r["refused_batch_keys"].clone(), r["rows_not_newer"].clone(), r["late_steps_confirmed"].clone(), r["scalars_not_newer"].clone()), (r["ended"].clone(), r["liveness"].clone(), r["lines_skipped"].clone(), r["lines_left_out"].clone()))).collect::<Vec<_>>()
+        }),
+    })
+    .to_string()
 }
 
 /// The status document of one run. Pure, so tests can give it any clock.
