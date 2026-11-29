@@ -24,6 +24,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 
+use super::test_support::usual;
 use super::{detect_stream_samples, judge, Thresholds, ATTN_KINDS};
 
 const ROUTER: &str = "router";
@@ -107,10 +108,6 @@ fn report_and_samples(batch: &RecordBatch, thresholds: &Arc<Thresholds>) -> (Val
     let mut report: Value = serde_json::from_str(&samples_text(batch, thresholds)).unwrap();
     let samples = report.as_object_mut().unwrap().remove("samples").unwrap();
     (report, samples.as_array().unwrap().clone())
-}
-
-fn usual() -> Arc<Thresholds> {
-    Arc::default()
 }
 
 fn window(starve_window: usize) -> Arc<Thresholds> {

@@ -434,7 +434,7 @@ fn rec(step: i64, attempt: i64, fields: Value) -> Value {
 fn block(records: &[Value], name: &str) -> Value {
     let detectors = judge(
         0,
-        &[super::lane_ad8_tests::stored(records)],
+        &[super::test_support::stored(records)],
         &Arc::<Thresholds>::default(),
     )
     .unwrap();
@@ -558,7 +558,7 @@ fn noted() -> Vec<Value> {
 
 /// The batch of `records`, its `extra_json` text with each placeholder replaced by `with`.
 fn replaced(records: &[Value], with: [&str; 3]) -> RecordBatch {
-    let batch = super::lane_ad8_tests::stored(records);
+    let batch = super::test_support::stored(records);
     let at = batch.schema().index_of("extra_json").unwrap();
     let old = batch.column(at).as_any().downcast_ref::<StringArray>().unwrap();
     let new: StringArray = old

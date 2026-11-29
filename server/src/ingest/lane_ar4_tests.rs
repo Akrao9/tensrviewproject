@@ -15,27 +15,21 @@
 
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use object_store::local::LocalFileSystem;
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::Channel;
 
 use super::injected::{self, Point};
+use super::test_support::{schema, serve_in_process, stored_steps, Server};
 use super::{Ingest, IngestConfig};
-use crate::server::serve;
-use crate::storage::Storage;
 
 /// The longest any condition here is waited for.
 const BOUND: Duration = Duration::from_secs(20);
@@ -43,33 +37,6 @@ const BOUND: Duration = Duration::from_secs(20);
 const PROMPT: Duration = Duration::from_secs(5);
 
 // --- protocol 5's rows -----------------------------------------------------------------------------
-
-fn schema() -> Arc<Schema> {
-    let scalars = DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            DataType::Struct(Fields::from(vec![
-                Field::new("key", DataType::Utf8, false),
-                Field::new("value", DataType::Float64, true),
-            ])),
-            false,
-        )),
-        false,
-    );
-    Arc::new(Schema::new(vec![
-        Field::new("schema_version", DataType::Int32, true),
-        Field::new("run_id", DataType::Utf8, true),
-        Field::new("rank", DataType::Int32, true),
-        Field::new("attempt", DataType::Int64, true),
-        Field::new("step", DataType::Int64, true),
-        Field::new("ts", DataType::Float64, true),
-        Field::new("grad_norm", DataType::Float64, true),
-        Field::new("scalars", scalars, true),
-        Field::new("seq", DataType::Int64, true),
-        Field::new("record_version", DataType::Int32, true),
-        Field::new("extra_json", DataType::Utf8, true),
-    ]))
-}
 
 fn batch(run: &str, steps: std::ops::Range<i64>) -> RecordBatch {
     let text: String = steps
@@ -110,37 +77,14 @@ async fn messages(run: &str, steps: std::ops::Range<i64>, end_byte_offset: i64) 
 
 // --- a server in this process ----------------------------------------------------------------------
 
-struct Server {
-    address: String,
-    ingest: Arc<Ingest>,
-    _stop: oneshot::Sender<()>,
-}
-
 /// A batch stays in the buffer, not acknowledged, until its stream ends.
 async fn start(root: &Path) -> Server {
-    let store = Arc::new(LocalFileSystem::new_with_prefix(root).unwrap());
     let config = IngestConfig {
         flush_steps: 100_000,
         flush_interval: Duration::from_secs(3600),
         ..IngestConfig::default()
     };
-    let ingest = Ingest::new(Storage::new(store, "".into()), config);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    let (stop, stopped) = oneshot::channel::<()>();
-    let served = ingest.clone();
-    tokio::spawn(async move {
-        serve(listener, served, None, None, async {
-            let _ = stopped.await;
-        })
-        .await
-        .unwrap();
-    });
-    Server {
-        address,
-        ingest,
-        _stop: stop,
-    }
+    serve_in_process(root, config).await
 }
 
 struct Put {
@@ -250,39 +194,6 @@ fn parts(root: &Path, run: &str) -> Vec<(i64, i64)> {
     }
     found.sort();
     found
-}
-
-/// The steps of every row stored for rank 0, read from its part files, in order: a part's name is
-/// taken from the buffer's bounds, which a half-changed buffer can make wrong.
-fn stored_steps(root: &Path, run: &str) -> Vec<i64> {
-    let mut steps = Vec::new();
-    let mut folders = vec![root.join("runs").join(run).join("rank=0")];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                folders.push(path);
-            } else if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("part-") && name.ends_with(".parquet"))
-            {
-                let file = std::fs::File::open(&path).unwrap();
-                let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
-                    .unwrap()
-                    .build()
-                    .unwrap();
-                for batch in reader {
-                    let batch = batch.unwrap();
-                    let column = batch.column_by_name("step").unwrap();
-                    let column = column.as_any().downcast_ref::<arrow::array::Int64Array>().unwrap();
-                    steps.extend(column.values().iter().copied());
-                }
-            }
-        }
-    }
-    steps.sort_unstable();
-    steps
 }
 
 /// What rank 0's entry of the run's status says of its stream: `open`, `finished` or `dropped`.

@@ -2997,6 +2997,8 @@ mod lane_ar4_tests;
 #[cfg(test)]
 mod lane_as1_tests;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod wave_ah_tests;
 
 /// Lane AN-T (SV10 a, the lock rule of `WAVE_AN_CONTRACT.md` section 11): a panic while either of

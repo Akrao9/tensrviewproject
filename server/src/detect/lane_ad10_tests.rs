@@ -14,8 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::data::detect_run;
-use super::lane_ad8_tests::stored;
+use super::test_support::{stored, through_run};
 use super::{judge, report, RankDetectors, Thresholds};
 
 const BLOCKS: [&str; 4] = ["gradient_trend", "attention_trends", "update_trends", "weight_jumps"];
@@ -35,11 +34,6 @@ pub(super) fn measurement_cases() -> Vec<(String, Value)> {
 fn judged(records: &[Value]) -> Value {
     let detectors = judge(0, &[stored(records)], &Arc::new(Thresholds::default())).unwrap();
     report("ad10", 0, &detectors, 0)
-}
-
-fn through_run(records: &[Value]) -> Value {
-    let run = detect_run(&[stored(records)], &Arc::new(Thresholds::default())).unwrap();
-    run["reports"][0].clone()
 }
 
 /// Where `got` differs from `expected`: numbers to one part in 1e12, everything else exactly, an

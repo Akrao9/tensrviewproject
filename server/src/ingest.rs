@@ -4606,6 +4606,9 @@ mod lane_an_t_tests;
 #[cfg(test)]
 mod lane_fr4_tests;
 
+#[cfg(test)]
+mod test_support;
+
 /// Returns whether a cached watchdog status older than `elapsed` should be rewritten.
 ///
 /// Subtracts a small fraction of `status_refresh` (capped at 500 ms) so sub-second timer and

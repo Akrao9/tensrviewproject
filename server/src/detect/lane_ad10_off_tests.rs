@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use super::lane_ad10_tests::{block_differs, measurement_cases};
-use super::lane_ad8_tests::stored;
+use super::test_support::stored;
 use super::{report, RankDetectors, Thresholds};
 
 /// The setting no build uses, tested so that it is not left untested: detectors without the trend

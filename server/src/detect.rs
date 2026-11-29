@@ -118,6 +118,8 @@ mod lane_y2_tests;
 mod lane_z3_tests;
 pub mod replica;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod wave_ao_tests;
 
 // The same values as the constants of the same names in evidence.py.

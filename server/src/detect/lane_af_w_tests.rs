@@ -13,11 +13,8 @@ use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 use serde_json::Value;
 
-use super::{detect_follow, detect_stream_samples, Thresholds};
-
-fn usual() -> Arc<Thresholds> {
-    Arc::default()
-}
+use super::test_support::{stream, usual};
+use super::{detect_follow, detect_stream_samples};
 
 /// Rows of attempt `attempt` at `steps`, each with a gradient norm (a spike at `spike`) and the counts
 /// of the routers in `routers` (name, experts).
@@ -66,17 +63,6 @@ fn rows(attempt: i64, steps: std::ops::Range<i64>, spike: Option<i64>, routers: 
         columns.into_iter().map(|(_, array)| array).collect(),
     )
     .unwrap()
-}
-
-fn stream(batches: &[RecordBatch]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut out, &batches[0].schema()).unwrap();
-    for batch in batches {
-        writer.write(batch).unwrap();
-    }
-    writer.finish().unwrap();
-    drop(writer);
-    out
 }
 
 /// The frames `--follow` reads: each stream with its 8-byte little-endian length.

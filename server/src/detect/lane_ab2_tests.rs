@@ -330,21 +330,13 @@ use arrow::array::{
 use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 
+use super::test_support::number;
 use super::{judge, report, Thresholds};
 
 fn behaviour() -> serde_json::Map<String, Value> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures/behaviour/cases.json");
     let document: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("the page's cases")).unwrap();
     document["cases"].as_object().unwrap().clone()
-}
-
-/// A number as the page's records write it: `"nan"`, `"inf"` and `"-inf"` as strings.
-fn number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.parse().ok(),
-        _ => None,
-    }
 }
 
 /// One rank's records stored as the server stores them (`flight.py`'s `record_to_row`): the keys

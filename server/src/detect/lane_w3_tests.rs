@@ -7,15 +7,11 @@ use std::sync::Arc;
 use arrow::array::{
     ArrayRef, Float64Builder, Int32Array, Int64Array, ListBuilder, MapBuilder, StringArray, StringBuilder,
 };
-use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 use serde_json::Value;
 
-use super::{judge, resolve, Thresholds};
-
-fn usual() -> Arc<Thresholds> {
-    Arc::default()
-}
+use super::test_support::{batch, usual};
+use super::{judge, resolve};
 
 /// One row: (attempt, step).
 fn keys(rows: &[(i64, i64)]) -> Vec<(&'static str, ArrayRef)> {
@@ -34,18 +30,6 @@ fn keys(rows: &[(i64, i64)]) -> Vec<(&'static str, ArrayRef)> {
             Arc::new(Int64Array::from_iter_values(rows.iter().map(|(_, step)| *step))),
         ),
     ]
-}
-
-fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
-    let fields: Vec<Field> = columns
-        .iter()
-        .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
-        .collect();
-    RecordBatch::try_new(
-        Arc::new(Schema::new(fields)),
-        columns.into_iter().map(|(_, array)| array).collect(),
-    )
-    .unwrap()
 }
 
 fn floats(values: &[f64]) -> ArrayRef {

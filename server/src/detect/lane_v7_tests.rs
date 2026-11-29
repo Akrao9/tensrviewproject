@@ -4,28 +4,11 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Float64Builder, Int32Array, Int64Array, MapBuilder, StringArray, StringBuilder};
-use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 
-use super::{detect_run, detect_stream, judge, RankDetectors, Thresholds};
-
-fn usual() -> Arc<Thresholds> {
-    Arc::default()
-}
-
-/// A batch of the given columns, every one nullable.
-fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
-    let fields: Vec<Field> = columns
-        .iter()
-        .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
-        .collect();
-    RecordBatch::try_new(
-        Arc::new(Schema::new(fields)),
-        columns.into_iter().map(|(_, array)| array).collect(),
-    )
-    .unwrap()
-}
+use super::test_support::{batch, stream, usual};
+use super::{detect_run, detect_stream, judge, RankDetectors};
 
 fn keys(steps: &[i64]) -> Vec<(&'static str, ArrayRef)> {
     vec![
@@ -51,17 +34,6 @@ fn losses(values: &[f64]) -> ArrayRef {
         scalars.append(true).unwrap();
     }
     Arc::new(scalars.finish())
-}
-
-fn stream(batches: &[RecordBatch]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut out, &batches[0].schema()).unwrap();
-    for batch in batches {
-        writer.write(batch).unwrap();
-    }
-    writer.finish().unwrap();
-    drop(writer);
-    out
 }
 
 fn repeated(detectors: &RankDetectors) -> Value {

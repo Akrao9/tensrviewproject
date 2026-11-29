@@ -13,9 +13,8 @@
 //! The clock: a silence floor of 60 s. The rank stores a step at 1 s and at 70 s, and the status is
 //! written at 71 s, past the floor, so every rank expected and not seen is missing.
 
+use super::test_support::{at, config, key, RUN};
 use super::*;
-
-const RUN: &str = "run";
 
 /// The most bytes the status of a one-rank run may take, whatever world size or rank it names.
 const SMALL: usize = 64 * 1024;
@@ -23,25 +22,6 @@ const SMALL: usize = 64 * 1024;
 /// A generous bound on the time a status takes to write: a second check, after the sizes, since
 /// other builds share this machine.
 const QUICK: Duration = Duration::from_secs(5);
-
-fn key(rank: i32) -> Key {
-    (RUN.to_string(), rank)
-}
-
-fn at(base: Instant, seconds: u64) -> Instant {
-    base + Duration::from_secs(seconds)
-}
-
-fn config() -> WatchdogConfig {
-    WatchdogConfig {
-        silent_floor: Duration::from_secs(60),
-        silent_factor: 5.0,
-        critical: Duration::from_secs(180),
-        pause_limit: Duration::from_secs(600),
-        start_limit: Duration::from_secs(600),
-        abandon: Duration::from_secs(6000),
-    }
-}
 
 /// A watchdog of one run whose `ranks` each stored a step at 1 s and at 70 s, naming `world_size`.
 fn watched(t0: Instant, ranks: &[i32], world_size: Option<i32>) -> Watchdog {

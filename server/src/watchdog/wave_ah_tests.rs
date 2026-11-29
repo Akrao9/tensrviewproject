@@ -7,28 +7,8 @@
 //! nothing after, so it is `silent` at warning from 61 s and critical from 181 s. Rank 0 stores a
 //! batch every 10 s and stays active.
 
+use super::test_support::{at, config, key, RUN};
 use super::*;
-
-const RUN: &str = "run";
-
-fn key(rank: i32) -> Key {
-    (RUN.to_string(), rank)
-}
-
-fn at(base: Instant, seconds: u64) -> Instant {
-    base + Duration::from_secs(seconds)
-}
-
-fn config() -> WatchdogConfig {
-    WatchdogConfig {
-        silent_floor: Duration::from_secs(60),
-        silent_factor: 5.0,
-        critical: Duration::from_secs(180),
-        pause_limit: Duration::from_secs(600),
-        start_limit: Duration::from_secs(600),
-        abandon: Duration::from_secs(6000),
-    }
-}
 
 /// Two ranks: rank 1 stores one batch at 1 s and then nothing; rank 0 steps until `until`.
 fn two_ranks(t0: Instant, until: u64) -> Watchdog {

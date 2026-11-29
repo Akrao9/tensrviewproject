@@ -8,11 +8,8 @@ use arrow::array::{ArrayRef, Float64Builder, Int32Array, Int64Array, MapBuilder,
 use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 
-use super::{detect_run, detect_stream, Thresholds};
-
-fn usual() -> Arc<Thresholds> {
-    Arc::default()
-}
+use super::test_support::{stream, usual};
+use super::{detect_run, detect_stream};
 
 /// A row's identity fields: (rank, attempt, step, schema_version), each of which may be null.
 type Identity = (Option<i32>, Option<i64>, Option<i64>, Option<i32>);
@@ -55,17 +52,6 @@ fn batch(rows: &[Identity]) -> RecordBatch {
 
 fn good(step: i64) -> Identity {
     (Some(0), Some(0), Some(step), Some(1))
-}
-
-fn stream(batches: &[RecordBatch]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut out, &batches[0].schema()).unwrap();
-    for batch in batches {
-        writer.write(batch).unwrap();
-    }
-    writer.finish().unwrap();
-    drop(writer);
-    out
 }
 
 /// Both offline modes' answer to `batches`: `detect` (one rank) and `detect --run`.
@@ -255,12 +241,12 @@ mod replica_maps {
 // --- the live report's trend memoization ---------------------------------------------------------
 
 mod trend_memo {
-    use std::sync::Arc;
 
     use serde_json::{json, Value};
 
-    use super::super::lane_ad8_tests::stored;
-    use super::super::{judge, report, RankDetectors, Thresholds};
+    use super::super::test_support::stored;
+    use super::super::test_support::usual;
+    use super::super::{judge, report, RankDetectors};
 
     const BLOCKS: [&str; 4] = ["gradient_trend", "attention_trends", "update_trends", "weight_jumps"];
 
@@ -303,10 +289,6 @@ mod trend_memo {
             rows(130..140, false, false),
             rows(140..200, true, true),
         ]
-    }
-
-    fn usual() -> Arc<Thresholds> {
-        Arc::default()
     }
 
     /// The memoized live report equals, at every part, the report of detectors that read every row
@@ -387,7 +369,7 @@ mod moe_routing {
 
     use serde_json::{json, Value};
 
-    use super::super::lane_ad8_tests::stored;
+    use super::super::test_support::stored;
     use super::super::{RankDetectors, Thresholds};
 
     fn record(step: i64, a: [i64; 4], b: [i64; 4]) -> Value {

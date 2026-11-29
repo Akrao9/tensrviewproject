@@ -18,11 +18,8 @@ use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
 
-use super::{judge, RankDetectors, Thresholds};
-
-fn usual() -> Arc<Thresholds> {
-    Arc::default()
-}
+use super::test_support::usual;
+use super::{judge, RankDetectors};
 
 /// One row: its step, its scalars (None for a null column), its MoE counts and its `extra_json`.
 struct Row {
