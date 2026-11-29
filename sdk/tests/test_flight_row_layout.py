@@ -271,9 +271,6 @@ def test_the_sender_sends_every_case_record_with_moved_named_once():
             assert {key for _, key in moved} <= {"layers"}, case["name"]  # the lone surrogate's name only
 
 
-V4_COLUMNS = ("layers_json", "moe_stats_json", "probe_json")
-
-
 def _v4_schema():
     """The protocol 4 layout, written out here (this test needs no git history)."""
     import pyarrow as pa

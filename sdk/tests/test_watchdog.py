@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from pathlib import Path
 
@@ -254,8 +255,6 @@ def test_a_stuck_collective_in_pytorch_s_dump_confirms_the_hang_the_stream_sugge
         (dumps / f"nccl_trace_rank_{rank}").write_bytes(pickle.dumps({
             "entries": entries, "version": "2.8",
             "pg_config": {"0": {"name": "0", "desc": "default_pg", "ranks": "[0, 1]"}}}))
-    import os
-    import time
 
     now = time.time()
     records = [{"run_id": "r", "step": s, "grad_norm": 1.0, "ts": now - 100 + s} for s in range(5)]

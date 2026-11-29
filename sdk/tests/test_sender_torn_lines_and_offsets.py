@@ -204,6 +204,7 @@ def test_c08_unchanged_file_resumes_and_sends_nothing_twice(tmp_path, store, ser
     path = tmp_path / "run-a.rank0.jsonl"
     append(path, [record(step) for step in range(60)])
     assert fast(path, server.endpoint).close() is True
+    assert store.received_rows == 60
     append(path, [record(step) for step in range(60, 100)])
     sender = fast(path, server.endpoint)
     assert sender.close() is True

@@ -14,7 +14,6 @@ across a restart and a kill of the real server, is in `test_wave_ad_trial.py` se
 from __future__ import annotations
 
 import json
-import threading
 import types
 from typing import Any
 

@@ -25,49 +25,14 @@ import pyarrow.parquet as pq  # noqa: E402
 
 import tensorquill  # noqa: E402
 from tensorquill.flight import offset_path, read_offset, row_to_record  # noqa: E402
-from test_flight_e2e import _without_status  # noqa: E402
+from test_flight_e2e import BINARY, Server, _without_status  # noqa: E402
 
 
-def _server_binary() -> Path | None:
-    named = os.environ.get("TENSORQUILL_SERVER_BIN")
-    if named:
-        return Path(named)
-    target = Path(__file__).resolve().parents[2] / "server" / "target"
-    built = [p for p in (target / "debug" / "tensorquill-server", target / "release" / "tensorquill-server") if p.exists()]
-    return max(built, key=lambda p: p.stat().st_mtime) if built else None
-
-
-BINARY = _server_binary()
 pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
 
 RUN_ID = "two-ranks"
 # The server's watchdog flags: a rank quiet for 2 s is silent, one that dropped for 2 s is lost.
 WATCHDOG = ("--silent-seconds", "2", "--silent-factor", "0", "--watchdog-seconds", "0.2", "--flush-seconds", "0.3")
-
-
-class Server:
-    def __init__(self, store: Path, port: int = 0, *extra: str) -> None:
-        env = {k: v for k, v in os.environ.items() if k != "TENSORQUILL_TOKEN"}
-        self.process = subprocess.Popen(
-            [str(BINARY), "--listen", f"127.0.0.1:{port}", "--store", str(store), *extra],
-            stdout=subprocess.PIPE, text=True, env=env,
-        )
-        line = self.process.stdout.readline()  # "tensorquill-server listening on 127.0.0.1:PORT"
-        self.port = int(line.rsplit(":", 1)[1])
-        self.endpoint = f"grpc://127.0.0.1:{self.port}"
-
-    def terminate(self) -> int:
-        """SIGTERM: the server writes what it has buffered, then exits."""
-        self.process.send_signal(signal.SIGTERM)
-        code = self.process.wait(20)
-        self.process.stdout.close()
-        return code
-
-    def kill(self) -> None:
-        """SIGKILL: whatever was only in the server's memory is gone."""
-        self.process.kill()
-        self.process.wait(20)
-        self.process.stdout.close()
 
 
 # What every rank runs. A small mixture-of-experts model seeded by its rank, so the two ranks

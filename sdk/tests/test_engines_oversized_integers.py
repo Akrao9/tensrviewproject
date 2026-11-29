@@ -95,8 +95,7 @@ AGREE: dict[str, list[dict[str, Any]]] = {
     # Nov 27, 2026: `_int` bounded at int64, as Rust's `int` reads a whole number. Until then Python
     # kept each of these as an integer and the engines differed.
     "data: an oversized batches count": [_record(s, data={"batches": BIG, "batch_hash": "v2:aa"}) for s in range(4)],
-    "data: a batches count past int64, which differed before D2 too": [
-        _record(s, data={"batches": 2**64, "batch_hash": "v2:aa"}) for s in range(4)],
+    # A batches count past int64 (2**64), which differed before D2 too, is `BOUNDS`' "batches at 2**64" below.
     "checkpoint: an oversized scheduler last_epoch": [
         *(_attempt(1, s) for s in range(3)),
         _attempt(2, 2, checkpoint={"load": {"components": {"model": {}, "optimizer": {"entries": 3}, "rng": {},
@@ -144,6 +143,7 @@ BOUNDARY = {"2**63 - 1": INT64_MAX, "2**63": 2**63, "-(2**63)": INT64_MIN, "-(2*
             "2**64": 2**64}
 FIELDS = {"batches": _batches, "epoch": _epoch, "sampler_epoch": lambda n: _passes(0, 1, n),
           "last_epoch": _last_epoch, "entries_after": _entries_after, "after_step": _after_step}
+# "batches at 2**64" is a batches count past int64, which differed before D2 too.
 BOUNDS = {f"{field} at {name}": (make, n) for field, make in FIELDS.items() for name, n in BOUNDARY.items()}
 
 
