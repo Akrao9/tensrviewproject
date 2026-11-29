@@ -237,8 +237,8 @@ def writers_block(path: str | Path) -> dict[str, Any] | None:
 #   deflate data ends exactly where its header's length says (or, for a member with no `TQ` field, a
 #   `gzip` tool's, where its deflate data ends), and its trailer's CRC-32 and length match the text.
 #   Its text is at most `MEMBER_MOST_BYTES` (256 MiB, the converter's largest batch); one longer is not
-#   complete, and is read no further than that, so a hostile or broken file cannot make a reader hold
-#   more. A complete member whose text does not end in a newline (no writer of ours makes one) is read
+#   complete, and is read no further than that, so a hostile or broken file cannot make a reader inflate
+#   more of one member (the reader's peak is about twice a member's text). A complete member whose text does not end in a newline (no writer of ours makes one) is read
 #   with one added, so its last line never runs into the next member's first.
 # - A member that is not complete is cut when a complete member that the sink wrote (its fixed header,
 #   found by its first 4 bytes and its `TQ` field) starts after it: a writer writes each member whole and
@@ -367,7 +367,9 @@ def _header_at(file: Any, at: int, size: int) -> tuple[str, int, int | None]:
 def _inflate(file: Any, at: int, stop: int, most: int) -> tuple[str, bytes, int]:
     """Raw deflate data from `at`, read no further than `stop`: `("done", text, the offset after the
     deflate data)`, `("short", b"", 0)` when `stop` came first, or `("bad", b"", 0)` for data that is not
-    deflate or a text longer than `most`. At most `most` + 1 bytes of text are ever held."""
+    deflate or a text longer than `most`. No text past `most` + 1 bytes is inflated; the pieces and the
+    text joined from them are held together for a moment, so the peak is about twice the text (211 MiB
+    for a member of 101 MiB of text, measured by the lane's review on Nov 29, 2026)."""
     inflater = zlib.decompressobj(-15)
     pieces: list[bytes] = []
     total = 0
@@ -500,7 +502,8 @@ def read_records(path: str | Path) -> tuple[bytes, int]:
 def records_lines(path: str | Path) -> Iterator[bytes]:
     """The lines of a records file, either form, a line at a time with its newline (a last line with
     none as it is): the plain form read a line at a time, the gzip form a member at a time, each cut
-    member as one `CUT_LINE`. No more than one member's text is held. Raises what opening raises."""
+    member as one `CUT_LINE`. One member is read at a time: its text, the pieces it was joined from and
+    its lines are held together, about three times the text at the peak. Raises what opening raises."""
     path = Path(path)
     if not is_gzip_records(path):
         with path.open("rb") as file:

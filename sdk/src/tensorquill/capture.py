@@ -6442,7 +6442,8 @@ def init(
             a blocking copy: a logged tensor on a device other than the session's, and the probe.
         compress: `"gzip"` writes the default records file as `<run_id>.rank<N>.jsonl.gz`: gzip members
             joined end to end, one for each block the writer thread writes, each holding the same JSON lines
-            as the plain file (an ordinary `.gz`: `zcat` and `gzip.open` read it). Compressed on the writer
+            as the plain file (an ordinary `.gz`: `zcat` and `gzip.open` read it, up to the first member a
+            killed job left cut, where they stop with an error and the readers here go on). Compressed on the writer
             thread, never on the training thread. Defaults to `TENSORQUILL_COMPRESS`, and to None (the plain
             `.jsonl`) when neither is set. A rank whose file is already in the folder keeps that file's form,
             said once. Not taken with `sink=`, whose own file decides (`JsonlSink` writes the gzip form for a

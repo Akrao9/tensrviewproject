@@ -180,7 +180,8 @@ class AmbiguousRunName(RunLookupError):
 
 def _first_record(path: Path) -> dict[str, Any] | None:
     """The first line of a `.jsonl` file, when it is whole and within the first megabyte (of a
-    `.jsonl.gz` file, the first line of its first complete member, `sink.read_members`)."""
+    `.jsonl.gz` file, the first line of its first member when that member is complete, `sink.read_members`;
+    None when the file begins with a cut member, as for a plain file whose first line is torn)."""
     try:
         with path.open("rb") as file:
             if is_gzip_records(path):
@@ -2063,11 +2064,11 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
             evidence = row.get("evidence") or {}
             if evidence.get("detail"):
                 notes.append(f"{row['run_id']}: {evidence['detail']}")
-            if isinstance(row.get("other_form"), dict):
-                notes.append(f"{row['run_id']}: {row['other_form']['detail']}")
             elif evidence.get("state") == "ranks_unknown":
                 notes.append(f"{row['run_id']}: {evidence.get('unknown_ranks')} of its ranks have no current report "
                              f"({evidence.get('judged_ranks')} judged)")
+            if isinstance(row.get("other_form"), dict):
+                notes.append(f"{row['run_id']}: {row['other_form']['detail']}")
             if row.get("also_in_store"):
                 notes.append(f"{row['run_id']}: also in the store at {row['also_in_store']}; listed once, from its local "
                              "files, which hold every record")

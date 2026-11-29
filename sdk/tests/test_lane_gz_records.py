@@ -253,6 +253,24 @@ def test_runs_lists_a_gzip_run_and_says_a_rank_kept_in_both_forms(tmp_path):
     assert "lst.rank0.jsonl.gz holds a rank's records in the gzip form" in text
 
 
+def test_the_other_form_note_leaves_the_ranks_unknown_note_as_it_was(tmp_path):
+    """The listing's notes for a run whose evidence has a `detail` and the state `ranks_unknown`: the detail
+    alone, as before the gzip form (the other-form note had been put between the two branches, so such a run
+    of plain files gained "None of its ranks have no current report"; found by the lane's review)."""
+    text = b"".join(json.dumps(r).encode() + b"\n" for r in _records(5, run_id="lst"))
+    (tmp_path / "lst.rank0.jsonl").write_bytes(text)
+    rows = [dict(row) for row in runs.list_runs(tmp_path)]
+    rows[0]["evidence"] = {**(rows[0].get("evidence") or {}), "state": "ranks_unknown", "detail": "a detail said once",
+                           "unknown_ranks": None, "judged_ranks": 1}
+    said = runs.listing_text(rows, str(tmp_path), None)
+    assert "a detail said once" in said and "of its ranks have no current report" not in said
+    rows[0]["evidence"].pop("detail")
+    rows[0]["evidence"]["unknown_ranks"] = 2
+    rows[0]["other_form"] = {"detail": "the other form's note"}
+    said = runs.listing_text(rows, str(tmp_path), None)
+    assert "2 of its ranks have no current report (1 judged)" in said and "the other form's note" in said
+
+
 def test_a_large_gzip_file_s_tail_is_its_last_members(tmp_path):
     lines = [json.dumps({**r, "pad": "y" * 3000}).encode() + b"\n" for r in _records(600, run_id="big")]
     path = tmp_path / "big.rank0.jsonl.gz"
