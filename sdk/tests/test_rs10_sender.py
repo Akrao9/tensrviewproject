@@ -97,7 +97,7 @@ class Refusing(pa_flight.FlightServerBase):
 
 
 @pytest.fixture
-def server(request):
+def server():
     running: list[Refusing] = []
 
     def start(answer):

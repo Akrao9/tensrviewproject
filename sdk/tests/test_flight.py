@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-pa = pytest.importorskip("pyarrow")
-flight = pytest.importorskip("pyarrow.flight")
+pytest.importorskip("pyarrow")
+pytest.importorskip("pyarrow.flight")
 
 import tensorquill  # noqa: E402
 from tensorquill.flight import (  # noqa: E402

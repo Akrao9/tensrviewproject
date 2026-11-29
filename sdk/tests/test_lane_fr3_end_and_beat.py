@@ -36,7 +36,6 @@ import pytest
 import torch
 from torch import nn
 
-import conftest
 import tensorquill
 from tensorquill import beatfile, capture, evidence, flight, sink
 
