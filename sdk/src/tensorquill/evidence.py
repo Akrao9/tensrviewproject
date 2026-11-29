@@ -14,6 +14,7 @@ import argparse
 import bisect
 import contextvars
 import copy
+import hashlib
 import json
 import math
 import os
@@ -3287,7 +3288,10 @@ class _Tail:
     last read is read again from the start too (WAVE_AF_CONTRACT.md, section 3, EV-07): a rewrite in
     place of the same length and the same ends. An append, which also moves the time, grows the file
     and is still read as an append, from the offset. A `touch` that changes no byte is read again
-    and gives the same records.
+    and gives the same records. A `.jsonl.gz` file in that case is read again whole and its bytes
+    compared with the ones read (a SHA-256 kept as they are read): read again from the start only
+    if one changed, so a writer killed in a write before its first byte (which moves the time and
+    adds nothing) is no rewrite.
 
     The limit: a rewrite in place that keeps the same file, at least the same length, the same
     first and last CHECKED_BYTES (4 KiB) of what was read, and the same modification time (or one
@@ -3317,6 +3321,8 @@ class _Tail:
         self.left_out = 0  # whole lines that were not a JSON object (lane U7, Nov 19, 2026)
         self.restarts = 0  # how often what was read was read again from the start
         self._lines = 0  # the lines of the `.jsonl` file read so far: a refusal names the next ones by number
+        # A gzip file's bytes read so far, `[0, _offset)`, as one SHA-256 (`_poll_gzip`, `_rewritten_gzip`).
+        self._digest: Any = hashlib.sha256()
 
     def _restart(self) -> None:
         self.records = []
@@ -3329,6 +3335,7 @@ class _Tail:
         self._head = self._last = b""
         self.left_out = 0
         self._lines = 0
+        self._digest = hashlib.sha256()
         self.restarts += 1
 
     @staticmethod
@@ -3352,7 +3359,11 @@ class _Tail:
                 if found.st_mtime_ns != mtime and found.st_size <= size:
                     # Written to since the last read without growing: rewritten in place (EV-07). The
                     # size compared is the file's at that read, not what was read of it, so a last
-                    # line finished since is an append.
+                    # line finished since is an append. A gzip file is only ever appended to, and a
+                    # write the writer's death cut before its first byte moves the time and adds
+                    # nothing (Linux updates it before copying): its bytes read are compared whole.
+                    if is_gzip_records(self.source):
+                        return self._rewritten_gzip()
                     return True
             with self.source.open("rb") as file:
                 head = file.read(len(self._head))
@@ -3361,6 +3372,22 @@ class _Tail:
         except OSError:
             return True
         return head != self._head or last != self._last
+
+    def _rewritten_gzip(self) -> bool:
+        """Whether a gzip file's bytes `[0, _offset)` are no longer the ones read: read again whole and
+        hashed (`_digest`), only when its time moved and it did not grow (EV-07), so a time that moved
+        with no byte changed (a killed write that wrote nothing, a `touch`) is no rewrite, and any byte
+        read that changed is one. Raises OSError."""
+        digest = hashlib.sha256()
+        with self.source.open("rb") as file:
+            left = self._offset
+            while left:
+                block = file.read(min(left, 1 << 20))
+                if not block:
+                    return True
+                digest.update(block)
+                left -= len(block)
+        return digest.digest() != self._digest.digest()
 
     def _poll_gzip(self) -> list[dict[str, Any]]:
         """The records of the gzip members written since the last read (`sink.read_members`): the
@@ -3372,9 +3399,9 @@ class _Tail:
             found = os.fstat(file.fileno())
             got = read_members(file, self._offset, found.st_size)
             if got.end > self._offset:
-                start = max(self._offset, got.end - self.CHECKED_BYTES)
-                file.seek(start)
-                last = file.read(got.end - start)
+                file.seek(self._offset)
+                read = file.read(got.end - self._offset)
+                last = read[-self.CHECKED_BYTES:]
                 head = b""
                 if not self._offset:
                     file.seek(0)
@@ -3397,6 +3424,7 @@ class _Tail:
             if not self._offset:
                 self._file = (found.st_dev, found.st_ino)
                 self._head = head
+            self._digest.update(read)
             self._offset = got.end
             self._last = (self._last + last)[-self.CHECKED_BYTES:]
         return new

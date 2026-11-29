@@ -1599,9 +1599,9 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     }
 
     /// A typed refusal of the lines of members `[start, end)`: each line put alone (its position inside the span, no
-    /// offset moved), one refused alone left out and counted, then the offset moved to the members' end on an empty batch stored at once. Any
-    /// other refusal on the way is ingest not taking rows: the rank waits, and the members are read again from the
-    /// offset stored (the step watermark drops what was taken).
+    /// offset moved), one refused alone left out and counted, then the offset moved to the members' end on an empty
+    /// batch stored at once. Any other refusal on the way is ingest not taking rows: the rank waits, and the members
+    /// are read again from the offset stored (the step watermark drops what was taken).
     async fn members_line_by_line(
         &mut self,
         start: u64,
