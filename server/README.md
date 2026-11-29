@@ -324,7 +324,8 @@ point in range; a logged scalar stored out of step order is sorted at 20 bytes a
 `503 store_unavailable`. A page of rows is cut at `page_size` rows or 16 MiB and continues with
 `page_token`; a row wider than 16 MiB is a page of its own. A page reads only the columns asked for,
 a row group at a time, and reserves about what it will hold: each part it reads is sized from its
-footer, and in the cases measured a page held at most 1.4 times what it reserved. A
+footer, and in the cases measured a page held at most 1.4 times what it reserved on parts the
+server wrote, and 1.6 times on a part written by pyarrow. A
 dictionary-encoded column is sized as stored, and a row group of rows of very unequal widths by its
 average row; either can hold many times what it reserves. A run's status and a rank's report are
 sent as the store holds them, compact, a piece at a time, whatever their size: one replaced by

@@ -35,7 +35,8 @@
 //! is admitted: 30 ms for 1,000 parts on local disk; a page reads at most `page_size` and one parts. A page held at
 //! most 1.4 times what it reserved, and reserved at most 1.5 times what it held, against a counting allocator for
 //! pages of 5 narrow rows, of 1 MiB, 16 MiB and 100 MB rows wherever their part sat among those the page read, and
-//! each page of a one-row walk over them by token). A series: the parts it reads at once, what its first pass keeps
+//! each page of a one-row walk over them by token, on parts the server wrote; 1.6 times on a part written by pyarrow,
+//! 500 rows of 100 KB, 79 MB reserved and 127 MB held). A series: the parts it reads at once, what its first pass keeps
 //! of small parts, each scalars object's largest row group, its points; what it holds to sort points whose steps go
 //! back (`read::SortHold`, 20 bytes a point, at most `body_budget` for the read, refused past it with
 //! `503 store_unavailable`) is overdrawn on the overdraft lane while it is held. A status and a report are written
