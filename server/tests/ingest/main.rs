@@ -20,5 +20,6 @@ mod scalar_rows;
 mod server;
 mod status_written_at_once;
 mod store_id;
+mod support;
 mod trend_cost;
 mod trend_memo;

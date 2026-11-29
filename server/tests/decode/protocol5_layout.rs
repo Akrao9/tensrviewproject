@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::support::map_of;
 use arrow::array::{Array, MapArray, StringArray};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::record_batch::RecordBatch;
@@ -51,20 +52,6 @@ const MODEL_ORDER: [&str; 6] = [
     "model.layers.11",
     "model.layers.3",
 ];
-
-fn map_of(value: DataType) -> DataType {
-    DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            DataType::Struct(Fields::from(vec![
-                Field::new("key", DataType::Utf8, false),
-                Field::new("value", value, true),
-            ])),
-            false,
-        )),
-        false,
-    )
-}
 
 fn floats(names: &[&str]) -> Vec<Field> {
     names

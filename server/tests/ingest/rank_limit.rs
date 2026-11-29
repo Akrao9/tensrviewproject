@@ -26,7 +26,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::datatypes::{DataType, Field, Fields, Schema};
+use crate::support::schema;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -68,33 +68,6 @@ fn beat_refusal(rank: i64) -> String {
 }
 
 // --- protocol 5's rows -----------------------------------------------------------------------------
-
-fn schema() -> Arc<Schema> {
-    let scalars = DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            DataType::Struct(Fields::from(vec![
-                Field::new("key", DataType::Utf8, false),
-                Field::new("value", DataType::Float64, true),
-            ])),
-            false,
-        )),
-        false,
-    );
-    Arc::new(Schema::new(vec![
-        Field::new("schema_version", DataType::Int32, true),
-        Field::new("run_id", DataType::Utf8, true),
-        Field::new("rank", DataType::Int32, true),
-        Field::new("attempt", DataType::Int64, true),
-        Field::new("step", DataType::Int64, true),
-        Field::new("ts", DataType::Float64, true),
-        Field::new("grad_norm", DataType::Float64, true),
-        Field::new("scalars", scalars, true),
-        Field::new("seq", DataType::Int64, true),
-        Field::new("record_version", DataType::Int32, true),
-        Field::new("extra_json", DataType::Utf8, true),
-    ]))
-}
 
 /// Steps 0, 1 and 2 of `rank`, as one record batch.
 fn batch(run: &str, rank: i64) -> RecordBatch {

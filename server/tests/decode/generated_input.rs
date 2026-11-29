@@ -22,6 +22,7 @@ use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
+use crate::support::{map_of, thresholds};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
@@ -30,7 +31,7 @@ use arrow_flight::{FlightData, FlightDescriptor};
 use futures::TryStreamExt;
 use serde_json::{json, Value};
 use tensorquill_server::decode_guard;
-use tensorquill_server::detect::{self, Thresholds};
+use tensorquill_server::detect;
 use tensorquill_server::ingest::decode_put;
 
 const ITERATIONS: u64 = 300;
@@ -84,20 +85,6 @@ impl Rng {
 }
 
 // --- valid input, as the SDK sends it ------------------------------------------------------------
-
-fn map_of(value: DataType) -> DataType {
-    DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            DataType::Struct(Fields::from(vec![
-                Field::new("key", DataType::Utf8, false),
-                Field::new("value", value, true),
-            ])),
-            false,
-        )),
-        false,
-    )
-}
 
 fn list_of(value: DataType) -> DataType {
     DataType::List(Arc::new(Field::new_list_field(value, true)))
@@ -386,10 +373,6 @@ fn mutated_put(rng: &mut Rng, _: u64) -> (Vec<FlightData>, String) {
 }
 
 // --- the checks ----------------------------------------------------------------------------------
-
-fn thresholds() -> Arc<Thresholds> {
-    Arc::new(Thresholds::default())
-}
 
 /// How a check ended without a panic: the kind, counted by `never_panics`.
 type Outcome = Result<&'static str, String>;

@@ -13,3 +13,4 @@ mod records_progress;
 mod serving;
 mod shared_cases;
 mod store_health_and_lines;
+mod support;

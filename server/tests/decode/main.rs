@@ -12,4 +12,5 @@ mod offline_undecodable;
 mod protocol5_layout;
 mod protocol_number;
 mod row_versions_under_v1;
+mod support;
 mod undecodable_batches;

@@ -28,8 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::support::{rank_entry, schema, storage};
 use arrow::array::{Array, Float64Array, Int64Array};
-use arrow::datatypes::{DataType, Field, Fields, Schema};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -81,35 +82,6 @@ fn case(name: &str) -> Value {
 
 fn records(case: &Value) -> Vec<Value> {
     case["records"].as_array().unwrap().clone()
-}
-
-/// Protocol 5's row for the columns these tests need (sections 3 and 4.4): row version 2, the
-/// record's own version in `record_version`, `scalars` as a map, and `seq`, null on a step row.
-fn schema() -> Arc<Schema> {
-    let scalars = DataType::Map(
-        Arc::new(Field::new(
-            "entries",
-            DataType::Struct(Fields::from(vec![
-                Field::new("key", DataType::Utf8, false),
-                Field::new("value", DataType::Float64, true),
-            ])),
-            false,
-        )),
-        false,
-    );
-    Arc::new(Schema::new(vec![
-        Field::new("schema_version", DataType::Int32, true),
-        Field::new("run_id", DataType::Utf8, true),
-        Field::new("rank", DataType::Int32, true),
-        Field::new("attempt", DataType::Int64, true),
-        Field::new("step", DataType::Int64, true),
-        Field::new("ts", DataType::Float64, true),
-        Field::new("grad_norm", DataType::Float64, true),
-        Field::new("scalars", scalars, true),
-        Field::new("seq", DataType::Int64, true),
-        Field::new("record_version", DataType::Int32, true),
-        Field::new("extra_json", DataType::Utf8, true),
-    ]))
 }
 
 /// A record of the cases as its row (section 4.4).
@@ -326,19 +298,6 @@ fn seqs_in_parts(root: &Path, run: &str) -> Vec<i64> {
     out
 }
 
-/// The rank's entry in the run's status as the server holds it now.
-fn rank_entry(ingest: &Ingest, run: &str) -> Value {
-    let statuses = ingest.watchdog_statuses();
-    let status = statuses.get(run).unwrap_or_else(|| panic!("no status of {run}"));
-    status["ranks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rank| rank["rank"] == 0)
-        .cloned()
-        .unwrap()
-}
-
 /// The rank's `incidents.json` once it covers `last_step`.
 async fn report_through(root: &Path, run: &str, last_step: i64) -> Value {
     let path = root.join("runs").join(run).join("rank=0").join("incidents.json");
@@ -355,10 +314,6 @@ async fn report_through(root: &Path, run: &str, last_step: i64) -> Value {
         "no report through step {last_step}: {:?}",
         std::fs::read_to_string(&path).ok()
     );
-}
-
-fn storage(root: &Path) -> Storage {
-    Storage::new(Arc::new(LocalFileSystem::new_with_prefix(root).unwrap()), "".into())
 }
 
 /// Writes `batch` as a Parquet file at `path`, as some other writer might have.

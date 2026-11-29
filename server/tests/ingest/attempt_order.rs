@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::support::{rank_entry, storage};
 use arrow::array::{Array, Float64Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::record_batch::RecordBatch;
@@ -28,11 +29,9 @@ use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lane_aa3_support::{json_file, start, TestServer};
-use object_store::local::LocalFileSystem;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{json, Value};
 use tensorquill_server::detect::{replay, Thresholds};
-use tensorquill_server::ingest::Ingest;
 use tensorquill_server::storage::Storage;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -276,22 +275,6 @@ fn part_steps(root: &Path, run: &str, attempt: i64) -> Vec<i64> {
 /// The steps of an attempt's `scalars-*` objects.
 fn scalar_steps(root: &Path, run: &str, attempt: i64) -> Vec<i64> {
     column_of(&files(root, run, attempt, "scalars-"), "step")
-}
-
-fn rank_entry(ingest: &Ingest, run: &str) -> Value {
-    let statuses = ingest.watchdog_statuses();
-    let status = statuses.get(run).unwrap_or_else(|| panic!("no status of {run}"));
-    status["ranks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rank| rank["rank"] == 0)
-        .cloned()
-        .unwrap()
-}
-
-fn storage(root: &Path) -> Storage {
-    Storage::new(Arc::new(LocalFileSystem::new_with_prefix(root).unwrap()), "".into())
 }
 
 // --- BUG-07: attempts are placed in the order their rows were sent -----------------------------------
