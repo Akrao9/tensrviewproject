@@ -1,7 +1,8 @@
 """The cases of `WAVE_AF_CONTRACT.md`: a record whose identity field is not valid (section 1), and
 the provenance keys `first_divergence` lists as series (section 2).
 
-A `pin` is run here against the tree, so behaviour the page keeps cannot move unnoticed. A `new`
+A `pin` is run against the tree by test_lane_af_c_identity.py (`test_each_case_with_build_evidence`,
+every section 1 case with both engines), so behaviour the page keeps cannot move unnoticed. A `new`
 case is not built on the base: this file checks only that it is well formed, that its field is
 named on the page, and that its `today` (a record of the base, never recomputed) is not already
 its target. The lane that builds a rule turns each new case into a test of its own boundary.
@@ -15,7 +16,6 @@ from pathlib import Path
 import conftest
 import pytest
 
-from tensorquill import evidence as ev
 
 ROOT = Path(__file__).parents[2]
 DOCUMENT = json.loads((Path(__file__).parent / "fixtures" / "wave_af" / "cases.json").read_text())
@@ -58,16 +58,3 @@ def test_a_new_case_is_not_what_the_base_already_does(name, body):
     assert not all(satisfied(body["today"][b], body["expected"][b]) for b in body["today"])
 
 
-@pytest.mark.parametrize("name,body", PINS, ids=[name for name, _ in PINS])
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_a_pinned_record_is_still_read(name, body, engine, tmp_path):
-    """An absent `schema_version`, `rank` or `attempt`, and a run ID of any kind, are read by both
-    engines as on the base. The Rust half needs the server binary the tests are given."""
-    if engine == "rust":
-        from tensorquill import server_detect
-
-        if server_detect.find_binary() is None:
-            pytest.skip("no tensorquill-server binary")
-    path = tmp_path / "one.jsonl"
-    path.write_text(json.dumps(body["given"]["record"]) + "\n")
-    assert isinstance(ev.build_evidence(path, detectors=engine), dict)

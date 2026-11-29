@@ -1,0 +1,244 @@
+"""The order of a rank's attempts in the evidence: a superseded attempt's late scalar never replaces the
+newer one, a rank's several files resolve the same in any order, and a file of two runs whose second
+holds only scalar-only records is refused.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from tensorquill import evidence
+
+from _reader_helpers import _rerun_recorder
+
+
+def _write(path: Path, records: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    return path
+
+
+def _step(attempt: int, step: int, **more) -> dict:
+    return {"schema_version": 1, "run_id": "r", "rank": 0, "attempt": attempt, "step": step, **more}
+
+
+def _point(attempt: int, step: int, seq: int, **scalars) -> dict:
+    return {"schema_version": 2, "record": "scalars", "run_id": "r", "rank": 0, "attempt": attempt, "step": step,
+            "seq": seq, "scalars": scalars}
+
+
+# ---- BUG-20: a superseded attempt's late scalar ------------------------------------------------
+#
+# Attempt 100 trains steps 0 to 6. Attempt 200 resumes at step 5 and logs `val` at step 2 first;
+# attempt 100, still running, then flushes its own late `val` at step 2. Both points survive the
+# rollback (2 < 5). The attempt that first appears later in the whole stream is 200 (contract,
+# AL-4′ decision 2), so its point stands; in the scalar-only records alone 200 appears first.
+
+LATE = [*[_step(100, s, scalars={"loss": 10.0}) for s in range(7)],
+        _point(200, 2, 0, val=2.0),
+        _step(200, 5, scalars={"loss": 1.0}),
+        _point(100, 2, 0, val=999.0)]
+
+
+def test_bug20_a_superseded_attempts_late_scalar_does_not_replace_the_newer_one(tmp_path):
+    path = _write(tmp_path / "r.rank0.jsonl", LATE)
+    assert evidence.scalar_series(path)["val"] == [[2, 2.0]]
+    assert evidence.scalar_series(LATE)["val"] == [[2, 2.0]]
+
+
+def test_bug20_the_second_audits_order_gives_the_newer_attempts_value(tmp_path):
+    """Attempt 10 trains step 0; attempt 20 logs `loss` at step 1; attempt 10 logs its late `loss` at
+    step 1; attempt 20 trains step 2. The later attempt's 20.0 stands."""
+    records = [_step(10, 0), _point(20, 1, 0, loss=20.0), _point(10, 1, 0, loss=10.0), _step(20, 2)]
+    assert evidence.scalar_series(_write(tmp_path / "r.rank0.jsonl", records))["loss"] == [[1, 20.0]]
+
+
+def test_bug20_the_order_is_the_whole_streams_before_any_record_is_resolved_away():
+    """Attempt 100 trains steps 10 to 12 and is rolled back whole by attempt 200, which resumes at
+    step 5: once resolved, 200's records come first. 100's late point at step 2 still survives
+    (2 < 5) beside 200's, and 200 is still the later attempt."""
+    records = [*[_step(100, s) for s in (10, 11, 12)], _point(200, 2, 0, val=2.0), _step(200, 5),
+               _point(100, 2, 0, val=999.0)]
+    assert evidence.scalar_series(records)["val"] == [[2, 2.0]]
+
+
+def test_bug20_merged_scalar_points_takes_the_streams_order():
+    training, scalar_only = evidence.set_apart_scalars(LATE)
+    order = evidence.attempts_first_seen(LATE)
+    assert order == {("r", 0): [100, 200]}
+    assert evidence.merged_scalar_points(training, scalar_only, order=order)["val"] == {2: 2.0}
+    assert [r["attempt"] for r in evidence.scalar_points_in_order(scalar_only, order=order)] == [100, 200]
+
+
+def test_bug20_the_rerun_export_logs_the_newer_attempts_point(tmp_path, monkeypatch):
+    logged = _rerun_recorder(monkeypatch)
+    built = evidence.build_evidence(LATE, detectors="python")
+    evidence.export_rerun(built, tmp_path / "r.rrd", records=evidence.load_records(LATE, scalars=True))
+    assert [(step, value[1]) for step, entity, value in logged if entity == "/logged/val"] == [(2, 2.0)]
+
+
+def test_bug20_pin_the_old_calls_still_work_and_order_by_first_appearance_among_them():
+    """A caller that gives no order (`mcp_server`, `divergence` until the join) is read as before."""
+    training, scalar_only = evidence.set_apart_scalars(LATE)
+    assert [r["attempt"] for r in evidence.scalar_points_in_order(scalar_only)] == [200, 100]
+    assert evidence.merged_scalar_points(training, scalar_only)["val"] == {2: 999.0}
+
+
+def test_bug20_pin_within_one_attempt_the_highest_seq_stands_and_a_point_beats_training():
+    records = [_step(1, 0, scalars={"loss": 5.0}), _point(1, 0, 1, loss=3.0), _point(1, 0, 0, loss=4.0),
+               _step(1, 1, scalars={"loss": 2.0})]
+    assert evidence.scalar_series(records)["loss"] == [[0, 3.0], [1, 2.0]]
+
+
+def test_bug20_pin_all_attempts_keeps_the_rolled_back_point_and_the_later_attempt_still_stands():
+    records = [*[_step(1, s) for s in range(4)], _point(1, 3, 0, val=1.0), _step(2, 2), _point(2, 3, 0, val=2.0)]
+    assert evidence.scalar_series(records)["val"] == [[3, 2.0]]
+    assert evidence.scalar_series(records, all_attempts=True)["val"] == [[3, 2.0]]
+    # Without attempt 2's point, attempt 1's at 3 is rolled back by attempt 2's first training step, 2.
+    assert "val" not in evidence.scalar_series(records[:6])
+    assert evidence.scalar_series(records[:6], all_attempts=True)["val"] == [[3, 1.0]]
+
+
+FLIPPED = [*[_step(100, s) for s in (10, 11, 12)], _point(200, 2, 0, val=2.0), _step(200, 5),
+           _point(100, 2, 0, val=999.0)]
+
+
+def test_bug20_the_command_lines_rerun_export_takes_the_order_from_before_the_rollback(tmp_path, monkeypatch):
+    """`python -m tensorquill <file> --rerun`: the records it exports are resolved, which here puts
+    attempt 200 first; the order is taken from every record it read."""
+    logged = _rerun_recorder(monkeypatch)
+    path = _write(tmp_path / "r.rank0.jsonl", FLIPPED)
+    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--detectors", "python", "--rerun",
+                                      str(tmp_path / "r.rrd"), "--output", str(tmp_path / "e.json")])
+    evidence.main()
+    assert [(step, value[1]) for step, entity, value in logged if entity == "/logged/val"] == [(2, 2.0)]
+
+
+def test_bug20_the_export_takes_an_order_given_for_records_already_resolved(tmp_path, monkeypatch):
+    logged = _rerun_recorder(monkeypatch)
+    built = evidence.build_evidence(LATE, detectors="python")
+    evidence.export_rerun(built, tmp_path / "r.rrd", records=evidence.resolve_attempts(FLIPPED),
+                          attempt_order=evidence.attempts_first_seen(FLIPPED))
+    assert [(step, value[1]) for step, entity, value in logged if entity == "/logged/val"] == [(2, 2.0)]
+
+
+# The two callers of the merge in other lanes' files. Each set its scalar-only records apart before
+# calling it and gave no order; at the join (lane AO-S) each passes the stream's order
+# (`attempts_first_seen`).
+
+def test_bug20_at_the_join_the_mcp_series_gives_the_newer_attempts_value(tmp_path):
+    from tensorquill.mcp_server import Source, get_series
+
+    path = _write(tmp_path / "r.rank0.jsonl", [_step(10, 0), _point(20, 1, 0, loss=20.0), _point(10, 1, 0, loss=10.0),
+                                                _step(20, 2)])
+    assert get_series(Source(path), {"kind": "scalar", "name": "loss"})["values"] == {"value": [20.0]}
+
+
+def test_bug20_at_the_join_first_divergence_reads_the_newer_attempts_point():
+    from tensorquill.divergence import first_divergence
+
+    def run(name: str, late: bool) -> list[dict]:
+        rows = [{**_step(10, s, scalars={"loss": 1.0, "val": 2.0}), "run_id": name} for s in range(30)]
+        rows += [{**_point(20, 31, 0, val=2.0), "run_id": name}]
+        rows += [{**_step(20, s, scalars={"loss": 1.0, "val": 2.0}), "run_id": name} for s in range(35, 60)]
+        if late:  # attempt 10's late point at 31, below attempt 20's first training step (35)
+            rows.append({**_point(10, 31, 0, val=999.0), "run_id": name})
+        return rows
+
+    assert first_divergence(run("a", late=True), run("b", late=False))["first_exact_difference"] is None
+
+
+# ---- BUG-21: a rank's several files, resolved in file order ------------------------------------
+#
+# The newer attempt (200, its first `ts` later) is in the first file given and the older (100,
+# rolled back at step 5) in the second. 100's scalar-only point at step 0, below the cutoff, stays,
+# and so does 200's at step 0; the later attempt's must stand whatever the files' order.
+
+def _files() -> tuple[list[dict], list[dict]]:
+    new = [{**_point(200, 0, 0, val=2.0), "ts": 200.0},
+           *[_step(200, s, ts=200.0 + s, scalars={"loss": 1.0, "val": 2.0}) for s in range(5, 36)]]
+    old = [*[_step(100, s, ts=100.0 + s, scalars={"loss": 1.0, "val": 2.0}) for s in range(5)],
+           {**_point(100, 0, 0, val=999.0), "ts": 106.0},
+           _step(100, 6, ts=107.0, scalars={"loss": 9.0, "val": 9.0})]
+    return new, old
+
+
+def test_bug21_resolving_a_ranks_files_never_depends_on_their_order():
+    new, old = _files()
+    one, other = evidence.resolve_attempts_across([new, old]), evidence.resolve_attempts_across([old, new])
+    assert one == other
+    assert [r["attempt"] for r in one] == sorted((r["attempt"] for r in one), key=[100, 200].index)
+
+
+def test_bug21_first_divergence_reads_the_newer_attempts_point_across_files():
+    from tensorquill.divergence import first_divergence
+
+    new, old = _files()
+    ref = [{**_point(1, 0, 0, val=2.0), "run_id": "b"},
+           *[{**_step(1, s, scalars={"loss": 1.0, "val": 2.0}), "run_id": "b"} for s in range(36)]]
+    for files in ([new, old], [old, new]):
+        found = first_divergence(evidence.resolve_attempts_across(files), ref, resolved=True)
+        assert found["answer"] == "no_divergence", found
+
+
+def test_bug21_pin_the_records_left_out_are_the_same_and_one_attempts_records_keep_their_order():
+    new, old = _files()
+    kept = evidence.resolve_attempts_across([new, old])
+    assert len(kept) == len(new) + 5 + 1  # attempt 100's steps 0 to 4 and its point at 0; step 6 rolled back
+    assert [r["step"] for r in kept if r["attempt"] == 100] == [0, 1, 2, 3, 4, 0]
+    assert [r["step"] for r in kept if r["attempt"] == 200] == [0, *range(5, 36)]
+
+
+# ---- BUG-29, the evidence half: one run, scalar-only records included --------------------------
+#
+# `scalar_series` and MCP `get_series` refuse a rank's records of two run IDs, its scalar-only
+# records among them (`check_one_run`); `build_evidence` and the command line set the scalar-only
+# records apart first and so took a file whose training records are of run r1 and a scalar-only
+# record of run r2, and the command line's --rerun then exported r2's point in r1's recording.
+
+MIXED = [{**_step(1, 0), "run_id": "r1"}, {**_step(1, 1), "run_id": "r1"}, {**_point(1, 0, 0, loss=2.0), "run_id": "r2"}]
+
+
+def test_bug29_build_evidence_refuses_a_file_of_two_runs_whose_second_is_scalar_only(tmp_path):
+    path = _write(tmp_path / "mix.rank0.jsonl", MIXED)
+    with pytest.raises(ValueError, match="more than one run"):
+        evidence.scalar_series(path)  # as the series reader already refuses it
+    with pytest.raises(ValueError, match="more than one run"):
+        evidence.build_evidence(path, detectors="python")
+    with pytest.raises(ValueError, match="more than one run"):
+        evidence.build_evidence(MIXED, detectors="python")
+    with pytest.raises(ValueError, match="more than one run"):
+        evidence.build_evidence(path, rank=0, detectors="python")
+
+
+def test_bug29_the_command_line_refuses_it_too(tmp_path, monkeypatch, capsys):
+    path = _write(tmp_path / "mix.rank0.jsonl", MIXED)
+    for extra in ([], ["--rerun", str(tmp_path / "r.rrd")]):
+        monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--detectors", "python", "--output",
+                                          str(tmp_path / "e.json"), *extra])
+        with pytest.raises(SystemExit) as stopped:
+            evidence.main()
+        assert stopped.value.code == 2 and "more than one run" in capsys.readouterr().err
+    assert not (tmp_path / "e.json").exists()
+
+
+def test_bug29_pin_one_runs_scalar_only_records_and_another_ranks_are_taken(tmp_path):
+    one_run = [_step(1, 0), _step(1, 1), _point(1, 0, 0, loss=2.0)]
+    assert evidence.build_evidence(_write(tmp_path / "one.jsonl", one_run), detectors="python")["run_state"]["state"]
+    # Another rank's scalar-only record of another run is that rank's, not this one's.
+    other_rank = [*one_run, {**_point(1, 0, 0, loss=2.0), "run_id": "r2", "rank": 1}]
+    assert evidence.build_evidence(other_rank, rank=0, detectors="python")["rank"] == 0
+
+
+def test_bug29_the_command_lines_rerun_export_is_the_judged_ranks(tmp_path, monkeypatch):
+    logged = _rerun_recorder(monkeypatch)
+    records = [_step(1, 0, scalars={"loss": 1.0}), _step(1, 1), _point(1, 0, 0, loss=2.0),
+               {**_point(1, 0, 0, loss=9.0), "rank": 1}]
+    path = _write(tmp_path / "r.rank0.jsonl", records)
+    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--detectors", "python", "--rerun",
+                                      str(tmp_path / "r.rrd"), "--output", str(tmp_path / "e.json")])
+    evidence.main()
+    assert [(step, value[1]) for step, entity, value in logged if entity == "/logged/loss"] == [(0, 2.0)]
