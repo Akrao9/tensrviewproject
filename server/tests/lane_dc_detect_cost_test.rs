@@ -279,14 +279,27 @@ fn the_offline_judgement_of_one_whole_rank() {
         let detectors = judge(0, &batches, &thresholds).unwrap();
         let judged = started.elapsed().as_secs_f64();
         let text = serde_json::to_vec_pretty(&report("dccost", 0, &detectors, 0)).unwrap();
+        let reported = started.elapsed().as_secs_f64() - judged;
+        // Then judged on as the live path judges after a rebuild: the next two parts, each appended
+        // and reported. The first of those reports is the first to build the trends' middles.
+        let mut detectors = detectors;
+        let mut after = Vec::new();
+        for index in 0..2 {
+            let batch = part(&rows, steps + index * PART);
+            let began = Instant::now();
+            detectors.append(1, &batch);
+            let _ = serde_json::to_vec_pretty(&report("dccost", 0, &detectors, 1)).unwrap();
+            after.push(began.elapsed().as_secs_f64() * 1e3);
+        }
         println!(
             "{}",
             serde_json::json!({
                 "run": run,
                 "steps": steps,
                 "judge_s": judged,
-                "report_s": started.elapsed().as_secs_f64() - judged,
+                "report_s": reported,
                 "report_bytes": text.len(),
+                "next_two_flushes_ms": after,
             })
         );
     }
