@@ -176,9 +176,10 @@
 //! a version 2 record (`record_version` 2) with no `seq` under `seq` (from wave AO). Batches refused
 //! whole, because a key column was missing or of another type, are counted beside them:
 //! `refused_batches`, the total, and `refused_batch_keys`, by the column; the same batch sent
-//! again after its stream ended is not counted again, nor after a restart or once its run was let go of and
-//! remembered (the rank's last refusal, its column and claimed end, is carried in `restart`: round 7 of lane
-//! FR-4). A rank that dropped or refused none has none
+//! again after its stream ended is not counted again, nor, when it is the rank's last refusal, after a restart
+//! or once its run was let go of and remembered (only the rank's last refusal, its column and claimed end, is
+//! carried in `restart`: round 7 of lane FR-4; two different refused batches sent again in turn after a restart
+//! are each counted again: 2, 4, 6 after three restarts, in the review of Nov 29). A rank that dropped or refused none has none
 //! of these keys, so its entry is as before. The counts survive a restart (in `restart`). They are a count only:
 //! no state, severity, incident or run state comes of them. A batch whose acknowledgement was lost
 //! and that is sent again is counted again, so a count is at most the rows dropped (decided
