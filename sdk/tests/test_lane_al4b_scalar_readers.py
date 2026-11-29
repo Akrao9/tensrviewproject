@@ -23,7 +23,6 @@ import json
 import os
 import subprocess
 import sys
-import types
 from pathlib import Path
 from unittest import mock
 

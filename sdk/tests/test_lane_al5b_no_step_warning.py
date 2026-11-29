@@ -22,7 +22,7 @@ from torch import nn
 import tensorquill
 from tensorquill.sink import MemorySink
 
-from test_lane_ak1_mirror import wandb_stand_in  # noqa: E402
+from capture_tracker_stand_ins import wandb_stand_in  # noqa: E402
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "wave_al" / "cases.json").read_text())["cases"]
 NO_STEP = [c for c in CASES if c["name"].startswith("scalar_no_step_")]

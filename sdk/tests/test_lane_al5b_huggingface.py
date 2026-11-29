@@ -224,7 +224,7 @@ def test_with_a_wandb_logger_the_baseline_is_on_step_0_and_in_its_own_record(tmp
     _transformers()  # skipped here, test by test, without Transformers or Accelerate
     from tensorquill.huggingface import TensorQuillCallback
 
-    from test_lane_ak1_mirror import wandb_stand_in
+    from capture_tracker_stand_ins import wandb_stand_in
 
     transformers = _transformers()
     wandb = wandb_stand_in(lambda name, module: monkeypatch.setitem(sys.modules, name, module))

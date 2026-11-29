@@ -14,10 +14,6 @@ from torch import nn
 from tensorquill.data import _read_model, load_manifest
 
 
-def zeros(shape):
-    return torch.zeros(*shape)
-
-
 def build(names, shape=(2,)):
     """A module tree with one trainable parameter under each dotted name."""
     root = nn.Module()

@@ -21,7 +21,6 @@ import torch
 
 from tensorquill.data import checkpoint_manifest, files_manifest
 
-ROOT = Path(__file__).parents[2]
 DOCUMENT = json.loads((Path(__file__).parent / "fixtures" / "checkpoint" / "cases.json").read_text())
 CASES = DOCUMENT["cases"]
 COVERAGE = [(name, body) for name, body in CASES.items() if body["group"] == "coverage"]

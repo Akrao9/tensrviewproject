@@ -20,7 +20,7 @@ from torch import nn
 import tensorquill
 from tensorquill.sink import MemorySink
 
-from test_lane_ak1_mirror import mlflow_stand_in, wandb_stand_in  # noqa: E402
+from capture_tracker_stand_ins import mlflow_stand_in, wandb_stand_in  # noqa: E402
 
 
 @pytest.fixture(autouse=True)

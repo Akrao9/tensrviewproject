@@ -364,15 +364,6 @@ class _Two(nn.Module):
         return self.out(x).pow(2).mean()
 
 
-def _steps(model, n, optimizers):
-    for _ in range(n):
-        model(torch.randn(3, 4)).backward()
-        for opt in optimizers:
-            opt.step()
-        for opt in optimizers:
-            opt.zero_grad()
-
-
 def _router_net():
     torch.manual_seed(0)
     return _Net(lambda logits: logits)

@@ -441,7 +441,6 @@ def test_a_long_reason_is_cut_to_the_rows_text_field():
 # end of the first step, and until it returns the records carry `launch: null` (unknown), never the
 # launch `init` read, which the second read may replace.
 
-import dataclasses  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 from datetime import timedelta  # noqa: E402

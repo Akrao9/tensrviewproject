@@ -27,7 +27,7 @@ pytest.importorskip("accelerate")
 import tensorquill  # noqa: E402
 from tensorquill.huggingface import TensorQuillCallback  # noqa: E402
 
-from test_lane_ak1_mirror import wandb_stand_in  # noqa: E402
+from capture_tracker_stand_ins import wandb_stand_in  # noqa: E402
 
 
 class Model(nn.Module):
