@@ -31,6 +31,41 @@ pub(super) fn stream(batches: &[RecordBatch]) -> Vec<u8> {
     out
 }
 
+/// The key columns of rows of rank 0, attempt 1, at `steps`.
+pub(super) fn keys(steps: &[i64]) -> Vec<(&'static str, ArrayRef)> {
+    vec![
+        (
+            "run_id",
+            Arc::new(StringArray::from_iter_values(steps.iter().map(|_| "run"))) as ArrayRef,
+        ),
+        ("rank", Arc::new(Int32Array::from_iter_values(steps.iter().map(|_| 0)))),
+        (
+            "attempt",
+            Arc::new(Int64Array::from_iter_values(steps.iter().map(|_| 1))),
+        ),
+        ("step", Arc::new(Int64Array::from_iter_values(steps.iter().copied()))),
+    ]
+}
+
+/// The key columns of rows of rank 0 at (attempt, step).
+pub(super) fn attempt_keys(rows: &[(i64, i64)]) -> Vec<(&'static str, ArrayRef)> {
+    vec![
+        (
+            "run_id",
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|_| "run"))) as ArrayRef,
+        ),
+        ("rank", Arc::new(Int32Array::from_iter_values(rows.iter().map(|_| 0)))),
+        (
+            "attempt",
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|(attempt, _)| *attempt))),
+        ),
+        (
+            "step",
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|(_, step)| *step))),
+        ),
+    ]
+}
+
 /// A batch of the given columns, every one nullable.
 pub(super) fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
     let fields: Vec<Field> = columns

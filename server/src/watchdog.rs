@@ -2989,17 +2989,15 @@ fn progress_incidents(status: &Value) -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod lane_ad2_tests;
+mod capture_stopped_tests;
 #[cfg(test)]
-mod lane_ad8_tests;
+mod missing_rank_lookup_tests;
 #[cfg(test)]
-mod lane_ar4_tests;
+mod ranks_unknown_tests;
 #[cfg(test)]
-mod lane_as1_tests;
+mod reconnecting_tests;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-mod wave_ah_tests;
 
 /// Lane AN-T (SV10 a, the lock rule of `WAVE_AN_CONTRACT.md` section 11): a panic while either of
 /// the watchdog's mutexes is held poisons it, and every call after it is still answered. The mutex is

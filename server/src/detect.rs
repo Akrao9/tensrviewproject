@@ -79,48 +79,44 @@ use data::{DataProgress, DataRow, ResumeFound, ResumePass, ResumeRow};
 use measure::Measurements;
 mod system;
 use system::{System, SystemColumns};
+#[cfg(test)]
+mod batch_hash_tests;
+#[cfg(test)]
+mod checkpoint_tests;
+#[cfg(test)]
+mod clip_and_skip_tests;
+#[cfg(test)]
+mod detector_rules_tests;
 pub(crate) mod extra_json;
 #[cfg(test)]
-mod lane_ab2_tests;
+mod follow_tests;
 #[cfg(test)]
-mod lane_ac2_tests;
+mod identity_tests;
 #[cfg(test)]
-mod lane_ad10_off_tests;
+mod measurement_tests;
 #[cfg(test)]
-mod lane_ad10_tests;
+mod moe_tests;
 #[cfg(test)]
-mod lane_ad8_score_tests;
+mod per_parameter_tests;
 #[cfg(test)]
-mod lane_ad8_tests;
-#[cfg(test)]
-mod lane_ae7_tests;
-#[cfg(test)]
-mod lane_af_d_tests;
-#[cfg(test)]
-mod lane_af_w_tests;
-#[cfg(test)]
-mod lane_aj3_tests;
-#[cfg(test)]
-mod lane_al3_tests;
-#[cfg(test)]
-mod lane_ar1_tests;
-#[cfg(test)]
-mod lane_dc_tests;
-#[cfg(test)]
-mod lane_v7_tests;
-#[cfg(test)]
-mod lane_w3_tests;
-#[cfg(test)]
-mod lane_x4_tests;
-#[cfg(test)]
-mod lane_y2_tests;
-#[cfg(test)]
-mod lane_z3_tests;
+mod probe_tests;
 pub mod replica;
+#[cfg(test)]
+mod replica_tests;
+#[cfg(test)]
+mod scalar_context_tests;
+#[cfg(test)]
+mod step_and_evidence_tests;
+#[cfg(test)]
+mod step_order_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
-mod wave_ao_tests;
+mod trend_cost_tests;
+#[cfg(test)]
+mod typed_columns_tests;
+#[cfg(test)]
+mod wide_count_tests;
 
 // The same values as the constants of the same names in evidence.py.
 pub const OVERLOAD_THRESHOLD: f64 = 0.35;
