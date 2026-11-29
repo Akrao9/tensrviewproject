@@ -3853,27 +3853,40 @@ impl StoreReader {
             })
             .collect();
         let positions = view.positions();
-        parts.sort_by_key(|part| {
-            (
-                if query.all {
-                    positions.get(&part.attempt).copied().unwrap_or(usize::MAX)
-                } else {
-                    0
-                },
-                part.first,
-            )
-        });
+        let key_of = |attempt: i64, step: i64| {
+            if query.all {
+                (positions.get(&attempt).copied().unwrap_or(usize::MAX), step)
+            } else {
+                (0, step)
+            }
+        };
+        parts.sort_by_key(|part| key_of(part.attempt, part.first));
+        // A page after a token starts past the token's row, as `rows_prepared` reads it (a token it refuses
+        // is refused there).
+        let after: Option<(usize, i64)> = query
+            .page_token
+            .as_deref()
+            .and_then(|token| token_from(token).ok())
+            .and_then(|document| {
+                let attempt = document.get("a").and_then(Json::as_i64)?;
+                let step = document.get("s").and_then(Json::as_i64)?;
+                Some(key_of(attempt, step))
+            });
+        parts.retain(|part| after.is_none_or(|after| key_of(part.attempt, part.last) > after));
         // The parts the page reads, in order, until its rows and its bytes are filled, each sized from its
         // footer (`part_shape`); past `ESTIMATE_FOOTERS` parts the rest are taken as the largest read.
-        let mut rows_left = query.page_size as u64 + 1;
-        let mut bytes_left = PAGE_BYTES as u64;
+        // As the writer takes them: rows while the page has room (its first row whatever its size), then
+        // one row past them, which tells it a token is owed.
+        let (mut written, mut size) = (0u64, 0u64);
         let mut page = 0usize;
         let mut largest = PartShape::default();
         for (at, part) in parts.iter().enumerate() {
-            if rows_left == 0 || bytes_left == 0 {
-                break;
+            let mut first = query.from_step.map_or(part.first, |from| part.first.max(from));
+            if let Some((position, step)) = after {
+                if key_of(part.attempt, first) <= (position, step) {
+                    first = first.max(step + 1);
+                }
             }
-            let first = query.from_step.map_or(part.first, |from| part.first.max(from));
             let last = query.to_step.map_or(part.last, |to| part.last.min(to - 1));
             let in_part = (last - first + 1).max(0) as u64;
             let shape = if at < ESTIMATE_FOOTERS {
@@ -3887,12 +3900,21 @@ impl StoreReader {
                 batch: largest.batch.max(shape.batch),
             };
             let width = shape.width.max(1) as u64;
-            // The rows of this part the page takes: those that fit, and the one past them (the writer's
-            // next row, or the row that ends the page).
-            let take = in_part.min(rows_left).min(bytes_left / width + 1);
+            let room = (query.page_size as u64).saturating_sub(written);
+            let fits = if written == 0 {
+                (PAGE_BYTES as u64 / width).max(1)
+            } else {
+                (PAGE_BYTES as u64).saturating_sub(size) / width
+            };
+            let take = in_part.min(room).min(fits);
+            written += take;
+            size += take * width;
             page += (take * width) as usize;
-            rows_left -= take;
-            bytes_left = bytes_left.saturating_sub(take * width);
+            if take < in_part {
+                // The row past the page's, from this part.
+                page += width as usize;
+                break;
+            }
         }
         let page = page + PAGE_WRAPPER_BYTES;
         // While it scans: the rows kept (a page and a quarter), the row group fetched and a decoded batch,

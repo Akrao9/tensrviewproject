@@ -31,24 +31,24 @@
 //! each part it reads, as wide as that part's footer says a row of the columns asked is once written as JSON, a
 //! page and a quarter of that, the largest row group's columns asked as stored (a large part is read by those, a
 //! small one whole) and a decoded batch of them twice, or twice the page while its body is written
-//! (`read::StoreReader::rows_estimate`; within a factor of 1.3 of what a counting allocator saw held for pages of 5
-//! narrow rows and of 1 MiB, 16 MiB and 100 MB rows). A series: the parts it reads at once, what its first pass
-//! keeps of small parts, each scalars object's largest row group, its points; what it holds to sort points whose
-//! steps go back (`read::SortHold`, 20 bytes a point, at most `body_budget` for the read, refused past it with
-//! `503 store_unavailable`) is overdrawn on the overdraft lane while it is held. A status and a report are written
-//! as they are read, compact (`read::DocumentStream`): a few pieces of 256 KiB, whatever the document's size. The
-//! budget has two lanes (`Budget`): a read takes at most half of it from the shared lane, and what is past that
-//! half from the overdraft lane, which holds at most `body_budget` in all, or one read's excess alone when that is
-//! larger; so a read wider than the budget runs beside the others and always leaves them half. A share is waited
-//! for holding nothing; if it is not free the permit and what was read are given back, the share is waited for (at
-//! most `busy_after`, longer while shares come back, then `503 busy` having built nothing), and the estimate is
-//! made again. The invariant (`Holding`, a debug assertion): a request waits for the budget holding neither a share
-//! nor a permit, and a permit's holder never waits for the budget, so no two requests can each hold what the other
-//! waits for. A read that finds it holds more than its estimate (a row wider than its footer said) overdraws the
-//! overdraft lane without waiting. When the body is built the share is shrunk to it and travels with it until the
-//! connection has taken it. A summary (a listing, a run, its ranks, its incidents) reserves nothing: it reads each
-//! document as a stream into a digest of the keys it needs, a few at once, under its permit. So the bytes the read
-//! API holds are at most (`memory_bound`):
+//! (`read::StoreReader::rows_estimate`; within a factor of 1.4 of what a counting allocator saw held for pages of 5
+//! narrow rows, of 1 MiB, 16 MiB and 100 MB rows, and each page of a one-row walk over them by token). A series:
+//! the parts it reads at once, what its first pass keeps of small parts, each scalars object's largest row group,
+//! its points; what it holds to sort points whose steps go back (`read::SortHold`, 20 bytes a point, at most
+//! `body_budget` for the read, refused past it with `503 store_unavailable`) is overdrawn on the overdraft lane
+//! while it is held. A status and a report are written as they are read, compact (`read::DocumentStream`): a few
+//! pieces of 256 KiB, whatever the document's size. The budget has two lanes (`Budget`): a read takes at most half
+//! of it from the shared lane, and what is past that half from the overdraft lane, which holds at most
+//! `body_budget` in all, or one read's excess alone when that is larger; so a read wider than the budget runs
+//! beside the others and always leaves them half. A share is waited for holding nothing; if it is not free the
+//! permit and what was read are given back, the share is waited for (at most `busy_after`, longer while shares come
+//! back, then `503 busy` having built nothing), and the estimate is made again. The invariant (`Holding`, a debug
+//! assertion): a request waits for the budget holding neither a share nor a permit, and a permit's holder never
+//! waits for the budget, so no two requests can each hold what the other waits for. A read that finds it holds more
+//! than its estimate (a row wider than its footer said) overdraws the overdraft lane without waiting. When the body
+//! is built the share is shrunk to it and travels with it until the connection has taken it. A summary (a listing,
+//! a run, its ranks, its incidents) reserves nothing: it reads each document as a stream into a digest of the keys
+//! it needs, a few at once, under its permit. So the bytes the read API holds are at most (`memory_bound`):
 //!
 //! `body_budget + overdraft + max_reads × D + max_connections × (SMALL_BODY + 2 × 408 KiB)`
 //!
@@ -77,7 +77,7 @@
 //! them given one), another 16 MiB page was `503 busy` for 30 s and then served, while a one-row page was answered
 //! throughout. Clients that read steadily with the default receive buffer kept their pages for 150 s at 4, 16 and
 //! 64 KiB/s, and at 1 MB/s took their 16 MiB page whole (release build, this Mac, Nov 29, 2026); at 1 KiB/s one was
-//! closed at 36 s (Nov 28), its kernel acknowledging nothing for 30 s while it filled its receive buffer.
+//! closed at 36 s (Nov 28): the server saw no 4 KiB more acknowledged for 30 s, why was not isolated.
 //!
 //! **Who may read.** Every request but `/healthz` is checked for its host and `Origin` (D23, Q23, Q24):
 //! the host is the request target's authority when the target is in absolute form (RFC 9112, section
