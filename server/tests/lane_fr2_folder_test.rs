@@ -5694,3 +5694,122 @@ fn r8_a_closed_standard_error_does_not_stop_the_server() {
         assert_eq!(status.code(), Some(0), "both closed: {both}");
     }
 }
+
+// --- Round 9: the review of round 6's follow.rs ----------------------------------------------------------------------
+
+/// Review of round 6, finding 1: a rank with rows already taken that then waits on ingest reads active with its last
+/// step (its beat handed on) while its newer rows wait, never finished early; once they are taken, finished with the
+/// last of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r9_a_rank_waiting_after_rows_were_taken_is_not_finished_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-end.rank0.jsonl");
+    let text: String = (0..5).map(|step| line_of("fr-end", 0, 1, step)).collect();
+    std::fs::write(&path, text).unwrap();
+    beat_file(&path, 1, 1, json!({}));
+    let ingest = ingest_live(&store);
+    let _flusher = ingest.spawn_flusher();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let sink = Arc::new(RefuseRows {
+        inner: Fr4Sink::new(ingest.clone()),
+        refuse: refuse.clone(),
+    });
+    let mut f = Follower::new(
+        RankKey {
+            run_id: "fr-end".into(),
+            rank: 0,
+        },
+        records_name("fr-end.rank0.jsonl").unwrap(),
+        records.clone(),
+        sink,
+        Arc::new(Memory::default()),
+        shared(),
+        read_config(500),
+        Progress::default(),
+        None,
+    );
+    drive_until(&mut f, Duration::from_secs(30), size(&path)).await;
+    assert_eq!(stored(&store, "fr-end").len(), 5);
+    let more: String = (5..10).map(|step| line_of("fr-end", 0, 1, step)).collect();
+    append(&path, &more);
+    end_marker(&path, "closed", size(&path));
+    refuse.store(true, Ordering::SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < until {
+        let _ = f.pass().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = |store: &Path| -> Value {
+        serde_json::from_slice(&std::fs::read(store.join("runs/fr-end/watchdog.json")).unwrap()).unwrap()
+    };
+    ingest.write_watchdog().await;
+    let waiting = status(&store);
+    let rank = &waiting["ranks"][0];
+    eprintln!("while waiting with rows taken: {rank}");
+    assert_ne!(rank["state"], json!("finished"), "{waiting}");
+    assert!(rank["ended"].is_null(), "{waiting}");
+    assert_eq!(rank["last_step"], json!(4), "{waiting}");
+    assert!(!rank["heartbeat_age_seconds"].is_null(), "{waiting}");
+    refuse.store(false, Ordering::SeqCst);
+    drive_until(&mut f, Duration::from_secs(40), size(&path)).await;
+    ingest.write_watchdog().await;
+    let done = status(&store);
+    eprintln!("once read: {}", done["ranks"][0]);
+    assert_eq!(done["ranks"][0]["last_step"], json!(9), "{done}");
+    assert!(!done["ranks"][0]["ended"].is_null(), "{done}");
+}
+
+/// Review of round 6, finding 2: the first line is read once for a waiting rank, whatever its length (a first line
+/// over the look's 1 MiB was read at every waiting pass).
+#[tokio::test]
+async fn r9_a_waiting_rank_reads_its_first_line_once() {
+    for big in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fr-big.rank0.jsonl");
+        let pad = if big {
+            "x".repeat(2 * 1024 * 1024)
+        } else {
+            String::new()
+        };
+        let first = format!(
+            "{{\"schema_version\":1,\"run_id\":\"fr-big\",\"rank\":0,\"attempt\":1,\"step\":0,\"ts\":1.5,\"pad\":\"{pad}\"}}\n"
+        );
+        std::fs::write(&path, first + &line_of("fr-big", 0, 1, 1)).unwrap();
+        beat_file(&path, 1, 1, json!({}));
+        let sink = Arc::new(StandIn::default());
+        sink.refuse_all.store(true, Ordering::SeqCst);
+        let mut f = Follower::new(
+            RankKey {
+                run_id: "fr-big".into(),
+                rank: 0,
+            },
+            records_name("fr-big.rank0.jsonl").unwrap(),
+            dir.path().to_path_buf(),
+            sink.clone(),
+            Arc::new(Memory::default()),
+            shared(),
+            read_config(500),
+            Progress::default(),
+            None,
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        let mut passes = 0;
+        while std::time::Instant::now() < until {
+            let _ = f.pass().await;
+            passes += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(passes > 20);
+        assert_eq!(
+            f.first_line_reads(),
+            1,
+            "a first line of {} bytes, {passes} passes",
+            if big { "2 MiB" } else { "a few" }
+        );
+        // The small one names the beat's attempt: the beat is handed on while the rank waits.
+        assert_eq!(sink.beats().is_empty(), big, "big first line: {big}");
+    }
+}
