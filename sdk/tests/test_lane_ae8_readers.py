@@ -25,7 +25,6 @@ from typing import Any
 import pytest
 
 import tensorquill
-from tensorquill import compare as compare_module
 from tensorquill import divergence as dv
 from tensorquill import evidence as ev
 from tensorquill import mcp_server

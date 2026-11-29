@@ -25,8 +25,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from tensorquill import compact
 from tensorquill import compare as compare_module
 from tensorquill import divergence

@@ -21,8 +21,6 @@ import math
 import os
 from pathlib import Path
 
-import pytest
-
 import tensorquill
 from tensorquill import compare as cmp
 from tensorquill import divergence as dv

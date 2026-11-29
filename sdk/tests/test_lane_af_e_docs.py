@@ -33,7 +33,6 @@ from tensorquill import evidence as ev
 from tensorquill import mcp_server
 from tensorquill import tracker
 from tensorquill.capture import Router
-from tensorquill.evidence import load_records
 from tensorquill.sink import JsonlSink, MemorySink
 
 SDK = Path(__file__).resolve().parents[1]
@@ -447,7 +446,6 @@ def test_the_readme_says_it_once_where_a_reader_looks_for_what_can_wait_or_raise
 
 from test_flight_e2e import BINARY  # noqa: E402
 
-from tensorquill import compare as compare_module  # noqa: E402
 from tensorquill import divergence  # noqa: E402
 from tensorquill import flight  # noqa: E402
 from tensorquill import identity  # noqa: E402
