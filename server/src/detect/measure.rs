@@ -20,8 +20,12 @@
 //!   attention module one per probe that read its largest logit. Every path keeps them, the live
 //!   server's detectors too (the author's decision of Nov 21, 2026), so the live report's blocks
 //!   are `detect`'s on the same rows, with the same absence rules. Beside them each series keeps the
-//!   values of its two thirds once more, split at their middles ([`Middle`]), so that a report finds
-//!   the medians from the points added since the last one (lane DC, Nov 29, 2026).
+//!   values of its two thirds once more, split at their middles ([`Middle`]), from its second report
+//!   on, so that a report finds the medians from the points added since the last one (lane DC, Nov
+//!   29, 2026). Measured with a counting allocator on rows of a step, a loss and a total gradient
+//!   norm, each norm distinct: a rank held 16.8 MB at 1,000,000 steps before (16 bytes a point, its
+//!   step and its value) and 31.9 MB after, so the middles add about 15 bytes a point; both grow with
+//!   the points held, and nothing bounds them but the run's length.
 //! - `update_trends` keeps each parameter's last [`WINDOW`] finite update sizes and its lowest
 //!   ratio so far, and `weight_jumps` the previous weight check's norms and each tensor's largest
 //!   change so far. Both are bounded by the number of parameters.
@@ -334,8 +338,11 @@ pub(super) struct Series {
     steps: Vec<i64>,
     values: Vec<f64>,
     /// Whether a step was pushed below the one before it. The steps' medians are then found from a
-    /// pass over each third, as before lane DC: no caller gives rows out of step order
-    /// ([`RankDetectors::observe`](super::RankDetectors::observe)), so this is never the usual path.
+    /// pass over each third, as before lane DC, at a cost that grows with the series. No path seen
+    /// gives that: the server stores a row only when its step is above the attempt's last
+    /// (`keep_new_rows` in `ingest.rs`), a rebuild reads the rows that count attempt by attempt with
+    /// each earlier attempt cut at a later one's first step, and `judge` puts each attempt's rows in
+    /// step order ([`RankDetectors::observe`](super::RankDetectors::observe)).
     unordered: bool,
     found: RefCell<Option<Found>>,
     /// None until the series' first trend is found, which is found from the whole series: a series
