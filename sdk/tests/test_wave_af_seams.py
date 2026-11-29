@@ -58,7 +58,16 @@ def test_a_reader_reads_a_valid_record_and_refuses_another_by_name(name, body, e
     assert expected["field"] in str(caught.value) and "one.jsonl" in str(caught.value)
 
 
-@pytest.mark.parametrize("name,body", ONE, ids=[n for n, _ in ONE])
+# Every case goes through a fresh `python -m tensorquill` in test_lane_af_c_identity.py
+# (test_each_case_on_the_command_line, which asserts more: exactly one line, and the file written for a
+# read). This seam test ran the same 64 processes again (115 s of the suite by the test audit of Nov 29,
+# 2026); it keeps what only it holds, the command run from the suite's own folder with `--output` spelt
+# long, on the first case that is read and the first that is refused, in each engine.
+_CLI = [next(c for c in ONE if c[1]["expected"]["cli_python"].get("reads")),
+        next(c for c in ONE if not c[1]["expected"]["cli_python"].get("reads"))]
+
+
+@pytest.mark.parametrize("name,body", _CLI, ids=[n for n, _ in _CLI])
 @pytest.mark.parametrize("engine", ["python", "rust"])
 def test_the_command_line_exits_2_with_one_line_and_no_traceback(name, body, engine, tmp_path):
     if engine == "rust":
