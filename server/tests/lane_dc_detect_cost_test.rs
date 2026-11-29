@@ -59,8 +59,11 @@ fn source(path: &str) -> RecordBatch {
 }
 
 /// Rows `from..from + PART` of the history: the source's rows taken in turn, `step` and `ts`
-/// rewritten.
+/// rewritten. With `DC_DISTINCT` set, `grad_norm` and `clip_grad_norm` are also made distinct
+/// from step to step (each times `1 + step * 1e-9`), as a real run's are: repeated rows hold a few
+/// hundred values, which a multiset of values keeps in a few hundred entries.
 fn part(rows: &RecordBatch, from: usize) -> RecordBatch {
+    let distinct = std::env::var_os("DC_DISTINCT").is_some();
     let n = rows.num_rows();
     let index: Vec<u32> = (from..from + PART).map(|at| (at % n) as u32).collect();
     let taken = arrow::compute::take_record_batch(rows, &arrow::array::UInt32Array::from(index)).unwrap();
@@ -74,6 +77,16 @@ fn part(rows: &RecordBatch, from: usize) -> RecordBatch {
             "ts" => Arc::new(Float64Array::from_iter_values(
                 (from..from + PART).map(|s| 1.7e9 + s as f64),
             )) as ArrayRef,
+            "grad_norm" | "clip_grad_norm" if distinct => {
+                let values = column.as_any().downcast_ref::<Float64Array>().unwrap();
+                Arc::new(
+                    values
+                        .iter()
+                        .zip(from..from + PART)
+                        .map(|(value, s)| value.map(|value| value * (1.0 + s as f64 * 1e-9)))
+                        .collect::<Float64Array>(),
+                ) as ArrayRef
+            }
             _ => Arc::clone(column),
         })
         .collect();
@@ -183,7 +196,10 @@ fn the_rebuild_of_every_rank_at_a_restart() {
         number("DC_RUNS", 3),
     );
     let rows = source(&path);
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let storage = Arc::new(Storage::from_url(&store).unwrap());
     let written = std::path::Path::new(&store).join(format!("written-{ranks}-{steps}"));
     if !written.exists() {
