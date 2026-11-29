@@ -10,8 +10,7 @@
 //! sends nothing for `idle_timeout` while no request is in progress (a fresh one, or one kept alive
 //! between requests) is closed; one that started a request and has not finished its head within
 //! `header_read_timeout` is closed; one whose client takes nothing of a body for `write_timeout` is closed
-//! abortively, and one that has taken nothing for `reclaim_after` while it holds a share of the budget may
-//! be cut by a waiter (the module's "Fairness"). The phases come from what the service sees (a request is
+//! abortively (the module's "Fairness"). The phases come from what the service sees (a request is
 //! in progress from its handler's call until its body has been taken whole and the connection then
 //! flushed), never from timers on the bytes; each connection's own timer task closes it at its deadline
 //! by shutting its socket, whoever is polling it, since axum 0.8.9's `serve` sets none of hyper's timers
@@ -63,25 +62,17 @@
 //! 4.5 MB with `MallocLargeCache=0`, Nov 28, 2026). Bodies are written in pieces of 1 MiB (`read::Pieces`), so
 //! the bodies themselves do not grow that cache.
 //!
-//! **Fairness, for one user on loopback.** The read API promises that no client keeps the others from
-//! reading for long by not reading. A client holding a share may be cut only for bytes it has been given
-//! and not taken: its clock starts when its answer starts (however long its request waited before), and a
-//! connection with nothing queued on its socket and no write waiting is never stale. It is seen to read
-//! when the bytes its TCP acknowledges grow by 4 KiB (`send_queue`); one that has had bytes queued and
-//! taken none for `reclaim_after` (5 s) while another request waits for the budget and cannot be served may
-//! be cut: one at a time, the stalest, and another only after that one's share is back and the waiter
-//! still cannot be served. A cut, like the write timeout (30 s with no progress), closes the connection
-//! abortively (`SO_LINGER` 0, no FIN), and wakes hyper's writer as well as its reader, so its client reads
-//! a reset at once. It does not promise that every request is served at once: a request waits at most
-//! `busy_after` (2 s), longer while shares come back, and is then `503 busy` with a `Retry-After` that
-//! says what the wait stands for (the time the overdraft lane's holder needs at its client's pace, when
-//! that lane is what is not free; else the seconds waited). On this Mac a client that reads steadily but
-//! slowly can still be closed by the write timeout, at 34 to 38 s, the server having seen no 4 KiB more
-//! acknowledged for 30 s while the client's kernel grew its receive buffer (to 0.2 to 1.7 MB); why the
-//! acknowledgements stop that long was not isolated. Reading a 16 MiB page 1 KiB at a time (release build,
-//! Nov 28, 2026): closed were 1 KiB/s with the default receive buffer, 8 KiB/s through a 4 or 8 KiB
-//! `SO_RCVBUF`, and 16 KiB/s through 8 KiB once of two; kept over 150 s were 4 KiB/s with the default
-//! buffer, 16 to 32 KiB/s through 4 KiB and 24 KiB/s through 8 KiB.
+//! **Fairness, for one user on loopback.** No client is cut for another read's sake: a client that holds
+//! a share of the budget keeps it until its answer is written or the write timeout closes it. The one rule
+//! is that timeout: a connection whose client has taken nothing of an answer for `write_timeout` (30 s) is
+//! closed abortively (`SO_LINGER` 0, no FIN), its writer woken as well as its reader so that hyper drops it
+//! at once and its client reads a reset. A client is seen to take bytes when those its TCP acknowledges
+//! grow by `PROGRESS_BYTES` (`send_queue`, looked at once a second while a write waits). A request that
+//! cannot be given its share waits at most `busy_after` (2 s), longer while shares come back, and is then
+//! `503 busy` with a `Retry-After` that says what the wait stands for (the time the overdraft lane's
+//! holder needs at its client's pace, when that lane is what is not free; else the seconds waited). So
+//! clients that take an answer's head and then nothing keep the others refused until the timeout closes
+//! them (FLOOR_FIGURES).
 //!
 //! **Who may read.** Every request but `/healthz` is checked for its host and `Origin` (D23, Q23, Q24):
 //! the host is the request target's authority when the target is in absolute form (RFC 9112, section
@@ -173,10 +164,6 @@ pub struct HttpConfig {
     /// overdraft lane), and a body above [`SMALL_BODY`] its size until the connection has taken it.
     /// 64 MiB.
     pub body_budget: usize,
-    /// A connection that holds a share of the budget and whose client has taken nothing of its body for
-    /// this long may be cut, one at a time, by a request that waits for the budget and cannot be served
-    /// (the module's "Fairness"). 5 s.
-    pub reclaim_after: Duration,
     /// How long a request waits for a read permit or a share of the budget before it is `503 busy`
     /// (section 2.5's 2 s); a wait for a share goes on while shares come back, at most four times this.
     pub busy_after: Duration,
@@ -209,7 +196,6 @@ impl Default for HttpConfig {
             allow_hosts: Vec::new(),
             max_reads: 4,
             body_budget: 64 * 1024 * 1024,
-            reclaim_after: Duration::from_secs(5),
             busy_after: Duration::from_secs(2),
             store_retry: Duration::from_secs(30),
             max_connections: 128,
@@ -375,7 +361,7 @@ impl Api {
         names.extend(config.allow_hosts.iter().map(|name| name.to_ascii_lowercase()));
         Self {
             reads: Arc::new(Semaphore::new(config.max_reads.max(1))),
-            budget: Arc::new(Budget::new(config.body_budget.max(1), config.reclaim_after)),
+            budget: Arc::new(Budget::new(config.body_budget.max(1))),
             reader: Arc::new(StoreReader::new(store, root)),
             index: Arc::new(NoIndex),
             held: None,
@@ -479,11 +465,9 @@ impl Api {
 /// `cap` more in all, or one read's excess alone when that is larger. So a read wider than the budget
 /// runs beside the others, never in their place: half the budget is always left to them. A read that
 /// finds it holds more than its estimate overdraws the overdraft lane without waiting. A share is waited
-/// for only by a request that holds nothing (`Holding`); while it waits it may cut one holder that has
-/// bytes given and not taken for `reclaim_after` (`Shared::stale_since`).
+/// for only by a request that holds nothing (`Holding`); no holder is cut for a waiter's sake.
 struct Budget {
     cap: usize,
-    reclaim_after: Duration,
     state: std::sync::Mutex<BudgetState>,
     released: tokio::sync::Notify,
     /// Bytes given back in all: a waiter waits on while they grow (`Budget::take`).
@@ -495,10 +479,9 @@ struct BudgetState {
     used: usize,
     over: usize,
     next: u64,
-    /// The answers that hold a share, each with its connection and whether it holds overdraft.
+    /// The answers that hold a share, each with its connection and whether it holds overdraft (for the
+    /// pace in `Retry-After`).
     holders: Vec<(u64, std::sync::Weak<Shared>, bool)>,
-    /// The holder cut for a waiter whose share is not given back yet: no other is cut meanwhile.
-    cutting: Option<u64>,
 }
 
 /// A share of the budget: its part of the shared lane and of the overdraft lane.
@@ -510,10 +493,9 @@ pub(crate) struct Grant {
 }
 
 impl Budget {
-    fn new(cap: usize, reclaim_after: Duration) -> Self {
+    fn new(cap: usize) -> Self {
         Self {
             cap,
-            reclaim_after,
             state: std::sync::Mutex::new(BudgetState::default()),
             released: tokio::sync::Notify::new(),
             given_back: std::sync::atomic::AtomicU64::new(0),
@@ -561,8 +543,7 @@ impl Budget {
     /// `bytes` in its two lanes, waited for until `until` (then `503 busy`, its `Retry-After` what the wait
     /// stood for: the seconds a holder of the overdraft lane needs at the pace its client reads, when that
     /// lane is what is not free, else the seconds waited). While shares come back the wait goes on, up to
-    /// four times `busy_after`. While it waits, a holder whose client has bytes given and not taken for
-    /// `reclaim_after` is cut, one at a time: the stalest, and only while the share still cannot be had.
+    /// four times `busy_after`.
     async fn take(self: &Arc<Self>, bytes: usize, until: Instant, waited: Duration) -> Result<Grant, ReadError> {
         let (within, over) = self.split(bytes);
         let began = Instant::now();
@@ -577,9 +558,6 @@ impl Budget {
                 let mut state = self.lock();
                 if self.fits(&state, within, over) {
                     return Ok(self.grant(&mut state, within, over));
-                }
-                if state.cutting.is_none() {
-                    self.cut_one(&mut state);
                 }
                 let shared_fits = state.used + within <= self.cap;
                 shared_fits.then(|| self.overdraft_wait(&state)).flatten()
@@ -611,25 +589,6 @@ impl Budget {
             .filter(|(_, _, over)| *over)
             .filter_map(|(_, connection, _)| connection.upgrade()?.time_to_finish())
             .max()
-    }
-
-    /// Cuts the holder that has had bytes given and not taken for the longest, when it has for
-    /// `reclaim_after`: its connection is closed abortively, and its share comes back when hyper drops its
-    /// answer. A holder with nothing queued is never cut, however long its request waited before.
-    fn cut_one(&self, state: &mut BudgetState) {
-        state.holders.retain(|(_, connection, _)| connection.strong_count() > 0);
-        let now = Instant::now();
-        let stalest = state
-            .holders
-            .iter()
-            .filter_map(|(id, connection, _)| Some((*id, connection.upgrade()?)))
-            .filter_map(|(id, connection)| Some((connection.stale_since()?, id, connection)))
-            .filter(|(since, _, _)| now.saturating_duration_since(*since) >= self.reclaim_after)
-            .min_by_key(|(since, id, _)| (*since, *id));
-        if let Some((_, id, connection)) = stalest {
-            state.cutting = Some(id);
-            connection.expire(true);
-        }
     }
 
     /// Gives back `within` and `over`.
@@ -721,7 +680,7 @@ impl Grant {
     }
 
     /// The answer holding this share is on `connection`, `length` bytes long (none for a stream): its
-    /// client's clock starts now, and a waiter may cut it (`Budget::cut_one`).
+    /// client's pace is measured from now (`Shared::time_to_finish`, for `Retry-After`).
     fn hold_on(&self, connection: &Arc<Shared>, length: Option<usize>) {
         connection.answer_starts(length);
         self.budget
@@ -733,13 +692,8 @@ impl Grant {
 
 impl Drop for Grant {
     fn drop(&mut self) {
-        // The share comes back and the cut is over under one lock: a waiter never sees the cut over
-        // with the share not yet back, which would have it cut a second holder.
         let mut state = self.budget.lock();
         state.holders.retain(|(id, _, _)| *id != self.id);
-        if state.cutting == Some(self.id) {
-            state.cutting = None;
-        }
         state.used = state.used.saturating_sub(self.within);
         state.over = state.over.saturating_sub(self.over);
         drop(state);
@@ -1084,10 +1038,8 @@ struct ConnState {
     taken: usize,
     /// Since when a write has waited for the client to take bytes, as last seen to make progress.
     write_waiting: Option<Instant>,
-    /// When the client was last seen to take bytes: the bytes its TCP acknowledged (the bytes the socket
-    /// accepted, less its send queue, `send_queue`) grew; where the platform gives no send queue, a write
-    /// the socket accepted. And those counts.
-    progress_at: Instant,
+    /// The bytes the socket accepted, and those its TCP acknowledged (less its send queue, `send_queue`)
+    /// when last seen to grow by `PROGRESS_BYTES`.
     written: u64,
     acknowledged: u64,
     /// The send queue when last looked at.
@@ -1193,37 +1145,19 @@ impl Shared {
             // this Mac on Nov 28, 2026), which is not reading.
             let acknowledged = state.written.saturating_sub(queued as u64);
             if acknowledged >= state.acknowledged + PROGRESS_BYTES {
-                let now = Instant::now();
                 state.acknowledged = acknowledged;
-                state.progress_at = now;
                 if state.write_waiting.is_some() {
-                    state.write_waiting = Some(now);
+                    state.write_waiting = Some(Instant::now());
                 }
             }
         }
     }
 
-    /// Since when the client has had bytes given and not taken, looked at now: none when nothing is
-    /// queued on its socket and no write waits (it has taken all it was given), however long its request
-    /// waited before its answer began.
-    fn stale_since(&self) -> Option<Instant> {
-        let mut state = self.lock();
-        self.sample(&mut state);
-        #[cfg(unix)]
-        let measured = send_queue(self.fd).is_some();
-        #[cfg(not(unix))]
-        let measured = false;
-        let queued = state.queued > 0 || state.write_waiting.is_some() || !measured;
-        queued.then_some(state.progress_at)
-    }
-
-    /// An answer holding a share begins: its client's clock starts now.
+    /// An answer holding a share begins: its client's pace is measured from now.
     fn answer_starts(&self, length: Option<usize>) {
         let mut state = self.lock();
         self.sample(&mut state);
-        let now = Instant::now();
-        state.progress_at = now;
-        state.answer_at = now;
+        state.answer_at = Instant::now();
         state.answer_length = length.map(|length| length as u64);
         state.answer_acknowledged = state.written.saturating_sub(state.queued as u64);
     }
@@ -1273,7 +1207,6 @@ impl Shared {
         state.in_flight += 1;
         state.heads_begun += 1;
         state.head_since = None;
-        state.progress_at = Instant::now();
         drop(state);
         self.changed.notify_one();
     }
@@ -1312,7 +1245,7 @@ impl Shared {
 
     /// Closes the connection: reads and writes fail from now on, and hyper is woken to drop it. An idle or
     /// a header timeout shuts the socket both ways (the client reads a clean end between answers). An
-    /// answer cut (`abort`: the write timeout, or a share of the budget taken for a waiter) closes it
+    /// answer cut (`abort`: the write timeout) closes it
     /// abortively: `SO_LINGER` 0 and no FIN, so the client reads a reset rather than an end it could tell
     /// from a whole answer only by counting.
     fn expire(&self, abort: bool) {
@@ -1427,7 +1360,6 @@ impl TimedIo {
                 line_ends: 0,
                 taken: 0,
                 write_waiting: None,
-                progress_at: now,
                 written: 0,
                 acknowledged: 0,
                 queued: 0,
@@ -1527,13 +1459,6 @@ impl TimedIo {
             Poll::Ready(Ok(_)) if written > 0 => {
                 state.written += written as u64;
                 state.write_waiting = None;
-                #[cfg(unix)]
-                let measured = send_queue(self.shared.fd).is_some();
-                #[cfg(not(unix))]
-                let measured = false;
-                if !measured {
-                    state.progress_at = Instant::now();
-                }
             }
             Poll::Pending if state.write_waiting.is_none() => {
                 state.write_waiting = Some(Instant::now());
@@ -2107,7 +2032,7 @@ mod tests {
 
     #[test]
     fn what_a_series_holds_to_sort_is_in_the_overdraft_lane_while_held_and_given_back_once() {
-        let budget = Arc::new(Budget::new(100, Duration::from_secs(5)));
+        let budget = Arc::new(Budget::new(100));
         let charge = SortCharge::new(&budget);
         let hold = charge.hold(100);
         (hold.charge)(30);
