@@ -287,6 +287,8 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     wait: Option<SinkWait>,
     /// The attempt the records file's first line names, once read (see `Self::names_first_attempt`).
     first_attempt: Option<Option<i64>>,
+    /// How many times the first line was read for that (for a test).
+    first_line_reads: u64,
     ended: Option<u64>,
     caught_up_once: bool,
     looking: Option<tokio::task::JoinHandle<Look>>,
@@ -489,11 +491,17 @@ fn read_from(
 }
 
 /// The attempt the first line of the records file names, through a handle opened as a pass opens it: `Some(None)`
-/// for a first line that names none or is not a record, none while there is no complete first line in its first
-/// MiB.
+/// for a first line that names none, is not a record, or is longer than 1 MiB; none while the file is shorter than
+/// 1 MiB and has no newline yet.
 fn first_line_attempt(path: &std::path::Path, stamp: StampFn) -> Option<Option<i64>> {
+    const LOOK: u64 = 1024 * 1024;
     let (mut file, sig) = open_records(path, stamp).ok()?;
-    let end = find_newline(&mut file, 0, sig.len.min(1024 * 1024)).ok()??;
+    let end = match find_newline(&mut file, 0, sig.len.min(LOOK)).ok()? {
+        Some(end) => end,
+        // A first line longer than the look: no attempt read from it, and not read again.
+        None if sig.len > LOOK => return Some(None),
+        None => return None,
+    };
     let line = read_range(&mut file, 0, end).ok()?;
     let value: Value = serde_json::from_slice(&line).ok().unwrap_or(Value::Null);
     Some(value.get("attempt").and_then(Value::as_i64))
@@ -612,6 +620,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             suspect: None,
             wait: None,
             first_attempt: None,
+            first_line_reads: 0,
             ended: None,
             caught_up_once: false,
             looking: None,
@@ -637,6 +646,11 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     /// The records file's name.
     pub fn file_name(&self) -> &str {
         &self.name.file
+    }
+
+    /// How many times the records file's first line was read to learn its attempt.
+    pub fn first_line_reads(&self) -> u64 {
+        self.first_line_reads
     }
 
     /// The bytes of the file read so far.
@@ -1042,12 +1056,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
     }
 
-    /// Whether `attempt` is the one the records file's first line names (read once, and again only while the file
-    /// has no complete first line): then it is the file's only attempt (a session appends after the ones before it),
-    /// and ingest may place it before any row of the file is taken.
+    /// Whether `attempt` is the one the records file's first line names: then it is the file's only attempt (a
+    /// session appends after the ones before it), and ingest may place it before any row of the file is taken. The
+    /// first line is read once for the file as it is read now (again after it is read again from its start, as a file
+    /// replaced is), and once more only while it has no newline yet in a file shorter than the look's 1 MiB; a first
+    /// line longer than that names no attempt the reader reads, and is not read again.
     async fn names_first_attempt(&mut self, attempt: Option<i64>) -> bool {
         let Some(attempt) = attempt else { return false };
         if self.first_attempt.is_none() {
+            self.first_line_reads += 1;
             let (path, stamp) = (self.path.clone(), self.config.stamp);
             if let Ok(Some(found)) = self.blocking(move || first_line_attempt(&path, stamp)).await {
                 self.first_attempt = Some(found);
@@ -1056,9 +1073,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.first_attempt == Some(Some(attempt))
     }
 
-    /// While the rank waits on ingest: the end the folder says, handed on when the file's first line names its
-    /// attempt (as a beat is), so a rank whose rows ingest does not take yet reads as ended.
+    /// While the rank waits on ingest before any of its rows is taken (the page's paragraph of Nov 29): the end the
+    /// folder says, handed on when the file's first line names its attempt (as a beat is), so a rank whose rows ingest
+    /// does not take yet reads as ended. Once a row of the file is taken (the offset read to is past byte 0), the end
+    /// waits as it always did until every line up to its `records_bytes` is taken: a rank with rows stored and more
+    /// waiting reads active with its last step, its beat handed on (`Self::hand_on_beat`), never finished early.
     async fn end_while_waiting(&mut self) {
+        if self.read_to > 0 {
+            return;
+        }
         let Some(end) = self.last_look.as_ref().and_then(|found| found.end.clone()) else {
             return;
         };
