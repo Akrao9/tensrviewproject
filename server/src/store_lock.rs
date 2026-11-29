@@ -298,6 +298,33 @@ pub struct Start {
     pub lock: Option<StoreLock>,
     /// Whether the lock is to be watched while the server runs: taken, on a filesystem read as local.
     pub watched: bool,
+    /// On a filesystem without locks, the lock file that no lock holds: removed when this is dropped (when the server
+    /// stops, or a start that stops), so that nothing of it is left.
+    pub unlocked_file: Option<UnlockedFile>,
+}
+
+/// `ingest.lock` on a filesystem without locks (the owner's decision of Nov 29: kept there only if it is removed on
+/// exit): removed when dropped, whether this start made it or found it (a server killed by SIGKILL leaves it, and the
+/// next start on that filesystem, which finds no lock in it either way, removes it at its own exit).
+#[derive(Debug)]
+pub struct UnlockedFile(pub PathBuf);
+
+impl Drop for UnlockedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Whether another open file holds the store's lock now: a look that makes nothing (no folder, no file), for a start
+/// whose port is in use to tell a server that is stopping on this store from a stranger on the port.
+pub fn held_by_another(location: &str) -> bool {
+    let Some(root) = local_store_root(location) else {
+        return false;
+    };
+    let Ok(file) = File::open(root.join(LOCK_FILE)) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
 }
 
 impl Start {
@@ -389,7 +416,11 @@ pub fn take_with(location: &str, chosen: Chosen, kind: KindFn) -> Result<Start, 
         }
     };
     let (got, lock) = got;
-    Ok(start(chosen, &got, location, lock))
+    let mut started = start(chosen, &got, location, lock);
+    if let (LockGot::NoLocks(_), Some(root)) = (&got, local_store_root(location)) {
+        started.unlocked_file = Some(UnlockedFile(root.join(LOCK_FILE)));
+    }
+    Ok(started)
 }
 
 fn taken(path: &Path) -> Result<(LockGot, Option<StoreLock>), String> {
@@ -413,6 +444,14 @@ fn try_lock(path: &Path) -> Result<(LockGot, Option<File>), String> {
         .truncate(false)
         .open(path)
         .map_err(|error| format!("cannot open the store's lock file {}: {error}", path.display()))?;
+    // A debug build's seam for the tests of a filesystem without locks; a release build reads no variable.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TENSORQUILL_TEST_STORE_NO_LOCKS").is_some() {
+        return Ok((
+            LockGot::NoLocks("forced by TENSORQUILL_TEST_STORE_NO_LOCKS".to_string()),
+            None,
+        ));
+    }
     match file.try_lock() {
         Ok(()) => Ok((LockGot::Taken, Some(file))),
         Err(TryLockError::WouldBlock) => Ok((LockGot::Held, None)),
@@ -471,5 +510,6 @@ pub fn start(chosen: Chosen, got: &LockGot, location: &str, lock: Option<StoreLo
         line,
         lock,
         watched,
+        unlocked_file: None,
     }
 }
