@@ -198,16 +198,6 @@ def test_l13_without_per_parameter_gradients_the_whole_totals_are_compared():
         assert [s["step"] for s in spikes] == [6], engine
 
 
-def test_l13_the_known_cases_are_judged_as_before():
-    """Records whose parameters never change keep every result: the update-size golden cases and
-    parity cases are checked by `test_golden.py` and `test_server_detect.py`; this is the short
-    form of the rule's own first test (`test_update_size.py`)."""
-    records = _quiet(6) + [_row(6, {"big": 0.010, "small": 0.300}, total=5.0)]
-    hit = ev.detect_update_spikes(records, window=4)
-    assert (hit["step"], hit["update_rms"], hit["previous"], hit["grad_rise"]) == (6, 0.3, 0.011, 4.0)
-    assert hit["threshold"] == pytest.approx(0.01)
-
-
 # --- DET-13: a kept step's expert load when the step it is compared with was left out --------
 
 def _moe(incidents: list[dict], quiet_until: int = 0) -> dict:

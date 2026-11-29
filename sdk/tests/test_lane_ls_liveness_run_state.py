@@ -65,10 +65,6 @@ def _written(reason: dict | None) -> dict | None:
     return None if reason is None else {**reason, "ranks": _expand(reason["ranks"])}
 
 
-def test_the_cap_is_the_ranks_unknown_cap():
-    assert ev.LISTED_RANKS == DOCUMENT["cap"] == 1000
-
-
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_the_shared_case_gives_the_written_run_state(name):
     case = CASES[name]

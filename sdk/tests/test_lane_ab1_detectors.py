@@ -2,7 +2,9 @@
 
 D1 first: `compare_replicas` gives `attribution` (`REPLICA_OBSERVATION_CONTRACT.md`, section 4a),
 checked against all 27 cases of `fixtures/replica/attribution_cases.json` (coverage, attribution
-and the number of incidents apart) and against what `earlier_cases` says of the 39 earlier cases.
+and the number of incidents apart). What `earlier_cases` says of the 39 earlier cases is held by
+`test_lane_z2_reader.py`'s `test_each_case_gives_the_object_the_fixtures_spell`, which compares
+the whole object with that attribution added.
 The rest of the file is `STEP_AND_EVIDENCE_CONTRACT.md`'s rules as this lane builds them.
 """
 
@@ -64,6 +66,9 @@ def test_each_d1_case_has_its_coverage(case, body):
 
 @pytest.mark.parametrize("case,body", D1_CASES, ids=[c for c, _ in D1_CASES])
 def test_each_d1_case_has_its_attribution(case, body):
+    """The whole list, compared exactly. The two wordings part where the page says on
+    `three_of_four_within_tolerance_of_the_median`: three ranks within 0.9 of the tolerance of the
+    median and one at 4, so fingerprints name rank 3 and signatures (four different bits) name none."""
     result = ev.compare_replicas(body["records"], tolerance=D1["tolerance"])
     wanted = body["expected"]["attribution"]
     if wanted:
@@ -82,26 +87,6 @@ def test_each_d1_case_raises_as_many_incidents_as_section_5_says(case, body):
 def test_each_d1_case_reads_the_same_with_the_ranks_interleaved(case, body):
     given = ev.compare_replicas(body["records"], tolerance=D1["tolerance"])
     assert ev.compare_replicas(_interleaved(body["records"], case), tolerance=D1["tolerance"]) == given
-
-
-@pytest.mark.parametrize("case,body,tolerance", EARLIER, ids=[c for c, _, _ in EARLIER])
-def test_each_earlier_case_keeps_its_object_and_gains_what_earlier_cases_says(case, body, tolerance):
-    """Section 4a, "For the engines that build this": everything but `attribution` is compared with
-    the earlier file, and `attribution` with `earlier_cases` (an absent key and an empty list are
-    the same there)."""
-    result = ev.compare_replicas(body["records"], tolerance=tolerance)
-    added = result.pop("attribution", [])
-    assert result == body["expected"]
-    assert added == SAID_OF_EARLIER.get(case, [])
-
-
-def test_the_two_wordings_part_where_the_page_says():
-    """Three ranks within 0.9 of the tolerance of the median and one at 4: fingerprints name rank 3,
-    signatures (four different bits) name none."""
-    body = D1["cases"]["three_of_four_within_tolerance_of_the_median"]
-    found = {e["by"]: e for e in ev.compare_replicas(body["records"], tolerance=D1["tolerance"])["attribution"]}
-    assert found["fingerprints"]["outliers"] == [3]
-    assert found["signatures"]["verdict"] == "inconclusive"
 
 
 # --- D1: where a named rank is shown ---------------------------------------------------------------
