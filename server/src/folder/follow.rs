@@ -285,8 +285,8 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     suspect: Option<(u64, u64)>,
     /// Ingest not taking rows now: the rank waits (see the module's "Refused lines").
     wait: Option<SinkWait>,
-    /// The attempt the records file's first line names, once read (see `Self::names_first_attempt`).
-    first_attempt: Option<Option<i64>>,
+    /// What the records file's first line names, and the file it was read from (see `Self::names_first_attempt`).
+    first_line: Option<FirstLine>,
     /// How many times the first line was read for that (for a test).
     first_line_reads: u64,
     ended: Option<u64>,
@@ -490,21 +490,49 @@ fn read_from(
     }
 }
 
-/// The attempt the first line of the records file names, through a handle opened as a pass opens it: `Some(None)`
-/// for a first line that names none, is not a record, or is longer than 1 MiB; none while the file is shorter than
-/// 1 MiB and has no newline yet.
-fn first_line_attempt(path: &std::path::Path, stamp: StampFn) -> Option<Option<i64>> {
+/// What a records file's first line names (its attempt, `None` for a line that names none, is no record, or is longer
+/// than the look's 1 MiB), and what tells the file it was read from: its device and inode, its length then, and its
+/// first bytes. `complete` is false while the file is shorter than 1 MiB and has no newline yet (read again).
+#[derive(Clone, Debug)]
+struct FirstLine {
+    id: Option<(u64, u64)>,
+    len: u64,
+    head: Vec<u8>,
+    attempt: Option<i64>,
+    complete: bool,
+}
+
+/// The bytes of a file's start compared to tell it from a file that replaced it.
+const FIRST_LINE_HEAD: u64 = 4096;
+
+/// The file's first line as `cached` has it when it is still the file it was read from (same device and inode, no
+/// shorter, the same first bytes), else read again through a handle opened as a pass opens it; whether it was read.
+/// None when the file cannot be opened.
+fn first_line_attempt(path: &std::path::Path, stamp: StampFn, cached: Option<FirstLine>) -> Option<(FirstLine, bool)> {
     const LOOK: u64 = 1024 * 1024;
     let (mut file, sig) = open_records(path, stamp).ok()?;
+    let head = read_range(&mut file, 0, sig.len.min(FIRST_LINE_HEAD)).ok()?;
+    if let Some(cached) = cached {
+        if cached.id == sig.id && sig.len >= cached.len && head.starts_with(&cached.head) {
+            return Some((cached, false));
+        }
+    }
+    let found = |attempt, complete| FirstLine {
+        id: sig.id,
+        len: sig.len,
+        head: head.clone(),
+        attempt,
+        complete,
+    };
     let end = match find_newline(&mut file, 0, sig.len.min(LOOK)).ok()? {
         Some(end) => end,
-        // A first line longer than the look: no attempt read from it, and not read again.
-        None if sig.len > LOOK => return Some(None),
-        None => return None,
+        // A first line longer than the look: no attempt read from it.
+        None if sig.len > LOOK => return Some((found(None, true), true)),
+        None => return Some((found(None, false), true)),
     };
     let line = read_range(&mut file, 0, end).ok()?;
     let value: Value = serde_json::from_slice(&line).ok().unwrap_or(Value::Null);
-    Some(value.get("attempt").and_then(Value::as_i64))
+    Some((found(value.get("attempt").and_then(Value::as_i64), true), true))
 }
 
 /// The run manifest `<run_id>.run.json` of the folder, as the sender sends it on rank 0's streams
@@ -619,7 +647,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             no_newline_until: 0,
             suspect: None,
             wait: None,
-            first_attempt: None,
+            first_line: None,
             first_line_reads: 0,
             ended: None,
             caught_up_once: false,
@@ -780,7 +808,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.fingerprint = Fingerprint::default();
         self.skipped = 0;
         self.left_out = 0;
-        self.first_attempt = None;
+        self.first_line = None;
         self.ended = None;
         self.progress.rank(&self.key, &self.name.file, |rank| {
             rank.bytes_read = 0;
@@ -1057,20 +1085,25 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     }
 
     /// Whether `attempt` is the one the records file's first line names: then it is the file's only attempt (a
-    /// session appends after the ones before it), and ingest may place it before any row of the file is taken. The
-    /// first line is read once for the file as it is read now (again after it is read again from its start, as a file
-    /// replaced is), and once more only while it has no newline yet in a file shorter than the look's 1 MiB; a first
-    /// line longer than that names no attempt the reader reads, and is not read again.
+    /// session appends after the ones before it), and ingest may place it before any row of the file is taken. What
+    /// the first line names is read once for the file it was read from, known by its device and inode, a length no
+    /// shorter, and the same first 4 KiB, all looked at again at each call (one `fstat` and one read of at most 4 KiB);
+    /// a file replaced, truncated or rewritten from its start, even before any row of it is taken, has its first line
+    /// read again. A file shorter than the look's 1 MiB with no newline yet is read again until it has one; a first line
+    /// longer than 1 MiB names no attempt the reader reads.
     async fn names_first_attempt(&mut self, attempt: Option<i64>) -> bool {
         let Some(attempt) = attempt else { return false };
-        if self.first_attempt.is_none() {
+        let (path, stamp, cached) = (self.path.clone(), self.config.stamp, self.first_line.clone());
+        let Ok(Some((found, read))) = self.blocking(move || first_line_attempt(&path, stamp, cached)).await else {
+            self.first_line = None;
+            return false;
+        };
+        if read {
             self.first_line_reads += 1;
-            let (path, stamp) = (self.path.clone(), self.config.stamp);
-            if let Ok(Some(found)) = self.blocking(move || first_line_attempt(&path, stamp)).await {
-                self.first_attempt = Some(found);
-            }
         }
-        self.first_attempt == Some(Some(attempt))
+        let named = found.attempt == Some(attempt);
+        self.first_line = found.complete.then_some(found);
+        named
     }
 
     /// While the rank waits on ingest before any of its rows is taken (the page's paragraph of Nov 29): the end the

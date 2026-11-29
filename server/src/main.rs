@@ -372,6 +372,20 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
                 .into(),
         );
     }
+    // One port given to both --listen and --http-listen can never be bound twice: refused by the flags' names, before
+    // the store is looked at (round 12; until then the start retried against its own socket for the whole wait).
+    if let (true, None, Some(http)) = (listen_given, &args.records, args.http_listen) {
+        let listen = args.listen;
+        if http.port() != 0
+            && http.port() == listen.port()
+            && (http.ip() == listen.ip() || http.ip().is_unspecified() || listen.ip().is_unspecified())
+        {
+            return Err(format!(
+                "--listen {listen} and --http-listen {http} name one port: give each its own (127.0.0.1:0 takes a free one)"
+            )
+            .into());
+        }
+    }
     // A viewer is given no flag only an ingest server uses (the coordinator's decision of round 8): refused at start,
     // before any port is bound or any line written on standard output.
     if args.records.is_none() && !listen_given && args.http_listen.is_some() && !ingest_flags.is_empty() {
@@ -1092,9 +1106,10 @@ async fn bind_ports(
         }
         if !std::mem::replace(&mut said, true) {
             say_err!(
-                "tensorquill-server: {}; tried again for up to {} s, with no port held meanwhile (a server that is \
-                 stopping may still hold it)",
+                "tensorquill-server: {}; tried again until the start's {} s wait is over, {} s more, with no port held \
+                 meanwhile (a server that is stopping may still hold it)",
                 busy.split(';').next().unwrap_or_default(),
+                store_lock::WAIT_AT_START.as_secs(),
                 until.duration_since(now).as_secs_f64().ceil() as u64
             );
         }
