@@ -2,9 +2,9 @@
 //! `gradient_trend` and `attention_trends` (`measure.rs`) from medians of the first and last
 //! thirds of series that hold every point of the rank; until this lane each report that followed new
 //! points found the four medians again over the whole thirds, so the time to judge one flush grew
-//! with the rank's history (on a 2021 Apple M1 Pro under load, rows of a step and a loss and a total
-//! gradient norm: 0.24 ms a flush of 500 rows at 1,000 steps of history, 0.85 ms at 100,000 and 6.0
-//! ms at 1,000,000, the report's trends 73% of it at 100,000).
+//! with the rank's history (on an 8-core Apple M1 Pro under load, Nov 29, 2026, rows of a step, a
+//! loss and a total gradient norm: 0.24 ms a flush of 500 rows at 1,000 steps of history, 0.85 ms
+//! at 100,000 and 6.0 ms at 1,000,000, the report's trends 73% of it at 100,000).
 //!
 //! These tests hold the work a report does flat, as a count of the series' points it visits, not as
 //! seconds.
@@ -252,6 +252,12 @@ fn a_middle_gives_the_median_of_what_it_holds_bit_for_bit() {
                 middle.median().to_bits(),
                 expected.to_bits(),
                 "{} values held",
+                held.len()
+            );
+            assert_eq!(
+                Middle::of(&held).median().to_bits(),
+                expected.to_bits(),
+                "{} held",
                 held.len()
             );
         }
