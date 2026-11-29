@@ -196,7 +196,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ids"
           pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/all.txt"
           PYTEST_ADDOPTS="$SHARD_ADDOPTS" pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/shard.txt"
-          tail -n 2 "$RUNNER_TEMP/ids/all.txt" "$RUNNER_TEMP/ids/shard.txt"
+          tail -n 1 "$RUNNER_TEMP/ids/all.txt" "$RUNNER_TEMP/ids/shard.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ids-extras-${{ matrix.shard }}
@@ -389,7 +389,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ids"
           pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/all.txt"
           PYTEST_ADDOPTS="$SHARD_ADDOPTS" pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/shard.txt"
-          tail -n 2 "$RUNNER_TEMP/ids/all.txt" "$RUNNER_TEMP/ids/shard.txt"
+          tail -n 1 "$RUNNER_TEMP/ids/all.txt" "$RUNNER_TEMP/ids/shard.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ids-server-${{ matrix.shard }}
