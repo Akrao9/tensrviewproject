@@ -309,20 +309,35 @@ pub struct Start {
     pub lock: Option<StoreLock>,
     /// Whether the lock is to be watched while the server runs: taken, on a filesystem read as local.
     pub watched: bool,
-    /// On a filesystem without locks, the lock file that no lock holds: removed when this is dropped (when the server
-    /// stops, or a start that stops), so that nothing of it is left.
+    /// On a filesystem without locks, the lock file that no lock holds (see [`UnlockedFile`]).
     pub unlocked_file: Option<UnlockedFile>,
 }
 
 /// `ingest.lock` on a filesystem without locks (the owner's decision of Nov 29: kept there only if it is removed on
-/// exit): removed when dropped, whether this start made it or found it (a server killed by SIGKILL leaves it, and the
-/// next start on that filesystem, which finds no lock in it either way, removes it at its own exit).
+/// exit). Removed when dropped by a server that took the ingest role on the store ([`UnlockedFile::arm`], at its
+/// exit), or by a start that made the file itself and then stopped; never by a start that found it there and gave up
+/// (it waited in vain, or its port stayed in use), so the file a live server relies on stays (round 10). A server
+/// killed by SIGKILL leaves it, and the next start that takes the role removes it at its own exit.
 #[derive(Debug)]
-pub struct UnlockedFile(pub PathBuf);
+pub struct UnlockedFile {
+    pub path: PathBuf,
+    /// No lock file was there before this start.
+    pub created: bool,
+    armed: bool,
+}
+
+impl UnlockedFile {
+    /// This server took the ingest role: its exit removes the file.
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+}
 
 impl Drop for UnlockedFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.armed || self.created {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -430,6 +445,8 @@ pub fn take(location: &str, chosen: Chosen) -> Result<Start, String> {
 
 /// [`take`], the kind of the store's filesystem read by `kind`.
 pub fn take_with(location: &str, chosen: Chosen, kind: KindFn) -> Result<Start, String> {
+    let existed =
+        local_store_root(location).is_some_and(|root| std::fs::symlink_metadata(root.join(LOCK_FILE)).is_ok());
     let got = match local_store_root(location) {
         None => (LockGot::ObjectStore, None),
         Some(root) => {
@@ -460,7 +477,11 @@ pub fn take_with(location: &str, chosen: Chosen, kind: KindFn) -> Result<Start, 
     let (got, lock) = got;
     let mut started = start(chosen, &got, location, lock);
     if let (LockGot::NoLocks(_), Some(root)) = (&got, local_store_root(location)) {
-        started.unlocked_file = Some(UnlockedFile(root.join(LOCK_FILE)));
+        started.unlocked_file = Some(UnlockedFile {
+            path: root.join(LOCK_FILE),
+            created: !existed,
+            armed: false,
+        });
     }
     Ok(started)
 }

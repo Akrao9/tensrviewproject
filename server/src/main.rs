@@ -413,6 +413,10 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
             return Err(format!("--store {}: a file is there, not a folder", root.display()).into());
         }
     }
+    // A records folder that cannot be listed is refused now, naming it, rather than after the start lines.
+    if let Some(real) = &records {
+        std::fs::read_dir(real).map_err(|error| format!("--records {}: cannot be listed: {error}", real.display()))?;
+    }
     // Nothing the server writes may be in the folder of records (section 1.1): the store (above), --catalog PATH, and
     // the catalog's default places.
     if let Some(real) = &records {
@@ -441,11 +445,15 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         .map(|name| http::allow_host_name(name))
         .collect::<Result<Vec<_>, _>>()?;
     let tls = match (&args.tls_cert, &args.tls_key) {
-        (Some(certificate), Some(key)) => Some(Tls {
-            certificate_pem: std::fs::read(certificate)
-                .map_err(|error| format!("--tls-cert {}: {error}", certificate.display()))?,
-            key_pem: std::fs::read(key).map_err(|error| format!("--tls-key {}: {error}", key.display()))?,
-        }),
+        (Some(certificate), Some(key)) => {
+            let tls = Tls {
+                certificate_pem: std::fs::read(certificate)
+                    .map_err(|error| format!("--tls-cert {}: {error}", certificate.display()))?,
+                key_pem: std::fs::read(key).map_err(|error| format!("--tls-key {}: {error}", key.display()))?,
+            };
+            check_tls(&tls, certificate, key)?;
+            Some(tls)
+        }
         _ => None,
     };
     let config = IngestConfig {
@@ -580,8 +588,12 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     // The lock is held for the server's life wherever it was taken (dropped when `run` returns); it is watched only
     // where it is enforced, on a filesystem read as local.
     let watched = lock.watched;
-    // On a filesystem without locks, the lock file is removed when `run` returns (a clean stop or SIGTERM).
-    let _unlocked_file = lock.unlocked_file;
+    // On a filesystem without locks, the lock file is removed when `run` returns (a clean stop or SIGTERM): this server
+    // took the ingest role.
+    let mut _unlocked_file = lock.unlocked_file;
+    if let Some(file) = _unlocked_file.as_mut() {
+        file.arm();
+    }
     let held_lock = lock.lock.map(Arc::new);
     // The catalog's channel, before the first put: every put of the store offers its event on it
     // (section 1.4).
@@ -635,10 +647,6 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         }
         return Ok(());
     }
-    // Scripts and tests that ask for port 0 read the real address from this line.
-    if let Some(listener) = &listener {
-        say_out(&format!("tensorquill-server listening on {}", listener.local_addr()?));
-    }
     // The read API's start lines, after Flight's (section 2.1): its bound address for scripts that ask
     // for port 0, its URL, and the SSH tunnel hint when started over SSH.
     let http_server = match http_listener {
@@ -661,13 +669,23 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
             let held: Arc<dyn tensorquill_server::read::HeldRows> = ingest.clone();
             let api = Arc::new(Api::new(config, read_store, root).with_index(index).with_held(held));
             let started = http::start(http_listener, api)?;
-            // The start lines once the read API serves, so none is printed by a server that then fails to start.
+            // The start lines once the read API serves, so none is printed by a server that then fails to start:
+            // Flight's first (scripts and tests that ask for port 0 read the real address from it), then the read
+            // API's (section 2.1).
+            if let Some(listener) = &listener {
+                say_out(&format!("tensorquill-server listening on {}", listener.local_addr()?));
+            }
             for line in http::start_lines(bound, |key| std::env::var(key).ok()) {
                 say_out(&line);
             }
             Some(started)
         }
-        None => None,
+        None => {
+            if let Some(listener) = &listener {
+                say_out(&format!("tensorquill-server listening on {}", listener.local_addr()?));
+            }
+            None
+        }
     };
     let flusher = ingest.spawn_flusher();
     let watchdog = ingest.spawn_watchdog();
@@ -908,37 +926,27 @@ fn refused_by_lock(lock: &store_lock::Start, store: &str, serves_reads: bool) ->
     }
 }
 
-/// Binds a port, tried again every `store_lock::WAIT_EVERY` while it is in use and `until` has not come; then a port
-/// in use is the read API page's line (D20), with the flag that takes a free port.
-async fn bind_retrying(
-    address: SocketAddr,
-    flag: &str,
-    until: tokio::time::Instant,
-) -> Result<std::net::TcpListener, String> {
-    let mut said = false;
-    loop {
-        match std::net::TcpListener::bind(address) {
-            Ok(bound) => return Ok(bound),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                let now = tokio::time::Instant::now();
-                if now >= until {
-                    return Err(format!(
-                        "{address} is in use; to take a free port, give {flag} 127.0.0.1:0"
-                    ));
-                }
-                if !std::mem::replace(&mut said, true) {
-                    say_err!(
-                        "tensorquill-server: {address} is in use; tried again for up to {} s (a server that is stopping \
-                         may still hold it)",
-                        until.duration_since(now).as_secs_f64().ceil() as u64
-                    );
-                }
-                tokio::time::sleep(store_lock::WAIT_EVERY).await;
+/// The TLS files parsed as Flight's server will take them (`server::serve`'s `tls_config`), before any port is bound,
+/// any line written on standard output or anything of the store made: what is wrong names both flags and paths.
+fn check_tls(tls: &Tls, certificate: &std::path::Path, key: &std::path::Path) -> Result<(), String> {
+    let identity = tonic::transport::Identity::from_pem(&tls.certificate_pem, &tls.key_pem);
+    tonic::transport::Server::builder()
+        .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+        .map(|_| ())
+        .map_err(|error| {
+            let mut why = error.to_string();
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                why = format!("{why}: {cause}");
+                source = cause.source();
             }
-            Err(error) if flag == "--listen" => return Err(format!("cannot listen on {address} (--listen): {error}")),
-            Err(error) => return Err(format!("cannot listen on {address} for the read API: {error}")),
-        }
-    }
+            format!(
+                "--tls-cert {} and --tls-key {} are not a PEM certificate chain and its private key that Flight can \
+                 serve ({why})",
+                certificate.display(),
+                key.display()
+            )
+        })
 }
 
 /// Why a port could not be bound at once: in use (the page's line, D20), or another error (its own line).
@@ -997,29 +1005,60 @@ fn bind_ports_now(
     Ok((listener, http_listener))
 }
 
-/// Flight's listener when `flight`, and the read API's when asked for, each tried again while in use until `until`
-/// (the restart beside the server that is stopping, see `run`).
+/// Flight's listener when `flight`, and the read API's when asked for, tried again together while either is in use
+/// until `until` (the restart beside the server that is stopping, see `run`): a try binds both or neither, so while
+/// either port is still tried again the server holds none (round 10: Flight was accepting senders it would not serve).
+/// Then a port in use is the page's line (D20), said after one line that says the ports were tried again.
 async fn bind_ports(
     listen: SocketAddr,
     flight: bool,
     http_listen: Option<SocketAddr>,
     until: tokio::time::Instant,
 ) -> Result<(Option<TcpListener>, Option<std::net::TcpListener>), String> {
-    let listener = if flight {
-        let bound = bind_retrying(listen, "--listen", until).await?;
-        let listener = bound
-            .set_nonblocking(true)
-            .and_then(|()| TcpListener::from_std(bound))
-            .map_err(|error| format!("cannot listen on {listen} (--listen): {error}"))?;
-        Some(listener)
-    } else {
-        None
-    };
-    let http_listener = match http_listen {
-        Some(address) => Some(bind_retrying(address, "--http-listen", until).await?),
-        None => None,
-    };
-    Ok((listener, http_listener))
+    let mut said = false;
+    loop {
+        let tried = (|| {
+            let listener = if flight {
+                Some(bind_once(listen, "--listen")?)
+            } else {
+                None
+            };
+            let http_listener = match http_listen {
+                Some(address) => Some(bind_once(address, "--http-listen")?),
+                None => None,
+            };
+            Ok::<_, Bind>((listener, http_listener))
+        })();
+        let busy = match tried {
+            Ok((listener, http_listener)) => {
+                let listener = match listener {
+                    Some(bound) => Some(
+                        bound
+                            .set_nonblocking(true)
+                            .and_then(|()| TcpListener::from_std(bound))
+                            .map_err(|error| format!("cannot listen on {listen} (--listen): {error}"))?,
+                    ),
+                    None => None,
+                };
+                return Ok((listener, http_listener));
+            }
+            Err(Bind::Other(line)) => return Err(line),
+            Err(Bind::InUse(line)) => line,
+        };
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return Err(busy);
+        }
+        if !std::mem::replace(&mut said, true) {
+            say_err!(
+                "tensorquill-server: {}; tried again for up to {} s, with no port held meanwhile (a server that is \
+                 stopping may still hold it)",
+                busy.split(';').next().unwrap_or_default(),
+                until.duration_since(now).as_secs_f64().ceil() as u64
+            );
+        }
+        tokio::time::sleep(store_lock::WAIT_EVERY).await;
+    }
 }
 
 /// SIGTERM and SIGINT blocked from the first instruction of `main` until the server's own handlers are registered
