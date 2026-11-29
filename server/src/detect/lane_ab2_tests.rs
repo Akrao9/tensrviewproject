@@ -80,24 +80,6 @@ fn differs(result: &Value, expected: &Value) -> Option<String> {
     (!wrong.is_empty()).then(|| wrong.join("\n    "))
 }
 
-#[test]
-fn every_attribution_case_gives_its_coverage_attribution_and_incident_count() {
-    let all = attribution_cases();
-    assert_eq!(all.len(), 27, "section 4a has 27 cases");
-    let wrong: Vec<String> = all
-        .iter()
-        .filter_map(|(name, records, expected, tolerance)| {
-            differs(&compare(records, *tolerance), expected).map(|why| format!("{name}:\n    {why}"))
-        })
-        .collect();
-    assert!(
-        wrong.is_empty(),
-        "{} of 27 cases differ:\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
-}
-
 /// Every case `earlier_cases` names is one of the 39 earlier cases, so none is left uncompared by a
 /// misspelt name, and each named one has an entry.
 #[test]
@@ -127,10 +109,13 @@ fn a_result_with_no_difference_has_no_attribution_key() {
     }
 }
 
-/// The server's rows arrive in any order across ranks; each case gives the same three answers.
+/// The server's rows arrive in any order across ranks; each case gives the same three answers, in
+/// the order given too, and each order's result is what `compare` gives on the finished list.
 #[test]
 fn every_attribution_case_holds_in_any_order_of_arrival() {
-    for (name, records, expected, tolerance) in attribution_cases() {
+    let all = attribution_cases();
+    assert_eq!(all.len(), 27, "section 4a has 27 cases");
+    for (name, records, expected, tolerance) in all {
         let places = first_seen(&records);
         let place = |rank: i64, attempt: i64| places.get(&(rank, attempt)).copied();
         let n = records.len();
