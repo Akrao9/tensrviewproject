@@ -745,7 +745,9 @@ struct RankBuffer {
     /// be left beside it. The sender keeps the refused rows and sends them again.
     sealed: bool,
     /// The key column and end offset of the rank's last batch refused because no row of it could be
-    /// read (RS10): the same batch sent again is not counted again.
+    /// read (RS10), on this buffer: the same batch sent again on it is not counted again. What a restart or
+    /// a letting go keeps of it is the watchdog's (`Progress::last_refused`, carried in the status, round 7 of
+    /// lane FR-4).
     last_refused: Option<(&'static str, i64)>,
     /// The last offset this server acknowledged for the rank, on any of its streams: where a stream
     /// whose own batches have not been accepted yet is taken to have begun (RS10's refusal).
@@ -995,7 +997,7 @@ pub struct Ingest {
     /// are compared against, for at most `IngestConfig::let_go_runs` runs, the least recently asked
     /// forgotten first. A run's goes when news brings it back (`come_back`).
     let_go: Mutex<LetGoRuns>,
-    /// Runs let go of whose rank a folder's rows with nothing new touched since (`Accepted::Quiet`): what
+    /// Runs let go of whose rank a folder's rows with nothing new, or a refused batch sent again, touched since: what
     /// those rows made (the rank's buffer, its copy of what is held, its order lock) is let go of at the
     /// next status pass (`evict_settled`).
     residue: Mutex<std::collections::HashSet<String>>,
@@ -2310,7 +2312,7 @@ impl Ingest {
                     let parsed = parse_descriptor(descriptor)?;
                     // A stream is told to the watchdog at its opening, whatever its run's history; one of
                     // a rank of a run this server let go of brings the run back first, every rank it named
-                    // with it (`come_back`, which reads the store only for such a run).
+                    // with it, from what is remembered of it (`told`; nothing is read from the store).
                     self.told(&parsed, Comeback::Unknown, || {
                         self.watchdog.stream_opened(&parsed, Instant::now())
                     });

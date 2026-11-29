@@ -176,7 +176,9 @@
 //! a version 2 record (`record_version` 2) with no `seq` under `seq` (from wave AO). Batches refused
 //! whole, because a key column was missing or of another type, are counted beside them:
 //! `refused_batches`, the total, and `refused_batch_keys`, by the column; the same batch sent
-//! again after its stream ended is not counted again. A rank that dropped or refused none has none
+//! again after its stream ended is not counted again, nor after a restart or once its run was let go of and
+//! remembered (the rank's last refusal, its column and claimed end, is carried in `restart`: round 7 of lane
+//! FR-4). A rank that dropped or refused none has none
 //! of these keys, so its entry is as before. The counts survive a restart (in `restart`). They are a count only:
 //! no state, severity, incident or run state comes of them. A batch whose acknowledgement was lost
 //! and that is sent again is counted again, so a count is at most the rows dropped (decided
@@ -1753,6 +1755,12 @@ impl Watchdog {
         let config = &self.config;
         self.with(key, now, |p| {
             p.settle(now, config);
+            // A beat naming no attempt is never taken for a rank that ended (closed by its end marker, ended by a
+            // stop notice or a stream dropped after declaring its end): it cannot say which session it is, and
+            // nothing of a settled rank moves back for it (round 7 of lane FR-4, the coordinator's decision).
+            if beat.attempt.is_none() && p.ended.is_some() {
+                return false;
+            }
             let seen = (beat.attempt.unwrap_or(0), beat.beat);
             if p.beat_file.is_some_and(|clock| clock.last == seen) {
                 return false;

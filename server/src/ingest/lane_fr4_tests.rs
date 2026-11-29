@@ -147,7 +147,7 @@ async fn a_panic_s_reset_of_the_buffer_leaves_nothing_held() {
 /// 101 at its stop (once in five runs of lane FR-2's restart test; 5 of 5 with heartbeats of new runs every
 /// 200 µs, by the second review). The hook takes the run between the two looks then, after the one look now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_taken_between_the_two_looks_of_the_last_write_is_written_stopped() {
+async fn a_rank_taken_while_the_last_write_is_made_never_panics_it() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
     let config = IngestConfig {

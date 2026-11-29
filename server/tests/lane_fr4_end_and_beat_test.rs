@@ -888,6 +888,38 @@ fn a_beat_after_the_folder_s_end_leaves_the_rank_ended_and_a_new_attempt_reopens
     assert_ne!(got["state"], "finished");
 }
 
+/// Round 7, item 1, for a rank still held (the review of round 7): a beat naming no attempt is never taken for a
+/// rank that ended, closed by its end marker or ended by a stop notice: its state, its end, its last step and the
+/// beat its status carries stay as they were. A beat naming the rank's attempt after its end is taken as before
+/// (the session's last beat, written at its close: `a_beat_after_the_folder_s_end_leaves_the_rank_ended...`).
+#[test]
+fn a_beat_naming_no_attempt_is_not_taken_for_a_held_rank_that_ended() {
+    for end in [
+        RankEnd::closed("closed", None),
+        RankEnd::capture_stopped("sink_error", Some(3)),
+    ] {
+        let dog = Watchdog::new(WatchdogConfig::default());
+        let key = folder_key();
+        let t0 = Instant::now();
+        dog.batch(&key, ATTEMPT, Some(4), None, t0);
+        dog.folder_end(&key, Some(end.clone()), Some(ATTEMPT), at(t0, 1.0));
+        let before = dog.statuses(at(t0, 2.0), true)[FOLDER_RUN].clone();
+        let text = json!({"marker": "tensorquill_beat", "version": 1, "run_id": FOLDER_RUN, "rank": 0, "phase": "train",
+                          "work": 5, "beat": 9, "interval_seconds": 15.0, "capture_stopped": "sink_error"});
+        let beat = read_beat_file(text.to_string().as_bytes(), FOLDER_RUN, 0).unwrap();
+        assert_eq!(beat.attempt, None);
+        assert!(!dog.folder_beat(&key, &beat, at(t0, 2.0)), "{end:?}: taken");
+        let after = dog.statuses(at(t0, 2.0), true)[FOLDER_RUN].clone();
+        for field in ["state", "ended", "last_step", "attempt"] {
+            assert_eq!(after["ranks"][0][field], before["ranks"][0][field], "{end:?}: {field}");
+        }
+        assert_eq!(
+            after["restart"][0]["beat"], before["restart"][0]["beat"],
+            "{end:?}: the beat carried"
+        );
+    }
+}
+
 #[test]
 fn an_end_found_before_the_rank_s_first_beat_or_rows_is_kept_when_they_come() {
     // A server started over a finished folder: the reader may find the end marker before it reads the
