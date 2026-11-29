@@ -1,9 +1,10 @@
 """SIGTERM sent the moment the server says it is listening must stop it cleanly (the author, Nov 23, 2026).
 
-Found on Linux CI (981fe6c, `test_lane_ab2_server`: a restarted server ended with -15): the server printed its
-listening line, and started the task that writes each run's status, before it asked for SIGTERM. A SIGTERM
-in that window met the default action and killed the process with nothing written and no stop recorded; one
-that arrived while the handler was being registered could be dropped, and the server went on running.
+Found on Linux CI (981fe6c, `test_lane_ab2_server`, now `test_server_cases_step_and_replica.py`: a
+restarted server ended with -15): the server printed its listening line, and started the task that writes
+each run's status, before it asked for SIGTERM. A SIGTERM in that window met the default action and killed
+the process with nothing written and no stop recorded; one that arrived while the handler was being
+registered could be dropped, and the server went on running.
 """
 
 from __future__ import annotations

@@ -1,5 +1,5 @@
-"""The real server and the skips that the server's row-layout tests share (`test_lane_al2_server.py`,
-`test_lane_al2b_scalars_server.py` and `test_lane_al2b_v2_under_v1.py`): each of their tests is
+"""The real server and the skips that the server's row-layout tests share (`test_server_row_layouts.py` and
+`test_server_scalar_rows.py`): each of their tests is
 collected and skipped one by one without pyarrow or without the server binary."""
 
 from __future__ import annotations
