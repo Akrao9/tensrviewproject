@@ -3062,10 +3062,10 @@ fn r3_refusals_at_start_leave_nothing_behind() {
 /// nothing in the program can be earlier. Measured on this Mac (M1 Pro, debug build, Nov 28, 2026): from a Python
 /// Popen, which returns once the exec is done, a SIGTERM 0 and 2 ms later killed the process and one 5 ms or more
 /// later was a clean stop; from Rust's Command::spawn, which returns before the 100 MB debug binary is loaded, the
-/// window reaches about 20 ms, and under load more: with four runs of this file at once beside a release build, one
-/// signal 100 ms after the spawn of 80 still came before `main` (Nov 29, 2026). So 0, 5 and 20 ms are printed, of
-/// 50 and 100 ms three rounds of four must be clean, and a signal during the start's wait for a held lock, which is
-/// past `main` whatever the load, is always a clean stop.
+/// window reaches about 20 ms, and under load much more: with four runs of this file at once on a machine at a load
+/// average of 35 to 48, half the signals 100 ms after the spawn still came before `main` (Nov 29, 2026). So the
+/// delays are printed, and a signal during the start's wait for a held lock, which is past `main` whatever the load,
+/// is always a clean stop.
 #[test]
 fn r3_a_sigterm_during_start_is_a_clean_stop() {
     let dir = homes();
@@ -3093,9 +3093,9 @@ fn r3_a_sigterm_during_start_is_a_clean_stop() {
                 );
             }
         }
-        if delay >= 50 {
-            assert!(clean >= 3, "{delay} ms: {clean} of 4 clean: {seen:?}");
-        }
+        // Printed only: under a load average of 35 to 48 (Nov 29, 2026) half the signals 100 ms after the spawn still
+        // came before main. The start's own window is held by the signal in the lock's wait below.
+        println!("{delay} ms: {clean} of 4 clean");
     }
     println!("SIGTERM after spawn (delay ms, exit code, signal): {seen:?}");
     // In the start's wait for a lock another server holds: always past main.
@@ -5812,4 +5812,225 @@ async fn r9_a_waiting_rank_reads_its_first_line_once() {
         // The small one names the beat's attempt: the beat is handed on while the rank waits.
         assert_eq!(sink.beats().is_empty(), big, "big first line: {big}");
     }
+}
+
+// --- Round 10: the review of round 8 ----------------------------------------------------------------------------------
+
+/// Connections accepted at `address` while `process` runs, tried every 20 ms until it exits or `within` passes.
+fn accepted_while_running(process: &mut ServerProcess, address: &str, within: Duration) -> usize {
+    let deadline = std::time::Instant::now() + within;
+    let mut accepted = 0;
+    while std::time::Instant::now() < deadline && process.child.try_wait().unwrap().is_none() {
+        if std::net::TcpStream::connect_timeout(&address.parse().unwrap(), Duration::from_millis(50)).is_ok() {
+            accepted += 1;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    accepted
+}
+
+/// Review of round 8, finding 1: while either of its ports is still tried again, the server holds neither: on a store
+/// without locks (forced) whose lock file is there, with a stranger on --http-listen, and with real locks, the holder
+/// stopping at 1 s and a viewer on --http-listen. No connection is accepted on Flight, and the end is the page's line.
+#[test]
+fn r10_no_port_is_held_while_the_ports_are_tried_again() {
+    // Without locks.
+    let dir = homes();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(store_lock::LOCK_FILE), "").unwrap();
+    let stranger = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let http = stranger.local_addr().unwrap().to_string();
+    let flight = format!("127.0.0.1:{}", free_port());
+    let mut process = server_process_with(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            &flight,
+            "--http-listen",
+            &http,
+            "--catalog",
+            "off",
+        ],
+        dir.path(),
+        &[("TENSORQUILL_TEST_STORE_NO_LOCKS", "1")],
+    );
+    let accepted = accepted_while_running(&mut process, &flight, Duration::from_secs(20));
+    assert_eq!(
+        process.exits_within(Duration::from_secs(5)),
+        Some(1),
+        "{}",
+        process.said()
+    );
+    assert_eq!(
+        accepted, 0,
+        "Flight accepted {accepted} connections while --http-listen was tried again"
+    );
+    let line = format!("tensorquill-server: {http} is in use; to take a free port, give --http-listen 127.0.0.1:0");
+    assert!(process.said().lines().any(|said| said == line), "{}", process.said());
+    // With locks: the holder stops at 1 s, a viewer holds the read API's port.
+    let dir = homes();
+    let store = dir.path().join("store");
+    let holder = server_process(
+        &["--store", store.to_str().unwrap(), "--listen", "127.0.0.1:0"],
+        dir.path(),
+    );
+    holder.wait_said("listening on");
+    let http = format!("127.0.0.1:{}", free_port());
+    let viewer = server_process(
+        &["--store", store.to_str().unwrap(), "--http-listen", &http],
+        dir.path(),
+    );
+    viewer.wait_said("a viewer of the store");
+    let flight = format!("127.0.0.1:{}", free_port());
+    let mut process = server_process(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            &flight,
+            "--http-listen",
+            &http,
+        ],
+        dir.path(),
+    );
+    process.wait_said("waiting up to");
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(holder.stop().0, Some(0));
+    let accepted = accepted_while_running(&mut process, &flight, Duration::from_secs(20));
+    assert_eq!(
+        process.exits_within(Duration::from_secs(5)),
+        Some(1),
+        "{}",
+        process.said()
+    );
+    assert_eq!(
+        accepted, 0,
+        "Flight accepted {accepted} connections while --http-listen was tried again"
+    );
+    assert_eq!(viewer.stop().0, Some(0));
+}
+
+/// Review of round 8, finding 2: TLS files that are there and are not PEM are refused before any port, any line on
+/// standard output and anything of the store, naming both flags and paths.
+#[test]
+fn r10_tls_files_that_are_not_pem_are_refused_before_anything() {
+    let dir = homes();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&cert, "not a certificate").unwrap();
+    std::fs::write(&key, "not a key").unwrap();
+    let store = dir.path().join("store");
+    let before = tree_of(dir.path());
+    let child = spawn_piped(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--tls-cert",
+            cert.to_str().unwrap(),
+            "--tls-key",
+            key.to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{stderr}");
+    assert!(
+        stderr.contains("--tls-cert") && stderr.contains(cert.to_str().unwrap()),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--tls-key") && stderr.contains(key.to_str().unwrap()),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert_eq!(tree_of(dir.path()), before, "the start made something: {stderr}");
+}
+
+/// Review of round 8, finding 3: on a store without locks (forced), a start that gave up (its port in use by the live
+/// server for the whole wait) leaves the lock file the live server relies on, so that server's same-flags restart
+/// still becomes the ingest server.
+#[test]
+fn r10_a_start_that_gave_up_leaves_the_live_servers_lock_file() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let port = format!("127.0.0.1:{}", free_port());
+    let args = [
+        "--store",
+        store.to_str().unwrap(),
+        "--listen",
+        &port,
+        "--catalog",
+        "off",
+    ];
+    let env = [("TENSORQUILL_TEST_STORE_NO_LOCKS", "1")];
+    let live = server_process_with(&args, dir.path(), &env);
+    live.wait_said("listening on");
+    let mut gave_up = server_process_with(&args, dir.path(), &env);
+    assert_eq!(
+        gave_up.exits_within(Duration::from_secs(30)),
+        Some(1),
+        "{}",
+        gave_up.said()
+    );
+    assert!(
+        store.join(store_lock::LOCK_FILE).is_file(),
+        "the start that gave up removed the live server's lock file"
+    );
+    let restart = server_process_with(&args, dir.path(), &env);
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(live.stop().0, Some(0));
+    let said = restart.wait_said("listening on");
+    assert!(!said.contains("to take a free port"), "{said}");
+    assert_eq!(restart.stop().0, Some(0));
+    assert!(
+        !store.join(store_lock::LOCK_FILE).exists(),
+        "the ingest server's exit removes it"
+    );
+}
+
+/// Round 11: the ports tried again on IPv6 ([::1]): no connection taken on Flight while the read API's port is held by
+/// a stranger, then, once it is let go, both bound and served.
+#[test]
+fn r11_ports_tried_again_on_ipv6_are_held_by_none_then_served() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(store_lock::LOCK_FILE), "").unwrap();
+    let stranger = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let http = stranger.local_addr().unwrap().to_string();
+    let flight = std::net::TcpListener::bind("[::1]:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let mut process = server_process_with(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--listen",
+            &flight,
+            "--http-listen",
+            &http,
+            "--catalog",
+            "off",
+        ],
+        dir.path(),
+        &[("TENSORQUILL_TEST_STORE_NO_LOCKS", "1")],
+    );
+    let accepted = accepted_while_running(&mut process, &flight, Duration::from_secs(3));
+    assert_eq!(
+        accepted, 0,
+        "Flight accepted {accepted} connections on [::1] while --http-listen was tried again"
+    );
+    drop(stranger);
+    let said = process.wait_said("http on");
+    assert!(said.contains(&format!("listening on {flight}")), "{said}");
+    assert!(http_get(&http, "/healthz").starts_with("HTTP/1.1 200"), "{said}");
+    assert!(flight_answers(&flight));
+    assert_eq!(process.stop().0, Some(0));
 }
