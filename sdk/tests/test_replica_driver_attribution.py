@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 import replica_proof as proof  # noqa: E402
 from tensorquill.evidence import compare_replicas  # noqa: E402
-from test_lane_z4_driver import (  # noqa: E402
+from test_replica_driver import (  # noqa: E402
     LAUNCH, OTHER_LAUNCH, SDK, _free_port, _passing, _plan, _records, _server_binary,
     _stand_in_compare_replicas,
 )

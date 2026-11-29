@@ -1,7 +1,8 @@
 """Lane AD6: the replica driver (`examples/replica_check.py`) under torchrun, when a rank ends badly.
 
 From CI on `e531c36` (Nov 21, 2026): `test_lane_z4_driver.py::test_trial_merge_server_mode[after-verdict-2]`
-failed once with no `verdict.json`. It did not recur on this Mac (lane AD6's report has the counts).
+(now test_replica_driver.py) failed once with no `verdict.json`. It did not recur on this Mac (lane AD6's
+report has the counts).
 One path that ends that way was found by reading the driver: every rank but 0 left `main()` right
 after its `done` file, while rank 0 still had to wait for the reports and judge (in server mode
 for as long as the server takes to acknowledge and report). A rank that then ends with a nonzero
@@ -28,7 +29,7 @@ SDK = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SDK / "examples"))
 
 import replica_proof as proof  # noqa: E402
-from test_lane_z4_driver import READER, _free_port, _passed  # noqa: E402
+from test_replica_driver import READER, _free_port, _passed  # noqa: E402
 
 _WRAPPER = """
 import os, sys, time

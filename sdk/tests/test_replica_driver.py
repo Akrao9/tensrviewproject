@@ -237,7 +237,7 @@ def _mutations(result: dict) -> dict[str, dict]:
         "a clean step read as drift": _mutate(result, 0, fingerprints="drift", drift_parameters=["0.bias"]),
         "a clean step not compared": _mutate(result, 0, fingerprints="not_compared", fingerprints_why="device"),
         # "a clean step whose signatures differ" fails only with --healthy-mismatch fail (lane AA6):
-        # test_lane_aa6_driver.py holds it, both ways.
+        # test_replica_driver_bits_only_plants.py holds it, both ways.
         "a planted step read as agree": _mutate(result, 1, fingerprints="agree", drift_parameters=None),
         "drift on another parameter as well": _mutate(result, 1, drift_parameters=["0.bias", "0.weight"]),
         "drift on the wrong parameter": _mutate(result, 1, drift_parameters=["1.weight"]),
@@ -546,7 +546,7 @@ def _stand_in_compare_replicas(records, *, tolerance=1e-6, attempt_order=None):
     `replica_drift`, with `legacy` when there is one, and no `v` or `tolerance` (those two are the
     server's, in `watchdog.json`); and, since lane AB4, section 4a's `attribution` when it has an
     entry, from `test_replica_attribution_contract.attribution`, as the reader gives it once lane AB1
-    builds D1. test_lane_aa6_driver.py holds it equal to the real one (red until that merge)."""
+    builds D1. test_replica_driver_bits_only_plants.py holds it equal to the real one (red until that merge)."""
     if len({r.get("run_id") for r in records}) > 1:
         raise ValueError("records of more than one run")
     out = reference(list(records), tolerance)

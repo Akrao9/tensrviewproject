@@ -9,7 +9,7 @@ driver plants two more divergences (`ulp`: one element moved by the smallest ste
 fingerprints `agree`, signatures `differ` on exactly the planted parameter, and no `replica_drift`.
 It also counts, and writes into `verdict.json`, the healthy steps whose signatures differed.
 
-The synthetic records and helpers are lane Z4's (`test_lane_z4_driver.py`); the torchrun tests at
+The synthetic records and helpers are lane Z4's (`test_replica_driver.py`); the torchrun tests at
 the end need the server binary for server mode (`TENSORQUILL_SERVER_BIN`).
 """
 
@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import replica_proof as proof  # noqa: E402
 from tensorquill.distributed import fold64_finish, fold64_sum  # noqa: E402
 from tensorquill.evidence import compare_replicas  # noqa: E402
-from test_lane_z4_driver import (  # noqa: E402
+from test_replica_driver import (  # noqa: E402
     LAUNCH, SDK, _case, _free_port, _incidents, _mutate, _passing, _plan, _records, _server_binary,
     _stand_in_compare_replicas,
 )
@@ -171,7 +171,7 @@ _quiet_names = ["it raised replica_drift", "it read as drift", "its fingerprints
                 "its signatures agree", "its signatures were not compared", "another parameter differs too",
                 "the wrong parameter differs"]
 # A bits-only step left insufficient is caught by the check as it was before this lane
-# (test_lane_z4_driver.py, "a step left insufficient"), so it is not repeated here.
+# (test_replica_driver.py, "a step left insufficient"), so it is not repeated here.
 
 
 def _quiet_mutations(result: dict, step: int) -> dict[str, tuple[dict, str]]:
