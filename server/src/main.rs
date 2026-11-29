@@ -668,6 +668,8 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         }
         return Ok(());
     }
+    // The folder reader's progress, kept here for the read API to show (`/v1/status`'s `records`, D9).
+    let folder_progress = records.as_ref().map(|_| Progress::default());
     // The read API's start lines, after Flight's (section 2.1): its bound address for scripts that ask
     // for port 0, its URL, and the SSH tunnel hint when started over SSH.
     let http_server = match http_listener {
@@ -688,7 +690,11 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
             let (read_store, root) = storage.object_store();
             // The rows each rank's stream holds and has not stored (section 4), from the ingest's counters.
             let held: Arc<dyn tensorquill_server::read::HeldRows> = ingest.clone();
-            let api = Arc::new(Api::new(config, read_store, root).with_index(index).with_held(held));
+            let mut api = Api::new(config, read_store, root).with_index(index).with_held(held);
+            if let Some(progress) = &folder_progress {
+                api = api.with_records(progress.clone());
+            }
+            let api = Arc::new(api);
             let started = http::start(http_listener, api)?;
             // The start lines once the read API serves, so none is printed by a server that then fails to start:
             // Flight's first (scripts and tests that ask for port 0 read the real address from it), then the read
@@ -720,7 +726,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
                 FolderConfig::new(real),
                 Arc::new(Fr4Sink::new(ingest.clone())),
                 Arc::new(OffsetStore::new(read_store, root)),
-                Progress::default(),
+                folder_progress.clone().unwrap_or_default(),
                 async {
                     let _ = folder_stopped.await;
                 },

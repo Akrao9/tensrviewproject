@@ -281,7 +281,11 @@ keeps the file's first 4 KiB and makes it no shorter is not seen).
 **The first open.** Every rank's file is read from its start, the ranks side by side, converting on
 at most half the cores the process may use. Once the files stop changing the folder costs little:
 2,000 ranks whose files no longer changed used under 1% of a core after the first minute (release
-build, Apple M1 Pro, Nov 28, 2026).
+build, Apple M1 Pro, Nov 28, 2026). With `--http-listen`, the read API's `/v1/status` shows the
+reader's progress as `records`: its listings of the folder, its ranks and how many have caught up,
+the bytes present, read and stored and the lines skipped and left out over every rank, the first 50
+ranks behind (not caught up, or held up, with the bytes of each and what holds it up) with a count
+of the rest, and the files listed and not read with why.
 
 **Liveness and ends.** Beside each records file the SDK keeps a beat file
 (`<run_id>.rank<N>.beat.json`), and at its close an end marker (`.end.json`) or a stop notice
@@ -301,8 +305,9 @@ takes `GET` (and `HEAD`):
 - `/healthz`, answered even past the connection cap: `503 store_unavailable` when the store does not
   answer, when its `store.json` is gone (moved, deleted or wiped), or, saying so, when the store has
   not been made yet (an ingest server makes it).
-- `/v1/status`: the server's version, its protocol, the read API's number, the store's ID and the
-  catalog's state.
+- `/v1/status`: the server's version, its protocol, the read API's number, the store's ID, the
+  catalog's state and, on a server started with `--records`, the folder reader's progress
+  (`records`, "The first open" above).
 - `/v1/runs` (`project`, `state`, `limit` from 1 to 1,000, 100 by default, `page_token`),
   `/v1/runs/{run_id}`, `/v1/runs/{run_id}/ranks` (`limit` from 1 to 10,000, 1,000 by default,
   `page_token`) and `/v1/runs/{run_id}/incidents`.
@@ -373,8 +378,14 @@ folder that does not exist, or that holds anything other than a TensorQuill cata
 the server does not start, and the file is left as it is. `--catalog off` turns it off, and the read
 API then answers from the store with the same bodies. The catalog is only an index: deleting it
 loses nothing, and the server rebuilds it from the store at the next start; while it is being built,
-listings are answered from the store. A second server on the same machine and store runs with its
-catalog off (one file, one server), and so do a viewer and a read-only server.
+listings are answered from the store. After a clean stop the next server opens the catalog as the
+last one left it and does not read the store again, so a store changed while no server ran is listed
+as it was: a run whose folder was deleted is still listed (its own routes answer 404), a run folder
+put there by hand is not listed (its own routes answer), and a copy of a store taken with its
+`store.json` has the same store ID, so the same catalog file, and is listed as the store it was
+copied from. Delete the catalog file, which the start line names, and the next start rebuilds it
+from the store. A second server on the same machine and store runs with its catalog off (one file,
+one server), and so do a viewer and a read-only server.
 
 ## License
 
