@@ -1927,24 +1927,20 @@ fn run_summary(
 type ListedRun = (String, Option<Json>, Option<Json>);
 
 /// The runs a listing read, those the store refused to give left out (each cause logged), as the catalog
-/// leaves out a run its build could not read; the store's error when it refused every one.
+/// leaves out a run its build could not read: when it refused every one the listing is empty on both paths
+/// (`/healthz` and each run's own route still give the store's refusal).
 fn left_out_if_refused<T>(read: Vec<Result<T, ReadError>>) -> Result<Vec<T>, ReadError> {
     let mut kept = Vec::with_capacity(read.len());
-    let mut first: Option<ReadError> = None;
     for one in read {
         match one {
             Ok(one) => kept.push(one),
             Err(error) if error.code == "store_unavailable" => {
                 eprintln!("tensorquill-server: the read API leaves a run out of a listing: {error}");
-                first.get_or_insert(error);
             }
             Err(error) => return Err(error),
         }
     }
-    match first {
-        Some(error) if kept.is_empty() => Err(error),
-        _ => Ok(kept),
-    }
+    Ok(kept)
 }
 
 /// A run's place in the listing: newest status first, a run with no status after every run with one, then
