@@ -7,8 +7,12 @@
 //! - **The listing** (section 1.1): the folder itself and not folders below it, read again every
 //!   [`FolderConfig::list_interval`] (1 s, F6), so a rank that starts later is taken up. `<run_id>.rank<N>.jsonl`
 //!   is a rank's records, followed by a [`follow::Follower`]; so is its gzip form `<run_id>.rank<N>.jsonl.gz`
-//!   (`gz`, lane GZ), read a member at a time, and a rank with both is read from the plain file, the other listed
-//!   with the reason. A second writer's `<run_id>.rank<N>.<pid>.jsonl`
+//!   (`gz`, lane GZ), read a member at a time. Two files that name one rank (both forms, or `r.rank07.jsonl` beside
+//!   `r.rank7.jsonl`): at a server's start the one written as the SDK writes it is read, the plain form before the
+//!   gzip one; a file that comes later beside the one a follower already follows is not read until the server is
+//!   restarted, whichever form it is, and is listed with a reason that says which file is read and that it is so
+//!   until a restart, while the followed file's rows go on being stored ([`list_following`]). A second writer's
+//!   `<run_id>.rank<N>.<pid>.jsonl`
 //!   is listed and never stored (section 7, Q12 a). A rank of 100,000 or more (`watchdog::MAX_RANKS`), or a
 //!   run ID ingest does not take as a folder's name, is listed with the reason and nothing of it is read.
 //! - **Following** (`follow`): from the offset saved in the store (`offset`), moved only once the rows are stored
@@ -338,9 +342,19 @@ fn files_sig(folder: &Path, name: &RecordsName) -> u64 {
 /// Lists the records folder (see the module): its own entries, not folders below it. An entry whose name is a
 /// records file's but which is not a regular file, or cannot be read (a link that loops, say), is listed with
 /// the reason. Two files that name one rank (`r.rank7.jsonl` and `r.rank007.jsonl`, both rank 7 as Python's
-/// `int` reads them): the one written as the SDK writes it is read, else the first by name, and the other listed.
+/// `int` reads them, or `r.rank7.jsonl` and `r.rank7.jsonl.gz`): the one written as the SDK writes it is read, the
+/// plain form before the gzip one, else the first by name, and the other listed.
 pub fn list(folder: &Path) -> std::io::Result<Listing> {
+    list_following(folder, &BTreeMap::new())
+}
+
+/// [`list`], with the file each rank in `followed` is already followed from: that file stays the rank's while it is
+/// in the folder, and another file that names the rank is listed as not read, with a reason that names the file read
+/// and says it is so until the server is restarted. A rank whose followed file is no longer there is listed with
+/// none (its follower is woken to see it gone), and the other file that names it is still not read.
+pub fn list_following(folder: &Path, followed: &BTreeMap<RankKey, String>) -> std::io::Result<Listing> {
     let mut listing = Listing::default();
+    let mut candidates: BTreeMap<RankKey, Vec<RecordsName>> = BTreeMap::new();
     let mut names: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(folder)? {
         let Ok(entry) = entry else { continue };
@@ -404,28 +418,39 @@ pub fn list(folder: &Path) -> std::io::Result<Listing> {
             listing.writers.entry(key).or_default().push(name.clone());
             continue;
         }
-        // The name as the SDK writes it, the plain form before the gzip one: a rank whose file is in the folder in
-        // both forms (a copy made by hand) is read from the plain one, and the other listed with the reason.
-        let plain = format!("{}.rank{}{}", records.run_id, records.rank, names::RECORDS_SUFFIX);
+        candidates.entry(key).or_default().push(records);
+    }
+    for (key, files) in candidates {
+        // The file a follower already follows for the rank stays the one read until the server stops, whichever
+        // form or name comes beside it later; otherwise the name as the SDK writes it, the plain form before the
+        // gzip one, else the first by name (a restart so reads a rank kept in both forms from the plain file).
+        let plain = format!("{}.rank{}{}", key.run_id, key.rank, names::RECORDS_SUFFIX);
         let gz = format!("{plain}.gz");
         let canonical = |file: &str| if file == plain { 2 } else { u8::from(file == gz) };
-        match listing.ranks.get(&key).cloned() {
+        let followed = followed.get(&key);
+        let chosen = match followed {
+            Some(file) => files.iter().position(|name| &name.file == file),
             None => {
-                listing.ranks.insert(key, records);
+                let best = files.iter().map(|name| canonical(&name.file)).max().unwrap_or(0);
+                files.iter().position(|name| canonical(&name.file) == best)
             }
-            Some(kept) if canonical(&name) > canonical(&kept.file) => {
-                listed(
-                    &mut listing,
-                    &kept.file,
-                    format!("another file names {key}: {name} is read"),
-                );
-                listing.ranks.insert(key, records);
+        };
+        for (at, name) in files.iter().enumerate() {
+            if Some(at) == chosen {
+                continue;
             }
-            Some(kept) => listed(
-                &mut listing,
-                &name,
-                format!("another file names {key}: {} is read", kept.file),
-            ),
+            let reason = match (followed, chosen) {
+                (Some(file), _) => format!(
+                    "another file names {key}: {file} is read, as the file already followed for it, until the server \
+                     is restarted"
+                ),
+                (None, Some(at)) => format!("another file names {key}: {} is read", files[at].file),
+                (None, None) => unreachable!("a rank listed with no file followed has one chosen"),
+            };
+            listed(&mut listing, &name.file, reason);
+        }
+        if let Some(at) = chosen {
+            listing.ranks.insert(key, files[at].clone());
         }
     }
     listing.listed.sort_by(|a, b| a.file.cmp(&b.file));
@@ -531,6 +556,8 @@ struct Watcher {
     read_stamp: StampFn,
     full_at: Option<std::time::Instant>,
     ranks: BTreeMap<RankKey, Watched>,
+    /// The file each rank is followed from ([`list_following`]): the one its stamp and signature are taken of.
+    followed: BTreeMap<RankKey, String>,
 }
 
 impl Watcher {
@@ -541,6 +568,7 @@ impl Watcher {
             read_stamp,
             full_at: None,
             ranks: BTreeMap::new(),
+            followed: BTreeMap::new(),
         }
     }
 
@@ -554,7 +582,7 @@ impl Watcher {
         // A folder stamp too young to be trusted is listed again at the next poll, until it is old enough.
         let racy = self.stamp.is_some_and(|seen| seen.racy(clock));
         if self.stamp != Some(stamp) || due || racy {
-            let listing = list(&self.folder)?;
+            let listing = list_following(&self.folder, &self.followed)?;
             self.stamp = Some(stamp);
             self.full_at = Some(now);
             let mut ranks = BTreeMap::new();
@@ -669,11 +697,14 @@ pub async fn run<S: FolderSink, O: Offsets>(
     let (stopping, stopped) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     let mut followed: BTreeMap<RankKey, watch::Sender<u64>> = BTreeMap::new();
+    // The file each rank's follower follows: the listing keeps it the rank's until the server stops.
+    let mut followed_files: BTreeMap<RankKey, String> = BTreeMap::new();
     let mut writers: BTreeMap<RankKey, Vec<String>> = BTreeMap::new();
     let mut said_listing = false;
     let mut take = |listing: Listing,
                     tasks: &mut tokio::task::JoinSet<Option<S::Rows>>,
-                    followed: &mut BTreeMap<RankKey, watch::Sender<u64>>| {
+                    followed: &mut BTreeMap<RankKey, watch::Sender<u64>>,
+                    followed_files: &mut BTreeMap<RankKey, String>| {
         for listed in &listing.listed {
             progress.listed(&listed.file, listed.reason.clone());
         }
@@ -685,6 +716,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
             }
             let (changes, changed) = watch::channel(sig);
             followed.insert(key.clone(), changes);
+            followed_files.insert(key.clone(), name.file.clone());
             let follower = Follower::new(
                 key,
                 name,
@@ -719,7 +751,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
         writers = listing.writers;
         progress.listing_done();
     };
-    take(first, &mut tasks, &mut followed);
+    take(first, &mut tasks, &mut followed, &mut followed_files);
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -727,6 +759,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
             _ = tokio::time::sleep(config.list_interval) => {}
         }
         let every = config.list_interval;
+        watcher.followed.clone_from(&followed_files);
         let looking = tokio::task::spawn_blocking(move || {
             let polled = watcher.poll(every);
             (watcher, polled)
@@ -742,13 +775,14 @@ pub async fn run<S: FolderSink, O: Offsets>(
             }
             Err(error) => {
                 watcher = Watcher::new(folder.clone(), config.stamp);
+                watcher.followed.clone_from(&followed_files);
                 Err(std::io::Error::other(error.to_string()))
             }
         };
         match polled {
             Ok(Polled::Full(listing)) => {
                 said_listing = false;
-                take(listing, &mut tasks, &mut followed);
+                take(listing, &mut tasks, &mut followed, &mut followed_files);
             }
             Ok(Polled::Changed(changed, racy)) => {
                 said_listing = false;

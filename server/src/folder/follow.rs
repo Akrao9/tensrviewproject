@@ -1598,8 +1598,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         Ok(Step::Read(end - start))
     }
 
-    /// A typed refusal of the lines of members `[start, end)`: each line put alone (positions not moved), one refused
-    /// alone left out and counted, then the offset moved to the members' end on an empty batch stored at once. Any
+    /// A typed refusal of the lines of members `[start, end)`: each line put alone (its position inside the span, no
+    /// offset moved), one refused alone left out and counted, then the offset moved to the members' end on an empty batch stored at once. Any
     /// other refusal on the way is ingest not taking rows: the rank waits, and the members are read again from the
     /// offset stored (the step watermark drops what was taken).
     async fn members_line_by_line(
@@ -1616,7 +1616,12 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
              are put one at a time"
         )));
         let (mut skipped, mut left_out) = (0u64, long);
-        for line in data.split_inclusive(|byte| *byte == b'\n') {
+        // Each line's put ends at a position of its own inside the members' span, never at or past its end (whose
+        // acknowledgement stores the offset): ingest counts a refused batch once for its column and end
+        // (`refused_batches`), so two lines refused alike with one end would be counted once.
+        let span = (end - start).max(1);
+        for (index, line) in data.split_inclusive(|byte| *byte == b'\n').enumerate() {
+            let within = (index as u64 + 1).min(span - 1);
             let (chunk, _) = self.convert(line.to_vec(), 1).await?;
             let (batch, others) = rows_of_rank(chunk.converted.batch, self.key.rank);
             skipped += chunk.converted.lines_skipped;
@@ -1625,7 +1630,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 continue;
             }
             let steps = training_steps(&batch);
-            let metadata = self.metadata(start, start, &steps);
+            let mut metadata = self.metadata(start, start, &steps);
+            metadata["end_byte_offset"] = json!(self.position(start) + within);
             match self.put(batch, metadata).await {
                 Ok(()) => {}
                 Err(SinkError::Refused(why)) => {
