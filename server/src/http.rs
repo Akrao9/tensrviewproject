@@ -320,6 +320,15 @@ pub struct Api {
     held: Option<Arc<dyn HeldRows>>,
     reads: Arc<Semaphore>,
     budget: Arc<Budget>,
+    health: std::sync::Mutex<HealthSeen>,
+}
+
+/// What `/healthz` has seen of the store since the server started: whether its `store.json` was ever
+/// there, and the last state it said in the log (each change is said once, not each request).
+#[derive(Default)]
+struct HealthSeen {
+    made: bool,
+    said: Option<String>,
 }
 
 /// The least a read reserves of the budget: a listing's or a status's body and buffers.
@@ -367,6 +376,7 @@ impl Api {
             held: None,
             names,
             config,
+            health: std::sync::Mutex::default(),
         }
     }
 
@@ -731,11 +741,20 @@ pub fn start(listener: std::net::TcpListener, api: Arc<Api>) -> std::io::Result<
     listener.set_nonblocking(true)?;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let grace = api.config.shutdown_grace;
+    // Whether the store's `store.json` is there as the server starts, for what `/healthz` says later.
+    let looked = Arc::clone(&api);
+    runtime.spawn(async move {
+        if looked.reader.probe().await.is_ok() {
+            let mut seen = looked.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            seen.made = true;
+            seen.said.get_or_insert_with(|| "the store answers".to_string());
+        }
+    });
     let served = runtime.spawn(async move {
         let listener = match TcpListener::from_std(listener) {
             Ok(listener) => listener,
             Err(error) => {
-                eprintln!("tensorquill-server: the read API cannot listen: {error}");
+                crate::say_err!("tensorquill-server: the read API cannot listen: {error}");
                 return;
             }
         };
@@ -744,7 +763,7 @@ pub fn start(listener: std::net::TcpListener, api: Arc<Api>) -> std::io::Result<
         })
         .await
         {
-            eprintln!("tensorquill-server: the read API stopped: {error}");
+            crate::say_err!("tensorquill-server: the read API stopped: {error}");
         }
     });
     Ok(HttpServer {
@@ -1665,8 +1684,9 @@ async fn handle(
         Ok(answer) => answer.response(Some(in_flight)),
         Err(error) => {
             // Section 2.5: the cause of an error is in the log, never in the body.
-            if error.status >= 500 && error.code != "busy" {
-                eprintln!("tensorquill-server: read API {}: {error}", request.uri.path());
+            // `/healthz` says its own, once a change (`health_answer`).
+            if error.status >= 500 && error.code != "busy" && request.uri.path() != "/healthz" {
+                crate::say_err!("tensorquill-server: read API {}: {error}", request.uri.path());
             }
             error_response(&error, Some(in_flight))
         }
@@ -1769,21 +1789,24 @@ fn decode_segment(segment: &str) -> Option<String> {
 /// `store.json`, else `503 store_unavailable` with what was seen (the log has the store's own words).
 async fn health_answer(api: &Api) -> Result<Answer, ReadError> {
     let waited = api.config.store_retry;
-    match tokio::time::timeout(waited, api.reader.probe()).await {
-        Ok(Ok(())) => Ok(Answer {
-            status: 200,
-            content_type: "text/plain; charset=utf-8",
-            body: Pieces::from("ok".to_string()),
-            stream: None,
-            budget: None,
-        }),
+    let outcome = match tokio::time::timeout(waited, api.reader.probe()).await {
+        Ok(Ok(())) => Ok(()),
         Ok(Err(cause)) => {
+            let made = api
+                .health
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .made;
             let mut error = ReadError::store(&cause);
-            if cause.contains("has no store.json") {
-                error.message = "the store's root holds no store.json: it was moved, deleted or wiped".into();
+            error.message = if !cause.contains("has no store.json") {
+                "the store refused the request; the server's log has the cause".into()
+            } else if made {
+                "the store's root holds no store.json: it was moved, deleted or wiped".into()
             } else {
-                error.message = "the store refused the request; the server's log has the cause".into();
-            }
+                "the store has not been made yet: an ingest server makes it (tensorquill-server --store with \
+                 --listen)"
+                    .into()
+            };
             Err(error)
         }
         Err(_) => {
@@ -1794,7 +1817,32 @@ async fn health_answer(api: &Api) -> Result<Answer, ReadError> {
             );
             Err(error)
         }
+    };
+    // The log says each change of what `/healthz` finds, once.
+    let now = match &outcome {
+        Ok(()) => "the store answers".to_string(),
+        Err(error) => error.message.clone(),
+    };
+    let mut seen = api.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    seen.made |= outcome.is_ok();
+    let first_ok = seen.said.is_none() && outcome.is_ok();
+    if seen.said.as_deref() != Some(now.as_str()) {
+        if !first_ok {
+            match &outcome {
+                Ok(()) => crate::say_err!("tensorquill-server: /healthz: {now}"),
+                Err(error) => crate::say_err!("tensorquill-server: /healthz: 503 {error}"),
+            }
+        }
+        seen.said = Some(now);
     }
+    drop(seen);
+    outcome.map(|()| Answer {
+        status: 200,
+        content_type: "text/plain; charset=utf-8",
+        body: Pieces::from("ok".to_string()),
+        stream: None,
+        budget: None,
+    })
 }
 
 async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
