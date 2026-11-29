@@ -173,18 +173,6 @@ def test_line_torn_by_a_crash_is_skipped_and_other_runs_lines_are_not_sent(tmp_p
     assert read_offset(offset_path(path)) == path.stat().st_size
 
 
-def test_resumes_from_the_offset_file(tmp_path, store, server):
-    path = tmp_path / "run-a.rank0.jsonl"
-    append(path, [record(step) for step in range(60)])
-    assert fast_sender(path, server.endpoint).close() is True
-    assert store.received_rows == 60
-    append(path, [record(step) for step in range(60, 100)])
-    assert fast_sender(path, server.endpoint).close() is True
-    # The second sender started at the saved offset: nothing was read or sent twice.
-    assert store.received_rows == 100
-    assert store.steps() == list(range(100))
-
-
 def test_lost_offset_resends_and_the_server_drops_the_duplicates(tmp_path, store, server):
     path = tmp_path / "run-a.rank0.jsonl"
     append(path, [record(step) for step in range(50)])

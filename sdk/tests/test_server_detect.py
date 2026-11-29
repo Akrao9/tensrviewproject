@@ -173,7 +173,9 @@ def test_the_cases_reach_every_kind_the_server_has():
     assert "attention" not in listed, "too few probes is not a check that failed"
 
 
-@pytest.mark.parametrize("name", CASES)
+# "moe edges" is left out here: each of the eight parameters of test_one_wrong_field_in_one_sample_is_named
+# asserts both(moe_edges()) == [] before it tampers with a sample, on the same records with no options.
+@pytest.mark.parametrize("name", [name for name in CASES if name != "moe edges"])
 def test_the_rust_path_gives_the_python_paths_evidence(name):
     assert both(CASES[name]) == []
 
