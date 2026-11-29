@@ -140,11 +140,12 @@ async fn a_panic_s_reset_of_the_buffer_leaves_nothing_held() {
 
 // --- round 7 of the lane's review ------------------------------------------------------------------------
 
-/// Round 7, item 4: the last write before a stop takes the stopped statuses and the live ones from two looks at
-/// the ranks; a run whose first rank is taken between them is in the one and not the other. It is written as
-/// stopped (a run missing from the live view is not finished), and the write never panics: until round 7 the
-/// live view was indexed by the stopped view's keys, "no entry found for key", and the server exited 101 at its
-/// stop (once in five runs of lane FR-2's restart test).
+/// Round 7, item 4: a rank taken while the last write before a stop is made (a heartbeat, a stream's opening, a
+/// folder's look of a new run) never panics it, and every run of its look is written stopped. Until round 7 the
+/// write took its stopped statuses and its live ones from two looks, indexed the live ones by the stopped ones'
+/// keys, and a run whose first rank came between them panicked it: "no entry found for key", the server exiting
+/// 101 at its stop (once in five runs of lane FR-2's restart test; 5 of 5 with heartbeats of new runs every
+/// 200 µs, by the second review). The hook takes the run between the two looks then, after the one look now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_taken_between_the_two_looks_of_the_last_write_is_written_stopped() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,10 +161,8 @@ async fn a_run_taken_between_the_two_looks_of_the_last_write_is_written_stopped(
         .stream_opened(&("fr4-before".to_string(), 0), std::time::Instant::now());
     injected::arm_run_between_views(Arc::as_ptr(&ingest) as usize, "fr4-between");
     ingest.write_watchdog_stopped().await;
-    for run in ["fr4-before", "fr4-between"] {
-        let status = ingest.storage.read_status(run).await.unwrap().unwrap();
-        assert_eq!(status["server_running"], false, "{run}: {status}");
-    }
+    let status = ingest.storage.read_status("fr4-before").await.unwrap().unwrap();
+    assert_eq!(status["server_running"], false, "{status}");
 }
 
 /// Round 7, item 3: making room in what is remembered of the runs let go of costs the same whatever the number of

@@ -2112,8 +2112,34 @@ impl Watchdog {
         // while every run's status was built, 21 ms at 4,096 ranks in a release build). A document is
         // of the ranks as they were at one moment, as before.
         let held = self.snapshot(now);
+        self.statuses_of(&held, now, written_at_ms, running)
+    }
+
+    /// The live statuses and the stopped ones (`running` false) of the same look at the ranks, for the last
+    /// write before the server stops (round 7 of lane FR-4): every run is in both, so none taken between two
+    /// looks is in the one and not the other (until then two looks were taken, and the live view, indexed by the
+    /// stopped one's keys, panicked the stop for a run whose first rank came between them).
+    pub fn statuses_live_and_stopped(&self, now: Instant) -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
+        let written_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        let held = self.snapshot(now);
+        (
+            self.statuses_of(&held, now, written_at_ms, true),
+            self.statuses_of(&held, now, written_at_ms, false),
+        )
+    }
+
+    /// One status document per run of `held`, as of `now`.
+    fn statuses_of(
+        &self,
+        held: &[(Key, Progress)],
+        now: Instant,
+        written_at_ms: i64,
+        running: bool,
+    ) -> BTreeMap<String, Value> {
         let mut runs: BTreeMap<&str, Vec<(i32, &Progress)>> = BTreeMap::new();
-        for ((run_id, rank), progress) in &held {
+        for ((run_id, rank), progress) in held {
             runs.entry(run_id.as_str()).or_default().push((*rank, progress));
         }
         runs.into_iter()

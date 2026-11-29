@@ -3249,15 +3249,16 @@ impl Ingest {
     pub async fn write_watchdog_stopped(&self) {
         self.write_watchdog().await;
         let now = Instant::now();
-        let live = self.watchdog.statuses(now, true);
+        // Both views from one look at the ranks (round 7 of lane FR-4): until then two looks were taken, the live
+        // statuses indexed by the stopped ones' keys, and a run whose first rank came between them (a heartbeat,
+        // a stream's opening, a folder's look) panicked the last write ("no entry found for key"), the server
+        // exiting 101 at its stop with no status written stopped. A rank taken after the look is in neither.
+        let (live, stopped) = self.watchdog.statuses_live_and_stopped(now);
         #[cfg(test)]
         if let Some(run) = injected::run_between_views(self as *const Self as usize) {
             self.watchdog.stream_opened(&(run, 0), now);
         }
-        let mut stopped = self.with_data(self.watchdog.statuses(now, false));
-        // A run the live look does not hold (its first rank taken between the two looks) is not finished. Until
-        // round 7 of lane FR-4 the live statuses were indexed by the stopped ones' keys, and such a run panicked
-        // the last write ("no entry found for key"), the server exiting 101 at its stop.
+        let mut stopped = self.with_data(stopped);
         stopped.retain(|run_id, _| live.get(run_id).is_none_or(|status| status["summary"] != "finished"));
         self.write_statuses(stopped, &std::collections::HashSet::new()).await;
     }
@@ -4570,7 +4571,8 @@ mod injected {
     }
 
     /// Lane FR-4, round 7: a run whose first rank the next `write_watchdog_stopped` of the ingest at `ingest` (its
-    /// address) takes between its two looks at the ranks, once.
+    /// address) takes while it writes, once: between its two looks at the ranks until round 7, after its one look
+    /// since.
     static BETWEEN_VIEWS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
     pub(super) fn arm_run_between_views(ingest: usize, run: &str) {
