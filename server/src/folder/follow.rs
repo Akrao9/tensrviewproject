@@ -63,7 +63,10 @@
 //! **What is handed on, and when.** Rows at every pass that reads lines. The end, the beat, the liveness and the
 //! line counts only when they differ from what was last handed on, so a rank whose files do not change makes no
 //! call at all. The beat waits for the backlog to have been read once (a beat names its session's attempt, which
-//! placed before the file's older attempts' rows would be placed ahead of them). A beat file the server cannot
+//! placed before the file's older attempts' rows would be placed ahead of them), but for a rank that waits on ingest
+//! before that: its beat and its end are handed on when the file's first line names their attempt (then the file's
+//! only one: a session appends after the ones before it), so a rank whose rows ingest has not taken yet reads as
+//! ended with its beat rather than starting. A beat file the server cannot
 //! read (`ingest::read_beat_file`: its marker, version, run, rank, or more than 64 KiB) is no beat file for
 //! liveness, said with that reason, until one is read. The rows are closed once the folder says the rank ended and
 //! everything is acknowledged, and opened again when the file grows past that end or is replaced.
@@ -282,6 +285,8 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     suspect: Option<(u64, u64)>,
     /// Ingest not taking rows now: the rank waits (see the module's "Refused lines").
     wait: Option<SinkWait>,
+    /// The attempt the records file's first line names, once read (see `Self::names_first_attempt`).
+    first_attempt: Option<Option<i64>>,
     ended: Option<u64>,
     caught_up_once: bool,
     looking: Option<tokio::task::JoinHandle<Look>>,
@@ -483,6 +488,17 @@ fn read_from(
     }
 }
 
+/// The attempt the first line of the records file names, through a handle opened as a pass opens it: `Some(None)`
+/// for a first line that names none or is not a record, none while there is no complete first line in its first
+/// MiB.
+fn first_line_attempt(path: &std::path::Path, stamp: StampFn) -> Option<Option<i64>> {
+    let (mut file, sig) = open_records(path, stamp).ok()?;
+    let end = find_newline(&mut file, 0, sig.len.min(1024 * 1024)).ok()??;
+    let line = read_range(&mut file, 0, end).ok()?;
+    let value: Value = serde_json::from_slice(&line).ok().unwrap_or(Value::Null);
+    Some(value.get("attempt").and_then(Value::as_i64))
+}
+
 /// The run manifest `<run_id>.run.json` of the folder, as the sender sends it on rank 0's streams
 /// (`manifest.manifest_to_send`): whole when small enough, else without its `config`, else none.
 pub fn manifest_to_send(folder: &std::path::Path, run_id: &str) -> Option<Value> {
@@ -595,6 +611,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             no_newline_until: 0,
             suspect: None,
             wait: None,
+            first_attempt: None,
             ended: None,
             caught_up_once: false,
             looking: None,
@@ -749,6 +766,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         self.fingerprint = Fingerprint::default();
         self.skipped = 0;
         self.left_out = 0;
+        self.first_attempt = None;
         self.ended = None;
         self.progress.rank(&self.key, &self.name.file, |rank| {
             rank.bytes_read = 0;
@@ -999,15 +1017,53 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 .rank(&self.key, &self.name.file, |rank| rank.liveness = not_checked.clone());
             self.said_liveness = Some(not_checked.clone());
         }
-        let (true, None, Small::Bytes(bytes)) = (self.caught_up_once, &not_checked, &found.beat) else {
+        let (None, Small::Bytes(bytes)) = (&not_checked, &found.beat) else {
             return;
         };
         if self.said_beat.as_ref() == Some(bytes) {
             return;
         }
+        // A beat names its session's attempt, which ingest places in the rank's order first, so it waits for the
+        // backlog to be read once; but a rank that waits on ingest before that hands it on when the file's first line
+        // names that attempt too, so that it is ahead of no older attempt's rows.
+        if !self.caught_up_once {
+            if self.wait.is_none() {
+                return;
+            }
+            let attempt =
+                crate::ingest::read_beat_file(bytes, &self.key.run_id, self.key.rank).and_then(|beat| beat.attempt);
+            if !self.names_first_attempt(attempt).await {
+                return;
+            }
+        }
         match self.sink.beat(&self.key, bytes).await {
             Ok(_) => self.said_beat = Some(bytes.clone()),
             Err(error) => self.say("beat", format!("a beat could not be handed on ({error})")),
+        }
+    }
+
+    /// Whether `attempt` is the one the records file's first line names (read once, and again only while the file
+    /// has no complete first line): then it is the file's only attempt (a session appends after the ones before it),
+    /// and ingest may place it before any row of the file is taken.
+    async fn names_first_attempt(&mut self, attempt: Option<i64>) -> bool {
+        let Some(attempt) = attempt else { return false };
+        if self.first_attempt.is_none() {
+            let (path, stamp) = (self.path.clone(), self.config.stamp);
+            if let Ok(Some(found)) = self.blocking(move || first_line_attempt(&path, stamp)).await {
+                self.first_attempt = Some(found);
+            }
+        }
+        self.first_attempt == Some(Some(attempt))
+    }
+
+    /// While the rank waits on ingest: the end the folder says, handed on when the file's first line names its
+    /// attempt (as a beat is), so a rank whose rows ingest does not take yet reads as ended.
+    async fn end_while_waiting(&mut self) {
+        let Some(end) = self.last_look.as_ref().and_then(|found| found.end.clone()) else {
+            return;
+        };
+        if self.names_first_attempt(end.attempt).await {
+            self.say_end(Some(&end)).await;
         }
     }
 
@@ -1029,6 +1085,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
     }
 
+    /// A pass that puts nothing while ingest is waited on: the look beside the file taken, and its liveness, beat and
+    /// end handed on (`Self::hand_on_beat`, `Self::end_while_waiting`).
+    async fn while_waiting(&mut self) {
+        self.harvest_look();
+        self.hand_on_beat().await;
+        self.end_while_waiting().await;
+        self.note_wait();
+    }
+
     /// One look at the file: at most one batch read and sent, or the end read, or the beat looked at.
     pub async fn pass(&mut self) -> Result<Step, String> {
         if *self.stop.borrow() {
@@ -1037,9 +1102,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         // Ingest does not take rows now: nothing is tried before the wait is over (the end, the beat and the
         // liveness are still handed on from the looks beside the file).
         if self.wait.is_some_and(|wait| Instant::now() < wait.due) {
-            self.harvest_look();
-            self.hand_on_beat().await;
-            self.note_wait();
+            self.while_waiting().await;
             return Ok(Step::IngestWaits);
         }
         if !self.started {
@@ -1047,6 +1110,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         }
         self.take_acks().await;
         if !self.started {
+            self.while_waiting().await;
             return Ok(Step::IngestWaits);
         }
         self.harvest_look();
