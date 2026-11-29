@@ -5,14 +5,13 @@ for each logged name.
 
 from __future__ import annotations
 
-import sys
-from unittest import mock
-
 import pytest
 
 import tensorquill
 from tensorquill import evidence
 from tensorquill import evidence as ev
+
+from _reader_helpers import _rerun_recorder, moe_records
 
 
 # --------------------------------------------------------------------------------------------------
@@ -24,25 +23,6 @@ from tensorquill import evidence as ev
 # Most tests need neither `pyarrow` nor the server binary; those that run the Rust detectors are
 # skipped without them.
 # --------------------------------------------------------------------------------------------------
-
-
-try:
-    import pyarrow  # noqa: F401
-
-    HAVE_ARROW = True
-except ImportError:
-    HAVE_ARROW = False
-
-
-def moe_records(steps: int = 120) -> list[dict]:
-    """One router that collapses at step 60: `moe_imbalance` and `starved_experts` at the defaults."""
-    out = []
-    for s in range(steps):
-        counts = [30, 30, 30, 30] if s < 60 else [118, 1, 1, 0]
-        out.append({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1, "step": s, "ts": float(s),
-                    "grad_norm": 1.0, "grad_norms": {"w": 1.0}, "moe": {"router": counts},
-                    "moe_top_k": {"router": 1}})
-    return out
 
 
 # --- DET-14: the Rerun export ---------------------------------------------------------------------
@@ -145,24 +125,6 @@ def _step(attempt: int, step: int, **more) -> dict:
 def _point(attempt: int, step: int, seq: int, **scalars) -> dict:
     return {"schema_version": 2, "record": "scalars", "run_id": "r", "rank": 0, "attempt": attempt, "step": step,
             "seq": seq, "scalars": scalars}
-
-
-def _rerun_recorder(monkeypatch) -> list[tuple[int | None, str, object]]:
-    """Rerun replaced by a recorder of `(step, entity, value)` for each `rr.log`; the entity path
-    escaping is Rerun's own rule for the characters these tests use (a `/` in a part is `\\/`)."""
-    pytest.importorskip("numpy")
-    logged: list[tuple[int | None, str, object]] = []
-    now: list[int | None] = [None]
-    rr = mock.MagicMock(name="rerun")
-    rr.escape_entity_path_part.side_effect = lambda part: part.replace("\\", "\\\\").replace("/", "\\/")
-    rr.set_time.side_effect = lambda _timeline, sequence: now.__setitem__(0, sequence)
-    rr.Scalars.side_effect = lambda value: ("scalars", value)
-    rr.log.side_effect = lambda entity, value, **_: logged.append((now[0], entity, value))
-    blueprint = mock.MagicMock(name="rerun.blueprint")
-    rr.blueprint = blueprint
-    monkeypatch.setitem(sys.modules, "rerun", rr)
-    monkeypatch.setitem(sys.modules, "rerun.blueprint", blueprint)
-    return logged
 
 
 # ---- BUG-28, the export half: one entity per logged name ------------------------------------------

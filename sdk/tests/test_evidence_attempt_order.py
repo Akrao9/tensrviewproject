@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
 from tensorquill import evidence
+
+from _reader_helpers import _rerun_recorder
 
 
 def _write(path: Path, records: list[dict]) -> Path:
@@ -27,24 +28,6 @@ def _step(attempt: int, step: int, **more) -> dict:
 def _point(attempt: int, step: int, seq: int, **scalars) -> dict:
     return {"schema_version": 2, "record": "scalars", "run_id": "r", "rank": 0, "attempt": attempt, "step": step,
             "seq": seq, "scalars": scalars}
-
-
-def _rerun_recorder(monkeypatch) -> list[tuple[int | None, str, object]]:
-    """Rerun replaced by a recorder of `(step, entity, value)` for each `rr.log`; the entity path
-    escaping is Rerun's own rule for the characters these tests use (a `/` in a part is `\\/`)."""
-    pytest.importorskip("numpy")
-    logged: list[tuple[int | None, str, object]] = []
-    now: list[int | None] = [None]
-    rr = mock.MagicMock(name="rerun")
-    rr.escape_entity_path_part.side_effect = lambda part: part.replace("\\", "\\\\").replace("/", "\\/")
-    rr.set_time.side_effect = lambda _timeline, sequence: now.__setitem__(0, sequence)
-    rr.Scalars.side_effect = lambda value: ("scalars", value)
-    rr.log.side_effect = lambda entity, value, **_: logged.append((now[0], entity, value))
-    blueprint = mock.MagicMock(name="rerun.blueprint")
-    rr.blueprint = blueprint
-    monkeypatch.setitem(sys.modules, "rerun", rr)
-    monkeypatch.setitem(sys.modules, "rerun.blueprint", blueprint)
-    return logged
 
 
 # ---- BUG-20: a superseded attempt's late scalar ------------------------------------------------

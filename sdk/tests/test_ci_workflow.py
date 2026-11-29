@@ -189,7 +189,6 @@ def test_the_compiler_gate_tests_import_in_a_checkout_whose_path_is_short():
 
 
 REPO = SDK.parent
-sys.path.insert(0, str(SDK / "examples"))
 
 
 # The skip reasons a test gives when it has no binary, or no pyarrow to hand it records, as written today:
@@ -268,16 +267,9 @@ def test_xc10_every_job_but_the_server_one_and_the_triggers_are_as_they_were():
 
 
 # --------------------------------------------------------------------------------------------------
-# Lane V8 (wave V): the examples, the experiment scripts and CI.
-#
-# One or more tests a row of `OPEN_BUGS.md`: X06, X07 (CLI-18, CLI-23), X08 (CLI-16), X09, X10,
-# X11, CLI-17 and CLI-19. The examples are scripts, so what they judged inline in `main()` is now a
-# function of its own, and the test calls it with the records that broke it.
+# Lane V8 (wave V): the examples, the experiment scripts and CI; here its CI rows of `OPEN_BUGS.md`,
+# X11 and CLI-17 (the other rows are in test_example_scripts.py).
 # --------------------------------------------------------------------------------------------------
-
-
-EXAMPLES = SDK / "examples"
-sys.path.insert(0, str(EXAMPLES))
 
 
 # ---- X11 and CLI-17: CI covers what the package declares, and lints the cloud stores ------

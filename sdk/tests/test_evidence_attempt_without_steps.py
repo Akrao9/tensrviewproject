@@ -11,6 +11,8 @@ from pathlib import Path
 import tensorquill
 from tensorquill import evidence as ev
 
+from _reader_helpers import moe_records
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane V3 (wave V): the evidence core's open rows, each held by a test that failed before its fix.
@@ -20,25 +22,6 @@ from tensorquill import evidence as ev
 # Most tests need neither `pyarrow` nor the server binary; those that run the Rust detectors are
 # skipped without them.
 # --------------------------------------------------------------------------------------------------
-
-
-try:
-    import pyarrow  # noqa: F401
-
-    HAVE_ARROW = True
-except ImportError:
-    HAVE_ARROW = False
-
-
-def moe_records(steps: int = 120) -> list[dict]:
-    """One router that collapses at step 60: `moe_imbalance` and `starved_experts` at the defaults."""
-    out = []
-    for s in range(steps):
-        counts = [30, 30, 30, 30] if s < 60 else [118, 1, 1, 0]
-        out.append({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1, "step": s, "ts": float(s),
-                    "grad_norm": 1.0, "grad_norms": {"w": 1.0}, "moe": {"router": counts},
-                    "moe_top_k": {"router": 1}})
-    return out
 
 
 # --- L6: a rank whose new attempt has stored nothing is not judged by its earlier attempt -----------

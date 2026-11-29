@@ -32,6 +32,8 @@ from tensorquill import mcp_server
 from tensorquill import tracker
 from tensorquill.identity import BOUNDS, MalformedRecordError, check
 
+from _reader_helpers import flat, section
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane AK-3 of wave AK: two documentation changes, each checked against the code.
@@ -55,17 +57,6 @@ README = (SDK / "README.md").read_text(encoding="utf-8")
 PYPROJECT = (SDK / "pyproject.toml").read_text(encoding="utf-8")
 
 DUAL_MCP = "With a W&B or MLflow MCP server beside TensorQuill"
-
-
-def flat(text: str) -> str:
-    return " ".join(text.split())
-
-
-def section(text: str, title: str) -> str:
-    """One `## ` section of a page, to its next `## ` heading."""
-    start = text.index(f"## {title}\n")
-    end = text.find("\n## ", start + 1)
-    return text[start:end if end != -1 else None]
 
 
 # --- 1. The source words the code can write -----------------------------------------------------

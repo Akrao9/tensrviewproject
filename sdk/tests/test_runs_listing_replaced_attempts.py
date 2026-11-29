@@ -13,10 +13,11 @@ from typing import Any
 
 import pytest
 
-import tensorquill
 from tensorquill import compare as cmp
 from tensorquill import evidence as ev
 from tensorquill import runs as runs_module
+
+from _reader_helpers import only_row, write
 
 
 # --------------------------------------------------------------------------------------------------
@@ -56,12 +57,6 @@ def row(step: int, *, rank: int = 0, attempt: int = 1, run: str = RUN, ts: float
     return found
 
 
-def write(path: Path, rows: list[dict[str, Any]]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    return path
-
-
 def manifest(folder: Path, run: str = RUN, **fields: Any) -> Path:
     path = folder / f"{run}.run.json"
     path.write_text(json.dumps({"schema_version": 1, "run_id": run, "project": "p", "name": run,
@@ -75,11 +70,6 @@ def judged(path: Path, rank: int | None = None) -> None:
     ev.write_evidence(ev.build_evidence(path, rank=rank), path.with_suffix(".evidence.json"))
     later = path.stat().st_mtime + 1
     os.utime(path.with_suffix(".evidence.json"), (later, later))
-
-
-def only_row(folder: Path) -> dict[str, Any]:
-    (found,) = tensorquill.list_runs(folder)
-    return found
 
 
 # --- XC4 ----------------------------------------------------------------------------------------

@@ -23,6 +23,8 @@ from tensorquill import mcp_server
 from tensorquill import runs
 from tensorquill import runs as runs_module
 
+from _reader_helpers import call
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane AB5 (wave AB): the readers' follow-ups of wave AA.
@@ -113,12 +115,6 @@ def counts(value: Any) -> list[Any]:
         for item in value:
             found += counts(item)
     return found
-
-
-def call(where: Path, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-    reply = mcp_server.call_tool(mcp_server.Source(where), 1, {"name": name, "arguments": arguments or {}})
-    assert reply["result"]["isError"] is False, reply
-    return json.loads(reply["result"]["content"][0]["text"])
 
 
 @pytest.fixture

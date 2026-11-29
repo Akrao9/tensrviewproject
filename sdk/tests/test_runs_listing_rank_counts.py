@@ -13,11 +13,12 @@ from typing import Any
 
 import pytest
 
-import tensorquill
 from tensorquill import compare as cmp
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
 from tensorquill import runs as runs_module
+
+from _reader_helpers import only_row, write
 
 
 # --------------------------------------------------------------------------------------------------
@@ -52,22 +53,11 @@ def row(step: int, *, rank: int = 0, attempt: int = 1, run: str = RUN, pad: bool
     return found
 
 
-def write(path: Path, rows: list[dict[str, Any]]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    return path
-
-
 def manifest(folder: Path, run: str = RUN, **fields: Any) -> Path:
     path = folder / f"{run}.run.json"
     path.write_text(json.dumps({"schema_version": 1, "run_id": run, "project": "p", "name": run,
                                 "created_at": "2026-11-20T10:00:00Z", **fields}), encoding="utf-8")
     return path
-
-
-def only_row(folder: Path) -> dict[str, Any]:
-    (found,) = tensorquill.list_runs(folder)
-    return found
 
 
 def big_rank_file(path: Path, *, other_rank_at: int | None = None, rows: int = 120) -> Path:

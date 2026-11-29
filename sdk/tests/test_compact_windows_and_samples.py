@@ -13,6 +13,8 @@ import pytest
 import tensorquill
 from tensorquill import mcp_server
 
+from _reader_helpers import _capture
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane X5 (wave X): the run listing, the MCP server and the compact file, one test or more for
@@ -110,11 +112,6 @@ def test_det13_a_later_starvation_onset_gets_a_window_of_its_own():
 # Nothing here starts a process, opens a connection or sends anything. The tests that write
 # Parquet parts need pyarrow and skip without it.
 # --------------------------------------------------------------------------------------------------
-
-
-def _capture(path: Path, rows: list[dict]) -> Path:
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    return path
 
 
 def _row(step: int, *, rank: int = 0, attempt: int = 1, run: str = "r", **extra) -> dict:

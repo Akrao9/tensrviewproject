@@ -18,6 +18,8 @@ from tensorquill import mcp_server
 from tensorquill import runs
 from tensorquill import runs as runs_module
 
+from _reader_helpers import only_row
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane Z5 (wave SDK-22): the run listing and the MCP server, one test or more for each row it
@@ -36,11 +38,6 @@ from tensorquill import runs as runs_module
 # The records and the store folders are built here (the status by hand, from the shape
 # `server/src/watchdog.rs` writes near line 1363), so nothing depends on another lane's test file.
 # --------------------------------------------------------------------------------------------------
-
-
-def only_row(folder: Path) -> dict[str, Any]:
-    (found,) = tensorquill.list_runs(folder)
-    return found
 
 
 # --- L22: the rows the server dropped -----------------------------------------------------------

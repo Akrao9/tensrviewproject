@@ -14,6 +14,8 @@ import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
 
+from _reader_helpers import write
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane AA5 (wave AA): the run listing, `compare` and the MCP server, one test or more for each
@@ -39,12 +41,6 @@ def row(step: int, *, rank: int = 0, attempt: int = 1, run: str = RUN, pad: bool
     if pad:
         found["pad"] = PAD
     return found
-
-
-def write(path: Path, rows: list[dict[str, Any]]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    return path
 
 
 # --- 2. L22: the rows a store run's server dropped, in `compare` ---------------------------------

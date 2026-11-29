@@ -35,6 +35,8 @@ from tensorquill import tracker
 from tensorquill.capture import Router
 from tensorquill.sink import JsonlSink, MemorySink
 
+from _reader_helpers import flat, section
+
 SDK = Path(__file__).resolve().parents[1]
 REPO = SDK.parent
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -43,17 +45,6 @@ CHECKPOINT = json.loads((FIXTURES / "checkpoint" / "cases.json").read_text())["c
 AGENT = (SDK / "AGENT_INSTRUCTIONS.md").read_text()
 GUIDE = (SDK / "RUN_ON_YOUR_JOB.md").read_text()
 README = (SDK / "README.md").read_text()
-
-
-def flat(text: str) -> str:
-    return " ".join(text.split())
-
-
-def section(text: str, title: str) -> str:
-    """One `## ` section of a page, to its next `## ` heading."""
-    start = text.index(f"## {title}\n")
-    end = text.find("\n## ", start + 1)
-    return text[start:end if end != -1 else None]
 
 
 def child_env() -> dict[str, str]:

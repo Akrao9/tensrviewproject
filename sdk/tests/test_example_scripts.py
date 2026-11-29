@@ -30,7 +30,8 @@ from tensorquill import mcp_server
 #
 # One or more tests a row of `OPEN_BUGS.md`: X06, X07 (CLI-18, CLI-23), X08 (CLI-16), X09, X10,
 # X11, CLI-17 and CLI-19. The examples are scripts, so what they judged inline in `main()` is now a
-# function of its own, and the test calls it with the records that broke it.
+# function of its own, and the test calls it with the records that broke it. (X11 and CLI-17, the
+# CI rows, are in test_ci_workflow.py.)
 # --------------------------------------------------------------------------------------------------
 
 

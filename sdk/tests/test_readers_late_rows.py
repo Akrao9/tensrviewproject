@@ -17,6 +17,8 @@ from tensorquill import evidence as ev
 from tensorquill import mcp_server
 from tensorquill import runs as runs_module
 
+from _reader_helpers import call
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane AE8: the readers' side of WAVE_AE_CONTRACT.md, sections 5 and 6.
@@ -25,12 +27,6 @@ from tensorquill import runs as runs_module
 # `watchdog.json` carries `rows_not_newer` and `late_steps_confirmed`, each only when above zero
 # (`server/src/watchdog.rs` of lane AE1). The statuses here are written by hand in that shape.
 # --------------------------------------------------------------------------------------------------
-
-
-def call(where: Path, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-    reply = mcp_server.call_tool(mcp_server.Source(where), 1, {"name": name, "arguments": arguments or {}})
-    assert reply["result"]["isError"] is False, reply
-    return json.loads(reply["result"]["content"][0]["text"])
 
 
 # --- Section 6: rows not stored because their step was not newer (L30) --------------------------

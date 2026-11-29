@@ -15,6 +15,8 @@ from tensorquill import data_checks as dc
 from tensorquill import evidence as ev
 from tensorquill import server_detect as sd
 
+from _reader_helpers import moe_records
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane V3 (wave V): the evidence core's open rows, each held by a test that failed before its fix.
@@ -49,17 +51,6 @@ except ImportError:
     HAVE_ARROW = False
 needs_rust = pytest.mark.skipif(REAL is None or not REAL.is_file() or not HAVE_ARROW,
                                 reason="needs the server binary and pyarrow")
-
-
-def moe_records(steps: int = 120) -> list[dict]:
-    """One router that collapses at step 60: `moe_imbalance` and `starved_experts` at the defaults."""
-    out = []
-    for s in range(steps):
-        counts = [30, 30, 30, 30] if s < 60 else [118, 1, 1, 0]
-        out.append({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1, "step": s, "ts": float(s),
-                    "grad_norm": 1.0, "grad_norms": {"w": 1.0}, "moe": {"router": counts},
-                    "moe_top_k": {"router": 1}})
-    return out
 
 
 # --- E3: a kind that reports an incident is never `not_configured` ----------------------------------

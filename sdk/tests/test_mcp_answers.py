@@ -20,6 +20,8 @@ from tensorquill import mcp_server
 
 from test_mcp_server import store  # noqa: F401  (a fixture: a run folder of two ranks, written by hand)
 
+from _reader_helpers import _capture, write
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane Y3 (wave Y): the run listing, `compare` and the MCP server, one test or more for each row
@@ -50,12 +52,6 @@ def row(step: int, *, rank: int = 0, attempt: int = 1, run: str = RUN, ts: float
     if pad:
         found["pad"] = PAD
     return found
-
-
-def write(path: Path, rows: list[dict[str, Any]]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    return path
 
 
 def manifest(folder: Path, run: str = RUN, **fields: Any) -> Path:
@@ -131,11 +127,6 @@ def test_l15_no_head_trends_key_where_the_evidence_has_none(tmp_path):
 # others run without it. Nothing here sends to a webhook or starts any command but a shell
 # `printf` into a file in the test's own temporary folder.
 # --------------------------------------------------------------------------------------------------
-
-
-def _capture(path: Path, rows: list[dict]) -> Path:
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    return path
 
 
 # --- 2. MCP answers a rank from that rank's records ---------------------------------------------

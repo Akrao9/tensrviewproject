@@ -18,6 +18,8 @@ from tensorquill import evidence as ev
 from tensorquill import mcp_server
 from tensorquill import runs as runs_module
 
+from _reader_helpers import _capture, call
+
 
 # --------------------------------------------------------------------------------------------------
 # Lane AE8: the readers' side of WAVE_AE_CONTRACT.md, sections 5 and 6.
@@ -49,12 +51,6 @@ def record(run: str | None, step: int, *, sink_order: bool = True, gn: float = 1
 def write(path: Path, rows: list[dict[str, Any]]) -> Path:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     return path
-
-
-def call(where: Path, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-    reply = mcp_server.call_tool(mcp_server.Source(where), 1, {"name": name, "arguments": arguments or {}})
-    assert reply["result"]["isError"] is False, reply
-    return json.loads(reply["result"]["content"][0]["text"])
 
 
 def refused(where: Path, name: str, arguments: dict[str, Any] | None = None) -> str:
@@ -255,11 +251,6 @@ _BINARY = os.environ.get("TENSORQUILL_SERVER_BIN")
 RUST = pytest.mark.skipif(
     not (_BINARY and Path(_BINARY).is_file()), reason="needs the server binary: set TENSORQUILL_SERVER_BIN"
 )
-
-
-def _capture(path: Path, rows: list[dict]) -> Path:
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    return path
 
 
 # --- 3. One run's evidence never shows another run's records -------------------------------------
