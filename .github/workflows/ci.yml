@@ -25,11 +25,53 @@ defaults:
   run:
     working-directory: sdk
 
-# The actions below are at the major versions that run on Node 24 (checkout v7, setup-python v7; in
-# server-wheels.yml also upload-artifact v7 and download-artifact v8), set on Nov 27, 2026. The versions before
-# ran on Node 20, which GitHub has retired: each job carried a warning and was forced onto Node 24. Node 24 is
-# the newest runtime an action can declare on that date, so no later Node can be chosen here. A self-hosted
-# runner (the GPU job) needs runner version 2.327.1 or later for them.
+# The actions below are at the major versions that run on Node 24 (checkout v7, setup-python v7, upload-artifact v7
+# and download-artifact v8, as in server-wheels.yml), set on Nov 27, 2026, and each is pinned to the commit its
+# release tag named on Nov 29, 2026 (read with the GitHub API), so a moved tag cannot change what runs here. The
+# versions before ran on Node 20, which GitHub has retired: each job carried a warning and was forced onto Node 24.
+# Node 24 is the newest runtime an action can declare on that date, so no later Node can be chosen here. A
+# self-hosted runner (the GPU job) needs runner version 2.327.1 or later for them.
+
+env:
+  # How the sharded jobs below (extras and server) split the SDK suite, run by each shard before its tests. Every
+  # test file pytest would collect under tests/ (test_*.py or *_test.py, in any folder) is given to one shard, a
+  # whole file at a time, the largest first, each to the shard with the least planned time; a file's weight is its
+  # size in bytes times the job's seconds a byte. No file is named anywhere, so files renamed, moved or merged are
+  # placed by the same rule. The plan is the same in every shard of a job, and each shard runs pytest over the whole
+  # of `testpaths` with every other shard's files ignored: a file the plan did not know would run in every shard,
+  # never in none, and the shards-check job fails on it. The weights only balance the shards; which tests run is
+  # checked by the shards-check job.
+  SHARD_PLAN: |
+    import os, shlex
+    from pathlib import Path
+
+    total, index = int(os.environ["SHARD_TOTAL"]), int(os.environ["SHARD_INDEX"])
+    tests = Path("tests").resolve()
+    files = sorted({path for pattern in ("test_*.py", "*_test.py") for path in tests.rglob(pattern)})
+    per_byte = float(os.environ["SHARD_SECONDS_PER_BYTE"])
+
+    def name(path):
+        return path.relative_to(tests.parent).as_posix()
+
+    def weight(path):
+        return path.stat().st_size * per_byte
+
+    load = [0.0] * total
+    load[0] = float(os.environ.get("SHARD_HEAD_START", "0"))
+    owner = {}
+    for path in sorted(files, key=lambda p: (-weight(p), name(p))):
+        shard = min(range(total), key=lambda k: (load[k], k))
+        owner[path] = shard
+        load[shard] += weight(path)
+    mine = [path for path in files if owner[path] == index - 1]
+    print(f"{len(files)} test files; planned seconds by shard: " + ", ".join(f"{x:.0f}" for x in load))
+    print(f"shard {index} of {total} runs these {len(mine)}:")
+    for path in mine:
+        print("  " + name(path))
+    ignored = " ".join(shlex.quote(f"--ignore={path}") for path in files if owner[path] != index - 1)
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"addopts={ignored}\n")
+
 jobs:
   cpu:
     name: CPU, Python ${{ matrix.python }}, PyTorch ${{ matrix.torch }}
@@ -55,8 +97,8 @@ jobs:
           - python: "3.12"
             torch: "2.9"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -81,14 +123,18 @@ jobs:
 
   extras:
     # Lightning, Transformers and Rerun are optional, so their tests are skipped in the matrix above.
-    name: CPU with Lightning, Hugging Face and Rerun
+    name: CPU with Lightning, Hugging Face and Rerun, shard ${{ matrix.shard }} of 2
     runs-on: ubuntu-latest
-    # 60, not 30: on a2e652d the suite passed here in 27 minutes 52 seconds (4,531 tests) and the job was cancelled
-    # at 30 minutes in the next step; the plain job on Python 3.11 with PyTorch 2.6 hit the same limit once on 981fe6c.
+    # On a2e652d the whole suite passed here in 27 minutes 52 seconds (4,531 tests), and in 29 minutes 56 seconds
+    # (8,866 tests) on 8f1d9b4; each shard runs about half of it (SHARD_PLAN, at the top).
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -106,48 +152,165 @@ jobs:
           # met requirement as it is: torch, transformers and accelerate do not move. The next line shows them.
           pip install "peft==0.22.0"
           python -c "import torch, transformers, accelerate, peft; print(torch.__version__, transformers.__version__, accelerate.__version__, peft.__version__)"
+      - name: Choose this shard's test files
+        id: shard
+        env:
+          SHARD_TOTAL: 2
+          SHARD_INDEX: ${{ matrix.shard }}
+          # Shard 1 also runs the steps after the tests, about 100 s.
+          SHARD_HEAD_START: 100
+          # The job's whole suite in seconds over the test files' bytes, on 8f1d9b4 (run 46263403248, Nov 29, 2026);
+          # it only puts a head start, if any, on the same scale as the files.
+          SHARD_SECONDS_PER_BYTE: "0.00037"
+        run: python -c "$SHARD_PLAN"
+      - name: List every test and this shard's tests
+        env:
+          SHARD_ADDOPTS: ${{ steps.shard.outputs.addopts }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ids"
+          pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/all.txt"
+          PYTEST_ADDOPTS="$SHARD_ADDOPTS" pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/shard.txt"
+          tail -n 1 "$RUNNER_TEMP/ids/all.txt" "$RUNNER_TEMP/ids/shard.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ids-extras-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ids/
+          retention-days: 7
+          if-no-files-found: error
+          # A job run again replaces what its first attempt uploaded.
+          overwrite: true
       - name: Tests
-        run: pytest -ra
+        env:
+          PYTEST_ADDOPTS: ${{ steps.shard.outputs.addopts }}
+        run: |
+          set -o pipefail
+          pytest -ra 2>&1 | tee "$RUNNER_TEMP/pytest.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: pytest-log-extras-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pytest.log
+          retention-days: 7
+          overwrite: true
       - name: Gate 1 fixtures through the SDK pipeline
+        if: matrix.shard == 1
         run: pytest -ra ../experiments/moe-bakeoff/test_fixtures.py ../experiments/gate1/test_gate1.py
       - name: TrainCheck's silent errors against TensorQuill, the catalog and one short run
+        if: matrix.shard == 1
         run: pytest -ra ../experiments/traincheck-bugs/test_traincheck_bugs.py
       - name: Trainer callback acceptance script, toy model
+        if: matrix.shard == 1
         run: python examples/trainer_check.py --toy --backend aot_eager --steps 150 --seed-step 100 --probe-every 50 --out "$RUNNER_TEMP/trainer-check"
       - name: Seeded gradient-spike and stalled-weight cases, toy model
+        if: matrix.shard == 1
         run: python examples/seeded_failures.py --toy --case both --out "$RUNNER_TEMP/seeded-failures"
       - name: Seeded gradient spike in one small parameter (x100, the total does not move), toy model
+        if: matrix.shard == 1
         run: python examples/seeded_failures.py --toy --case grad_spike --factor 100 --out "$RUNNER_TEMP/seeded-x100"
 
-  server:
-    name: Ingest server and end-to-end streaming
+  server-binary:
+    # The debug binary the SDK suite's shards (the server job) run against, built once and handed to them as an
+    # artifact: `cargo build`'s binary, the one CLAUDE.md names for the Python tests (dev profile, default features).
+    # It differs from the binary `cargo test` builds for the integration tests in one feature only, read with
+    # `cargo tree` on Nov 29, 2026: there the dev-dependencies also turn on bitflags' `std`.
+    name: Server binary for the end-to-end shards
     runs-on: ubuntu-latest
-    # The whole SDK suite runs here (below), after the cargo steps (about 10 minutes). On 2fba021 the suite, by then
-    # 5,978 tests, was at 87% after 37 minutes when the 50-minute limit ended the job: steady progress, no hang.
-    timeout-minutes: 100
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The downloaded crates and the compiled dependencies, restored from the cache the last run on main saved
+      # (pinned to its commit). Saved on main only: a gate run is on a branch of its own, whose cache no later run
+      # could read. The crate's own code is compiled every run. The cache's key holds the job's id, so this job and
+      # server-rust each keep their own.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the server binary
+        run: cargo build --manifest-path ../server/Cargo.toml --bin tensorquill-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tensorquill-server-debug
+          path: server/target/debug/tensorquill-server
+          # Kept as long as the shards' lists, so a shard can be run again within the week.
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  server-rust:
+    name: Server tests and lints
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest 0.9.152
+        # The release's own Linux build, downloaded from its GitHub release and checked against the SHA-256 that
+        # release published (and that matched the file downloaded on Nov 29, 2026), so no action's code runs here and
+        # a replaced file fails the step.
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL -o cargo-nextest.tar.gz \
+            https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+          echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  cargo-nextest.tar.gz" | sha256sum -c -
+          tar -xzf cargo-nextest.tar.gz -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
+          cargo nextest --version
+      - name: Server tests
+        # nextest runs each test in a process of its own, four at a time across every test program, where
+        # `cargo test` ran one program at a time with its tests as threads; server/.config/nextest.toml says what that
+        # changes. Every test runs even after one fails, so one run names every failing test; ignored tests stay
+        # ignored, as with `cargo test`.
+        run: cargo nextest run --manifest-path ../server/Cargo.toml --profile ci --no-fail-fast
+      - name: Server doctests (nextest does not run them)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path ../server/Cargo.toml --doc
+      - name: The test groups and the tests in them
+        if: ${{ !cancelled() }}
+        run: cargo nextest show-config test-groups --manifest-path ../server/Cargo.toml --profile ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: nextest-junit
+          path: server/target/nextest/ci/junit.xml
+          retention-days: 7
+          overwrite: true
+      - name: Lint the default build, with the S3 and GCS stores
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path ../server/Cargo.toml --all-targets --all-features -- -D warnings
+      - name: Local-only build (no S3 or GCS) still lints and passes
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --manifest-path ../server/Cargo.toml --all-targets --no-default-features -- -D warnings
+          cargo test --manifest-path ../server/Cargo.toml --no-default-features --lib
+
+  server:
+    name: Ingest server and end-to-end streaming, shard ${{ matrix.shard }} of 4
+    needs: server-binary
+    runs-on: ubuntu-latest
+    # The whole SDK suite ran in this one job until Nov 29, 2026: 51 minutes on 8f1d9b4 (8,437 passed). Each of the
+    # four shards runs about a quarter of it (SHARD_PLAN, at the top) against the binary server-binary built.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: sdk/pyproject.toml
-      # The downloaded crates and the compiled dependencies, restored from the cache the last run on main saved
-      # (v2.9.3, pinned to its commit). Saved on main only: a gate run is on a branch of its own, whose cache no
-      # later run could read. The crate's own code and its test programs are compiled every run.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          workspaces: server -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Server tests
-        # Every test program runs even after one fails, so one run names every failing test.
-        run: cargo test --manifest-path ../server/Cargo.toml --no-fail-fast
-      - name: Lint the default build, with the S3 and GCS stores
-        run: cargo clippy --manifest-path ../server/Cargo.toml --all-targets --all-features -- -D warnings
-      - name: Local-only build (no S3 or GCS) still lints and passes
-        run: |
-          cargo clippy --manifest-path ../server/Cargo.toml --all-targets --no-default-features -- -D warnings
-          cargo test --manifest-path ../server/Cargo.toml --no-default-features --lib
+          name: tensorquill-server-debug
+          path: server/target/debug
+      - name: Make the downloaded binary executable
+        # An artifact does not keep a file's mode.
+        run: chmod +x ../server/target/debug/tensorquill-server
       - name: Install
         run: |
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
@@ -157,12 +320,40 @@ jobs:
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
           pip install 'moto[server]' boto3  # the S3 emulator for test_object_store_e2e.py
-      - name: Sender and end-to-end tests
-        # The whole suite, with the binary: a list of files left out every server-dependent test file
-        # added after it (lanes V7, W2 and W3: XC10), and the CPU jobs skip those tests without the
-        # binary. A test skipped here for want of the binary, or of pyarrow to hand it records, fails the job.
+      - name: Choose this shard's test files
+        id: shard
+        env:
+          SHARD_TOTAL: 4
+          SHARD_INDEX: ${{ matrix.shard }}
+          # The job's whole suite in seconds over the test files' bytes, on 8f1d9b4 (run 46263403248, Nov 29, 2026);
+          # it only puts a head start, if any, on the same scale as the files.
+          SHARD_SECONDS_PER_BYTE: "0.00065"
+        run: python -c "$SHARD_PLAN"
+      - name: List every test and this shard's tests
         env:
           TENSORQUILL_SERVER_BIN: ${{ github.workspace }}/server/target/debug/tensorquill-server
+          SHARD_ADDOPTS: ${{ steps.shard.outputs.addopts }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ids"
+          pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/all.txt"
+          PYTEST_ADDOPTS="$SHARD_ADDOPTS" pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/shard.txt"
+          tail -n 1 "$RUNNER_TEMP/ids/all.txt" "$RUNNER_TEMP/ids/shard.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ids-server-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ids/
+          retention-days: 7
+          if-no-files-found: error
+          # A job run again replaces what its first attempt uploaded.
+          overwrite: true
+      - name: Sender and end-to-end tests
+        # The whole suite, with the binary, a shard at a time: a list of files left out every server-dependent test
+        # file added after it (lanes V7, W2 and W3: XC10), so no file is named here; the run collects all of
+        # `testpaths` and PYTEST_ADDOPTS ignores the other shards' files. The CPU jobs skip those tests without the
+        # binary. A test skipped here for want of the binary, or of pyarrow to hand it records, fails the shard.
+        env:
+          TENSORQUILL_SERVER_BIN: ${{ github.workspace }}/server/target/debug/tensorquill-server
+          PYTEST_ADDOPTS: ${{ steps.shard.outputs.addopts }}
         run: |
           set -o pipefail
           test -x "$TENSORQUILL_SERVER_BIN"
@@ -171,14 +362,86 @@ jobs:
             echo "::error::the tests above were skipped for want of the server binary or pyarrow, which this job provides"
             exit 1
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: pytest-log-server-${{ matrix.shard }}
+          path: ${{ runner.temp }}/server-pytest.log
+          retention-days: 7
+          overwrite: true
+
+  shards-check:
+    # Each shard of the extras and server jobs listed every test pytest collects there and the tests of its own
+    # files, in the same environment as its run. This fails unless every shard of a job collected the same tests
+    # and the shards' own lists together hold each of them exactly once, module-level skips included.
+    name: Every test of the sharded jobs in exactly one shard
+    needs: [extras, server]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ids-*
+          path: ids
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pytest-log-*
+          path: logs
+      - name: Compare the shards' lists
+        shell: python
+        run: |
+          import collections, pathlib, re, sys
+
+          def lines(path, test):
+              return sorted(line for line in path.read_text(encoding="utf-8").splitlines() if test(line))
+
+          def is_id(line):
+              return "::" in line and not line.startswith(("SKIPPED", "ERROR", "FAILED"))
+
+          def is_skip(line):
+              return line.startswith("SKIPPED")
+
+          wrong = []
+          for job, total in (("extras", 2), ("server", 4)):
+              folders = sorted(pathlib.Path("ids").glob(f"ids-{job}-*"))
+              if len(folders) != total:
+                  wrong.append(f"{job}: {len(folders)} shards listed their tests, not {total}")
+                  continue
+              for kind, test in (("test ids", is_id), ("module-level skips", is_skip)):
+                  every = [lines(folder / "all.txt", test) for folder in folders]
+                  if any(found != every[0] for found in every[1:]):
+                      wrong.append(f"{job}: the shards did not collect the same {kind}")
+                  held = collections.Counter(line for folder in folders for line in lines(folder / "shard.txt", test))
+                  expected = collections.Counter(every[0])
+                  missing, extra = expected - held, held - expected
+                  for line in sorted(missing):
+                      wrong.append(f"{job}: in no shard: {line}")
+                  for line in sorted(extra):
+                      wrong.append(f"{job}: in more than one shard: {line}")
+                  shares = [len(lines(folder / "shard.txt", test)) for folder in folders]
+                  print(f"{job}: {sum(expected.values())} {kind} collected; by shard {shares}")
+              totals = collections.Counter()
+              for log in sorted(pathlib.Path("logs").glob(f"pytest-log-{job}-*/*.log")):
+                  last = log.read_text(encoding="utf-8").rstrip().splitlines()[-1]
+                  print(f"  {log.parent.name}: {last}")
+                  for count, outcome in re.findall(r"(\d+) (passed|failed|skipped|xfailed|xpassed|errors?|deselected)", last):
+                      totals[outcome] += int(count)
+              print(f"{job} in total: " + ", ".join(f"{count} {outcome}" for outcome, count in sorted(totals.items())))
+          for line in wrong:
+              print(f"::error::{line}")
+          sys.exit(1 if wrong else 0)
 
   package:
     name: Build, twine check, clean-venv smoke
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Build the sdist and wheel
@@ -202,7 +465,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.gpu_runner) }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install
         run: |
           python -c "import torch; assert torch.cuda.is_available(), 'this runner has no CUDA'; print(torch.__version__)"
