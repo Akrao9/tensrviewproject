@@ -17,7 +17,7 @@ TensorQuill's.
   more than 25% apart fail; `nvidia-smi` samples outside the window are not counted; too few samples
   in the window is not proven, not failed. The other NVML pairs are still judged reading by reading.
 
-No GPU is used: the judges are given made-up numbers, as in `test_lane_ai1_system_check.py`.
+No GPU is used: the judges are given made-up numbers, as in `test_gpu_system_check.py`.
 """
 
 import contextlib

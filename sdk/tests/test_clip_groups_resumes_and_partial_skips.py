@@ -414,7 +414,7 @@ def test_with_no_confirmed_late_step_the_block_has_no_such_key_and_says_none():
 
 
 def test_one_rank_s_evidence_carries_its_own_counts(tmp_path):
-    from test_lane_ab1_detectors import _store
+    from test_step_and_evidence_rules import _store
 
     run = _store(tmp_path, {"rows_not_newer": 12, "late_steps_confirmed": 12})
     status = json.loads((run / "watchdog.json").read_text())
