@@ -745,7 +745,9 @@ struct RankBuffer {
     /// be left beside it. The sender keeps the refused rows and sends them again.
     sealed: bool,
     /// The key column and end offset of the rank's last batch refused because no row of it could be
-    /// read (RS10): the same batch sent again is not counted again.
+    /// read (RS10), on this buffer: the same batch sent again on it is not counted again. What a restart or
+    /// a letting go keeps of it is the watchdog's (`Progress::last_refused`, carried in the status, round 7 of
+    /// lane FR-4).
     last_refused: Option<(&'static str, i64)>,
     /// The last offset this server acknowledged for the rank, on any of its streams: where a stream
     /// whose own batches have not been accepted yet is taken to have begun (RS10's refusal).
@@ -995,7 +997,7 @@ pub struct Ingest {
     /// are compared against, for at most `IngestConfig::let_go_runs` runs, the least recently asked
     /// forgotten first. A run's goes when news brings it back (`come_back`).
     let_go: Mutex<LetGoRuns>,
-    /// Runs let go of whose rank a folder's rows with nothing new touched since (`Accepted::Quiet`): what
+    /// Runs let go of whose rank a folder's rows with nothing new, or a refused batch sent again, touched since: what
     /// those rows made (the rank's buffer, its copy of what is held, its order lock) is let go of at the
     /// next status pass (`evict_settled`).
     residue: Mutex<std::collections::HashSet<String>>,
@@ -1103,7 +1105,7 @@ impl Ingest {
         } else {
             String::new()
         };
-        eprintln!(
+        crate::say_err!(
             "tensorquill-server: {} rank {}: dropped rows that cannot be stored: {} ({totals} such rows since the server started{held})",
             key.0,
             key.1,
@@ -1123,8 +1125,15 @@ impl Ingest {
             return;
         }
         buffer.last_refused = Some((column, end_byte_offset));
+        // The rank's last refusal again, of a run let go of: the same batch sent again (a reader that started
+        // again from an offset before it), which is nothing new, and brings nothing back (round 7 of lane
+        // FR-4). What the batch made (the rank's buffer) is let go of at the next pass.
+        if self.refusal_remembered(key, column, end_byte_offset) {
+            locked(&self.residue).insert(key.0.clone());
+            return;
+        }
         self.told(key, Comeback::Same, || {
-            self.watchdog.refused(key, column, Instant::now())
+            self.watchdog.refused(key, column, end_byte_offset, Instant::now())
         });
     }
 
@@ -1292,7 +1301,7 @@ impl Ingest {
             (held, true) => format!("; {held} more stream errors of this rank since the last line"),
             (held, false) => format!("; {held} more clean ends of this rank since the last line"),
         };
-        eprintln!(
+        crate::say_err!(
             "tensorquill-server: {stream} {how}; received {} batches, {} rows, {} bytes; {acknowledged}; the request {} ended first; the response was {}; open {:.1} s{held}",
             tally.batches.load(Ordering::SeqCst),
             tally.rows.load(Ordering::SeqCst),
@@ -1893,7 +1902,7 @@ impl Ingest {
             }
         }));
         if taken.is_err() {
-            eprintln!(
+            crate::say_err!(
                 "tensorquill-server: the replica comparison of {} panicked on rank {}'s rows; taken up again from its last status",
                 key.0, key.1
             );
@@ -1914,7 +1923,7 @@ impl Ingest {
         let written = match self.storage.read_status(run_id).await {
             Ok(status) => status.and_then(|status| status.get("replica").cloned()),
             Err(error) => {
-                eprintln!(
+                crate::say_err!(
                     "tensorquill-server: cannot read the status of {run_id} to take up its replica result: {error}"
                 );
                 return false;
@@ -2000,7 +2009,7 @@ impl Ingest {
                     buffer.replay_failures = buffer.replay_failures.saturating_add(1);
                     let wait = replay_wait(self.config.replay_backoff, buffer.replay_failures);
                     buffer.replay_after = Instant::now().checked_add(wait);
-                    eprintln!(
+                    crate::say_err!(
                         "tensorquill-server: detectors for {} rank {}: {error} (tried again in {:.0} s)",
                         key.0,
                         key.1,
@@ -2009,9 +2018,10 @@ impl Ingest {
                     None
                 }
                 Err(_) => {
-                    eprintln!(
+                    crate::say_err!(
                         "tensorquill-server: detectors for {} rank {} panicked and are off until a restart",
-                        key.0, key.1
+                        key.0,
+                        key.1
                     );
                     buffer.detect_off = true;
                     None
@@ -2086,7 +2096,7 @@ impl Ingest {
                 buffer.report_failures = buffer.report_failures.saturating_add(1);
                 let wait = replay_wait(self.config.replay_backoff, buffer.report_failures);
                 buffer.report_after = Instant::now().checked_add(wait);
-                eprintln!(
+                crate::say_err!(
                     "tensorquill-server: cannot write incidents.json for {} rank {}: {error} (tried again in {:.0} s)",
                     key.0,
                     key.1,
@@ -2136,7 +2146,7 @@ impl Ingest {
             buffer.scalars.sealed = true;
             buffer.since.get_or_insert_with(Instant::now);
             let message = format!("cannot write the scalar rows to the store: {error}");
-            eprintln!("tensorquill-server: {} rank {}: {message}", key.0, key.1);
+            crate::say_err!("tensorquill-server: {} rank {}: {message}", key.0, key.1);
             return Err(Status::unavailable(message));
         }
         self.used.fetch_sub(buffer.scalars.bytes, Ordering::SeqCst);
@@ -2167,7 +2177,7 @@ impl Ingest {
                     .is_some_and(|since| since.elapsed() >= self.config.flush_interval)
                 {
                     if let Err(status) = self.flush(&key, &mut buffer).await {
-                        eprintln!("tensorquill-server: {}", status.message());
+                        crate::say_err!("tensorquill-server: {}", status.message());
                     }
                 }
                 // A rank whose rebuild failed is tried again once its wait has passed, whether or
@@ -2302,7 +2312,7 @@ impl Ingest {
                     let parsed = parse_descriptor(descriptor)?;
                     // A stream is told to the watchdog at its opening, whatever its run's history; one of
                     // a rank of a run this server let go of brings the run back first, every rank it named
-                    // with it (`come_back`, which reads the store only for such a run).
+                    // with it, from what is remembered of it (`told`; nothing is read from the store).
                     self.told(&parsed, Comeback::Unknown, || {
                         self.watchdog.stream_opened(&parsed, Instant::now())
                     });
@@ -2412,19 +2422,19 @@ impl Ingest {
     /// the next stream's first batch tries again.
     async fn store_manifest(&self, run_id: &str, manifest: serde_json::Value) {
         let Some(object) = manifest.as_object() else {
-            eprintln!("tensorquill-server: the run manifest of {run_id} is not a JSON object; not stored");
+            crate::say_err!("tensorquill-server: the run manifest of {run_id} is not a JSON object; not stored");
             return;
         };
         if object
             .get("run_id")
             .is_some_and(|named| !named.is_null() && named.as_str() != Some(run_id))
         {
-            eprintln!("tensorquill-server: the run manifest sent for {run_id} names another run; not stored");
+            crate::say_err!("tensorquill-server: the run manifest sent for {run_id} names another run; not stored");
             return;
         }
         let text = manifest.to_string();
         if text.len() > MANIFEST_MAX_BYTES {
-            eprintln!(
+            crate::say_err!(
                 "tensorquill-server: the run manifest of {run_id} is {} bytes (limit {MANIFEST_MAX_BYTES}); not stored",
                 text.len()
             );
@@ -2437,7 +2447,7 @@ impl Ingest {
             Ok(()) => {
                 locked(&self.manifests).insert(run_id.to_string(), text);
             }
-            Err(error) => eprintln!("tensorquill-server: cannot write the run manifest of {run_id}: {error}"),
+            Err(error) => crate::say_err!("tensorquill-server: cannot write the run manifest of {run_id}: {error}"),
         }
     }
 
@@ -2666,6 +2676,47 @@ impl Ingest {
         tell()
     }
 
+    /// Whether `key` is a rank the watchdog does not hold of a settled run remembered (`let_go`) whose last batch
+    /// refused for its key column was this one (`LetGo::refusal_unchanged`). Memory alone.
+    fn refusal_remembered(&self, key: &Key, column: &str, end_byte_offset: i64) -> bool {
+        !self.watchdog.holds(key)
+            && locked(&self.let_go).get(&key.0).is_some_and(|run| {
+                run.as_ref().is_some_and(|run| {
+                    run.ranks
+                        .get(&key.1)
+                        .is_some_and(|rank| rank.refusal_unchanged(column, end_byte_offset))
+                })
+            })
+    }
+
+    /// Whether a beat naming `attempt` is of an attempt older than the one a rank of a settled run let go of
+    /// settled with: one the store's order of the rank (`attempts.json`) places before it. Such a beat is nothing
+    /// new (round 7 of lane FR-4): an attempt that does not own the rank is never taken (contract 1), and
+    /// taking it as news brought the run back as a resume, the rank starting again. An attempt the order does
+    /// not hold is a new claim, placed after every attempt known, and is news. One read of the store, only for a
+    /// rank not held of a run remembered whose attempt is another; the caller holds the run pinned.
+    async fn older_than_settled(&self, key: &Key, attempt: i64) -> Result<bool, Status> {
+        if self.watchdog.holds(key) {
+            return Ok(false);
+        }
+        self.recall(key).await?;
+        let settled = match locked(&self.let_go).get(&key.0) {
+            Some(Some(run)) => run.ranks.get(&key.1).map(crate::watchdog::LetGo::attempt),
+            _ => None,
+        };
+        let Some(settled) = settled.filter(|settled| *settled != attempt) else {
+            return Ok(false);
+        };
+        let order = self
+            .storage
+            .read_attempts(&key.0, key.1)
+            .await
+            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+        Ok(order.is_some_and(|order| {
+            matches!((order.position(attempt), order.position(settled)), (Some(older), Some(newer)) if older < newer)
+        }))
+    }
+
     /// Whether `key` is a rank the watchdog does not hold of a settled run this server remembers letting go
     /// of (`let_go`): memory alone, no read of the store. For a folder's rows, under the rank buffer lock.
     fn remembered_let_go(&self, key: &Key) -> bool {
@@ -2734,7 +2785,7 @@ impl Ingest {
                 let except = resume.then_some(key.1);
                 self.watchdog.take_up(&key.0, &status, resume, except, Instant::now());
             }
-            Err(error) => eprintln!(
+            Err(error) => crate::say_err!(
                 "tensorquill-server: the remembered status of {} cannot be read: {error}",
                 key.0
             ),
@@ -2755,6 +2806,11 @@ impl Ingest {
         let key = folder_key(run_id, rank)?;
         let how = beat.attempt.map_or(Comeback::Unknown, Comeback::Attempt);
         let _pinned = self.pinned(&key.0);
+        if let Some(attempt) = beat.attempt {
+            if self.older_than_settled(&key, attempt).await? {
+                return Ok(false);
+            }
+        }
         if self.nothing_new(&key, how, |rank| rank.beat_unchanged(beat)).await? {
             return Ok(false);
         }
@@ -2963,10 +3019,14 @@ impl Ingest {
                             ));
                         }
                     }
-                    Err(reason) => eprintln!("tensorquill-server: not resuming the watchdog of {run_id}: {reason}"),
+                    Err(reason) => {
+                        crate::say_err!("tensorquill-server: not resuming the watchdog of {run_id}: {reason}")
+                    }
                 },
                 Ok(None) => {}
-                Err(error) => eprintln!("tensorquill-server: cannot read the watchdog status of {run_id}: {error}"),
+                Err(error) => {
+                    crate::say_err!("tensorquill-server: cannot read the watchdog status of {run_id}: {error}")
+                }
             }
         }
         // The newest last, so that past `let_go_runs` the oldest are the ones forgotten.
@@ -2990,9 +3050,10 @@ impl Ingest {
             match result {
                 Ok(Some(order)) => self.watchdog.load_order(&key, order, now),
                 Ok(None) => {}
-                Err(error) => eprintln!(
+                Err(error) => crate::say_err!(
                     "tensorquill-server: the attempt order of {} rank {} is read later: {error}",
-                    key.0, key.1
+                    key.0,
+                    key.1
                 ),
             }
         }
@@ -3190,9 +3251,17 @@ impl Ingest {
     pub async fn write_watchdog_stopped(&self) {
         self.write_watchdog().await;
         let now = Instant::now();
-        let live = self.watchdog.statuses(now, true);
-        let mut stopped = self.with_data(self.watchdog.statuses(now, false));
-        stopped.retain(|run_id, _| live[run_id]["summary"] != "finished");
+        // Both views from one look at the ranks (round 7 of lane FR-4): until then two looks were taken, the live
+        // statuses indexed by the stopped ones' keys, and a run whose first rank came between them (a heartbeat,
+        // a stream's opening, a folder's look) panicked the last write ("no entry found for key"), the server
+        // exiting 101 at its stop with no status written stopped. A rank taken after the look is in neither.
+        let (live, stopped) = self.watchdog.statuses_live_and_stopped(now);
+        #[cfg(test)]
+        if let Some(run) = injected::run_between_views(self as *const Self as usize) {
+            self.watchdog.stream_opened(&(run, 0), now);
+        }
+        let mut stopped = self.with_data(stopped);
+        stopped.retain(|run_id, _| live.get(run_id).is_none_or(|status| status["summary"] != "finished"));
         self.write_statuses(stopped, &std::collections::HashSet::new()).await;
     }
 
@@ -3277,7 +3346,9 @@ impl Ingest {
                     }
                     locked(&self.written).insert(run_id, (signature, started));
                 }
-                Err(error) => eprintln!("tensorquill-server: cannot write the watchdog status of {run_id}: {error}"),
+                Err(error) => {
+                    crate::say_err!("tensorquill-server: cannot write the watchdog status of {run_id}: {error}")
+                }
             }
         }
         as_written
@@ -3378,7 +3449,8 @@ impl Remembered {
 /// (`get` or `insert`), found in `order` in logarithmic time. `None` for a run whose status was read and is
 /// not settled. A run pinned (`pins`, by run ID whether remembered or not, so a pin outlives the run's
 /// coming back and being let go of again) is never the one forgotten: past the cap by the runs pinned, until
-/// they are unpinned (round 6 of lane FR-4).
+/// they are unpinned (round 6 of lane FR-4). `order` holds the remembered runs not pinned, by when each was
+/// last asked; a pinned run keeps when it was in `runs` and goes back into `order` with it once unpinned.
 struct LetGoRuns {
     cap: usize,
     max_bytes: usize,
@@ -3402,37 +3474,45 @@ impl LetGoRuns {
         }
     }
 
+    /// One pin more of `run_id`; a remembered run pinned leaves `order`, the runs that may be forgotten.
     fn pin(&mut self, run_id: &str) {
-        *self.pins.entry(run_id.to_string()).or_default() += 1;
+        let pins = self.pins.entry(run_id.to_string()).or_default();
+        *pins += 1;
+        if *pins == 1 {
+            if let Some((asked, _)) = self.runs.get(run_id) {
+                self.order.remove(asked);
+            }
+        }
     }
 
-    /// One pin of `run_id` less; then what is over the cap is forgotten.
+    /// One pin of `run_id` less; a remembered run no longer pinned is back in `order`, as last asked when it
+    /// was, and then what is over the cap is forgotten.
     fn unpin(&mut self, run_id: &str) {
         if let Some(pins) = self.pins.get_mut(run_id) {
             *pins -= 1;
             if *pins == 0 {
                 self.pins.remove(run_id);
+                if let Some((asked, _)) = self.runs.get(run_id) {
+                    self.order.insert(*asked, run_id.to_string());
+                }
             }
         }
         self.trim();
     }
 
-    /// Forgets the runs least recently asked, none pinned, while over the cap or the byte limit.
+    /// Forgets the runs least recently asked while over the cap or the byte limit. `order` holds the runs not
+    /// pinned alone (round 7 of lane FR-4: until then it held them all and this walked past every pinned run at
+    /// each insert or unpin, so a mass comeback took time in the square of the runs pinned), so each run forgotten
+    /// costs one step, whatever the number pinned.
     fn trim(&mut self) {
-        let mut pinned = Vec::new();
         while self.runs.len() > self.cap || (self.bytes > self.max_bytes && self.runs.len() > 1) {
-            let Some((asked, oldest)) = self.order.pop_first() else {
+            let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
-            if self.pins.contains_key(&oldest) {
-                pinned.push((asked, oldest));
-                continue;
-            }
             if let Some((_, gone)) = self.runs.remove(&oldest) {
                 self.bytes -= gone.as_ref().map_or(0, |run| run.status.len());
             }
         }
-        self.order.extend(pinned);
     }
 
     fn contains(&self, run_id: &str) -> bool {
@@ -3443,9 +3523,11 @@ impl LetGoRuns {
         self.clock += 1;
         let clock = self.clock;
         let (asked, remembered) = self.runs.get_mut(run_id)?;
-        self.order.remove(asked);
+        if !self.pins.contains_key(run_id) {
+            self.order.remove(asked);
+            self.order.insert(clock, run_id.to_string());
+        }
         *asked = clock;
-        self.order.insert(clock, run_id.to_string());
         Some(remembered)
     }
 
@@ -3453,7 +3535,9 @@ impl LetGoRuns {
         self.remove(&run_id);
         self.clock += 1;
         self.bytes += remembered.as_ref().map_or(0, |run| run.status.len());
-        self.order.insert(self.clock, run_id.clone());
+        if !self.pins.contains_key(&run_id) {
+            self.order.insert(self.clock, run_id.clone());
+        }
         self.runs.insert(run_id, (self.clock, remembered));
         self.trim();
     }
@@ -4486,6 +4570,21 @@ mod injected {
     /// that run at once do not set off each other's.
     pub(super) fn arm(run: &str, point: Point) {
         locked(&ARMED).push((run.to_string(), point));
+    }
+
+    /// Lane FR-4, round 7: a run whose first rank the next `write_watchdog_stopped` of the ingest at `ingest` (its
+    /// address) takes while it writes, once: between its two looks at the ranks until round 7, after its one look
+    /// since.
+    static BETWEEN_VIEWS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+    pub(super) fn arm_run_between_views(ingest: usize, run: &str) {
+        locked(&BETWEEN_VIEWS).push((ingest, run.to_string()));
+    }
+
+    pub(super) fn run_between_views(ingest: usize) -> Option<String> {
+        let mut armed = locked(&BETWEEN_VIEWS);
+        let at = armed.iter().position(|(armed, _)| *armed == ingest)?;
+        Some(armed.remove(at).1)
     }
 
     pub(super) fn here(run: &str, point: Point) {
