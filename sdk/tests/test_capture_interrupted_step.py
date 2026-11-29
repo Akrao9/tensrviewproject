@@ -17,7 +17,15 @@ How the cut is forced, with no luck involved: `sys.settrace` raises at a chosen 
 line that runs (the sweeps); and a real signal, raised by `signal.raise_signal` from the `time.time()` call that
 `_commit` makes between two of its appends, in this process and in a job that exits by it, under `with session:`
 and by the `atexit` close. The sweeps also go on training after the cut, and check that each record's learning
-rate and logged value are its own step's.
+rate and logged value are its own step's; the round-2 sweeps compare every field of every record with an uncut run.
+
+The rule for a cut in TensorQuill's end of a step (the optimizer hook, `scaler.update()`, `session.step()`, through
+`_commit`): the step is taken back whole and the exception goes on. Its record is not written, the next step takes
+its number, and what was pending for it is thrown away (a value logged for it with a warning), so the next record
+holds its own values only, and no `step_time` (it would span two steps). An exception a handler raises comes out
+as it was raised, an `Exception` subclass too (an alarm's `TimeoutError` raised inside a hand-over is told from
+the hand-over's own failure by its traceback passing through the handler); one raised inside capture's own guarded
+calls elsewhere (the probe, a gradient read) is still taken as that call's failure.
 
 Not covered here, and still open: `close()` made on another thread while the training thread is in `_commit` or
 a flush reads the ring as it is being changed, with the same loss (`test_a_close_from_another_thread_...`).
@@ -57,11 +65,16 @@ class Cut(BaseException):
     are not, so no `except Exception` of the capture path takes it."""
 
 
-def _code_lines(name: str) -> tuple[object, list[int]]:
-    """`Session.<name>`'s code object and the lines that hold code (the decorators' wrappers taken off)."""
-    func = inspect.unwrap(getattr(capture.Session, name))
+def _code_lines(name: str, owner: object = None) -> tuple[object, list[int]]:
+    """`Session.<name>`'s (or `owner.<name>`'s) code object and the lines that hold code (the decorators' wrappers
+    taken off)."""
+    func = inspect.unwrap(getattr(capture.Session if owner is None else owner, name))
     code = func.__code__
-    return code, sorted({line for _, line in dis.findlinestarts(code) if line and line != code.co_firstlineno})
+    source = inspect.getsource(capture).splitlines()
+    # A `try:` line is a NOP where the trace's line event comes before the protected block starts; no signal handler
+    # runs there (CPython runs them at a call's return, a function's start and a backward jump), so it is left out.
+    return code, sorted({line for _, line in dis.findlinestarts(code)
+                         if line and line != code.co_firstlineno and source[line - 1].strip() != "try:"})
 
 
 @contextlib.contextmanager
@@ -396,3 +409,363 @@ def test_a_close_from_another_thread_in_the_middle_of_a_step_end_loses_no_earlie
     assert fired[0]
     assert session.writer_error is None, repr(session.writer_error)
     assert [r["step"] for r in _records(path) if r.get("seq") is None] == list(range(10))
+
+
+# ---- every field of every record against a clean run ------------------------------------------------------------
+#
+# Round 2 (Nov 29, 2026): the sweeps above use SGD with no update sizes and look at the learning rate and one logged
+# value. These run AdamW with update sizes, gradient norms and weight checks on every step, clipping, a logged value
+# for the cut step only, a batch noted with `session.data`, data timing, and on the manual path a caller's skip, and
+# compare every field of every record with the same run left uncut, iteration by iteration. Found by them on fa5b425
+# (and by the review): a set-back hand-over wrote the newest step's update size on the block's first record (row 0 of
+# the update ring was moved before the put and not set back); and a step taken back left what was pending for it to
+# the next record (a clip norm and clip-call count over two steps, the cut step's gradient norms, two batches, a
+# value logged for the cut step, a caller's skip, a data wait and step time over two steps).
+
+# Differ between any two runs, or carry the step number, which shifts by one after a step taken back.
+_VOLATILE = {"ts", "step", "attempt", "step_time", "data_wait", "system"}
+
+
+class _Batches:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def __iter__(self):
+        import time
+
+        for it in range(self.n):
+            time.sleep(0.001)
+            yield it
+
+
+def _rich_run(tmp_path: Path, tag: str, cut: tuple | None, *, every: int, before: int, more: int,
+              manual: bool = False, pinned: bool = False, variant: str = "full"
+              ) -> tuple[bool, list[dict], tensorquill.Session]:
+    """`variant`: "full" (a linear layer, clipping), "moe" (a router counted, clipping's hook off), "routers"
+    (`capture="routers"`: router counts only) or "scaler" (a CPU `GradScaler` given to `init`, the step ended by
+    `scaler.update()`)."""
+    from conftest import ToyMoE
+
+    torch.manual_seed(0)
+    moe = variant in ("moe", "routers")
+    model = ToyMoE() if moe else nn.Linear(4, 2)
+    xs = [torch.randn(16, 8) if moe else torch.randn(3, 4) for _ in range(before + more + 1)]
+    opt = torch.optim.AdamW(model.parameters(), lr=0.001)
+    scaler = torch.amp.GradScaler("cpu") if variant == "scaler" else None
+    path = tmp_path / f"{tag}.jsonl"
+    fired = [False]
+    options: dict = {"capture": "full", "updates": True, "grads": 1, "weights": 1}
+    if moe:
+        options.update(routers={"router": 4}, clip_norm=False)
+    if variant == "routers":
+        options = {"capture": "routers", "routers": {"router": 4}}
+    if scaler is not None:
+        options["scaler"] = scaler
+    session = tensorquill.init(model, run_id="rich", every=every, sink=JsonlSink(path), heartbeat_seconds=None,
+                               auto_step=not manual, pinned_flush=pinned, **options)
+
+    def one(it: int) -> None:
+        for group in opt.param_groups:
+            group["lr"] = 0.001 * (it + 1)
+        session.log(it=it)
+        if it == before:
+            session.log(only_cut=it)
+        session.data(indices=[it, it + 100])
+        opt.zero_grad()
+        loss = ((it + 1) * model(xs[it])).sum()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1e9)
+            scaler.step(opt)
+            scaler.update()
+            return
+        loss.backward()
+        if not moe:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1e9)
+        opt.step()
+        if manual:
+            session.record_updates(opt)
+            session.step(lr=[0.001 * (it + 1)], skipped=it % 3 == 0)
+
+    with session:
+        for it in session.time_data(_Batches(before + more + 1)):
+            if it == before and cut is not None:
+                code, line = cut
+                try:
+                    with _cut_at(code, line, fired):
+                        one(it)
+                except Cut:
+                    pass
+            else:
+                one(it)
+    rows = [r for r in _records(path) if r.get("seq") is None]
+    return fired[0], rows, session
+
+
+def _differences(want, got, where=""):
+    if isinstance(want, dict) and isinstance(got, dict):
+        out = [f"{where}.{k}: only in the {'clean' if k in want else 'cut'} run"
+               for k in sorted(set(want) ^ set(got))]
+        for key in sorted(set(want) & set(got)):
+            out += _differences(want[key], got[key], f"{where}.{key}")
+        return out
+    if isinstance(want, list) and isinstance(got, list) and len(want) == len(got):
+        return [d for i, (a, b) in enumerate(zip(want, got)) for d in _differences(a, b, f"{where}[{i}]")]
+    if isinstance(want, float) and isinstance(got, float):
+        return [] if want == pytest.approx(got, rel=1e-9, abs=1e-12) else [f"{where}: clean {want!r}, cut {got!r}"]
+    return [] if want == got else [f"{where}: clean {want!r}, cut {got!r}"]
+
+
+def _judge_rich(clean: list[dict], rows: list[dict], session, before: int, where: str) -> None:
+    assert session.writer_error is None, f"{where}: {session.writer_error!r}"
+    steps = [r["step"] for r in rows]
+    assert steps == list(range(len(steps))), f"{where}: steps {steps}"
+    by_it = {r["scalars"]["it"]: r for r in clean}
+    its = [r["scalars"]["it"] for r in rows]
+    assert set(by_it) - {before} <= set(its) <= set(by_it), f"{where}: iterations {its}"
+    problems = []
+    for record in rows:
+        it = record["scalars"]["it"]
+        want = {k: v for k, v in by_it[it].items() if k not in _VOLATILE}
+        got = {k: v for k, v in record.items() if k not in _VOLATILE}
+        problems += [f"it={it}{d}" for d in _differences(want, got)]
+        if "step_time" in record and record.get("data_wait") is not None:
+            assert record["data_wait"] <= record["step_time"] + 1e-6, f"{where}: it={it} {record}"
+    assert not problems, f"{where}:\n  " + "\n  ".join(problems[:20])
+    if before not in its and before + 1 in its:
+        after = rows[its.index(before + 1)]
+        assert "step_time" not in after, f"{where}: the step after the one taken back has a step_time {after}"
+
+
+# (function, owner, every, steps before the cut one, manual, pinned)
+RICH_SWEEPS = [
+    ("_after_optimizer_step", None, 4, 11, False, False),
+    ("_commit", None, 4, 11, False, False),
+    ("_flush_ring", None, 4, 11, False, False),
+    ("_hold_newest", None, 4, 11, False, False),
+    ("_move_newest_update", None, 4, 11, False, False),
+    ("_release_held", None, 4, 12, False, False),
+    ("_put", None, 4, 11, False, False),
+    ("_enqueue", None, 4, 11, False, False),
+    ("offer", capture._WriterQueue, 4, 11, False, False),
+    ("step", None, 4, 11, True, False),
+    ("_commit", None, 4, 11, True, False),
+    ("_flush_ring_pinned", None, 4, 11, False, True),
+    ("_move_newest_update", None, 4, 11, False, True),
+    ("_release_held_pinned", None, 4, 12, False, True),
+    ("_enqueue_pending", None, 4, 11, False, True),
+]
+
+
+def _scaler_update_code() -> object:
+    """The code of the wrapper that is `scaler.update` while a session watches the scaler (`_install_scaler_watch`)."""
+    return next(const for const in capture._install_scaler_watch.__code__.co_consts
+                if inspect.iscode(const) and const.co_name == "update")
+
+
+# (function, owner, every, steps before the cut one, manual, pinned, variant); owner "scaler" names the wrapper.
+RICH_SWEEPS = [(*row, "full") for row in RICH_SWEEPS] + [
+    ("_after_optimizer_step", None, 4, 11, False, False, "moe"),
+    ("_commit", None, 4, 11, False, False, "moe"),
+    ("_after_optimizer_step", None, 4, 11, False, False, "routers"),
+    ("_commit", None, 4, 11, False, False, "routers"),
+    # A cut before the scaler's own update has run leaves the scaler mid-update (its next `unscale_` raises), so
+    # these two end the run at the cut: every step before it written, each with its own values, and closed.
+    ("update", "scaler", 4, 11, False, False, "scaler-closed"),
+    ("_scaler_before_update", None, 4, 11, False, False, "scaler-closed"),
+    ("_scaler_after_update", None, 4, 11, False, False, "scaler"),
+    ("_commit", None, 4, 11, False, False, "scaler"),
+]
+
+
+@pytest.mark.parametrize(("name", "owner", "every", "before", "manual", "pinned", "variant"), RICH_SWEEPS,
+                         ids=[f"{n}{'-manual' if m else ''}{'-pinned' if p else ''}-{v}"
+                              for n, _, _, _, m, p, v in RICH_SWEEPS])
+def test_a_cut_leaves_every_field_of_every_record_its_own_steps(tmp_path, monkeypatch, name, owner, every, before,
+                                                                 manual, pinned, variant):
+    """A cut at each line, training going on after it: every record equals the uncut run's record of the same
+    iteration in every field but the step number, the time stamps and the timings, the cut iteration's record is
+    the only one that may be missing, and the record after a step taken back has no step time."""
+    if pinned:
+        from test_pinned_flush import FakeCopies
+
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
+    more = 5
+    if variant.endswith("-closed"):
+        variant, more = variant[: -len("-closed")], 0
+    _, clean, _ = _rich_run(tmp_path, "clean", None, every=every, before=before, more=more, manual=manual,
+                            pinned=pinned, variant=variant)
+    assert clean[0].get("data") and clean[0].get("scalars")
+    if variant == "full":
+        assert clean[0].get("update_rms") and clean[0].get("clip_grad_norm") and clean[0].get("grad_norms")
+    if variant in ("moe", "routers"):
+        assert clean[0].get("moe")
+    if variant == "scaler":
+        assert "grad_scale" in clean[0] and clean[0].get("update_rms")
+    if owner == "scaler":
+        code = _scaler_update_code()
+        source = inspect.getsource(capture).splitlines()
+        lines = sorted({line for _, line in dis.findlinestarts(code)
+                        if line and line != code.co_firstlineno and source[line - 1].strip() != "try:"})
+    else:
+        code, lines = _code_lines(name, owner)
+    if name == "step":
+        # Its checks of the arguments come first and raise before anything of the step is read; the rule starts
+        # at the `try:` after them (`Session._take_back_step`).
+        source, first = inspect.getsourcelines(inspect.unwrap(capture.Session.step))
+        start = first + next(i for i, text in enumerate(source) if text.strip() == "try:")
+        lines = [line for line in lines if line > start]
+    fired = 0
+    for line in lines:
+        hit, rows, session = _rich_run(tmp_path, f"cut-{line}", (code, line), every=every, before=before, more=more,
+                                       manual=manual, pinned=pinned, variant=variant)
+        if not hit:
+            continue
+        fired += 1
+        _judge_rich(clean, rows, session, before, f"{name} cut before line {line}")
+        assert read_end_marker(tmp_path / f"cut-{line}.jsonl")["state"] == "closed"
+    assert fired >= 1, f"the cut reached no line of {name}"
+
+
+# ---- an Exception a handler raises, and a lost queue lock -----------------------------------------------------------
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGTERM"), reason="no SIGTERM here")
+def test_an_exception_a_signal_handler_raises_inside_a_hand_over_comes_out_unchanged(tmp_path, monkeypatch):
+    """A handler that raises an `Exception` subclass (an alarm's `TimeoutError`) while the ring-full flush is handing
+    the ring over (in the writer queue's put): the exception reaches the training loop, capture goes on, and every
+    step is written, step 7 too, which was committed before its flush was cut (the flush is set back and made
+    again at the next step). On fa5b425 the `except Exception` of `_flush` took it for
+    the flush's own failure: capture stopped (`flush_error`) and the job never saw its timeout."""
+
+    class Clock:
+        def __init__(self) -> None:
+            self.armed = False
+
+        def __getattr__(self, name: str):
+            import time
+
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            import time
+
+            if self.armed and sys._getframe(1).f_code.co_name == "offer":
+                self.armed = False
+                signal.raise_signal(signal.SIGTERM)
+            return time.monotonic()
+
+    clock = Clock()
+    monkeypatch.setattr(capture, "time", clock)
+
+    def stop(signum, frame):
+        raise TimeoutError("the job's own alarm")
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    path = tmp_path / "alarm.jsonl"
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    seen = []
+    try:
+        with tensorquill.init(model, run_id="alarm", every=4, sink=JsonlSink(path), heartbeat_seconds=None,
+                              capture="full") as session:
+            for it in range(12):
+                clock.armed = it == 7  # step 7 fills the ring: its flush puts a block
+                try:
+                    _step(model, opt, session, it)
+                except TimeoutError as error:
+                    seen.append((it, str(error)))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert seen == [(7, "the job's own alarm")]
+    assert session.writer_error is None and not session._stopped, repr(session.writer_error)
+    rows = [r for r in _records(path) if r.get("seq") is None]
+    assert [r["step"] for r in rows] == list(range(12))
+    assert [r["scalars"]["it"] for r in rows] == list(range(12))
+    assert read_end_marker(path)["state"] == "closed"
+
+
+def test_a_writer_queue_lock_left_taken_stops_capture_instead_of_hanging_training(tmp_path, monkeypatch):
+    """The queue's lock left taken for good (as a cut inside `queue.Queue.put`, at the return of
+    `Condition.__enter__`, left it on fa5b425, where the next put or `holds` then waited for ever): the next
+    hand-over waits at most `QUEUE_LOCK_SECONDS` for it, then capture stops with one warning and training goes on;
+    `close()` returns within its bound."""
+    import time
+
+    monkeypatch.setattr(capture, "QUEUE_LOCK_SECONDS", 0.2)
+    monkeypatch.setattr(capture, "STOPPED_CLOSE_SECONDS", 1.0)
+    path = tmp_path / "lock.jsonl"
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    session = tensorquill.init(model, run_id="lock", every=4, sink=JsonlSink(path), heartbeat_seconds=None,
+                               capture="full")
+    for it in range(3):
+        _step(model, opt, session, it)
+    session._queue.mutex.acquire()  # lost: nothing will release it
+    started = time.monotonic()
+    with pytest.warns(RuntimeWarning, match="lock stayed taken"):
+        for it in range(3, 8):
+            _step(model, opt, session, it)
+    assert time.monotonic() - started < 5
+    assert session._stopped and "lock stayed taken" in str(session.writer_error)
+    started = time.monotonic()
+    session.close()
+    assert time.monotonic() - started < 5
+    # The writer stays blocked on the lock and never ends, so no stop notice is written: the file reads as cut off.
+    assert read_end_marker(path)["state"] == "not_closed"
+
+
+def test_a_cut_while_the_queue_lock_is_lost_comes_out_and_writes_no_step_twice(tmp_path, monkeypatch):
+    """A cut inside the hand-over's put when the queue's lock is lost: whether the block is in cannot be known
+    (`holds` gives None after `QUEUE_LOCK_SECONDS`), so nothing is set back, capture stops, and the cut comes out
+    to the training loop instead of waiting on the lock."""
+    import time
+
+    monkeypatch.setattr(capture, "QUEUE_LOCK_SECONDS", 0.2)
+    monkeypatch.setattr(capture, "STOPPED_CLOSE_SECONDS", 1.0)
+    code, lines = _code_lines("offer", capture._WriterQueue)
+    line = lines[0]
+    path = tmp_path / "lost.jsonl"
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    session = tensorquill.init(model, run_id="lost", every=4, sink=JsonlSink(path), heartbeat_seconds=None,
+                               capture="full")
+    for it in range(3):
+        _step(model, opt, session, it)
+    fired = [False]
+    session._queue.mutex.acquire()
+    started = time.monotonic()
+    with pytest.raises(Cut), pytest.warns(RuntimeWarning, match="lock stayed taken"):
+        with _cut_at(code, line, fired):
+            _step(model, opt, session, 3)  # step 3 fills the ring: its flush puts a block
+    assert fired[0] and time.monotonic() - started < 5
+    assert session._stopped
+    session.close()
+    steps = [r["step"] for r in _records(path) if r.get("seq") is None]
+    assert len(steps) == len(set(steps))
+
+
+def test_a_wrong_lr_given_to_step_raises_and_takes_nothing_of_the_step_back(tmp_path):
+    """`step(lr=<not a number>)` is the caller's error, raised before the take-back's `try`: the step's values stay
+    pending, and the call made again with a right `lr` writes the same record as a run with no wrong call."""
+
+    def run(wrong: bool) -> list[dict]:
+        torch.manual_seed(0)
+        model = nn.Linear(4, 2)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01)
+        path = tmp_path / f"lr-{wrong}.jsonl"
+        with tensorquill.init(model, run_id="lr", every=50, sink=JsonlSink(path), heartbeat_seconds=None,
+                              capture="full", auto_step=False) as session:
+            for it in range(3):
+                session.log(it=it)
+                opt.zero_grad()
+                model(torch.randn(3, 4)).sum().backward()
+                opt.step()
+                if wrong and it == 1:
+                    with pytest.raises(ValueError):
+                        session.step(lr="not a number")
+                session.step(lr=0.01)
+        return [{k: v for k, v in r.items() if k not in _VOLATILE} for r in _records(path)]
+
+    assert run(True) == run(False)
