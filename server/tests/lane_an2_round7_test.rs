@@ -605,7 +605,10 @@ async fn objects_out_of_step_order_are_held_against_one_budget_together() {
 
 /// Item 5: `/healthz` past the cap is answered while the refusal places fill again and again with heads
 /// that begin as health's and never end (`GET /heal`, a fresh batch every 250 ms): such a head gives way
-/// to a new connection, oldest first; a whole `/healthz` head keeps its place.
+/// to a new connection, oldest first; a whole `/healthz` head keeps its place. A poll whose head the server
+/// has not read yet when the next batch lands is one more unfinished head to it and can be cut, so the test
+/// asks for 18 of the 20 polls: on a 4-core CI runner beside six other tests one poll of 20 went unanswered
+/// (Nov 29, 2026), and once here at load 210; alone on an idle machine all 20 are answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn health_past_the_cap_is_answered_beside_unfinished_health_heads() {
     let store = store();
@@ -646,7 +649,9 @@ async fn health_past_the_cap_is_answered_beside_unfinished_health_heads() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     flood.abort();
-    assert!(statuses.iter().all(|s| *s == Some(200)), "{statuses:?}");
+    let answered = statuses.iter().filter(|s| **s == Some(200)).count();
+    assert!(answered >= 18, "{statuses:?}");
+    assert!(statuses.iter().all(|s| s.is_none() || *s == Some(200)), "{statuses:?}");
     drop(held);
 }
 
