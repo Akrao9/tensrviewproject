@@ -2,7 +2,7 @@
 //! looks for the SDK's `--watch`. A first frame is judged as `detect --samples` judges it; a later
 //! frame of a plain append is read as the live server reads a flush, and the answer then is what
 //! `detect --samples` gives on the whole; anything else is refused and the command ends. The SDK's
-//! side, and every golden record set cut at its appends, are in `sdk/tests/test_lane_af_w_watch.py`.
+//! side, and every golden record set cut at its appends, are in `sdk/tests/test_watch_follow.py`.
 
 use std::sync::Arc;
 

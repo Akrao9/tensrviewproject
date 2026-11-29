@@ -368,7 +368,7 @@ async fn report_through(root: &Path, last_step: i64) -> serde_json::Value {
 /// The server's refusal of a batch metadata version it does not read is the text both sides pin in
 /// `sdk/tests/fixtures/wave_al/refusal.json` (`this_server`), the plural form a later sender's
 /// `_older_server_reads` must recognise beside a protocol 4 server's singular (the owner's seam note,
-/// Nov 24, 2026). The Python side reads the same file (`test_wave_al_step1_seams.py`).
+/// Nov 24, 2026). The Python side reads the same file (`test_protocol5_seams.py`).
 #[tokio::test]
 async fn the_refusal_of_an_unread_metadata_version_is_the_shared_fixtures_text() {
     let fixture: serde_json::Value = serde_json::from_str(

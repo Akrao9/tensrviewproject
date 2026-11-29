@@ -3,7 +3,7 @@
 //! missing or refused.
 //!
 //! Lane Y2's tests (Nov 20, 2026): `update_spike` compares only the parameters both of the rows
-//! it compares name (L13). The same records as `sdk/tests/test_lane_y2_detectors.py`, which also
+//! it compares name (L13). The same records as `sdk/tests/test_update_spike_shared_parameters.py`, which also
 //! holds this engine to Python's on them.
 
 use std::sync::Arc;

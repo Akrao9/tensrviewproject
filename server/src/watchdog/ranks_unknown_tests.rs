@@ -286,7 +286,7 @@ fn over_the_limit(status: &mut Value, world_size: i64, rank: i64) {
 mod shared_cases {
     //! Lane AS-1 of wave AS: the run state's `ranks_unknown` reason held to the cases it shares with
     //! the SDK (`sdk/tests/fixtures/ranks_unknown/cases.json`, read too by
-    //! `sdk/tests/test_lane_as1_ranks_unknown.py`). [`run_state`] lists the lowest [`LISTED_RANKS`]
+    //! `sdk/tests/test_run_state_ranks_unknown.py`). [`run_state`] lists the lowest [`LISTED_RANKS`]
     //! unknown ranks, counts the others in `ranks_omitted`, written only when some are left out, and its
     //! `detail` starts with the whole count. This is the shape lane AR-4 gave the server; the cases hold
     //! Python's `run_state` to it. Tests only: the server's behaviour is unchanged.

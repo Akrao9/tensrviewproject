@@ -1,6 +1,6 @@
 //! Lane D of wave AF (Nov 21, 2026): the offline `detect` and `detect --run` against section 1 of
 //! `WAVE_AF_CONTRACT.md` (a record's identity fields), and section 5 (the offline report against
-//! the live one). The binary's own exit status and line are in `sdk/tests/test_lane_af_d_detect.py`.
+//! the live one). The binary's own exit status and line are in `sdk/tests/test_detect_refuses_identity_fields.py`.
 
 use std::sync::Arc;
 

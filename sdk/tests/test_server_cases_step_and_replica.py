@@ -8,7 +8,7 @@ real server, with records sent as the SDK sends them (`flight.send_file`, `recor
   file per rank, and the run's `watchdog.json` holds the case's attribution under `replica`, and
   keeps it over a restart of the server.
 
-The Rust tests (`server/src/detect/lane_ab2_tests.rs`) run every case on stored batches; this file
+The Rust tests (`server/src/detect/step_and_evidence_tests.rs` and `replica_tests.rs`) run every case on stored batches; this file
 checks that the SDK's own encoding reaches the same rules.
 """
 

@@ -13,7 +13,7 @@
 //!   it, the exact sum.
 //!
 //! The same cases run through the binary against Python's detectors in
-//! `sdk/tests/test_wave_ao_detect.py`.
+//! `sdk/tests/test_engines_int64_router_and_probe.py`.
 
 use std::sync::Arc;
 

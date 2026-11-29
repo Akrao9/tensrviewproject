@@ -6,7 +6,7 @@ Before it, a rank that was `critical` with a suspected hang and was then killed 
 `active` with no incident (proof 1 of `wave-af-proof-cpu.md`, phase C).
 
 Three parts: the shared cases (`fixtures/wave_ah/cases.json`, which the server's
-`watchdog/wave_ah_tests.rs` reads too), the trigger on made statuses, and the real server driven
+`watchdog/reconnecting_tests.rs` reads too), the trigger on made statuses, and the real server driven
 with raw Flight calls through a critical stall, a drop, the grace period's end, a stream opened
 again with no progress, and a new step, with the real evidence fed to a real `Trigger`.
 """

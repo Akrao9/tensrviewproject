@@ -3,7 +3,7 @@
 `compare_replicas` gives `attribution` (`REPLICA_OBSERVATION_CONTRACT.md`, section 4a),
 checked against all 27 cases of `fixtures/replica/attribution_cases.json` (coverage, attribution
 and the number of incidents apart). What `earlier_cases` says of the 39 earlier cases is held by
-`test_lane_z2_reader.py`'s `test_each_case_gives_the_object_the_fixtures_spell`, which compares
+`test_replica_reader.py`'s `test_each_case_gives_the_object_the_fixtures_spell`, which compares
 the whole object with that attribution added. The rest of lane AB1's tests, the rules of
 `STEP_AND_EVIDENCE_CONTRACT.md`, are in `test_step_and_evidence_rules.py`.
 """

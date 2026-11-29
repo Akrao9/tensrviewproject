@@ -21,12 +21,12 @@ What runs here, on the base and on every lane's tree:
   has not landed). The lane named in its reason turns it into an ordinary test by removing the mark
   when its change makes it pass; a target that passes before that fails the run (strict).
 - Section 4 (step 2, merged at 0826958): the readers take a file with scalar-only records, which are
-  never a training step, on both Rust paths (the Python path is test_lane_al4b_scalar_readers.py's), and a live server fed by `send_file`
+  never a training step, on both Rust paths (the Python path is test_scalar_record_readers.py's), and a live server fed by `send_file`
   (the cases that name it but no lane's server test reads: `scalar_record_keys`,
   `scalar_not_a_training_step`).
 - Section 4.8, on `tensorquill.init` and `Session.log` themselves (a value logged late inside a compiled
   function before the flush for a newly trainable parameter, and its eager twin): held by
-  `test_lane_al5b_late_drain.py`, which runs the same scenario and asserts more.
+  `test_scalar_log_late.py`, which runs the same scenario and asserts more.
 
 Since step 2 landed every target of the wave's two steps passes on the joined tree (0826958) and is an
 ordinary test. The owner's two turns of lane AL-5's decisions (Nov 24; contract rows S9 and S10) and
@@ -253,8 +253,8 @@ def _engine(path: str, records: list[dict], kinds: list[str]) -> dict:
 
 
 # Engine paths another test runs on the same records with the same comparison, and so not run here:
-# `rust_raw` on every case, by test_lane_al3_typed_detect.py (`detect` on `records_stream`, one case
-# more); `python` on the three cases of section 1.5's layers, by test_lane_al4b_layers.py.
+# `rust_raw` on every case, by test_detect_typed_rows.py (`detect` on `records_stream`, one case
+# more); `python` on the three cases of section 1.5's layers, by test_layers_and_moe_fields.py.
 HELD_ELSEWHERE = {"rust_raw"}
 PYTHON_HELD_ELSEWHERE = {"layers_entry_not_object", "layers_value_not_object", "layers_only_entries_not_object"}
 

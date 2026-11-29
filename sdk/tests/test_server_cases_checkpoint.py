@@ -8,7 +8,7 @@ file, both attempts in it, sent to a server; the rank's `incidents.json` is held
 rank's `checkpoint_tensors` exactly (null: no such key). The block is read from the server's own
 report, not from `build_evidence`: `evidence.py` is lane AC1's and does not carry it yet.
 
-The Rust tests (`server/src/detect/lane_ac2_tests.rs`) run the same cases on stored batches; this
+The Rust tests (`server/src/detect/checkpoint_tests.rs`) run the same cases on stored batches; this
 file checks that the SDK's own encoding reaches the same rules.
 """
 

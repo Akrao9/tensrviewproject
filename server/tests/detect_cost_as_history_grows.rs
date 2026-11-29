@@ -15,7 +15,7 @@
 //! size in `DC_STEPS` it judges `DC_FLUSHES` more parts (default 8) and prints one JSON line: the
 //! median time of those flushes, split into the append and the report, and the heap the detectors
 //! hold (a counting allocator, this test binary's own). It asserts nothing about the numbers. The
-//! count-of-work tests that do assert are in `server/src/detect/lane_dc_tests.rs`.
+//! count-of-work tests that do assert are in `server/src/detect/trend_cost_tests.rs`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};

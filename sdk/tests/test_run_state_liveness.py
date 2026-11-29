@@ -8,7 +8,7 @@ and `liveness_reason` in the rank's entry of `watchdog.json`, and its own `run_s
 unavailable, the run degraded). Python's `run_state` and `other_kind_checks` knew nothing of it, so
 for the same status the two engines gave different run states and the two kinds read `checked`.
 
-The cases are shared with `server/tests/lane_ls_liveness_run_state_test.rs`
+The cases are shared with `server/tests/ingest/liveness_reason.rs`
 (`sdk/tests/fixtures/ranks_unknown/cases.json`, its `liveness_not_checked` object). The rest holds
 the evidence (both detector engines), the all-ranks view, the CLI's run state line, the run listing,
 the MCP tools and the watcher to the same reason, and one store the real server wrote from a records

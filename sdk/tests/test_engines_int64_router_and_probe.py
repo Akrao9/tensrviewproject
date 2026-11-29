@@ -11,7 +11,8 @@
 Each record is judged by both engines through `build_evidence` (`detectors="python"` and `"rust"`)
 and the parts the findings touch are compared. The binary is `TENSORQUILL_SERVER_BIN` (or one beside
 the interpreter), built from this tree; without it, or without pyarrow, every test here is skipped.
-The Rust side's own tests are in `server/src/detect/wave_ao_tests.rs`.
+The Rust side's own tests are in `server/src/detect/probe_tests.rs` and
+`server/src/detect/wide_count_tests.rs`.
 """
 
 from __future__ import annotations

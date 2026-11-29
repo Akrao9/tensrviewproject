@@ -1,6 +1,6 @@
 //! Lane FR-4 (`WAVE_AN_CONTRACT.md` section 4, the read API's `held`): what a rank holds and has not
 //! stored is read without the rank buffer lock, and a panic's reset of the buffer (lane AR-4) leaves it
-//! saying nothing is held. The rest of the lane's tests are in `server/tests/lane_fr4_end_and_beat_test.rs`.
+//! saying nothing is held. The rest of the lane's tests are in `server/tests/end_and_beat/`.
 
 use std::io::Cursor;
 use std::sync::Arc;

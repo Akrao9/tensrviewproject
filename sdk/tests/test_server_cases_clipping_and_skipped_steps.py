@@ -4,7 +4,7 @@ built binary.
 Every case of those sections in `fixtures/wave_ae/cases.json` is run through
 `tensorquill-server detect` (`server_report`) and through `build_evidence(..., detectors="rust")`,
 and must give its `expected`. A report does not carry `loss_scale_trouble`'s counters when nothing
-was raised; those are held in `server/src/detect/lane_ae7_tests.rs` (`counters_at_end`), and here
+was raised; those are held in `server/src/detect/clip_and_skip_tests.rs` (`counters_at_end`), and here
 only `recorded_steps` (the kind's `records` in `kind_checks`) and, on an incident, the counts it
 carries.
 

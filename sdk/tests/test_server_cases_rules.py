@@ -11,11 +11,11 @@ Numbers agree to one part in 1e12, everything else exactly.
 What a case states that is a reader's is left out by name: the `moe_source` `words`, and the
 all-ranks union of `parameters_not_judged`; for that case each rank's own list is checked. The eight
 cases of the score's arithmetic have no records and are held in the Rust tests
-(`server/src/detect/lane_ad8_score_tests.rs`). The three `capture_stopped_*` cases are the live
+(the `score` module of `server/src/detect/detector_rules_tests.rs`). The three `capture_stopped_*` cases are the live
 status: each case's heartbeat is sent to a running server, and the rank's `capture_stopped` in
 `watchdog.json` is held to the case, before and after a restart.
 
-The Rust tests (`server/src/detect/lane_ad8_tests.rs`, `server/src/watchdog/lane_ad8_tests.rs`) run
+The Rust tests (`server/src/detect/detector_rules_tests.rs`, `server/src/watchdog/capture_stopped_tests.rs`) run
 the same cases on stored batches; this file checks that the SDK's own encoding reaches the same rules.
 """
 

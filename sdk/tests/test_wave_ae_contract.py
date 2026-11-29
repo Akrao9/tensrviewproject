@@ -2,7 +2,7 @@
 optimizers through one scaler, and an input that holds several run IDs.
 
 A `pin` is run against the Python code of the tree through `answer` and `matches` below, by
-test_lane_ae6_detectors.py (sections 1, 2 and 4) and test_readers_several_run_ids.py (section 5), so
+test_clip_groups_resumes_and_partial_skips.py (sections 1, 2 and 4) and test_readers_several_run_ids.py (section 5), so
 behaviour the page keeps cannot move unnoticed. A `new` case is not built on the base: this file checks only that it is named on the
 page and well formed, and that its `today` (a record of the base, never recomputed) is not its
 target. The lane that builds a rule turns each new case into a test of its own engine.

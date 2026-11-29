@@ -1,7 +1,7 @@
 """The cases of `WAVE_AF_CONTRACT.md`: a record whose identity field is not valid (section 1), and
 the provenance keys `first_divergence` lists as series (section 2).
 
-A `pin` is run against the tree by test_lane_af_c_identity.py (`test_each_case_with_build_evidence`,
+A `pin` is run against the tree by test_record_identity_readers.py (`test_each_case_with_build_evidence`,
 every section 1 case with both engines), so behaviour the page keeps cannot move unnoticed. A `new`
 case is not built on the base: this file checks only that it is well formed, that its field is
 named on the page, and that its `today` (a record of the base, never recomputed) is not already

@@ -4,7 +4,7 @@ same records: of each router the first entry that is an object, holding only `fo
 
 Python's reading is taken twice: `moe_source` over the records as `build_evidence` hands them to it
 (attempts resolved, then in step order), and `build_evidence(detectors="python")` itself.
-`server/src/detect/lane_aj3_tests.rs` holds the same cases in Rust alone."""
+`server/src/detect/moe_tests.rs` holds the same cases in Rust alone."""
 
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ def test_the_followed_report_matches_python(name: str) -> None:
 # compare the whole totals (the existing fallback). The expected results are written out: the
 # same records with the bad entry deleted are no control here, since deleting it also deletes
 # the evidence that the map was incomplete. Raw Rust on the typed column with the refused entry
-# in `extra_json` (WAVE_AJ_CONTRACT.md, section 1) is in lane_aj3_tests.rs; through
+# in `extra_json` (WAVE_AJ_CONTRACT.md, section 1) is in per_parameter_tests.rs; through
 # `server_report` the case runs as the sender on this commit writes it, and once lane AJ-1's
 # sender is in, as the contract writes it.
 

@@ -12,7 +12,7 @@ restart and a resumed attempt is held to `detect` and to the page's reference fu
 1e12, everything else exactly.
 
 It is the server's document that is read, not `build_evidence`: the Python reader of the report is
-lane AD7's. The Rust tests (`server/src/detect/lane_ad10_tests.rs`) run the same cases on stored
+lane AD7's. The Rust tests (`server/src/detect/measurement_tests.rs`) run the same cases on stored
 batches, and pin what no case states.
 """
 

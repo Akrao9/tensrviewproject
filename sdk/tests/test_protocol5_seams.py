@@ -9,7 +9,7 @@ owner's answers to the lanes' decisions (Nov 24, 2026).
 3. One wording of the server's refusal of a batch metadata version, read by both sides from
    `fixtures/wave_al/refusal.json`: the sender recognises a protocol 4 server's and this server's.
 4. The known differences on a name Arrow cannot encode, the Python side (the Rust side is in
-   `server/src/detect/lane_al3_tests.rs`).
+   `server/src/detect/typed_columns_tests.rs`).
 5. Lane AL-1's row-version rule, its limit closed by step 2 (row S1): a scalar-only record of version 2 is
    stored apart and read back; a version 2 record without the mark is stored and its part refused.
 6. The README's passages on the versions, an older server, a downgrade and the probe's columns.
@@ -123,7 +123,7 @@ REFUSAL = json.loads((Path(__file__).parent / "fixtures" / "wave_al" / "refusal.
 @pytest.mark.parametrize("server", ["protocol_4_server", "this_server"])
 def test_the_sender_recognises_both_wordings_of_the_refusal_and_reads_the_versions(server):
     """A protocol 4 server's singular "reads version 1" and this server's plural "reads versions 1 and
-    2" (pinned on the server's side by lane_al2_protocol5_test.rs) are both an older server to a sender
+    2" (pinned on the server's side by server/tests/decode/protocol5_layout.rs) are both an older server to a sender
     of the refused version, and the versions it reads are read out of each."""
     case = REFUSAL[server]
     assert flight._older_server_reads(case["text"], case["sent"]) == case["reads"]
@@ -147,7 +147,7 @@ def test_the_sender_of_this_package_says_an_older_server_reads_its_versions():
 # --- 4. Known differences on a name Arrow cannot encode, pinned on each side (not fixed) --------------
 # The owner, Nov 24, 2026, on lane AL-3's decisions 3 and 4. The Rust sides are
 # `a_protocol_4_row_with_a_name_arrow_cannot_encode_reads_no_layer_in_rust` and
-# `a_name_arrow_cannot_encode_is_not_read_by_non_finite` (`server/src/detect/lane_al3_tests.rs`).
+# `a_name_arrow_cannot_encode_is_not_read_by_non_finite` (`server/src/detect/typed_columns_tests.rs`).
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "wave_al" / "cases.json").read_text(encoding="utf-8"))
 SURROGATE_CASE = next(case for case in CASES["cases"] if case["name"] == "layers_name_arrow_cannot_encode")
@@ -329,7 +329,7 @@ def test_this_sdk_does_not_send_a_version_2_record_without_the_mark_and_the_stor
     says False and the offset file counts it (`left_out`, decision c), also when the file is sent
     again; nothing of it reaches the server, so its four training steps are stored and read back.
     What a server does with such a row sent by hand (dropped and counted under `seq`, lane AO-3) is
-    pinned by `test_wave_ao_ingest.py` and `server/tests/wave_ao_ingest_test.rs`."""
+    pinned by `test_ingest_attempt_order.py` and `server/tests/ingest/attempt_order.rs`."""
     from tensorquill import evidence
 
     run_id = "v2u"

@@ -372,7 +372,7 @@ def test_the_store_view_of_a_real_server_carries_the_head_trends(tmp_path):
 # Fail before: on the base the block had no `dropped_rows` and the watcher did not write again for
 # a change in them (3 tests fail); the control, a run that dropped nothing or whose value is not a
 # count (7 cases), passes there too. The statuses are written by hand in the shape the server writes
-# (`rows_dropped_for_a_null_key_are_counted_in_their_own_runs_status` in `server/tests/ingest_test.rs`):
+# (`rows_dropped_for_a_null_key_are_counted_in_their_own_runs_status` in `server/tests/ingest/server/streams.rs`):
 # the Python sender cannot send a null key, and a hand-built Flight put was not got to work here.
 
 WATCHDOG_KEYS = ("summary", "written_at_ms", "world_size", "pauses", "recommended_silent_seconds",

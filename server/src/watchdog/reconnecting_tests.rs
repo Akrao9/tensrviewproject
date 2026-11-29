@@ -1,7 +1,7 @@
 //! Wave AH, P1-1: a rank that was already stopped when its stream dropped keeps its severity and
 //! its incident while it reads `reconnecting` and after it reads `lost`; a healthy rank that
 //! disconnects gets the ordinary grace. The shared cases are
-//! `sdk/tests/fixtures/wave_ah/cases.json`, read by Python's `test_wave_ah_reconnecting.py` too.
+//! `sdk/tests/fixtures/wave_ah/cases.json`, read by Python's `test_watchdog_reconnecting.py` too.
 //!
 //! The clock: a silence floor of 60 s and critical at 180 s. Rank 1 stores step 9 at 1 s and
 //! nothing after, so it is `silent` at warning from 61 s and critical from 181 s. Rank 0 stores a

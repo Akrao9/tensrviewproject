@@ -12,7 +12,7 @@
 //!
 //! The batches here are what a protocol 4 sender sends: protocol 4's row layout (the JSON columns, no
 //! `seq`, no `record_version`), batch metadata 1. The stderr line is shown by the Python test through
-//! a real server (`sdk/tests/test_lane_al2b_v2_under_v1.py`); here the count is read from the
+//! a real server (`sdk/tests/test_server_scalar_rows.py`); here the count is read from the
 //! server's own counter and the rank's entry.
 
 use crate::lane_aa3_support;

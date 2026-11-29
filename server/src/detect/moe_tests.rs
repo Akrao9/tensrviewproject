@@ -5,7 +5,7 @@
 //! says what Python's `evidence.moe_source` says for the same records: of each router, the first
 //! entry that is an object, holding only its `form` and `point` (an empty object kept as it is);
 //! an entry that is not an object is passed over, so a later record can still name the router.
-//! `sdk/tests/test_lane_aj3_report.py` holds the same records through both engines.
+//! `sdk/tests/test_raw_report_against_python.py` holds the same records through both engines.
 
 use std::sync::Arc;
 

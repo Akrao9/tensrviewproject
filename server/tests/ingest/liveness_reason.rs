@@ -1,6 +1,6 @@
 //! The liveness seam of wave AS: the server's `liveness_not_checked` reason held to the cases it shares
 //! with the SDK (`sdk/tests/fixtures/ranks_unknown/cases.json`, its `liveness_not_checked` object, read
-//! too by `sdk/tests/test_lane_ls_liveness_run_state.py`). A rank of a records folder whose liveness cannot
+//! too by `sdk/tests/test_run_state_liveness.py`). A rank of a records folder whose liveness cannot
 //! be judged has `liveness: "not_checked"` and `liveness_reason` in its entry, and [`run_state`] then
 //! has a `degraded` reason naming `rank_silent` and `job_stalled` (WAVE_AS_CONTRACT.md section 5.4,
 //! Q10 (a)). The cases hold Python's `run_state` to the shape lane FR-4 gave the server. Tests only: the

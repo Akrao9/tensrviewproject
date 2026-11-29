@@ -6,7 +6,7 @@ in `ranks_omitted`, a key written only when some are left out, and gives the who
 `detail`. Python's `run_state` in `evidence.py` listed every rank, so the two engines named the
 same ranks in different shapes. The owner's answer of Nov 27, 2026 makes Python match.
 
-The cases are shared with `server/src/watchdog/lane_as1_tests.rs`
+The cases are shared with `server/src/watchdog/ranks_unknown_tests.rs`
 (`sdk/tests/fixtures/ranks_unknown/cases.json`): under the cap, exactly at it, and over it, with a
 gap below the cap and with ranks the status counts and does not list. Every connected rank of a case
 is judged, so in both engines the unknown ranks are those the status expects and nobody judged.

@@ -7,7 +7,7 @@
   A, B, C, and the same empty series. On `453f1e2` one batch gave B, A, C and the point came back.
 - BUG-08: an attempt the rank's `attempts.json` does not list goes just before the newest, by
   number among such, whatever placed the newest. The same table is asserted against the server's
-  reader in `server/tests/wave_ao_ingest_test.rs`; here it pins Python's side to it.
+  reader in `server/tests/ingest/attempt_order.rs`; here it pins Python's side to it.
 - BUG-02, the server side: a row whose `record_version` is 2 and whose `seq` is null is dropped and
   counted under `seq`, so the store stays readable by every Python reader. The batch is built here
   with pyarrow, not by the sender, so this test stands on the server alone.
@@ -114,7 +114,7 @@ def test_bug07_the_stored_attempt_order_and_series_do_not_depend_on_the_batch_si
 # --- BUG-08 ---------------------------------------------------------------------------------------
 
 # (case, the file's entries, the attempts stored but not listed, the order read). The same table as
-# `bug08_table` in `server/tests/wave_ao_ingest_test.rs`.
+# `bug08_table` in `server/tests/ingest/attempt_order.rs`.
 BUG08_TABLE = [
     ("claimed_newest_unlisted_above", [(200, "claim")], [300], [300, 200]),
     ("claimed_newest_unlisted_below", [(200, "claim")], [100], [100, 200]),

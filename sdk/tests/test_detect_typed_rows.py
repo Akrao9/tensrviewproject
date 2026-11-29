@@ -122,7 +122,7 @@ def test_a_part_with_token_entropy_is_read_as_one_without():
 @pytest.mark.parametrize("case", ROWS, ids=[c["name"] for c in ROWS])
 def test_the_json_rows_report_the_same_where_the_case_expects_no_difference(case):
     if not _flight_is_protocol_4():
-        pytest.skip("flight writes protocol 5's layout: the JSON rows are judged by lane_al3_tests.rs")
+        pytest.skip("flight writes protocol 5's layout: the JSON rows are judged by typed_columns_tests.rs")
     want = case["expect"]["rust_raw"]
     typed = _detect(_typed_stream(case["records"]))
     json_rows = server_detect.server_report(copy.deepcopy(case["records"]), binary=BINARY)
@@ -144,7 +144,7 @@ def test_the_per_step_moe_samples_are_the_same_on_both_layouts(case):
     """`detect --samples` lists each router's diversity as it was judged: read from the typed struct
     by name, and from the counts where the field was refused, as on the JSON row."""
     if not _flight_is_protocol_4():
-        pytest.skip("flight writes protocol 5's layout: the JSON rows are judged by lane_al3_tests.rs")
+        pytest.skip("flight writes protocol 5's layout: the JSON rows are judged by typed_columns_tests.rs")
     typed = _detect(_typed_stream(case["records"]), "--samples")
     json_rows = server_detect.server_report(copy.deepcopy(case["records"]), binary=BINARY, samples=True)
     assert typed["samples"] and typed["samples"] == json_rows["samples"]

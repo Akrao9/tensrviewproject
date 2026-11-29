@@ -16,7 +16,7 @@ The page states how `tensorquill-server` reads a folder of the SDK's rank files 
   `--records` and what it stores, the restart through it and the folder never written into (lanes FR-1 and
   FR-2); the stop notice, the beat file and the `atexit` close (lane FR-3). The lane turns each into an
   ordinary test by removing its mark when its change makes it pass. The end batch on the stream is held by
-  lane FR-3's own test (test_lane_fr3_end_and_beat.py, `test_a_closed_session_s_stream_ends_with_its_end`),
+  lane FR-3's own test (test_session_end_and_beat.py, `test_a_closed_session_s_stream_ends_with_its_end`),
   which runs the same session and asserts more.
 
 The targets that need the server binary skip without it; those that need pyarrow skip without it. CI's server

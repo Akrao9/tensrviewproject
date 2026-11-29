@@ -1,6 +1,7 @@
 //! What lane AA3's tests share (wave AA, Nov 20, 2026): a server in this process, a `DoPut` stream
 //! as the Python sender holds one, and the real binary. Not a test target of its own: each
-//! `lane_aa3_*.rs` takes it with `mod lane_aa3_support;`.
+//! program that uses it (`decode`, `ingest`, `read_api`) takes it in its `main.rs` with
+//! `#[path = "../lane_aa3_support/mod.rs"] mod lane_aa3_support;`.
 
 #![allow(dead_code)] // each test file uses part of it
 

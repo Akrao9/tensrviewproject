@@ -6,7 +6,7 @@
 //! `step_skipped_part` travel) and judged by [`judge`]. The case's `expected` is read from the
 //! rank's [`report`], and the counters a report does not carry (`loss_scale_trouble`'s
 //! `skipped_steps`, `partial_steps` and streak at the end, when nothing was raised) from the rule
-//! itself. The same cases run through the built binary in `sdk/tests/test_lane_ae7_server.py`.
+//! itself. The same cases run through the built binary in `sdk/tests/test_server_cases_clipping_and_skipped_steps.py`.
 
 use std::sync::Arc;
 
@@ -433,7 +433,7 @@ fn the_kinds_judged_by_parameter_read_a_partial_step_as_a_skipped_one() {
 
 /// The live server reads a rank's parts as they arrive ([`RankDetectors::append`]): a pair that
 /// is not compared, or a partial step, on a part boundary gives what one reading of every row
-/// gives. A resume is rebuilt from the store; `test_lane_ae7_server.py` sends that to a server.
+/// gives. A resume is rebuilt from the store; `test_server_cases_clipping_and_skipped_steps.py` sends that to a server.
 #[test]
 fn rows_read_part_by_part_give_what_one_reading_gives() {
     for (name, at) in [

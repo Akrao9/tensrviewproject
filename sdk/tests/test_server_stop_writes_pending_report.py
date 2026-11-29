@@ -7,7 +7,7 @@ the rank's report fails and waits for its backoff; a three-step capture sent by 
 rank's `incidents.json` covers step 2 and the run is judged. On `8c77d06` there was no
 `incidents.json`, `summary` `finished` and the run state `unknown` (`ranks_unknown: [0]`).
 
-`server/tests/wave_ap_ingest_test.rs` holds the same case on `Ingest::stop` in-process, with the
+`server/tests/ingest/finished_run_state.rs` holds the same case on `Ingest::stop` in-process, with the
 store still failing at the stop, a pending rebuild and the eviction hold; this file adds the signal
 path of the real binary and the SDK's sender.
 

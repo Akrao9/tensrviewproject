@@ -8,7 +8,7 @@
 //! lays it out), and compares the reports. A record no capture writes (an entry that is not an
 //! object, a name Arrow cannot encode) is compared with its clean record instead: the typed row
 //! reads the rest of the map. The same cases run through the binary from Python in
-//! `sdk/tests/test_lane_al3_typed_detect.py`.
+//! `sdk/tests/test_detect_typed_rows.py`.
 //!
 //! Lane AL-3′'s tests (wave AL, step 2; the owner, Nov 24, row S4) follow: protocol 4's
 //! `layers_json` is read entry by entry, so an entry that is not an object is absent there too and
@@ -704,7 +704,7 @@ fn a_name_arrow_cannot_encode_is_not_read_by_non_finite() {
 /// AL-3's decision 3): a `layers_json` text holding a name Arrow cannot encode (a lone surrogate's
 /// escape, which serde_json refuses) reads as no layer at all in Rust, so the activation kinds are
 /// `not_configured` and step 35's spike is not seen. Python reads every layer of such a row, the
-/// spike included (`test_wave_al_step1_seams.py`). Protocol 5's layout keeps the other entries in
+/// spike included (`test_protocol5_seams.py`). Protocol 5's layout keeps the other entries in
 /// the column, so both engines read them there (`a_name_only_in_extra_json_leaves_the_column_s_entries_read` above, case
 /// `layers_name_arrow_cannot_encode`).
 #[test]

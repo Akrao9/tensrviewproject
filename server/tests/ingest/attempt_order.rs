@@ -411,7 +411,7 @@ async fn put_part(storage: &Storage, run: &str, attempt: i64, grad_norm: f64) {
 /// The table both engines must agree on (`evidence._attempt_place`: an attempt the file does not
 /// list goes just before the newest, by number among such, whatever placed the newest; with no
 /// entry at all, by number). The same table is asserted against Python in
-/// `sdk/tests/test_wave_ao_ingest.py`.
+/// `sdk/tests/test_ingest_attempt_order.py`.
 /// One row of the table: the case, the file's entries (attempt, by), the attempts stored but not
 /// listed, and the order read.
 type Bug08Case = (&'static str, Vec<(i64, &'static str)>, Vec<i64>, Vec<i64>);

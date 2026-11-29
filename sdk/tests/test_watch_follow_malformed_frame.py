@@ -9,7 +9,7 @@ frame must read as not checked, with the reason.
 
 The frame: a later look's records, as `server_detect.records_stream` makes them, with the record
 batch's `bodyLength` set to half and the body cut to that (lane AR-4's AQ5-R1 case, as
-`server/tests/lane_ar7_detect_guard_test.rs` builds it). The real sender cannot make one, so the
+`server/tests/decode/offline_undecodable.rs` builds it). The real sender cannot make one, so the
 watcher's `records_stream` is replaced for the frames that hold a record of step 40 or later.
 
 The owner's expectation is held by `test_the_watch_library_reads_a_malformed_later_frame_as_not_checked`

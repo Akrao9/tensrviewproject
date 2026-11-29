@@ -1,7 +1,8 @@
 """Lane V7 (Nov 19, 2026): the server's detectors and their offline modes against Python, one
 test per row of `OPEN_BUGS.md` the lane fixed (RS10, RS11, RS12, RS16, L7, C16's Rust reader).
 
-The Rust half of each is also tested in `server/src/detect/lane_v7_tests.rs`; here the binary
+The Rust half of each is also tested in `server/src/detect/` (`batch_hash_tests.rs`, `identity_tests.rs`,
+`checkpoint_tests.rs` and `scalar_context_tests.rs`); here the binary
 is run as the SDK runs it. Needs `pyarrow` and the server binary (`TENSORQUILL_SERVER_BIN`, or
 a build in `server/target`); skipped without them.
 """

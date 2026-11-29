@@ -9,7 +9,7 @@ For each records file:
    4 MiB a batch (flight.BATCH_STEPS, BATCH_BYTES), flight.parse_lines, then flight.rows_to_send against
    flight.flight_schema(). Its batches go to an Arrow IPC file in DIR, its counts beside it.
 2. The converter, in the same batches: the ignored test f3_convert_a_records_file of
-   server/tests/lane_fr1_convert_test.rs, in a release build, which writes its batches to a second IPC
+   server/tests/folder/convert.rs, in a release build, which writes its batches to a second IPC
    file and compares them with the sender's itself (the schema field by field, then each row).
 3. Here, independently of the Rust comparison, with Python's json: every row of the two files, each
    value with its type (json.dumps of make_cases.encode_row, so 1 is not 1.0 and -0.0 is not 0.0), the
@@ -109,7 +109,7 @@ def rust(path: Path, run_id: str, out: Path, sender_ipc: Path) -> dict:
     env = dict(os.environ, FR1_RECORDS=str(path), FR1_RUN_ID=run_id, FR1_RUST_IPC=str(out),
                FR1_SENDER_IPC=str(sender_ipc))
     command = ["cargo", "test", "--release", "--manifest-path", str(ROOT / "server" / "Cargo.toml"), "--test",
-               "lane_fr1_convert_test", "f3_convert_a_records_file", "--", "--ignored", "--exact", "--nocapture"]
+               "folder", "convert::f3_convert_a_records_file", "--", "--ignored", "--exact", "--nocapture"]
     done = subprocess.run(command, env=env, capture_output=True, text=True)
     shown = [line for line in done.stdout.splitlines() if line.startswith("F3 rust")]
     if done.returncode != 0:

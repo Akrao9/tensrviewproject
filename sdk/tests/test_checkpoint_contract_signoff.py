@@ -1,7 +1,7 @@
 """Wave AK, the author's sign-off of Nov 24, 2026 ("Yes, sign all"): the checkpoint contract's folder
 section is signed, and the four signed statements it names are amended in place (bug list, section 20).
 
-Pages only: no behaviour is tested here; `test_lane_ak2_safetensors.py` tests what the section says.
+Pages only: no behaviour is tested here; `test_checkpoint_safetensors.py` tests what the section says.
 """
 
 from __future__ import annotations

@@ -1,5 +1,5 @@
 """Writes `cases.json`: the shared cases of wave AH's stopped-rank rule (P1-1), read by
-`sdk/tests/test_wave_ah_reconnecting.py` and by `server/src/watchdog/wave_ah_tests.rs`.
+`sdk/tests/test_watchdog_reconnecting.py` and by `server/src/watchdog/reconnecting_tests.rs`.
 
 The rule, the same in both engines: a rank of a status is stopped when its `state` is `silent`,
 `lost` or `unresponsive`, or when its `state` is `reconnecting` and its `severity` is `warning` or

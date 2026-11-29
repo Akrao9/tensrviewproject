@@ -3,7 +3,7 @@
 //! it (`extra_json.rs`): the row keeps its other keys, and the value is unreadable wherever a number
 //! is wanted. Before, one such integer made serde_json refuse the whole text, and the row lost the
 //! whole column. Each expected value here is what Python's engine reports for the same records
-//! (`sdk/tests/test_lane_ar3_json_columns.py` holds them through both engines).
+//! (`sdk/tests/test_engines_oversized_integers.py` holds them through both engines).
 
 use std::sync::Arc;
 

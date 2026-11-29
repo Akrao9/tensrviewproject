@@ -476,7 +476,7 @@ def test_d6_a_session_whose_rank_is_past_int32_never_raises(tmp_path, monkeypatc
     """`RANK` past Int32: the session trains, flushes and closes without raising and writes its file.
     Until lane AR-7 the server refused the stream's descriptor (`rank=2147483648`), which the sender
     said on close; since then the session starts no sender for a rank the server refuses and says so
-    at `init` (`test_lane_ar7_over_the_limit.py`). Either way nothing is stored. A pin."""
+    at `init` (`test_sender_key_limits.py`). Either way nothing is stored. A pin."""
     torch = pytest.importorskip("torch")
     Server = _server()
 
