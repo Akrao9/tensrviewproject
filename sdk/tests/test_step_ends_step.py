@@ -1,11 +1,7 @@
-"""Lane AE5: the capture's side of `WAVE_AE_CONTRACT.md`, sections 1, 3 and 4.
-
-Section 1: `clip_calls` on a step's record when more than one `clip_grad_norm_` call covering the
-session's parameters ran in the step (lane AD3's `l20_two_clips.py`).
-Section 3: `init(..., ends_step=optimizer)`, the optimizer whose step closes each iteration (lane
-AD3's `item5_a.py`, case 1). The default's stated limit stays pinned in `test_step_accounting.py`.
-Section 4: `step_skipped_part` when the scaler skipped some of its optimizers and applied the others
-(lane AD3's `item5_b.py`), read at the flush with no device sync added at the step."""
+"""`init(..., ends_step=optimizer)`, the optimizer whose step closes each iteration
+(`WAVE_AE_CONTRACT.md` section 3, lane AE5; lane AD3's `item5_a.py`, case 1), and its warnings under an
+error filter. The default's stated limit stays pinned in `test_step_accounting.py`.
+"""
 
 from __future__ import annotations
 
@@ -14,12 +10,11 @@ import warnings
 
 import pytest
 import torch
-from torch import nn
 import torch.optim.optimizer as _optimizer_module
-from torch.utils._python_dispatch import TorchDispatchMode
+from torch import nn
 
 import tensorquill
-from tensorquill.flight import record_to_row, row_to_record
+
 
 # Keys that differ between two runs of one loop whatever is captured.
 _RUN_KEYS = {"ts", "attempt", "step_time", "data_wait", "run_id"}
@@ -27,108 +22,6 @@ _RUN_KEYS = {"ts", "attempt", "step_time", "data_wait", "run_id"}
 
 def _same(record: dict) -> dict:
     return {k: v for k, v in record.items() if k not in _RUN_KEYS}
-
-
-# --- Section 1: clip_calls -------------------------------------------------------------------
-
-
-class _TwoGroups(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.a = nn.Linear(4, 4, bias=False)
-        self.b = nn.Linear(4, 1, bias=False)
-
-    def forward(self, x):
-        return self.b(self.a(x)).sum()
-
-
-def _groups() -> _TwoGroups:
-    torch.manual_seed(0)
-    m = _TwoGroups()
-    with torch.no_grad():
-        m.a.weight.fill_(1.0)
-        m.b.weight.fill_(0.05)  # gradient norms: a 0.40, b 16.0 (lane AD3's l20_two_clips.py)
-    return m
-
-
-def _clip(m: _TwoGroups, how: str) -> None:
-    if how == "two":
-        torch.nn.utils.clip_grad_norm_(m.a.parameters(), 1.0)
-        torch.nn.utils.clip_grad_norm_(m.b.parameters(), 1.0)
-    elif how == "one":
-        torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
-
-
-def _clip_run(plan: list[str], **init) -> list[dict]:
-    m = _groups()
-    sink = tensorquill.MemorySink()
-    opt = torch.optim.SGD(m.parameters(), lr=0.0)  # weights stay, so every step clips the same norms
-    with tensorquill.init(m, sink=sink, every=8, weights=False, **init):
-        for how in plan:
-            opt.zero_grad()
-            m(torch.ones(2, 4)).backward()
-            _clip(m, how)
-            opt.step()
-    return sink.records
-
-
-def test_two_clip_calls_on_separate_groups_write_clip_calls():
-    (record,) = _clip_run(["two"])
-    assert record["clip_calls"] == 2
-    assert record["clip_grad_norm"] == pytest.approx(math.sqrt(0.4**2 + 16.0**2), rel=1e-6)  # 16.0050, as on the base
-    assert record["clip_grad_norm"] == pytest.approx(16.0050, abs=1e-4)
-
-
-def test_one_clip_call_over_both_groups_writes_no_key():
-    two, one = _clip_run(["two", "one"])
-    assert two["clip_calls"] == 2  # the same run's step that clipped twice
-    assert "clip_calls" not in one
-    assert one["clip_grad_norm"] == pytest.approx(two["clip_grad_norm"], rel=1e-6)
-    # With one call, the record is the one a run without the two-call step writes.
-    (alone,) = _clip_run(["one"])
-    assert _same(one) | {"step": 0} == _same(alone)
-
-
-def test_a_step_that_does_not_clip_after_one_that_clipped_twice_has_no_key():
-    records = _clip_run(["two", "none", "two", "two"])
-    assert [r.get("clip_calls") for r in records] == [2, None, 2, 2]  # each step's own count
-    assert "clip_grad_norm" not in records[1]
-
-
-def test_clipping_inside_a_compiled_step_writes_no_clip_calls():
-    torch._dynamo.reset()
-    m = _groups()
-    sink = tensorquill.MemorySink()
-    opt = torch.optim.SGD(m.parameters(), lr=0.0)
-
-    @torch.compile(backend="eager")
-    def clip_twice():
-        torch.nn.utils.clip_grad_norm_(m.a.parameters(), 1.0)
-        torch.nn.utils.clip_grad_norm_(m.b.parameters(), 1.0)
-
-    with tensorquill.init(m, sink=sink, every=8, weights=False):
-        for compiled in (True, True, False):
-            opt.zero_grad()
-            m(torch.ones(2, 4)).backward()
-            clip_twice() if compiled else _clip(m, "two")
-            opt.step()
-    compiled_a, compiled_b, eager = sink.records
-    # The count is not known in a compiled step: no key, whatever the number of calls.
-    assert "clip_calls" not in compiled_a and "clip_calls" not in compiled_b
-    assert compiled_a["clip_grad_norm"] == pytest.approx(16.0050, abs=1e-4)
-    assert eager["clip_calls"] == 2
-
-
-def test_clip_calls_and_step_skipped_part_travel_through_extra_json():
-    record = {"schema_version": 1, "run_id": "r", "rank": 0, "step": 3, "clip_grad_norm": 16.005,
-              "clip_calls": 2, "step_skipped": True, "step_skipped_by": "scaler",
-              "step_skipped_part": {"skipped": 1, "of": 2}}
-    row = record_to_row(record)
-    assert "clip_calls" in row["extra_json"] and "step_skipped_part" in row["extra_json"]
-    back = row_to_record(row)
-    assert back["clip_calls"] == 2
-    assert back["step_skipped_part"] == {"skipped": 1, "of": 2}
-    assert back["step_skipped"] is True and back["step_skipped_by"] == "scaler"
 
 
 # --- Section 3: ends_step= -------------------------------------------------------------------
@@ -365,165 +258,6 @@ def test_ends_step_that_never_steps_warns_once_and_records_nothing():
     said = [str(w.message) for w in caught if "ends_step" in str(w.message)]
     assert len(said) == 1 and "10 steps" in said[0]
     assert sink.records == []
-
-
-# --- Section 4: step_skipped_part ------------------------------------------------------------
-
-
-def _mlp() -> nn.Module:
-    torch.manual_seed(0)
-    return nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 1))
-
-
-def _scaled_run(optimizers: int, inf_at=(), both=False, every=8, steps=5, *, mode=None, **init):
-    """Lane AD3's item5_b.py, case 8: an Inf only in the second group's gradients at `inf_at`."""
-    model = _mlp()
-    groups = [list(model[0].parameters()), list(model[2].parameters())]
-    opts = ([torch.optim.SGD(model.parameters(), lr=0.1)] if optimizers == 1
-            else [torch.optim.SGD(g, lr=0.1) for g in groups])
-    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
-    sink = tensorquill.MemorySink()
-    session = tensorquill.init(model, sink=sink, every=every, scaler=scaler, **{"weights": 1, **init})
-    torch.manual_seed(1)
-    data = [torch.randn(3, 4) for _ in range(steps)]
-    if mode is not None:
-        mode.__enter__()
-    try:
-        for step in range(steps):
-            scaler.scale(model(data[step]).pow(2).mean()).backward()
-            if step in inf_at:
-                model[2].weight.grad[0, 0] = float("inf")
-                if both:
-                    model[0].weight.grad[0, 0] = float("inf")
-            for opt in opts:
-                scaler.step(opt)
-            scaler.update()
-            for opt in opts:
-                opt.zero_grad()
-    finally:
-        if mode is not None:
-            mode.__exit__(None, None, None)
-    return sink, session
-
-
-def test_a_partial_skip_says_how_many_optimizers_were_skipped():
-    sink, session = _scaled_run(2, inf_at=(2,))
-    session.close()
-    records = sink.records
-    assert [r["step"] for r in records] == [0, 1, 2, 3, 4]
-    partial = records[2]
-    assert partial["step_skipped"] is True and partial["step_skipped_by"] == "scaler"
-    assert partial["step_skipped_part"] == {"skipped": 1, "of": 2}
-    # The weight check on it as on the base: the second's parameters unchanged, the first's changed.
-    assert partial["weights_unchanged"] == ["2.weight", "2.bias"]
-    assert all("step_skipped_part" not in r for i, r in enumerate(records) if i != 2)
-
-
-def test_every_optimizer_skipped_has_no_part_key():
-    sink, session = _scaled_run(2, inf_at=(2,), both=True)
-    session.close()
-    record = sink.records[2]
-    assert record["step_skipped"] is True and record["step_skipped_by"] == "scaler"
-    assert "step_skipped_part" not in record
-    # The same run's other key: a partial step in it says so.
-    sink, session = _scaled_run(2, inf_at=(1,))
-    session.close()
-    assert sink.records[1]["step_skipped_part"] == {"skipped": 1, "of": 2}
-
-
-def test_no_optimizer_skipped_has_no_part_key():
-    sink, session = _scaled_run(2, inf_at=(3,))
-    session.close()
-    for record in sink.records[:3] + sink.records[4:]:
-        assert record["step_skipped"] is False and "step_skipped_part" not in record
-    assert sink.records[3]["step_skipped_part"] == {"skipped": 1, "of": 2}
-
-
-@pytest.mark.parametrize("inf_at", [(), (2,)])
-def test_one_optimizer_through_the_scaler_has_the_base_records(inf_at):
-    sink, session = _scaled_run(1, inf_at=inf_at)
-    session.close()
-    base_keys = {"schema_version", "rank", "step", "layers", "grad_norm", "grad_norms", "weight_norms",
-                 "optimizer_ownership", "weight_dtypes", "lr", "step_skipped", "grad_scale"}
-    for record in sink.records:
-        assert "step_skipped_part" not in record
-        extra = set(record) - base_keys - _RUN_KEYS - {"weights_unchanged", "step_skipped_by", "launch"}
-        assert not extra, extra
-        assert record["step_skipped"] is (record["step"] in inf_at)
-    # A two-optimizer partial step in the same process says so: the key is the condition's.
-    sink, session = _scaled_run(2, inf_at=(2,))
-    session.close()
-    assert sink.records[2]["step_skipped_part"] == {"skipped": 1, "of": 2}
-
-
-def test_a_caller_who_also_reports_the_partial_step_keeps_the_part_key():
-    model = _mlp()
-    opts = [torch.optim.SGD(model[0].parameters(), lr=0.1), torch.optim.SGD(model[2].parameters(), lr=0.1)]
-    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
-    sink = tensorquill.MemorySink()
-    with tensorquill.init(model, sink=sink, every=8, scaler=scaler, auto_step=False) as session:
-        for step in range(3):
-            scaler.scale(model(torch.randn(3, 4)).pow(2).mean()).backward()
-            if step == 1:
-                model[2].weight.grad[0, 0] = float("inf")
-            for opt in opts:
-                scaler.step(opt)
-            scaler.update()
-            session.step(skipped=step == 1)
-            for opt in opts:
-                opt.zero_grad()
-    record = sink.records[1]
-    assert record["step_skipped_by"] == "both"
-    assert record["step_skipped_part"] == {"skipped": 1, "of": 2}
-
-
-class _Syncs(TorchDispatchMode):
-    """Counts the ops that copy a device value to the host (`.item()`, `bool()`, `float()` of a
-    tensor), the device sync the step must not gain. On the CPU, a copy from the device cannot
-    happen, so these are what a sync would be."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.count = 0
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func is torch.ops.aten._local_scalar_dense.default:
-            self.count += 1
-        return func(*args, **(kwargs or {}))
-
-
-@pytest.mark.parametrize("capture", [{}, {"weights": False, "grads": False, "layers": ()}])
-def test_a_partial_skip_adds_no_device_sync_at_the_step(capture):
-    # The same loop without TensorQuill is the control: PyTorch's own `scaler.step` reads its
-    # verdict with `.item()`. The ring holds more steps than the loop, so nothing is flushed in it.
-    def bare(mode):
-        model = _mlp()
-        opts = [torch.optim.SGD(model[0].parameters(), lr=0.1), torch.optim.SGD(model[2].parameters(), lr=0.1)]
-        scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
-        torch.manual_seed(1)
-        data = [torch.randn(3, 4) for _ in range(5)]
-        with mode:
-            for step in range(5):
-                scaler.scale(model(data[step]).pow(2).mean()).backward()
-                if step == 2:
-                    model[2].weight.grad[0, 0] = float("inf")
-                for opt in opts:
-                    scaler.step(opt)
-                scaler.update()
-                for opt in opts:
-                    opt.zero_grad()
-
-    control = _Syncs()
-    bare(control)
-    watched = _Syncs()
-    sink, session = _scaled_run(2, inf_at=(2,), every=16, mode=watched, **capture)
-    assert watched.count == control.count > 0
-    # The verdicts are still on the device, in the ring, until the flush.
-    pending = [v for row in session._ring_amp for v in row.values() if isinstance(v, torch.Tensor)]
-    assert len(pending) == 3 * 5  # the verdict, the scale and the count of optimizers skipped, a step each
-    assert sink.records == []
-    session.close()
-    assert sink.records[2]["step_skipped_part"] == {"skipped": 1, "of": 2}
 
 
 # --- The author's condition on section 3's warning: it cannot raise into training under -W error ---

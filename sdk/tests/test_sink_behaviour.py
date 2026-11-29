@@ -1,16 +1,5 @@
-"""Lane AS-7: a caller's sink whose `path` is not path-like.
-
-A sink passed to `tensorquill.init` may carry any `path` attribute. Before this lane one that
-`pathlib.Path` cannot take (None excepted: an int, bytes, any other object, a `__fspath__` that
-raises) or that names no file (`""`, `"."`) failed `init` on every rank: at rank 0 in
-`manifest.local_manifest_path`, at the other ranks in `sink.clear_end_marker`. The capture path's
-rule is that capture never raises into training, also under `python -W error`.
-
-Such a sink is now taken as the code already takes a sink with no `path` (a `MemorySink`): no
-end marker, no rank settings file and no run manifest is written for it, and its records still
-reach its `write`. Unlike a sink with no `path`, whose having no file is what it is, a `path`
-that is set and cannot be read is said once at `init`, by its type and why, on every rank. A
-sink with no `path` or a `path` of None stays silent, and one with a real path is unchanged.
+"""A caller's sink: one whose `path` is not path-like (lane AS-7), and a sink written again after a
+write that failed partway (lane AD4, item 3).
 """
 
 from __future__ import annotations
@@ -29,6 +18,22 @@ import tensorquill
 from tensorquill import manifest as mf
 from tensorquill import sink as _sink
 from tensorquill.sink import JsonlSink, MemorySink
+
+
+# ==== Lane AS-7 ===================================================================================
+# Lane AS-7: a caller's sink whose `path` is not path-like.
+#
+# A sink passed to `tensorquill.init` may carry any `path` attribute. Before this lane one that
+# `pathlib.Path` cannot take (None excepted: an int, bytes, any other object, a `__fspath__` that
+# raises) or that names no file (`""`, `"."`) failed `init` on every rank: at rank 0 in
+# `manifest.local_manifest_path`, at the other ranks in `sink.clear_end_marker`. The capture path's
+# rule is that capture never raises into training, also under `python -W error`.
+#
+# Such a sink is now taken as the code already takes a sink with no `path` (a `MemorySink`): no
+# end marker, no rank settings file and no run manifest is written for it, and its records still
+# reach its `write`. Unlike a sink with no `path`, whose having no file is what it is, a `path`
+# that is set and cannot be read is said once at `init`, by its type and why, on every rank. A
+# sink with no `path` or a `path` of None stays silent, and one with a real path is unchanged.
 
 
 class _PathSink(MemorySink):
@@ -261,3 +266,75 @@ def test_under_python_w_error_init_and_close_do_not_raise():
     assert "trained []" in done.stdout, done.stdout
     # Said once a session, on the logger's stderr: two ranks, four sinks.
     assert done.stderr.count("is not a records file") == 8, done.stderr[-3000:]
+
+
+# ==== Lane AD4 (wave AD), item 3 ==================================================================
+# A sink written again after a failed write (`sink.py`).
+
+
+def _src() -> str:
+    """The `src` folder of the `tensorquill` this test imported, for a script run in a fresh process."""
+    import tensorquill
+
+    return str(Path(tensorquill.__file__).resolve().parents[1])
+
+
+# --- Item 3: a sink written again after a write that failed partway --------------------------
+
+_SINK_SCRIPT = """
+import json, resource, signal, sys
+from pathlib import Path
+sys.path.insert(0, {src!r})
+from tensorquill.evidence import read_jsonl
+from tensorquill.flight import parse_lines, read_lines
+from tensorquill.sink import JsonlSink
+
+path, pad = Path({path!r}), {pad}
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)  # write(2) then writes what fits and fails with EFBIG
+soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+
+def rec(step):
+    return {{"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1, "step": step, "ts": 1.0,
+            "grad_norm": 1.0, "pad": "x" * pad}}
+
+sink = JsonlSink(path)
+sink.write([rec(0), rec(1)])
+resource.setrlimit(resource.RLIMIT_FSIZE, (path.stat().st_size + pad // 2, hard))
+try:
+    sink.write([rec(2)])
+    failed = False
+except OSError:
+    failed = True
+torn = not path.read_bytes().endswith(b"\\n")
+resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+sink.write([rec(3), rec(4)])  # the same sink again, the limit gone: this write returns
+sink.close()
+records, left_out = read_jsonl(path)
+lines, _ = read_lines(path, 0, 1000, path.stat().st_size + 1)  # one look takes the whole file, however long the lines
+sent, skipped = parse_lines(lines, "r")
+print(json.dumps({{"failed": failed, "torn": torn, "read": [r["step"] for r in records], "left_out": left_out,
+                  "sent": [r["step"] for r in sent], "skipped": skipped}}))
+"""
+
+
+# Python's file buffer: 8 KiB up to Python 3.13, larger from 3.14 (where a 20,000-byte line still fitted and was
+# completed, so the "over it" case lost nothing). The long line is sized from the running interpreter's buffer.
+_BUFFER = __import__("io").DEFAULT_BUFFER_SIZE
+
+
+@pytest.mark.skipif(not hasattr(__import__("signal"), "SIGXFSZ"), reason="needs RLIMIT_FSIZE and SIGXFSZ")
+@pytest.mark.parametrize("pad", [150, 8 * _BUFFER], ids=["a line under Python's buffer", "a line over it"])
+def test_sink_the_next_write_after_one_that_failed_partway_is_read(tmp_path, pad):
+    """A real partial write: a file-size limit lets the third step's line in part, then fails it.
+    With the limit raised, the same sink's next write returns, and its two steps must be read by the
+    evidence reader and the stream sender alike. Under the buffer, Python keeps the rest of the
+    failed line and completes it, so nothing is lost. Over it, the rest is dropped at the failure:
+    before, the next step was appended onto the fragment and read by neither (steps 0, 1, 4)."""
+    script = _SINK_SCRIPT.format(src=_src(), path=str(tmp_path / "r.rank0.jsonl"), pad=pad)
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    found = __import__("json").loads(done.stdout)
+    assert found["failed"] and found["torn"]  # the write did fail partway, and left part of a line
+    expected = [0, 1, 2, 3, 4] if pad < _BUFFER else [0, 1, 3, 4]  # only the failed write's step can be lost
+    assert found["read"] == expected and found["sent"] == expected
+    assert found["left_out"] == found["skipped"] == (0 if pad < _BUFFER else 1)

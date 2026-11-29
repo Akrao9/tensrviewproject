@@ -44,56 +44,6 @@ def _init(run_id: str, model=None, **options):
     return session, [str(w.message) for w in caught if "tensorquill" in str(w.message).lower()], model
 
 
-# --- Item 2: a second writer's file names its run ------------------------------------------------
-
-
-NAMES = [
-    # (file name, the run ID it carries, or None)
-    ("x.rank0.jsonl", "x"),
-    ("x.rank3.4242.jsonl", "x"),  # a second writer of rank 3
-    ("a.rank3.rank0.jsonl", "a.rank3"),  # a run ID that itself ends in `.rank3`
-    ("a.rank3.rank0.77.jsonl", "a.rank3"),
-    ("a.rank3.12.rank1.jsonl", "a.rank3.12"),  # one that ends in `.rank3` and digits
-    ("a.rank3.12.rank1.9.jsonl", "a.rank3.12"),
-    ("run-slurm4242.0.rank1.jsonl", "run-slurm4242.0"),  # a run ID that ends in digits
-    ("run-slurm4242.0.rank1.31.jsonl", "run-slurm4242.0"),
-    ("7.rank2.jsonl", "7"),
-    ("x.rank0.bak.jsonl", None),  # a backup: `bak` is not a pid
-    ("x.rank0.jsonl.bak", None),
-    ("x.rank٣.jsonl", None),  # a digit of another script is not a rank (DET-17)
-    ("x.rank0.٣.jsonl", None),
-    ("x.rank.jsonl", None),
-    ("x.rank0.jsonl.settings.json", None),
-    ("x.rank1.settings.json", None),  # the other ranks' settings file is no records file
-    ("x.run.json", None),
-]
-
-
-@pytest.mark.parametrize("name, run_id", NAMES)
-def test_run_id_of_file_reads_a_second_writers_file_and_agrees_with_the_sink(name, run_id):
-    assert mf.run_id_of_file(Path("out") / name) == run_id
-    parts = _sink.records_file_parts(name)
-    assert (parts[0] if parts else None) == run_id
-
-
-@pytest.mark.parametrize("name, run_id", [(n, r) for n, r in NAMES if r is not None])
-def test_manifest_candidates_of_a_records_file_is_its_runs_manifest(tmp_path, name, run_id):
-    assert mf.manifest_candidates(tmp_path / name) == [tmp_path / f"{run_id}.run.json"]
-
-
-def test_a_second_writers_file_finds_the_runs_manifest_with_no_run_id_given(here):
-    one, _, _ = _init("pair", project="granite", name="baseline")
-    two, said, _ = _init("pair", project="granite", name="baseline")
-    try:
-        second = two._sink.path
-        assert second.name == f"pair.rank0.{os.getpid()}.jsonl" and len(said) == 1
-    finally:
-        two.close()
-        one.close()
-    found = mf.find_manifest(second)
-    assert found is not None and (found["run_id"], found["project"], found["name"]) == ("pair", "granite", "baseline")
-
-
 # --- Item 3: the `pinned_flush` switch in the run manifest ---------------------------------------
 
 
@@ -451,7 +401,11 @@ def test_compare_of_runs_of_one_rank_adds_nothing_for_the_other_ranks(here):
 # --- Item 5: the README's and the run page's sentences, held to the code ------------------------
 
 SDK = Path(__file__).resolve().parents[1]
+
+
 README = (SDK / "README.md").read_text(encoding="utf-8")
+
+
 GUIDE = (SDK / "RUN_ON_YOUR_JOB.md").read_text(encoding="utf-8")
 
 

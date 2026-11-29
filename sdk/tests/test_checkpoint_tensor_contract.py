@@ -6,7 +6,7 @@ the manifest says without a model (`checkpoint_manifest(state)`, as for a save),
 keeps as it was, so it is still run here as a pin of that rule. The records cases are built in the
 Python detectors (lane AC1, Nov 21, 2026): each is held to its `expected`, and its `today`, what
 the detector answered before, is kept in `cases.json` as the record of what changed; both are
-checked, a pin's `today` included, in `test_lane_ac1_checkpoint.py`, as each coverage case is run
+checked, a pin's `today` included, in `test_checkpoint_tensors.py`, as each coverage case is run
 there through a session against its `expected`.
 """
 

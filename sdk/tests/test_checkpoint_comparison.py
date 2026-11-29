@@ -1,9 +1,6 @@
-"""Wave AF, lane A: the checkpoint comparison's three audit findings (OPEN_BUGS.md section 11).
-
-SDK-02, a child module held twice by one parent; SDK-03, a module without
-`_non_persistent_buffers_set`; SDK-04, names that become one when a wrapper or the one prefix is
-removed. A model read wrongly or a mapping that is not one-to-one reads as unavailable: never as
-clean, never as a false mismatch. The healthy reading and B14's named tensors are held beside them."""
+"""A checkpoint compared with the model: the comparison's audit findings (wave AF, lane A), checkpoint
+manifests (lane V2, C21) and a checkpoint folder given as a `Path` (lane V2, SDK-26).
+"""
 
 from __future__ import annotations
 
@@ -11,7 +8,17 @@ import pytest
 import torch
 from torch import nn
 
+from tensorquill import data as D
 from tensorquill.data import _read_model, load_manifest
+
+
+# ==== Wave AF, lane A =============================================================================
+# Wave AF, lane A: the checkpoint comparison's three audit findings (OPEN_BUGS.md section 11).
+#
+# SDK-02, a child module held twice by one parent; SDK-03, a module without
+# `_non_persistent_buffers_set`; SDK-04, names that become one when a wrapper or the one prefix is
+# removed. A model read wrongly or a mapping that is not one-to-one reads as unavailable: never as
+# clean, never as a false mismatch. The healthy reading and B14's named tensors are held beside them.
 
 
 def build(names, shape=(2,)):
@@ -180,3 +187,64 @@ def test_b14s_two_lstm_tensors_are_still_named_missing():
     tensors = load_manifest({"model": saved}, model)["tensors"]
     assert tensors["state"] == "compared"
     assert tensors["missing"] == {"count": 2, "names": ["lstm.bias_hh_l0", "lstm.weight_hh_l0"]}
+
+
+# ==== Lane V2 (wave V): C21 (SDK-20) and SDK-26 ===================================================
+# Each test reproduces a row of OPEN_BUGS.md and failed on the base commit (66b52d7).
+
+
+# --- C21 (SDK-20): checkpoint manifests ----------------------------------------------------------
+
+
+class _WithExtraState(torch.nn.Module):
+    """A model whose state dict holds a non-tensor `_extra_state`, as Transformer Engine's do."""
+
+    def __init__(self, resampler: bool = False) -> None:
+        super().__init__()
+        self.lin = torch.nn.Linear(3, 2)
+        if resampler:
+            self.resampler = torch.nn.Linear(2, 2)
+        self.calls = 0
+
+    def get_extra_state(self):
+        return {"calls": self.calls}
+
+    def set_extra_state(self, state):
+        self.calls = state["calls"]
+
+
+@pytest.mark.parametrize("resampler", [False, True])
+def test_c21_a_model_with_extra_state_is_the_model_component(tmp_path, resampler):
+    model = _WithExtraState(resampler)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    path = tmp_path / "ckpt.pt"
+    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict()}, path)
+    state = torch.load(path, weights_only=False)
+    _WithExtraState(resampler).load_state_dict(state["model"])  # a real checkpoint of the real module
+    manifest = D.checkpoint_manifest(state)
+    components = manifest["components"]
+    assert components["model"]["keys"] == ["model"]
+    assert components["model"]["tensors"] == (4 if resampler else 2)
+    assert "data" not in components and "other" not in manifest
+
+
+def test_c21_a_parameter_named_like_a_sampler_or_rng_is_not_that_component():
+    tensors = {"resampler.weight": torch.zeros(1), "rng_proj.bias": torch.zeros(1), "_extra_state": b"x"}
+    manifest = D.checkpoint_manifest({"model": tensors, "rng_state": torch.zeros(4, dtype=torch.uint8)})
+    assert set(manifest["components"]) == {"model", "rng"}
+    assert manifest["components"]["rng"]["keys"] == ["rng_state"]
+
+
+# --- SDK-26: NVML with every metric failed, a checkpoint folder given as a Path ---------------
+
+
+def test_sdk26_a_folder_given_as_a_path_is_the_checkpoint_folder(tmp_path):
+    from types import SimpleNamespace
+
+    pytest.importorskip("transformers")
+    pytest.importorskip("accelerate")  # tensorquill.huggingface imports both
+    from tensorquill.huggingface import _checkpoint_folder
+
+    args, state = SimpleNamespace(output_dir=str(tmp_path / "out")), SimpleNamespace(global_step=3)
+    assert _checkpoint_folder(args, state, tmp_path) == tmp_path
+    assert _checkpoint_folder(args, state, str(tmp_path)) == tmp_path

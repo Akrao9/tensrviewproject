@@ -16,7 +16,7 @@ modules shaped from the reference sources:
   synchronous=None, timestamp=None, run_id=None, model_id=None, dataset=None)` and
   `log_metrics(metrics, step=None, synchronous=None, run_id=None, timestamp=None, model_id=None,
   dataset=None)` are defined in `mlflow.tracking.fluent` and re-exported by name from `mlflow`.
-The real packages are exercised in `test_lane_ak1_real_trackers.py`, behind `pytest.importorskip`.
+The real packages are exercised in `test_scalar_mirror_real_trackers.py`, behind `pytest.importorskip`.
 """
 
 from __future__ import annotations
@@ -537,7 +537,7 @@ import sys, warnings
 sys.path.insert(0, {tests!r})
 import torch
 from torch import nn
-import test_lane_ak1_mirror as t
+import test_scalar_mirror as t
 import tensorquill
 from tensorquill.sink import MemorySink
 

@@ -1,9 +1,6 @@
-"""Lane AB3: `session.step(skipped=...)` and the record's `step_skipped_by`.
-
-Section 1 of `STEP_AND_EVIDENCE_CONTRACT.md`, "What is recorded". Each row of its table is a case
-in `fixtures/behaviour/cases.json`, run here by name against a real capture, with a real
-`torch.amp.GradScaler` (on the CPU) where the case has one. The round trip through the Arrow row
-and, when a server is built, through the real `tensorquill-server` is at the end.
+"""A step the caller or the loss scaler skipped: `session.step(skipped=...)` and the record's
+`step_skipped_by` (lane AB3), and `step_skipped_part` when the scaler skipped some of its optimizers
+(`WAVE_AE_CONTRACT.md` section 4, lane AE5).
 """
 
 from __future__ import annotations
@@ -17,12 +14,24 @@ from pathlib import Path
 import pytest
 import torch
 from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import tensorquill
 from tensorquill import capture as capture_module
 from tensorquill.flight import record_to_row, row_to_record
 
+
+# ==== Lane AB3 ====================================================================================
+# Lane AB3: `session.step(skipped=...)` and the record's `step_skipped_by`.
+#
+# Section 1 of `STEP_AND_EVIDENCE_CONTRACT.md`, "What is recorded". Each row of its table is a case
+# in `fixtures/behaviour/cases.json`, run here by name against a real capture, with a real
+# `torch.amp.GradScaler` (on the CPU) where the case has one. The round trip through the Arrow row
+# and, when a server is built, through the real `tensorquill-server` is at the end.
+
+
 CASES = json.loads((Path(__file__).parent / "fixtures" / "behaviour" / "cases.json").read_text())["cases"]
+
 
 TABLE = (
     "an_update_due_and_applied",
@@ -36,6 +45,7 @@ TABLE = (
     "an_accumulation_microstep",
 )
 
+
 # The fixture's words for the scaler given to `init`, as what the step does to it.
 SCALERS = {
     None: (False, None),
@@ -44,6 +54,8 @@ SCALERS = {
     # Given to `init`, but this update went to the optimizer directly: no `scaler.step`, no verdict.
     "a GradScaler whose `step` was not called for this update": (True, None),
 }
+
+
 LEFT_OUT = object()  # `session.step()` with no `skipped`
 
 
@@ -506,3 +518,171 @@ def test_a_late_verdict_of_an_earlier_update_never_says_the_scaler_applied_a_cal
     assert late_then_in_time[1]["scaler_applied"] is True
     in_time = _order_run([(True, True, False), (True, True, False)])
     assert [r.get("scaler_applied", "-") for r in in_time] == [True, True]
+
+
+# ==== Lane AE5: WAVE_AE_CONTRACT.md section 4 =====================================================
+# Section 4: `step_skipped_part` when the scaler skipped some of its optimizers and applied the others
+# (lane AD3's `item5_b.py`), read at the flush with no device sync added at the step.
+
+
+# Keys that differ between two runs of one loop whatever is captured.
+_RUN_KEYS = {"ts", "attempt", "step_time", "data_wait", "run_id"}
+
+
+# --- Section 4: step_skipped_part ------------------------------------------------------------
+
+
+def _mlp() -> nn.Module:
+    torch.manual_seed(0)
+    return nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 1))
+
+
+def _scaled_run(optimizers: int, inf_at=(), both=False, every=8, steps=5, *, mode=None, **init):
+    """Lane AD3's item5_b.py, case 8: an Inf only in the second group's gradients at `inf_at`."""
+    model = _mlp()
+    groups = [list(model[0].parameters()), list(model[2].parameters())]
+    opts = ([torch.optim.SGD(model.parameters(), lr=0.1)] if optimizers == 1
+            else [torch.optim.SGD(g, lr=0.1) for g in groups])
+    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, every=every, scaler=scaler, **{"weights": 1, **init})
+    torch.manual_seed(1)
+    data = [torch.randn(3, 4) for _ in range(steps)]
+    if mode is not None:
+        mode.__enter__()
+    try:
+        for step in range(steps):
+            scaler.scale(model(data[step]).pow(2).mean()).backward()
+            if step in inf_at:
+                model[2].weight.grad[0, 0] = float("inf")
+                if both:
+                    model[0].weight.grad[0, 0] = float("inf")
+            for opt in opts:
+                scaler.step(opt)
+            scaler.update()
+            for opt in opts:
+                opt.zero_grad()
+    finally:
+        if mode is not None:
+            mode.__exit__(None, None, None)
+    return sink, session
+
+
+def test_a_partial_skip_says_how_many_optimizers_were_skipped():
+    sink, session = _scaled_run(2, inf_at=(2,))
+    session.close()
+    records = sink.records
+    assert [r["step"] for r in records] == [0, 1, 2, 3, 4]
+    partial = records[2]
+    assert partial["step_skipped"] is True and partial["step_skipped_by"] == "scaler"
+    assert partial["step_skipped_part"] == {"skipped": 1, "of": 2}
+    # The weight check on it as on the base: the second's parameters unchanged, the first's changed.
+    assert partial["weights_unchanged"] == ["2.weight", "2.bias"]
+    assert all("step_skipped_part" not in r for i, r in enumerate(records) if i != 2)
+
+
+def test_every_optimizer_skipped_has_no_part_key():
+    sink, session = _scaled_run(2, inf_at=(2,), both=True)
+    session.close()
+    record = sink.records[2]
+    assert record["step_skipped"] is True and record["step_skipped_by"] == "scaler"
+    assert "step_skipped_part" not in record
+    # The same run's other key: a partial step in it says so.
+    sink, session = _scaled_run(2, inf_at=(1,))
+    session.close()
+    assert sink.records[1]["step_skipped_part"] == {"skipped": 1, "of": 2}
+
+
+def test_no_optimizer_skipped_has_no_part_key():
+    sink, session = _scaled_run(2, inf_at=(3,))
+    session.close()
+    for record in sink.records[:3] + sink.records[4:]:
+        assert record["step_skipped"] is False and "step_skipped_part" not in record
+    assert sink.records[3]["step_skipped_part"] == {"skipped": 1, "of": 2}
+
+
+@pytest.mark.parametrize("inf_at", [(), (2,)])
+def test_one_optimizer_through_the_scaler_has_the_base_records(inf_at):
+    sink, session = _scaled_run(1, inf_at=inf_at)
+    session.close()
+    base_keys = {"schema_version", "rank", "step", "layers", "grad_norm", "grad_norms", "weight_norms",
+                 "optimizer_ownership", "weight_dtypes", "lr", "step_skipped", "grad_scale"}
+    for record in sink.records:
+        assert "step_skipped_part" not in record
+        extra = set(record) - base_keys - _RUN_KEYS - {"weights_unchanged", "step_skipped_by", "launch"}
+        assert not extra, extra
+        assert record["step_skipped"] is (record["step"] in inf_at)
+    # A two-optimizer partial step in the same process says so: the key is the condition's.
+    sink, session = _scaled_run(2, inf_at=(2,))
+    session.close()
+    assert sink.records[2]["step_skipped_part"] == {"skipped": 1, "of": 2}
+
+
+def test_a_caller_who_also_reports_the_partial_step_keeps_the_part_key():
+    model = _mlp()
+    opts = [torch.optim.SGD(model[0].parameters(), lr=0.1), torch.optim.SGD(model[2].parameters(), lr=0.1)]
+    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, every=8, scaler=scaler, auto_step=False) as session:
+        for step in range(3):
+            scaler.scale(model(torch.randn(3, 4)).pow(2).mean()).backward()
+            if step == 1:
+                model[2].weight.grad[0, 0] = float("inf")
+            for opt in opts:
+                scaler.step(opt)
+            scaler.update()
+            session.step(skipped=step == 1)
+            for opt in opts:
+                opt.zero_grad()
+    record = sink.records[1]
+    assert record["step_skipped_by"] == "both"
+    assert record["step_skipped_part"] == {"skipped": 1, "of": 2}
+
+
+class _Syncs(TorchDispatchMode):
+    """Counts the ops that copy a device value to the host (`.item()`, `bool()`, `float()` of a
+    tensor), the device sync the step must not gain. On the CPU, a copy from the device cannot
+    happen, so these are what a sync would be."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten._local_scalar_dense.default:
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("capture", [{}, {"weights": False, "grads": False, "layers": ()}])
+def test_a_partial_skip_adds_no_device_sync_at_the_step(capture):
+    # The same loop without TensorQuill is the control: PyTorch's own `scaler.step` reads its
+    # verdict with `.item()`. The ring holds more steps than the loop, so nothing is flushed in it.
+    def bare(mode):
+        model = _mlp()
+        opts = [torch.optim.SGD(model[0].parameters(), lr=0.1), torch.optim.SGD(model[2].parameters(), lr=0.1)]
+        scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
+        torch.manual_seed(1)
+        data = [torch.randn(3, 4) for _ in range(5)]
+        with mode:
+            for step in range(5):
+                scaler.scale(model(data[step]).pow(2).mean()).backward()
+                if step == 2:
+                    model[2].weight.grad[0, 0] = float("inf")
+                for opt in opts:
+                    scaler.step(opt)
+                scaler.update()
+                for opt in opts:
+                    opt.zero_grad()
+
+    control = _Syncs()
+    bare(control)
+    watched = _Syncs()
+    sink, session = _scaled_run(2, inf_at=(2,), every=16, mode=watched, **capture)
+    assert watched.count == control.count > 0
+    # The verdicts are still on the device, in the ring, until the flush.
+    pending = [v for row in session._ring_amp for v in row.values() if isinstance(v, torch.Tensor)]
+    assert len(pending) == 3 * 5  # the verdict, the scale and the count of optimizers skipped, a step each
+    assert sink.records == []
+    session.close()
+    assert sink.records[2]["step_skipped_part"] == {"skipped": 1, "of": 2}

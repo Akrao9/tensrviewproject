@@ -5,7 +5,7 @@ replaced by a mirrored one, and a key mirrored twice keeps its last value. Under
 value now goes to the newest step still in memory (lane AK-5), so the same must hold there, in
 either order of arrival, whether that step is the ring's last row or the one kept back when the
 ring filled (`every=1` and `every=2`), and a key the step already held from its own training is not
-replaced by a mirrored one either. Run against the stand-in trackers of `test_lane_ak1_mirror.py`.
+replaced by a mirrored one either. Run against the stand-in trackers of `capture_tracker_stand_ins.py`.
 """
 
 from __future__ import annotations
