@@ -34,7 +34,7 @@ What each entry was checked on (each layout's `checked` says which). "Read" is t
 transformers tag, in a clone of the transformers repository: 4.46.0 (the lowest version the
 `huggingface` extra allows), the last patch release of every minor version from 4.46 to 5.23, and the
 clone's main branch at 5.24.0.dev0 (commit 3a134bc of Nov 14, 2026), whose six model files are the
-same as 5.23.0's. "Run" is the tiny models of `tests/test_lane_sr2_routers_auto.py` (random weights,
+same as 5.23.0's. "Run" is the tiny models of `tests/test_routers_auto.py` (random weights,
 three training steps on CPU, the counts compared with what each model routed), on a Mac with Python
 3.12 and PyTorch 2.15.0, Nov 27, 2026: with the installed transformers 5.23.0, and with the source of
 4.46.0, 4.51.3, 4.57.6, 5.0.0, 5.6.2, 5.12.1, 5.13.1 and 5.20.2 taken from the clone at the tag and

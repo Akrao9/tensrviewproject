@@ -200,7 +200,7 @@ session.log({"train/loss": loss, "megatron/update_successful": int(update_succes
 session.step(step=iteration, lr=optimizer.param_groups[0]["lr"], skipped=not update_successful)
 ```
 
-This follows Megatron's `train_step` in `megatron/training/training.py` (at `4b11b8168`: `optimizer.step()` at line 3645, the model-parallel AND at 3676, and the learning-rate scheduler stepped only when `update_successful`, at 3691, as `skipped_iter` records). It has not been run on Megatron. The block above is run by `sdk/tests/test_lane_v8_examples.py` with a stand-in optimizer that skips its update.
+This follows Megatron's `train_step` in `megatron/training/training.py` (at `4b11b8168`: `optimizer.step()` at line 3645, the model-parallel AND at 3676, and the learning-rate scheduler stepped only when `update_successful`, at 3691, as `skipped_iter` records). It has not been run on Megatron. The block above is run by `sdk/tests/test_example_scripts.py` with a stand-in optimizer that skips its update.
 
 A step Megatron skipped (Inf or NaN gradients under its loss scaler) is still a step in the record, numbered by the iteration it was attempted at, with `step_skipped: true`, `step_skipped_by: "caller"` and `scalars["megatron/update_successful"]` 0. The detectors read it as "Steps you count yourself, and skipped steps" above says. It is your report, not a scaler's, so it never counts toward `loss_scale_trouble`, even though Megatron's own loss scaler caused it.
 

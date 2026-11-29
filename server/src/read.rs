@@ -3927,7 +3927,7 @@ impl StoreReader {
         let page = page + PAGE_WRAPPER_BYTES;
         // While it scans: the rows kept (a page and a quarter), the row group fetched and a decoded batch,
         // the batch's pages decompressed beside it; while it writes: the rows and the body they are copied
-        // into. Measured against a counting allocator (`lane_an2_round8_memory_test`).
+        // into. Measured against a counting allocator (`read_api_page_memory`).
         let scan = page + page / 4 + largest.fetch + 2 * largest.batch;
         let cost = scan.max(2 * page) + DECODE_FLOOR_BYTES;
         Ok(RowsPrepared { view, cost })

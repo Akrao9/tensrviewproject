@@ -1177,7 +1177,7 @@ class MalformedBatch(ConnectionError):
 
 
 # The server's message for a record batch its Arrow IPC reader cannot decode: `MALFORMED_BATCH` in
-# `server/src/ingest.rs`, held equal to it by `test_lane_ar4_malformed_batch_sender.py`.
+# `server/src/ingest.rs`, held equal to it by `test_sender_malformed_batch.py`.
 MALFORMED_BATCH = ("a malformed record batch, which the Arrow IPC reader cannot decode (its header names bytes or a "
                    "layout its body does not hold); nothing of it is stored and the stream ends here")
 

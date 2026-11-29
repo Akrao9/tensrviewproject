@@ -3,13 +3,13 @@
 # nextest runs each test in a process of its own, as many at a time as the machine has cores, across every test
 # program, where `cargo test` runs one test program at a time with its tests as threads of one process. What that
 # changes here, read on Nov 29, 2026 (the files named are where the tests were on that date):
-# - the counting allocators of the read API's memory tests (lane_an2_round8_memory_test.rs and
-#   lane_an2_round10_memory_test.rs) count one test's process only, so their tests no longer see each other's rows
-#   (the round-ten file's ONE_AT_A_TIME mutex is then not needed, and is harmless);
-# - the folder route's tests that use the default Flight port (lane_fr2_folder_test.rs) take a file lock in the
+# - the counting allocators of the read API's memory tests (read_api_page_memory.rs and
+#   read_api_reservation_memory.rs) count one test's process only, so their tests no longer see each other's rows
+#   (the reservation file's ONE_AT_A_TIME mutex is then not needed, and is harmless);
+# - the folder route's tests that use the default Flight port (folder/reader/) take a file lock in the
 #   target's temporary folder, which holds across processes as it did across threads;
 # - the fault points ingest.rs's test-only module arms are a process's own, so each test sees only its own;
-# - the two heaviest tests of lane_fr4_end_and_beat_test.rs are kept apart by a mutex (HEAVY), which separate
+# - the two heaviest tests of end_and_beat/runs_let_go_at_scale.rs are kept apart by a mutex (HEAVY), which separate
 #   processes do not share: the group below keeps them apart instead.
 # The group's filter names the two tests by their function names only, at the end of the test's path, so it still
 # finds them when their file is renamed or becomes a module of another test program. `cargo nextest show-config

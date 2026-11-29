@@ -1,6 +1,6 @@
 //! `tensorquill-server detect`'s input: any bytes as an Arrow IPC stream, read and judged as `main` runs
 //! `detect`, inside `decode_guard::offline` (wave AR, lane AR-4). It must return a report or an error,
-//! never panic. The ordinary suite's bounded version is `tests/aq5_generated_decode_test.rs`.
+//! never panic. The ordinary suite's bounded version is `tests/decode/generated_input.rs`.
 #![no_main]
 
 use std::io::Cursor;

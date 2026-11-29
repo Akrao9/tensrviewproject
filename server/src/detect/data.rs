@@ -1200,7 +1200,7 @@ mod tests {
     // records: through `build_evidence` for the steps a reader takes, and through
     // `detect_resume_state` alone for the negative steps only a store written before wave AG holds
     // (every reader and `detect` refuse them; the store replay still reads such a part). The cases
-    // with steps a reader takes run through both engines in `sdk/tests/test_wave_ap_detect.py`.
+    // with steps a reader takes run through both engines in `sdk/tests/test_engines_int64_data_and_resume.py`.
 
     /// One rank's rows as (attempt, step, data, learning rate, checkpoint), each JSON or nothing.
     type Row = (i64, i64, Option<Value>, Option<f64>, Option<Value>);

@@ -8,7 +8,7 @@ Two `cargo fuzz` targets, from the bytes a client sends up to the rows the detec
 - `detect_stream`: any bytes as the Arrow IPC stream `tensorquill-server detect` reads.
 
 Each must give rows (or a report) or an error and never panic. The ordinary suite runs a bounded,
-seeded version of both in `../tests/aq5_generated_decode_test.rs`, with nothing added to the
+seeded version of both in `../tests/decode/generated_input.rs`, with nothing added to the
 server's dependencies.
 
 This folder is a package with its own workspace, so the server's `Cargo.toml` and `Cargo.lock` are

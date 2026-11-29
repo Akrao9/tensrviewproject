@@ -10,7 +10,7 @@
 //! (`ingest::decode_put` gives step rows, `detect::detect_stream` a report), so a seed that the
 //! server would refuse is an error here and not a silent waste of the fuzzer's time.
 //!
-//! The rows follow `flight.py`'s protocol 5 layout, as `tests/aq5_generated_decode_test.rs` builds
+//! The rows follow `flight.py`'s protocol 5 layout, as `tests/decode/generated_input.rs` builds
 //! them, with no randomness: a seed is the same bytes on every run.
 
 use std::io::Cursor;
