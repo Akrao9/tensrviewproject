@@ -4292,10 +4292,22 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
 # who skipped a step and whether the scaler applied it (`loss_scale_trouble`, and the steps `update_spike` and
 # `stalled_weights` leave out), the clip calls (`update_spike`), the optimizer's ownership and the weights' dtypes
 # (`stalled_weights`), and the capture's own words that a router, a gradient, a layer or an update could not be
-# read (`moe_refused`, `grads_not_read`, `layers_not_read`, `update_not_read`), whose kinds then cannot say so.
+# read (`moe_refused`, `grads_not_read`, `layers_not_read`, `update_not_read`), whose kinds then cannot say so:
+# `moe_imbalance`, `starved_experts` and `grad_spike` are listed because those capture marks travel there. In
+# protocol 5's layout it also holds what a typed column could not hold (`flight._row`): a layer's or a router's
+# field the struct has no place for, or one of a type it cannot hold, and an entry that is not an object
+# (`_structs`: `non_finite` reads every number of a layer, the activation kinds and `moe_imbalance` their own
+# fields); a map entry `_SPLIT` refuses, by its value's type or, on the sender's Arrow check, by its name (a lone
+# surrogate) or an integer past the column's range (`grad_norms`, read by `non_finite`, `grad_spike` and
+# `stalled_weights`; `update_rms`, `weight_norms`, `moe`, `moe_top_k`, `replica_spread`); a scalar the
+# column holds only rounded or not at all (`_scalars`: an incident's logged values, no kind); and a whole value
+# the column refuses, a bool, other text or an integer past a float (`ts`, `lr`, `grad_norm`, `grad_scale`,
+# `data_wait` and the like), which every rule reads as absent already (`_carried`, `_finite`), so that no kind
+# reads it there. `tests/test_column_kinds_proof.py` holds the table to every golden record set and shared case.
 COLUMN_KINDS: dict[str, tuple[str, ...]] = {
     "extra_json": ("moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
-                   "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift"),
+                   "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
+                   "non_finite"),
     "layers_json": ("activation_spike", "activation_drift", "dead_activations", "non_finite"),
     "moe_stats_json": ("moe_imbalance",),
     "probe_json": ATTN_KINDS,

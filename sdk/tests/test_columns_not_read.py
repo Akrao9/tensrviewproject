@@ -38,7 +38,8 @@ SDK = Path(__file__).resolve().parents[1]
 # The kinds each column's input feeds, written out here (not read from `evidence.COLUMN_KINDS`, which they hold).
 KINDS = {
     "extra_json": ["moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
-                   "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift"],
+                   "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
+                   "non_finite"],
     "layers_json": ["activation_spike", "activation_drift", "dead_activations", "non_finite"],
     "moe_stats_json": ["moe_imbalance"],
     "probe_json": ["attention_collapse", "attention_uniform", "attention_logit_growth"],
@@ -193,7 +194,7 @@ def test_an_unreadable_extra_json_names_every_kind_it_holds_and_the_spike_found_
     assert [(i["kind"], i["step"]) for i in got["incidents"]] == [("grad_spike", 500)]
     assert got["kind_checks"]["grad_spike"]["check"] == "columns_not_read"
     # A kind whose input has a column of its own and no part in extra_json is judged as before.
-    assert got["kind_checks"]["non_finite"]["value"] == "checked"
+    assert got["kind_checks"]["repeated_steps"]["value"] == "checked"
     # Unhealthy for the spike, and the reason that the run is also degraded, naming the entry.
     assert got["run_state"]["state"] == "unhealthy"
     assert any(r["code"] == "not_checked" and "columns_not_read" in r["checks"] for r in got["run_state"]["reasons"])
