@@ -976,7 +976,8 @@ def test_a_close_cut_short_by_a_second_signal_can_be_closed_again(tmp_path, monk
     """A SIGTERM handler's `close()` inside the step's end, and a second signal (Ctrl-C twice) whose exception comes
     out of that close's flush, before the writer was told to end: the close is undone, and the job's next `close()`,
     or the `atexit` close, writes every step before the cut and the end marker. Before round 4 `_closed` stayed set,
-    every later close did nothing, and every unwritten step was lost (`every=50`: no step)."""
+    every later close did nothing, and every unwritten step was lost (`every=50`: no step). The undone close stays
+    closed to every other call and owes its end (`_close_owed`, round 5)."""
     code, lines = _code_lines("_commit")
     source = inspect.getsource(capture).splitlines()
     line = next(n for n in lines if "self._ring_ts.append" in source[n - 1])
@@ -1003,7 +1004,7 @@ def test_a_close_cut_short_by_a_second_signal_can_be_closed_again(tmp_path, monk
     fired = [False]
     with pytest.raises(KeyboardInterrupt), _cut_at(code, line, fired, action=handler):
         _step(model, opt, session, 10)
-    assert fired[0] and second[0] and not session._closed
+    assert fired[0] and second[0] and session._closed and session._close_owed
     if again == "close":
         session.close()
     else:
@@ -1011,3 +1012,102 @@ def test_a_close_cut_short_by_a_second_signal_can_be_closed_again(tmp_path, monk
     assert session._closed and session.writer_error is None
     assert [r["step"] for r in _records(path) if r.get("seq") is None] == list(range(10))
     assert read_end_marker(path)["state"] == "closed"
+
+
+def _undone_close(tmp_path: Path, tag: str, *, manual: bool = False):
+    """Ten steps, a value pending, a scalar-only record, then a close() cut short in its flush (as by a second signal):
+    the session, the model, the optimizer and the path."""
+    torch.manual_seed(0)
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    path = tmp_path / f"{tag}.jsonl"
+    session = tensorquill.init(model, run_id="undone", every=50, sink=JsonlSink(path), heartbeat_seconds=None,
+                               capture="full", auto_step=not manual)
+    for it in range(10):
+        _step(model, opt, session, it)
+        if manual:
+            session.step(lr=0.001 * (it + 1))
+    session.log(late=1.0)
+    session.log(only=7.0, step=99)
+    code, lines = _code_lines("_flush_ring")
+    fired = [False]
+    with pytest.raises(Cut), _cut_at(code, lines[0], fired):
+        session.close()
+    assert fired[0] and session._closed and session._close_owed
+    return session, model, opt, path
+
+
+def _closed_after_undo(path: Path, n: int = 10) -> list[dict]:
+    records = _records(path)
+    rows = [r for r in records if r.get("seq") is None]
+    assert [r["step"] for r in rows] == list(range(n))
+    assert [r["step"] for r in rows if "late" in r["scalars"]] == [n - 1]
+    assert len([r for r in records if r.get("seq") is not None and "only" in r["scalars"]]) == 1
+    assert read_end_marker(path)["state"] == "closed"
+    return rows
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["optimizer_hooks", "step_by_hand"])
+def test_after_an_undone_close_nothing_new_is_recorded_and_the_pending_value_keeps_its_step(tmp_path, manual):
+    """After a close() cut short and undone, the session records nothing: `log`, `data`, `flush()` and, on the manual
+    path, `step()` are the no-ops they are on a closed session, so a value logged then cannot land on the last step
+    and no step is added; what was pending when the close was cut stays pending for the close that finishes. On
+    5cf8c24 `_closed` was set back to False: step 9 carried a value logged five iterations later, and
+    `step()` recorded more steps."""
+    session, model, opt, path = _undone_close(tmp_path, f"undone-{manual}", manual=manual)
+    for it in range(10, 15):
+        _step(model, opt, session, it)
+        session.data(indices=[it])
+        session.log(after=4.0)
+        if manual:
+            session.step(lr=0.001)
+    session.flush()
+    session.close()
+    rows = _closed_after_undo(path)
+    assert not [r for r in rows if "after" in r["scalars"] or r["scalars"]["it"] >= 10]
+    assert not session._close_owed and session not in capture._open_sessions
+
+
+@pytest.mark.parametrize("cuts", [1, 2])
+@pytest.mark.parametrize("name", ["_attach_pending", "close"])
+def test_a_close_cut_at_any_line_before_the_writer_is_told_to_end_keeps_what_was_pending(tmp_path, name, cuts):
+    """A close() cut at each line of `_attach_pending` (and of `close()` up to the writer being told to end), once or
+    twice, then the close that finishes: every step written once, the value pending at the first close on the newest
+    step exactly once, the scalar-only record written once, and the file closed. On 5cf8c24 a cut in
+    `_attach_pending` after it had taken the value out lost it."""
+    code, lines = _code_lines(name)
+    if name == "close":
+        source = inspect.getsource(capture).splitlines()
+        start = next(n for n in lines if source[n - 1].strip() == "for undo in (")
+        end = next(n for n in lines if n > start and source[n - 1].strip() == "except BaseException:")
+        lines = [n for n in lines if start <= n < end]
+    fired = 0
+    for line in lines:
+        torch.manual_seed(0)
+        model = nn.Linear(4, 1)
+        opt = torch.optim.SGD(model.parameters(), lr=0.001)
+        path = tmp_path / f"attach-{name}-{line}-{cuts}.jsonl"
+        session = tensorquill.init(model, run_id="attach", every=50, sink=JsonlSink(path), heartbeat_seconds=None,
+                                   capture="full")
+        for it in range(10):
+            _step(model, opt, session, it)
+        session.log(late=1.0)
+        session.log(only=7.0, step=99)
+        hit = False
+        for _ in range(cuts):
+            once = [False]
+            try:
+                with _cut_at(code, line, once):
+                    session.close()
+            except Cut:
+                pass
+            hit = hit or once[0]
+            if not once[0]:
+                break
+        session.close()
+        if not hit:
+            continue
+        fired += 1
+        assert session.writer_error is None, f"line {line}: {session.writer_error!r}"
+        _closed_after_undo(path)
+    assert fired >= 3
