@@ -48,6 +48,54 @@ def watchdog(**expect):
 
 
 
+def raw_report(value_at, place):
+    """A report's text, as bytes, with `value_at` (bytes) as the value of a key the reader passes over (`place`
+    "top") or of a field of an incident beside its kind (`place` "incident")."""
+    head = (b'"schema_version":1,"source":"tensorquill-server","engine":"python","run_id":"judge-run","rank":0,'
+            b'"attempt":1,"last_step":9,"not_checked":[],"kind_checks":{}')
+    if place == "top":
+        return b'{"x":' + value_at + b',' + head + b',"incidents":[{"kind":"grad_spike","step":3}]}'
+    return b'{' + head + b',"incidents":[{"kind":"grad_spike","step":3,"x":' + value_at + b'}]}'
+
+
+def nested(depth, place):
+    """Arrays nested so that the report's whole nesting, its own braces among it, is `depth`."""
+    inner = depth - (1 if place == "top" else 3)
+    return b"[" * inner + b"]" * inner
+
+
+# What a key passed over may hold: faults no reader of the server reads (each refused by serde_json::Value, and so
+# by the read API, the catalog and the take-up at a start), and their valid neighbours. serde_json reads a nesting of
+# at most 127 (128 is refused).
+FAULTS = [("invalid_utf8", lambda place: b'"\xff\xfe"'), ("lone_surrogate", lambda place: b'"\\udc80"'),
+          ("number_out_of_range", lambda place: b"1e400"), ("nested_128", lambda place: nested(128, place))]
+NEIGHBOURS = [("surrogate_pair", lambda place: b'"\\ud83d\\ude00"'),
+              ("largest_number", lambda place: b"1e308"), ("nested_127", lambda place: nested(127, place))]
+
+
+def unreadable_steps():
+    steps = [put(report=report(last_step=9, incidents=[{"kind": "non_finite", "step": 1}]))]
+    for place in ("top", "incident"):
+        for name, value in FAULTS:
+            steps.append(put(raw_hex=raw_report(value(place), place).hex(), expect=400, code="bad_request",
+                             names="not JSON", fault=f"{name} at {place}"))
+    steps += [{"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "strict": True}},
+              {"do": "incidents", "expect": {"kinds": [[0, "non_finite"]]}}]
+    for place in ("top", "incident"):
+        for name, value in NEIGHBOURS:
+            steps += [put(raw_hex=raw_report(value(place), place).hex(), neighbour=f"{name} at {place}"),
+                      {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "strict": True}},
+                      {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"]]}},
+                      put(report=report(last_step=9, incidents=[{"kind": "non_finite", "step": 1}])),
+                      {"do": "incidents", "expect": {"kinds": [[0, "non_finite"]]}}]
+    steps += [put(raw_hex=raw_report(NEIGHBOURS[2][1]("incident"), "incident").hex()), put(rank=1),
+              watchdog(state="unhealthy", unknown_ranks=[]),
+              {"do": "restart", "token": "ok"},
+              watchdog(summary="active", state="unhealthy", unknown_ranks=[]),
+              {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "strict": True}}]
+    return steps
+
+
 # The base binary's answers (main at 9cf4507, no token, `--no-detect`), recorded by lane 2S on Nov 30, 2026: each request
 # sent alone on its connection with no `Connection` header, its status, `Allow` and error code. With no token a server
 # gives the same, but a PUT on one of the intake's two paths, which is `404` (I1); with the token, every request not on
@@ -228,22 +276,33 @@ CASES = [
                {"do": "report", "rank": 1, "expect": {"status": 200, "last_step": 5, "behind": True}},
                put(rank=1, report=report(last_step=4), expect=409, code="report_before_held"),
                watchdog(state="unhealthy", unknown_ranks=[0, 1])]},
-    {"name": "report_ahead_of_the_store_is_taken", "rules": ["I3"],
-     "why": "Decided by lane 2S (the contract is silent): a report whose last_step is past the newest stored part is"
-            " taken and not behind; the judge reads only stored parts, so it means a judge's fault, not a refusal.",
+    {"name": "report_ahead_of_the_store_is_409", "rules": ["I5b"],
+     "why": "I5b (the coordinator, Nov 30, 2026): a report that stops after the newest part stored for its attempt is"
+            " 409 report_ahead_of_store, and nothing is held or written; the report of the stored step is then taken,"
+            " and one ahead is still refused beside it.",
      "server": {"token": "ok", "no_detect": True},
-     "steps": [put(report=report(last_step=50)),
-               {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 50, "behind": False}},
+     "steps": [put(report=report(last_step=50), expect=409, code="report_ahead_of_store", names="ahead of the store"),
+               {"do": "report", "rank": 0, "expect": {"status": 404}},
+               watchdog(unknown_ranks=[0, 1]),
+               put(), put(report=report(last_step=10), expect=409, code="report_ahead_of_store"),
+               {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "behind": False}},
                watchdog(unknown_ranks=[1])]},
-    {"name": "report_of_an_attempt_not_stored_is_taken_and_judges_nothing", "rules": ["I3", "I5"],
-     "why": "Decided by lane 2S (the contract is silent): a report of an attempt the rank never stored is taken while"
-            " nothing else is held, and judges nothing, since the status names another attempt; it is placed before"
-            " every stored attempt, so a report of a stored attempt replaces it and it is then 409.",
+    {"name": "report_of_an_attempt_not_stored_is_409", "rules": ["I5b"],
+     "why": "I5b: a report of an attempt the store holds no part of for the rank is ahead of the store: 409, nothing"
+            " held or written, also beside a report held.",
      "server": {"token": "ok", "no_detect": True},
-     "steps": [put(report=report(attempt=7, incidents=[{"kind": "grad_spike", "step": 3}])),
-               watchdog(state="unhealthy", unknown_ranks=[0, 1]),
-               put(), watchdog(state="unknown", unknown_ranks=[1]),
-               put(report=report(attempt=7), expect=409, code="report_before_held")]},
+     "steps": [put(report=report(attempt=7, incidents=[{"kind": "grad_spike", "step": 3}]), expect=409,
+                   code="report_ahead_of_store", names="attempt 7"),
+               {"do": "report", "rank": 0, "expect": {"status": 404}},
+               watchdog(state="unknown", unknown_ranks=[0, 1]),
+               put(), put(report=report(attempt=7), expect=409, code="report_ahead_of_store"),
+               watchdog(state="unknown", unknown_ranks=[1])]},
+    {"name": "report_with_no_last_step_is_behind_not_ahead", "rules": ["I4", "I5b"],
+     "why": "Decided by lane 2S: a report whose last_step is null judged no step, so it is before every stored part:"
+            " taken, and read behind, never ahead.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": [put(report=report(last_step=None)),
+               {"do": "report", "rank": 0, "expect": {"status": 200, "behind": True}}]},
     {"name": "store_write_that_fails_is_503", "rules": ["I7"],
      "why": "A store write that fails is 503 and nothing is held; the same report taken once the store takes it.",
      "server": {"token": "ok", "no_detect": True},
@@ -289,14 +348,18 @@ CASES = [
                watchdog(summary="active", state="unhealthy", unknown_ranks=[], ranks_compared=[0, 1], replica=True),
                put(report=report(last_step=5), expect=409, code="report_before_held")]},
     {"name": "a_restart_leaves_a_stale_stored_report", "rules": ["I8"],
-     "why": "A stored report before the rank's newest part, or of another attempt, is not taken at a start.",
+     "why": "A stored report before the rank's newest part, or of another attempt, is not taken at a start: its"
+            " incidents are not listed (a report held is listed even when it is not current, so taking one up would"
+            " make the run unhealthy), and its rank reads unknown.",
      "server": {"token": "ok", "no_detect": True},
      "steps": [put(), put(rank=1), watchdog(unknown_ranks=[]),
                {"do": "stop"},
-               {"do": "edit_stored_report", "rank": 0, "set": {"last_step": 5}},
-               {"do": "edit_stored_report", "rank": 1, "set": {"attempt": 2}},
+               {"do": "edit_stored_report", "rank": 0,
+                "set": {"last_step": 5, "incidents": [{"kind": "grad_spike", "step": 3}]}},
+               {"do": "edit_stored_report", "rank": 1,
+                "set": {"attempt": 2, "incidents": [{"kind": "non_finite", "step": 3}]}},
                {"do": "start", "token": "ok"},
-               watchdog(summary="active", unknown_ranks=[0, 1], reason_has=JUDGE_WORDS),
+               watchdog(summary="active", state="unknown", unknown_ranks=[0, 1], reason_has=JUDGE_WORDS),
                put(report=report(last_step=5)), put(rank=1)]},
     {"name": "a_finished_run_reads_judged_after_a_restart_with_no_judge", "rules": ["I8"],
      "why": "A finished run judged by the judge keeps its judged state after a restart of the bare binary with"
@@ -365,6 +428,28 @@ CASES = [
      "steps": [put(path_run="a" * 300, report=report(run_id="a" * 300), expect=404, code="not_found"),
                cross({"duplicate_batches": None, "ranks_compared": [], "replica": None}, path_run="a" * 300,
                      expect=404, code="not_found")]},
+    {"name": "a_report_no_reader_can_read_is_400", "rules": ["I3"],
+     "why": "Lane 2S, third round: every body answered 204 is one every reader of the server reads back (GET .../report"
+            " 200 and a strict JSON parser, the catalog's /incidents, the take-up at a start); a report with invalid"
+            " UTF-8, a lone surrogate escape (which Python's json.dumps writes for a string holding one), a number no"
+            " double holds, or nesting past serde_json's limit, anywhere in it, is 400 and leaves the stored and held"
+            " report as they were; the valid neighbours of each are taken.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": unreadable_steps()},
+    {"name": "a_whole_body_then_a_half_close_is_answered", "rules": ["I3", "I7"],
+     "why": "A request whose head and declared body have arrived is answered whole and acted on, whatever the client"
+            " then does with its sending side: the head, then the body in a second send, then a half-close, 30 times;"
+            " a refusal is answered the same way.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": [{"do": "split_half_close", "repeat": 30, "auth": "token", "expect": 204, "stored": True},
+               {"do": "split_half_close", "repeat": 30, "auth": "wrong", "expect": 401},
+               {"do": "split_half_close", "repeat": 30, "auth": "none", "expect": 401}]},
+    {"name": "without_a_token_a_split_put_is_answered", "rules": ["I1"],
+     "why": "With no token, a PUT on an intake path sent as a head, then its body, then a half-close is answered 404,"
+            " 30 times of 30.",
+     "server": {"token": None, "no_detect": True},
+     "steps": [{"do": "split_half_close", "repeat": 30, "auth": "token", "expect": 404},
+               {"do": "split_half_close", "repeat": 30, "auth": "none", "expect": 404}]},
     {"name": "a_body_that_never_finishes_frees_the_intake", "rules": ["I3", "I7"],
      "why": "A body its connection ends inside (closed, half-closed, closed after a wait, a chunked body cut) is 400"
             " at once and gives the intake back; one that stalls is 408 after 5 s with nothing coming; after each,"
@@ -428,7 +513,12 @@ def main() -> None:
             " `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs"
             " stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored;"
             " `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds,"
-            " having written `line` once."
+            " having written `line` once. `raw_hex` is a body given as hex (its `fault` or `neighbour` says what it holds);"
+            " a `report` step with `strict` also reads the body with a strict JSON parser (no NaN or infinity, no"
+            " number a double does not hold, every string valid UTF-8). `split_half_close` sends, `repeat` times on"
+            " fresh connections, a rank 0 report PUT's head, then (20 ms later) its body holding \"n\": the try's"
+            " number, then a half-close, and expects every answer to be `expect`; with `stored`, the stored"
+            " incidents.json holds that try's \"n\" after each."
         ),
         "run": RUN,
         "steps": 10,

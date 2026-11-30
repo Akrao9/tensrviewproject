@@ -425,6 +425,12 @@ impl Harness {
         if let Some(raw) = step["raw"].as_str() {
             return raw.as_bytes().to_vec();
         }
+        if let Some(hex) = step["raw_hex"].as_str() {
+            return (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect();
+        }
         let mut body = json!({
             "schema_version": 1, "source": "tensorquill-server", "engine": "python", "run_id": self.run,
             "rank": step["rank"], "attempt": 1, "last_step": self.document["steps"].as_i64().unwrap() - 1,
@@ -578,6 +584,39 @@ impl Harness {
                     }
                 }
             }
+            "split_half_close" => {
+                let token = match step["auth"].as_str() {
+                    Some("token") => self.document["token"].as_str(),
+                    Some("wrong") => self.document["wrong_token"].as_str(),
+                    _ => None,
+                };
+                for number in 0..step["repeat"].as_i64().unwrap() {
+                    let body = self.report_body(&json!({"rank": 0, "report": {"n": number}}));
+                    let mut head = format!(
+                        "PUT /v1/judge/runs/{}/ranks/0/report HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n",
+                        self.run,
+                        self.address,
+                        body.len()
+                    );
+                    if let Some(token) = token {
+                        head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let mut stream = self.connect();
+                    stream.write_all(head.as_bytes()).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    stream.write_all(&body).unwrap();
+                    stream.shutdown(std::net::Shutdown::Write).unwrap();
+                    let (found, _) = read_one(&mut stream, "PUT", Vec::new());
+                    assert_eq!(found["status"], step["expect"], "{what}: try {number}: {found}");
+                    if step["stored"] == true {
+                        let stored: Value =
+                            serde_json::from_slice(&std::fs::read(self.rank_folder(0).join("incidents.json")).unwrap())
+                                .unwrap();
+                        assert_eq!(stored["n"], number, "{what}: try {number}");
+                    }
+                }
+            }
             "stall" => {
                 for _ in 0..step["count"].as_i64().unwrap() {
                     let stream = self.start_cut(false);
@@ -656,6 +695,7 @@ impl Harness {
                     if let Some(behind) = expect.get("behind") {
                         assert_eq!(found.get("behind").cloned().unwrap_or(json!(false)), *behind, "{found}");
                     }
+                    // `answer.json()` is serde_json's, which refuses what a strict parser refuses (`strict`).
                 }
             }
             "incidents" => {

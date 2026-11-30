@@ -68,6 +68,16 @@ pub struct StoredPart {
     pub location: Path,
 }
 
+/// A rank's parts as the judge's intake reads them ([`Storage::newest_part`]).
+#[derive(Clone, Debug)]
+pub struct StoredParts {
+    /// `(attempt, last step)` of the newest part: the attempt last in `order` among those with a part.
+    pub newest: (i64, i64),
+    pub order: AttemptOrder,
+    /// Each attempt with a part, and the highest last step its parts' names give.
+    pub last_steps: std::collections::BTreeMap<i64, i64>,
+}
+
 /// Which family a stored object of a rank is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectFamily {
@@ -829,32 +839,35 @@ impl Storage {
         self.order_of(run_id, rank, stored).await
     }
 
-    /// The newest part of a rank and the rank's order of attempts (`attempt_order`): `(attempt, last step)`
-    /// of the attempt that comes last in that order among those with a part, its last step the highest its
-    /// parts' names give (`i64::MAX` when none of its names gives one, so no report reads current beside
-    /// it); none when the rank has no part. One listing of the rank's folder and one read of its
-    /// `attempts.json`. For the judge's intake (one-engine contract I3 to I5, I8).
-    pub async fn newest_part(&self, run_id: &str, rank: i32) -> Result<Option<((i64, i64), AttemptOrder)>, Error> {
+    /// What a rank's parts say for the judge's intake (one-engine contract I3 to I5b, I8): the rank's order of
+    /// attempts (`attempt_order`); each attempt with a part and the highest last step its parts' names give
+    /// (`i64::MAX` when none of them gives one, so no report reads current or ahead beside it); and the newest, the
+    /// attempt that comes last in that order among them. None when the rank has no part. One listing of the rank's
+    /// folder and one read of its `attempts.json`.
+    pub async fn newest_part(&self, run_id: &str, rank: i32) -> Result<Option<StoredParts>, Error> {
         let parts = self.list_parts(run_id, rank).await?;
         if parts.is_empty() {
             return Ok(None);
         }
         let order = self.order_of(run_id, rank, distinct_attempts(&parts)).await?;
+        let mut last_steps: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+        for part in &parts {
+            let last = name_steps(&part.location).map_or(i64::MAX, |(_, last)| last);
+            let entry = last_steps.entry(part.attempt).or_insert(last);
+            *entry = (*entry).max(last);
+        }
         let place = |attempt: i64| order.position(attempt).unwrap_or(usize::MAX);
-        let Some(attempt) = parts
+        let Some((&attempt, &last)) = last_steps
             .iter()
-            .map(|part| part.attempt)
-            .max_by_key(|attempt| (place(*attempt), *attempt))
+            .max_by_key(|(attempt, _)| (place(**attempt), **attempt))
         else {
             return Ok(None);
         };
-        let last = parts
-            .iter()
-            .filter(|part| part.attempt == attempt)
-            .map(|part| name_steps(&part.location).map_or(i64::MAX, |(_, last)| last))
-            .max()
-            .unwrap_or(i64::MAX);
-        Ok(Some(((attempt, last), order)))
+        Ok(Some(StoredParts {
+            newest: (attempt, last),
+            order,
+            last_steps,
+        }))
     }
 
     /// `attempt_order` for attempts already listed.

@@ -23,7 +23,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 /// The environment variable the token is read from at the start.
@@ -191,13 +191,43 @@ macro_rules! any_other {
     };
 }
 
+/// Any JSON value read and kept nothing of, as strictly as `serde_json::Value` reads it: every value goes through
+/// the same `deserialize_any` a `Value` does, so a string is checked as UTF-8 with its escapes (a lone surrogate
+/// refused), a number must be one an `f64` holds (`1e400` refused), and arrays and objects count against the same
+/// depth limit of 128. (`serde::de::IgnoredAny` skips values without those checks: lane 2S's third round found
+/// reports taken that the server's own readers then could not read.)
+struct Strict;
+
+impl<'de> DeserializeSeed<'de> for Strict {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Strict {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    any_other!(());
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        pass_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        pass_map(map)
+    }
+}
+
 fn pass_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
-    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    while seq.next_element_seed(Strict)?.is_some() {}
     Ok(())
 }
 
 fn pass_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
-    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    while map.next_key_seed(Strict)?.is_some() {
+        map.next_value_seed(Strict)?;
+    }
     Ok(())
 }
 
@@ -237,7 +267,7 @@ impl<'de> Visitor<'de> for TopSeed {
                 "not_checked" => top.not_checked = Some(map.next_value_seed(ListSeed("check"))?),
                 "kind_checks" => top.kind_checks_object = Some(map.next_value_seed(IsObject)?),
                 _ => {
-                    map.next_value::<IgnoredAny>()?;
+                    map.next_value_seed(Strict)?;
                 }
             }
         }
@@ -306,7 +336,7 @@ impl<'de> Visitor<'de> for EntryName {
             if key == self.0 {
                 found = map.next_value_seed(StringOrNone)?;
             } else {
-                map.next_value::<IgnoredAny>()?;
+                map.next_value_seed(Strict)?;
             }
         }
         Ok(found)
@@ -395,7 +425,8 @@ fn integer(value: Option<&Value>) -> Option<i64> {
 ///
 /// The text is read once, as a stream: no tree of it is built, only the small keys' values, the incidents'
 /// kinds and the `not_checked` entries' checks are kept (lane 2S's second round: a tree of a 64 MiB report of
-/// small entries is many times its size).
+/// small entries is many times its size). Every other value is read as strictly as a `serde_json::Value` reads it
+/// (`Strict`), so a report taken is one each reader of the server reads back; one it is not is `400`.
 pub fn read_report(text: &[u8], run_id: &str, rank: i32) -> Result<ReportFacts, Refusal> {
     let mut deserializer = serde_json::Deserializer::from_slice(text);
     let top = TopSeed
@@ -553,6 +584,73 @@ mod tests {
             .unwrap_err()
             .message
             .contains("rank"));
+    }
+
+    /// The rule of lane 2S's third round: a report the reader takes is one `serde_json::Value` reads, and one it
+    /// cannot read is refused, wherever in the report the fault is (a key the reader passes over, or a field of an
+    /// incident beside its kind); the valid neighbours of each fault are taken.
+    #[test]
+    fn a_report_is_taken_only_if_a_value_reads_it() {
+        let deep = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let rest =
+            r#""schema_version":1,"source":"tensorquill-server","run_id":"r","rank":0,"attempt":1,"last_step":9"#;
+        // Where the fault goes: a key passed over, and a field of an incident.
+        type Place<'a> = Box<dyn Fn(&[u8]) -> Vec<u8> + 'a>;
+        let places: [Place; 2] = [
+            Box::new(|value: &[u8]| {
+                [
+                    &b"{\"x\":"[..],
+                    value,
+                    format!(",{rest},\"incidents\":[],\"not_checked\":[],\"kind_checks\":{{}}}}").as_bytes(),
+                ]
+                .concat()
+            }),
+            Box::new(|value: &[u8]| {
+                [
+                    format!("{{{rest},\"incidents\":[{{\"kind\":\"grad_spike\",\"x\":").as_bytes(),
+                    value,
+                    &b"}],\"not_checked\":[],\"kind_checks\":{}}"[..],
+                ]
+                .concat()
+            }),
+        ];
+        let bad: Vec<Vec<u8>> = vec![
+            b"\"\xff\xfe\"".to_vec(),
+            b"\"\\udc80\"".to_vec(),
+            b"1e400".to_vec(),
+            deep(130).into_bytes(),
+        ];
+        let good: Vec<Vec<u8>> = vec![
+            b"\"\\ud83d\\ude00\"".to_vec(),
+            b"1e308".to_vec(),
+            deep(120).into_bytes(),
+        ];
+        for place in &places {
+            for value in &bad {
+                let text = place(value);
+                assert!(serde_json::from_slice::<Value>(&text).is_err());
+                let refused = read_report(&text, "r", 0).unwrap_err();
+                assert!(
+                    refused.message.starts_with("the body is not JSON"),
+                    "{}",
+                    refused.message
+                );
+            }
+            for value in &good {
+                let text = place(value);
+                assert!(serde_json::from_slice::<Value>(&text).is_ok());
+                assert!(read_report(&text, "r", 0).is_ok(), "{}", String::from_utf8_lossy(&text));
+            }
+            // The depth limit is the same one: the deepest each takes at this place is the same.
+            let deepest = |reads: &dyn Fn(&[u8]) -> bool| {
+                (1..200)
+                    .take_while(|depth| reads(&place(deep(*depth).as_bytes())))
+                    .last()
+            };
+            let value = deepest(&|text| serde_json::from_slice::<Value>(text).is_ok());
+            assert_eq!(value, deepest(&|text| read_report(text, "r", 0).is_ok()));
+            assert!(value.is_some_and(|depth| depth > 120 && depth < 130), "{value:?}");
+        }
     }
 
     #[test]

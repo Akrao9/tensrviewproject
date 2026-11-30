@@ -110,25 +110,28 @@
 //! not `GET` or `HEAD`). With a token, every path but the two is answered as before too.
 //!
 //! A body is read whole before it is judged: past [`crate::judge::BODY_CAP`] (64 MiB), declared or sent, it is
-//! `413`. The client's end of input reaches hyper while a body is read (the connection otherwise holds it back while
-//! a request is in progress, "Pipelined requests" above), so a body its connection ends inside (the client closed,
-//! half-closed, or was killed) is `400` at once; one of which nothing comes for [`JUDGE_BODY_IDLE`] (5 s), or that
-//! is not whole within [`JUDGE_BODY_WHOLE`] (60 s), is `408`; and one still being read when the read API stops is
-//! `503 stopping` at once, so a stop is not held up by it. One body is read and handled at a time; a second call
-//! waits for it at most `busy_after` (2 s), then `503 busy`, so while a body stalls the others are refused until
-//! its 5 s run out. The answer to every `PUT` on the two paths closes its connection (`Connection: close`): a body's
-//! bytes are not request heads, and the connection's count of heads would otherwise take them for one. A refused
-//! `PUT` whose body was not read and is at most [`SMALL_BODY`] is read (for at most a second) before the answer, so
-//! that its client reads the answer rather than a reset.
+//! `413`. The client's end of input is held back from hyper while a request is in progress, as for every request
+//! ("Pipelined requests" above), so a request whose head and body have arrived is answered whole and acted on
+//! whatever the client then does with its sending side (lane 2S's third round: letting the end through while a body
+//! was read made hyper drop the answer it owed). The body's read watches for that end itself (`Shared::ended`): a
+//! body not whole within 250 ms of it (`JUDGE_BODY_AFTER_END`) was cut by the client (closed, half-closed or killed
+//! inside it) and is `400`; one of which nothing comes for [`JUDGE_BODY_IDLE`] (5 s), or that is not whole within
+//! [`JUDGE_BODY_WHOLE`] (60 s), is `408`; and one still being read when the read API stops is `503 stopping` at
+//! once, so a stop is not held up by it. One body is read and handled at a time; a second call waits for it at most
+//! `busy_after` (2 s), then `503 busy`, so while a body stalls the others are refused until its 5 s run out. The
+//! answer to every `PUT` on the two paths closes its connection (`Connection: close`): a body's bytes are not request
+//! heads, and the connection's count of heads would otherwise take them for one. A refused `PUT` whose body was not
+//! read and is at most [`SMALL_BODY`] is read (for at most a second) before the answer, so that its client reads the
+//! answer rather than a reset.
 //!
 //! What a report costs, measured with a 64 MiB report of 2,164,789 one-line incidents (debug build, Apple M1 Pro,
 //! macOS, Nov 30, 2026, the process's RSS): the intake itself reads the text as a stream and keeps no tree of it
 //! ([`crate::judge::read_report`]; until lane 2S's second round a tree of it was built, many times the text): the
-//! body, and each incident's kind as a string for the run state, 182 to 183 MiB at the most with the catalog and the
-//! status file off (two runs). Each status pass then copies the kinds of every report held (`Ingest::write_statuses`, the run state),
+//! body, and each incident's kind as a string for the run state, 181 to 183 MiB at the most with the catalog and the
+//! status file off (four runs, two of them after the third round made the reader strict). Each status pass then copies the kinds of every report held (`Ingest::write_statuses`, the run state),
 //! 474 MiB at the most with the catalog off (one run); and the catalog parses the stored report whole, as it does the
-//! server's own: with both on, the default, 1,019 to 1,097 MiB at the most during the PUT and 1,486 to 2,451 MiB while
-//! the report was then read back whole (`GET .../report`, three runs). This Mac's allocator keeps freed blocks: the
+//! server's own: with both on, the default, 994 to 1,097 MiB at the most during the PUT and 1,486 to 2,451 MiB while
+//! the report was then read back whole (`GET .../report`, five runs). This Mac's allocator keeps freed blocks: the
 //! process stayed at 1.0 to 1.8 GB after. The text alone (64 MiB) and the kinds are what the intake adds; the rest is
 //! what the status passes and the catalog spend on any report with that many incidents.
 //!
@@ -1152,6 +1155,9 @@ struct Shared {
     timeouts: Timeouts,
     state: std::sync::Mutex<ConnState>,
     changed: tokio::sync::Notify,
+    /// The client has ended its side (its end of input was read), whether or not it was passed on to hyper: a
+    /// judge's body read sees it ([`read_judge_body`]) while hyper does not.
+    ended: tokio::sync::watch::Sender<bool>,
     #[cfg(unix)]
     fd: std::os::fd::RawFd,
 }
@@ -1191,9 +1197,6 @@ struct ConnState {
     write_waker: Option<std::task::Waker>,
     /// The client closed its side while a request was in progress: told to hyper once it is answered.
     eof_held: bool,
-    /// A request's body is being read (the judge's intake, `BodyOpen`): the client's end of input goes to hyper at
-    /// once, so the body's read ends rather than waiting for an end that is held back.
-    body_open: bool,
     /// A timer ran out, or the connection was cut: every read and write fails from now on.
     expired: bool,
     /// The stream is dropped (its descriptor closed or about to be).
@@ -1367,18 +1370,6 @@ impl Shared {
         }
     }
 
-    /// A body is being read, or no longer (`BodyOpen`). As it starts, a reader waiting on an end of input held back
-    /// is woken, to pass it on.
-    fn body_open(&self, open: bool) {
-        let mut state = self.lock();
-        state.body_open = open;
-        let waker = if open { state.read_waker.take() } else { None };
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
     /// A request's answer has been written to the socket (or dropped with the connection).
     fn end(&self) {
         let mut state = self.lock();
@@ -1522,12 +1513,12 @@ impl TimedIo {
                 answer_acknowledged: 0,
                 write_waker: None,
                 eof_held: false,
-                body_open: false,
                 expired: false,
                 closed: false,
                 read_waker: None,
             }),
             changed: tokio::sync::Notify::new(),
+            ended: tokio::sync::watch::Sender::new(false),
         });
         tokio::spawn(watch(Arc::clone(&shared)));
         Self {
@@ -1561,7 +1552,7 @@ impl AsyncRead for TimedIo {
                 return Poll::Ready(Err(timed_out()));
             }
             if state.eof_held {
-                if (state.in_flight == 0 && !state.head_owed()) || state.body_open {
+                if state.in_flight == 0 && !state.head_owed() {
                     return Poll::Ready(Ok(()));
                 }
                 state.read_waker = Some(cx.waker().clone());
@@ -1577,7 +1568,8 @@ impl AsyncRead for TimedIo {
                     // The client closed its side. With a request in progress, or a head read that the
                     // service has not begun (pipelined, or in hyper's buffer), hyper is told once every
                     // answer owed is written (hyper's own rule would drop the answer).
-                    if (state.in_flight > 0 || state.head_owed()) && !state.body_open {
+                    this.shared.ended.send_replace(true);
+                    if state.in_flight > 0 || state.head_owed() {
                         state.eof_held = true;
                         state.read_waker = Some(cx.waker().clone());
                         drop(state);
@@ -1918,24 +1910,6 @@ fn authorized(headers: &HeaderMap, token: &JudgeToken) -> bool {
     token.matches(&rest[start..])
 }
 
-/// While held, a body is being read on the connection: the client's end of input goes to hyper at once (the
-/// connection otherwise holds it back while a request is in progress), so a body its client ends early fails at
-/// once rather than never.
-struct BodyOpen(Arc<Shared>);
-
-impl BodyOpen {
-    fn new(shared: &Arc<Shared>) -> Self {
-        shared.body_open(true);
-        Self(Arc::clone(shared))
-    }
-}
-
-impl Drop for BodyOpen {
-    fn drop(&mut self) {
-        self.0.body_open(false);
-    }
-}
-
 /// A request on one of the intake's paths answered (one-engine contract I1 to I7): `204` with no body once the intake
 /// took it, or the error. Every answer to a `PUT` closes its connection (the module's "The judge's intake"); a body
 /// that was not read and is at most [`SMALL_BODY`] is read first, for at most a second.
@@ -1956,8 +1930,11 @@ async fn judge_request(
             .get(header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
         if declared.is_some_and(|length| length <= SMALL_BODY) {
-            let _open = BodyOpen::new(shared);
-            let _ = tokio::time::timeout(Duration::from_secs(1), read_body(rest, SMALL_BODY)).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_judge_body(api, rest, declared.map(|length| length as u64), SMALL_BODY, shared),
+            )
+            .await;
         }
     }
     let mut response = match outcome {
@@ -2001,53 +1978,57 @@ async fn judge_request(
     response
 }
 
-/// A body read whole, or `413` once it is past `cap`; one the connection ends inside is `400`.
-async fn read_body(body: Body, cap: usize) -> Result<Vec<u8>, ReadError> {
-    use futures::StreamExt;
-    let mut stream = body.into_data_stream();
-    let mut out = Vec::new();
-    while let Some(piece) = stream.next().await {
-        let piece = piece.map_err(|_| body_cut())?;
-        if out.len() + piece.len() > cap {
-            return Err(too_large());
-        }
-        out.extend_from_slice(&piece);
-    }
-    Ok(out)
-}
-
 fn body_cut() -> ReadError {
     ReadError::new(400, "bad_request", "the connection ended inside the body")
 }
 
-/// A judge's body read whole, the end of input passed on as it comes ([`BodyOpen`]): `413` past `cap`; `400`
-/// when the connection ends inside it; `408` when no piece of it comes for [`JUDGE_BODY_IDLE`] or it is not whole
-/// within [`JUDGE_BODY_WHOLE`]; `503 stopping` when the read API stops meanwhile. Room for a declared length is
-/// taken at once, so the buffer is never grown by doubling.
+/// How long the rest of a body may take to come through hyper once the client has ended its side: what was sent
+/// before the end is already read, so a body still not whole after this was cut by the client's end.
+const JUDGE_BODY_AFTER_END: Duration = Duration::from_millis(250);
+
+/// A judge's body read whole: `413` past `cap`; `400` when the client ends its side inside it (the body not
+/// whole within [`JUDGE_BODY_AFTER_END`] of its end); `408` when no piece of it comes for [`JUDGE_BODY_IDLE`] or it is
+/// not whole within [`JUDGE_BODY_WHOLE`]; `503 stopping` when the read API stops meanwhile. Room for a declared length
+/// is taken at once, so the buffer is never grown by doubling.
+///
+/// The client's end of input is never passed to hyper here: as for every request, it reaches hyper only once the
+/// answer is written (the module's "Pipelined requests"), so a body sent whole and then followed by a half-close is
+/// answered whole. The read watches for the end itself (`Shared::ended`) and gives up the body only if the body is
+/// then not whole.
 async fn read_judge_body(
     api: &Api,
     body: Body,
     declared: Option<u64>,
+    cap: usize,
     shared: &Arc<Shared>,
 ) -> Result<Vec<u8>, ReadError> {
     use futures::StreamExt;
-    let _open = BodyOpen::new(shared);
     let mut closing = api.closing.subscribe();
     let stopped = async move {
         let _ = closing.wait_for(|closing| *closing).await;
     };
     tokio::pin!(stopped);
+    let mut ended = shared.ended.subscribe();
+    let mut ended_at: Option<Instant> = None;
     let whole = Instant::now() + JUDGE_BODY_WHOLE;
     let mut stream = body.into_data_stream();
-    let mut out = Vec::with_capacity(declared.map_or(0, |length| length.min(BODY_CAP as u64) as usize));
+    let mut out = Vec::with_capacity(declared.map_or(0, |length| length.min(cap as u64) as usize));
     loop {
-        let until = (Instant::now() + JUDGE_BODY_IDLE).min(whole);
+        let mut until = (Instant::now() + JUDGE_BODY_IDLE).min(whole);
+        if let Some(at) = ended_at {
+            until = until.min(at + JUDGE_BODY_AFTER_END);
+        }
         let next = tokio::select! {
             biased;
             () = &mut stopped => return Err(stopping()),
             next = tokio::time::timeout_at(until, stream.next()) => next,
+            _ = ended.wait_for(|ended| *ended), if ended_at.is_none() => {
+                ended_at = Some(Instant::now());
+                continue;
+            }
         };
         match next {
+            Err(_) if ended_at.is_some() => return Err(body_cut()),
             Err(_) => {
                 let why = if Instant::now() >= whole {
                     format!("the body was not whole within {} s", JUDGE_BODY_WHOLE.as_secs())
@@ -2059,7 +2040,7 @@ async fn read_judge_body(
             Ok(None) => return Ok(out),
             Ok(Some(Err(_))) => return Err(body_cut()),
             Ok(Some(Ok(piece))) => {
-                if out.len() + piece.len() > BODY_CAP {
+                if out.len() + piece.len() > cap {
                     return Err(too_large());
                 }
                 out.extend_from_slice(&piece);
@@ -2116,15 +2097,11 @@ async fn judge_answer(
             format!("{} is not served: the judge's paths take PUT", request.method),
         ));
     }
-    let (run_id, rank) = match &target {
-        JudgeTarget::Report(run_id, rank) => (run_id.as_str(), Some(parse_rank(rank)?)),
-        JudgeTarget::CrossRank(run_id) => (run_id.as_str(), None),
+    let rank = match &target {
+        JudgeTarget::Report(_, rank) => Some(parse_rank(rank)?),
+        JudgeTarget::CrossRank(_) => None,
     };
     Query::parse(request.uri.query()).only(&[])?;
-    // A run ID no run can have (the read API's rule) has nothing stored: `404` before the body or the store is read.
-    if !possible_run_id(run_id) {
-        return Err(ReadError::not_found(format!("no part is stored for run {run_id:?}")));
-    }
     let declared = request
         .headers
         .get(header::CONTENT_LENGTH)
@@ -2153,7 +2130,7 @@ async fn judge_answer(
             error
         })?
         .map_err(ReadError::internal)?;
-    let text = read_judge_body(api, body.take().unwrap_or_default(), declared, shared).await?;
+    let text = read_judge_body(api, body.take().unwrap_or_default(), declared, BODY_CAP, shared).await?;
     match (target, rank) {
         (JudgeTarget::Report(run_id, _), Some(rank)) => judge.intake.put_report(&run_id, rank, text).await,
         (target, _) => {

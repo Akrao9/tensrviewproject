@@ -13,14 +13,17 @@
 //! part is `404` and a report is dated against what is stored also after a restart. What the server holds
 //! of a rank is the last report taken (`reports`), or, with none held, the rank's stored `incidents.json`
 //! (one read more); one before it in the rank's order of attempts, or of the same attempt with a lower
-//! `last_step`, is `409`; the same `(attempt, last_step)` again replaces it. An attempt the rank has no part of
-//! comes before every attempt it has: such a report is taken while nothing else is held, judges nothing (the
-//! status names another attempt), and never holds back a report of a stored attempt.
+//! `last_step`, is `409 report_before_held`; the same `(attempt, last_step)` again replaces it. A report ahead of
+//! the store (I5b, the coordinator's rule of Nov 30, 2026: its attempt has no part stored for the rank, or it stops
+//! after the last step stored for its attempt) is `409 report_ahead_of_store`, and nothing is held or written; a
+//! report whose `last_step` is null judged no step, so it is never ahead (it is taken, and reads behind). A stored
+//! report ahead of the store (written before I5b) is not compared with and not taken up.
 //!
 //! **Taken up again.** A stored report is taken up at a start, or when its run comes back, when it is of the
-//! attempt of the rank's newest part and stops at or after that part's last step: only the attempt and the last
-//! step are looked at, not the report's `checked` kinds or `thresholds` as `read_server_report` in
-//! `evidence.py` looks at them.
+//! attempt of the rank's newest part and stops at that part's last step (neither behind nor, since I5b, ahead):
+//! only the attempt and the last step are looked at, not the report's `checked` kinds or `thresholds` as
+//! `read_server_report` in `evidence.py` looks at them. The run's cross-rank fields are taken from its status at the
+//! first status pass that holds the run (`intake_loaded`), at a start as when a run comes back.
 //!
 //! **Runs the server does not watch.** A report of a rank of a run let go of (finished, and settled past
 //! `evict_after`, or found finished at a start) is stored, and brings the run back as news of it does
@@ -37,6 +40,7 @@ use serde_json::{json, Value};
 
 use super::{behind, folder_key, locked, reported, Comeback, Ingest, Key, Stored, RESTORE_CONCURRENCY};
 use crate::judge::{check_cross_rank, read_report, with_attempt_order, JudgeIntake, Refusal};
+use crate::storage::StoredParts;
 use crate::watchdog::{Judging, RankReport};
 
 /// What the intake holds of a run the watchdog holds: the last cross-rank object, by its version (a count
@@ -61,6 +65,27 @@ fn cross_rank_of_status(status: &Value) -> Option<Value> {
         "replica": status.get("replica").cloned().unwrap_or(Value::Null),
     });
     check_cross_rank(&object).is_ok().then_some(object)
+}
+
+/// I5b: why a report at `(attempt, last_step)` is ahead of the rank's stored parts, if it is: its attempt has no
+/// part stored for the rank, or it stops after the last step stored for that attempt.
+fn ahead_of_store(attempt: i64, last_step: Option<i64>, parts: &StoredParts) -> Option<Refusal> {
+    let ahead = |why: String| {
+        Some(Refusal::new(
+            409,
+            "report_ahead_of_store",
+            format!("the report is ahead of the store: {why}"),
+        ))
+    };
+    let Some(stored) = parts.last_steps.get(&attempt) else {
+        return ahead(format!("attempt {attempt} has no part stored for the rank"));
+    };
+    match last_step {
+        Some(step) if step > *stored => ahead(format!(
+            "it stops at step {step} of attempt {attempt}, and the newest part stored for that attempt ends at step {stored}"
+        )),
+        _ => None,
+    }
 }
 
 fn store_refusal(error: impl std::fmt::Display) -> Refusal {
@@ -117,13 +142,19 @@ impl Ingest {
             return Err(Refusal::new(503, "stopping", "the server is stopping"));
         }
         let _pinned = self.pinned(&key.0);
-        let (listed, order) = self
+        let parts = self
             .storage
             .newest_part(&key.0, key.1)
             .await
             .map_err(store_refusal)?
             .ok_or_else(no_part)?;
+        let (listed, order) = (parts.newest, &parts.order);
         let (attempt, last_step) = (facts.attempt, facts.last_step);
+        // I5b (the coordinator, Nov 30, 2026): a report ahead of the store is refused, and nothing is held or written.
+        // A report with no last step judged no step: it is before every stored one, never ahead.
+        if let Some(refusal) = ahead_of_store(attempt, last_step, &parts) {
+            return Err(refusal);
+        }
         let taken = RankReport::of_names(attempt, last_step, facts.kinds, facts.checks);
         // An attempt the rank has no part of is placed before every attempt it has (`None` before `Some`): the judge
         // reads stored parts only, so such a report is a judge's fault, and never holds back one of a stored attempt.
@@ -133,7 +164,7 @@ impl Ingest {
         let in_memory = locked(&self.reports).get(&key).map(reported);
         let held = match in_memory {
             Some(held) => Some(held),
-            None => self.stored_report_at(&key).await.map_err(store_refusal)?,
+            None => self.stored_report_at(&key, &parts).await.map_err(store_refusal)?,
         };
         if let Some(held) = held {
             if place(reported(&taken)) < place(held) {
@@ -188,12 +219,18 @@ impl Ingest {
 
     /// Where the rank's stored `incidents.json` stops, when it is a report (the keys the intake checks): what a
     /// report given while nothing is held is compared with (I5).
-    async fn stored_report_at(&self, key: &Key) -> Result<Option<(i64, i64)>, crate::storage::Error> {
+    /// A stored report ahead of the store (one written before I5b) is not one: nothing is compared with it.
+    async fn stored_report_at(
+        &self,
+        key: &Key,
+        parts: &StoredParts,
+    ) -> Result<Option<(i64, i64)>, crate::storage::Error> {
         let Some(text) = self.storage.read_incidents_text(&key.0, key.1).await? else {
             return Ok(None);
         };
         Ok(read_report(&text, &key.0, key.1)
             .ok()
+            .filter(|facts| ahead_of_store(facts.attempt, facts.last_step, parts).is_none())
             .map(|facts| (facts.attempt, facts.last_step.unwrap_or(i64::MIN))))
     }
 
@@ -251,8 +288,9 @@ impl Ingest {
         Ok(())
     }
 
-    /// I8, at a start: the run's status written before, as taken up by `restore_watchdog`, gives the intake its
-    /// cross-rank object. The ranks' stored reports are read at the first status pass (`intake_loaded`).
+    /// I8: the run's status written before, read at the first status pass that holds the run (`intake_loaded`, at a
+    /// start as when the run comes back), gives the intake its cross-rank object. (Until lane 2S's third round
+    /// `restore_watchdog` also called this with the status it had read: the same status, read once more here.)
     pub(super) fn seed_intake(&self, run_id: &str, status: Option<&Value>) {
         let cross_rank = status.and_then(cross_rank_of_status);
         let version = cross_rank.as_ref().map(|_| self.next_intake_version());
@@ -317,8 +355,8 @@ impl Ingest {
     }
 
     /// I8: the rank's stored `incidents.json` held for the run state when it has none, if it is a report (the
-    /// keys the intake checks), of the attempt of the rank's newest part, and not before that part's last
-    /// step. The newest part is then what the server knows is stored for the rank, unless a part was stored
+    /// keys the intake checks), of the attempt of the rank's newest part, and stops at that part's last step
+    /// (not before it, and, since I5b refuses a report ahead of the store, not after it either). The newest part is then what the server knows is stored for the rank, unless a part was stored
     /// since this server started. That is all this "current" looks at: unlike `read_server_report` in
     /// `evidence.py`, it does not ask that the report's `checked` cover the server's kinds or that its
     /// `thresholds` be this version's.
@@ -333,11 +371,14 @@ impl Ingest {
             return Ok(());
         };
         drop(text);
-        let Some((newest, _)) = self.storage.newest_part(&key.0, key.1).await? else {
+        let Some(parts) = self.storage.newest_part(&key.0, key.1).await? else {
             return Ok(());
         };
+        let newest = parts.newest;
         let report = RankReport::of_names(facts.attempt, facts.last_step, facts.kinds, facts.checks);
-        if report.attempt != newest.0 || behind(reported(&report), newest) {
+        // Current: of the newest part's attempt and stopping at its last step, no earlier (behind) and no later
+        // (ahead of the store, I5b).
+        if reported(&report) != newest {
             return Ok(());
         }
         // Under the teller's lock, so a pass that lets the run go is before or after this, never between.

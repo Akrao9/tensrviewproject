@@ -204,6 +204,8 @@ class Harness:
     def report_body(self, step: dict) -> bytes:
         if "raw" in step:
             return step["raw"].encode()
+        if "raw_hex" in step:
+            return bytes.fromhex(step["raw_hex"])
         body = {"schema_version": 1, "source": "tensorquill-server", "engine": "python", "run_id": self.run,
                 "rank": step["rank"], "attempt": 1, "last_step": DOCUMENT["steps"] - 1, "incidents": [],
                 "not_checked": [], "kind_checks": {}}
@@ -281,6 +283,27 @@ class Harness:
                     assert found["connection"] == "close", found
             finally:
                 connection.close()
+        elif kind == "split_half_close":
+            for number in range(step["repeat"]):
+                body = self.report_body({"rank": 0, "report": {"n": number}})
+                lines = [f"PUT /v1/judge/runs/{self.run}/ranks/0/report HTTP/1.1", f"Host: {self.address}",
+                         f"Content-Length: {len(body)}"]
+                token = {"token": DOCUMENT["token"], "wrong": DOCUMENT["wrong_token"]}.get(step["auth"])
+                if token:
+                    lines.append(f"Authorization: Bearer {token}")
+                connection = self.connect()
+                try:
+                    connection.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+                    time.sleep(0.02)
+                    connection.sendall(body)
+                    connection.shutdown(socket.SHUT_WR)
+                    found, _ = read_answer(connection, "PUT")
+                finally:
+                    connection.close()
+                assert found["status"] == step["expect"], (number, found)
+                if step.get("stored"):
+                    stored = json.loads((self.rank_folder(0) / "incidents.json").read_bytes())
+                    assert stored["n"] == number, (number, stored.get("n"))
         elif kind == "stall":
             for _ in range(step["count"]):
                 self.stalled.append(self.start_cut(False))
@@ -335,6 +358,8 @@ class Harness:
                         assert found.get(key) == expect[key], (key, found)
                 if "behind" in expect:
                     assert found.get("behind", False) is expect["behind"], found
+                if expect.get("strict"):
+                    strict_json(body)
         elif kind == "incidents":
             deadline = time.monotonic() + WAIT
             while True:
@@ -384,6 +409,35 @@ class Harness:
                 return
             assert time.monotonic() < deadline, f"watchdog.json: {seen} where {expect} was expected"
             time.sleep(0.1)
+
+
+def strict_json(text: bytes) -> object:
+    """`text` read as JSON as strictly as the server reads it: valid UTF-8 with no lone surrogate in any string, no
+    NaN or infinity, no number a double does not hold."""
+    def refuse(constant):
+        raise ValueError(f"{constant} is not JSON")
+
+    def number(literal):
+        value = float(literal)
+        if value in (float("inf"), float("-inf")):
+            raise ValueError(f"{literal} is not a number a double holds")
+        return value
+
+    found = json.loads(text.decode("utf-8"), parse_constant=refuse, parse_float=number)
+
+    def walk(value):
+        if isinstance(value, str):
+            value.encode("utf-8")  # a lone surrogate does not encode
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                walk(key)
+                walk(item)
+
+    walk(found)
+    return found
 
 
 def read_answer(connection: socket.socket, method: str, rest: bytes = b"") -> tuple[dict, bytes]:

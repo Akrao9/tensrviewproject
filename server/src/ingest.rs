@@ -3008,9 +3008,6 @@ impl Ingest {
                         if self.config.detect {
                             self.take_up_replica(&run_id, status.get("replica"));
                         }
-                        if self.config.judge_intake {
-                            self.seed_intake(&run_id, Some(&status));
-                        }
                         restored += 1;
                         taken_up.extend(self.watchdog.rank_keys(&run_id));
                     }

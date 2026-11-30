@@ -1,6 +1,6 @@
 {
  "contract": "ONE_ENGINE_CONTRACT.md, section 3 (I1 to I8)",
- "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order` when given) and `incidents` (GET /v1/runs/{run}/incidents: [rank, kind] pairs, sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped. A `put_report` with `within` expects its answer within that many seconds. `raw` sends `method` to `path` with no Authorization and no Connection header, reads the answer by its Content-Length, and expects its `status`, `Allow` header (`allow`, null for none), error `code` (null for none) and `Connection` header (null for none). `pipelined` sends `first` (with the token when its `auth` is \"token\") and `GET /v1/status` in one write and expects both statuses. `cut_body` starts a report PUT of the usual body's length and sends its first 50 bytes (`chunked_*`: as one chunk of the whole length), then closes (`close`), half-closes and reads the answer (`half_close`), waits a second and closes (`wait_close`), or reads the answer (`silent`); `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored; `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds, having written `line` once.",
+ "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order` when given) and `incidents` (GET /v1/runs/{run}/incidents: [rank, kind] pairs, sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped. A `put_report` with `within` expects its answer within that many seconds. `raw` sends `method` to `path` with no Authorization and no Connection header, reads the answer by its Content-Length, and expects its `status`, `Allow` header (`allow`, null for none), error `code` (null for none) and `Connection` header (null for none). `pipelined` sends `first` (with the token when its `auth` is \"token\") and `GET /v1/status` in one write and expects both statuses. `cut_body` starts a report PUT of the usual body's length and sends its first 50 bytes (`chunked_*`: as one chunk of the whole length), then closes (`close`), half-closes and reads the answer (`half_close`), waits a second and closes (`wait_close`), or reads the answer (`silent`); `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored; `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds, having written `line` once. `raw_hex` is a body given as hex (its `fault` or `neighbour` says what it holds); a `report` step with `strict` also reads the body with a strict JSON parser (no NaN or infinity, no number a double does not hold, every string valid UTF-8). `split_half_close` sends, `repeat` times on fresh connections, a rank 0 report PUT's head, then (20 ms later) its body holding \"n\": the try's number, then a half-close, and expects every answer to be `expect`; with `stored`, the stored incidents.json holds that try's \"n\" after each.",
  "run": "judge-run",
  "steps": 10,
  "record": {
@@ -828,11 +828,11 @@
    ]
   },
   {
-   "name": "report_ahead_of_the_store_is_taken",
+   "name": "report_ahead_of_the_store_is_409",
    "rules": [
-    "I3"
+    "I5b"
    ],
-   "why": "Decided by lane 2S (the contract is silent): a report whose last_step is past the newest stored part is taken and not behind; the judge reads only stored parts, so it means a judge's fault, not a refusal.",
+   "why": "I5b (the coordinator, Nov 30, 2026): a report that stops after the newest part stored for its attempt is 409 report_ahead_of_store, and nothing is held or written; the report of the stored step is then taken, and one ahead is still refused beside it.",
    "server": {
     "token": "ok",
     "no_detect": true
@@ -842,7 +842,9 @@
      "do": "put_report",
      "rank": 0,
      "expect": {
-      "status": 204
+      "status": 409,
+      "code": "report_ahead_of_store",
+      "names": "ahead of the store"
      },
      "report": {
       "last_step": 50
@@ -852,53 +854,12 @@
      "do": "report",
      "rank": 0,
      "expect": {
-      "status": 200,
-      "last_step": 50,
-      "behind": false
+      "status": 404
      }
     },
     {
      "do": "watchdog",
      "expect": {
-      "unknown_ranks": [
-       1
-      ]
-     }
-    }
-   ]
-  },
-  {
-   "name": "report_of_an_attempt_not_stored_is_taken_and_judges_nothing",
-   "rules": [
-    "I3",
-    "I5"
-   ],
-   "why": "Decided by lane 2S (the contract is silent): a report of an attempt the rank never stored is taken while nothing else is held, and judges nothing, since the status names another attempt; it is placed before every stored attempt, so a report of a stored attempt replaces it and it is then 409.",
-   "server": {
-    "token": "ok",
-    "no_detect": true
-   },
-   "steps": [
-    {
-     "do": "put_report",
-     "rank": 0,
-     "expect": {
-      "status": 204
-     },
-     "report": {
-      "attempt": 7,
-      "incidents": [
-       {
-        "kind": "grad_spike",
-        "step": 3
-       }
-      ]
-     }
-    },
-    {
-     "do": "watchdog",
-     "expect": {
-      "state": "unhealthy",
       "unknown_ranks": [
        0,
        1
@@ -913,10 +874,77 @@
      }
     },
     {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 409,
+      "code": "report_ahead_of_store"
+     },
+     "report": {
+      "last_step": 10
+     }
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "behind": false
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "unknown_ranks": [
+       1
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "report_of_an_attempt_not_stored_is_409",
+   "rules": [
+    "I5b"
+   ],
+   "why": "I5b: a report of an attempt the store holds no part of for the rank is ahead of the store: 409, nothing held or written, also beside a report held.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 409,
+      "code": "report_ahead_of_store",
+      "names": "attempt 7"
+     },
+     "report": {
+      "attempt": 7,
+      "incidents": [
+       {
+        "kind": "grad_spike",
+        "step": 3
+       }
+      ]
+     }
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 404
+     }
+    },
+    {
      "do": "watchdog",
      "expect": {
       "state": "unknown",
       "unknown_ranks": [
+       0,
        1
       ]
      }
@@ -925,11 +953,59 @@
      "do": "put_report",
      "rank": 0,
      "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
       "status": 409,
-      "code": "report_before_held"
+      "code": "report_ahead_of_store"
      },
      "report": {
       "attempt": 7
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "state": "unknown",
+      "unknown_ranks": [
+       1
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "report_with_no_last_step_is_behind_not_ahead",
+   "rules": [
+    "I4",
+    "I5b"
+   ],
+   "why": "Decided by lane 2S: a report whose last_step is null judged no step, so it is before every stored part: taken, and read behind, never ahead.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": null
+     }
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "behind": true
      }
     }
    ]
@@ -1276,7 +1352,7 @@
    "rules": [
     "I8"
    ],
-   "why": "A stored report before the rank's newest part, or of another attempt, is not taken at a start.",
+   "why": "A stored report before the rank's newest part, or of another attempt, is not taken at a start: its incidents are not listed (a report held is listed even when it is not current, so taking one up would make the run unhealthy), and its rank reads unknown.",
    "server": {
     "token": "ok",
     "no_detect": true
@@ -1309,14 +1385,26 @@
      "do": "edit_stored_report",
      "rank": 0,
      "set": {
-      "last_step": 5
+      "last_step": 5,
+      "incidents": [
+       {
+        "kind": "grad_spike",
+        "step": 3
+       }
+      ]
      }
     },
     {
      "do": "edit_stored_report",
      "rank": 1,
      "set": {
-      "attempt": 2
+      "attempt": 2,
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 3
+       }
+      ]
      }
     },
     {
@@ -1327,6 +1415,7 @@
      "do": "watchdog",
      "expect": {
       "summary": "active",
+      "state": "unknown",
       "unknown_ranks": [
        0,
        1
@@ -2095,6 +2184,580 @@
       "code": "not_found"
      },
      "path_run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ]
+  },
+  {
+   "name": "a_report_no_reader_can_read_is_400",
+   "rules": [
+    "I3"
+   ],
+   "why": "Lane 2S, third round: every body answered 204 is one every reader of the server reads back (GET .../report 200 and a strict JSON parser, the catalog's /incidents, the take-up at a start); a report with invalid UTF-8, a lone surrogate escape (which Python's json.dumps writes for a string holding one), a number no double holds, or nesting past serde_json's limit, anywhere in it, is 400 and leaves the stored and held report as they were; the valid neighbours of each are taken.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 400,
+      "code": "bad_request",
+      "names": "not JSON"
+     },
+     "raw_hex": "7b2278223a22fffe222c22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a337d5d7d",
+     "fault": "invalid_utf8 at top"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 400,
+      "code": "bad_request",
+      "names": "not JSON"
+     },
+     "raw_hex": "7b2278223a225c7564633830222c22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a337d5d7d",
+     "fault": "lone_surrogate at top"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 400,
+      "code": "bad_request",
+      "names": "not JSON"
+     },
+     "raw_hex": "7b2278223a31653430302c22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a337d5d7d",
+     "fault": "number_out_of_range at top"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 400,
+      "code": "bad_request",
+      "names": "not JSON"
+     },
+     "raw_hex": "7b2278223a5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d2c22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a337d5d7d",
+     "fault": "nested_128 at top"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 400,
+      "code": "bad_request",
+      "names": "not JSON"
+     },
+     "raw_hex": "7b22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a332c2278223a22fffe227d5d7d",
+     "fault": "invalid_utf8 at incident"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 400,
+      "code": "bad_request",
+      "names": "not JSON"
+     },
+     "raw_hex": "7b22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a332c2278223a225c7564633830227d5d7d",
+     "fault": "lone_surrogate at incident"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 400,
+      "code": "bad_request",
+      "names": "not JSON"
+     },
+     "raw_hex": "7b22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a332c2278223a31653430307d5d7d",
+     "fault": "number_out_of_range at incident"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 400,
+      "code": "bad_request",
+      "names": "not JSON"
+     },
+     "raw_hex": "7b22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a332c2278223a5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d7d5d7d",
+     "fault": "nested_128 at incident"
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "strict": true
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "non_finite"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "raw_hex": "7b2278223a225c75643833645c7564653030222c22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a337d5d7d",
+     "neighbour": "surrogate_pair at top"
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "strict": true
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "non_finite"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "raw_hex": "7b2278223a31653330382c22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a337d5d7d",
+     "neighbour": "largest_number at top"
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "strict": true
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "non_finite"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "raw_hex": "7b2278223a5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d2c22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a337d5d7d",
+     "neighbour": "nested_127 at top"
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "strict": true
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "non_finite"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "raw_hex": "7b22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a332c2278223a225c75643833645c7564653030227d5d7d",
+     "neighbour": "surrogate_pair at incident"
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "strict": true
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "non_finite"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "raw_hex": "7b22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a332c2278223a31653330387d5d7d",
+     "neighbour": "largest_number at incident"
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "strict": true
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "non_finite"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "raw_hex": "7b22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a332c2278223a5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d7d5d7d",
+     "neighbour": "nested_127 at incident"
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "strict": true
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 1
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "non_finite"
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "raw_hex": "7b22736368656d615f76657273696f6e223a312c22736f75726365223a2274656e736f727175696c6c2d736572766572222c22656e67696e65223a22707974686f6e222c2272756e5f6964223a226a756467652d72756e222c2272616e6b223a302c22617474656d7074223a312c226c6173745f73746570223a392c226e6f745f636865636b6564223a5b5d2c226b696e645f636865636b73223a7b7d2c22696e636964656e7473223a5b7b226b696e64223a22677261645f7370696b65222c2273746570223a332c2278223a5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d7d5d7d"
+    },
+    {
+     "do": "put_report",
+     "rank": 1,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "state": "unhealthy",
+      "unknown_ranks": []
+     }
+    },
+    {
+     "do": "restart",
+     "token": "ok"
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "summary": "active",
+      "state": "unhealthy",
+      "unknown_ranks": []
+     }
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "strict": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_whole_body_then_a_half_close_is_answered",
+   "rules": [
+    "I3",
+    "I7"
+   ],
+   "why": "A request whose head and declared body have arrived is answered whole and acted on, whatever the client then does with its sending side: the head, then the body in a second send, then a half-close, 30 times; a refusal is answered the same way.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "split_half_close",
+     "repeat": 30,
+     "auth": "token",
+     "expect": 204,
+     "stored": true
+    },
+    {
+     "do": "split_half_close",
+     "repeat": 30,
+     "auth": "wrong",
+     "expect": 401
+    },
+    {
+     "do": "split_half_close",
+     "repeat": 30,
+     "auth": "none",
+     "expect": 401
+    }
+   ]
+  },
+  {
+   "name": "without_a_token_a_split_put_is_answered",
+   "rules": [
+    "I1"
+   ],
+   "why": "With no token, a PUT on an intake path sent as a head, then its body, then a half-close is answered 404, 30 times of 30.",
+   "server": {
+    "token": null,
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "split_half_close",
+     "repeat": 30,
+     "auth": "token",
+     "expect": 404
+    },
+    {
+     "do": "split_half_close",
+     "repeat": 30,
+     "auth": "none",
+     "expect": 404
     }
    ]
   },
