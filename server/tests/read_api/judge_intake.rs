@@ -822,13 +822,15 @@ fn run_case(document: &Value, case: &Value) {
     harness.stop();
 }
 
-/// Every shared case, each on a server of its own, a few at once.
+/// Every shared case, each on a server of its own, three at once. With six at once, one whole `cargo test` run had this
+/// program's `a_long_scalar_series_leaves_health_answering` see 588 ms where its bound is 200 ms (Nov 30, 2026, M1 Pro,
+/// debug build); it passed alone and in the program's next run.
 #[test]
 fn the_shared_cases_hold() {
     let document = document();
     let cases = document["cases"].as_array().unwrap().clone();
     let failures = Arc::new(Mutex::new(Vec::new()));
-    for chunk in cases.chunks(6) {
+    for chunk in cases.chunks(3) {
         std::thread::scope(|scope| {
             for case in chunk {
                 let (document, failures) = (&document, failures.clone());
