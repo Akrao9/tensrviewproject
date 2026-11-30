@@ -25,6 +25,7 @@ a part is read, and `serve` says which extra to install when it is missing.
 from __future__ import annotations
 
 import copy
+import hashlib
 import http.client
 import json
 import math
@@ -267,7 +268,7 @@ class RankCross:
     the attempts resolved over all of them as `resolve_attempts` resolves them, one part's records alive at a
     time. A new one has a new `generation`, which tells the run's comparison to forget the rank's earlier
     observations first. `names` are the parts it was fed, `newest` the attempt and last step of the newest of
-    them (what its share of the object covers)."""
+    them (what its share of the object covers), `max_step` the newest step of its records."""
 
     def __init__(self, rank: int) -> None:
         self.rank = rank
@@ -275,10 +276,16 @@ class RankCross:
         self.hashed: deque[tuple[int, int, str]] = deque(maxlen=DUPLICATE_WINDOW)
         self.pending: list[dict[str, Any]] = []
         self.names: set[str] = set()
-        self.newest: tuple[int, int] | None = None
+        self.max_step: int | None = None  # the newest step of its records: what its run's comparison waits on
+
+    def reached(self, step: Any) -> None:
+        if isinstance(step, int) and (self.max_step is None or step > self.max_step):
+            self.max_step = step
 
     def feed(self, records: Iterable[Mapping[str, Any]], name: str | None = None) -> None:
         training = [r for r in records if not is_scalar_record(r) and r.get("rank", 0) == self.rank]
+        for record in training:
+            self.reached(record["step"])
         self.hashed.extend(_hashed_steps(_ev.resolve_attempts(training)).get(self.rank, []))
         self.pending.extend(_replica_part(r) for r in training if _observed(r))
         if name is not None:
@@ -301,34 +308,51 @@ class RunReplica(_ev._ReplicaObservations):
 
     What a look costs is what is new: each launch and step's share of the result (`_cell`) is kept, and made again
     only when an observation or a gathered spread of that launch and step came; the result is then put together
-    from the kept shares (a sort of every step entry). A launch and step whose every entry is complete and that
-    holds every rank seen observing under its launch is final: its observations are let go, each kept as a digest
-    of its JSON, and only its share is kept. Observations of a step still missing a rank are kept until it comes
-    (all of them, for a rank that never reports). A rank judged again (`forget`, then `take` of all its records,
-    then `settle`) that gives a final step the same observation leaves it final; anything else that touches a final
-    step (another observation, a gathered spread that changes what it covers, a rank that no longer gives it) sets
-    `spoiled`: the comparison must then be made again from every rank's records.
+    from the kept shares (a sort of every step entry).
 
-    Measured on an M1 Pro, Nov 30, 2026 (load average 7 to 180 from other work), with observations at every step
-    and 50 new steps a rank: a look took 0.044 s and 0.15 s at 6,500 and 65,000 steps of 2 ranks of 20
-    parameters (690 MB at the most), and 0.31 s and 0.93 s for 8 ranks (50 and 20 parameters), against 27 s and
-    1.36 GB at 65,000 steps of 2 ranks when every step was compared again at each look."""
+    **A final step.** A launch and step none of whose entries is `not_established` is final once every rank that
+    could still give it an observation cannot: each rank that observed under its launch or is missing from one of
+    its groups and has not given it is past that step (`progress`: the newest step of the rank's records the judge
+    read is after it, and a rank's records come in step order) or has ended (`ended`: its state in the run's status
+    is `finished` or `capture_stopped`). Its observations are then let go: each is kept as a 16-byte digest, and of
+    the step only what its share is made from: each complete group's comparison of fingerprints (`facts` and the
+    spreads of the parameters that drifted), each insufficient group's entry and the attribution entries. A
+    gathered spread that changes what such a step's groups cover (one that arrives late, or one a rank gave
+    before it was judged again) makes its share again from what is kept. A step missing a rank that may still
+    come keeps its observations (all of them, for a rank that sends no record at all until the run ends).
+
+    A rank judged again (`forget`, then `take` of all its records, then `settle`) that gives a final step the same
+    observation leaves it final; an observation that differs, or one for a final step that a missing rank was
+    thought past, or a final step a rank no longer gives, sets `spoiled`: the comparison must then be made again
+    from every rank's records (`Judge` limits how often).
+
+    Measured on an M1 Pro, Nov 30, 2026: see the README's section on serving a store."""
 
     def __init__(self, tolerance: float) -> None:
         super().__init__(tolerance)
         self.shares: dict[tuple[Any, int], Any] = {}
         self.touched: set[tuple[Any, int]] = set()
         self.final: set[tuple[Any, int]] = set()
+        self.parts: dict[tuple[Any, int], tuple[list[tuple[Any, ...]], list[dict[str, Any]]]] = {}
         self.observing: dict[Any, set[int]] = {}  # launch: every rank that sent an observation under it
         self.rank_covers: dict[int, dict[Any, dict[str, set[str]]]] = {}
         self.forgotten: dict[int, set[tuple[Any, int]]] = {}  # final steps a forgotten rank is to give again
         self.covers_before: dict[Any, Any] = {}
+        self.progress: dict[int, int] = {}  # rank: the newest step of its records read
+        self.ended: set[int] = set()  # ranks the run's status says have ended
         self.spoiled = False
 
-    def _touch(self, key: tuple[Any, int]) -> None:
+    def _observed_again(self, key: tuple[Any, int]) -> None:
+        """An observation of the step changed: its share is made again, which a final step cannot be."""
         if key in self.final:
             self.spoiled = True
         self.touched.add(key)
+
+    def _covered_again(self, scope_key: Any) -> None:
+        """What a gathered spread covers at a launch, group and step changed: that step's share is made again (a
+        final step's from what is kept)."""
+        if scope_key[0] is not None:
+            self.touched.add((scope_key[0][0], scope_key[1]))
 
     def take(self, rank: int, records: Iterable[Mapping[str, Any]]) -> None:
         """One rank's next records (`_replica_part` of each, in the rank's order)."""
@@ -344,7 +368,7 @@ class RunReplica(_ev._ReplicaObservations):
                     else:
                         self.spoiled = True
                     continue
-                self._touch(key)
+                self._observed_again(key)
                 self.cells.setdefault(key, {})[number] = observation
         for key, held in given.covers.items():
             mine = self.rank_covers.setdefault(rank, {}).setdefault(key, {"covered": set(), "over": set()})
@@ -353,8 +377,8 @@ class RunReplica(_ev._ReplicaObservations):
             for part in ("covered", "over"):
                 mine[part] |= held[part]
                 total[part] |= held[part]
-            if key[0] is not None and total != before and key not in self.covers_before:
-                self._touch((key[0][0], key[1]))
+            if total != before and key not in self.covers_before:
+                self._covered_again(key)
         for key, ranks in given.aside.items():
             self.aside.setdefault(key, set()).update(ranks)
         self.legacy.extend(given.legacy)
@@ -367,7 +391,7 @@ class RunReplica(_ev._ReplicaObservations):
             if key in self.final:
                 self.forgotten.setdefault(rank, set()).add(key)
                 continue
-            self._touch(key)
+            self._observed_again(key)
             del self.cells[key][rank]
             if not self.cells[key]:
                 del self.cells[key]
@@ -392,30 +416,81 @@ class RunReplica(_ev._ReplicaObservations):
         self.made = None
 
     def settle(self) -> None:
-        """After the ranks forgotten were given their records again: a final step one of them did not give again,
-        or a gathered spread that now covers otherwise, is touched; a spread that covers as before is not."""
+        """After the ranks forgotten were given their records again: a final step one of them did not give again
+        spoils the comparison; a gathered spread that now covers otherwise makes its step's share again."""
         for keys in self.forgotten.values():
             for key in keys:
                 self.spoiled = True
                 self.touched.add(key)
         self.forgotten = {}
         for key, before in self.covers_before.items():
-            if key[0] is not None and self.covers.get(key) != before:
-                self._touch((key[0][0], key[1]))
+            if self.covers.get(key) != before:
+                self._covered_again(key)
         self.covers_before = {}
+
+    def look_at(self, progress: Mapping[int, int], ended: Iterable[int]) -> None:
+        """How far each rank's records reached, and the ranks that ended: what makes a step final."""
+        if dict(progress) != self.progress or set(ended) != self.ended:
+            self.progress, self.ended = dict(progress), set(ended)
+            self.made = None
+
+    def _past(self, rank: int, step: int) -> bool:
+        return rank in self.ended or self.progress.get(rank, step) > step
 
     def _cell(self, launch: Any, step: int, seen: Mapping[int, Mapping[str, Any]]) -> Any:
         key = (launch, step)
-        if key in self.shares and key not in self.touched:
+        if key in self.final:
+            if key in self.touched:
+                self.shares[key] = self._from_parts(key)
+                self.touched.discard(key)
             return self.shares[key]
-        share = super()._cell(launch, step, seen)
-        self.shares[key] = share
-        self.touched.discard(key)
-        steps = share[0]
-        if steps and all(e.get("coverage") == "complete" for e in steps) and set(seen) >= self.observing.get(launch, set()):
-            self.final.add(key)
-            self.cells[key] = {number: _digest(observation) for number, observation in seen.items()}
+        if key not in self.shares or key in self.touched:
+            self.shares[key] = super()._cell(launch, step, seen)
+            self.touched.discard(key)
+        share = self.shares[key]
+        entries = share[0]
+        if entries and all(e.get("coverage") in ("complete", "insufficient") for e in entries):
+            waiting = set(self.observing.get(launch, ())) | {rank for e in entries for rank in e.get("missing", ())}
+            if all(self._past(rank, step) for rank in waiting - set(seen)):
+                self._finalize(key, seen, share)
         return share
+
+    def _finalize(self, key: tuple[Any, int], seen: Mapping[int, Mapping[str, Any]], share: Any) -> None:
+        launch, step = key
+        parts: list[tuple[Any, ...]] = []
+        for entry in share[0]:
+            if entry.get("coverage") == "insufficient":
+                parts.append(("insufficient", entry))
+                continue
+            group = tuple(entry["group"])
+            members = {rank: o for rank, o in seen.items() if tuple(o.get("group") or ()) == group}
+            facts, drifted = _ev._compare_one_group(members, self.tolerance)
+            parts.append(("complete", group, facts, drifted))
+        self.parts[key] = (parts, list(share[2]))
+        self.final.add(key)
+        self.cells[key] = {number: _digest(observation) for number, observation in seen.items()}
+
+    def _from_parts(self, key: tuple[Any, int]) -> Any:
+        """A final step's share made again from what was kept of it, with what the gathered spreads cover now: as
+        `_ReplicaObservations._cell` makes it."""
+        launch, step = key
+        parts, attribution = self.parts[key]
+        steps: list[dict[str, Any]] = []
+        raised: list[dict[str, Any]] = []
+        details: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for part in parts:
+            if part[0] == "insufficient":
+                steps.append(part[1])
+                continue
+            _, group, facts, drifted = part
+            decided = self.covers.get(((launch, group), step), {}).get("covered", set())
+            entry: dict[str, Any] = {"launch": launch, "group": list(group), "step": step}
+            steps.append({**entry, "coverage": "complete", **({"gathered": sorted(decided)} if decided else {}), **facts})
+            mine = [name for name in facts.get("drift_parameters", ()) if name not in decided]
+            if mine:
+                raised.append({"step": step, "parameters": mine, "source": "replica", "launch": launch, "group": list(group)})
+                details[(step, launch, group)] = {name: drifted[name] for name in mine}
+        return steps, raised, list(attribution), details
 
     def current(self) -> dict[str, Any]:
         """The result, not copied: a caller only reads it."""
@@ -424,9 +499,10 @@ class RunReplica(_ev._ReplicaObservations):
         return self.made[0]
 
 
-def _digest(observation: Any) -> str:
-    """An observation as the text that tells it from another, kept for a final step in its place."""
-    return json.dumps(observation, sort_keys=True, default=repr, allow_nan=True)
+def _digest(observation: Any) -> bytes:
+    """An observation as 16 bytes that tell it from another, kept for a final step in its place."""
+    return hashlib.blake2b(json.dumps(observation, sort_keys=True, default=repr, allow_nan=True).encode("utf-8", "surrogatepass"),
+                           digest_size=16).digest()
 
 
 def _duplicates(ranks: Mapping[int, RankCross]) -> tuple[dict[str, Any] | None, list[int]]:
@@ -491,7 +567,7 @@ class _Rank:
     `"start_over"`, whether a report is still to be handed over, and the parts its judge raised on (`bad`, with
     each one's size and time then: tried again once either changes)."""
 
-    __slots__ = ("judge", "cross", "read", "rebuilds", "pending", "skipped", "skipped_at", "bad")
+    __slots__ = ("judge", "cross", "read", "rebuilds", "pending", "skipped", "skipped_at", "bad", "waits_at")
 
     def __init__(self) -> None:
         self.judge: _ev.RankJudge | None = None
@@ -504,6 +580,7 @@ class _Rank:
         self.skipped: set[str] | None = None
         self.skipped_at: tuple[int, int] | None = None
         self.bad: dict[str, tuple[int, int] | None] = {}
+        self.waits_at: str | None = None  # the part the rank waits at, named in its run's object
 
     def drop(self) -> None:
         """Forget what was judged: the rank is judged again from its first part at the next look."""
@@ -514,13 +591,15 @@ class _Run:
     """What the judge keeps of one run between looks: its replica comparison, the generation of each rank's
     `RankCross` it was given, and when its cross-rank object may be made next (`Judge`)."""
 
-    __slots__ = ("replica", "given", "next_at", "took")
+    __slots__ = ("replica", "given", "next_at", "took", "remakes", "remake_look")
 
     def __init__(self, tolerance: float) -> None:
         self.replica = RunReplica(tolerance)
         self.given: dict[int, int] = {}
         self.next_at = 0.0
         self.took = 0.0
+        self.remakes = 0  # how often the comparison was made again from every rank's parts
+        self.remake_look = 0  # the first look at which it may be made so again
 
 
 class _Stopped(Exception):
@@ -611,7 +690,7 @@ class Judge:
         *,
         thresholds: Mapping[str, Any] | None = None,
         log: Any = None,
-        timeout: float = 120.0,
+        timeout: float = 20.0,
         interval: float = DEFAULT_INTERVAL,
         statuses: bool = True,
     ) -> None:
@@ -708,6 +787,8 @@ class Judge:
                 return False
         for name in [name for name in state.bad if name not in names]:
             del state.bad[name]  # gone from the store: nothing to wait for
+        if state.waits_at is not None and state.waits_at not in names:
+            state.waits_at = None
         if not parts and state.judge is None:
             # A rank folder with no part yet (its attempts file, or scalar-only objects): nothing to judge, and
             # nothing it gives the run's cross-rank object, which must not wait for it.
@@ -746,6 +827,7 @@ class Judge:
     def _wait_at(self, run: str, rank: int, state: _Rank, part: Path, name: str, error: BaseException, what: str) -> None:
         if what == "judged":
             state.bad[name] = _stat(part)
+        state.waits_at = name
         self._say(("part", run, rank), f"run {run} rank {rank}: its part {name} cannot be {what} ({type(error).__name__}:"
                   f" {error}); the rank waits at it, and its report and its share of the run's cross-rank object stay"
                   " at the part before it, until the part changes or goes")
@@ -779,6 +861,7 @@ class Judge:
             state.cross.feed(records, name)
             state.read.add(name)
             fed = True
+            state.waits_at = None
             self._said.pop(("part", run, rank), None)  # read past what it waited at: a new problem is said again
         return fed
 
@@ -843,6 +926,8 @@ class Judge:
     def _read(self, run: str, rank: int, part: Path) -> list[dict[str, Any]]:
         if self._stop is not None and self._stop.is_set():
             raise _Stopped  # a stop asked in the middle of a rank: what it read so far is dropped
+        if not part.is_file():  # a folder of that name reads as no record: never taken for an empty part
+            raise OSError(f"{part.name} is not a regular file")
         records = _ev._checked_part(part)
         said = {"run": run, "rank": rank, "part": part.name, "records": len(records)}
         if PART_READS is not None:
@@ -897,20 +982,28 @@ class Judge:
 
     # --- the cross-rank object --------------------------------------------------------------------
 
+    def made_with(self) -> dict[str, Any]:
+        """What the cross-rank functions read besides the records (`compare_replicas`'s `tolerance`, the judge's
+        `drift_tolerance`; `detect_duplicate_batches`'s window, a constant): part of the object's mark."""
+        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW}
+
     def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
-        """At the first look: whether the run's status holds a cross-rank object whose `covers` is the attempt and
-        last step of each rank's current stored report (its ranks left alone, J4). A run with no such rank holds
-        nothing to cover."""
+        """At the first look: whether the run's status holds a cross-rank object whose mark is what this judge would
+        make: `covers` the attempt and last step of each rank's current stored report (its ranks left alone, J4), and
+        `made_with` what it would make it with. A run with no such rank holds nothing to cover."""
         expected = {str(rank): list(state.skipped_at) for (named, rank), state in self.ranks.items()
                     if named == run and state.skipped is not None and state.skipped_at is not None}
         if not expected or not self.statuses:
             return True  # nothing to cover, or no status to hold the object (made again only as ranks change)
         status = _ev.read_watchdog(run_folder / "watchdog.json")
         replica = (status or {}).get("replica")
-        covers = replica.get("covers") if isinstance(replica, Mapping) else None
-        if not isinstance(covers, Mapping):
+        if not isinstance(replica, Mapping) or not isinstance(replica.get("covers"), Mapping):
             return False
-        return {str(k): list(v) if isinstance(v, list) else v for k, v in covers.items()} == expected
+        made_with = replica.get("made_with")
+        if not isinstance(made_with, Mapping) or set(made_with) != set(self.made_with()) or not all(
+                _ev._same_threshold(value, made_with[name]) for name, value in self.made_with().items()):
+            return False
+        return {str(k): list(v) if isinstance(v, list) else v for k, v in replica["covers"].items()} == expected
 
     def _cross_rank(self, run: str, run_folder: Path) -> None:
         now = time.monotonic()
@@ -919,12 +1012,15 @@ class Judge:
             return  # made no more often than ten times its last duration: the reports go meanwhile
         crosses: dict[int, RankCross] = {}
         covers: dict[str, list[int]] = {}
+        waiting: dict[str, str] = {}
         for (named, rank), state in sorted(self.ranks.items()):
             if named != run:
                 continue
             if state.cross is None and state.skipped is not None:
                 # Left alone at the start (J4): its parts read for the run's object only.
                 state.cross = self._whole(run, rank, run_folder / f"rank={rank}", state)
+            if state.waits_at is not None:
+                waiting[str(rank)] = state.waits_at
             if state.cross is None:
                 continue  # being judged again: the object is made from the ranks that have something
             crosses[rank] = state.cross
@@ -938,13 +1034,26 @@ class Judge:
                 crosses = self._remade(run, run_folder, crosses)
         self._give(held, crosses)
         if held.replica.spoiled:
-            # A step thought final was touched (a rank judged again, a late spread): made again from every rank's
-            # records, read from the parts each rank's share was made from.
+            # A final step's observations changed (a rank judged again that gives it otherwise, an observation for a
+            # step a missing rank was thought past): made again from every rank's records, read from the parts each
+            # rank's share was made from. The k-th time for a run no sooner than 2**(k-1) looks after the one before
+            # (at most 64), so that a rank that keeps doing so cannot make every look read every rank.
+            if self.looks < held.remake_look:
+                self._say(("remake", run), f"run {run}: its cross-rank comparison is to be made again from every"
+                          f" rank's parts, which waits until look {held.remake_look}")
+                return  # stays dirty: the status keeps the object it has, whose covers say what it covers
+            remakes = held.remakes + 1
             held = self.runs[run] = _Run(self.tolerance)
+            held.remakes, held.remake_look = remakes, self.looks + min(2 ** (remakes - 1), 64)
             self._give(held, self._remade(run, run_folder, crosses))
         self.remake.discard(run)
+        held.replica.look_at({rank: cross.max_step for rank, cross in crosses.items() if cross.max_step is not None},
+                             self._ended(run_folder))
         made = _object(crosses, held.replica, self.tolerance)
         made["replica"]["covers"] = covers
+        made["replica"]["made_with"] = self.made_with()
+        if waiting:
+            made["replica"]["waiting"] = waiting
         body = _object_body(made)
         if len(body) > INTAKE_CAP:
             body = self._not_made(run, made, f"its object is {len(body)} bytes, over the intake's {INTAKE_CAP} bytes")
@@ -961,6 +1070,14 @@ class Judge:
         else:
             self._say(("cross", run), f"run {run}: the cross-rank object was not taken ({status or 'no answer'} {code}:"
                       f" {message}); tried again at the next look")
+
+    def _ended(self, run_folder: Path) -> set[int]:
+        """The ranks the run's status says have ended (`finished` or `capture_stopped`): none of them sends a record
+        again under its launch."""
+        status = _ev.read_watchdog(run_folder / "watchdog.json") if self.statuses else None
+        return {entry["rank"] for entry in (status or {}).get("ranks") or ()
+                if isinstance(entry, Mapping) and isinstance(entry.get("rank"), int)
+                and entry.get("state") in ("finished", "capture_stopped")}
 
     def _give(self, held: _Run, crosses: Mapping[int, RankCross]) -> None:
         """Each rank's pending observations to the run's comparison, which first forgets a rank whose §RankCross§ is
@@ -990,7 +1107,8 @@ class Judge:
         self._say(("not_made", run), f"run {run}: the ranks' replica comparison is not sent: {why}; the status says it"
                   " was not made")
         kept = {"v": replica.get("v"), "tolerance": replica.get("tolerance"), "steps": [], "replica_drift": [],
-                "covers": replica.get("covers"), "not_made": why}
+                "covers": replica.get("covers"), "made_with": replica.get("made_with"), "not_made": why,
+                **({"waiting": replica["waiting"]} if "waiting" in replica else {})}
         return report_body({**made, "replica": kept})
 
     def _whole(self, run: str, rank: int, folder: Path, state: _Rank, names: Iterable[str] | None = None) -> RankCross:
@@ -1080,6 +1198,7 @@ class _Whole:
                 self.slim.append(batch)
             if _observed(record):
                 self.cross.pending.append(_replica_part(record))
+            self.cross.reached(step)
         self.cross.names.add(name)
 
     def finish(self) -> RankCross:
@@ -1190,7 +1309,8 @@ class _Child:
         self.address: str | None = None
         self.store: str | None = None
         self.started = threading.Event()  # the read API's start line came, or the server ended
-        self.ended = threading.Event()
+        self.exited = threading.Event()  # the process ended (its lines may still be passed on)
+        self.ended = threading.Event()  # and its lines were passed on, or 2 s each went by
         # A session of its own: a Ctrl-C (or a hang-up) at the terminal reaches this process alone, which stops the
         # server once, by SIGTERM. The server stays this process's child, which is what --exit-with-parent watches.
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1226,13 +1346,15 @@ class _Child:
 
     def _wait(self) -> None:
         self.process.wait()
+        self.exited.set()
         for thread in self._threads:
-            thread.join(5)
+            thread.join(2)
         self.ended.set()
         self.started.set()
 
-    def stop(self, timeout: float = 120.0) -> int:
-        """SIGTERM, a wait of `timeout` seconds, then SIGKILL; the exit status as a shell gives it."""
+    def stop(self, timeout: float = 45.0) -> int:
+        """SIGTERM, a wait of `timeout` seconds, then SIGKILL; the exit status as a shell gives it. Every wait has a
+        limit: at most `timeout` + 2 s + 4 s (the lines still to pass on)."""
         if self.process.poll() is None:
             try:
                 self.process.send_signal(signal.SIGTERM)
@@ -1243,8 +1365,8 @@ class _Child:
         except subprocess.TimeoutExpired:
             _say(f"tensorquill-server did not stop within {timeout:g} s of SIGTERM; killing it")
             self.process.kill()
-            self.process.wait()
-        self.ended.wait(10)
+            self.process.wait(2)
+        self.ended.wait(4)
         return _exit_status(self.process.returncode)
 
 
@@ -1384,7 +1506,7 @@ def serve_main(argv: list[str]) -> int:
         except ValueError:
             statuses = True
         judge = Judge(store, child.address, token, thresholds=thresholds, interval=interval, statuses=statuses)
-        threading.Thread(target=lambda: (child.ended.wait(), stop.set()), daemon=True).start()
+        threading.Thread(target=lambda: (child.exited.wait(), stop.set()), daemon=True).start()
         failed = ""
         while not stop.is_set():
             try:

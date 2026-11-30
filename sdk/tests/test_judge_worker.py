@@ -178,6 +178,9 @@ def _cross_differences(served: Served, run: str, files: list[Path]) -> list[str]
         expected["replica"]["legacy"] = sorted(expected["replica"]["legacy"], key=lambda e: (e["step"], e["rank"]))
     found = {key: status.get(key) for key in expected}
     covers = found["replica"].pop("covers", None) if isinstance(found["replica"], dict) else None
+    if isinstance(found["replica"], dict):
+        found["replica"].pop("made_with", None)
+        found["replica"].pop("waiting", None)
     reports = {}
     for folder in sorted((served.store / "runs" / run).glob("rank=*")):
         try:
@@ -381,6 +384,74 @@ def test_a_finished_run_judged_after_it_settled_is_read_once_and_not_again(tmp_p
             assert (len(reads) > 0) == (start == 0), (start, reads)
         finally:
             assert served.stop() == 0, served.said()
+
+
+def _tolerance_differences(served: Served, files: list[Path], tolerance: float) -> list[str]:
+    """Where the status's replica object differs from `compare_replicas` on the files at this tolerance."""
+    try:
+        status = json.loads((served.store / "runs" / "two" / "watchdog.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ["no status yet"]
+    replica = dict(status.get("replica") or {})
+    for key in ("covers", "made_with", "waiting"):
+        replica.pop(key, None)
+    records = [r for path in files for r in tensorquill.load_records(path, all_attempts=True)]
+    expected = ev._replica_object(ev.compare_replicas(records, tolerance=tolerance), tolerance)
+    if "legacy" in expected:
+        expected["legacy"] = sorted(expected["legacy"], key=lambda e: (e["step"], e["rank"]))
+    return differences(expected, replica, "replica")
+
+
+@pytest.mark.parametrize("first,then", [(0.01, 1e-6), (1e-6, 0.01)])
+def test_a_change_of_drift_tolerance_with_a_stop_before_the_object_is_made_good_at_the_next_start(tmp_path, first, then):
+    """Round 3, item 1, the reviewer's probe with the real command: two finished ranks of 3,000 steps, rank 1 off by
+    1e-3 at step 60. Served at `first`; served at `then` and stopped (SIGINT) as soon as both reports show `then`,
+    before the object can follow; served at `then` again: the object is made again, `compare_replicas`' at
+    `then` (one drift at 1e-6, none at 0.01), though its covers matched the reports."""
+    from test_judge_cross_and_bad_parts import _plain
+
+    records = tmp_path / "records"
+    records.mkdir()
+    files = []
+    for rank, own in _plain(3000, drift=1e-3).items():
+        path = _write(records, "two", rank, own)
+        files.append(path)
+        marker = {"marker": "tensorquill_run_end", "version": 1, "run_id": "two", "rank": rank, "attempt": 1,
+                  "closed_at": 0.0, "records_bytes": path.stat().st_size, "outcome": "closed"}
+        (records / f"two.rank{rank}.end.json").write_text(json.dumps(marker), encoding="utf-8")
+    store = tmp_path / "store"
+
+    def at(tolerance):
+        return ("--thresholds", json.dumps({"drift_tolerance": tolerance}))
+
+    def tolerances():
+        found = []
+        for rank in (0, 1):
+            try:
+                found.append(json.loads((store / "runs" / "two" / f"rank={rank}" / "incidents.json").read_text())
+                             ["thresholds"]["drift_tolerance"])
+            except (OSError, ValueError, KeyError):
+                found.append(None)
+        return found
+
+    one = Served(tmp_path, records, store, *at(first))
+    try:
+        one.wait_for(lambda: _tolerance_differences(one, files, first) == [], "the object at the first tolerance",
+                     timeout=180)
+    finally:
+        assert one.stop() == 0, one.said()
+    two = Served(tmp_path, records, store, *at(then))
+    two.wait_for(lambda: tolerances() == [then, then], "both reports at the new tolerance", timeout=180)
+    assert two.stop(signal.SIGINT) == 0, two.said()
+    three = Served(tmp_path, records, store, *at(then))
+    try:
+        three.wait_for(lambda: _tolerance_differences(three, files, then) == [], "the object made again",
+                       timeout=180, said=lambda: _tolerance_differences(three, files, then)[:4])
+        replica = json.loads((store / "runs" / "two" / "watchdog.json").read_text())["replica"]
+        assert replica["made_with"]["drift_tolerance"] == then
+        assert len([i for i in replica["replica_drift"] if i["source"] == "replica"]) == (1 if then < 1e-3 else 0)
+    finally:
+        assert three.stop() == 0, three.said()
 
 
 class _Writer:

@@ -368,6 +368,77 @@ def test_the_comparison_kept_between_looks_is_the_python_functions_whatever_the_
     assert differences(expected, result(), "forgotten and given again") == []
 
 
+def _observed_row(rank: int, step: int, group: list[int], fp: float = 1.0) -> dict:
+    return {"schema_version": 1, "run_id": "r", "rank": rank, "attempt": 1, "step": step,
+            "replica": {"v": 1, "launch": "l", "group": group, "params": {"w": {"fp": [fp, 2.0, 0.5]}}}}
+
+
+def _result(kept) -> dict:
+    found = dict(kept.current())
+    if "legacy" in found:
+        found["legacy"] = sorted(found["legacy"], key=lambda e: (e["step"], e["rank"]))
+    return found
+
+
+def _expected(records) -> dict:
+    found = ev.compare_replicas(records)
+    if "legacy" in found:
+        found["legacy"] = sorted(found["legacy"], key=lambda e: (e["step"], e["rank"]))
+    return found
+
+
+@pytest.mark.parametrize("how", ["past", "ended"])
+def test_a_step_a_rank_never_gives_is_let_go_once_the_rank_is_past_it_or_ended(how):
+    """Round 3, item 3: a group of three of which rank 2 gives no observation. Its steps read insufficient, as
+    `compare_replicas` says at every look; once rank 2's records are past a step (`past`), or the status says rank 2
+    ended (`ended`), the step is final and its observations are let go, and the result does not change."""
+    kept = jd.RunReplica(ev.DRIFT_TOLERANCE)
+    given: list[dict] = []
+    for step in range(0, 200, 10):
+        rows = [_observed_row(rank, step, [0, 1, 2], 1.0 + (0.5 if (rank, step) == (1, 60) else 0.0)) for rank in (0, 1)]
+        for rank in (0, 1):
+            kept.take(rank, [jd._replica_part(rows[rank])])
+        given += rows
+        if how == "past":
+            kept.look_at({0: step, 1: step, 2: step + 5}, ())
+        assert differences(_expected(given), _result(kept), f"step {step}") == []
+    held = [key for key, seen in kept.cells.items() if key not in kept.final]
+    if how == "past":
+        assert held == []  # every step final: only digests kept
+    else:
+        assert len(held) == 20
+        kept.look_at({}, {2})
+        assert differences(_expected(given), _result(kept), "ended") == []
+        assert [key for key in kept.cells if key not in kept.final] == []
+    assert all(isinstance(value, bytes) and len(value) == 16 for key in kept.final for value in kept.cells[key].values())
+    # An observation for a step rank 2 was taken to be past spoils the comparison: it is made again from the records.
+    kept.take(2, [jd._replica_part(_observed_row(2, 60, [0, 1, 2]))])
+    assert kept.spoiled
+
+
+def test_a_late_gathered_spread_for_a_final_step_makes_its_share_again_without_spoiling():
+    """Round 3, item 2: rank 2 gives only gathered spreads scoped to ranks 0 and 1's group, after their steps were
+    final. Each spread changes what the step's group covers: its share is made again from what was kept, the result
+    is `compare_replicas`' on every record so far, and nothing is spoiled."""
+    kept = jd.RunReplica(ev.DRIFT_TOLERANCE)
+    given: list[dict] = []
+    for step in range(0, 100, 10):
+        rows = [_observed_row(rank, step, [0, 1], 1.0 + (0.5 if (rank, step) == (1, 60) else 0.0)) for rank in (0, 1)]
+        for rank in (0, 1):
+            kept.take(rank, [jd._replica_part(rows[rank])])
+        given += rows
+    kept.current()
+    assert len(kept.final) == 10
+    for step in range(0, 100, 10):
+        spread = {"schema_version": 1, "run_id": "r", "rank": 2, "attempt": 1, "step": step,
+                  "replica_spread": {"w": [1.0, 0.0] if step == 60 else [0.0, 0.0]},
+                  "replica_spread_scope": {"launch": "l", "group": [0, 1]}}
+        kept.take(2, [jd._replica_part(spread)])
+        given.append(spread)
+        assert differences(_expected(given), _result(kept), f"spread at {step}") == []
+        assert not kept.spoiled
+
+
 def test_a_final_step_given_another_observation_spoils_the_comparison():
     rows = [{"schema_version": 1, "run_id": "r", "rank": rank, "attempt": 1, "step": 0,
              "replica": {"v": 1, "launch": "l", "group": [0, 1], "params": {"w": {"fp": [1.0, 2.0]}}}} for rank in (0, 1)]

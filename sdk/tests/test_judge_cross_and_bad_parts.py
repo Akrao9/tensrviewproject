@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 
@@ -62,9 +63,9 @@ class Server:
         if self.process is not None:
             self.process.stdout.close()
 
-    def judge(self, said: list[str] | None = None) -> jd.Judge:
+    def judge(self, said: list[str] | None = None, **options) -> jd.Judge:
         return jd.Judge(self.store, self.address, self.token, interval=0.2,
-                        log=(said.append if said is not None else (lambda line: None)))
+                        log=(said.append if said is not None else (lambda line: None)), **options)
 
     def folder(self, rank: int) -> Path:
         return self.store / "runs" / RUN / f"rank={rank}"
@@ -106,10 +107,10 @@ def _looks(judge: jd.Judge, until, what: str, timeout: float = 60.0, server: Ser
         time.sleep(0.2)
 
 
-def _plain(steps: int) -> dict[int, list[dict]]:
+def _plain(steps: int, drift: float = 0.5) -> dict[int, list[dict]]:
     """Two ranks whose records change no whole-run fact (no router, no clipping), so that no part is a start-over:
     a loss and a gradient norm, a batch hash that both ranks draw at step 40, and replica observations every ten
-    steps that agree but at step 60, where rank 1 drifts."""
+    steps that agree but at step 60, where rank 1 is off by `drift`."""
     out = {}
     for rank in (0, 1):
         records = []
@@ -119,43 +120,48 @@ def _plain(steps: int) -> dict[int, list[dict]]:
                       "data": {"batches": 1, "epoch": 0, "data_rank": rank,
                                "batch_hash": "v2:40" if step == 40 else f"v2:{rank}-{step}"}}
             if step % 10 == 0:
-                drift = 0.5 if (rank, step) == (1, 60) else 0.0
+                off = drift if (rank, step) == (1, 60) else 0.0
                 record["replica"] = {"v": 1, "launch": "launch-1", "group": [0, 1],
-                                     "params": {"w": {"fp": [1.0 + drift, 2.0, 0.25]}}}
+                                     "params": {"w": {"fp": [1.0 + off, 2.0, 0.25]}}}
             records.append(record)
         out[rank] = records
     return out
 
 
 def _files(server: Server) -> list[Path]:
-    return [server.records / f"{RUN}.rank{rank}.jsonl" for rank in (0, 1)]
+    return sorted(server.records.glob(f"{RUN}.rank*.jsonl"))
 
 
 def _reports(server: Server) -> dict[str, list]:
     out = {}
-    for rank in (0, 1):
+    for folder in sorted((server.store / "runs" / RUN).glob("rank=*")):
         try:
-            report = json.loads((server.folder(rank) / "incidents.json").read_text(encoding="utf-8"))
+            report = json.loads((folder / "incidents.json").read_text(encoding="utf-8"))
         except OSError:
             continue
-        out[str(rank)] = [report["attempt"], report["last_step"]]
+        out[str(report["rank"])] = [report["attempt"], report["last_step"]]
     return out
 
 
-def _object_right(server: Server) -> bool:
-    return _object_wrong(server) == []
+def _object_right(server: Server, tolerance: float = ev.DRIFT_TOLERANCE) -> bool:
+    return _object_wrong(server, tolerance) == []
 
 
-def _object_wrong(server: Server) -> list[str]:
-    """Where the status's cross-rank object is not the Python functions' on the files, or does not cover every
-    rank's report."""
+def _object_wrong(server: Server, tolerance: float = ev.DRIFT_TOLERANCE) -> list[str]:
+    """Where the status's cross-rank object is not the Python functions' on the files (with this drift tolerance),
+    or does not cover every rank's report."""
     status = server.status()
     expected = _expected_cross(_files(server))
+    if tolerance != ev.DRIFT_TOLERANCE:
+        records = [r for path in _files(server) for r in tensorquill.load_records(path, all_attempts=True)]
+        expected["replica"] = ev._replica_object(ev.compare_replicas(records, tolerance=tolerance), tolerance)
     replica = status.get("replica")
     if not isinstance(replica, dict):
         return ["no replica object"]
     replica = dict(replica)
     covers = replica.pop("covers", None)
+    replica.pop("made_with", None)
+    replica.pop("waiting", None)
     if isinstance(expected["replica"], dict) and "legacy" in expected["replica"]:
         expected["replica"]["legacy"] = sorted(expected["replica"]["legacy"], key=lambda e: (e["step"], e["rank"]))
     found = {"duplicate_batches": status.get("duplicate_batches"), "ranks_compared": status.get("ranks_compared"),
@@ -251,10 +257,11 @@ def _break(part: Path, how: str) -> bytes:
     return kept
 
 
-@pytest.mark.parametrize("how", ["zero_bytes", "truncated", "deleted", "scalars_only"])
+@pytest.mark.parametrize("how", ["zero_bytes", "truncated", "deleted", "directory", "scalars_only"])
 def test_a_bad_part_keeps_its_rank_waiting_while_the_other_rank_and_the_object_go_on(server, how):
     """Round 2, item 2: rank 0's first part after step 59 cannot be read (empty, cut in half, deleted between the
-    judge's listing and its reading), or a third rank folder holds only a scalars object. Rank 1 is reported through
+    judge's listing and its reading, a folder in its place: round 3, item 5), or a third rank folder holds only a
+    scalars object. Rank 1 is reported through
     its last step and the run's object is made, covering rank 0 at the part before; rank 0 keeps its judge, tries
     the bad part again at each look and reads no other part again; one line is said; no rebuild is counted. Once
     the part is whole again the rank reads past it."""
@@ -282,6 +289,9 @@ def test_a_bad_part_keeps_its_rank_waiting_while_the_other_rank_and_the_object_g
     try:
         if how in ("zero_bytes", "truncated"):
             _break(bad, how)
+        elif how == "directory":  # read by pyarrow as no record at all, were it read
+            bad.unlink()
+            bad.mkdir()
         elif how == "deleted":
             real = judge._read
             once = []
@@ -316,9 +326,15 @@ def test_a_bad_part_keeps_its_rank_waiting_while_the_other_rank_and_the_object_g
         reads = [r for r in jd.PART_READS if r["rank"] == 0]
         if how != "deleted":
             assert reads == [], reads  # no part of rank 0 read again
-            assert len(tried) >= 4, tried  # the bad part tried at each look
-            assert server.status()["replica"]["covers"]["0"] == [1, before]
+            assert len(tried) >= (0 if how == "directory" else 4), tried  # the bad part tried at each look
+            replica = server.status()["replica"]
+            assert replica["covers"]["0"] == [1, before]
+            # Where a reader sees it: the object names the part the rank waits at (the line names it too).
+            assert replica["waiting"] == {"0": bad.relative_to(server.folder(0)).as_posix()}
+            assert bad.relative_to(server.folder(0)).as_posix() in lines[0]
         # Whole again: the rank reads past it, and a later problem is said again.
+        if how == "directory":
+            bad.rmdir()
         bad.write_bytes(kept)
         _looks(judge, lambda: judged(server.store, RUN, {0: 119, 1: 119}) and _object_right(server),
                "rank 0 past the part")
@@ -326,6 +342,7 @@ def test_a_bad_part_keeps_its_rank_waiting_while_the_other_rank_and_the_object_g
         # every new step of the rank, so none came after it.
         assert judge.ranks[(RUN, 0)].rebuilds == 0
         assert ("part", RUN, 0) not in judge._said
+        assert "waiting" not in server.status()["replica"]
     finally:
         jd.PART_READS = None
         ev._checked_part = real_checked
@@ -409,3 +426,134 @@ def test_a_report_ahead_of_the_store_is_said_once_tried_at_the_next_look_and_nev
     judge.look()
     assert judged(server.store, RUN, {0: 59}) and judge.ranks[(RUN, 0)].rebuilds == 0
     assert ("put", RUN, 0) not in judge._said
+
+
+def _report_tolerance(server: Server, rank: int):
+    try:
+        return json.loads((server.folder(rank) / "incidents.json").read_text())["thresholds"]["drift_tolerance"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+@pytest.mark.parametrize("first,then", [(0.01, 1e-6), (1e-6, 0.01)])
+def test_a_change_of_drift_tolerance_makes_the_object_again_though_its_covers_still_match(server, first, then):
+    """Round 3, item 1 (the reviewer's probe, in this process): rank 1 is off by 1e-3 at step 60. A judge at
+    `first` hands over the object; a judge at `then` hands over both reports and stops before the object (its PUT
+    fails, as a stop would leave it); a judge at `then` started after it finds the reports current and the object's
+    `covers` matching, and makes the object again because it was made with another tolerance (`made_with`). It is
+    then `compare_replicas`' at `then`: one drift at 1e-6, none at 0.01."""
+    for rank, records in _plain(120, drift=1e-3).items():
+        _write(server.records, RUN, rank, records)
+    server.start()
+    _wait(lambda: server.stored_through(0, 119) and server.stored_through(1, 119), "both ranks stored")
+    one = server.judge(thresholds={"drift_tolerance": first})
+    _looks(one, lambda: _object_right(server, first), "the first object", server=server)
+    two = server.judge(thresholds={"drift_tolerance": then})
+    _failing(two, lambda path: path.endswith("/cross-rank"))
+    _looks(two, lambda: _report_tolerance(server, 0) == then and _report_tolerance(server, 1) == then,
+           "both reports at the new tolerance")
+    time.sleep(0.6)
+    assert server.status()["replica"]["tolerance"] == first  # the object left behind
+    three = server.judge(thresholds={"drift_tolerance": then})
+    _looks(three, lambda: _object_right(server, then), "the object made again at the new tolerance", server=server)
+    replica = server.status()["replica"]
+    assert replica["made_with"]["drift_tolerance"] == then
+    assert len([i for i in replica["replica_drift"] if i["source"] == "replica"]) == (1 if then < 1e-3 else 0)
+
+
+def test_a_413_sends_the_object_again_without_the_comparison_saying_so(server, monkeypatch):
+    """Round 3, item 4: the intake answering 413 to the object (forced here) makes the judge send it again without
+    the comparison, \`not_made\` saying why; the status holds that, and the status reader names it."""
+    _written(server, 60)
+    said: list[str] = []
+    judge = server.judge(said)
+    real = judge.put
+    answered: list[str] = []
+
+    def put(path, body):
+        if path.endswith("/cross-rank") and not answered:
+            answered.append(path)
+            return 413, "too_large", "made too large by the test"
+        return real(path, body)
+
+    judge.put = put
+    _looks(judge, lambda: "not_made" in (server.status().get("replica") or {}), "the object without the comparison")
+    status = server.status()
+    assert status["replica"]["not_made"] == "the intake refused its size (made too large by the test)"
+    replica, why = ev._replica_from_status(status)
+    assert replica is None and why["code"] == "status_replica_not_made"
+    assert len([line for line in said if "replica comparison is not sent" in line]) == 1
+
+
+def test_a_part_that_comes_between_a_rebuilds_two_readings_is_read_at_the_next_look(server):
+    """Round 3, item 4: \`rebuild\` lists the parts once, before \`feed_all\`'s first reading. A part that appears
+    between the two readings (put back here while the first reads) is in neither: the rebuild judges what was
+    listed, and the next look feeds the part forward. Re-listing at each reading would put it in the second only,
+    and \`feed_all\` refuses a second reading that differs from the first."""
+    _written(server, 60, of=120)
+    more = _plain(120)
+    for rank in (0, 1):
+        _write(server.records, RUN, rank, more[rank][60:], mode="a")
+    _wait(lambda: server.stored_through(0, 119) and server.stored_through(1, 119), "the second parts stored")
+    said: list[str] = []
+    judge = server.judge(said)
+    _looks(judge, lambda: judged(server.store, RUN, {0: 119, 1: 119}), "both ranks judged")
+    folder = server.folder(0)
+    parts = ev._parquet_parts(folder, 0)
+    assert len(parts) >= 2
+    last = parts[-1]
+    aside = server.base / "aside.parquet"
+    shutil.move(last, aside)
+    state = judge.ranks[(RUN, 0)]
+    real = judge._read
+
+    def read(run, rank, part):
+        if aside.exists():
+            shutil.move(aside, last)  # back between the two readings
+        return real(run, rank, part)
+
+    judge._read = read
+    judge.rebuild(RUN, 0, folder, state)
+    judge._read = real
+    name = last.relative_to(folder).as_posix()
+    assert state.judge is not None and name not in state.read, said
+    assert getattr(state.judge, "count", None) == sum(1 for part in parts[:-1] for _ in ev._read_part(part))
+    judge.look()
+    assert name in state.read and judged(server.store, RUN, {0: 119})
+    assert state.rebuilds == 1  # the one asked for here; the part came forward
+
+
+def test_reads_do_not_grow_with_the_looks_when_a_trailing_rank_sends_only_gathered_spreads(server):
+    """Round 3, item 2 (the reviewer's store shape): ranks 0 and 1 observe every ten steps; rank 2 comes later with
+    gathered spreads scoped to their group and no observation, for steps already final. Each spread makes that
+    step's share again from what was kept, so a look reads only the new parts, however many looks there were;
+    the object is the Python functions' on the files at every look."""
+    for rank, records in _plain(200).items():
+        _write(server.records, RUN, rank, records)
+
+    def spread_rows(start, stop):
+        return [{"schema_version": 1, "run_id": RUN, "rank": 2, "attempt": 1, "step": step, "ts": float(step),
+                 "loss": 1.0,
+                 **({"replica_spread": {"w": [1.0, 0.0] if step == 60 else [0.0, 0.0]},
+                     "replica_spread_scope": {"launch": "launch-1", "group": [0, 1]}} if step % 10 == 0 else {})}
+                for step in range(start, stop)]
+
+    _write(server.records, RUN, 2, spread_rows(0, 20))
+    server.start()
+    _wait(lambda: server.stored_through(0, 199) and server.stored_through(1, 199) and server.stored_through(2, 19),
+          "the ranks stored")
+    judge = server.judge()
+    _looks(judge, lambda: _object_right(server), "the first object", server=server)
+    jd.PART_READS = []
+    reads: list[int] = []
+    try:
+        for start in range(20, 200, 20):
+            _write(server.records, RUN, 2, spread_rows(start, start + 20), mode="a")
+            _wait(lambda: server.stored_through(2, start + 19), "rank 2's new steps stored")
+            before = len(jd.PART_READS)
+            _looks(judge, lambda: _object_right(server), f"the object through rank 2's step {start + 19}", server=server)
+            reads.append(len(jd.PART_READS) - before)
+            assert not judge.runs[RUN].replica.spoiled
+    finally:
+        jd.PART_READS = None
+    assert max(reads) <= 3, reads  # rank 2's new part (rarely two), never every rank's
