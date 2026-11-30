@@ -30,8 +30,9 @@ rank's latest memory reading, which the server's per-rank report carries as `mem
 
 from __future__ import annotations
 
+import copy
 import math
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 MEMORY_GROWTH_READINGS = 6
 MEMORY_GROWTH_FRACTION = 0.05
@@ -94,60 +95,77 @@ def _in_order(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def detect_system_incidents(records: list[dict[str, Any]], not_checked: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """The incidents of `SYSTEM_KINDS` in that order, each the first that meets its rule.
     Readings that could not be taken are appended to `not_checked`, once per check."""
-    found: dict[str, dict[str, Any]] = {}
-    noted: set[tuple[str, str]] = set()
-    attempt: Any = object()
-    growth: list[tuple[int, int]] = []
-    ecc_start: int | None = None
-    shares: list[tuple[float, float, float]] = []
-    baseline: float | None = None
-    for record in _in_order(records):
-        step = int(record["step"])
-        if record.get("attempt", 0) != attempt:
-            attempt = record.get("attempt", 0)
-            growth, ecc_start, shares, baseline = [], None, [], None
-        cuda = _part(record, "cuda")
-        nvml = _part(record, "nvml")
-        if not_checked is not None:
-            _note_unavailable(step, cuda, nvml, noted, not_checked)
-        if cuda is not None:
-            _memory(step, cuda, growth, found)
-        if nvml is not None:
-            ecc = _count(nvml.get("ecc_uncorrected"))
-            if ecc_start is None:
-                ecc_start = ecc
-            xid = nvml.get("xid")
-            xid = [x for x in xid if _count(x) is not None] if isinstance(xid, list) else []
-            if "hardware_errors" not in found and (xid or (ecc is not None and ecc_start is not None and ecc > ecc_start)):
-                found["hardware_errors"] = {
-                    "kind": "hardware_errors", "step": step, "xid": xid,
-                    "ecc_uncorrected": ecc, "ecc_uncorrected_at_start": ecc_start,
-                }
-            reasons = nvml.get("throttle")
-            reasons = [r for r in reasons if isinstance(r, str)] if isinstance(reasons, list) else []
-            if "gpu_throttled" not in found and any(r in THROTTLE_REPORTED for r in reasons):
-                found["gpu_throttled"] = {
-                    "kind": "gpu_throttled", "step": step, "reasons": reasons,
-                    **{key: _number(nvml.get(key)) for key in ("temperature_c", "sm_clock_mhz", "power_w", "power_limit_w")},
-                }
-        wait, took = _number(record.get("data_wait")), _number(record.get("step_time"))
-        if wait is not None and took is not None and took > 0 and wait >= 0:
-            shares.append((wait / took, wait, took))
-            if len(shares) > INPUT_WINDOW:
-                shares.pop(0)
-            if len(shares) == INPUT_WINDOW:
-                share = _median([s for s, _, _ in shares])
-                if baseline is None:
-                    baseline = share
-                rule = "share" if share >= INPUT_SHARE else "rise" if share - baseline >= INPUT_RISE else None
-                if rule is not None and "input_starvation" not in found:
-                    found["input_starvation"] = {
-                        "kind": "input_starvation", "step": step, "rule": rule, "median_share": share,
-                        "baseline_share": baseline, "median_data_wait": _median([w for _, w, _ in shares]),
-                        "median_step_time": _median([t for _, _, t in shares]), "window": INPUT_WINDOW,
-                    }
-    return [found[kind] for kind in SYSTEM_KINDS if kind in found]
+    return SystemIncidents().feed(_in_order(records)).result(not_checked)
 
+
+class SystemIncidents:
+    """`detect_system_incidents`'s state, fed records in step order: the incidents found, the
+    `not_checked` entries noted, and the attempt's readings in their windows."""
+
+    def __init__(self) -> None:
+        self.found: dict[str, dict[str, Any]] = {}
+        self.noted: set[tuple[str, str]] = set()
+        self.notes: list[dict[str, Any]] = []
+        self.attempt: Any = object()
+        self.growth: list[tuple[int, int]] = []
+        self.ecc_start: int | None = None
+        self.shares: list[tuple[float, float, float]] = []
+        self.baseline: float | None = None
+
+    def result(self, not_checked: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        if not_checked is not None:
+            not_checked.extend(dict(entry) for entry in self.notes)
+        return [copy.deepcopy(self.found[kind]) for kind in SYSTEM_KINDS if kind in self.found]
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "SystemIncidents":
+        found, noted, notes = self.found, self.noted, self.notes
+        attempt, growth, ecc_start, shares, baseline = self.attempt, self.growth, self.ecc_start, self.shares, self.baseline
+        for record in records:
+            step = int(record["step"])
+            if record.get("attempt", 0) != attempt:
+                attempt = record.get("attempt", 0)
+                growth, ecc_start, shares, baseline = [], None, [], None
+            cuda = _part(record, "cuda")
+            nvml = _part(record, "nvml")
+            _note_unavailable(step, cuda, nvml, noted, notes)
+            if cuda is not None:
+                _memory(step, cuda, growth, found)
+            if nvml is not None:
+                ecc = _count(nvml.get("ecc_uncorrected"))
+                if ecc_start is None:
+                    ecc_start = ecc
+                xid = nvml.get("xid")
+                xid = [x for x in xid if _count(x) is not None] if isinstance(xid, list) else []
+                if "hardware_errors" not in found and (xid or (ecc is not None and ecc_start is not None and ecc > ecc_start)):
+                    found["hardware_errors"] = {
+                        "kind": "hardware_errors", "step": step, "xid": xid,
+                        "ecc_uncorrected": ecc, "ecc_uncorrected_at_start": ecc_start,
+                    }
+                reasons = nvml.get("throttle")
+                reasons = [r for r in reasons if isinstance(r, str)] if isinstance(reasons, list) else []
+                if "gpu_throttled" not in found and any(r in THROTTLE_REPORTED for r in reasons):
+                    found["gpu_throttled"] = {
+                        "kind": "gpu_throttled", "step": step, "reasons": reasons,
+                        **{key: _number(nvml.get(key)) for key in ("temperature_c", "sm_clock_mhz", "power_w", "power_limit_w")},
+                    }
+            wait, took = _number(record.get("data_wait")), _number(record.get("step_time"))
+            if wait is not None and took is not None and took > 0 and wait >= 0:
+                shares.append((wait / took, wait, took))
+                if len(shares) > INPUT_WINDOW:
+                    shares.pop(0)
+                if len(shares) == INPUT_WINDOW:
+                    share = _median([s for s, _, _ in shares])
+                    if baseline is None:
+                        baseline = share
+                    rule = "share" if share >= INPUT_SHARE else "rise" if share - baseline >= INPUT_RISE else None
+                    if rule is not None and "input_starvation" not in found:
+                        found["input_starvation"] = {
+                            "kind": "input_starvation", "step": step, "rule": rule, "median_share": share,
+                            "baseline_share": baseline, "median_data_wait": _median([w for _, w, _ in shares]),
+                            "median_step_time": _median([t for _, _, t in shares]), "window": INPUT_WINDOW,
+                        }
+        self.attempt, self.growth, self.ecc_start, self.shares, self.baseline = attempt, growth, ecc_start, shares, baseline
+        return self
 
 def _memory(step: int, cuda: Mapping[str, Any], growth: list[tuple[int, int]], found: dict[str, dict[str, Any]]) -> None:
     allocated, reserved, total = (_count(cuda.get(key)) for key in ("allocated", "reserved", "total"))
@@ -209,14 +227,28 @@ def _note_unavailable(
 def latest_memory(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The last memory reading, as the server's report carries it (`memory`): what
     `detect_memory_imbalance` compares across ranks."""
-    latest = None
-    for record in _in_order(records):
-        cuda = _part(record, "cuda")
-        if cuda is not None and _count(cuda.get("allocated")) is not None:
-            latest = {"step": int(record["step"]), **{
-                key: _count(cuda.get(key)) for key in ("allocated", "reserved", "peak_allocated", "total")
-            }}
-    return latest
+    return _LatestMemory().feed(_in_order(records)).result()
+
+
+class _LatestMemory:
+    """`latest_memory`'s state, fed records in step order."""
+
+    __slots__ = ("latest",)
+
+    def __init__(self) -> None:
+        self.latest: dict[str, Any] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LatestMemory":
+        for record in records:
+            cuda = _part(record, "cuda")
+            if cuda is not None and _count(cuda.get("allocated")) is not None:
+                self.latest = {"step": int(record["step"]), **{
+                    key: _count(cuda.get(key)) for key in ("allocated", "reserved", "peak_allocated", "total")
+                }}
+        return self
+
+    def result(self) -> dict[str, Any] | None:
+        return dict(self.latest) if self.latest is not None else None
 
 
 def detect_memory_imbalance(latest: Mapping[int, Mapping[str, Any] | None]) -> dict[str, Any] | None:

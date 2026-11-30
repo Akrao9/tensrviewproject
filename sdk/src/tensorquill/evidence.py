@@ -49,9 +49,13 @@ from .sink import (
 from .data_checks import (
     CHANGES_LISTED,
     DATA_STALL_STEPS,
+    DataStalled,
+    EpochOrder,
+    ResumeState,
     detect_data_stalled,
     detect_epoch_order_repeated,
     detect_resume_state,
+    resume_state_result,
 )
 from .evidence_system import (
     INPUT_WINDOW,
@@ -61,6 +65,8 @@ from .evidence_system import (
     detect_memory_imbalance,
     detect_system_incidents,
     latest_memory,
+    SystemIncidents,
+    _LatestMemory,
 )
 
 OVERLOAD_THRESHOLD = 0.35
@@ -474,10 +480,29 @@ def _router_top_k(
     An entry the `moe_top_k` column cannot carry (anything but an integer that is not a bool and fits
     int32, WAVE_AJ_CONTRACT.md, section 1) is absent on its record, as Rust never sees it (wave AJ:
     before, `int(k)` raised on text and read 2.0 as 2)."""
-    found: dict[str, int] = {}
-    for record in records:
-        for name, k in _top_k_entries(record):
-            found[name] = k
+    return _top_k_at_end(_LastTopK().feed(records).found, routers, override)
+
+
+class _LastTopK:
+    """`_router_top_k`'s state: the last `moe_top_k` recorded for each router, fed records in step order."""
+
+    __slots__ = ("found",)
+
+    def __init__(self) -> None:
+        self.found: dict[str, int] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LastTopK":
+        found = self.found
+        for record in records:
+            for name, k in _top_k_entries(record):
+                found[name] = k
+        return self
+
+
+def _top_k_at_end(found: Mapping[str, int], routers: list[str],
+                  override: int | Mapping[str, int] | None) -> dict[str, int]:
+    """`_router_top_k` from its state's `found`."""
+    found = dict(found)
     if isinstance(override, int):
         found = {name: override for name in routers}
     elif override is not None:
@@ -626,19 +651,59 @@ def scalar_context(
     `WAVE_AJ_CONTRACT.md` section 3). Before, such an entry was shown with its raw value. A null is
     no value, as in the median before it, and is left out too, as Rust's context skips the column's
     null (seed 3569, filed under AQ5-D7; before, it was shown as a value of None)."""
-    index = next((i for i, record in enumerate(records) if record.get("step") == step), None)
-    if index is None:
-        return {}
-    context = {}
-    for name, value in _object(records[index], "scalars").items():
-        if value is None or _wire_float(value) is _UNCARRIED or not _encodable(name):
-            continue
-        before = [
-            v for v in (_finite(_object(r, "scalars").get(name)) for r in records[max(0, index - window) : index])
-            if v is not None
-        ]
-        context[name] = {"value": value, "median_before": _median(before) if before else None}
-    return context
+    return _ScalarContext(window).feed(records).context(step)
+
+
+class _ScalarContext:
+    """`scalar_context`'s state, fed the records that count in step order: each record's
+    `scalars` (the values logged with `session.log`, a reference to the record's own map, None
+    when it has none) and its step, so that an incident dated at any step, as some rules date one
+    at the first step of what they found, gets the context `scalar_context` gives it. One entry a
+    record: the record itself is not kept."""
+
+    __slots__ = ("window", "steps", "rows", "ordered")
+
+    def __init__(self, window: int = SPIKE_WINDOW) -> None:
+        self.window = window
+        self.steps: list[Any] = []
+        self.rows: list[Mapping[str, Any] | None] = []
+        self.ordered = True  # every step an int, none below the one before: found by bisection
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ScalarContext":
+        steps = self.steps
+        for record in records:
+            scalars = record.get("scalars")
+            step = record.get("step")
+            if self.ordered and (type(step) is not int or (steps and step < steps[-1])):
+                self.ordered = False
+            steps.append(step)
+            self.rows.append(scalars if isinstance(scalars, Mapping) and scalars else None)
+        return self
+
+    def _index(self, step: Any) -> int | None:
+        """The place of the first record at `step`, as `scalar_context` finds it."""
+        steps = self.steps
+        if self.ordered and type(step) is int:
+            at = bisect.bisect_left(steps, step)
+            return at if at < len(steps) and steps[at] == step else None
+        return next((i for i, kept in enumerate(steps) if kept == step), None)
+
+    def context(self, step: Any) -> dict[str, dict[str, Any]]:
+        index = self._index(step)
+        if index is None:
+            return {}
+        rows, window = self.rows, self.window
+        context = {}
+        for name, value in (rows[index] or {}).items():
+            if value is None or _wire_float(value) is _UNCARRIED or not _encodable(name):
+                continue
+            before = [
+                v for v in (_finite((row or {}).get(name)) for row in rows[max(0, index - window) : index])
+                if v is not None
+            ]
+            context[name] = {"value": value, "median_before": _median(before) if before else None}
+        return context
+
 
 
 def _encodable(name: Any) -> bool:
@@ -917,83 +982,102 @@ def _update_spikes_judged(
     """`detect_update_spikes`'s incident, and the pairs it did not compare because a split total
     met more than one clip call: `{"comparisons", "step", "compared"}`, with `compared` the pairs
     it did compare, or None when every pair was compared."""
-    key = _gradient_key(records)
-    # attempt, total, each parameter's update size, each parameter's gradient norm (or None), the
-    # learning rates the record carries (or None), its clip calls above 1 (or None)
-    before: tuple[Any, float, dict[str, float], Mapping[str, Any] | None, list[float] | None, int | None] | None = None
-    not_compared: dict[str, int] | None = None
-    compared = 0  # the pairs compared, judged or among the first `window`
-    recent: deque[float] = deque(maxlen=window)  # the last `window` changes that were not flagged
-    first: dict[str, Any] | None = None
-    spike_count, spikes = 0, []  # every flagged record counted; the first 20 kept (lane AD11)
-    for record in sorted(records, key=lambda r: r["step"]):
-        if record.get("step_skipped"):
-            continue
-        sizes = record.get("update_rms")
-        total = _finite(record.get(key))
-        if not isinstance(sizes, Mapping) or total is None:
-            continue
-        own = {str(name): size for name, size in ((n, _finite(v)) for n, v in sizes.items()) if size is not None}
-        if not own:
-            continue
-        attempt = record.get("attempt", 0)
-        grads = record.get("grad_norms") if isinstance(record.get("grad_norms"), Mapping) else None
-        # R on both sides is the largest update over the parameters both records name (L13, Nov 20,
-        # 2026): a parameter recorded from a later step on (unfrozen after `init`), or one that is
-        # left out of this record, is not a jump. Records that share no parameter are not compared,
-        # and their change joins no baseline. The gradient totals are taken over the parameters
-        # both name too (`_shared_totals`).
-        shared = [name for name in own if name in before[2]] if before is not None and before[0] == attempt else []
-        calls = _clip_calls(record)
-        split = _split_totals(total, grads, before[1], before[3]) if shared else None
-        if shared and split is not None and (calls is not None or before[5] is not None):
-            # The split assumes one clip call scaled every gradient by one factor (WAVE_AE_CONTRACT.md,
-            # section 1): with more than one the pair is not compared, and its change joins no baseline.
-            if not_compared is None:
-                not_compared = {"comparisons": 0, "step": int(record["step"])}
-            not_compared["comparisons"] += 1
-        elif shared:
-            compared += 1
-            largest, was = max(own[name] for name in shared), max(before[2][name] for name in shared)
-            now, then = split if split is not None else (total, before[1])
-            change, rise = abs(largest - was), max(0.0, now - then)
-            if len(recent) < window:
-                recent.append(change)
-            else:
-                baseline = math.fsum(recent) / window
-                threshold = baseline / (alpha * math.sqrt(rise)) if rise > 0 and baseline > 0 else None
-                if threshold is None or change <= threshold:
+    state = _UpdateSpikes(_gradient_key(records), window, alpha)
+    return state.feed(sorted(records, key=lambda r: r["step"])).result()
+
+
+class _UpdateSpikes:
+    """`_update_spikes_judged`'s state, fed records in step order with the run's gradient key (a
+    whole-run fact, `_gradient_key`). Keeps the record before (its update sizes, norms and learning
+    rates), the last `window` changes, the first incident and the first 20 flagged steps."""
+
+    def __init__(self, key: str, window: int = UPDATE_WINDOW, alpha: float = UPDATE_ALPHA) -> None:
+        self.key, self.window, self.alpha = key, window, alpha
+        # attempt, total, each parameter's update size, each parameter's gradient norm (or None), the
+        # learning rates the record carries (or None), its clip calls above 1 (or None)
+        self.before: tuple[Any, float, dict[str, float], Mapping[str, Any] | None, list[float] | None,
+                           int | None] | None = None
+        self.not_compared: dict[str, int] | None = None
+        self.compared = 0  # the pairs compared, judged or among the first `window`
+        self.recent: deque[float] = deque(maxlen=window)  # the last `window` changes that were not flagged
+        self.first: dict[str, Any] | None = None
+        self.spike_count, self.spikes = 0, []  # every flagged record counted; the first 20 kept (lane AD11)
+
+    def result(self) -> tuple[dict[str, Any] | None, dict[str, int] | None]:
+        not_compared = None if self.not_compared is None else {**self.not_compared, "compared": self.compared}
+        if self.first is None:
+            return None, not_compared
+        return ({"kind": "update_spike", **copy.deepcopy(self.first), "spike_count": self.spike_count,
+                 "spike_steps": list(self.spikes)}, not_compared)
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_UpdateSpikes":
+        key, window, alpha, recent = self.key, self.window, self.alpha, self.recent
+        before = self.before
+        for record in records:
+            if record.get("step_skipped"):
+                continue
+            sizes = record.get("update_rms")
+            total = _finite(record.get(key))
+            if not isinstance(sizes, Mapping) or total is None:
+                continue
+            own = {str(name): size for name, size in ((n, _finite(v)) for n, v in sizes.items()) if size is not None}
+            if not own:
+                continue
+            attempt = record.get("attempt", 0)
+            grads = record.get("grad_norms") if isinstance(record.get("grad_norms"), Mapping) else None
+            # R on both sides is the largest update over the parameters both records name (L13, Nov 20,
+            # 2026): a parameter recorded from a later step on (unfrozen after `init`), or one that is
+            # left out of this record, is not a jump. Records that share no parameter are not compared,
+            # and their change joins no baseline. The gradient totals are taken over the parameters
+            # both name too (`_shared_totals`).
+            shared = [name for name in own if name in before[2]] if before is not None and before[0] == attempt else []
+            calls = _clip_calls(record)
+            split = _split_totals(total, grads, before[1], before[3]) if shared else None  # type: ignore[index]
+            if shared and split is not None and (calls is not None or before[5] is not None):  # type: ignore[index]
+                # The split assumes one clip call scaled every gradient by one factor (WAVE_AE_CONTRACT.md,
+                # section 1): with more than one the pair is not compared, and its change joins no baseline.
+                if self.not_compared is None:
+                    self.not_compared = {"comparisons": 0, "step": int(record["step"])}
+                self.not_compared["comparisons"] += 1
+            elif shared:
+                assert before is not None
+                self.compared += 1
+                largest, was = max(own[name] for name in shared), max(before[2][name] for name in shared)
+                now, then = split if split is not None else (total, before[1])
+                change, rise = abs(largest - was), max(0.0, now - then)
+                if len(recent) < window:
                     recent.append(change)
                 else:
-                    step = int(record["step"])
-                    spike_count += 1
-                    if len(spikes) < 20:
-                        spikes.append(step)
-                    if first is None:
-                        moved = sorted(
-                            ({"name": name, "update_rms": own[name], "previous": before[2][name],
-                              "change": abs(own[name] - before[2][name])}
-                             for name in shared),
-                            key=lambda p: (-p["change"], p["name"]),
-                        )
-                        lr, lr_before = _lr_list(record), before[4]
-                        first = {
-                            "step": step, "update_rms": largest, "previous": was, "change": change,
-                            "baseline": baseline, "threshold": threshold, "grad_norm": now,
-                            "grad_norm_before": then, "grad_rise": rise, "parameters": moved[:10],
-                            # The learning rates at the flagged record and at the one it was compared
-                            # with, each only where that record carries them (rules contract, part 4).
-                            # The rule does not read them.
-                            **({"lr": lr} if lr is not None else {}),
-                            **({"lr_before": lr_before} if lr_before is not None else {}),
-                        }
-        before = (attempt, total, own, grads, _lr_list(record), calls)
-    if not_compared is not None:
-        not_compared["compared"] = compared
-    if first is None:
-        return None, not_compared
-    return {"kind": "update_spike", **first, "spike_count": spike_count, "spike_steps": spikes}, not_compared
-
+                    baseline = math.fsum(recent) / window
+                    threshold = baseline / (alpha * math.sqrt(rise)) if rise > 0 and baseline > 0 else None
+                    if threshold is None or change <= threshold:
+                        recent.append(change)
+                    else:
+                        step = int(record["step"])
+                        self.spike_count += 1
+                        if len(self.spikes) < 20:
+                            self.spikes.append(step)
+                        if self.first is None:
+                            moved = sorted(
+                                ({"name": name, "update_rms": own[name], "previous": before[2][name],
+                                  "change": abs(own[name] - before[2][name])}
+                                 for name in shared),
+                                key=lambda p: (-p["change"], p["name"]),
+                            )
+                            lr, lr_before = _lr_list(record), before[4]
+                            self.first = {
+                                "step": step, "update_rms": largest, "previous": was, "change": change,
+                                "baseline": baseline, "threshold": threshold, "grad_norm": now,
+                                "grad_norm_before": then, "grad_rise": rise, "parameters": moved[:10],
+                                # The learning rates at the flagged record and at the one it was compared
+                                # with, each only where that record carries them (rules contract, part 4).
+                                # The rule does not read them.
+                                **({"lr": lr} if lr is not None else {}),
+                                **({"lr_before": lr_before} if lr_before is not None else {}),
+                            }
+            before = (attempt, total, own, grads, _lr_list(record), calls)
+        self.before = before
+        return self
 
 def _lr_list(record: Mapping[str, Any]) -> list[float] | None:
     """A record's `lr` list (one rate a parameter group), or None when it carries none, or one
@@ -1056,13 +1140,12 @@ def update_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     run would read "no update spike", which is not "update size checked". The server writes
     the same entry (detect.rs).
     """
-    first: dict[str, tuple[int, str]] = {}
-    for record in records:
-        said = record.get("update_not_read")
-        if not isinstance(said, Mapping):
-            continue
-        for name, why in said.items():
-            first.setdefault(str(name), (int(record["step"]), str(why)))
+    return update_not_read_entry(_Said("update_not_read").feed(records))
+
+
+def update_not_read_entry(said: "_Said") -> dict[str, Any] | None:
+    """`update_not_read_not_checked`'s entry from its state."""
+    first = said.first
     if not first:
         return None
     names = sorted(first)
@@ -1098,13 +1181,12 @@ def grads_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[str
     detectors' rule; under the Rust ones the server's report gives the same entry, and
     `build_evidence` takes it as the server wrote it (wave AF: no second pass adds this one).
     """
-    first: dict[str, tuple[int, str]] = {}
-    for record in records:
-        said = record.get("grads_not_read")
-        if not isinstance(said, Mapping):
-            continue
-        for name, why in said.items():
-            first.setdefault(str(name), (int(record["step"]), str(why)))
+    return grads_not_read_entry(_Said("grads_not_read").feed(records))
+
+
+def grads_not_read_entry(said: "_Said") -> dict[str, Any] | None:
+    """`grads_not_read_not_checked`'s entry from its state."""
+    first = said.first
     if not first:
         return None
     names = sorted(first)
@@ -1140,17 +1222,12 @@ def layers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     """The `layers` entry of `not_checked`: the modules the capture said it could not read, under
     `layers_not_read` (module to why), with `coverage` "partial" when some record carried layer
     statistics and "none" when none did, and then the activation kinds under `kinds`."""
-    first: dict[str, tuple[int, str]] = {}
-    read = False
-    for record in records:
-        # A record holds a layer only through an entry that is an object (row S5, the owner's
-        # approved change, Nov 24): one whose only entries are not objects read no layer, as Rust reads it.
-        read = read or bool(layer_entries(record))
-        said = record.get("layers_not_read")
-        if not isinstance(said, Mapping):
-            continue
-        for name, why in said.items():
-            first.setdefault(str(name), (int(record["step"]), str(why)))
+    return layers_not_read_entry(_Said("layers_not_read").feed(records))
+
+
+def layers_not_read_entry(said: "_Said") -> dict[str, Any] | None:
+    """`layers_not_read_not_checked`'s entry from its state."""
+    first, read = said.first, said.read
     if not first:
         return None
     names = sorted(first)
@@ -1188,15 +1265,30 @@ MOE_SOURCE_WORDS = {
 def moe_source(records: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]] | None:
     """Each router's `moe_source` as the capture said it, once (the first record that names the
     router), or None when no record carries the key (a capture from before it)."""
-    found: dict[str, dict[str, Any]] = {}
-    for record in records:
-        said = record.get("moe_source")
-        if not isinstance(said, Mapping):
-            continue
-        for router, source in said.items():
-            if isinstance(source, Mapping) and str(router) not in found:
-                found[str(router)] = {key: source[key] for key in ("form", "point") if key in source}
-    return found or None
+    return _MoeSource().feed(records).result()
+
+
+class _MoeSource:
+    """`moe_source`'s state, fed records in step order."""
+
+    __slots__ = ("found",)
+
+    def __init__(self) -> None:
+        self.found: dict[str, dict[str, Any]] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_MoeSource":
+        found = self.found
+        for record in records:
+            said = record.get("moe_source")
+            if not isinstance(said, Mapping):
+                continue
+            for router, source in said.items():
+                if isinstance(source, Mapping) and str(router) not in found:
+                    found[str(router)] = {key: source[key] for key in ("form", "point") if key in source}
+        return self
+
+    def result(self) -> dict[str, dict[str, Any]] | None:
+        return copy.deepcopy(self.found) or None
 
 
 def moe_source_words(evidence: Mapping[str, Any]) -> dict[str, str]:
@@ -1261,36 +1353,10 @@ def weight_norm_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """
     # A weight check as `weight_jumps` counts one (`_weight_check`): a `weight_norms` that is not an
     # object, or holds no norm the column carries, is none, so the last check is the last that holds one.
-    checked = [r for r in sorted(records, key=lambda r: r["step"]) if _weight_check(r)]
-    if len(checked) < 2:
-        return None
-    first, last = checked[0], checked[-1]
-    kinds: dict[str, list[tuple[str, float]]] = {}
-    for name, norm in last["weight_norms"].items():
-        base, now = _finite(first["weight_norms"].get(name)), _finite(norm)
-        if base is None or now is None or base <= 0:
-            continue
-        kinds.setdefault(_weight_kind(name), []).append((name, now / base))
-    if not kinds:
-        return None
-    summary: dict[str, Any] = {}
-    for kind, ratios in sorted(kinds.items()):
-        values = sorted(v for _, v in ratios)
-        lowest = min(ratios, key=lambda item: item[1])
-        highest = max(ratios, key=lambda item: item[1])
-        summary[kind] = {
-            "parameters": len(ratios),
-            # The middle value, or the mean of the two middle ones (lane U7, Nov 19, 2026: the upper one).
-            "median_ratio": statistics.median(values),
-            "lowest": {"name": lowest[0], "ratio": lowest[1]},
-            "highest": {"name": highest[0], "ratio": highest[1]},
-        }
-    return {"baseline_step": int(first["step"]), "latest_step": int(last["step"]), "kinds": summary}
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).weight_trends()
 
 
-# Four measurements with no incident and no threshold (DETECTOR_RULES_CONTRACT.md, part 6). Each is
-# a block of numbers in one rank's evidence, as `weight_trends` is: present when the records hold
-# what it reads, read by no rule, changing no run state. Nothing is judged from them in this wave.
 TREND_MIN_POINTS = 6  # points a trend needs
 MEASUREMENTS_LISTED = 10  # entries a measurement lists
 MEASUREMENT_BLOCKS = ("gradient_trend", "attention_trends", "update_trends", "weight_jumps")
@@ -1325,35 +1391,15 @@ def gradient_trend(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     run clips, `grad_norm` otherwise, as `grad_spike` reads it; a skipped step and a value that
     is not finite are left out. `series` names the norm read. None under TREND_MIN_POINTS."""
     rows = sorted(records, key=lambda r: r["step"])
-    key = _gradient_key(rows)
-    pairs = [(int(r["step"]), value) for r in rows if not r.get("step_skipped")
-             and (value := _finite(r.get(key))) is not None]
-    found = robust_trend([step for step, _ in pairs], [value for _, value in pairs])
-    return {"series": key, **found} if found is not None else None
+    return _Measurements(_gradient_key(rows)).feed(rows).gradient_trend()
 
 
 def attention_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The trend of each attention module's largest logit, probe by probe (gap Q1): `modules`
     with a trend, and `listed`, the MEASUREMENTS_LISTED with the largest `growth`, each with its
     `module`. None when no module has TREND_MIN_POINTS probes."""
-    series: dict[str, tuple[list[int], list[float]]] = {}
-    for record in sorted(records, key=lambda r: r["step"]):
-        probe = record.get("probe")
-        attention = probe.get("attention") if isinstance(probe, Mapping) else None
-        if not isinstance(attention, Mapping):
-            continue
-        for module, stats in attention.items():
-            _, logit, _ = _attention_values(stats)
-            if logit is not None:
-                steps, values = series.setdefault(str(module), ([], []))
-                steps.append(int(record["step"]))
-                values.append(logit)
-    found = [{"module": module, **trend} for module, (steps, values) in series.items()
-             if (trend := robust_trend(steps, values)) is not None]
-    if not found:
-        return None
-    found.sort(key=lambda t: (-(t["growth"] if t["growth"] is not None else -math.inf), t["module"]))
-    return {"statistic": "max_logit", "modules": len(found), "listed": found[:MEASUREMENTS_LISTED]}
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).attention_trends()
 
 
 def update_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1368,32 +1414,8 @@ def update_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     is left out whole: the record counts the optimizers the scaler skipped and names none, so no
     parameter's update can be told applied there, and an ambiguous parameter is not judged on that
     step, as `update_spike` reads it (WAVE_AE_CONTRACT.md, section 4)."""
-    # Each parameter's last ACT_WINDOW values, which is all the rule reads (lane AD11: the whole run
-    # was kept), and never fewer than SCORE_MIN_HISTORY, so that its length still counts them.
-    past: dict[str, deque[float]] = {}
-    lowest: dict[str, dict[str, Any]] = {}
-    for record in sorted(records, key=lambda r: r["step"]):
-        sizes = record.get("update_rms")
-        if not isinstance(sizes, Mapping) or record.get("step_skipped"):
-            continue
-        for name, value in sizes.items():
-            now = _finite(value)
-            if now is None:
-                continue
-            name = str(name)
-            earlier = past.get(name)
-            if earlier is None:
-                earlier = past[name] = deque(maxlen=max(ACT_WINDOW, SCORE_MIN_HISTORY))
-            if len(earlier) >= SCORE_MIN_HISTORY:
-                base = _median(list(earlier)[-ACT_WINDOW:])
-                if base > 0 and (name not in lowest or now / base < lowest[name]["ratio"]):
-                    lowest[name] = {"name": name, "ratio": now / base, "step": int(record["step"]),
-                                    "baseline": base, "update_rms": now}
-            earlier.append(now)
-    if not past:
-        return None
-    return {"parameters": len(past), "judged": len(lowest),
-            "lowest": sorted(lowest.values(), key=lambda p: (p["ratio"], p["name"]))[:MEASUREMENTS_LISTED]}
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).update_trends()
 
 
 def weight_jumps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1409,33 +1431,284 @@ def weight_jumps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     Two checks are compared only within one attempt: the first check after a reload is the new
     baseline, and the change across the reload is no jump (wave AJ, A10, the author's decision of
     Nov 22). `checks` still counts every check. `weight_norm_trends` reads across reloads as before."""
-    checks = [r for r in sorted(records, key=lambda r: r["step"]) if _weight_check(r)]
-    if len(checks) < 2:
-        return None
-    best: dict[str, dict[str, Any]] = {}
-    for before, after in zip(checks, checks[1:]):
-        if before.get("attempt") != after.get("attempt"):
-            continue
-        for name, value in after["weight_norms"].items():
-            a, b = _finite(before["weight_norms"].get(name)), _finite(value)
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).weight_jumps()
+
+
+def measurement_blocks(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The four measurements of one rank's records, each only where the records hold what it reads."""
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).blocks()
+
+
+class _TrendSeries:
+    """One series of `robust_trend` fed point by point in step order, with its two thirds kept
+    sorted as the points come (`bisect`), so that the trend is found again only when the series got
+    a point since the last time, and then without sorting the series (lane 1 of the one-engine work;
+    as the server's `trend_computations` counts it). Keeps one step and one value a point.
+    `computations` counts the trends found."""
+
+    __slots__ = ("steps", "values", "low", "high", "start", "end", "made", "computations")
+
+    def __init__(self) -> None:
+        self.steps: list[int] = []
+        self.values: list[float] = []
+        self.low: list[float] = []  # values[:len(low)], sorted: the first third
+        self.high: list[float] = []  # values[start:end], sorted: the last third
+        self.start = self.end = 0
+        self.made: tuple[int, dict[str, Any] | None] = (0, None)
+        self.computations = 0
+
+    def add(self, step: int, value: float) -> None:
+        self.steps.append(step)
+        self.values.append(value)
+
+    def trend(self) -> dict[str, Any] | None:
+        """`robust_trend(steps, values)`, the steps being in order."""
+        values, steps = self.values, self.steps
+        n = len(values)
+        if self.made[0] == n:
+            return copy.copy(self.made[1])
+        self.computations += 1
+        found = None
+        if n >= TREND_MIN_POINTS:
+            k = max(1, n // 3)
+            low, high = self.low, self.high
+            while len(low) < k:
+                bisect.insort(low, values[len(low)])
+            while self.end < n:
+                bisect.insort(high, values[self.end])
+                self.end += 1
+            while self.start < n - k:
+                del high[bisect.bisect_left(high, values[self.start])]
+                self.start += 1
+            while self.start > n - k:
+                self.start -= 1
+                bisect.insort(high, values[self.start])
+            try:  # a step is any integer of 0 or more; one past a float's range has no place on a line
+                left_step, right_step = _sorted_median(steps, 0, k, float), _sorted_median(steps, n - k, n, float)
+            except OverflowError:
+                left_step = right_step = 0.0
+            left, right = _sorted_median(low, 0, k), _sorted_median(high, 0, k)
+            if right_step - left_step > 0:
+                slope = (right - left) / (right_step - left_step)
+                found = {"points": n, "first_step": steps[0], "last_step": steps[-1], "first": left, "last": right,
+                         "growth": right / left if left > 0 else None,
+                         "per_100_steps": 100 * slope / left if left > 0 else None}
+        self.made = (n, found)
+        return copy.copy(found)
+
+
+def _sorted_median(ordered: list[Any], start: int, end: int, as_number: Any = None) -> float:
+    """`_median(ordered[start:end])` of a slice already in order, read without sorting it."""
+    size = end - start
+    mid = start + size // 2
+    pick = as_number or (lambda value: value)
+    return pick(ordered[mid]) if size % 2 else (pick(ordered[mid - 1]) + pick(ordered[mid])) / 2
+
+
+class _Measurements:
+    """The four measurements of `measurement_blocks` and the two trends of `weight_norm_trends` and
+    `head_logit_trends`, fed records in step order with the run's gradient key (`_gradient_key`).
+
+    Kept: the total gradient norm of each step that has one and each attention module's largest
+    logit at each probe (the points of `robust_trend`), each parameter's last update sizes
+    (`ACT_WINDOW`) and lowest ratio, each tensor's largest jump, the first and the last weight check's
+    norms, and the head numbers' first, latest, lowest and highest."""
+
+    def __init__(self, grad_key: str) -> None:
+        self.grad_key = grad_key
+        self.gradient = _TrendSeries()
+        self.attention: dict[str, _TrendSeries] = {}
+        self.past: dict[str, deque[float]] = {}
+        self.lowest: dict[str, dict[str, Any]] = {}
+        self.checks = 0
+        self.first_check: tuple[int, Mapping[str, Any]] | None = None
+        self.last_check: tuple[int, Any, Mapping[str, Any]] | None = None  # step, attempt, norms
+        self.best: dict[str, dict[str, Any]] = {}
+        self.head_probes = 0
+        self.head_read = 0
+        self.head_module: Any = None
+        self.head_first_step = self.head_latest_step = 0
+        self.head_numbers: dict[str, list[Any]] = {}  # name -> [first, latest, lowest, highest, probes]
+        self.head_skipped: list[Any] = [0, 0, None]  # probes, first step, first reason
+        self.head_overflow: list[int] = [0, 0, 0, 0, 0]  # probes, positions, most, first step, latest step
+
+    def computations(self) -> int:
+        """How many trends were found so far (`_TrendSeries.computations`)."""
+        return self.gradient.computations + sum(series.computations for series in self.attention.values())
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Measurements":
+        key = self.grad_key
+        for record in records:
+            step = int(record["step"])
+            skipped = record.get("step_skipped")
+            if not skipped and (value := _finite(record.get(key))) is not None:
+                self.gradient.add(step, value)
+            probe = record.get("probe")
+            attention = probe.get("attention") if isinstance(probe, Mapping) else None
+            if isinstance(attention, Mapping):
+                for module, stats in attention.items():
+                    _, logit, _ = _attention_values(stats)
+                    if logit is not None:
+                        self.attention.setdefault(str(module), _TrendSeries()).add(step, logit)
+            sizes = record.get("update_rms")
+            if isinstance(sizes, Mapping) and not skipped:
+                self._update_sizes(step, sizes)
+            if _weight_check(record):
+                self._weight_check(step, record)
+            if isinstance(probe, dict) and "error" not in probe and isinstance(probe.get("head"), dict):
+                self._head(step, probe["head"])
+        return self
+
+    def _update_sizes(self, step: int, sizes: Mapping[str, Any]) -> None:
+        past, lowest = self.past, self.lowest
+        for name, value in sizes.items():
+            now = _finite(value)
+            if now is None:
+                continue
+            name = str(name)
+            earlier = past.get(name)
+            if earlier is None:
+                earlier = past[name] = deque(maxlen=max(ACT_WINDOW, SCORE_MIN_HISTORY))
+            if len(earlier) >= SCORE_MIN_HISTORY:
+                base = _median(list(earlier)[-ACT_WINDOW:])
+                if base > 0 and (name not in lowest or now / base < lowest[name]["ratio"]):
+                    lowest[name] = {"name": name, "ratio": now / base, "step": step, "baseline": base, "update_rms": now}
+            earlier.append(now)
+
+    def _weight_check(self, step: int, record: Mapping[str, Any]) -> None:
+        norms = record["weight_norms"]
+        self.checks += 1
+        if self.first_check is None:
+            self.first_check = (step, norms)
+        before = self.last_check
+        self.last_check = (step, record.get("attempt"), norms)
+        if before is None or before[1] != record.get("attempt"):
+            return
+        best = self.best
+        for name, value in norms.items():
+            a, b = _finite(before[2].get(name)), _finite(value)
             if a is None or b is None or a <= 0 or b <= 0:
                 continue
             ratio = max(b / a, a / b)
             name = str(name)
             if name not in best or ratio > best[name]["ratio"]:
-                best[name] = {"name": name, "ratio": ratio, "step": int(after["step"]),
-                              "previous_step": int(before["step"]), "before": a, "after": b}
-    if not best:
-        return None
-    return {"checks": len(checks), "parameters": len(best),
-            "largest": sorted(best.values(), key=lambda p: (-p["ratio"], p["name"]))[:MEASUREMENTS_LISTED]}
+                best[name] = {"name": name, "ratio": ratio, "step": step, "previous_step": before[0], "before": a,
+                              "after": b}
 
+    def _head(self, step: int, head: Mapping[str, Any]) -> None:
+        self.head_probes += 1
+        if "not_read" in head:
+            skipped = self.head_skipped
+            if not skipped[0]:
+                skipped[1], skipped[2] = step, str(head["not_read"])
+            skipped[0] += 1
+        else:
+            if not self.head_read:
+                self.head_first_step = step
+            self.head_read += 1
+            self.head_module, self.head_latest_step = head.get("module"), step
+            for name in HEAD_NUMBERS:
+                value = _finite(head.get(name))
+                if value is None:
+                    continue
+                kept = self.head_numbers.get(name)
+                if kept is None:
+                    self.head_numbers[name] = [value, value, value, value, 1]
+                else:
+                    kept[1], kept[2], kept[3], kept[4] = value, min(kept[2], value), max(kept[3], value), kept[4] + 1
+        count = head.get("overflow_positions")
+        if isinstance(count, int) and not isinstance(count, bool) and 0 < count < 2**63:
+            overflow = self.head_overflow
+            if not overflow[0]:
+                overflow[3] = step
+            overflow[0] += 1
+            overflow[1] += count
+            overflow[2] = max(overflow[2], count)
+            overflow[4] = step
 
-def measurement_blocks(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """The four measurements of one rank's records, each only where the records hold what it reads."""
-    found = {"gradient_trend": gradient_trend(records), "attention_trends": attention_trends(records),
-             "update_trends": update_trends(records), "weight_jumps": weight_jumps(records)}
-    return {name: block for name, block in found.items() if block is not None}
+    def blocks(self) -> dict[str, dict[str, Any]]:
+        """`measurement_blocks`."""
+        found = {"gradient_trend": self.gradient_trend(), "attention_trends": self.attention_trends(),
+                 "update_trends": self.update_trends(), "weight_jumps": self.weight_jumps()}
+        return {name: block for name, block in found.items() if block is not None}
+
+    def gradient_trend(self) -> dict[str, Any] | None:
+        found = self.gradient.trend()
+        return {"series": self.grad_key, **found} if found is not None else None
+
+    def attention_trends(self) -> dict[str, Any] | None:
+        found = [{"module": module, **trend} for module, series in self.attention.items()
+                 if (trend := series.trend()) is not None]
+        if not found:
+            return None
+        found.sort(key=lambda t: (-(t["growth"] if t["growth"] is not None else -math.inf), t["module"]))
+        return {"statistic": "max_logit", "modules": len(found), "listed": found[:MEASUREMENTS_LISTED]}
+
+    def update_trends(self) -> dict[str, Any] | None:
+        if not self.past:
+            return None
+        return {"parameters": len(self.past), "judged": len(self.lowest),
+                "lowest": [dict(p) for p in sorted(self.lowest.values(), key=lambda p: (p["ratio"], p["name"]))[
+                    :MEASUREMENTS_LISTED]]}
+
+    def weight_jumps(self) -> dict[str, Any] | None:
+        if self.checks < 2 or not self.best:
+            return None
+        return {"checks": self.checks, "parameters": len(self.best),
+                "largest": [dict(p) for p in sorted(self.best.values(), key=lambda p: (-p["ratio"], p["name"]))[
+                    :MEASUREMENTS_LISTED]]}
+
+    def weight_trends(self) -> dict[str, Any] | None:
+        """`weight_norm_trends`."""
+        if self.checks < 2 or self.first_check is None or self.last_check is None:
+            return None
+        (first_step, first), (last_step, _, last) = self.first_check, self.last_check
+        kinds: dict[str, list[tuple[str, float]]] = {}
+        for name, norm in last.items():
+            base, now = _finite(first.get(name)), _finite(norm)
+            if base is None or now is None or base <= 0:
+                continue
+            kinds.setdefault(_weight_kind(name), []).append((name, now / base))
+        if not kinds:
+            return None
+        summary: dict[str, Any] = {}
+        for kind, ratios in sorted(kinds.items()):
+            values = sorted(v for _, v in ratios)
+            lowest = min(ratios, key=lambda item: item[1])
+            highest = max(ratios, key=lambda item: item[1])
+            summary[kind] = {
+                "parameters": len(ratios),
+                # The middle value, or the mean of the two middle ones (lane U7, Nov 19, 2026: the upper one).
+                "median_ratio": statistics.median(values),
+                "lowest": {"name": lowest[0], "ratio": lowest[1]},
+                "highest": {"name": highest[0], "ratio": highest[1]},
+            }
+        return {"baseline_step": first_step, "latest_step": last_step, "kinds": summary}
+
+    def head_trends(self) -> dict[str, Any] | None:
+        """`head_logit_trends`."""
+        if not self.head_probes:
+            return None
+        trends: dict[str, Any] = {"probes": self.head_probes, "read": self.head_read}
+        if self.head_read:
+            trends.update(module=copy.deepcopy(self.head_module), first_step=self.head_first_step,
+                          latest_step=self.head_latest_step)
+            trends["numbers"] = {
+                name: {"first": kept[0], "latest": kept[1], "lowest": kept[2], "highest": kept[3], "probes": kept[4]}
+                for name in HEAD_NUMBERS if (kept := self.head_numbers.get(name)) is not None}
+        skipped = self.head_skipped
+        if skipped[0]:
+            trends["not_read"] = {"probes": skipped[0], "first_step": skipped[1], "reason": skipped[2]}
+        overflow = self.head_overflow
+        if overflow[0]:
+            trends["overflow_positions"] = {
+                "probes": overflow[0], "positions": overflow[1], "most": overflow[2],
+                "first_step": overflow[3], "latest_step": overflow[4],
+            }
+        return trends
+
 
 
 HEAD_NUMBERS = ("norm", "mean", "log_z", "gap", "gap_relative")
@@ -1460,39 +1733,8 @@ def head_logit_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     only, so a number taken over fewer positions than the probe saw did not say so). A count is an
     integer above 0 that is an `i64`, as `data_checks._int` reads one (the author, Nov 27, 2026).
     """
-    seen: list[tuple[int, dict[str, Any]]] = []
-    for record in sorted(records, key=lambda r: r["step"]):
-        probe = record.get("probe")
-        if isinstance(probe, dict) and "error" not in probe and isinstance(probe.get("head"), dict):
-            seen.append((int(record["step"]), probe["head"]))
-    if not seen:
-        return None
-    read = [(step, head) for step, head in seen if "not_read" not in head]
-    trends: dict[str, Any] = {"probes": len(seen), "read": len(read)}
-    if read:
-        trends.update(module=read[-1][1].get("module"), first_step=read[0][0], latest_step=read[-1][0])
-        numbers: dict[str, Any] = {}
-        for name in HEAD_NUMBERS:
-            series = [(step, value) for step, head in read if (value := _finite(head.get(name))) is not None]
-            if series:
-                values = [value for _, value in series]
-                numbers[name] = {"first": series[0][1], "latest": series[-1][1], "lowest": min(values),
-                                 "highest": max(values), "probes": len(series)}
-        trends["numbers"] = numbers
-    skipped = [(step, head) for step, head in seen if "not_read" in head]
-    if skipped:
-        trends["not_read"] = {"probes": len(skipped), "first_step": skipped[0][0],
-                              "reason": str(skipped[0][1]["not_read"])}
-    overflowed = [(step, count) for step, head in seen
-                  if isinstance(count := head.get("overflow_positions"), int) and not isinstance(count, bool)
-                  and 0 < count < 2**63]
-    if overflowed:
-        trends["overflow_positions"] = {
-            "probes": len(overflowed), "positions": sum(count for _, count in overflowed),
-            "most": max(count for _, count in overflowed),
-            "first_step": overflowed[0][0], "latest_step": overflowed[-1][0],
-        }
-    return trends
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).head_trends()
 
 
 def _watchdog_beside(source: Any) -> Path | None:
@@ -2005,83 +2247,102 @@ def detect_stalled_weights(
     `weights_unchanged` (older files, or Apple MPS) are not checked: a float32 norm stays the
     same while bf16 weights change by a few elements.
     """
-    streak: dict[str, int] = {}
-    changed: set[str] = set()  # not shown unchanged at some weight check: changed, or not compared
-    reported: set[str] = set()
-    onsets: list[dict[str, Any]] = []
-    first: dict[str, Any] | None = None
-    stalled_steps = 0
-    onset_steps = 0
-    attempt_before: Any = None
-    for index, record in enumerate(sorted(records, key=lambda r: r["step"])):
-        attempt = record.get("attempt", 0)
-        if index and attempt != attempt_before:
-            # A new attempt: every streak starts again; what was seen changing and reported is kept.
-            for name in streak:
-                streak[name] = 0
-        attempt_before = attempt
-        unchanged = _unchanged_names(record)
-        if unchanged is None:
-            continue
-        # A step whose total gradient norm is not finite is no evidence of a stall (`non_finite` is
-        # its finding). A value the column refuses (a bool, other text, a list, an integer too large
-        # for a float) is absent, as Rust reads it, and so is evidence (AQ5-D3, the author: "a top-level
-        # grad_norm that is not a number is absent in Python too").
-        total = _wire_float(record.get("grad_norm"))
-        evidence = (total is None or total is _UNCARRIED or math.isfinite(total)) and skipped_by(record) is None
-        grads = _object(record, "grad_norms")
-        unchanged_set = set(unchanged)
-        for name in streak:
-            if name not in unchanged_set:
-                streak[name] = 0
-        for name, value in grads.items():
-            grad = _finite(value)
-            if grad is None or grad <= 0 or name not in unchanged_set:
-                streak[name] = 0
-            elif evidence:
-                streak[name] = streak.get(name, 0) + 1
-            else:
-                streak.setdefault(name, 0)
-        changed.update(name for name in streak if name not in unchanged_set)
-        if not evidence:
-            continue
-        stalled =[name for name, count in streak.items() if count >= steps]
-        if stalled:
-            stalled_steps += 1
-            new = [name for name in stalled if name not in reported]
-            if new:
-                reported.update(new)
-                onset_steps += 1
-                trained = [name for name in new if name in changed]
-                listed = trained + [name for name in new if name not in changed]
-                if len(onsets) < STALL_ONSETS:
-                    onsets.append({
-                        "step": int(record["step"]),
-                        "parameters": listed[:20],
-                        "stalled": len(new),
-                        "trained_before": len(trained),
-                        "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), new),
-                    })
-            if first is None:
-                first = {
-                    "kind": "stalled_weights",
-                    "step": int(record["step"]),
-                    "parameters": stalled[:20],
-                    "stalled": len(stalled),
-                    "with_gradients": sum(1 for v in grads.values() if (_finite(v) or 0) > 0),
-                    "consecutive": steps,
-                    "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), stalled),
-                }
-                dtypes = record.get("weight_dtypes")
-                if isinstance(dtypes, dict) and dtypes:
-                    first["weight_dtypes"] = dtypes
-    if first is not None:
-        first["stalled_steps"] = stalled_steps
-        first["stalled_total"] = len(reported)
-        first["onsets"] = onsets
-        first["onsets_omitted"] = onset_steps - len(onsets)
-    return first
+    return _StalledWeights(steps).feed(sorted(records, key=lambda r: r["step"])).result()
 
+
+class _StalledWeights:
+    """`detect_stalled_weights`'s state, fed records in step order: each parameter's streak, the
+    parameters seen changing and those reported, and the onsets so far (one entry a parameter)."""
+
+    def __init__(self, steps: int = STALL_STEPS) -> None:
+        self.steps = steps
+        self.streak: dict[str, int] = {}
+        self.changed: set[str] = set()  # not shown unchanged at some weight check: changed, or not compared
+        self.reported: set[str] = set()
+        self.onsets: list[dict[str, Any]] = []
+        self.first: dict[str, Any] | None = None
+        self.stalled_steps = 0
+        self.onset_steps = 0
+        self.attempt_before: Any = None
+        self.index = 0
+
+    def result(self) -> dict[str, Any] | None:
+        if self.first is None:
+            return None
+        return {**copy.deepcopy(self.first), "stalled_steps": self.stalled_steps, "stalled_total": len(self.reported),
+                "onsets": copy.deepcopy(self.onsets), "onsets_omitted": self.onset_steps - len(self.onsets)}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_StalledWeights":
+        steps, streak, changed, reported, onsets = self.steps, self.streak, self.changed, self.reported, self.onsets
+        first, stalled_steps, onset_steps, attempt_before = (
+            self.first, self.stalled_steps, self.onset_steps, self.attempt_before)
+        records = list(records)
+        for index, record in enumerate(records, self.index):
+            attempt = record.get("attempt", 0)
+            if index and attempt != attempt_before:
+                # A new attempt: every streak starts again; what was seen changing and reported is kept.
+                for name in streak:
+                    streak[name] = 0
+            attempt_before = attempt
+            unchanged = _unchanged_names(record)
+            if unchanged is None:
+                continue
+            # A step whose total gradient norm is not finite is no evidence of a stall (`non_finite` is
+            # its finding). A value the column refuses (a bool, other text, a list, an integer too large
+            # for a float) is absent, as Rust reads it, and so is evidence (AQ5-D3, the author: "a top-level
+            # grad_norm that is not a number is absent in Python too").
+            total = _wire_float(record.get("grad_norm"))
+            evidence = (total is None or total is _UNCARRIED or math.isfinite(total)) and skipped_by(record) is None
+            grads = _object(record, "grad_norms")
+            unchanged_set = set(unchanged)
+            for name in streak:
+                if name not in unchanged_set:
+                    streak[name] = 0
+            for name, value in grads.items():
+                grad = _finite(value)
+                if grad is None or grad <= 0 or name not in unchanged_set:
+                    streak[name] = 0
+                elif evidence:
+                    streak[name] = streak.get(name, 0) + 1
+                else:
+                    streak.setdefault(name, 0)
+            changed.update(name for name in streak if name not in unchanged_set)
+            if not evidence:
+                continue
+            stalled =[name for name, count in streak.items() if count >= steps]
+            if stalled:
+                stalled_steps += 1
+                new = [name for name in stalled if name not in reported]
+                if new:
+                    reported.update(new)
+                    onset_steps += 1
+                    trained = [name for name in new if name in changed]
+                    listed = trained + [name for name in new if name not in changed]
+                    if len(onsets) < STALL_ONSETS:
+                        onsets.append({
+                            "step": int(record["step"]),
+                            "parameters": listed[:20],
+                            "stalled": len(new),
+                            "trained_before": len(trained),
+                            "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), new),
+                        })
+                if first is None:
+                    first = {
+                        "kind": "stalled_weights",
+                        "step": int(record["step"]),
+                        "parameters": stalled[:20],
+                        "stalled": len(stalled),
+                        "with_gradients": sum(1 for v in grads.values() if (_finite(v) or 0) > 0),
+                        "consecutive": steps,
+                        "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), stalled),
+                    }
+                    dtypes = record.get("weight_dtypes")
+                    if isinstance(dtypes, dict) and dtypes:
+                        first["weight_dtypes"] = dtypes
+        self.index += len(records)
+        self.first, self.stalled_steps, self.onset_steps, self.attempt_before = (
+            first, stalled_steps, onset_steps, attempt_before)
+        return self
 
 def _first_in_forward_pass_leads(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The hits ordered largest ratio first, except that the first one in the capture's order leads.
@@ -2275,112 +2536,132 @@ def detect_attention_anomalies(
     a module to be judged and confirmed is not an entry: the kinds are then `checked` without
     enough history yet (`kind_checks`, `RECORDS_NEEDED`), and the run is not degraded for it.
     """
-    shares: dict[str, _AttentionSeries] = {}
-    logits: dict[str, _AttentionSeries] = {}
-    found: dict[str, dict[str, Any]] = {}
-    affected: dict[str, set[int]] = {}
-    probe_steps: list[int] = []
-    asked, failed, first_failure = 0, 0, None
-    off: tuple[int, Any] | None = None  # the capture's note that `probe=` was given and is not run
-    for record in sorted(records, key=lambda r: r["step"]):
-        probe = record.get("probe")
-        if isinstance(probe, dict) and "not_run" in probe:
-            # Not a probe that was asked for and failed: the capture turned the probe off and says
-            # why, once (a sharded model, where a probe's forward would be a collective).
-            if off is None:
-                off = (int(record["step"]), probe["not_run"])
-            continue
-        if isinstance(probe, dict):
-            asked += 1
-            if "error" in probe:
-                failed += 1
-                if first_failure is None:
-                    first_failure = (int(record["step"]), probe["error"])
-        attention = probe.get("attention") if isinstance(probe, dict) and "error" not in probe else None
-        if not isinstance(attention, dict) or not attention:
-            continue
-        index = len(probe_steps)
-        step = int(record["step"])
-        probe_steps.append(step)
-        confirmed: dict[str, list[dict[str, Any]]] = {}
-        for module, stats in attention.items():
-            share, logit, heads = _attention_values(stats)
-            for series_of, value, kinds in (
-                (shares, share, ("attention_collapse", "attention_uniform")),
-                (logits, logit, ("attention_logit_growth",)),
-            ):
-                series = series_of.setdefault(module, _AttentionSeries())
-                if value is None:
-                    series.runs.clear()
-                    continue
-                if len(series.baseline) < ATTN_MIN_HISTORY:
-                    series.baseline.append(value)
-                    continue
-                base = _median(list(series.baseline))
-                flagged = False
-                for kind in kinds:
-                    if not _attention_hit(kind, value, base):
-                        series.runs.pop(kind, None)
+    return _AttentionAnomalies().feed(sorted(records, key=lambda r: r["step"])).result(not_checked)
+
+
+class _AttentionAnomalies:
+    """`detect_attention_anomalies`'s state, fed records in step order: each module's series, the
+    incidents found, and the step of every probe that recorded attention (with each kind's probes
+    in a confirmed run)."""
+
+    def __init__(self) -> None:
+        self.shares: dict[str, _AttentionSeries] = {}
+        self.logits: dict[str, _AttentionSeries] = {}
+        self.found: dict[str, dict[str, Any]] = {}
+        self.affected: dict[str, set[int]] = {}
+        self.probe_steps: list[int] = []
+        self.asked, self.failed = 0, 0
+        self.first_failure: tuple[int, Any] | None = None
+        self.off: tuple[int, Any] | None = None  # the capture's note that `probe=` was given and is not run
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_AttentionAnomalies":
+        shares, logits, found, affected, probe_steps = (
+            self.shares, self.logits, self.found, self.affected, self.probe_steps)
+        asked, failed, first_failure, off = self.asked, self.failed, self.first_failure, self.off
+        for record in records:
+            probe = record.get("probe")
+            if isinstance(probe, dict) and "not_run" in probe:
+                # Not a probe that was asked for and failed: the capture turned the probe off and says
+                # why, once (a sharded model, where a probe's forward would be a collective).
+                if off is None:
+                    off = (int(record["step"]), probe["not_run"])
+                continue
+            if isinstance(probe, dict):
+                asked += 1
+                if "error" in probe:
+                    failed += 1
+                    if first_failure is None:
+                        first_failure = (int(record["step"]), probe["error"])
+            attention = probe.get("attention") if isinstance(probe, dict) and "error" not in probe else None
+            if not isinstance(attention, dict) or not attention:
+                continue
+            index = len(probe_steps)
+            step = int(record["step"])
+            probe_steps.append(step)
+            confirmed: dict[str, list[dict[str, Any]]] = {}
+            for module, stats in attention.items():
+                share, logit, heads = _attention_values(stats)
+                for series_of, value, kinds in (
+                    (shares, share, ("attention_collapse", "attention_uniform")),
+                    (logits, logit, ("attention_logit_growth",)),
+                ):
+                    series = series_of.setdefault(module, _AttentionSeries())
+                    if value is None:
+                        series.runs.clear()
                         continue
-                    flagged = True
-                    last, length, onset = series.runs.get(kind, (-2, 0, {}))
-                    if last != index - 1:
-                        length, onset = 0, {
-                            "step": step, "value": value, "baseline": base, "baseline_probes": len(series.baseline),
-                            "heads": heads, "earlier": list(series.baseline),
-                        }
-                    length += 1
-                    series.runs[kind] = (index, length, onset)
-                    if length >= ATTN_SUSTAIN:
-                        steps = affected.setdefault(kind, set())
-                        steps.update(probe_steps[index - length + 1 : index + 1])
-                    if length == ATTN_SUSTAIN:
-                        hit = {"module": module, "value": onset["value"], "baseline": onset["baseline"]}
-                        if kind == "attention_uniform":
-                            hit["rise"] = onset["value"] - onset["baseline"]
-                        else:
-                            hit["ratio"] = onset["value"] / onset["baseline"]
-                            # Over the earlier probes of the baseline: at most ATTN_WINDOW, so always
-                            # `short_history` (rules contract, part 1). Said so that no reader leaves it out.
-                            hit.update(robust_score(onset["value"], onset["earlier"]))
-                        hit.update(baseline_probes=onset["baseline_probes"], heads=onset["heads"])
-                        confirmed.setdefault(kind, []).append(hit)
-                if not flagged:
-                    series.baseline.append(value)
-                    if len(series.baseline) > ATTN_WINDOW:
-                        series.baseline.popleft()
-        for kind, hits in confirmed.items():
-            if kind not in found:
-                found[kind] = {
-                    "kind": kind,
-                    "step": probe_steps[index - ATTN_SUSTAIN + 1],
-                    "confirmed_step": step,
-                    "modules": hits[:ATTN_MODULES],
-                    "affected": len(hits),
-                }
-    for kind, incident in found.items():
-        incident["affected_probes"] = len(affected[kind])
-        incident["probes"] = len(probe_steps)
-    if not_checked is not None and first_failure is not None:
-        # A probe that failed leaves its step unjudged, and a rule that must hold on probes
-        # in a row may have missed a change there.
-        step, error = first_failure
-        not_checked.append({
-            "check": "probe",
-            "kinds": list(ATTN_KINDS),
-            "reason": f"{failed} of {asked} probe{'s' if asked != 1 else ''} failed, the first at step {step}:"
-                      f" {error if isinstance(error, str) else json.dumps(error, separators=(',', ':'))}",
-            "step": step,
-        })
-    elif not_checked is not None and off is not None:
-        step, why = off
-        not_checked.append({
-            "check": "probe",
-            "kinds": list(ATTN_KINDS),
-            "reason": f"the probe was not run: {why if isinstance(why, str) else json.dumps(why, separators=(',', ':'))}",
-            "step": step,
-        })
-    return [found[kind] for kind in ATTN_KINDS if kind in found]
+                    if len(series.baseline) < ATTN_MIN_HISTORY:
+                        series.baseline.append(value)
+                        continue
+                    base = _median(list(series.baseline))
+                    flagged = False
+                    for kind in kinds:
+                        if not _attention_hit(kind, value, base):
+                            series.runs.pop(kind, None)
+                            continue
+                        flagged = True
+                        last, length, onset = series.runs.get(kind, (-2, 0, {}))
+                        if last != index - 1:
+                            length, onset = 0, {
+                                "step": step, "value": value, "baseline": base, "baseline_probes": len(series.baseline),
+                                "heads": heads, "earlier": list(series.baseline),
+                            }
+                        length += 1
+                        series.runs[kind] = (index, length, onset)
+                        if length >= ATTN_SUSTAIN:
+                            steps = affected.setdefault(kind, set())
+                            steps.update(probe_steps[index - length + 1 : index + 1])
+                        if length == ATTN_SUSTAIN:
+                            hit = {"module": module, "value": onset["value"], "baseline": onset["baseline"]}
+                            if kind == "attention_uniform":
+                                hit["rise"] = onset["value"] - onset["baseline"]
+                            else:
+                                hit["ratio"] = onset["value"] / onset["baseline"]
+                                # Over the earlier probes of the baseline: at most ATTN_WINDOW, so always
+                                # `short_history` (rules contract, part 1). Said so that no reader leaves it out.
+                                hit.update(robust_score(onset["value"], onset["earlier"]))
+                            hit.update(baseline_probes=onset["baseline_probes"], heads=onset["heads"])
+                            confirmed.setdefault(kind, []).append(hit)
+                    if not flagged:
+                        series.baseline.append(value)
+                        if len(series.baseline) > ATTN_WINDOW:
+                            series.baseline.popleft()
+            for kind, hits in confirmed.items():
+                if kind not in found:
+                    found[kind] = {
+                        "kind": kind,
+                        "step": probe_steps[index - ATTN_SUSTAIN + 1],
+                        "confirmed_step": step,
+                        "modules": hits[:ATTN_MODULES],
+                        "affected": len(hits),
+                    }
+        self.asked, self.failed, self.first_failure, self.off = asked, failed, first_failure, off
+        return self
+
+    def result(self, not_checked: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        affected, probe_steps = self.affected, self.probe_steps
+        asked, failed, first_failure, off = self.asked, self.failed, self.first_failure, self.off
+        found = {kind: {**copy.deepcopy(incident), "affected_probes": len(affected[kind]), "probes": len(probe_steps)}
+                 for kind, incident in self.found.items()}
+        if not_checked is not None and first_failure is not None:
+            # A probe that failed leaves its step unjudged, and a rule that must hold on probes
+            # in a row may have missed a change there.
+            step, error = first_failure
+            not_checked.append({
+                "check": "probe",
+                "kinds": list(ATTN_KINDS),
+                "reason": f"{failed} of {asked} probe{'s' if asked != 1 else ''} failed, the first at step {step}:"
+                          f" {error if isinstance(error, str) else json.dumps(error, separators=(',', ':'))}",
+                "step": step,
+            })
+        elif not_checked is not None and off is not None:
+            step, why = off
+            not_checked.append({
+                "check": "probe",
+                "kinds": list(ATTN_KINDS),
+                "reason": f"the probe was not run: {why if isinstance(why, str) else json.dumps(why, separators=(',', ':'))}",
+                "step": step,
+            })
+        return [found[kind] for kind in ATTN_KINDS if kind in found]
 
 
 def detect_loss_scale_trouble(
@@ -2415,38 +2696,56 @@ def _loss_scale_judged(
     `{"recorded_steps", "skipped_steps", "streak"}`, as the behaviour cases' `counters_at_end`
     states them whether or not anything was raised, and `partial_steps` after them only when it
     is above zero (WAVE_AE_CONTRACT.md, section 4)."""
-    streak, skipped, total, partial, first = 0, 0, 0, 0, None
-    for record in sorted(records, key=lambda r: r["step"]):
-        if "step_skipped" not in record:
-            continue
-        by = skipped_by(record)
-        if by == "caller" and record.get("scaler_applied") is True:
-            total += 1  # the scaler applied this update: observed, and the streak ends
-            streak = 0
-        elif partial_step(record):
-            total += 1  # some optimizers' updates were applied: counted apart, and the streak ends
-            partial += 1
-            streak = 0
-        elif by != "caller":
-            total += 1
-            skipped += by is not None
-            streak = streak + 1 if by is not None else 0
-        scale = _finite(record.get("grad_scale"))
-        if first is None and (streak >= run or (scale is not None and scale < floor)):
-            first = {
-                "kind": "loss_scale_trouble",
-                "step": int(record["step"]),
-                "consecutive_skips": streak,
-                "grad_scale": scale,
-                "reason": "skips" if streak >= run else "scale",
-            }
-    partial_count = {"partial_steps": partial} if partial else {}
-    if first is not None:
-        first["skipped_steps"] = skipped
-        first["recorded_steps"] = total
-        first.update(partial_count)
-    return first, {"recorded_steps": total, "skipped_steps": skipped, "streak": streak, **partial_count}
+    return _LossScale(run, floor).feed(sorted(records, key=lambda r: r["step"])).result()
 
+
+class _LossScale:
+    """`_loss_scale_judged`'s state, fed records in step order: the streak and counts so far and
+    the first incident."""
+
+    __slots__ = ("run", "floor", "streak", "skipped", "total", "partial", "first")
+
+    def __init__(self, run: int = SCALE_SKIP_RUN, floor: float = SCALE_FLOOR) -> None:
+        self.run, self.floor = run, floor
+        self.streak, self.skipped, self.total, self.partial = 0, 0, 0, 0
+        self.first: dict[str, Any] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LossScale":
+        run, floor = self.run, self.floor
+        for record in records:
+            if "step_skipped" not in record:
+                continue
+            by = skipped_by(record)
+            if by == "caller" and record.get("scaler_applied") is True:
+                self.total += 1  # the scaler applied this update: observed, and the streak ends
+                self.streak = 0
+            elif partial_step(record):
+                self.total += 1  # some optimizers' updates were applied: counted apart, and the streak ends
+                self.partial += 1
+                self.streak = 0
+            elif by != "caller":
+                self.total += 1
+                self.skipped += by is not None
+                self.streak = self.streak + 1 if by is not None else 0
+            scale = _finite(record.get("grad_scale"))
+            streak = self.streak
+            if self.first is None and (streak >= run or (scale is not None and scale < floor)):
+                self.first = {
+                    "kind": "loss_scale_trouble",
+                    "step": int(record["step"]),
+                    "consecutive_skips": streak,
+                    "grad_scale": scale,
+                    "reason": "skips" if streak >= run else "scale",
+                }
+        return self
+
+    def result(self) -> tuple[dict[str, Any] | None, dict[str, int]]:
+        partial_count = {"partial_steps": self.partial} if self.partial else {}
+        first = None
+        if self.first is not None:
+            first = {**self.first, "skipped_steps": self.skipped, "recorded_steps": self.total, **partial_count}
+        return first, {"recorded_steps": self.total, "skipped_steps": self.skipped, "streak": self.streak,
+                       **partial_count}
 
 def detect_repeated_steps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Return step numbers recorded more than once, as after a resume without `start_step`.
@@ -2457,29 +2756,78 @@ def detect_repeated_steps(records: list[dict[str, Any]]) -> dict[str, Any] | Non
     numbering, and the steps it shares with earlier attempts are reported. So is a step
     written twice within one attempt.
     """
-    seen: dict[tuple[Any, int, int], int] = {}
-    for record in records:
-        key = (record.get("rank", 0), record.get("attempt", 0), int(record["step"]))
-        seen[key] = seen.get(key, 0) + 1
-    repeated_steps = {step for (_, _, step), n in seen.items() if n > 1}
-    for rank in {rank for rank, _, _ in seen}:
-        steps: dict[int, set[int]] = {}
-        for r, attempt, step in seen:
-            if r == rank:
-                steps.setdefault(attempt, set()).add(step)
-        attempts = list(steps)  # in the order they first appear (contract 1)
-        start = min(steps[attempts[0]])
-        earlier = set(steps[attempts[0]])
-        for attempt in attempts[1:]:
-            if min(steps[attempt]) <= start:
-                repeated_steps |= steps[attempt] & earlier
-            earlier |= steps[attempt]
-    repeated = sorted(repeated_steps)
-    if not repeated:
-        return None
-    return {"kind": "repeated_steps", "step": repeated[0], "repeated": len(repeated),
-            "steps": repeated[:20]}
+    return _RepeatedSteps().feed(records).result()
 
+
+class _RepeatedSteps:
+    """`detect_repeated_steps`'s state, fed every attempt's records in the order they were written.
+
+    Kept per step: how often each (rank, attempt, step) was written, and each attempt's steps. The
+    steps a restarted numbering repeats are kept up to date as rows come; when an attempt appears or
+    the first step of an attempt moves earlier (which can change which attempts restarted the
+    numbering), they are worked out again from the steps kept at the next `result`."""
+
+    __slots__ = ("seen", "twice", "attempts", "lowest", "shared", "stale")
+
+    def __init__(self) -> None:
+        self.seen: dict[tuple[Any, Any, int], int] = {}
+        self.twice: set[int] = set()  # steps written more than once by one attempt
+        self.attempts: dict[Any, dict[Any, set[int]]] = {}  # rank -> attempt -> steps, attempts as they appear
+        self.lowest: dict[tuple[Any, Any], int] = {}  # (rank, attempt) -> its first step
+        self.shared: set[int] = set()  # steps a restarted numbering wrote again
+        self.stale = False
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_RepeatedSteps":
+        seen, attempts, lowest = self.seen, self.attempts, self.lowest
+        for record in records:
+            rank, attempt, step = record.get("rank", 0), record.get("attempt", 0), int(record["step"])
+            key = (rank, attempt, step)
+            count = seen.get(key, 0) + 1
+            seen[key] = count
+            if count > 1:
+                self.twice.add(step)
+                continue
+            steps = attempts.setdefault(rank, {})
+            if attempt not in steps:
+                steps[attempt] = set()
+                self.stale = True
+            if step < lowest.get((rank, attempt), step + 1):
+                if (rank, attempt) in lowest:
+                    self.stale = True
+                lowest[(rank, attempt)] = step
+            steps[attempt].add(step)
+            if self.stale:
+                continue
+            order = list(steps)
+            start = lowest[(rank, order[0])]
+            place = order.index(attempt)
+            restarted = [a for a in order[1:] if lowest[(rank, a)] <= start]
+            if attempt in restarted and any(step in steps[a] for a in order[:place]):
+                self.shared.add(step)
+            if any(step in steps[a] for a in restarted if order.index(a) > place):
+                self.shared.add(step)
+        return self
+
+    def _work_out(self) -> None:
+        shared: set[int] = set()
+        for steps in self.attempts.values():
+            order = list(steps)  # in the order they first appear (contract 1)
+            start = min(steps[order[0]])
+            earlier = set(steps[order[0]])
+            for attempt in order[1:]:
+                if min(steps[attempt]) <= start:
+                    shared |= steps[attempt] & earlier
+                earlier |= steps[attempt]
+        self.shared, self.stale = shared, False
+
+    def result(self) -> dict[str, Any] | None:
+        if self.stale:
+            self._work_out()
+        repeated = sorted(self.twice | self.shared)
+        if not repeated:
+            return None
+        return {"kind": "repeated_steps", "step": repeated[0], "repeated": len(repeated),
+                "steps": repeated[:20]}
 
 RESUME_LR_TOLERANCE = 1e-6  # relative; the same scheduler restored gives the same value
 
@@ -2518,46 +2866,75 @@ def detect_resume_lr_changes(
         attempts = by_rank.setdefault(record.get("rank", 0), {})
         attempts.setdefault(record.get("attempt", 0), {})[int(record["step"])] = _lr_values(record)
     changes: list[dict[str, Any]] = []
-
-    def skip(rank: Any, step: int, reason: str, **numbers: Any) -> None:
-        if not_checked is not None:
-            not_checked.append({"check": "resume_lr", "step": step, "rank": rank, "reason": reason, **numbers})
-
     for rank, attempts in sorted(by_rank.items(), key=lambda kv: str(kv[0])):
-        order = list(attempts)  # in the order they first appear (contract 1)
-        run_start = min(attempts[order[0]])
-        first_lr = attempts[order[0]][run_start]
-        history: dict[int, tuple[list[float], int]] = {}  # step -> (learning rate, attempt)
-        for attempt in order:
-            steps = attempts[attempt]
-            resumed_at = min(steps)
-            if attempt != order[0] and resumed_at > run_start:
-                result = _compare_resume(history, steps[resumed_at], resumed_at, first_lr)
+        state = _ResumeLr(rank)
+        for attempt, steps in attempts.items():
+            for step in sorted(steps):
+                state.row(attempt, step, steps[step])
+        changes.extend(state.changes)
+        if not_checked is not None:
+            not_checked.extend(state.skipped)
+    return resume_lr_incident(changes)
+
+
+_NO_ATTEMPT = object()
+
+
+class _ResumeLr:
+    """`detect_resume_lr_changes`'s state for one rank, fed its rows attempt by attempt in the order
+    the attempts first appear, each attempt's steps in order and each once (`row`). Kept per step:
+    the learning rate of the run's history as it stands (every earlier attempt with each rollback
+    applied, and the attempt being read). `skipped` holds the rank's `not_checked` entries."""
+
+    def __init__(self, rank: Any) -> None:
+        self.rank = rank
+        self.attempt: Any = _NO_ATTEMPT
+        self.run_start = 0
+        self.first_lr: list[float] | None = None
+        self.history: dict[int, tuple[list[float], Any]] = {}  # step -> (learning rate, attempt)
+        self.changes: list[dict[str, Any]] = []
+        self.skipped: list[dict[str, Any]] = []
+
+    def row(self, attempt: Any, step: int, lr: list[float] | None) -> None:
+        if self.attempt is _NO_ATTEMPT:
+            self.attempt, self.run_start, self.first_lr = attempt, step, lr
+        elif attempt != self.attempt:
+            # A later attempt: this row is its first step.
+            self.attempt, resumed_at = attempt, step
+            if resumed_at > self.run_start:
+                result = _compare_resume(self.history, lr, resumed_at, self.first_lr)
                 if isinstance(result, str):
-                    skip(rank, resumed_at, result)
+                    self._skip(resumed_at, result)
                 elif result is not None and result["basis"] == "extrapolated" and not result["equals_first_lr"]:
-                    skip(
-                        rank, resumed_at,
+                    self._skip(
+                        resumed_at,
                         "the earlier attempts ended before the resume step, so the learning rate cannot be"
                         " compared at the same step; a schedule that changes there looks the same",
                         expected_lr=result["expected_lr"], resumed_lr=result["resumed_lr"],
                     )
                 elif result is not None:
-                    changes.append({"step": resumed_at, "rank": rank, "attempt": attempt, **result})
+                    self.changes.append({"step": resumed_at, "rank": self.rank, "attempt": attempt, **result})
             # This attempt rolls back whatever earlier attempts recorded from its first step on.
-            history = {k: v for k, v in history.items() if k < resumed_at}
-            history.update({k: (v, attempt) for k, v in steps.items() if v is not None})
+            self.history = {k: v for k, v in self.history.items() if k < resumed_at}
+        if lr is not None:
+            self.history[step] = (lr, attempt)
+
+    def _skip(self, step: int, reason: str, **numbers: Any) -> None:
+        self.skipped.append({"check": "resume_lr", "step": step, "rank": self.rank, "reason": reason, **numbers})
+
+
+def resume_lr_incident(changes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """`detect_resume_lr_changes`'s incident from every rank's changes."""
     if not changes:
         return None
-    changes.sort(key=lambda c: c["step"])
+    changes = sorted(changes, key=lambda c: c["step"])
     return {
         "kind": "resume_lr_change",
         "step": changes[0]["step"],
         "resumes": len(changes),
-        "changes": changes[:5],
+        "changes": copy.deepcopy(changes[:5]),
         "note": "an observation: some restarts change the schedule on purpose",
     }
-
 
 def _compare_resume(
     history: dict[int, tuple[list[float], int]],
@@ -2899,17 +3276,29 @@ def superseded_rows(records: Iterable[Mapping[str, Any]]) -> int:
     """How many records belong to an attempt that is not the newest seen so far, in the order
     given: a late row of a superseded attempt (contract 1, a reader with only the local file).
     They are kept and judged by the rollback as before, and do not move the run's last step."""
-    newest: dict[tuple[str, Any], int] = {}
-    places: dict[tuple[str, Any], dict[Any, int]] = {}
-    late = 0
-    for record in records:
-        key = (_run_of(record), record.get("rank", 0))
-        known = places.setdefault(key, {})
-        place = known.setdefault(record.get("attempt", 0), len(known))
-        if place < newest.get(key, -1):
-            late += 1
-        newest[key] = max(newest.get(key, -1), place)
-    return late
+    return _Superseded().feed(records).late
+
+
+class _Superseded:
+    """`superseded_rows`'s state, fed records in the order they were written."""
+
+    __slots__ = ("newest", "places", "late")
+
+    def __init__(self) -> None:
+        self.newest: dict[tuple[str, Any], int] = {}
+        self.places: dict[tuple[str, Any], dict[Any, int]] = {}
+        self.late = 0
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Superseded":
+        newest, places = self.newest, self.places
+        for record in records:
+            key = (_run_of(record), record.get("rank", 0))
+            known = places.setdefault(key, {})
+            place = known.setdefault(record.get("attempt", 0), len(known))
+            if place < newest.get(key, -1):
+                self.late += 1
+            newest[key] = max(newest.get(key, -1), place)
+        return self
 
 
 def attempt_order_report(
@@ -3848,49 +4237,64 @@ def input_counts(records: Iterable[Mapping[str, Any]]) -> dict[str, int]:
     found every parameter changed), and a probe that failed carries no attention. A `layers`
     whose only entries are not objects carries no layer (`layer_entries`, row S5).
     """
-    counts = dict.fromkeys(INPUT_NEEDS, 0)
-    for record in records:
-        counts["steps"] += 1
-        moe = record.get("moe")
-        if isinstance(moe, Mapping) and any(
-                (total := _router_total(value)) is not None and total > 0 for value in moe.values()):
-            counts["moe"] += 1
-        # A total the column carries (`_carried`), as Rust counts it: a `grad_norm` of true is none (BUG-09).
-        total = _carried(record.get("grad_norm")) or _carried(record.get("clip_grad_norm"))
-        # A record holds a layer only through an entry that is an object (section 1.5; row S5, the
-        # owner's approved change, Nov 24): a value that is not an object, or one whose only entries
-        # are not objects, holds none, as Rust reads it.
-        norms, layers = bool(_object(record, "grad_norms")), bool(layer_entries(record))
-        counts["grad_total"] += total
-        # A step the loss scaler skipped is no update history (RUST-12): the update rule skips it.
-        # A map with no entry its column holds is an absent key (WAVE_AJ_CONTRACT.md section 2;
-        # AQ5-D1, the author: "Python brought to Rust"), as `_weight_check` reads `weight_norms`.
-        counts["update"] += total and _held_update_sizes(record) and not record.get("step_skipped")
-        counts["weight_check"] += _unchanged_names(record) is not None and norms
-        # A skip only the caller reported is not the loss scale's to judge unless the scaler was seen
-        # to apply that update (`detect_loss_scale_trouble`).
-        counts["loss_scale"] += record.get("step_skipped") is not None and (
-            skipped_by(record) != "caller" or record.get("scaler_applied") is True)
-        counts["lr"] += _lr_values(record) is not None
-        counts["data"] += isinstance(record.get("data"), Mapping)
-        # `resume_incomplete` judges a resume from a checkpoint manifest or from the loss scale
-        # (E3): either is its input.
-        counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None
-        counts["layers"] += layers
-        probe = record.get("probe")
-        counts["attention"] += (
-            isinstance(probe, dict) and "error" not in probe
-            and isinstance(probe.get("attention"), dict) and bool(probe["attention"])
-        )
-        counts["numbers"] += layers or total or norms
-        counts["replica_spread"] += bool(_held_spread_table(record))
-        system = record.get("system")
-        for part in ("cuda", "nvml"):
-            counts[part] += isinstance(system, dict) and isinstance(system.get(part), dict)
-        wait, took = _finite_number(record.get("data_wait")), _finite_number(record.get("step_time"))
-        counts["data_wait"] += wait is not None and took is not None and took > 0 and wait >= 0
-    return counts
+    return _InputCounts().feed(records).result()
 
+
+class _InputCounts:
+    """`input_counts`'s state: the counts so far, fed the records that count in step order (lane 1
+    of the one-engine work: `RankJudge` keeps one)."""
+
+    __slots__ = ("counts",)
+
+    def __init__(self) -> None:
+        self.counts = dict.fromkeys(INPUT_NEEDS, 0)
+
+    def result(self) -> dict[str, int]:
+        return dict(self.counts)
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_InputCounts":
+        counts = self.counts
+        for record in records:
+            counts["steps"] += 1
+            moe = record.get("moe")
+            if isinstance(moe, Mapping) and any(
+                    (total := _router_total(value)) is not None and total > 0 for value in moe.values()):
+                counts["moe"] += 1
+            # A total the column carries (`_carried`), as Rust counts it: a `grad_norm` of true is none (BUG-09).
+            total = _carried(record.get("grad_norm")) or _carried(record.get("clip_grad_norm"))
+            # A record holds a layer only through an entry that is an object (section 1.5; row S5, the
+            # owner's approved change, Nov 24): a value that is not an object, or one whose only entries
+            # are not objects, holds none, as Rust reads it.
+            norms, layers = bool(_object(record, "grad_norms")), bool(layer_entries(record))
+            counts["grad_total"] += total
+            # A step the loss scaler skipped is no update history (RUST-12): the update rule skips it.
+            # A map with no entry its column holds is an absent key (WAVE_AJ_CONTRACT.md section 2;
+            # AQ5-D1, the author: "Python brought to Rust"), as `_weight_check` reads `weight_norms`.
+            counts["update"] += total and _held_update_sizes(record) and not record.get("step_skipped")
+            counts["weight_check"] += _unchanged_names(record) is not None and norms
+            # A skip only the caller reported is not the loss scale's to judge unless the scaler was seen
+            # to apply that update (`detect_loss_scale_trouble`).
+            counts["loss_scale"] += record.get("step_skipped") is not None and (
+                skipped_by(record) != "caller" or record.get("scaler_applied") is True)
+            counts["lr"] += _lr_values(record) is not None
+            counts["data"] += isinstance(record.get("data"), Mapping)
+            # `resume_incomplete` judges a resume from a checkpoint manifest or from the loss scale
+            # (E3): either is its input.
+            counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None
+            counts["layers"] += layers
+            probe = record.get("probe")
+            counts["attention"] += (
+                isinstance(probe, dict) and "error" not in probe
+                and isinstance(probe.get("attention"), dict) and bool(probe["attention"])
+            )
+            counts["numbers"] += layers or total or norms
+            counts["replica_spread"] += bool(_held_spread_table(record))
+            system = record.get("system")
+            for part in ("cuda", "nvml"):
+                counts[part] += isinstance(system, dict) and isinstance(system.get(part), dict)
+            wait, took = _finite_number(record.get("data_wait")), _finite_number(record.get("step_time"))
+            counts["data_wait"] += wait is not None and took is not None and took > 0 and wait >= 0
+        return self
 
 def _finite_number(value: Any) -> float | None:
     return _finite(value)
@@ -7036,13 +7440,12 @@ def refused_routers_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     It is printed as written, so this entry, the server's and the session's warning say the
     same. Records from before that carry the why alone and read as before.
     """
-    first: dict[str, tuple[int, str]] = {}
-    for record in records:
-        refused = record.get("moe_refused")
-        if not isinstance(refused, Mapping):
-            continue
-        for name, why in refused.items():
-            first.setdefault(str(name), (int(record["step"]), str(why)))
+    return refused_routers_entry(_Said("moe_refused").feed(records))
+
+
+def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
+    """`refused_routers_not_checked`'s entry from its state."""
+    first = said.first
     if not first:
         return None
     names = sorted(first)
@@ -7054,6 +7457,33 @@ def refused_routers_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
         "step": min(step for step, _ in first.values()),
     }
 
+
+
+class _Said:
+    """The first step and reason each name was said under a record's `field` (a map of name to why),
+    fed records in step order: the state of the `not_checked` entries `router`, `update_size`,
+    `gradients` and `layers`. `read` says whether a record carried a layer, for `layers` only."""
+
+    __slots__ = ("field", "first", "read")
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+        self.first: dict[str, tuple[int, str]] = {}
+        self.read = False
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Said":
+        first, field, layers = self.first, self.field, self.field == "layers_not_read"
+        for record in records:
+            if layers and not self.read:
+                # A record holds a layer only through an entry that is an object (row S5, the owner's
+                # approved change, Nov 24): one whose only entries are not objects read no layer, as Rust reads it.
+                self.read = bool(layer_entries(record))
+            said = record.get(field)
+            if not isinstance(said, Mapping):
+                continue
+            for name, why in said.items():
+                first.setdefault(str(name), (int(record["step"]), str(why)))
+        return self
 
 MOE_ROUTING_CHECK = "moe_routing"
 
@@ -7075,19 +7505,36 @@ def routers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[s
     (`_router_counts`) names no router on that record (A5)."""
     # Each router named, and whether a sum above 0 was seen for it. A router once seen read is not
     # looked at again: a whole run of a read router costs one dictionary lookup a record.
-    read: dict[str, bool] = {}
-    for record in records:
-        moe = record.get("moe")
-        if not isinstance(moe, Mapping):
-            continue
-        for name, value in moe.items():
-            name = str(name)
-            if read.get(name):
+    return routers_not_read_entry(_RoutersRead().feed(records).read)
+
+
+class _RoutersRead:
+    """`routers_not_read_not_checked`'s state: each router named, and whether a sum above 0 was seen."""
+
+    __slots__ = ("read",)
+
+    def __init__(self) -> None:
+        self.read: dict[str, bool] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_RoutersRead":
+        read = self.read
+        for record in records:
+            moe = record.get("moe")
+            if not isinstance(moe, Mapping):
                 continue
-            total = _router_total(value)
-            if total is None:
-                continue
-            read[name] = total > 0
+            for name, value in moe.items():
+                name = str(name)
+                if read.get(name):
+                    continue
+                total = _router_total(value)
+                if total is None:
+                    continue
+                read[name] = total > 0
+        return self
+
+
+def routers_not_read_entry(read: Mapping[str, bool]) -> dict[str, Any] | None:
+    """`routers_not_read_not_checked`'s entry from its state's `read`."""
     names = sorted(name for name, seen in read.items() if not seen)
     if not names:
         return None
@@ -7131,26 +7578,44 @@ def skipped_updates(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | No
     evidence of a capture written before the key is what it was; there, a skip without the key
     counts as the scaler's (`skipped_by`). It raises nothing and changes no kind's verdict."""
     listed = sorted((r for r in records if isinstance(r, Mapping)), key=lambda r: r["step"])
-    if not any("step_skipped_by" in r for r in listed):
-        return None
-    counts = dict.fromkeys(SKIPPED_BY, 0)
-    partial = 0
-    kept: dict[str, Any] | None = None
-    for record in listed:
-        by = skipped_by(record)
-        if by is None:
-            continue
-        if partial_step(record):
-            partial += 1
-        else:
-            counts[by] += 1
-        bad = _non_finite_gradients(record) if by in ("caller", "both") else []
-        if bad:
-            if kept is None:
-                kept = {"steps": 0, "first_step": int(record["step"]), "gradients": bad}
-            kept["steps"] += 1
-    return {**counts, **({"partial": partial} if partial else {}),
-            **({"non_finite_gradients": kept} if kept is not None else {})}
+    return _SkippedUpdates().feed(listed).result()
+
+
+class _SkippedUpdates:
+    """`skipped_updates`'s state, fed records in step order."""
+
+    __slots__ = ("keyed", "counts", "partial", "kept")
+
+    def __init__(self) -> None:
+        self.keyed = False  # whether a record carried `step_skipped_by`
+        self.counts = dict.fromkeys(SKIPPED_BY, 0)
+        self.partial = 0
+        self.kept: dict[str, Any] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_SkippedUpdates":
+        counts = self.counts
+        for record in records:
+            self.keyed = self.keyed or "step_skipped_by" in record
+            by = skipped_by(record)
+            if by is None:
+                continue
+            if partial_step(record):
+                self.partial += 1
+            else:
+                counts[by] += 1
+            bad = _non_finite_gradients(record) if by in ("caller", "both") else []
+            if bad:
+                if self.kept is None:
+                    self.kept = {"steps": 0, "first_step": int(record["step"]), "gradients": bad}
+                self.kept["steps"] += 1
+        return self
+
+    def result(self) -> dict[str, Any] | None:
+        if not self.keyed:
+            return None
+        kept = copy.deepcopy(self.kept)
+        return {**self.counts, **({"partial": self.partial} if self.partial else {}),
+                **({"non_finite_gradients": kept} if kept is not None else {})}
 
 
 def detect_non_finite(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -7227,38 +7692,51 @@ def detect_replica_drift(
 def _replica_drift(records: Iterable[Mapping[str, Any]], tolerance: float) -> dict[str, Any] | None:
     """`detect_replica_drift` over records in the order given: `build_evidence`'s, which are in
     order already."""
-    for record in records:
-        spreads = _spread_table(record)
-        if not spreads:
-            continue
-        diverged = {}
-        for name, vals in spreads.items():
-            values = _spread_values(vals)
-            if not values:  # refused, or `[]`: nothing to judge (Rust finds no drift in it either)
+    return _ReplicaDrift(tolerance).feed(records).result()
+
+
+class _ReplicaDrift:
+    """`_replica_drift`'s state, fed records in step order: the first drift found, after which
+    nothing more is read."""
+
+    __slots__ = ("tolerance", "found")
+
+    def __init__(self, tolerance: float) -> None:
+        self.tolerance = tolerance
+        self.found: dict[str, Any] | None = None
+
+    def result(self) -> dict[str, Any] | None:
+        return copy.deepcopy(self.found)
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ReplicaDrift":
+        tolerance = self.tolerance
+        for record in records:
+            if self.found is not None:
+                break
+            spreads = _spread_table(record)
+            if not spreads:
                 continue
-            detail = dict(zip(("norm_spread", "sum_spread", "projection_spread"), values))
-            if not all(math.isfinite(v) for v in values):
-                # A NaN or Inf weight on any replica makes the spread non-finite, which
-                # compares as no drift; report it instead.
-                diverged[name] = {**detail, "non_finite": True}
-            elif max(values) > tolerance:
-                diverged[name] = detail
-        if diverged:
-            return {
-                "kind": "replica_drift",
-                "step": record["step"],
-                "tolerance": tolerance,
-                "parameters": diverged,
-            }
-    return None
+            diverged = {}
+            for name, vals in spreads.items():
+                values = _spread_values(vals)
+                if not values:  # refused, or `[]`: nothing to judge (Rust finds no drift in it either)
+                    continue
+                detail = dict(zip(("norm_spread", "sum_spread", "projection_spread"), values))
+                if not all(math.isfinite(v) for v in values):
+                    # A NaN or Inf weight on any replica makes the spread non-finite, which
+                    # compares as no drift; report it instead.
+                    diverged[name] = {**detail, "non_finite": True}
+                elif max(values) > tolerance:
+                    diverged[name] = detail
+            if diverged:
+                self.found = {
+                    "kind": "replica_drift",
+                    "step": record["step"],
+                    "tolerance": tolerance,
+                    "parameters": diverged,
+                }
+        return self
 
-
-# --- Replica observations (SDK-22) ---------------------------------------------------------
-#
-# Each rank records its own observation under `replica` on a scheduled step, and a reader that
-# has every rank's record compares them (REPLICA_OBSERVATION_CONTRACT.md, sections 2 to 7). This
-# is the Python reader; the server is the other engine, and the two give the same object for
-# every case in `tests/fixtures/replica/`.
 _SPREAD_NAMES = ("norm_spread", "sum_spread", "projection_spread")  # as `detect_replica_drift` names them
 REPLICA_NOT_COMPARED_LISTED = 20  # steps a `kind_checks` coverage entry lists; the rest are counted
 
@@ -7509,81 +7987,110 @@ def _replica_judged(
     check_one_run(listed)
     if attempt_order:
         listed = in_attempt_order(listed, attempt_order)
-    legacy: list[dict[str, Any]] = []
-    # Every gathered spread, kept under what it says it covers and its step (contract 5).
-    covers: dict[tuple[Any, int], dict[str, set[str]]] = {}
-    # Observations by launch and step, each rank's; and the rows of a rank's later attempt.
-    cells: dict[tuple[Any, int], dict[int, Mapping[str, Any]]] = {}
-    keeps: dict[tuple[str, int], Any] = {}  # (launch, rank): the attempt that keeps the launch
-    aside: dict[tuple[str, tuple[int, ...], int], set[int]] = {}
-    for record in listed:
-        step, rank = int(record["step"]), int(record.get("rank", 0))
-        observation, table = _observation(record), _held_spread_table(record)
-        if table is not None:
-            over = _over_tolerance(record, tolerance)
-            held = covers.setdefault((_spread_scope(record), step), {"covered": set(), "over": set()})
-            # Only a held entry with values says anything of its parameter: a refused one, or `[]`,
-            # covers nothing, so it cannot set aside the drift the observations show (wave AJ, A4).
-            held["covered"].update(str(name) for name, values in table.items() if _spread_values(values))
-            held["over"].update(over)
-            if observation is None:  # an old capture: judged as before, on its own (contract 6)
-                legacy.append({"rank": rank, "step": step, "drift": bool(over), **({"parameters": over} if over else {})})
-        if observation is None:
-            continue
-        observation = _observation_read(observation)
-        launch = observation.get("launch")
-        if launch is not None:
-            attempt = record.get("attempt", 0)
-            if keeps.setdefault((launch, rank), attempt) != attempt:
-                # This rank's later attempt under one launch read the launch an earlier start left
-                # in the store (contract 2): set aside, never paired with that start's rows.
-                group = tuple(observation.get("group") or ())
-                aside.setdefault((launch, group, step), set()).add(rank)
+    return _ReplicaObservations(tolerance).feed(listed).result()
+
+
+class _ReplicaObservations:
+    """`_replica_judged`'s state, fed records in the order they were written: every gathered spread
+    under what it covers and its step, each observation by launch and step, and the rows set aside.
+    The comparison is made at `result` from what is kept, once after each change: one entry an
+    observed or gathered step, so it costs the observed steps, not the records."""
+
+    def __init__(self, tolerance: float) -> None:
+        self.tolerance = tolerance
+        self.legacy: list[dict[str, Any]] = []
+        # Every gathered spread, kept under what it says it covers and its step (contract 5).
+        self.covers: dict[tuple[Any, int], dict[str, set[str]]] = {}
+        # Observations by launch and step, each rank's; and the rows of a rank's later attempt.
+        self.cells: dict[tuple[Any, int], dict[int, Mapping[str, Any]]] = {}
+        self.keeps: dict[tuple[str, int], Any] = {}  # (launch, rank): the attempt that keeps the launch
+        self.aside: dict[tuple[str, tuple[int, ...], int], set[int]] = {}
+        self.made: tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ReplicaObservations":
+        tolerance, legacy, covers, cells, keeps, aside = (
+            self.tolerance, self.legacy, self.covers, self.cells, self.keeps, self.aside)
+        for record in records:
+            observation, table = _observation(record), _held_spread_table(record)
+            if observation is None and table is None:
                 continue
-        cells.setdefault((launch, step), {})[rank] = observation
-    steps: list[dict[str, Any]] = []
-    raised: list[dict[str, Any]] = []
-    attribution: list[dict[str, Any]] = []
-    details: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for (launch, step), seen in cells.items():
-        named = {tuple(o.get("group") or ()) for o in seen.values()}
-        if launch is None:
-            steps.append({"launch": None, "group": list(next(iter(named))) if len(named) == 1 else None, "step": step,
-                          "coverage": "not_established", "why": "launch"})
-            continue
-        unlike = sorted(named)
-        overlapping = any(set(a) & set(b) for at, a in enumerate(unlike) for b in unlike[at + 1:])
-        outside = any(rank not in (o.get("group") or ()) for rank, o in seen.items())
-        if overlapping or outside:
-            steps.append({"launch": launch, "group": None, "step": step, "coverage": "not_established", "why": "group"})
-            continue
-        for group in unlike:
-            members = {rank: o for rank, o in seen.items() if tuple(o.get("group") or ()) == group}
-            entry: dict[str, Any] = {"launch": launch, "group": list(group), "step": step}
-            missing = [rank for rank in group if rank not in members]
-            if missing:
-                steps.append({**entry, "coverage": "insufficient", "missing": missing})
+            self.made = None
+            step, rank = int(record["step"]), int(record.get("rank", 0))
+            observation, table = _observation(record), _held_spread_table(record)
+            if table is not None:
+                over = _over_tolerance(record, tolerance)
+                held = covers.setdefault((_spread_scope(record), step), {"covered": set(), "over": set()})
+                # Only a held entry with values says anything of its parameter: a refused one, or `[]`,
+                # covers nothing, so it cannot set aside the drift the observations show (wave AJ, A4).
+                held["covered"].update(str(name) for name, values in table.items() if _spread_values(values))
+                held["over"].update(over)
+                if observation is None:  # an old capture: judged as before, on its own (contract 6)
+                    legacy.append({"rank": rank, "step": step, "drift": bool(over), **({"parameters": over} if over else {})})
+            if observation is None:
                 continue
-            facts, drifted = _compare_one_group(members, tolerance)
-            decided = covers.get(((launch, group), step), {}).get("covered", set())
-            steps.append({**entry, "coverage": "complete", **({"gathered": sorted(decided)} if decided else {}), **facts})
-            attribution.extend(_attribution(members, facts, {"step": step, "launch": launch, "group": list(group)}, tolerance))
-            mine = [name for name in facts.get("drift_parameters", ()) if name not in decided]
-            if mine:  # a gathered spread of this launch, group and step decides the parameters it holds
-                raised.append({"step": step, "parameters": mine, "source": "replica", "launch": launch, "group": list(group)})
-                details[(step, launch, group)] = {name: drifted[name] for name in mine}
-    for (launch, group, step), ranks in aside.items():
-        steps.append({"launch": launch, "group": list(group), "step": step, "coverage": "not_established",
-                      "why": "attempt", "ranks": sorted(ranks)})
-    for (scope, step), held in covers.items():
-        if held["over"]:
-            raised.append({"step": step, "parameters": sorted(held["over"]), "source": "replica_spread",
-                           **({"launch": scope[0], "group": list(scope[1])} if scope else {})})
-    steps.sort(key=_replica_place)
-    raised.sort(key=lambda i: (i["step"], i["source"], i.get("launch") or "", list(i.get("group") or ())))
-    attribution.sort(key=lambda e: (e["step"], e["launch"], e["group"], e["parameter"], e["by"]))
-    return {"steps": steps, "replica_drift": raised, **({"legacy": legacy} if legacy else {}),
-            **({"attribution": attribution} if attribution else {})}, details
+            observation = _observation_read(observation)
+            launch = observation.get("launch")
+            if launch is not None:
+                attempt = record.get("attempt", 0)
+                if keeps.setdefault((launch, rank), attempt) != attempt:
+                    # This rank's later attempt under one launch read the launch an earlier start left
+                    # in the store (contract 2): set aside, never paired with that start's rows.
+                    group = tuple(observation.get("group") or ())
+                    aside.setdefault((launch, group, step), set()).add(rank)
+                    continue
+            cells.setdefault((launch, step), {})[rank] = observation
+        return self
+
+    def result(self) -> tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]]:
+        if self.made is None:
+            self.made = self._compare()
+        return copy.deepcopy(self.made)
+
+    def _compare(self) -> tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]]:
+        tolerance, legacy, covers, cells, aside = self.tolerance, self.legacy, self.covers, self.cells, self.aside
+        steps: list[dict[str, Any]] = []
+        raised: list[dict[str, Any]] = []
+        attribution: list[dict[str, Any]] = []
+        details: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for (launch, step), seen in cells.items():
+            named = {tuple(o.get("group") or ()) for o in seen.values()}
+            if launch is None:
+                steps.append({"launch": None, "group": list(next(iter(named))) if len(named) == 1 else None, "step": step,
+                              "coverage": "not_established", "why": "launch"})
+                continue
+            unlike = sorted(named)
+            overlapping = any(set(a) & set(b) for at, a in enumerate(unlike) for b in unlike[at + 1:])
+            outside = any(rank not in (o.get("group") or ()) for rank, o in seen.items())
+            if overlapping or outside:
+                steps.append({"launch": launch, "group": None, "step": step, "coverage": "not_established", "why": "group"})
+                continue
+            for group in unlike:
+                members = {rank: o for rank, o in seen.items() if tuple(o.get("group") or ()) == group}
+                entry: dict[str, Any] = {"launch": launch, "group": list(group), "step": step}
+                missing = [rank for rank in group if rank not in members]
+                if missing:
+                    steps.append({**entry, "coverage": "insufficient", "missing": missing})
+                    continue
+                facts, drifted = _compare_one_group(members, tolerance)
+                decided = covers.get(((launch, group), step), {}).get("covered", set())
+                steps.append({**entry, "coverage": "complete", **({"gathered": sorted(decided)} if decided else {}), **facts})
+                attribution.extend(_attribution(members, facts, {"step": step, "launch": launch, "group": list(group)}, tolerance))
+                mine = [name for name in facts.get("drift_parameters", ()) if name not in decided]
+                if mine:  # a gathered spread of this launch, group and step decides the parameters it holds
+                    raised.append({"step": step, "parameters": mine, "source": "replica", "launch": launch, "group": list(group)})
+                    details[(step, launch, group)] = {name: drifted[name] for name in mine}
+        for (launch, group, step), ranks in aside.items():
+            steps.append({"launch": launch, "group": list(group), "step": step, "coverage": "not_established",
+                          "why": "attempt", "ranks": sorted(ranks)})
+        for (scope, step), held in covers.items():
+            if held["over"]:
+                raised.append({"step": step, "parameters": sorted(held["over"]), "source": "replica_spread",
+                               **({"launch": scope[0], "group": list(scope[1])} if scope else {})})
+        steps.sort(key=_replica_place)
+        raised.sort(key=lambda i: (i["step"], i["source"], i.get("launch") or "", list(i.get("group") or ())))
+        attribution.sort(key=lambda e: (e["step"], e["launch"], e["group"], e["parameter"], e["by"]))
+        return {"steps": steps, "replica_drift": raised, **({"legacy": legacy} if legacy else {}),
+                **({"attribution": attribution} if attribution else {})}, details
 
 
 def compare_replicas(
@@ -7968,6 +8475,7 @@ class _MoeSamples:
         self.router_top_k = {**router_top_k, **self.fixed_top_k}  # in force: changed by the records fed
         self.history: dict[str, list[tuple[list[int], int, float]]] = {name: [] for name in router_sizes}
         self.samples: list[dict[str, Any]] = []
+        self.keep = True  # False: the samples are made, judged and handed back, and not kept
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """Make the samples of `records`, keep them, and return them."""
@@ -8067,7 +8575,8 @@ class _MoeSamples:
                 else:
                     sample["overload_rule"] = rule
                 new.append(sample)
-        self.samples.extend(new)
+        if self.keep:
+            self.samples.extend(new)
         return new
 
 
@@ -8079,31 +8588,28 @@ def _same_record(kept: Mapping[str, Any], given: Mapping[str, Any]) -> bool:
 
 
 class _Incremental:
-    """The detectors that read every record, kept between a watcher's looks (lane AD11, OPEN_BUGS
-    section 9: `--watch` judged the whole run again at every look, 8.1 s at 10,000 steps).
+    """A watcher's `RankJudge`, kept between its looks (lane AD11, OPEN_BUGS section 9: `--watch` judged
+    the whole run again at every look, 8.1 s at 10,000 steps).
 
-    `judge` is handed a look's records as `build_evidence` judges them (resolved, in step order) and
-    gives the MoE samples, the `moe_imbalance` sample and the starting state (`_RouterStarts`), and
-    the `starved_experts`, `grad_spike`, activation and `non_finite` incidents. When the records
-    judged at the last look are the first records of this one, each the same record, and nothing
-    the states were made with has changed, only the records after them are fed to the states: this
-    look's evidence is what a full judgment would give, since each state is what feeding it every
-    record in step order would leave. Otherwise every state starts again from the first record
-    (`path` says which, and why):
+    `judge` is handed a look's records as `build_evidence` reads them (every attempt, in the order
+    they were written). When the records handed at the last look are the first records of this one,
+    each the same record, and the options are the same, only the records after them are fed to the
+    judge kept; otherwise, or when the judge answers `"start_over"` (see `RankJudge`), a new judge
+    is fed every record in one feed. `path` says which, and why: `("incremental", new records)`
+    or `("full", why)`, where `why` is
 
-    - the first look;
-    - another option (the six thresholds) or whole-run fact the states read: the routers and their
-      sizes, their top-k, and whether the run clips (`clip_grad_norm`), which picks the gradient
-      series of every step;
-    - a record judged before that is not the same or not in its place: rows that came late and sort
-      before the newest step, an attempt that replaced steps already judged, a file that was cut
-      short, replaced or rewritten and read again from the start (`_Tail` says which rewrite it does
-      not detect);
-    - a step that is not a whole number, which the states' own step order might not keep.
+    - "first look";
+    - "thresholds or a whole-run fact changed": another option (the six thresholds), or a record that
+      changes a whole-run fact the judge read (a new router or a larger one, the first record that
+      clips);
+    - "records judged before changed": a file that was cut short, replaced or rewritten and read
+      again from the start (`_Tail` says which rewrite it does not detect);
+    - the judge's own reason for `"start_over"` (`RankJudge.why`): a row of an attempt that is
+      not the newest, a row at or before a step judged, a step that is not a whole number.
 
-    Everything else in the evidence is made again at every look from every record, as before: those
-    passes are cheap and some read the arrival order or files outside the records. Each look's
-    `samples` is a new list of the samples kept here, which readers must not change in place.
+    The watcher's records are kept here for that comparison (`_Tail` holds the same objects); the
+    judge keeps no whole record. Each look's `samples` is a new list of the samples the judge keeps,
+    which readers must not change in place.
     """
 
     def __init__(self) -> None:
@@ -8111,76 +8617,511 @@ class _Incremental:
         self.records: list[Mapping[str, Any]] = []
         self.path: tuple[str, Any] = ("full", "first look")
         self.texts: list[str] = []  # each sample's JSON text, for the watcher's writer (`samples_text`)
-        self.handed: list[dict[str, Any]] | None = None  # the last `samples` list given out
+        self.current: RankJudge | None = None
 
-    def _start(self, key: Any, router_sizes: Mapping[str, int], fixed_top_k: Mapping[str, int],
-               overload_threshold: float, starve_window: int, starve_ratio: float, grad_key: str) -> None:
-        self.key = key
-        self.records = []
-        self.texts = []
-        # Each router's experts per token is read step by step from the records (BUG-13): 1 before
-        # any, unless `top_k=` fixes it.
-        self.moe = _MoeSamples(dict(router_sizes), {}, overload_threshold, fixed_top_k)
-        self.starved = _StarvedMarks(starve_window, starve_ratio)
-        self.starved_firsts = _StarvedFirsts()
-        self.starts = _RouterStarts()
-        self.grad = _GradSpikes(grad_key)
-        self.activation = _ActivationAnomalies()
-        self.non_finite = _NonFinite()
-
-    def judge(self, records: list[dict[str, Any]], *, router_sizes: Mapping[str, int],
-              router_top_k: Mapping[str, int], overload_threshold: float, starve_window: int,
-              starve_ratio: float, options: tuple[Any, ...], top_k: int | Mapping[str, int] | None = None) -> dict[str, Any]:
-        grad_key = _gradient_key(records)
-        key = repr((overload_threshold, starve_window, starve_ratio, options, list(router_sizes.items()),
-                    list(router_top_k.items()), grad_key))
+    def judge(self, records: list[dict[str, Any]], options: Mapping[str, Any]) -> "RankJudge":
+        key = repr(sorted(options.items()))
         kept = self.records
         why = None
-        if self.key is None:
+        if self.current is None:
             why = "first look"
         elif key != self.key:
             why = "thresholds or a whole-run fact changed"
         elif len(records) < len(kept) or not all(map(_same_record, kept, records)):
             why = "records judged before changed"
-        elif not all(type(r["step"]) is int for r in records):
-            why = "a step that is not a whole number"
         if why is None:
             new = records[len(kept):]
-            self.path = ("incremental", len(new))
-        else:
-            self._start(key, router_sizes, _fixed_top_k(router_sizes, top_k), overload_threshold, starve_window,
-                        starve_ratio, grad_key)
-            new = records
+            assert self.current is not None
+            if self.current._take(new) == "ok":
+                self.path = ("incremental", len(new))
+            else:
+                why = self.current.why
+                if why == "a whole-run fact changed":
+                    why = "thresholds or a whole-run fact changed"
+        if why is not None:
+            self.current = RankJudge(**options)
+            self.current._take(records)
+            self.texts = []
             self.path = ("full", why)
+        self.key = key
         self.records = list(records)
-        made = self.moe.feed(new)
-        self.starved.feed(made)
-        self.starved_firsts.feed(made)
-        self.starts.feed(made)
-        self.grad.feed(new)
-        self.activation.feed(new)
-        self.non_finite.feed(new)
-        self.handed = list(self.moe.samples)
-        return {
-            "samples": self.handed,
-            "moe_hit": self.starts.first(),
-            "starting": self.starts.starting(),
-            "starved_hit": self.starved_firsts.result(),
-            "grad_hit": self.grad.result(),
-            "activation": self.activation.result(),
-            "non_finite_hit": self.non_finite.result(),
-        }
+        assert self.current is not None
+        return self.current
 
     def samples_text(self, evidence: Mapping[str, Any]) -> str | None:
         """The JSON text of `evidence["samples"]` as `write_evidence` writes it, when that is the list
-        the last `judge` gave and none of it was replaced; each sample's text is made once. None
+        the judge gave last and none of it was replaced; each sample's text is made once. None
         otherwise, and the writer makes it all."""
         samples = evidence.get("samples")
-        if samples is None or samples is not self.handed or len(self.texts) > len(samples):
+        if (samples is None or self.current is None or samples is not self.current.handed
+                or len(self.texts) > len(samples)):
             return None
         for sample in samples[len(self.texts):]:
             self.texts.append(_json_text(sample))
         return "[" + ",".join(self.texts) + "]"
+
+
+START_OVER = "start_over"
+
+
+class RankJudge:
+    """One rank's detectors, fed that rank's records a batch at a time.
+
+        judge = RankJudge(rank=None, overload_threshold=..., drift_tolerance=..., starve_window=...,
+                          starve_ratio=..., top_k=..., update_window=...)
+        judge.feed(records)   # "ok", or "start_over"
+        judge.evidence()      # build_evidence(every record fed, the same options)
+
+    The options are `build_evidence`'s six detector options and `rank`, refused as it refuses them
+    (`check_thresholds`). `build_evidence` itself judges through a judge fed once (lane 1 of the
+    one-engine work, Nov 30, 2026), so each rule has one code path.
+
+    **The first feed** that holds a record of the judged rank takes the records as `build_evidence`
+    takes them, in the order they were written: any attempts, rows of an attempt that a later one
+    replaced, steps in any order. It reads the whole-run facts (each router and its largest size,
+    whether the run clips: `_router_sizes`, `_gradient_key`), resolves the attempts
+    (`resolve_attempts`), puts the steps in order and feeds the rules.
+
+    **Every later feed** is judged forward only, as the server's detectors append (`continues` in
+    `detect.rs`). It answers `"start_over"`, and judges none of the records it was handed, when
+    one of them cannot be judged that way:
+
+    - a row of an attempt that is not the newest (a late row of a replaced attempt);
+    - a row at or before the newest step judged: a later attempt that replaces steps judged, a row
+      that came late, a step written twice;
+    - a step that is not an `int` (and so might not keep the rules' order), here or in a feed before;
+    - a whole-run fact that changes: a router not seen before or larger than before, or the first
+      record that clips (its gradient series is the whole run's).
+
+    A new attempt whose first step is after every step judged continues. After `"start_over"` the
+    judge refuses to be fed (`RuntimeError`) and `evidence()` is still the evidence of the records
+    it judged; `why` says what was refused. The caller makes a new judge and feeds it the rank's
+    records **from the first, in one feed**, since a first feed takes any order: fed again in pieces
+    from the first, the same row would be refused again.
+
+    Records of another rank (with `rank` given, only their ranks are noted, as `ranks_in_source`),
+    of several ranks (no `rank`) or of several runs raise the `ValueError` `build_evidence` raises,
+    and so does every later call; a record whose identity is not valid raises `MalformedRecordError`,
+    named by its place among every record fed.
+
+    **What is kept.** No record. Each rule keeps its running state, as its whole-run function feeds
+    it (each such function is its state fed every record): the windows the rules read
+    (`SPIKE_WINDOW`, `update_window`, `STARVE_WINDOW`, `ACT_WINDOW`, `ATTN_WINDOW`, `INPUT_WINDOW`,
+    `MEMORY_GROWTH_READINGS`, `ORDER_COMPARE`), a few numbers a parameter, module, router or expert,
+    and per step only what a rule reads at every point:
+
+    - each record's `scalars` map and step (`_ScalarContext`), for the context of an incident dated
+      at any step;
+    - the total gradient norm of each step, and each attention module's largest logit at each probe
+      (`_TrendSeries`, the points of `robust_trend`), with the two thirds of each kept sorted;
+    - for each attempt, its steps and how often each was written (`_RepeatedSteps`);
+    - the run's history as the resume rules read it: each step's learning rate, batch hash and loss
+      scale, and the checkpoint saves (`_ResumeLr`, `data_checks.ResumeState`);
+    - each attention probe's step (`_AttentionAnomalies`), and each replica observation or gathered
+      spread (`_ReplicaObservations`), on the steps that have one;
+    - the MoE samples, one a router and step (`_MoeSamples`): the evidence's `samples`. With
+      `samples=False` they are made and judged and not kept, and the evidence's `samples` is empty:
+      the one way its evidence differs from `build_evidence`'s, for a judge that writes a server's
+      report, which carries none (the server's detectors keep none either).
+
+    Measured on an Apple M1 Pro (16 GB, Python 3.12.3, load average 4 to 7 from other work), Nov 30,
+    2026, on `v1-gpu-ec089de/granite-collapse/granite-full.jsonl` (650 records of 24 routers, about
+    27 kB each) repeated with its steps renumbered and fed 650 at a time: feeding 650 more records
+    took 1.28, 1.14 and 1.14 ms a record after 650, 6,500 and 65,000 records (1.17, 1.19 and 1.22
+    with `samples=False`; the whole-run Python judgment was about 1.1 ms a record). `evidence()` after
+    it took 1.5, 4.4 and 27 ms, and 1.1, 1.6 and 6.6 ms with `samples=False`: the rest is the copy of
+    the samples list handed out. What still grows without samples is `_TrendSeries`: inserting a point
+    into a sorted third moves the entries after it (`bisect.insort`, a memory move linear in the
+    history, at C speed). The judge held 3.6, 7.7 and 44.6 MB besides its samples (`tracemalloc`,
+    about 0.6 kB a record); the samples took 18, 200 and 2,013 MB.
+    """
+
+    def __init__(
+        self,
+        *,
+        rank: int | None = None,
+        overload_threshold: float = OVERLOAD_THRESHOLD,
+        drift_tolerance: float = DRIFT_TOLERANCE,
+        starve_window: int = STARVE_WINDOW,
+        starve_ratio: float = STARVE_RATIO,
+        top_k: int | Mapping[str, int] | None = None,
+        update_window: int = UPDATE_WINDOW,
+        samples: bool = True,
+    ) -> None:
+        check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
+                         starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
+                         update_window=update_window, none_given=True)
+        self.rank = rank
+        self.keep_samples = samples
+        self.options: dict[str, Any] = {
+            "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
+            "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+            "update_window": update_window,
+        }
+        self.state = "ok"
+        self.why: str | None = None  # what a "start_over" refused
+        self.handed: list[dict[str, Any]] | None = None  # the last `samples` list given out
+        self._error: BaseException | None = None
+        self._given = 0  # records handed to `feed`, for the place a malformed one is named by
+        self._held: set[int] = set()  # every rank of the training records handed (`ranks_in_source`)
+        self._ranks: set[int] = set()  # the ranks judged: one at most
+        self._runs: set[Any] = set()  # the runs of the training records judged
+        self._scalar_runs: dict[Any, set[Any]] = {}  # the runs of the scalar-only records, by rank
+        self._started = False
+
+    # --- feeding ---------------------------------------------------------------------------
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> str:
+        """Judges `records`, the next records of the rank in the order they were written: "ok", or
+        "start_over" when they cannot be judged forward (the class docstring)."""
+        if self._error is not None:
+            raise self._error
+        if self.state != "ok":
+            raise RuntimeError(
+                f"this RankJudge answered \"start_over\" ({self.why}): make a new one and feed it the rank's"
+                " records from the first, in one feed")
+        given: list[dict[str, Any]] = []
+        try:
+            for item in records:
+                check_identity(item, in_list(self._given))
+                self._given += 1
+                given.append(dict(item))
+        except Exception as error:
+            self._error = error
+            raise
+        training, scalar_only = set_apart_scalars(given)
+        held = self._held | {int(r.get("rank", 0)) for r in training}
+        if self.rank is not None:
+            training = [r for r in training if r.get("rank", 0) == self.rank]
+            scalar_only = [r for r in scalar_only if r.get("rank", 0) == self.rank]
+        ranks = self._ranks | {int(r.get("rank", 0)) for r in training}
+        for record in scalar_only:
+            self._scalar_runs.setdefault(record.get("rank", 0), set()).add(_run_of(record))
+        runs = self._runs | {_run_of(r) for r in training}
+        try:
+            if len(ranks) > 1:
+                raise ValueError(f"these records come from ranks {sorted(ranks)}; pass rank= to read one of them")
+            scalar_runs = (set().union(*self._scalar_runs.values()) if not ranks
+                           else self._scalar_runs.get(next(iter(ranks)), set()))
+            check_one_run([{"run_id": run} for run in runs | scalar_runs])
+        except ValueError as error:
+            self._error = error
+            raise
+        state = self._take(training)
+        if state == "ok":
+            self._ranks, self._runs, self._held = ranks, runs, held
+        return state
+
+    def _take(self, records: list[dict[str, Any]]) -> str:
+        """Judges training records of the one rank and run, checked and copied already."""
+        if self.state != "ok":
+            raise RuntimeError(f"this RankJudge answered \"start_over\" ({self.why})")
+        if not records:
+            return "ok"
+        if not self._started:
+            self._started = True
+            self._first(records)
+            return "ok"
+        why = self._refused(records)
+        if why is not None:
+            self.state, self.why = START_OVER, why
+            return START_OVER
+        self._append(records)
+        return "ok"
+
+    def _first(self, every: list[dict[str, Any]]) -> None:
+        records = sorted(resolve_attempts(every), key=lambda r: int(r["step"]))
+        self._attempts = dict.fromkeys(r.get("attempt", 0) for r in every)
+        self._whole_steps = all(type(r["step"]) is int for r in every)
+        self._last_step = max((r["step"] for r in records), default=None) if self._whole_steps else None
+        self._router_sizes = _router_sizes(records)
+        self._grad_key = _gradient_key(records)
+        options = self.options
+        self.moe = _MoeSamples(dict(self._router_sizes), {}, options["overload_threshold"],
+                               _fixed_top_k(self._router_sizes, options["top_k"]))
+        self.moe.keep = self.keep_samples
+        self.starved = _StarvedMarks(options["starve_window"], options["starve_ratio"])
+        self.starved_firsts = _StarvedFirsts()
+        self.starts = _RouterStarts()
+        self.grad = _GradSpikes(self._grad_key)
+        self.activation = _ActivationAnomalies()
+        self.non_finite = _NonFinite()
+        self.inputs = _InputCounts()
+        self.said = {field: _Said(field) for field in ("moe_refused", "update_not_read", "grads_not_read",
+                                                       "layers_not_read")}
+        self.routers_read = _RoutersRead()
+        self.moe_source = _MoeSource()
+        self.skipped = _SkippedUpdates()
+        self.memory = _LatestMemory()
+        self.top_k = _LastTopK()
+        self.superseded = _Superseded()
+        self.update = _UpdateSpikes(self._grad_key, options["update_window"])
+        self.loss_scale = _LossScale()
+        self.stalled = _StalledWeights()
+        self.attention = _AttentionAnomalies()
+        self.data_stalled = DataStalled()
+        self.epoch_order = EpochOrder()
+        self.system = SystemIncidents()
+        self.replica_drift = _ReplicaDrift(options["drift_tolerance"])
+        self.replica = _ReplicaObservations(options["drift_tolerance"])
+        self.observed = False  # whether a record of any attempt holds a replica observation
+        self.replica_records = 0  # records that count with an observation or a gathered spread
+        self.measurements = _Measurements(self._grad_key)
+        self.scalars = _ScalarContext()
+        self.repeated = _RepeatedSteps()
+        rank = every[0].get("rank", 0) if every else 0
+        self.resume_lr = _ResumeLr(rank)
+        self.resume_state = ResumeState(rank)
+        self.count = 0  # the records that count
+        self.max_step = 0  # the largest of their steps, as a whole number
+        self.run_id: Any = records[0].get("run_id") if records else None
+        self.newest_ts: float | None = None
+        self.has_scalars = False
+        self.step_attempts: dict[Any, None] = {}  # attempts in step order (`newest_attempt`)
+        self._feed_arrival(every)
+        # The resume rules read every attempt as `detect_resume_lr_changes` groups it: attempt by
+        # attempt in the order they first appear, each attempt's steps in order, each step once (the
+        # last row written for it). A later feed's rows already come in that order.
+        grouped: dict[Any, dict[int, dict[str, Any]]] = {}
+        for record in every:
+            grouped.setdefault(record.get("attempt", 0), {})[int(record["step"])] = record
+        for attempt, steps in grouped.items():
+            for step in sorted(steps):
+                self._resume_row(attempt, step, steps[step])
+        self._feed_rules(records)
+
+    def _resume_row(self, attempt: Any, step: int, record: Mapping[str, Any]) -> None:
+        self.resume_lr.row(attempt, step, _lr_values(record))
+        self.resume_state.row(attempt, step, record)
+
+    def _refused(self, records: list[dict[str, Any]]) -> str | None:
+        """Why `records` cannot be judged forward, or None."""
+        if not self._whole_steps:
+            return "a step that is not a whole number"
+        attempts = list(self._attempts)
+        newest = attempts[-1]
+        last = self._last_step
+        for record in records:
+            step = record["step"]
+            if type(step) is not int:
+                return "a step that is not a whole number"
+            attempt = record.get("attempt", 0)
+            if attempt != newest:
+                if attempt in attempts:
+                    return "a row of an attempt that is not the newest"
+                attempts.append(attempt)
+                newest = attempt
+            if last is not None and step <= last:
+                return "a row at or before a step judged"
+            last = step
+        sizes = self._router_sizes
+        for name, size in _router_sizes(records).items():
+            if name not in sizes or size > sizes[name]:
+                return "a whole-run fact changed"
+        if self._grad_key != "clip_grad_norm" and _gradient_key(records) == "clip_grad_norm":
+            return "a whole-run fact changed"
+        return None
+
+    def _append(self, records: list[dict[str, Any]]) -> None:
+        for record in records:
+            self._attempts.setdefault(record.get("attempt", 0))
+        self._last_step = records[-1]["step"]
+        self._feed_arrival(records)
+        for record in records:
+            self._resume_row(record.get("attempt", 0), int(record["step"]), record)
+        self._feed_rules(records)
+
+    def _feed_arrival(self, records: list[dict[str, Any]]) -> None:
+        """Feeds the states that read every attempt the records in the order they were written."""
+        self.superseded.feed(records)
+        self.repeated.feed(records)
+        self.replica.feed(records)
+        if not self.observed:
+            self.observed = any(_observation(r) is not None for r in records)
+
+    def _feed_rules(self, records: list[dict[str, Any]]) -> None:
+        """Feeds the rules kept in states the records that count, in step order."""
+        self.count += len(records)
+        for record in records:
+            self.max_step = max(self.max_step, int(record["step"]))
+            stamp = _finite(record.get("ts"))
+            if stamp is not None and (self.newest_ts is None or stamp > self.newest_ts):
+                self.newest_ts = stamp
+            if not self.has_scalars and record.get("scalars"):
+                self.has_scalars = True
+            self.step_attempts.setdefault(_whole_attempt(record.get("attempt", 0)) or 0)
+            self.replica_records += _observation(record) is not None or _held_spread_table(record) is not None
+        self.inputs.feed(records)
+        for said in self.said.values():
+            said.feed(records)
+        self.routers_read.feed(records)
+        self.moe_source.feed(records)
+        self.skipped.feed(records)
+        self.memory.feed(records)
+        self.top_k.feed(records)
+        self.update.feed(records)
+        self.loss_scale.feed(records)
+        self.stalled.feed(records)
+        self.attention.feed(records)
+        self.data_stalled.feed(records)
+        self.epoch_order.feed(records)
+        self.system.feed(records)
+        self.replica_drift.feed(records)
+        self.measurements.feed(records)
+        self.scalars.feed(records)
+        made = self.moe.feed(records)
+        self.starved.feed(made)
+        self.starved_firsts.feed(made)
+        self.starts.feed(made)
+        self.grad.feed(records)
+        self.activation.feed(records)
+        self.non_finite.feed(records)
+
+    # --- what was judged ---------------------------------------------------------------------
+
+    def evidence(self) -> dict[str, Any]:
+        """`build_evidence` on every record fed, with the same options."""
+        if self._error is not None:
+            raise self._error
+        return _build_evidence([], None, judge=self, rank=self.rank, **self.options)
+
+    def _ruled(self) -> dict[str, Any]:
+        """What the rules found, as `_build_evidence` puts it into the evidence: the samples, the
+        incidents of the rules in their order, `not_checked`, the kind checks, each judged resume's
+        `tensors` and the routers."""
+        if not self._started:
+            self._first([])
+        options = self.options
+        router_sizes = self._router_sizes
+        routers = list(router_sizes)
+        router_top_k = _top_k_at_end(self.top_k.found, routers, options["top_k"])
+        self.handed = list(self.moe.samples)
+        samples = self.handed
+        incidents: list[dict[str, Any]] = []
+        moe_hit = self.starts.first()
+        if moe_hit is not None:
+            incidents.append(
+                {
+                    "kind": "moe_imbalance",
+                    "step": moe_hit["step"],
+                    "layer": moe_hit["layer"],
+                    "router": moe_hit.get("router", f"layer-{moe_hit['layer']:02}"),
+                    "diversity": moe_hit["diversity"],
+                    "overloaded": moe_hit["overloaded"],
+                    "dead": moe_hit["dead"],
+                    # A router collapsed since its first step: when it began is `step`, when it
+                    # became reportable is `reportable_step` (rules contract, part 3).
+                    **{key: moe_hit[key] for key in ("since_start", "reportable_step") if key in moe_hit},
+                }
+            )
+        starved_hit = self.starved_firsts.result()
+        if starved_hit is not None:
+            incidents.append(starved_hit)
+        update_judged = self.update.result()
+        # `repeated_steps` alone looks at what a later attempt replaced.
+        for hit in (self.grad.result(), update_judged[0], self.stalled.result(), self.repeated.result(),
+                    self.loss_scale.result()[0]):
+            if hit is not None:
+                incidents.append(hit)
+        not_checked: list[dict[str, Any]] = copy.deepcopy(self.resume_lr.skipped)
+        resume_hit = resume_lr_incident(self.resume_lr.changes)
+        if resume_hit is not None:
+            incidents.append(resume_hit)
+        incidents.extend(hit for hit in resume_state_result([self.resume_state], not_checked) if hit is not None)
+        # each judged resume's `tensors` (`checkpoint_tensors`)
+        tensor_entries = copy.deepcopy(self.resume_state.tensors)
+        for data_hit in (self.data_stalled.result(), self.epoch_order.result()):
+            if data_hit is not None:
+                incidents.append(data_hit)
+        incidents.extend(self.activation.result())
+        incidents.extend(self.attention.result(not_checked))
+        non_finite_hit = self.non_finite.result()
+        if non_finite_hit is not None:
+            incidents.append(non_finite_hit)
+        incidents.extend(self.system.result(not_checked))
+        refused = refused_routers_entry(self.said["moe_refused"])
+        if refused is not None:
+            not_checked.append(refused)
+        # Routers recorded with no tokens on any step (section 8): right after the refused ones.
+        unread_routers = routers_not_read_entry(self.routers_read.read)
+        if unread_routers is not None:
+            not_checked.append(unread_routers)
+        not_read = update_not_read_entry(self.said["update_not_read"])
+        if not_read is not None:
+            not_checked.append(not_read)
+        # Right after `update_size`, the other entry of `update_spike`, and before `gradients`: where
+        # the server puts it (WAVE_AE_CONTRACT.md, `clip_groups_beside_other_entries`).
+        clip_groups = update_spike_not_checked(update_judged[1])
+        if clip_groups is not None:
+            not_checked.append(clip_groups)
+        grads_unread = grads_not_read_entry(self.said["grads_not_read"])
+        if grads_unread is not None:
+            not_checked.append(grads_unread)
+        layers_unread = layers_not_read_entry(self.said["layers_not_read"])
+        if layers_unread is not None:
+            not_checked.append(layers_unread)
+        rank_checks = kind_checks(self.inputs.result(), not_checked, starve_window=options["starve_window"],
+                                  update_window=options["update_window"])
+        _name_starting_state(rank_checks, self.starts.starting())
+        # The Python detectors' own: under the Rust ones the server's report names them.
+        name_gradients_not_judged(rank_checks, not_checked)
+        name_modules_not_judged(rank_checks, not_checked)
+        return {
+            "samples": samples, "incidents": incidents, "not_checked": not_checked, "rank_checks": rank_checks,
+            "tensors": tensor_entries, "routers": routers, "expert_count": max(router_sizes.values(), default=0),
+            "router_top_k": router_top_k,
+        }
+
+    def _parts(self) -> dict[str, Any]:
+        """The rest of the evidence that is read from the records, as `_record_parts` reads it from
+        records in hand."""
+        return {
+            "last_step": self.max_step,
+            "newest_ts": lambda: self.newest_ts,
+            "drift_hit": self.replica_drift.result(),
+            "replica": self.replica.result() if self.observed else None,
+            "replica_records": self.replica_records if self.observed else 0,
+            "has_scalars": self.has_scalars,
+            "context": self.scalars.context,
+            "run_id": self.run_id,
+            "trends": self.measurements.weight_trends(),
+            "head_trends": self.measurements.head_trends(),
+            "memory": self.memory.result(),
+            "moe_source": self.moe_source.result(),
+            "skipped_updates": self.skipped.result(),
+            "superseded": self.superseded.late,
+            "measurements": self.measurements.blocks(),
+            "steps_judged": bool(self.count),
+            "attempt": next(reversed(self.step_attempts), None),
+        }
+
+
+def _record_parts(records: list[dict[str, Any]], every_attempt: list[dict[str, Any]],
+                  drift_tolerance: float) -> dict[str, Any]:
+    """What `_build_evidence` reads from the records besides the rules' incidents, under either
+    detectors: `records` the records that count in step order, `every_attempt` every record as
+    written. `newest_ts` and `context` are functions, called only where needed."""
+    observed = any(_observation(r) is not None for r in every_attempt)
+    return {
+        "last_step": max((int(r["step"]) for r in records), default=0),
+        "newest_ts": lambda: _newest_stamp(records),
+        "drift_hit": _replica_drift(records, drift_tolerance),
+        "replica": _replica_judged(every_attempt, drift_tolerance, None) if observed else None,
+        "replica_records": (sum(_observation(r) is not None or _held_spread_table(r) is not None for r in records)
+                            if observed else 0),
+        "has_scalars": any(record.get("scalars") for record in records),
+        "context": lambda step: scalar_context(records, step),
+        "run_id": records[0].get("run_id") if records else None,
+        "trends": weight_norm_trends(records),
+        "head_trends": head_logit_trends(records),
+        "memory": latest_memory(records),
+        "moe_source": moe_source(records),
+        "skipped_updates": skipped_updates(records),
+        "superseded": superseded_rows(every_attempt),
+        "measurements": measurement_blocks(records),
+        "steps_judged": bool(records),
+        "attempt": newest_attempt(records),
+    }
 
 
 def build_evidence(
@@ -8302,13 +9243,15 @@ def _build_evidence(
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
     follow: Any = None,
     identity_checked: bool = False,
+    judge: "RankJudge | None" = None,
 ) -> dict[str, Any]:
     """`build_evidence`, with the states of the detectors that read every record kept in `memo` when
     one is given (`watch`), and else in a state made for this read (lane AD11). With the Rust
     detectors, `follow` (a `server_detect.FollowedDetect`, `watch`) keeps the binary's detectors
     between looks and judges only what was appended; without it, `server_report` judges every record.
     `identity_checked` says the records handed in were checked already (`watch`: its `_Tail` checks
-    each as it reads it), so they are copied and not checked again."""
+    each as it reads it), so they are copied and not checked again. `judge` is a `RankJudge` whose
+    records are the source (`RankJudge.evidence`): nothing is read, and its rules' states are used."""
     # "auto" becomes one of the two here. One frame deeper than before lane AD11 put `build_evidence`
     # in front of this function, so the warning still names the caller's file (wave AD's seam).
     detectors = _detectors_option(detectors, server_binary, stacklevel=4)
@@ -8317,13 +9260,21 @@ def _build_evidence(
                      starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
                      update_window=update_window, none_given=True)
     held_ranks: list[int] | None = None
+    if judge is not None:
+        every_attempt = []
+        left_out = 0
+        ranks = sorted(judge._ranks)
+        if rank is not None:
+            held_ranks = sorted(judge._held)
     # The training records alone are judged: no engine judges a scalar-only record, and none is a
     # step, so the evidence is the training records' (WAVE_AL_CONTRACT.md section 4.6, Q4 a). A file's
     # or a list's scalar-only records are read too, and set apart only once the records are known to
     # be of one run, theirs included, as `scalar_series` and the MCP series check them (BUG-29). A
     # store's `scalars-*` objects are not read for it: a store's rank folder is of one run.
     whole = not (isinstance(source, (str, Path)) and Path(source).is_dir())
-    if rank is not None and whole:
+    if judge is not None:
+        pass  # read by the judge as it was fed
+    elif rank is not None and whole:
         # A file or list is read whole either way: the ranks it holds are kept, so the evidence
         # can say it judged one of several (L21). A store's rank folder holds one rank.
         everything, left_out = _load_counted(source, None, checked=identity_checked, scalars=True)
@@ -8331,30 +9282,33 @@ def _build_evidence(
         own = [r for r in everything if r.get("rank", 0) == rank]
     else:
         own, left_out = _load_counted(source, rank, checked=identity_checked, scalars=whole)
-    every_attempt, scalar_only = set_apart_scalars(own)
-    if attempt_order:
-        every_attempt = in_attempt_order(every_attempt, attempt_order)
-    ranks = sorted({int(r.get("rank", 0)) for r in every_attempt})
-    if len(ranks) > 1:
-        raise ValueError(f"these records come from ranks {ranks}; pass rank= to read one of them")
-    # The judged rank's scalar-only records: another rank's are that rank's.
-    check_one_run([*every_attempt, *(r for r in scalar_only if not ranks or r.get("rank", 0) == ranks[0])])
-    # Lane W3's step-order rule: the effective run is judged in step order, rows of one step in
-    # the order they arrived (a stable sort). Arrival order stays in `every_attempt`, for the
-    # analyses that are about arrival (which attempt came first, repeats, resumes).
-    records = sorted(resolve_attempts(every_attempt), key=lambda r: int(r["step"]))
-    router_sizes = _router_sizes(records)
-    routers = list(router_sizes)
-    expert_count = max(router_sizes.values(), default=0)
-    router_top_k = _router_top_k(records, routers, top_k)
+    if judge is None:
+        every_attempt, scalar_only = set_apart_scalars(own)
+        if attempt_order:
+            every_attempt = in_attempt_order(every_attempt, attempt_order)
+        ranks = sorted({int(r.get("rank", 0)) for r in every_attempt})
+        if len(ranks) > 1:
+            raise ValueError(f"these records come from ranks {ranks}; pass rank= to read one of them")
+        # The judged rank's scalar-only records: another rank's are that rank's.
+        check_one_run([*every_attempt, *(r for r in scalar_only if not ranks or r.get("rank", 0) == ranks[0])])
     samples: list[dict[str, Any]]
     incidents: list[dict[str, Any]]
     not_checked: list[dict[str, Any]]
     rank_checks: dict[str, dict[str, Any]]
     from_rust: list[dict[str, Any]] | None = None
     tensor_entries: list[dict[str, Any]] = []  # each judged resume's `tensors` (`checkpoint_tensors`)
+    report: Mapping[str, Any] = {}
     if detectors == "rust" and every_attempt:
         from .server_detect import server_report
+
+        # Lane W3's step-order rule: the effective run is judged in step order, rows of one step in
+        # the order they arrived (a stable sort). Arrival order stays in `every_attempt`, for the
+        # analyses that are about arrival (which attempt came first, repeats, resumes).
+        records = sorted(resolve_attempts(every_attempt), key=lambda r: int(r["step"]))
+        router_sizes = _router_sizes(records)
+        routers = list(router_sizes)
+        expert_count = max(router_sizes.values(), default=0)
+        router_top_k = _router_top_k(records, routers, top_k)
 
         asked = {
             "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
@@ -8414,87 +9368,26 @@ def _build_evidence(
         # names `modules_not_judged` and `starting_state`. Before wave AF a second pass here added
         # Python's entry to a report that had none, for a server that did not read the key yet
         # (WAVE_AF_CONTRACT.md, section 2, "the stale post-pass"): one rule, the server's.
+        parts = _record_parts(records, every_attempt, drift_tolerance)
     else:
-        # The detectors that read every record are kept in states (`_Incremental`): `watch` keeps one
-        # between looks and feeds it each look's new records; a single read starts one here.
-        judged = (memo if memo is not None else _Incremental()).judge(
-            records, router_sizes=router_sizes, router_top_k=router_top_k, overload_threshold=overload_threshold,
-            starve_window=starve_window, starve_ratio=starve_ratio,
-            options=(drift_tolerance, _top_k_option(top_k), update_window), top_k=top_k)
-        samples = judged["samples"]
-        incidents = []
-        moe_hit = judged["moe_hit"]
-        if moe_hit is not None:
-            incidents.append(
-                {
-                    "kind": "moe_imbalance",
-                    "step": moe_hit["step"],
-                    "layer": moe_hit["layer"],
-                    "router": moe_hit.get("router", f"layer-{moe_hit['layer']:02}"),
-                    "diversity": moe_hit["diversity"],
-                    "overloaded": moe_hit["overloaded"],
-                    "dead": moe_hit["dead"],
-                    # A router collapsed since its first step: when it began is `step`, when it
-                    # became reportable is `reportable_step` (rules contract, part 3).
-                    **{key: moe_hit[key] for key in ("since_start", "reportable_step") if key in moe_hit},
-                }
-            )
-        starved_hit = judged["starved_hit"]
-        if starved_hit is not None:
-            incidents.append(starved_hit)
-        update_judged = _update_spikes_judged(records, window=update_window)
-        for detector in (
-            lambda found: judged["grad_hit"], lambda found: update_judged[0],
-            detect_stalled_weights, detect_repeated_steps, detect_loss_scale_trouble,
-        ):
-            # Only this detector looks at what a later attempt replaced.
-            detector_records = every_attempt if detector is detect_repeated_steps else records
-            hit = detector(detector_records)
-            if hit is not None:
-                incidents.append(hit)
-        not_checked = []
-        resume_hit = detect_resume_lr_changes(every_attempt, not_checked=not_checked)
-        if resume_hit is not None:
-            incidents.append(resume_hit)
-        incidents.extend(hit for hit in detect_resume_state(
-            every_attempt, not_checked=not_checked, tensors=tensor_entries) if hit is not None)
-        for data_detector in (detect_data_stalled, detect_epoch_order_repeated):
-            data_hit = data_detector(records)
-            if data_hit is not None:
-                incidents.append(data_hit)
-        incidents.extend(judged["activation"])
-        incidents.extend(detect_attention_anomalies(records, not_checked=not_checked))
-        non_finite_hit = judged["non_finite_hit"]
-        if non_finite_hit is not None:
-            incidents.append(non_finite_hit)
-        incidents.extend(detect_system_incidents(records, not_checked))
-        refused = refused_routers_not_checked(records)
-        if refused is not None:
-            not_checked.append(refused)
-        # Routers recorded with no tokens on any step (section 8): right after the refused ones.
-        unread_routers = routers_not_read_not_checked(records)
-        if unread_routers is not None:
-            not_checked.append(unread_routers)
-        not_read = update_not_read_not_checked(records)
-        if not_read is not None:
-            not_checked.append(not_read)
-        # Right after `update_size`, the other entry of `update_spike`, and before `gradients`: where
-        # the server puts it (WAVE_AE_CONTRACT.md, `clip_groups_beside_other_entries`).
-        clip_groups = update_spike_not_checked(update_judged[1])
-        if clip_groups is not None:
-            not_checked.append(clip_groups)
-        grads_unread = grads_not_read_not_checked(records)
-        if grads_unread is not None:
-            not_checked.append(grads_unread)
-        layers_unread = layers_not_read_not_checked(records)
-        if layers_unread is not None:
-            not_checked.append(layers_unread)
-        rank_checks = kind_checks(
-            input_counts(records), not_checked, starve_window=starve_window, update_window=update_window)
-        _name_starting_state(rank_checks, judged["starting"])
-        # The Python detectors' own: under the Rust ones the server's report names them (above).
-        name_gradients_not_judged(rank_checks, not_checked)
-        name_modules_not_judged(rank_checks, not_checked)
+        # The rules are judged by a `RankJudge`: `watch` keeps one between looks (`_Incremental`)
+        # and feeds it each look's new records; `RankJudge.evidence` hands its own; a single read
+        # feeds a new one every record (lane 1 of the one-engine work).
+        if judge is None:
+            options = {"overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
+                       "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+                       "update_window": update_window}
+            if memo is not None:
+                judge = memo.judge(every_attempt, options)
+            else:
+                judge = RankJudge(**options)
+                judge._take(every_attempt)
+        ruled = judge._ruled()
+        samples, incidents, not_checked, rank_checks = (
+            ruled["samples"], ruled["incidents"], ruled["not_checked"], ruled["rank_checks"])
+        tensor_entries = ruled["tensors"]
+        routers, expert_count, router_top_k = ruled["routers"], ruled["expert_count"], ruled["router_top_k"]
+        parts = judge._parts()
     status = read_watchdog(watchdog if watchdog is not None else _watchdog_beside(source))
     # A status is expected where a server stores the run (a directory of its parts, or one
     # part) or when one was named. A local file or a list of records has no server to miss.
@@ -8503,9 +9396,8 @@ def _build_evidence(
     )
     stream_incidents = detect_watchdog_incidents(status)
     incidents.extend(stream_incidents)
-    last_step = max((int(r["step"]) for r in records), default=0)
-    def newest_ts() -> float | None:
-        return _newest_stamp(records)
+    last_step = parts["last_step"]
+    newest_ts = parts["newest_ts"]
 
     traincheck_summary, recorder_summary = _check_other_sources(
         incidents, stream_incidents, not_checked, last_step=last_step, newest_ts=newest_ts,
@@ -8514,7 +9406,7 @@ def _build_evidence(
     if from_rust is not None:
         drift_hit = next((i for i in from_rust if i.get("kind") == "replica_drift"), None)
     else:
-        drift_hit = _replica_drift(records, drift_tolerance)
+        drift_hit = parts["drift_hit"]
     if drift_hit is not None:
         incidents.append(drift_hit)
     # The ranks' replica observations (SDK-22). Every record as written, in attempt order: a rank's
@@ -8522,31 +9414,31 @@ def _build_evidence(
     # records compare with no other rank, so they raise nothing here and the kind's entry says
     # which ranks were not in the records read; the gathered spreads above are judged as before.
     replica: dict[str, Any] | None = None
-    if any(_observation(r) is not None for r in every_attempt):
-        result, replica_details = _replica_judged(every_attempt, drift_tolerance, None)
+    if parts["replica"] is not None:
+        result, replica_details = parts["replica"]
         replica = _replica_object(result, drift_tolerance)
         observed_hit = _replica_incident(replica, replica_details)
         if observed_hit is not None:
             incidents.append(observed_hit)
         rank_checks["replica_drift"] = replica_kind_check(
             rank_checks["replica_drift"], replica, all_ranks=False,
-            records=sum(_observation(r) is not None or _held_spread_table(r) is not None for r in records),
+            records=parts["replica_records"],
             held_ranks=held_ranks or ())
 
-    if any(record.get("scalars") for record in records):
+    if parts["has_scalars"]:
         rust_made = {id(incident) for incident in from_rust or ()}  # these carry their scalars already
         for incident in incidents:
             if id(incident) in rust_made:
                 continue
-            context = scalar_context(records, incident["step"])
+            context = parts["context"](incident["step"])
             if context:
                 incident["scalars"] = context
     with_classes(incidents)
 
-    run_id = records[0].get("run_id") if records else None
-    trends = weight_norm_trends(records)
-    head_trends = head_logit_trends(records)
-    memory = latest_memory(records)
+    run_id = parts["run_id"]
+    trends = parts["trends"]
+    head_trends = parts["head_trends"]
+    memory = parts["memory"]
     evidence = {
         "schema_version": 1,
         "run_id": run_id,
@@ -8562,7 +9454,7 @@ def _build_evidence(
         "expert_count": expert_count,
         "router_names": routers,
         # How each router's counts reached the capture (rules contract, part 7), where it said.
-        **({"moe_source": sourced} if (sourced := moe_source(records)) else {}),
+        **({"moe_source": sourced} if (sourced := parts["moe_source"]) else {}),
         "overload_threshold": overload_threshold,
         "top_k": router_top_k,
         "starve_window": starve_window,
@@ -8586,7 +9478,7 @@ def _build_evidence(
         # Skipped updates by who reported them: the server's, else counted here (contract, section 1).
         **({"skipped_updates": skipped} if (skipped := (
             dict(report["skipped_updates"]) if from_rust is not None and isinstance(report.get("skipped_updates"), Mapping)
-            else skipped_updates(records))) else {}),
+            else parts["skipped_updates"])) else {}),
         # What each judged resume's load said of the checkpoint's tensors (CHECKPOINT_TENSOR_CONTRACT.md,
         # section 4): the server's block, else built here; only where a load recorded `tensors`.
         **({"checkpoint_tensors": tensors_block} if (tensors_block := (
@@ -8594,11 +9486,11 @@ def _build_evidence(
             if from_rust is not None else checkpoint_tensors_block(tensor_entries))) else {}),
         **({"lines_left_out": left_out} if left_out else {}),
         # Rows of an attempt after a later attempt's first row (contract 1): kept, not progress.
-        **({"superseded_rows": late} if (late := superseded_rows(every_attempt)) else {}),
+        **({"superseded_rows": late} if (late := parts["superseded"]) else {}),
         **({"weight_trends": trends} if trends else {}),
         # The four measurements (rules contract, part 6), made here from the records under either
         # detectors, as `weight_trends` is.
-        **measurement_blocks(records),
+        **parts["measurements"],
         **({"head_trends": head_trends} if head_trends else {}),
         **({"memory": memory} if memory else {}),
         **({"flight_recorder": recorder_summary} if recorder_summary else {}),
@@ -8615,8 +9507,8 @@ def _build_evidence(
     # Every kind, in the order `INCIDENT_CLASSES` lists them, none called not configured beside its incident.
     evidence["kind_checks"] = checked_where_reported(
         {kind: {**rank_checks, **others}[kind] for kind in INCIDENT_CLASSES}, incidents)
-    evidence["run_state"] = _per_rank_run_state(evidence, status, _status_age(status), steps_judged=bool(records),
-                                                attempt=newest_attempt(records))
+    evidence["run_state"] = _per_rank_run_state(evidence, status, _status_age(status), steps_judged=parts["steps_judged"],
+                                                attempt=parts["attempt"])
     ended = _records_file(source, records_file)
     return with_writers(evidence, writers_block(ended) if ended else None)
 

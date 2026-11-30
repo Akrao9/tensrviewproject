@@ -266,14 +266,16 @@ def test_under_the_rust_detectors_the_server_alone_decides_unread_gradients(monk
     records = _grads_records()
     rust_before = ev.build_evidence(records, detectors="rust")
     calls = []
-    for name in ("grads_not_read_not_checked", "name_gradients_not_judged", "name_modules_not_judged"):
+    # `grads_not_read_entry` makes the entry from the judge's state (`RankJudge`), as
+    # `grads_not_read_not_checked` makes it from records in hand.
+    for name in ("grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"):
         real = getattr(ev, name)
         monkeypatch.setattr(ev, name, lambda *a, _real=real, _name=name, **k: calls.append(_name) or _real(*a, **k))
     rust = ev.build_evidence(records, detectors="rust")
     assert calls == []
     assert json.dumps(rust, sort_keys=True) == json.dumps(rust_before, sort_keys=True)
     python = ev.build_evidence(records, detectors="python")
-    assert set(calls) == {"grads_not_read_not_checked", "name_gradients_not_judged", "name_modules_not_judged"}
+    assert set(calls) == {"grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"}
     # The evidence of a run where it applies is what it was: the same entry and names in both engines.
     entry = [i for i in rust["not_checked"] if i["check"] == "gradients"]
     assert entry == [i for i in python["not_checked"] if i["check"] == "gradients"] and len(entry) == 1

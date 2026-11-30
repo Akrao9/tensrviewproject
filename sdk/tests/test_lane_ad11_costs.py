@@ -299,13 +299,16 @@ def test_a_watched_run_through_every_change_gives_what_a_full_judgment_gives(tmp
         lambda: _append(path, [_record(s) for s in range(180, 190)]),
     ]
     paths = _watch(tmp_path, watched, changes)
+    # Late rows of a replaced attempt, and a later attempt that replaces steps judged, are judged
+    # again from the first record since lane 1 of the one-engine work (`RankJudge`, contract R2):
+    # before, the first was fed nothing and the second was found by comparing the resolved records.
     assert paths == [
         ("full", "first look"),
         ("incremental", 10),
         ("incremental", 10),
-        ("incremental", 0),
-        ("full", "records judged before changed"),
-        ("incremental", 21),
+        ("full", "a row of an attempt that is not the newest"),
+        ("full", "a row at or before a step judged"),
+        ("full", "a row of an attempt that is not the newest"),
         ("full", "records judged before changed"),
         ("incremental", 15),
         ("full", "records judged before changed"),
@@ -324,7 +327,7 @@ def test_late_rows_that_sort_before_the_newest_step_are_judged_again_in_full(tmp
         lambda: _append(path, [_record(s, 2) for s in range(140, 150)]),
     ]
     assert _watch(tmp_path, watched, changes) == [
-        ("full", "first look"), ("full", "records judged before changed"), ("incremental", 10)]
+        ("full", "first look"), ("full", "a row of an attempt that is not the newest"), ("incremental", 10)]
 
 
 def test_a_file_cut_short_is_read_again(tmp_path):

@@ -27,8 +27,9 @@ first step) is never dated again.
 
 from __future__ import annotations
 
+import copy
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 DATA_STALL_STEPS = 3  # recorded steps in a row with no new batch
@@ -106,38 +107,58 @@ def detect_data_stalled(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     A record without `data` (capture not on yet, or a hand-made record) ends a stretch and
     tells nothing. `same_batch` needs the hashes; `no_batch` only the count.
     """
-    run, first, reason, previous = 0, 0, "", None
-    for record in _by_step(records):
-        data = _data(record)
-        if data is None:
-            run, previous = 0, None
-            continue
-        batches, digest = _int(data.get("batches")), _hash(data)
-        if digest is not None and previous is not None and hash_kind(digest) != hash_kind(previous):
-            digest = None  # two kinds: as a step without a hash (C16)
-        if batches == 0:
-            why = "no_batch"
-        elif batches is not None and batches > 0 and digest is not None and digest == previous:
-            why = "same_batch"
-        else:
-            why = None
-        if batches is not None and batches > 0:
-            previous = digest
-        if why is None:
-            run = 0
-            continue
-        if run == 0:
-            first, reason = int(record["step"]), why
-        run += 1
-        if run == DATA_STALL_STEPS:
-            incident: dict[str, Any] = {
-                "kind": "data_stalled", "step": first, "reason": reason, "through_step": int(record["step"]),
-            }
-            if reason == "same_batch":
-                incident["batch_hash"] = previous
-            return incident
-    return None
+    return DataStalled().feed(_by_step(records)).result()
 
+
+class DataStalled:
+    """`detect_data_stalled`'s state, fed records in step order: the stretch so far and the hash
+    before; the incident once found, after which nothing more is read."""
+
+    __slots__ = ("run", "first", "reason", "previous", "found")
+
+    def __init__(self) -> None:
+        self.run, self.first, self.reason, self.previous = 0, 0, "", None
+        self.found: dict[str, Any] | None = None
+
+    def result(self) -> dict[str, Any] | None:
+        return dict(self.found) if self.found is not None else None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "DataStalled":
+        if self.found is not None:
+            return self
+        run, first, reason, previous = self.run, self.first, self.reason, self.previous
+        for record in records:
+            data = _data(record)
+            if data is None:
+                run, previous = 0, None
+                continue
+            batches, digest = _int(data.get("batches")), _hash(data)
+            if digest is not None and previous is not None and hash_kind(digest) != hash_kind(previous):
+                digest = None  # two kinds: as a step without a hash (C16)
+            if batches == 0:
+                why = "no_batch"
+            elif batches is not None and batches > 0 and digest is not None and digest == previous:
+                why = "same_batch"
+            else:
+                why = None
+            if batches is not None and batches > 0:
+                previous = digest
+            if why is None:
+                run = 0
+                continue
+            if run == 0:
+                first, reason = int(record["step"]), why
+            run += 1
+            if run == DATA_STALL_STEPS:
+                incident: dict[str, Any] = {
+                    "kind": "data_stalled", "step": first, "reason": reason, "through_step": int(record["step"]),
+                }
+                if reason == "same_batch":
+                    incident["batch_hash"] = previous
+                self.found = incident
+                break
+        self.run, self.first, self.reason, self.previous = run, first, reason, previous
+        return self
 
 def detect_epoch_order_repeated(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The first pass whose first batches repeat the previous pass's order.
@@ -149,56 +170,81 @@ def detect_epoch_order_repeated(records: list[dict[str, Any]]) -> dict[str, Any]
     loader that draws one batch over and over is `data_stalled`). A pass recorded with
     `shuffle` False is meant to keep its order and is not compared.
     """
-    epoch: int | None = None
-    current: list[str | None] = []
-    count = first = 0
-    shuffle: bool | None = None
-    sampler_epoch: int | None = None
-    previous: list[str | None] | None = None
-    previous_count = 0
-    previous_epoch: int | None = None
-    previous_sampler: int | None = None
-    equal = True
-    for record in _by_step(records):
-        data = _data(record)
-        if data is None or not ((_int(data.get("batches")) or 0) > 0):
-            continue
-        number = _int(data.get("epoch"))
-        if number is None:
-            continue
-        digest = _hash(data)
-        if number != epoch:
-            if epoch is not None and number == epoch + 1:
-                previous, previous_count, previous_epoch, previous_sampler = current, count, epoch, sampler_epoch
-            else:
-                previous = None
-            epoch, current, count, first, equal = number, [], 0, int(record["step"]), True
-            shuffle, sampler_epoch = _bool(data.get("shuffle")), _int(data.get("sampler_epoch"))
-        position = count
-        count += 1
-        if position < ORDER_COMPARE:
-            current.append(digest)
-        if previous is None or not equal or shuffle is False or position >= ORDER_COMPARE:
-            continue
-        # A position of another kind ends the comparison, as one without a hash does (C16).
-        if digest is None or position >= len(previous) or previous[position] != digest:
-            equal = False
-            continue
-        needed = min(ORDER_MIN_BATCHES, previous_count)
-        if position + 1 >= needed and len(set(current)) > 1:
-            return {
-                "kind": "epoch_order_repeated",
-                "step": first,
-                "epoch": epoch,
-                "previous_epoch": previous_epoch,
-                "batches_compared": position + 1,
-                "shuffle": shuffle,
-                "sampler_epoch": sampler_epoch,
-                "previous_sampler_epoch": previous_sampler,
-                "through_step": int(record["step"]),
-            }
-    return None
+    return EpochOrder().feed(_by_step(records)).result()
 
+
+class EpochOrder:
+    """`detect_epoch_order_repeated`'s state, fed records in step order: the pass being read and
+    the one before it (at most `ORDER_COMPARE` batch hashes each); the incident once found, after
+    which nothing more is read."""
+
+    def __init__(self) -> None:
+        self.epoch: int | None = None
+        self.current: list[str | None] = []
+        self.count = self.first = 0
+        self.shuffle: bool | None = None
+        self.sampler_epoch: int | None = None
+        self.previous: list[str | None] | None = None
+        self.previous_count = 0
+        self.previous_epoch: int | None = None
+        self.previous_sampler: int | None = None
+        self.equal = True
+        self.found: dict[str, Any] | None = None
+
+    def result(self) -> dict[str, Any] | None:
+        return dict(self.found) if self.found is not None else None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "EpochOrder":
+        if self.found is not None:
+            return self
+        epoch, current, count, first, shuffle, sampler_epoch = (
+            self.epoch, self.current, self.count, self.first, self.shuffle, self.sampler_epoch)
+        previous, previous_count, previous_epoch, previous_sampler, equal = (
+            self.previous, self.previous_count, self.previous_epoch, self.previous_sampler, self.equal)
+        for record in records:
+            data = _data(record)
+            if data is None or not ((_int(data.get("batches")) or 0) > 0):
+                continue
+            number = _int(data.get("epoch"))
+            if number is None:
+                continue
+            digest = _hash(data)
+            if number != epoch:
+                if epoch is not None and number == epoch + 1:
+                    previous, previous_count, previous_epoch, previous_sampler = current, count, epoch, sampler_epoch
+                else:
+                    previous = None
+                epoch, current, count, first, equal = number, [], 0, int(record["step"]), True
+                shuffle, sampler_epoch = _bool(data.get("shuffle")), _int(data.get("sampler_epoch"))
+            position = count
+            count += 1
+            if position < ORDER_COMPARE:
+                current.append(digest)
+            if previous is None or not equal or shuffle is False or position >= ORDER_COMPARE:
+                continue
+            # A position of another kind ends the comparison, as one without a hash does (C16).
+            if digest is None or position >= len(previous) or previous[position] != digest:
+                equal = False
+                continue
+            needed = min(ORDER_MIN_BATCHES, previous_count)
+            if position + 1 >= needed and len(set(current)) > 1:
+                self.found = {
+                    "kind": "epoch_order_repeated",
+                    "step": first,
+                    "epoch": epoch,
+                    "previous_epoch": previous_epoch,
+                    "batches_compared": position + 1,
+                    "shuffle": shuffle,
+                    "sampler_epoch": sampler_epoch,
+                    "previous_sampler_epoch": previous_sampler,
+                    "through_step": int(record["step"]),
+                }
+                break
+        self.epoch, self.current, self.count, self.first, self.shuffle, self.sampler_epoch = (
+            epoch, current, count, first, shuffle, sampler_epoch)
+        self.previous, self.previous_count, self.previous_epoch, self.previous_sampler, self.equal = (
+            previous, previous_count, previous_epoch, previous_sampler, equal)
+        return self
 
 def _hashed_steps(records: list[dict[str, Any]]) -> dict[int, list[tuple[int, int, str]]]:
     """Each rank's steps that drew a hashed batch: `(step, data share, hash)`, in step order."""
@@ -451,99 +497,135 @@ def detect_resume_state(
     for record in records:
         attempts = by_rank.setdefault(record.get("rank", 0), {})
         attempts.setdefault(record.get("attempt", 0), {})[int(record["step"])] = record
-    data_changes: list[dict[str, Any]] = []
-    state_changes: list[dict[str, Any]] = []
-    data_skipped: list[dict[str, Any]] = []
-    state_skipped: list[dict[str, Any]] = []
+    states = []
     for rank, attempts in sorted(by_rank.items(), key=lambda kv: str(kv[0])):
-        order = list(attempts)  # in the order they first appear (contract 1)
-        run_start = min(attempts[order[0]])
-        # Whether the rows read so far (every row of the earlier attempts) had the field.
-        seen_data = seen_checkpoint = False
-        first_scale: float | None = None
-        for step in sorted(attempts[order[0]]):
-            first_scale = _number(attempts[order[0]][step].get("grad_scale"))
-            if first_scale is not None:
-                break
-        hashes: dict[int, tuple[str | None, int]] = {}  # step -> (batch hash, attempt)
-        scales: dict[int, float] = {}
-        lrs: dict[int, tuple[float, ...]] = {}  # step -> learning rate, rolled back as the rest (DET-09)
-        saves: list[tuple[int, Mapping[str, Any]]] = []  # (after_step, manifest), in the order written
-        for attempt in order:
-            steps = attempts[attempt]
-            resumed_at = min(steps)
-            if attempt != order[0] and resumed_at > run_start:
-                first = steps[resumed_at]
-                data = _data(first)
-                has_data = seen_data or data is not None
-                has_checkpoint = seen_checkpoint or isinstance(first.get("checkpoint"), Mapping)
-                result = _compare_data(hashes, _hash(data) if data is not None else None, resumed_at)
-                if isinstance(result, str):
-                    if has_data:
-                        data_skipped.append({"check": "resume_data", "step": resumed_at, "rank": rank, "reason": result})
-                elif result is not None:
-                    data_changes.append({"step": resumed_at, "rank": rank, "attempt": attempt, **result})
-                earlier = [s for s in scales if s <= resumed_at]
-                previous_scale = scales[max(earlier)] if earlier else None
-                saved = max((s for s in saves if s[0] < resumed_at), key=lambda s: s[0], default=None)
-                if saved is not None:
-                    # The last one written among those after the same step.
-                    saved = [s for s in saves if s[0] == saved[0]][-1]
-                findings, source, checked = _state_findings(
-                    first, resumed_at, run_start, saved, len(set(lrs.values())) > 1, first_scale, previous_scale
-                )
-                loaded = load_tensors(first["checkpoint"].get("load")) if (
-                    tensors is not None and source == "load") else None
-                if loaded is not None and (found := tensor_entry(resumed_at, rank, attempt, loaded)) is not None:
-                    tensors.append(found)
-                if findings:
-                    change: dict[str, Any] = {"step": resumed_at, "rank": rank, "attempt": attempt, "source": source,
-                                              "findings": findings}
-                    if source == "save":
-                        change["saved_after_step"] = saved[0]  # type: ignore[index]
-                    state_changes.append(change)
-                elif not checked and has_checkpoint:
-                    state_skipped.append({
-                        "check": "resume_state", "step": resumed_at, "rank": rank,
-                        "reason": "no checkpoint manifest, optimizer snapshot or loss scale recorded for this resume",
-                    })
-            # This attempt rolls back whatever earlier attempts recorded from its first step on.
-            hashes = {k: v for k, v in hashes.items() if k < resumed_at}
-            scales = {k: v for k, v in scales.items() if k < resumed_at}
-            lrs = {k: v for k, v in lrs.items() if k < resumed_at}
-            saves = [s for s in saves if s[0] < resumed_at]
+        state = ResumeState(rank)
+        for attempt, steps in attempts.items():
             for step in sorted(steps):
-                record = steps[step]
-                data = _data(record)
-                seen_data = seen_data or data is not None
-                seen_checkpoint = seen_checkpoint or isinstance(record.get("checkpoint"), Mapping)
-                if data is not None and (_int(data.get("batches")) or 0) > 0:
-                    hashes[step] = (_hash(data), attempt)
-                scale = _number(record.get("grad_scale"))
-                if scale is not None:
-                    scales[step] = scale
-                lr = record.get("lr")
-                if isinstance(lr, list) and lr and all(_number(v) is not None for v in lr):
-                    lrs[step] = tuple(float(v) for v in lr)
-                checkpoint = record.get("checkpoint")
-                save = checkpoint.get("save") if isinstance(checkpoint, Mapping) else None
-                if isinstance(save, Mapping):
-                    after = _int(save.get("after_step"))
-                    saves.append((step if after is None else after, save))
+                state.row(attempt, step, steps[step])
+        states.append(state)
+    if tensors is not None:
+        tensors.extend(found for state in states for found in state.tensors)
+    return resume_state_result(states, not_checked)
+
+
+_NO_ATTEMPT = object()
+
+
+class ResumeState:
+    """`detect_resume_state`'s state for one rank, fed its rows attempt by attempt in the order the
+    attempts first appear, each attempt's steps in order and each once (`row`). Kept per step, for
+    the run's history as it stands (every earlier attempt with each rollback applied, and the attempt
+    being read): the batch hash, the loss scale and the learning rates; and the checkpoint saves."""
+
+    def __init__(self, rank: Any) -> None:
+        self.rank = rank
+        self.attempt: Any = _NO_ATTEMPT
+        self.run_start = 0
+        self.first_attempt = True
+        # Whether the rows read so far (every row of the earlier attempts) had the field.
+        self.seen_data = self.seen_checkpoint = False
+        self.first_scale: float | None = None
+        self.hashes: dict[int, tuple[str | None, Any]] = {}  # step -> (batch hash, attempt)
+        self.scales: dict[int, float] = {}
+        self.lrs: dict[int, tuple[float, ...]] = {}  # step -> learning rate, rolled back as the rest (DET-09)
+        self.saves: list[tuple[int, Mapping[str, Any]]] = []  # (after_step, manifest), in the order written
+        self.data_changes: list[dict[str, Any]] = []
+        self.state_changes: list[dict[str, Any]] = []
+        self.data_skipped: list[dict[str, Any]] = []
+        self.state_skipped: list[dict[str, Any]] = []
+        self.tensors: list[dict[str, Any]] = []
+
+    def row(self, attempt: Any, step: int, record: Mapping[str, Any]) -> None:
+        if self.attempt is _NO_ATTEMPT:
+            self.attempt, self.run_start = attempt, step
+        elif attempt != self.attempt:
+            # A later attempt: this row is its first step.
+            self.attempt, self.first_attempt = attempt, False
+            self._resumed(attempt, step, record)
+        if self.first_attempt and self.first_scale is None:
+            self.first_scale = _number(record.get("grad_scale"))
+        data = _data(record)
+        self.seen_data = self.seen_data or data is not None
+        self.seen_checkpoint = self.seen_checkpoint or isinstance(record.get("checkpoint"), Mapping)
+        if data is not None and (_int(data.get("batches")) or 0) > 0:
+            self.hashes[step] = (_hash(data), attempt)
+        scale = _number(record.get("grad_scale"))
+        if scale is not None:
+            self.scales[step] = scale
+        lr = record.get("lr")
+        if isinstance(lr, list) and lr and all(_number(v) is not None for v in lr):
+            self.lrs[step] = tuple(float(v) for v in lr)
+        checkpoint = record.get("checkpoint")
+        save = checkpoint.get("save") if isinstance(checkpoint, Mapping) else None
+        if isinstance(save, Mapping):
+            after = _int(save.get("after_step"))
+            self.saves.append((step if after is None else after, save))
+
+    def _resumed(self, attempt: Any, resumed_at: int, first: Mapping[str, Any]) -> None:
+        rank = self.rank
+        if resumed_at > self.run_start:
+            hashes, scales, saves = self.hashes, self.scales, self.saves
+            data = _data(first)
+            has_data = self.seen_data or data is not None
+            has_checkpoint = self.seen_checkpoint or isinstance(first.get("checkpoint"), Mapping)
+            result = _compare_data(hashes, _hash(data) if data is not None else None, resumed_at)
+            if isinstance(result, str):
+                if has_data:
+                    self.data_skipped.append({"check": "resume_data", "step": resumed_at, "rank": rank, "reason": result})
+            elif result is not None:
+                self.data_changes.append({"step": resumed_at, "rank": rank, "attempt": attempt, **result})
+            earlier = [s for s in scales if s <= resumed_at]
+            previous_scale = scales[max(earlier)] if earlier else None
+            saved = max((s for s in saves if s[0] < resumed_at), key=lambda s: s[0], default=None)
+            if saved is not None:
+                # The last one written among those after the same step.
+                saved = [s for s in saves if s[0] == saved[0]][-1]
+            findings, source, checked = _state_findings(
+                first, resumed_at, self.run_start, saved, len(set(self.lrs.values())) > 1, self.first_scale,
+                previous_scale,
+            )
+            loaded = load_tensors(first["checkpoint"].get("load")) if source == "load" else None
+            if loaded is not None and (found := tensor_entry(resumed_at, rank, attempt, loaded)) is not None:
+                self.tensors.append(found)
+            if findings:
+                change: dict[str, Any] = {"step": resumed_at, "rank": rank, "attempt": attempt, "source": source,
+                                          "findings": findings}
+                if source == "save":
+                    change["saved_after_step"] = saved[0]  # type: ignore[index]
+                self.state_changes.append(change)
+            elif not checked and has_checkpoint:
+                self.state_skipped.append({
+                    "check": "resume_state", "step": resumed_at, "rank": rank,
+                    "reason": "no checkpoint manifest, optimizer snapshot or loss scale recorded for this resume",
+                })
+        # This attempt rolls back whatever earlier attempts recorded from its first step on.
+        self.hashes = {k: v for k, v in self.hashes.items() if k < resumed_at}
+        self.scales = {k: v for k, v in self.scales.items() if k < resumed_at}
+        self.lrs = {k: v for k, v in self.lrs.items() if k < resumed_at}
+        self.saves = [s for s in self.saves if s[0] < resumed_at]
+
+
+def resume_state_result(
+    states: Iterable[ResumeState], not_checked: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """`detect_resume_state`'s two incidents from each rank's state, its `not_checked` entries
+    added to `not_checked`: every rank's data entries, then every rank's state entries."""
+    states = list(states)
     if not_checked is not None:
-        not_checked.extend(data_skipped)
-        not_checked.extend(state_skipped)
+        not_checked.extend(copy.deepcopy(item) for state in states for item in state.data_skipped)
+        not_checked.extend(copy.deepcopy(item) for state in states for item in state.state_skipped)
 
     def incident(kind: str, changes: list[dict[str, Any]], note: str) -> dict[str, Any] | None:
         if not changes:
             return None
-        changes.sort(key=lambda c: c["step"])
+        changes = sorted(changes, key=lambda c: c["step"])
         return {"kind": kind, "step": changes[0]["step"], "resumes": len(changes),
-                "changes": changes[:CHANGES_LISTED], "note": note}
+                "changes": copy.deepcopy(changes[:CHANGES_LISTED]), "note": note}
 
     return (
-        incident("resume_data_mismatch", data_changes,
+        incident("resume_data_mismatch", [c for state in states for c in state.data_changes],
                  "an observation: a resume that starts its epoch over on purpose repeats data too"),
-        incident("resume_incomplete", state_changes,
+        incident("resume_incomplete", [c for state in states for c in state.state_changes],
                  "an observation: a component left out or reset on purpose looks the same"),
     )
