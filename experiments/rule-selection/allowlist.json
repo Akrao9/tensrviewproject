@@ -110,18 +110,18 @@
     {
       "id": "synthetic-everything",
       "kind": "python",
-      "module": "sdk/tests/test_server_detectors.py",
+      "module": "sdk/tests/_records.py",
       "call": "everything",
       "role": "seeded",
-      "note": "the parity suite's record set that reaches every kind; written by hand"
+      "note": "the parity suite's record set that reaches every kind; written by hand (moved, unchanged, from sdk/tests/test_server_detectors.py on Nov 30, 2026)"
     },
     {
       "id": "synthetic-moe-edges",
       "kind": "python",
-      "module": "sdk/tests/test_server_detectors.py",
+      "module": "sdk/tests/_records.py",
       "call": "moe_edges",
       "role": "seeded",
-      "note": "the parity suite's MoE edge cases; written by hand"
+      "note": "the parity suite's MoE edge cases; written by hand (moved, unchanged, from sdk/tests/test_server_detectors.py on Nov 30, 2026)"
     },
     {
       "id": "gate1-practice-seeded",

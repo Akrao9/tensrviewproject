@@ -72,7 +72,7 @@ GRANITE_COLLAPSE = 450
 
 # Which seeded record sets carry each rule's own fault, with the step it was seeded at. Read from
 # the allowlist's notes, the TrainCheck catalog (`experiments/traincheck-bugs/catalog.py`) and the
-# hand-written record sets' source (`sdk/tests/test_server_detectors.py`), never from a run's output.
+# hand-written record sets' source (`sdk/tests/_records.py`, moved there from `sdk/tests/test_server_detectors.py` on Nov 30, 2026), never from a run's output.
 FAULTS = {
     "grad_spike": {
         "synthetic-everything": (150, "hand-written: the total jumps at step 150 after building from 147"),
