@@ -463,7 +463,7 @@ def test_a_change_of_drift_tolerance_makes_the_object_again_though_its_covers_st
 
 def test_a_413_sends_the_object_again_without_the_comparison_saying_so(server, monkeypatch):
     """Round 3, item 4: the intake answering 413 to the object (forced here) makes the judge send it again without
-    the comparison, \`not_made\` saying why; the status holds that, and the status reader names it."""
+    the comparison, `not_made` saying why; the status holds that, and the status reader names it."""
     _written(server, 60)
     said: list[str] = []
     judge = server.judge(said)
@@ -486,10 +486,10 @@ def test_a_413_sends_the_object_again_without_the_comparison_saying_so(server, m
 
 
 def test_a_part_that_comes_between_a_rebuilds_two_readings_is_read_at_the_next_look(server):
-    """Round 3, item 4: \`rebuild\` lists the parts once, before \`feed_all\`'s first reading. A part that appears
+    """Round 3, item 4: `rebuild` lists the parts once, before `feed_all`'s first reading. A part that appears
     between the two readings (put back here while the first reads) is in neither: the rebuild judges what was
     listed, and the next look feeds the part forward. Re-listing at each reading would put it in the second only,
-    and \`feed_all\` refuses a second reading that differs from the first."""
+    and `feed_all` refuses a second reading that differs from the first."""
     _written(server, 60, of=120)
     more = _plain(120)
     for rank in (0, 1):
