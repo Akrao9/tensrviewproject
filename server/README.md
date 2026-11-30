@@ -49,7 +49,8 @@ the judge that `python -m tensorquill serve` runs beside this server: it reads t
 judges each rank, and hands the server each rank's report and the run's cross-rank object over the
 judge's intake ("The judge's intake"). A server started without the judge's token stores, watches
 liveness and serves as before, and its run state reads every rank `unknown`, the reason saying that
-no judge has reported for it and naming `python -m tensorquill serve`. `--no-detect` is accepted and
+no judge has reported for it and naming `python -m tensorquill serve`; with the judge's intake on (a judge
+attached), the reason says instead that the judge has not yet reported a current one for it. `--no-detect` is accepted and
 changes nothing; `detect` and `--thresholds` are gone (a usage error, exit 2). A store whose reports
 the server's own detectors wrote before is read and served as it is.
 
