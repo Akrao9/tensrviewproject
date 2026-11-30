@@ -86,7 +86,7 @@
    "rules": [
     "I1"
    ],
-   "why": "A server judging with its own detectors has no intake either.",
+   "why": "A server started without --no-detect and without a token has no intake either.",
    "server": {
     "token": null,
     "no_detect": false
@@ -109,18 +109,6 @@
    ]
   },
   {
-   "name": "start_refused_without_no_detect",
-   "rules": [
-    "I1"
-   ],
-   "why": "With a token, a server that would run its own detectors stops at the start, naming the flag.",
-   "server": {
-    "token": "ok",
-    "no_detect": false
-   },
-   "refused": "needs --no-detect"
-  },
-  {
    "name": "start_refused_without_http_listen",
    "rules": [
     "I1"
@@ -138,13 +126,13 @@
    "rules": [
     "I1"
    ],
-   "why": "Both missing are both named.",
+   "why": "With a token and neither flag, only the listener is named: the server has no detectors of its own, so --no-detect is not needed (until Nov 30, 2026 the intake needed both).",
    "server": {
     "token": "ok",
     "no_detect": false,
     "http": false
    },
-   "refused": "needs --no-detect and --http-listen"
+   "refused": "needs --http-listen"
   },
   {
    "name": "start_refused_short_token",
