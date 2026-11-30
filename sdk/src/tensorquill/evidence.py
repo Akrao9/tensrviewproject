@@ -5092,7 +5092,7 @@ def read_server_report(
         return result("unreadable", f"incidents.json cannot be read ({error})")
     except UnicodeDecodeError:
         # Not UTF-8 (a file cut or overwritten by something else): unreadable this time, as a cut file is,
-        # where it raised out of every reader (a reviewer of lane 2P, Nov 30, 2026).
+        # where it raised out of every reader until Nov 30, 2026.
         return result("unreadable", "incidents.json is not UTF-8 text")
     try:
         report = _json_loads(text)
@@ -9793,7 +9793,7 @@ def _build_evidence(
     rank_checks: dict[str, dict[str, Any]]
     # The rules are judged by a `RankJudge`: `watch` keeps one between looks (`_Incremental`)
     # and feeds it each look's new records; `RankJudge.evidence` hands its own; a single read
-    # feeds a new one every record (lane 1 of the one-engine work).
+    # feeds a new one every record (since Nov 30, 2026).
     if judge is None:
         options = {"overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
                    "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
@@ -11487,7 +11487,7 @@ def _main() -> None:
 
         _runs.main(sys.argv[1], sys.argv[2:])
         return
-    # `serve`: the server as a child and the Python detectors judging its store (one-engine work, lane 2P).
+    # `serve`: the server as a child and the Python detectors judging its store (since Nov 30, 2026).
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
         from .judge import serve_main
 

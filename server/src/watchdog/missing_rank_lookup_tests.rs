@@ -243,7 +243,7 @@ fn held_for_status(dog: &Watchdog, now: Instant) -> usize {
 /// than 1,000 ranks (2,584 or 2,582 missing ranks counted, 1,448 to 2,830 unknown ones), and none of
 /// the other 27, every case of world 512 or less among them, cuts any.
 ///
-/// Sixteen run states were taken again on Nov 30, 2026 (lane 4R, the server's detectors taken out): the
+/// Sixteen run states were taken again on Nov 30, 2026 (the server's detectors taken out): the
 /// `ranks_unknown` reason's detail ends with `watchdog::NO_JUDGE` now, where it ended with nothing for a server
 /// with detectors. Checked when they were retaken: each grew by that text's 147 bytes and no more, the
 /// seventeenth (a world of 1 with no rank seen) has no such reason and is unchanged, and no status changed.

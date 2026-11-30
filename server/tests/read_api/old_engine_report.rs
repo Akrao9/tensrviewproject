@@ -1,5 +1,5 @@
 //! A rank's `incidents.json` as the server's own detectors wrote it before they were taken out (Nov 30, 2026):
-//! written by the base binary of lane 4R (`334f3c9`, protocol 5) for a run of 10 steps of `grad_norm` 1.0 on one
+//! written by the binary of commit `334f3c9` (protocol 5) for a run of 10 steps of `grad_norm` 1.0 on one
 //! rank, read from its store, and kept here as compact JSON text. Its `run_id` is `ref-run` and its `rank` 0;
 //! [`for_rank`] gives it another run's ID and rank, as that binary would have written it there. It has no `engine`
 //! key (the Python judge's reports carry `"engine": "python"`) and has `rebuilds` and `thresholds`.

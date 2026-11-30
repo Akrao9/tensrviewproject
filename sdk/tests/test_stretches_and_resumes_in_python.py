@@ -1,6 +1,6 @@
 """Python's verdict after each stretch of the server tests' runs, after a rollback and across resumes and restarts.
 
-Lane 4H added this file on Nov 30, 2026. The server comparison tests (removed with the Rust detectors) streamed these
+This file was added on Nov 30, 2026. The server comparison tests (removed with the Rust detectors) streamed these
 record sets to the server a stretch at a time and held its report after each stretch to `build_evidence` on the
 records sent so far; what Python gives on each prefix was asserted only through that comparison. Here those verdicts are written out, as
 `build_evidence` gave them on Nov 30, 2026 at commit 9cf4507 (where the server tests passed), at the same cut

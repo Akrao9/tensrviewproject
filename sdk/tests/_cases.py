@@ -1,6 +1,6 @@
 """`CASES`: the record sets the detector tests and the golden files are made from.
 
-Moved here by lane 4H on Nov 30, 2026, unchanged (the same names in the same order, the same records), from
+Moved here on Nov 30, 2026, unchanged (the same names in the same order, the same records), from
 the engine comparison tests that went with the Rust detectors, so that the golden files keep their record sets.
 
 Nothing here builds a Gate 1 record (`GATE_FIXTURES` is in `_gate_fixtures.py`). The data cases

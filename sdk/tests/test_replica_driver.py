@@ -965,7 +965,7 @@ def _server_binary() -> Path | None:
 
 
 def _serve(store: Path) -> subprocess.Popen:
-    """The server for server mode, started through `python -m tensorquill serve` (the one-engine work, lane 2P): the
+    """The server for server mode, started through `python -m tensorquill serve` (since Nov 30, 2026): the
     binary as its child with --no-detect (`serve` passes on the flag given, and a server with detectors of its own
     takes the judge's reports only with it), and the Python judge, which hands the server the run's `replica` object
     that `watchdog.json` carries. Its first line on standard output is the server's own Flight address."""
