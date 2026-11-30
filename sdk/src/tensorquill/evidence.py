@@ -4999,6 +4999,35 @@ def thresholds_line(evidence: Mapping[str, Any]) -> str | None:
     return f"Thresholds that are not the defaults: {who} {', '.join(off)}."
 
 
+# What a rank's `missing` report reads, by what the run's status says of the ranks with no current report. A server
+# with the judge's intake on (under `python -m tensorquill serve`) says the judge "has not yet reported" on them
+# (`JUDGE_PENDING` in server/src/watchdog.rs): the judge is running, and the reader must not send the user to
+# start it. Every other server (one started on its own, or an older one with `--no-detect`) gets the sentence
+# that names the command.
+MISSING_NO_JUDGE = ("the server holds no incidents.json for this rank: no judge has reported on it (python -m"
+                    " tensorquill serve runs the judge beside the server)")
+MISSING_JUDGE_PENDING = ("the server holds no incidents.json for this rank yet: the judge beside it is running and has"
+                         " not reported on this rank yet")
+_JUDGE_PENDING_WORDS = "which has not yet reported"
+
+
+def _missing_reason(folder: Path) -> str:
+    """The reason of a `missing` report of the rank folder `folder` (`MISSING_JUDGE_PENDING` or `MISSING_NO_JUDGE`),
+    from the run's status beside it: read only here, when a rank has parts and no report."""
+    status = read_watchdog(folder.parent / "watchdog.json")
+    state = status.get("run_state") if status else None
+    reasons = state.get("reasons") if isinstance(state, Mapping) else None
+    number = rank_number(folder.name)
+    for reason in reasons if isinstance(reasons, list) else ():
+        if not isinstance(reason, Mapping) or reason.get("code") != "ranks_unknown":
+            continue
+        ranks = reason.get("ranks")
+        named = not isinstance(ranks, list) or number in ranks or len(ranks) >= LISTED_RANKS
+        if named and _JUDGE_PENDING_WORDS in str(reason.get("detail") or ""):
+            return MISSING_JUDGE_PENDING
+    return MISSING_NO_JUDGE
+
+
 def read_server_report(
     folder: str | Path,
     *,
@@ -5058,8 +5087,7 @@ def read_server_report(
     except FileNotFoundError:
         if stored is None and not unknown:
             return result("nothing_stored", "nothing is stored for this rank yet")
-        return result("missing", "the server holds no incidents.json for this rank: no judge has reported on it"
-                      " (python -m tensorquill serve runs the judge beside the server)")
+        return result("missing", _missing_reason(folder))
     except OSError as error:
         return result("unreadable", f"incidents.json cannot be read ({error})")
     except UnicodeDecodeError:
