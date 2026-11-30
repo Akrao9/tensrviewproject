@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 from tensorquill.evidence import load_records, scalar_series
-from tensorquill.server_detect import find_binary
+from tensorquill.judge import find_binary
 
 try:  # each test is collected and skipped without pyarrow (a module skipped whole collects nothing)
     import pyarrow as pa

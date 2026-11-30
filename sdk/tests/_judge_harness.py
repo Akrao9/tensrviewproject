@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from tensorquill import evidence as ev
-from tensorquill.server_detect import find_binary
+from tensorquill.judge import find_binary
 
 SDK = Path(__file__).resolve().parents[1]
 BINARY = find_binary()

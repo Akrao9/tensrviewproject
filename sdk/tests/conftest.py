@@ -20,8 +20,8 @@ def built_server_binary(target: Path = _TARGET) -> Path | None:
 
 
 def name_built_server(environ=os.environ, target: Path = _TARGET) -> Path | None:
-    """Make the SDK's own lookup (`server_detect.find_binary`: the variable, then beside the interpreter,
-    then PATH) find the binary the tests find under `server/target`. A variable that is set, even to a
+    """Make the SDK's own lookup (`judge.find_binary`, which `python -m tensorquill serve` uses: the variable,
+    then beside the interpreter, then PATH) find the binary the tests find under `server/target`. A variable that is set, even to a
     wrong path, is left exactly as it is, and when nothing is built nothing is set. Returns what it set."""
     if environ.get(SERVER_BIN_ENV):
         return None
@@ -31,7 +31,7 @@ def name_built_server(environ=os.environ, target: Path = _TARGET) -> Path | None
     return chosen
 
 
-# Before any test module is imported, so the tests' skip decision and the Rust detectors agree for the run.
+# Before any test module is imported, so the tests' skip decision and the binary `serve` starts agree for the run.
 name_built_server()
 
 STATE_HOME_ENV = "XDG_STATE_HOME"

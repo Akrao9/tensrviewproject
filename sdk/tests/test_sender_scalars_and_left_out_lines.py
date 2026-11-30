@@ -23,7 +23,7 @@ import pytest
 
 from tensorquill import flight
 from tensorquill.identity import is_scalar_record
-from tensorquill.server_detect import find_binary
+from tensorquill.judge import find_binary
 
 try:  # each test is collected and skipped without pyarrow
     import pyarrow  # noqa: F401

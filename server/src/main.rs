@@ -47,7 +47,7 @@ use tokio::net::TcpListener;
 /// `probe_maps` and `probe_histograms` (no detector reads the last two), and a row carries
 /// row version 2 with the record's own version in `record_version`. An SDK built for 5 sends
 /// row version 2, which a binary of 4 refuses.
-const PROTOCOL: u32 = 5;
+const PROTOCOL: u32 = 6;
 
 /// Self-hosted TensorQuill ingest: Arrow Flight DoPut in, partitioned Parquet out.
 #[derive(Parser)]

@@ -25,7 +25,7 @@ import time
 
 import pytest
 
-from tensorquill.server_detect import find_binary
+from tensorquill.judge import find_binary
 
 try:
     import pyarrow  # noqa: F401  (the sender needs it)
