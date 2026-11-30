@@ -47,6 +47,61 @@ def watchdog(**expect):
     return {"do": "watchdog", "expect": expect}
 
 
+
+# The base binary's answers (main at 9cf4507, no token, `--no-detect`), recorded by lane 2S on Nov 30, 2026: each request
+# sent alone on its connection with no `Connection` header, its status, `Allow` and error code. With no token a server
+# gives the same, but a PUT on one of the intake's two paths, which is `404` (I1); with the token, every request not on
+# those two paths is answered the same. None of those answers closes its connection.
+BASE_ANSWERS = [
+    {"method": "PUT", "path": "/v1/judge", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "POST", "path": "/v1/judge", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "DELETE", "path": "/v1/judge/runs/judge-run/ranks/0/report", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "POST", "path": "/v1/judge/runs/judge-run/cross-rank", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "PATCH", "path": "/v1/judge/runs/judge-run/cross-rank", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "GET", "path": "/v1/judge", "base": {"status": 404, "allow": None, "code": "not_found"}},
+    {"method": "GET", "path": "/v1/judge/runs/judge-run/ranks/0/report", "base": {"status": 404, "allow": None, "code": "not_found"}},
+    {"method": "HEAD", "path": "/v1/judge/runs/judge-run/ranks/0/report", "base": {"status": 404, "allow": None, "code": None}},
+    {"method": "GET", "path": "/v1/judge/runs/judge-run/cross-rank", "base": {"status": 404, "allow": None, "code": "not_found"}},
+    {"method": "PUT", "path": "/v1/judge/../status", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "PUT", "path": "/v1/judge/runs/judge-run/ranks/0/report/extra", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "PUT", "path": "/v1/judge/runs/judge-run", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "OPTIONS", "path": "/v1/judge", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "PUT", "path": "/v1/status", "host": "evil.example", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "PUT", "path": "/v1/judge", "host": "evil.example", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "GET", "path": "/v1/judge", "host": "evil.example", "base": {"status": 403, "allow": None, "code": "host_not_allowed"}},
+    {"method": "GET", "path": "/v1/judge/runs/judge-run/ranks/0/report", "origin": "http://evil.example", "base": {"status": 403, "allow": None, "code": "origin_not_allowed"}},
+    {"method": "GET", "path": "/v1/judge/runs/judge-run/ranks/0/report", "host": "evil.example", "base": {"status": 403, "allow": None, "code": "host_not_allowed"}},
+    {"method": "PUT", "path": "/v1/judge/runs/judge-run/ranks/0/report", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "PUT", "path": "/v1/judge/runs/judge-run/cross-rank", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+    {"method": "PUT", "path": "/v1/judge/runs/judge-run/ranks/0/report", "host": "evil.example", "base": {"status": 405, "allow": "GET, HEAD", "code": "method_not_allowed"}},
+]
+
+
+def intake_path(path):
+    """Whether `path` is one of the intake's two paths."""
+    parts = path.split("/")
+    report = len(parts) == 8 and parts[1:4] == ["v1", "judge", "runs"] and parts[5] == "ranks" and parts[7] == "report"
+    cross = len(parts) == 6 and parts[1:4] == ["v1", "judge", "runs"] and parts[5] == "cross-rank"
+    return report or cross
+
+
+def parity_steps(intake_on):
+    """One `raw` step a request of BASE_ANSWERS: what a server must answer, by the rule above."""
+    steps = []
+    for row in BASE_ANSWERS:
+        on_intake = intake_path(row["path"])
+        if intake_on and on_intake:
+            continue
+        expect = dict(row["base"], connection=None)
+        if on_intake and row["method"] == "PUT":
+            expect = {"status": 404, "allow": None, "code": "not_found", "connection": "close"}
+        step = {"do": "raw", "method": row["method"], "path": row["path"], "expect": expect}
+        for key in ("host", "origin"):
+            if key in row:
+                step[key] = row[key]
+        steps.append(step)
+    return steps
+
 REPLICA = {"v": 1, "tolerance": 1e-6, "steps": [], "replica_drift": []}
 DUPLICATES = {"step": 3, "ranks": [0, 1], "duplicated_steps": 1, "ranks_compared": [0, 1]}
 JUDGE_WORDS = "its reports come from the judge"
@@ -87,18 +142,19 @@ CASES = [
      "steps": [{"do": "v1_status", "expect": {"judge_intake": True}}]},
     # --- I2: who may call ------------------------------------------------------------------------------------------
     {"name": "who_may_call", "rules": ["I2"],
-     "why": "The read API's Host and Origin rules first, then the bearer token (scheme in any case); a wrong, missing"
-            " or other-scheme token is 401 before the path or the method is looked at; then PUT only.",
+     "why": "On the intake's two paths, the read API's Host and Origin rules first, then the bearer token (scheme in"
+            " any case); a wrong, missing or other-scheme token is 401 before the method is looked at; then PUT only."
+            " Any other path under /v1/judge is the read API's as before (405 for a PUT).",
      "server": {"token": "ok", "no_detect": True},
      "steps": [put(auth="none", expect=401, code="unauthorized"),
                put(auth="wrong", expect=401, code="unauthorized"),
                put(auth="basic", expect=401, code="unauthorized"),
                put(auth="token", host="example.com", expect=403, code="host_not_allowed"),
                put(auth="token", origin="http://example.com", expect=403, code="origin_not_allowed"),
-               {"do": "request", "method": "PUT", "path": "/v1/judge/nothing", "auth": "none",
+               {"do": "request", "method": "PUT", "path": "/v1/judge/runs/{run}/ranks/0/report", "auth": "none",
                 "expect": {"status": 401, "code": "unauthorized"}},
                {"do": "request", "method": "PUT", "path": "/v1/judge/nothing", "auth": "token",
-                "expect": {"status": 404, "code": "not_found"}},
+                "expect": {"status": 405, "code": "method_not_allowed"}},
                {"do": "request", "method": "GET", "path": "/v1/judge/runs/{run}/ranks/0/report", "auth": "token",
                 "expect": {"status": 405, "code": "method_not_allowed"}},
                put(auth="lower_bearer", expect=204)]},
@@ -285,6 +341,51 @@ CASES = [
                put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])),
                watchdog(summary="finished", state="unhealthy", unknown_ranks=[1]),
                put(rank=1), watchdog(summary="finished", state="unhealthy", unknown_ranks=[])]},
+    # --- Round 2: everything but the two paths is the base's; bodies that never finish -------------------------
+    {"name": "without_a_token_everything_else_is_the_base", "rules": ["I1"],
+     "why": "With no token a server answers every request as the base binary did, but a PUT on the intake's two"
+            " paths (404); only that PUT's answer closes its connection, so a request pipelined behind any other"
+            " is answered.",
+     "server": {"token": None, "no_detect": True},
+     "steps": parity_steps(False) + [
+         {"do": "pipelined", "first": {"method": "GET", "path": "/v1/judge/runs/{run}/ranks/0/report"},
+          "expect": [404, 200]},
+         {"do": "pipelined", "first": {"method": "GET", "path": "/v1/judge"}, "expect": [404, 200]}]},
+    {"name": "with_the_token_other_judge_paths_are_the_base", "rules": ["I1", "I2"],
+     "why": "With the token, a request on any path but the intake's two is answered as the base binary did (the"
+            " method before the host); a GET on an intake path is 405 and keeps its connection.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": parity_steps(True) + [
+         {"do": "pipelined", "first": {"method": "GET", "path": "/v1/judge/runs/{run}/ranks/0/report", "auth": "token"},
+          "expect": [405, 200]}]},
+    {"name": "a_run_id_no_run_can_have_is_404", "rules": ["I3", "I6"],
+     "why": "A run ID longer than a folder's name (the read API's possible_run_id) has nothing stored: 404 before the"
+            " store is asked, never 503.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": [put(path_run="a" * 300, report=report(run_id="a" * 300), expect=404, code="not_found"),
+               cross({"duplicate_batches": None, "ranks_compared": [], "replica": None}, path_run="a" * 300,
+                     expect=404, code="not_found")]},
+    {"name": "a_body_that_never_finishes_frees_the_intake", "rules": ["I3", "I7"],
+     "why": "A body its connection ends inside (closed, half-closed, closed after a wait, a chunked body cut) is 400"
+            " at once and gives the intake back; one that stalls is 408 after 5 s with nothing coming; after each,"
+            " the next PUT is taken at once.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": [{"do": "cut_body", "how": "close"}, put(within=1.0),
+               {"do": "cut_body", "how": "half_close", "expect": {"status": 400, "within": 1.0}}, put(within=1.0),
+               {"do": "cut_body", "how": "wait_close"}, put(within=1.0),
+               {"do": "cut_body", "how": "chunked_close"}, put(within=1.0),
+               {"do": "cut_body", "how": "silent", "expect": {"status": 408, "within": 7.0}}, put(within=1.0),
+               {"do": "cut_body", "how": "chunked_silent", "expect": {"status": 408, "within": 7.0}},
+               put(within=1.0)]},
+    {"name": "a_stalled_body_leaves_reads_and_ingest_alone", "rules": ["I7"],
+     "why": "While a body stalls, a read is answered at once and records go on being stored; a stop is not held"
+            " up by it (nor by a second call waiting for the intake), and says once that it refuses the judge.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": [{"do": "stall", "count": 1}, {"do": "v1_status", "expect": {"judge_intake": True}, "within": 1.0},
+               {"do": "append", "rank": 0, "steps": 5},
+               {"do": "stall", "count": 2},
+               {"do": "stop_while_stalled", "within": 2.0, "line": "refuses calls from now: the server is stopping"},
+               {"do": "start", "token": "ok"}, put(report=report(last_step=14))]},
 ]
 
 
@@ -316,7 +417,18 @@ def main() -> None:
             " with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and"
             " `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a"
             " folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it;"
-            " `edit_stored_report` sets keys of the stored incidents.json while the server is stopped."
+            " `edit_stored_report` sets keys of the stored incidents.json while the server is stopped. A `put_report` with"
+            " `within` expects its answer within that many seconds. `raw` sends `method` to `path` with no Authorization"
+            " and no Connection header, reads the answer by its Content-Length, and expects its `status`, `Allow`"
+            " header (`allow`, null for none), error `code` (null for none) and `Connection` header (null for none)."
+            " `pipelined` sends `first` (with the token when its `auth` is \"token\") and `GET /v1/status` in one write"
+            " and expects both statuses. `cut_body` starts a report PUT of the usual body's length and sends its first"
+            " 50 bytes (`chunked_*`: as one chunk of the whole length), then closes (`close`), half-closes and reads the"
+            " answer (`half_close`), waits a second and closes (`wait_close`), or reads the answer (`silent`);"
+            " `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs"
+            " stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored;"
+            " `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds,"
+            " having written `line` once."
         ),
         "run": RUN,
         "steps": 10,

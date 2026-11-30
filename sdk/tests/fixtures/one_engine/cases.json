@@ -1,6 +1,6 @@
 {
  "contract": "ONE_ENGINE_CONTRACT.md, section 3 (I1 to I8)",
- "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order` when given) and `incidents` (GET /v1/runs/{run}/incidents: [rank, kind] pairs, sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped.",
+ "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order` when given) and `incidents` (GET /v1/runs/{run}/incidents: [rank, kind] pairs, sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped. A `put_report` with `within` expects its answer within that many seconds. `raw` sends `method` to `path` with no Authorization and no Connection header, reads the answer by its Content-Length, and expects its `status`, `Allow` header (`allow`, null for none), error `code` (null for none) and `Connection` header (null for none). `pipelined` sends `first` (with the token when its `auth` is \"token\") and `GET /v1/status` in one write and expects both statuses. `cut_body` starts a report PUT of the usual body's length and sends its first 50 bytes (`chunked_*`: as one chunk of the whole length), then closes (`close`), half-closes and reads the answer (`half_close`), waits a second and closes (`wait_close`), or reads the answer (`silent`); `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored; `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds, having written `line` once.",
  "run": "judge-run",
  "steps": 10,
  "record": {
@@ -195,7 +195,7 @@
    "rules": [
     "I2"
    ],
-   "why": "The read API's Host and Origin rules first, then the bearer token (scheme in any case); a wrong, missing or other-scheme token is 401 before the path or the method is looked at; then PUT only.",
+   "why": "On the intake's two paths, the read API's Host and Origin rules first, then the bearer token (scheme in any case); a wrong, missing or other-scheme token is 401 before the method is looked at; then PUT only. Any other path under /v1/judge is the read API's as before (405 for a PUT).",
    "server": {
     "token": "ok",
     "no_detect": true
@@ -251,7 +251,7 @@
     {
      "do": "request",
      "method": "PUT",
-     "path": "/v1/judge/nothing",
+     "path": "/v1/judge/runs/{run}/ranks/0/report",
      "auth": "none",
      "expect": {
       "status": 401,
@@ -264,8 +264,8 @@
      "path": "/v1/judge/nothing",
      "auth": "token",
      "expect": {
-      "status": 404,
-      "code": "not_found"
+      "status": 405,
+      "code": "method_not_allowed"
      }
     },
     {
@@ -1644,6 +1644,606 @@
       "summary": "finished",
       "state": "unhealthy",
       "unknown_ranks": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "without_a_token_everything_else_is_the_base",
+   "rules": [
+    "I1"
+   ],
+   "why": "With no token a server answers every request as the base binary did, but a PUT on the intake's two paths (404); only that PUT's answer closes its connection, so a request pipelined behind any other is answered.",
+   "server": {
+    "token": null,
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "POST",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "DELETE",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "POST",
+     "path": "/v1/judge/runs/judge-run/cross-rank",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PATCH",
+     "path": "/v1/judge/runs/judge-run/cross-rank",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "GET",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 404,
+      "allow": null,
+      "code": "not_found",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "GET",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report",
+     "expect": {
+      "status": 404,
+      "allow": null,
+      "code": "not_found",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "HEAD",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report",
+     "expect": {
+      "status": 404,
+      "allow": null,
+      "code": null,
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "GET",
+     "path": "/v1/judge/runs/judge-run/cross-rank",
+     "expect": {
+      "status": 404,
+      "allow": null,
+      "code": "not_found",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/../status",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report/extra",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/runs/judge-run",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "OPTIONS",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/status",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     },
+     "host": "evil.example"
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     },
+     "host": "evil.example"
+    },
+    {
+     "do": "raw",
+     "method": "GET",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 403,
+      "allow": null,
+      "code": "host_not_allowed",
+      "connection": null
+     },
+     "host": "evil.example"
+    },
+    {
+     "do": "raw",
+     "method": "GET",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report",
+     "expect": {
+      "status": 403,
+      "allow": null,
+      "code": "origin_not_allowed",
+      "connection": null
+     },
+     "origin": "http://evil.example"
+    },
+    {
+     "do": "raw",
+     "method": "GET",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report",
+     "expect": {
+      "status": 403,
+      "allow": null,
+      "code": "host_not_allowed",
+      "connection": null
+     },
+     "host": "evil.example"
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report",
+     "expect": {
+      "status": 404,
+      "allow": null,
+      "code": "not_found",
+      "connection": "close"
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/runs/judge-run/cross-rank",
+     "expect": {
+      "status": 404,
+      "allow": null,
+      "code": "not_found",
+      "connection": "close"
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report",
+     "expect": {
+      "status": 404,
+      "allow": null,
+      "code": "not_found",
+      "connection": "close"
+     },
+     "host": "evil.example"
+    },
+    {
+     "do": "pipelined",
+     "first": {
+      "method": "GET",
+      "path": "/v1/judge/runs/{run}/ranks/0/report"
+     },
+     "expect": [
+      404,
+      200
+     ]
+    },
+    {
+     "do": "pipelined",
+     "first": {
+      "method": "GET",
+      "path": "/v1/judge"
+     },
+     "expect": [
+      404,
+      200
+     ]
+    }
+   ]
+  },
+  {
+   "name": "with_the_token_other_judge_paths_are_the_base",
+   "rules": [
+    "I1",
+    "I2"
+   ],
+   "why": "With the token, a request on any path but the intake's two is answered as the base binary did (the method before the host); a GET on an intake path is 405 and keeps its connection.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "POST",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "GET",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 404,
+      "allow": null,
+      "code": "not_found",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/../status",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/runs/judge-run/ranks/0/report/extra",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge/runs/judge-run",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "OPTIONS",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     }
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/status",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     },
+     "host": "evil.example"
+    },
+    {
+     "do": "raw",
+     "method": "PUT",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 405,
+      "allow": "GET, HEAD",
+      "code": "method_not_allowed",
+      "connection": null
+     },
+     "host": "evil.example"
+    },
+    {
+     "do": "raw",
+     "method": "GET",
+     "path": "/v1/judge",
+     "expect": {
+      "status": 403,
+      "allow": null,
+      "code": "host_not_allowed",
+      "connection": null
+     },
+     "host": "evil.example"
+    },
+    {
+     "do": "pipelined",
+     "first": {
+      "method": "GET",
+      "path": "/v1/judge/runs/{run}/ranks/0/report",
+      "auth": "token"
+     },
+     "expect": [
+      405,
+      200
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a_run_id_no_run_can_have_is_404",
+   "rules": [
+    "I3",
+    "I6"
+   ],
+   "why": "A run ID longer than a folder's name (the read API's possible_run_id) has nothing stored: 404 before the store is asked, never 503.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 404,
+      "code": "not_found"
+     },
+     "path_run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "report": {
+      "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    {
+     "do": "put_cross_rank",
+     "object": {
+      "duplicate_batches": null,
+      "ranks_compared": [],
+      "replica": null
+     },
+     "expect": {
+      "status": 404,
+      "code": "not_found"
+     },
+     "path_run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ]
+  },
+  {
+   "name": "a_body_that_never_finishes_frees_the_intake",
+   "rules": [
+    "I3",
+    "I7"
+   ],
+   "why": "A body its connection ends inside (closed, half-closed, closed after a wait, a chunked body cut) is 400 at once and gives the intake back; one that stalls is 408 after 5 s with nothing coming; after each, the next PUT is taken at once.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "cut_body",
+     "how": "close"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "within": 1.0
+    },
+    {
+     "do": "cut_body",
+     "how": "half_close",
+     "expect": {
+      "status": 400,
+      "within": 1.0
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "within": 1.0
+    },
+    {
+     "do": "cut_body",
+     "how": "wait_close"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "within": 1.0
+    },
+    {
+     "do": "cut_body",
+     "how": "chunked_close"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "within": 1.0
+    },
+    {
+     "do": "cut_body",
+     "how": "silent",
+     "expect": {
+      "status": 408,
+      "within": 7.0
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "within": 1.0
+    },
+    {
+     "do": "cut_body",
+     "how": "chunked_silent",
+     "expect": {
+      "status": 408,
+      "within": 7.0
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "within": 1.0
+    }
+   ]
+  },
+  {
+   "name": "a_stalled_body_leaves_reads_and_ingest_alone",
+   "rules": [
+    "I7"
+   ],
+   "why": "While a body stalls, a read is answered at once and records go on being stored; a stop is not held up by it (nor by a second call waiting for the intake), and says once that it refuses the judge.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "stall",
+     "count": 1
+    },
+    {
+     "do": "v1_status",
+     "expect": {
+      "judge_intake": true
+     },
+     "within": 1.0
+    },
+    {
+     "do": "append",
+     "rank": 0,
+     "steps": 5
+    },
+    {
+     "do": "stall",
+     "count": 2
+    },
+    {
+     "do": "stop_while_stalled",
+     "within": 2.0,
+     "line": "refuses calls from now: the server is stopping"
+    },
+    {
+     "do": "start",
+     "token": "ok"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "last_step": 14
      }
     }
    ]

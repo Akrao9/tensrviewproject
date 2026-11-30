@@ -691,6 +691,29 @@ impl Storage {
         self.root.clone().join("runs").join(run_id).join("run.json")
     }
 
+    /// The rank's `incidents.json` as the text stored, or none if it was never written. For the judge's intake,
+    /// which reads a report without building a tree of it (`judge::read_report`).
+    pub async fn read_incidents_text(&self, run_id: &str, rank: i32) -> Result<Option<Bytes>, Error> {
+        match self.store.get(&self.rank_dir(run_id, rank).join(INCIDENTS_FILE)).await {
+            Ok(response) => Ok(Some(response.bytes().await?)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Replaces `runs/<run_id>/rank=<rank>/incidents.json` with `text` as it is (a judge's report, one JSON object
+    /// checked by the intake), one `PUT` as [`Storage::write_incidents`], and offers it to the catalog.
+    pub async fn write_incidents_text(&self, run_id: &str, rank: i32, text: Bytes) -> Result<(), Error> {
+        let path = self.rank_dir(run_id, rank).join(INCIDENTS_FILE);
+        self.store.put(&path, PutPayload::from(text.clone())).await?;
+        self.offer(|| CatalogEvent::Report {
+            run_id: run_id.to_string(),
+            rank,
+            document: text,
+        });
+        Ok(())
+    }
+
     /// Replaces `runs/<run_id>/rank=<rank>/incidents.json`, what the server's detectors found.
     pub async fn write_incidents(&self, run_id: &str, rank: i32, document: &serde_json::Value) -> Result<(), Error> {
         let path = self.rank_dir(run_id, rank).join(INCIDENTS_FILE);

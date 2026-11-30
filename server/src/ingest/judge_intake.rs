@@ -17,6 +17,11 @@
 //! comes before every attempt it has: such a report is taken while nothing else is held, judges nothing (the
 //! status names another attempt), and never holds back a report of a stored attempt.
 //!
+//! **Taken up again.** A stored report is taken up at a start, or when its run comes back, when it is of the
+//! attempt of the rank's newest part and stops at or after that part's last step: only the attempt and the last
+//! step are looked at, not the report's `checked` kinds or `thresholds` as `read_server_report` in
+//! `evidence.py` looks at them.
+//!
 //! **Runs the server does not watch.** A report of a rank of a run let go of (finished, and settled past
 //! `evict_after`, or found finished at a start) is stored, and brings the run back as news of it does
 //! (`recall`, `told`), so its status is written again with the new report (a finished run let go of keeps
@@ -31,7 +36,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 
 use super::{behind, folder_key, locked, reported, Comeback, Ingest, Key, Stored, RESTORE_CONCURRENCY};
-use crate::judge::{check_cross_rank, check_report, JudgeIntake, Refusal};
+use crate::judge::{check_cross_rank, read_report, with_attempt_order, JudgeIntake, Refusal};
 use crate::watchdog::{Judging, RankReport};
 
 /// What the intake holds of a run the watchdog holds: the last cross-rank object, by its version (a count
@@ -93,14 +98,19 @@ impl Ingest {
         self.intake_version.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// I3 to I5, I7: `report` (checked) stored as the rank's `incidents.json` with `attempt_order` added, and
-    /// held for the run state when the watchdog holds the rank.
-    async fn take_report(&self, run_id: &str, rank: i32, mut report: Value) -> Result<(), Refusal> {
+    /// I3 to I5, I7: `report`, the judge's text, read and checked, stored as the rank's `incidents.json` with
+    /// `attempt_order` added, and held for the run state when the watchdog holds the rank. A run ID no run can
+    /// have (`read::possible_run_id`, the read API's rule: the characters a stream's run ID may hold, and no
+    /// longer than a folder's name) is `404` before the store is asked.
+    async fn take_report(&self, run_id: &str, rank: i32, report: Vec<u8>) -> Result<(), Refusal> {
         if let Some(refusal) = self.intake_refusal() {
             return Err(refusal);
         }
-        check_report(&report, run_id, rank)?;
+        let facts = read_report(&report, run_id, rank)?;
         let no_part = || Refusal::not_found(format!("no part is stored for run {run_id:?} rank {rank}"));
+        if !crate::read::possible_run_id(run_id) {
+            return Err(no_part());
+        }
         let key = folder_key(run_id, rank).map_err(|_| no_part())?;
         let _one = self.intake_lock.lock().await;
         if *self.stopping.borrow() {
@@ -113,9 +123,8 @@ impl Ingest {
             .await
             .map_err(store_refusal)?
             .ok_or_else(no_part)?;
-        let attempt = report["attempt"].as_i64().unwrap_or_default();
-        let last_step = report["last_step"].as_i64();
-        let taken = RankReport::of_document(&report, attempt, last_step);
+        let (attempt, last_step) = (facts.attempt, facts.last_step);
+        let taken = RankReport::of_names(attempt, last_step, facts.kinds, facts.checks);
         // An attempt the rank has no part of is placed before every attempt it has (`None` before `Some`): the judge
         // reads stored parts only, so such a report is a judge's fault, and never holds back one of a stored attempt.
         let place = |at: (i64, i64)| (order.position(at.0), at.1);
@@ -140,9 +149,9 @@ impl Ingest {
                 ));
             }
         }
-        report["attempt_order"] = json!(order.kind());
+        let text = bytes::Bytes::from(with_attempt_order(report, order.kind()));
         self.storage
-            .write_incidents(&key.0, key.1, &report)
+            .write_incidents_text(&key.0, key.1, text)
             .await
             .map_err(store_refusal)?;
         // A run let go of comes back (its status written again with this report); one this server has no status
@@ -180,14 +189,12 @@ impl Ingest {
     /// Where the rank's stored `incidents.json` stops, when it is a report (the keys the intake checks): what a
     /// report given while nothing is held is compared with (I5).
     async fn stored_report_at(&self, key: &Key) -> Result<Option<(i64, i64)>, crate::storage::Error> {
-        let Some(document) = self.storage.read_incidents(&key.0, key.1).await? else {
+        let Some(text) = self.storage.read_incidents_text(&key.0, key.1).await? else {
             return Ok(None);
         };
-        if check_report(&document, &key.0, key.1).is_err() {
-            return Ok(None);
-        }
-        let attempt = document["attempt"].as_i64().unwrap_or_default();
-        Ok(Some((attempt, document["last_step"].as_i64().unwrap_or(i64::MIN))))
+        Ok(read_report(&text, &key.0, key.1)
+            .ok()
+            .map(|facts| (facts.attempt, facts.last_step.unwrap_or(i64::MIN))))
     }
 
     /// I6: the run's cross-rank object (checked), held and written into every status of the run from its next
@@ -198,7 +205,10 @@ impl Ingest {
         }
         check_cross_rank(&object)?;
         let no_part = || Refusal::not_found(format!("no part is stored for run {run_id:?}"));
-        // A run ID no stream could name has nothing stored: refused before the store is touched.
+        // A run ID no run can have has nothing stored: refused before the store is touched.
+        if !crate::read::possible_run_id(run_id) {
+            return Err(no_part());
+        }
         folder_key(run_id, 0).map_err(|_| no_part())?;
         let _one = self.intake_lock.lock().await;
         if *self.stopping.borrow() {
@@ -309,25 +319,24 @@ impl Ingest {
     /// I8: the rank's stored `incidents.json` held for the run state when it has none, if it is a report (the
     /// keys the intake checks), of the attempt of the rank's newest part, and not before that part's last
     /// step. The newest part is then what the server knows is stored for the rank, unless a part was stored
-    /// since this server started.
+    /// since this server started. That is all this "current" looks at: unlike `read_server_report` in
+    /// `evidence.py`, it does not ask that the report's `checked` cover the server's kinds or that its
+    /// `thresholds` be this version's.
     async fn load_stored_report(&self, key: &Key) -> Result<(), crate::storage::Error> {
         if locked(&self.reports).contains_key(key) {
             return Ok(());
         }
-        let Some(document) = self.storage.read_incidents(&key.0, key.1).await? else {
+        let Some(text) = self.storage.read_incidents_text(&key.0, key.1).await? else {
             return Ok(());
         };
-        if check_report(&document, &key.0, key.1).is_err() {
+        let Ok(facts) = read_report(&text, &key.0, key.1) else {
             return Ok(());
-        }
+        };
+        drop(text);
         let Some((newest, _)) = self.storage.newest_part(&key.0, key.1).await? else {
             return Ok(());
         };
-        let report = RankReport::of_document(
-            &document,
-            document["attempt"].as_i64().unwrap_or_default(),
-            document["last_step"].as_i64(),
-        );
+        let report = RankReport::of_names(facts.attempt, facts.last_step, facts.kinds, facts.checks);
         if report.attempt != newest.0 || behind(reported(&report), newest) {
             return Ok(());
         }
@@ -370,7 +379,7 @@ impl Ingest {
 }
 
 impl JudgeIntake for Ingest {
-    fn put_report<'a>(&'a self, run_id: &'a str, rank: i32, report: Value) -> BoxFuture<'a, Result<(), Refusal>> {
+    fn put_report<'a>(&'a self, run_id: &'a str, rank: i32, report: Vec<u8>) -> BoxFuture<'a, Result<(), Refusal>> {
         Box::pin(self.take_report(run_id, rank, report))
     }
 

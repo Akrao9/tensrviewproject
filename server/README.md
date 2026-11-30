@@ -404,17 +404,31 @@ does its own detectors' report:
   written into every status of the run.
 
 Each answers `204` when taken, `400` naming the key that is wrong, `404` for a run or rank with no
-stored part, `413` past 64 MiB and `503` when the store refuses the write (nothing is then held).
+stored part (or a run ID no run can have), `413` past 64 MiB and `503` when the store refuses the
+write (nothing is then held). A body whose connection ends inside it is `400` at once; one of which
+nothing comes for 5 s, or that is not whole within 60 s, is `408`; one still being read when the
+server stops is `503` at once. One body is handled at a time: another call waits 2 s for it, then
+`503 busy`. The answer to each `PUT` closes its connection.
 At a start, and when a run comes back, the reports stored before that are current, and the status's
 cross-rank fields, are taken up again, so a run judged before a restart reads judged with no judge
-running.
+running. "Current" here looks only at the report's attempt and last step against the rank's newest
+part.
+
+**What a report costs.** A 64 MiB report of about 2.2 million one-line incidents (debug build, M1
+Pro, Nov 30, 2026): the intake reads it as a stream and keeps the body and each incident's kind,
+182 MiB of RSS at the most; with the status file on, each status pass copies every held report's
+kinds (474 MiB at the most); and the catalog parses the stored report whole, as it does the
+server's own, so with the defaults the process peaked at 1,019 to 1,097 MiB during the PUT and 1,486
+to 2,451 MiB while the report was read back through `GET .../report` (three runs), and stayed at 1.0
+to 1.8 GB after (macOS keeps freed blocks).
 
 **Off by default.** The intake is on only when `TENSORQUILL_JUDGE_TOKEN` holds a token of at least
 32 printable characters at the start, and then the server must ingest with `--no-detect` and
 `--http-listen` (it stops at the start saying which is missing; a viewer is refused). Every call
 needs `Authorization: Bearer <token>` (`401` otherwise; compared in constant time, never logged)
-besides the read API's host and origin rules. Without the token both paths are `404` and nothing
-else changes. The judge is not part of this server.
+besides the read API's host and origin rules. Without the token a `PUT` on either path is `404`
+and nothing else changes: every other request, other paths under `/v1/judge` among them, is answered
+as before, and so it is with the token for every path but the two. The judge is not part of this server.
 
 ## The catalog
 

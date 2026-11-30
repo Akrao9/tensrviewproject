@@ -11,8 +11,10 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -50,6 +52,7 @@ class Harness:
         self.process: subprocess.Popen | None = None
         self.address = ""
         self.kept: bytes | None = None
+        self.stalled: list[socket.socket] = []
         self.records.mkdir(parents=True)
         for rank in (0, 1):
             path = self.records / f"{self.run}.rank{rank}.jsonl"
@@ -108,6 +111,9 @@ class Harness:
             self.process = None
 
     def kill(self) -> None:
+        for connection in self.stalled:
+            connection.close()
+        self.stalled.clear()
         if self.process is not None and self.process.poll() is None:
             self.process.kill()
             self.process.wait(30)
@@ -119,13 +125,13 @@ class Harness:
     def rank_folder(self, rank: int) -> Path:
         return self.store / "runs" / self.run / f"rank={rank}"
 
-    def wait_stored(self) -> None:
-        """Until both ranks' parts hold the last step."""
-        last = DOCUMENT["steps"] - 1
+    def wait_stored(self, last: int | None = None, ranks=(0, 1)) -> None:
+        """Until the ranks' parts hold the last step (by default each rank's last record's)."""
+        last = DOCUMENT["steps"] - 1 if last is None else last
         deadline = time.monotonic() + WAIT
         while True:
             done = all(any(part.name.endswith(f"-{last:08}.parquet") for part in self.rank_folder(rank).glob("attempt=*/part-*.parquet"))
-                       for rank in (0, 1))
+                       for rank in ranks)
             if done:
                 return
             assert time.monotonic() < deadline, "the server did not store the records"
@@ -160,6 +166,38 @@ class Harness:
         finally:
             connection.close()
 
+    def raw(self, method: str, path: str, extra: list[str] = (), host: str | None = None) -> dict:
+        """One request with no Authorization and no Connection header unless `extra` gives them, read by its
+        Content-Length: its status, `Allow`, `Connection` and error code."""
+        connection = self.connect()
+        try:
+            lines = [f"{method} {path} HTTP/1.1", f"Host: {host or self.address}", *extra]
+            connection.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+            return read_answer(connection, method)[0]
+        finally:
+            connection.close()
+
+    def connect(self) -> socket.socket:
+        host, port = self.address.rsplit(":", 1)
+        connection = socket.create_connection((host, int(port)), timeout=30)
+        return connection
+
+    def report_head(self, length: int | None, chunked: bool = False) -> bytes:
+        lines = [f"PUT /v1/judge/runs/{self.run}/ranks/0/report HTTP/1.1", f"Host: {self.address}",
+                 f"Authorization: Bearer {DOCUMENT['token']}"]
+        lines.append("Transfer-Encoding: chunked" if chunked else f"Content-Length: {length}")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode()
+
+    def start_cut(self, chunked: bool) -> socket.socket:
+        """A report PUT whose first 50 bytes alone are sent."""
+        body = self.report_body({"rank": 0})
+        connection = self.connect()
+        if chunked:
+            connection.sendall(self.report_head(None, True) + b"%x\r\n" % len(body) + body[:50])
+        else:
+            connection.sendall(self.report_head(len(body)) + body[:50])
+        return connection
+
     def path(self, template: str, **values) -> str:
         return template.replace("{run}", values.get("run", self.run))
 
@@ -188,7 +226,7 @@ class Harness:
                 assert error["code"] == expect["code"], f"{what}: {error}"
             if "names" in expect:
                 assert expect["names"] in error["message"], f"{what}: {error}"
-        if what.startswith("PUT /v1/judge"):
+        if re.match(r"PUT /v1/judge/runs/[^/ ]+/(ranks/[^/ ]+/report|cross-rank)( |$)", what):
             assert headers.get("connection") == "close", headers
         if status == 401:
             assert headers.get("www-authenticate") == "Bearer", headers
@@ -200,9 +238,74 @@ class Harness:
             run = step.get("path_run", self.run)
             rank = step.get("path_rank", str(step["rank"]))
             path = f"/v1/judge/runs/{run}/ranks/{rank}/report"
+            began = time.monotonic()
             answer = self.send("PUT", path, self.report_body(step), step.get("auth", "token"), step.get("host"),
                                step.get("origin"))
             self.check_answer(*answer, step["expect"], f"PUT {path} {step}")
+            if "within" in step:
+                assert time.monotonic() - began < step["within"], (step, time.monotonic() - began)
+        elif kind == "raw":
+            extra = [f"Origin: {step['origin']}"] if "origin" in step else []
+            found = self.raw(step["method"], self.path(step["path"]), extra, step.get("host"))
+            assert found == step["expect"], (step, found)
+        elif kind == "pipelined":
+            first = step["first"]
+            auth = [f"Authorization: Bearer {DOCUMENT['token']}"] if first.get("auth") == "token" else []
+            head = "\r\n".join([f"{first['method']} {self.path(first['path'])} HTTP/1.1", f"Host: {self.address}", *auth])
+            second = f"GET /v1/status HTTP/1.1\r\nHost: {self.address}\r\nConnection: close"
+            connection = self.connect()
+            try:
+                connection.sendall((head + "\r\n\r\n" + second + "\r\n\r\n").encode())
+                one, rest = read_answer(connection, first["method"])
+                two, _ = read_answer(connection, "GET", rest)
+            finally:
+                connection.close()
+            assert [one["status"], two["status"]] == step["expect"], (one, two)
+        elif kind == "cut_body":
+            how = step["how"]
+            began = time.monotonic()
+            connection = self.start_cut(how.startswith("chunked"))
+            try:
+                if how in ("close", "chunked_close"):
+                    pass
+                elif how == "wait_close":
+                    time.sleep(1.0)
+                else:
+                    if how == "half_close":
+                        connection.shutdown(socket.SHUT_WR)
+                    began = time.monotonic()
+                    found, _ = read_answer(connection, "PUT")
+                    took = time.monotonic() - began
+                    assert found["status"] == step["expect"]["status"], found
+                    assert took < step["expect"]["within"], took
+                    assert found["connection"] == "close", found
+            finally:
+                connection.close()
+        elif kind == "stall":
+            for _ in range(step["count"]):
+                self.stalled.append(self.start_cut(False))
+            time.sleep(0.3)
+        elif kind == "append":
+            path = self.records / f"{self.run}.rank{step['rank']}.jsonl"
+            first = DOCUMENT["steps"]
+            with path.open("a", encoding="utf-8") as out:
+                for number in range(first, first + step["steps"]):
+                    out.write(json.dumps(_fill(DOCUMENT["record"], rank=step["rank"], step=number)) + "\n")
+            self.wait_stored(first + step["steps"] - 1, ranks=(step["rank"],))
+        elif kind == "stop_while_stalled":
+            began = time.monotonic()
+            self.process.send_signal(signal.SIGTERM)
+            assert self.process.wait(30) == 0
+            took = time.monotonic() - began
+            said = self.process.stderr.read()
+            self.process.stdout.close()
+            self.process.stderr.close()
+            self.process = None
+            for connection in self.stalled:
+                connection.close()
+            self.stalled.clear()
+            assert took < step["within"], took
+            assert said.count(step["line"]) == 1, said
         elif kind == "put_cross_rank":
             path = f"/v1/judge/runs/{step.get('path_run', self.run)}/cross-rank"
             answer = self.send("PUT", path, json.dumps(step["object"]).encode(), step.get("auth", "token"))
@@ -216,7 +319,9 @@ class Harness:
             answer = self.send("PUT", path, None, "token", length=step["length"])
             self.check_answer(*answer, step["expect"], f"PUT {path} (declared)")
         elif kind == "v1_status":
+            began = time.monotonic()
             status, _, body = self.send("GET", "/v1/status", auth="none")
+            assert time.monotonic() - began < step.get("within", 30), time.monotonic() - began
             assert status == 200
             assert json.loads(body)["judge_intake"] is step["expect"]["judge_intake"]
         elif kind == "report":
@@ -281,6 +386,27 @@ class Harness:
             time.sleep(0.1)
 
 
+def read_answer(connection: socket.socket, method: str, rest: bytes = b"") -> tuple[dict, bytes]:
+    """One answer read from `connection` by its Content-Length (none for HEAD and 204), and the bytes after it."""
+    data = rest
+    while b"\r\n\r\n" not in data:
+        piece = connection.recv(65536)
+        assert piece, f"the connection ended before an answer: {data!r}"
+        data += piece
+    head, data = data.split(b"\r\n\r\n", 1)
+    lines = head.decode().split("\r\n")
+    headers = {name.strip().lower(): value.strip() for name, value in (line.split(":", 1) for line in lines[1:])}
+    status = int(lines[0].split()[1])
+    length = 0 if method == "HEAD" or status == 204 else int(headers.get("content-length", "0"))
+    while len(data) < length:
+        piece = connection.recv(65536)
+        assert piece, "the connection ended inside an answer"
+        data += piece
+    body, data = data[:length], data[length:]
+    code = json.loads(body)["error"]["code"] if body and status >= 400 else None
+    return {"status": status, "allow": headers.get("allow"), "code": code, "connection": headers.get("connection")}, data
+
+
 def watchdog_view(status: dict, expect: dict) -> dict:
     """What a `watchdog` step compares, read from the status."""
     reasons = status.get("run_state", {}).get("reasons", [])
@@ -315,11 +441,42 @@ def test_shared_case(case, tmp_path):
         harness.kill()
 
 
+@NEEDS_BINARY
+def test_a_client_killed_inside_its_body_frees_the_intake(tmp_path):
+    """A judge process killed (SIGKILL) while it sends a body: the next PUT is taken at once (lane 2S, round 2)."""
+    case = {"name": "killed", "server": {"token": "ok", "no_detect": True}, "steps": []}
+    harness = Harness(tmp_path, case)
+    try:
+        harness.start("ok")
+        host, port = harness.address.rsplit(":", 1)
+        body = harness.report_body({"rank": 0})
+        script = ("import socket, sys, time\n"
+                  f"c = socket.create_connection(({host!r}, {port}))\n"
+                  f"c.sendall({harness.report_head(len(body)) + body[:50]!r})\n"
+                  "print('sent', flush=True)\n"
+                  "time.sleep(60)\n")
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        assert child.stdout.readline().strip() == "sent"
+        time.sleep(0.3)
+        child.kill()
+        child.wait(10)
+        child.stdout.close()
+        began = time.monotonic()
+        harness.do({"do": "put_report", "rank": 0, "expect": {"status": 204}})
+        assert time.monotonic() - began < 1.0
+        harness.stop()
+    finally:
+        harness.kill()
+
+
 def test_every_answer_code_of_the_intake_is_in_a_case():
     """I1 to I7's answers: 204, 400, 401, 403, 404, 405, 409, 413 and 503 each appear in a case."""
     codes = {step["expect"]["status"] for case in DOCUMENT["cases"] for step in case.get("steps", ())
              if step["do"] in ("put_report", "put_cross_rank", "request", "declared_length")}
     assert codes == {204, 400, 401, 403, 404, 405, 409, 413, 503}
+    cut = {step["expect"]["status"] for case in DOCUMENT["cases"] for step in case.get("steps", ())
+           if step["do"] == "cut_body" and "expect" in step}
+    assert cut == {400, 408}
 
 
 def test_the_cases_are_what_make_cases_writes(tmp_path):

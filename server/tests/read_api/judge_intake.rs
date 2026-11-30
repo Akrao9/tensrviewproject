@@ -150,6 +150,68 @@ fn parse_answer(raw: &[u8]) -> Answer {
     Answer { status, headers, body }
 }
 
+/// One answer read from `stream` by its Content-Length (none for HEAD and 204), after `rest` already read: its
+/// status, `Allow`, error code and `Connection`, and the bytes after it.
+fn read_one(stream: &mut std::net::TcpStream, method: &str, mut data: Vec<u8>) -> (Value, Vec<u8>) {
+    let mut piece = [0u8; 65536];
+    let end = loop {
+        if let Some(at) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at;
+        }
+        let read = stream.read(&mut piece).unwrap();
+        assert!(
+            read > 0,
+            "the connection ended before an answer: {:?}",
+            String::from_utf8_lossy(&data)
+        );
+        data.extend_from_slice(&piece[..read]);
+    };
+    let head = String::from_utf8(data[..end].to_vec()).unwrap();
+    let mut data = data[end + 4..].to_vec();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.clone())
+    };
+    let length = if method == "HEAD" || status == 204 {
+        0
+    } else {
+        header("content-length").map_or(0, |length| length.parse().unwrap())
+    };
+    while data.len() < length {
+        let read = stream.read(&mut piece).unwrap();
+        assert!(read > 0, "the connection ended inside an answer");
+        data.extend_from_slice(&piece[..read]);
+    }
+    let rest = data.split_off(length);
+    let code = if !data.is_empty() && status >= 400 {
+        serde_json::from_slice::<Value>(&data).unwrap()["error"]["code"].clone()
+    } else {
+        Value::Null
+    };
+    (
+        json!({"status": status, "allow": header("allow"), "code": code, "connection": header("connection")}),
+        rest,
+    )
+}
+
+/// Whether `what` names a PUT on one of the intake's two paths, whose answer closes its connection.
+fn intake_put(what: &str) -> bool {
+    let Some(path) = what.strip_prefix("PUT /v1/judge/runs/") else {
+        return false;
+    };
+    let path = path.split(' ').next().unwrap_or_default();
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(parts.as_slice(), [_, "cross-rank"] | [_, "ranks", _, "report"])
+}
+
 /// One case's records folder, store and server.
 struct Harness {
     document: Value,
@@ -160,6 +222,9 @@ struct Harness {
     address: String,
     /// watchdog.json's bytes as the last restart's stop left them.
     kept: Option<Vec<u8>>,
+    /// PUTs left stalled inside their bodies (`stall`), and what the server wrote, both outputs.
+    stalled: Vec<std::net::TcpStream>,
+    said: Arc<Mutex<String>>,
 }
 
 impl Harness {
@@ -195,6 +260,8 @@ impl Harness {
             child: None,
             address: String::new(),
             kept: None,
+            stalled: Vec::new(),
+            said: Arc::new(Mutex::new(String::new())),
         }
     }
 
@@ -258,6 +325,7 @@ impl Harness {
             .spawn()
             .unwrap();
         let said = Arc::new(Mutex::new(String::new()));
+        self.said = said.clone();
         // Both outputs are read to their ends: the server stops when a line it writes finds its pipe closed.
         for out in [
             Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
@@ -302,7 +370,12 @@ impl Harness {
     }
 
     fn wait_stored(&self) {
-        let last = format!("-{:08}.parquet", self.document["steps"].as_i64().unwrap() - 1);
+        self.wait_stored_through(self.document["steps"].as_i64().unwrap() - 1, &[0, 1]);
+    }
+
+    /// Until each of `ranks` has a part whose last step is `last`.
+    fn wait_stored_through(&self, last: i64, ranks: &[i64]) {
+        let last = format!("-{last:08}.parquet");
         let began = Instant::now();
         let stored = |rank: i64| {
             std::fs::read_dir(self.rank_folder(rank))
@@ -313,7 +386,7 @@ impl Harness {
                 .flat_map(|attempt| std::fs::read_dir(attempt.path()).into_iter().flatten().flatten())
                 .any(|part| part.file_name().to_string_lossy().ends_with(&last))
         };
-        while !(stored(0) && stored(1)) {
+        while !ranks.iter().all(|rank| stored(*rank)) {
             assert!(began.elapsed() < WAIT, "the server did not store the records");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -388,13 +461,43 @@ impl Harness {
             let message = answer.json()["error"]["message"].as_str().unwrap().to_string();
             assert!(message.contains(names), "{what}: {message}");
         }
-        if what.starts_with("PUT /v1/judge") {
+        if intake_put(what) {
             assert_eq!(answer.header("connection"), Some("close"), "{what}");
         }
         if answer.status == 401 {
             assert_eq!(answer.header("www-authenticate"), Some("Bearer"));
             assert!(!body.contains(self.document["token"].as_str().unwrap()));
         }
+    }
+
+    fn connect(&self) -> std::net::TcpStream {
+        let stream = std::net::TcpStream::connect(&self.address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        stream
+    }
+
+    /// A report PUT whose first 50 bytes alone are sent (`chunked`: as one chunk of the whole length).
+    fn start_cut(&self, chunked: bool) -> std::net::TcpStream {
+        let body = self.report_body(&json!({"rank": 0}));
+        let mut head = format!(
+            "PUT /v1/judge/runs/{}/ranks/0/report HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n",
+            self.run,
+            self.address,
+            self.document["token"].as_str().unwrap()
+        );
+        let mut sent = Vec::new();
+        if chunked {
+            head.push_str("Transfer-Encoding: chunked\r\n\r\n");
+            sent.extend_from_slice(head.as_bytes());
+            sent.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        } else {
+            head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+            sent.extend_from_slice(head.as_bytes());
+        }
+        sent.extend_from_slice(&body[..50]);
+        let mut stream = self.connect();
+        stream.write_all(&sent).unwrap();
+        stream
     }
 
     fn step(&mut self, step: &Value) {
@@ -406,8 +509,112 @@ impl Harness {
                     .as_str()
                     .map_or_else(|| step["rank"].to_string(), str::to_string);
                 let path = format!("/v1/judge/runs/{run}/ranks/{rank}/report");
+                let began = Instant::now();
                 let answer = self.request("PUT", &path, step, Some(&self.report_body(step)), None);
                 self.check(&answer, &step["expect"], &format!("PUT {path} {what}"));
+                if let Some(within) = step["within"].as_f64() {
+                    assert!(began.elapsed().as_secs_f64() < within, "{what}: {:?}", began.elapsed());
+                }
+            }
+            "raw" => {
+                let mut lines = vec![
+                    format!(
+                        "{} {} HTTP/1.1",
+                        step["method"].as_str().unwrap(),
+                        step["path"].as_str().unwrap()
+                    ),
+                    format!("Host: {}", step["host"].as_str().unwrap_or(&self.address)),
+                ];
+                if let Some(origin) = step["origin"].as_str() {
+                    lines.push(format!("Origin: {origin}"));
+                }
+                let mut stream = self.connect();
+                stream
+                    .write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes())
+                    .unwrap();
+                let (found, _) = read_one(&mut stream, step["method"].as_str().unwrap(), Vec::new());
+                assert_eq!(found, step["expect"], "{what}");
+            }
+            "pipelined" => {
+                let first = &step["first"];
+                let path = first["path"].as_str().unwrap().replace("{run}", &self.run);
+                let mut head = format!(
+                    "{} {path} HTTP/1.1\r\nHost: {}\r\n",
+                    first["method"].as_str().unwrap(),
+                    self.address
+                );
+                if first["auth"] == "token" {
+                    head.push_str(&format!(
+                        "Authorization: Bearer {}\r\n",
+                        self.document["token"].as_str().unwrap()
+                    ));
+                }
+                head.push_str(&format!(
+                    "\r\nGET /v1/status HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    self.address
+                ));
+                let mut stream = self.connect();
+                stream.write_all(head.as_bytes()).unwrap();
+                let (one, rest) = read_one(&mut stream, first["method"].as_str().unwrap(), Vec::new());
+                let (two, _) = read_one(&mut stream, "GET", rest);
+                assert_eq!(json!([one["status"], two["status"]]), step["expect"], "{what}");
+            }
+            "cut_body" => {
+                let how = step["how"].as_str().unwrap();
+                let mut stream = self.start_cut(how.starts_with("chunked"));
+                match how {
+                    "close" | "chunked_close" => {}
+                    "wait_close" => std::thread::sleep(Duration::from_secs(1)),
+                    _ => {
+                        if how == "half_close" {
+                            stream.shutdown(std::net::Shutdown::Write).unwrap();
+                        }
+                        let began = Instant::now();
+                        let (found, _) = read_one(&mut stream, "PUT", Vec::new());
+                        let took = began.elapsed().as_secs_f64();
+                        assert_eq!(found["status"], step["expect"]["status"], "{what}: {found}");
+                        assert!(took < step["expect"]["within"].as_f64().unwrap(), "{what}: {took}");
+                        assert_eq!(found["connection"], "close", "{what}");
+                    }
+                }
+            }
+            "stall" => {
+                for _ in 0..step["count"].as_i64().unwrap() {
+                    let stream = self.start_cut(false);
+                    self.stalled.push(stream);
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            "append" => {
+                let rank = step["rank"].as_i64().unwrap();
+                let first = self.document["steps"].as_i64().unwrap();
+                let path = self
+                    .base
+                    .path()
+                    .join("records")
+                    .join(format!("{}.rank{rank}.jsonl", self.run));
+                let mut text = String::new();
+                for number in first..first + step["steps"].as_i64().unwrap() {
+                    text.push_str(&fill(&self.document["record"], &[("rank", rank), ("step", number)]).to_string());
+                    text.push('\n');
+                }
+                let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+                file.write_all(text.as_bytes()).unwrap();
+                self.wait_stored_through(first + step["steps"].as_i64().unwrap() - 1, &[rank]);
+            }
+            "stop_while_stalled" => {
+                let mut child = self.child.take().unwrap();
+                let began = Instant::now();
+                // SAFETY: a signal sent to the child this test started.
+                unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+                assert_eq!(child.wait().unwrap().code(), Some(0));
+                let took = began.elapsed().as_secs_f64();
+                self.stalled.clear();
+                assert!(took < step["within"].as_f64().unwrap(), "the stop took {took} s");
+                // The output's readers end with the process's pipes.
+                std::thread::sleep(Duration::from_millis(200));
+                let said = self.said.lock().unwrap().clone();
+                assert_eq!(said.matches(step["line"].as_str().unwrap()).count(), 1, "{said}");
             }
             "put_cross_rank" => {
                 let run = step["path_run"].as_str().unwrap_or(&self.run).to_string();
@@ -427,7 +634,11 @@ impl Harness {
                 self.check(&answer, &step["expect"], &format!("PUT {path} (declared)"));
             }
             "v1_status" => {
+                let began = Instant::now();
                 let answer = self.get("/v1/status");
+                if let Some(within) = step["within"].as_f64() {
+                    assert!(began.elapsed().as_secs_f64() < within, "{what}: {:?}", began.elapsed());
+                }
                 assert_eq!(answer.status, 200);
                 assert_eq!(answer.json()["judge_intake"], step["expect"]["judge_intake"]);
             }
@@ -626,6 +837,17 @@ fn every_answer_code_is_in_a_case() {
     codes.sort_unstable();
     codes.dedup();
     assert_eq!(codes, [204, 400, 401, 403, 404, 405, 409, 413, 503]);
+    let mut cut: Vec<i64> = document()["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|case| case["steps"].as_array().cloned().unwrap_or_default())
+        .filter(|step| step["do"] == "cut_body" && step.get("expect").is_some())
+        .map(|step| step["expect"]["status"].as_i64().unwrap())
+        .collect();
+    cut.sort_unstable();
+    cut.dedup();
+    assert_eq!(cut, [400, 408]);
 }
 
 /// Each answer of the intake closes its connection, also for a client that asks to keep it (no `Connection: close`;

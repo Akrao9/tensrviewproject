@@ -2567,12 +2567,22 @@ impl RankReport {
                 .map(str::to_string)
                 .collect()
         };
+        Self::of_names(
+            attempt,
+            last_step,
+            names(&document["incidents"], "kind"),
+            names(&document["not_checked"], "check"),
+        )
+    }
+
+    /// [`RankReport::of_document`] from the names already read: the incidents' kinds and the `not_checked` checks.
+    pub fn of_names(attempt: i64, last_step: Option<i64>, kinds: Vec<String>, checks: Vec<String>) -> Self {
         RankReport {
             attempt,
             last_step,
             behind: false,
-            kinds: names(&document["incidents"], "kind"),
-            not_checked: names(&document["not_checked"], "check")
+            kinds,
+            not_checked: checks
                 .into_iter()
                 .filter(|check| !matches!(check.as_str(), "flight_recorder" | "traincheck"))
                 .collect(),
