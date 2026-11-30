@@ -19,7 +19,7 @@ the exact integers, so a starved expert's share is the correctly rounded quotien
 
 `TENSORQUILL_GENERATED_SEEDS=<n>` runs seeds 0 to n-1 and `<a>-<b>` seeds a to b-1, as in
 `test_generated_engines.py`; `REFUSED` is then checked only on the seeds it names. Needs neither pyarrow nor the
-server binary. On an M1 Pro (Nov 30, 2026) the 40 default seeds take about 2 s.
+server binary. The 40 default seeds and the tests below took 2.2 s together (Apple M1 Pro, 16 GB, Nov 30, 2026).
 """
 
 from __future__ import annotations
