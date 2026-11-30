@@ -19,16 +19,23 @@ line that runs (the sweeps); and a real signal, raised by `signal.raise_signal` 
 and by the `atexit` close. The sweeps also go on training after the cut, and check that each record's learning
 rate and logged value are its own step's; the round-2 sweeps compare every field of every record with an uncut run.
 
-The rule for a cut in TensorQuill's end of a step (the optimizer hook, `scaler.update()`, `session.step()`, through
-`_commit`): the step is taken back whole and the exception goes on. Its record is not written, the next step takes
-its number, and what was pending for it is thrown away (a value logged for it with a warning), so the next record
-holds its own values only, and no `step_time` (it would span two steps). An exception a handler raises comes out
-as it was raised, an `Exception` subclass too (an alarm's `TimeoutError` raised inside a hand-over is told from
-the hand-over's own failure by its traceback passing through the handler); one raised inside capture's own guarded
-calls elsewhere (the probe, a gradient read) is still taken as that call's failure.
+The rule for a cut in TensorQuill's end of a step (the optimizer's post-step hook, the `scaler.update()` wrapper once
+the scaler's own update has returned, `session.step()`, through `_commit`): the step is taken back whole and the
+exception goes on. Its record is not written, the next step takes its number, and what was pending for it is thrown
+away (a value logged for it or a checkpoint note, with a warning), so the next record holds its own values only, and
+no `step_time` (it would span two steps). An exception out of the job's own call (the scaler's update) takes nothing
+back: the step has not ended, and the update made again ends it complete (round 3). A handler that calls
+`close()` or `flush()` in the middle of a step's end takes that step back first (round 3). A `SystemExit` or
+`KeyboardInterrupt` a handler raises always comes out as it was raised. An `Exception` subclass comes out when it
+reaches the loop through unguarded code, or through a hand-over when the handler is a plain function, lambda or bound
+method still installed (told by its traceback passing through the handler); otherwise (another handler shape, or
+inside capture's own guarded calls: the probe, a gradient read, a hand-over's checks of layers and new parameters,
+the pinned copy's start) it is taken as that call's failure.
 
 Not covered here, and still open: `close()` made on another thread while the training thread is in `_commit` or
-a flush reads the ring as it is being changed, with the same loss (`test_a_close_from_another_thread_...`).
+a flush reads the ring as it is being changed, with the same loss (`test_a_close_from_another_thread_...`). A signal
+that lands elsewhere in the iteration (forward, backward, pre-step and clipping hooks, `log`, `data`) and that the
+job catches leaves that iteration's values to the next step's record, as before.
 """
 
 from __future__ import annotations
@@ -55,9 +62,10 @@ from tensorquill.sink import JsonlSink, end_marker_path, read_end_marker
 
 SRC = str(Path(tensorquill.__file__).resolve().parents[1])
 
-# A value logged for the cut step is lost with it where no step is left in memory to take it, and close() says
-# so in a warning (every=1, where the step before was already handed over).
-pytestmark = pytest.mark.filterwarnings("ignore:TensorQuill left out the scalar")
+# A value logged for the cut step is lost with it, and a warning says so; a step a handler's close() or flush()
+# took back is said once (the tests that count it record warnings themselves).
+pytestmark = [pytest.mark.filterwarnings("ignore:TensorQuill left out"),
+              pytest.mark.filterwarnings("ignore:TensorQuill took step")]
 
 
 class Cut(BaseException):
@@ -439,7 +447,7 @@ class _Batches:
 
 
 def _rich_run(tmp_path: Path, tag: str, cut: tuple | None, *, every: int, before: int, more: int,
-              manual: bool = False, pinned: bool = False, variant: str = "full"
+              manual: bool = False, pinned: bool = False, variant: str = "full", retry: bool = False
               ) -> tuple[bool, list[dict], tensorquill.Session]:
     """`variant`: "full" (a linear layer, clipping), "moe" (a router counted, clipping's hook off), "routers"
     (`capture="routers"`: router counts only) or "scaler" (a CPU `GradScaler` given to `init`, the step ended by
@@ -496,7 +504,8 @@ def _rich_run(tmp_path: Path, tag: str, cut: tuple | None, *, every: int, before
                     with _cut_at(code, line, fired):
                         one(it)
                 except Cut:
-                    pass
+                    if retry and scaler is not None and scaler._per_optimizer_states:
+                        scaler.update()  # the scaler's update had not run: the job makes it again
             else:
                 one(it)
     rows = [r for r in _records(path) if r.get("seq") is None]
@@ -570,10 +579,10 @@ RICH_SWEEPS = [(*row, "full") for row in RICH_SWEEPS] + [
     ("_commit", None, 4, 11, False, False, "moe"),
     ("_after_optimizer_step", None, 4, 11, False, False, "routers"),
     ("_commit", None, 4, 11, False, False, "routers"),
-    # A cut before the scaler's own update has run leaves the scaler mid-update (its next `unscale_` raises), so
-    # these two end the run at the cut: every step before it written, each with its own values, and closed.
-    ("update", "scaler", 4, 11, False, False, "scaler-closed"),
-    ("_scaler_before_update", None, 4, 11, False, False, "scaler-closed"),
+    # A cut before the scaler's own update has run leaves the scaler mid-update (its next `unscale_` raises), so the
+    # job makes the update again, as it must to go on: that step's record is then complete (round 3).
+    ("update", "scaler", 4, 11, False, False, "scaler-retry"),
+    ("_scaler_before_update", None, 4, 11, False, False, "scaler-retry"),
     ("_scaler_after_update", None, 4, 11, False, False, "scaler"),
     ("_commit", None, 4, 11, False, False, "scaler"),
 ]
@@ -591,9 +600,9 @@ def test_a_cut_leaves_every_field_of_every_record_its_own_steps(tmp_path, monkey
         from test_pinned_flush import FakeCopies
 
         monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
-    more = 5
-    if variant.endswith("-closed"):
-        variant, more = variant[: -len("-closed")], 0
+    more, retry = 5, False
+    if variant.endswith("-retry"):
+        variant, retry = variant[: -len("-retry")], True
     _, clean, _ = _rich_run(tmp_path, "clean", None, every=every, before=before, more=more, manual=manual,
                             pinned=pinned, variant=variant)
     assert clean[0].get("data") and clean[0].get("scalars")
@@ -619,7 +628,7 @@ def test_a_cut_leaves_every_field_of_every_record_its_own_steps(tmp_path, monkey
     fired = 0
     for line in lines:
         hit, rows, session = _rich_run(tmp_path, f"cut-{line}", (code, line), every=every, before=before, more=more,
-                                       manual=manual, pinned=pinned, variant=variant)
+                                       manual=manual, pinned=pinned, variant=variant, retry=retry)
         if not hit:
             continue
         fired += 1
@@ -769,3 +778,152 @@ def test_a_wrong_lr_given_to_step_raises_and_takes_nothing_of_the_step_back(tmp_
         return [{k: v for k, v in r.items() if k not in _VOLATILE} for r in _records(path)]
 
     assert run(True) == run(False)
+
+
+# ---- round 3: the job's own exception takes nothing back; a handler's own flush() or close() --------------------------
+
+
+def _scaler_run(tmp_path: Path, tag: str, fail=None) -> list[dict]:
+    """A CPU `GradScaler` run, `every=50`, clipping, a logged value and a batch a step. `fail(it, scaler)` makes that
+    iteration's `scaler.update()` raise; the job then makes it again, the only way it can go on."""
+    torch.manual_seed(0)
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    xs = [torch.randn(3, 4) for _ in range(16)]
+    scaler = torch.amp.GradScaler("cpu")
+    path = tmp_path / f"{tag}.jsonl"
+    with tensorquill.init(model, run_id="se", every=50, sink=JsonlSink(path), heartbeat_seconds=None, scaler=scaler,
+                          capture="full") as session:
+        for it in range(16):
+            session.log(it=it)
+            session.data(indices=[it])
+            opt.zero_grad()
+            scaler.scale((it + 1) * model(xs[it]).sum()).backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1e9)
+            scaler.step(opt)
+            if fail is not None and fail(it, scaler):
+                scaler.update()
+            else:
+                scaler.update()
+    return [{k: v for k, v in r.items() if k not in _VOLATILE} for r in _records(path) if r.get("seq") is None]
+
+
+def test_the_jobs_own_scaler_update_that_raises_and_is_made_again_writes_a_complete_record(tmp_path):
+    """`scaler.update(new_scale="bad")` raises AttributeError in the scaler's own code and the job calls
+    `scaler.update()` again. The step had not ended, so nothing of it is taken back: every record equals the run
+    with no error, field by field, as on db77478. On 8b0bbfe the take-back threw the pending values away and the
+    update made again wrote `scalars: None`, `data: {"batches": 0}` (a false "no batch drawn") and no clip norm."""
+
+    def fail(it: int, scaler) -> bool:
+        if it != 10:
+            return False
+        with pytest.raises(AttributeError):
+            scaler.update(new_scale="bad")
+        return True
+
+    assert _scaler_run(tmp_path, "bad", fail) == _scaler_run(tmp_path, "clean")
+
+
+def test_a_cut_before_the_scalers_own_update_runs_and_the_update_made_again_writes_a_complete_record(tmp_path):
+    """The cut at the wrapper's call of the scaler's own `update`, before it runs: the job makes the update again
+    and the step's record is complete, every field as in the uncut run."""
+    code = _scaler_update_code()
+    source = inspect.getsource(capture).splitlines()
+    line = next(n for n in range(code.co_firstlineno, code.co_firstlineno + 40) if "watch.original(" in source[n - 1])
+
+    def fail(it: int, scaler) -> bool:
+        if it != 10:
+            return False
+        fired = [False]
+        with pytest.raises(Cut), _cut_at(code, line, fired):
+            scaler.update()
+        assert fired[0]
+        return True
+
+    assert _scaler_run(tmp_path, "cut", fail) == _scaler_run(tmp_path, "clean")
+
+
+def _reentrant_run(tmp_path: Path, name: str, line: int, *, every: int, before: int, more: int, close: bool,
+                   raises: bool, pinned: bool = False) -> dict:
+    """`before` steps, then one whose end is entered at `line` of `Session.<name>` by what a signal handler does:
+    `session.close()` or `session.flush()`, then raise (`Cut`) or return; then `more` steps, the cut caught."""
+    code, _ = _code_lines(name)
+    path = tmp_path / f"re-{name}-{line}-{close}-{raises}.jsonl"
+    torch.manual_seed(0)
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    fired = [False]
+    session = tensorquill.init(model, run_id="re", every=every, sink=JsonlSink(path), heartbeat_seconds=None,
+                               capture="full", pinned_flush=pinned)
+
+    def handler() -> None:
+        session.close() if close else session.flush()
+        if raises:
+            raise Cut("the handler's exit")
+
+    import warnings
+
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        for it in range(before):
+            _step(model, opt, session, it)
+        try:
+            with _cut_at(code, line, fired, action=handler):
+                _step(model, opt, session, before)
+        except Cut:
+            pass
+        for it in range(before + 1, before + 1 + more):
+            _step(model, opt, session, it)
+        session.close()
+    took_back = [w for w in said if "took step" in str(w.message)]
+    return {"fired": fired[0], "records": _records(path), "path": path, "session": session, "took_back": took_back}
+
+
+REENTRANT = [("_commit", 50, 10), ("_commit", 1, 5), ("_commit", 4, 11), ("_flush_ring", 4, 11),
+             ("_hold_newest", 4, 11), ("_release_held", 4, 12)]
+
+
+@pytest.mark.parametrize(("close", "raises"), [(True, True), (False, False), (False, True), (True, False)],
+                         ids=["close_then_exit", "flush_then_return", "flush_then_exit", "close_then_return"])
+@pytest.mark.parametrize(("name", "every", "before"), REENTRANT, ids=[f"{n}-every{e}" for n, e, _ in REENTRANT])
+@pytest.mark.parametrize("pinned", [False, True], ids=["blocking", "pinned"])
+def test_a_handler_that_closes_or_flushes_inside_a_step_end_loses_no_step_before_it(tmp_path, monkeypatch, name, every,
+                                                                                   before, close, raises, pinned):
+    """A SIGTERM handler that calls `session.close()` (or `flush()`) runs on the training thread, here at each line
+    of the step's end. Every step before the cut is written, once, each record with its own step's values, no
+    error on the writer, and the file closed; the cut step itself may be missing, and when it was taken back it
+    is said once. With `flush()` and the handler returning, training goes on and every later step is written.
+    On db77478 and 8b0bbfe, a close inside `_commit` handed the writer the half-written ring: IndexError, no step
+    written (`every=50`) and a stop notice."""
+    if pinned:
+        from test_pinned_flush import FakeCopies
+
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: FakeCopies("late"))
+        name = {"_flush_ring": "_flush_ring_pinned", "_release_held": "_release_held_pinned"}.get(name, name)
+        if name == "_hold_newest":
+            pytest.skip("the pinned path keeps the newest step back inside _flush_ring_pinned")
+    more = 0 if close else 4
+    _, lines = _code_lines(name)
+    fired = 0
+    for line in lines:
+        run = _reentrant_run(tmp_path, name, line, every=every, before=before, more=more, close=close, raises=raises,
+                             pinned=pinned)
+        if not run["fired"]:
+            continue
+        fired += 1
+        rows = [r for r in run["records"] if r.get("seq") is None]
+        steps = [r["step"] for r in rows]
+        its = [r["scalars"]["it"] for r in rows]
+        where = f"{name} line {line}: steps {steps}, its {its}, writer_error {run['session'].writer_error!r}"
+        assert run["session"].writer_error is None, where
+        assert steps == list(range(len(steps))), where
+        assert its == sorted(set(its)), where
+        for record in rows:
+            assert record["lr"] == [pytest.approx(0.001 * (record["scalars"]["it"] + 1))], f"{where}: {record}"
+        wanted = set(range(before)) | set(range(before + 1, before + 1 + more))
+        assert wanted <= set(its) <= wanted | {before}, where
+        assert len(run["took_back"]) <= 1, where
+        if run["took_back"]:
+            assert before not in its, where
+        assert read_end_marker(run["path"])["state"] == "closed", where
+    assert fired >= 1
