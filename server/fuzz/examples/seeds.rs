@@ -1,14 +1,14 @@
-//! Writes seed inputs for both fuzz targets: valid streams as the SDK sends them, so libFuzzer starts
-//! from batches the server decodes and judges and not from random bytes alone.
+//! Writes seed inputs for the fuzz target: valid streams as the SDK sends them, so libFuzzer starts
+//! from batches the server decodes and not from random bytes alone.
 //!
 //!     cargo run --manifest-path server/fuzz/Cargo.toml --example seeds -- server/fuzz/corpus
 //!
-//! writes `<folder>/detect_stream/seed-*` (Arrow IPC streams, as `tensorquill-server detect` reads
-//! them) and `<folder>/decode_put/seed-*` (the same batches as `DoPut` messages, in the
-//! `decode_put` target's layout: each message's data header, data body and `app_metadata`, each part
-//! a 4-byte little-endian length and its bytes). Before writing, it checks that every seed decodes
-//! (`ingest::decode_put` gives step rows, `detect::detect_stream` a report), so a seed that the
-//! server would refuse is an error here and not a silent waste of the fuzzer's time.
+//! writes `<folder>/decode_put/seed-*` (`DoPut` messages, in the `decode_put` target's layout: each
+//! message's data header, data body and `app_metadata`, each part a 4-byte little-endian length and its
+//! bytes). Before writing, it checks that every seed decodes (`ingest::decode_put` gives step rows), so
+//! a seed that the server would refuse is an error here and not a silent waste of the fuzzer's time.
+//! (Until Nov 30, 2026 it also wrote `<folder>/detect_stream/seed-*`, Arrow IPC streams as
+//! `tensorquill-server detect` read them, for a target that went with the server's detectors.)
 //!
 //! The rows follow `flight.py`'s protocol 5 layout, as `tests/decode/generated_input.rs` builds
 //! them, with no randomness: a seed is the same bytes on every run.
@@ -18,14 +18,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Fields, Schema};
-use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::{FlightData, FlightDescriptor};
 use futures::TryStreamExt;
 use serde_json::{json, Value};
-use tensorquill_server::decode_guard::{self, Caught, MALFORMED_INPUT};
-use tensorquill_server::detect::{detect_stream, Thresholds};
 use tensorquill_server::ingest::decode_put;
 
 const RUN: &str = "fuzz";
@@ -110,7 +107,7 @@ fn schema() -> Arc<Schema> {
 
 /// `count` step rows of one attempt; every fifth carries the probe columns, every tenth the system,
 /// checkpoint and extra columns, and after every seventh comes a scalar-only row (`seq` set).
-/// `spike` puts a gradient spike at that step, so the detectors have something to find.
+/// `spike` puts a gradient spike at that step, so the rows hold an outlier.
 fn rows(count: i64, attempt: i64, first: i64, spike: Option<i64>) -> Vec<Value> {
     let mut out = Vec::new();
     for step in first..first + count {
@@ -168,18 +165,6 @@ fn batch(rows: &[Value]) -> RecordBatch {
     let batch = reader.next().expect("one batch").expect("the rows read");
     assert!(reader.next().is_none());
     batch
-}
-
-/// The batches as one Arrow IPC stream: what `tensorquill-server detect` reads.
-fn ipc(batches: &[RecordBatch]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut writer = StreamWriter::try_new(&mut out, &schema()).expect("a stream writer");
-    for batch in batches {
-        writer.write(batch).expect("a batch written");
-    }
-    writer.finish().expect("the stream finished");
-    drop(writer);
-    out
 }
 
 fn metadata(end: i64) -> Vec<u8> {
@@ -258,39 +243,6 @@ fn put_from_bytes(mut data: &[u8]) -> Vec<FlightData> {
         .collect()
 }
 
-/// Whether Arrow's own stream reader, unguarded by TensorQuill, panics on `bytes`; run inside the
-/// guard only so that the panic is caught and the hook stays quiet for it.
-fn arrow_reader_panics(bytes: &[u8]) -> bool {
-    let read = std::panic::AssertUnwindSafe(|| {
-        arrow::ipc::reader::StreamReader::try_new(Cursor::new(bytes), None)
-            .map(|reader| reader.collect::<Result<Vec<_>, _>>().is_ok())
-            .is_ok()
-    });
-    matches!(decode_guard::guard(read), Err(Caught::Arrow(_)))
-}
-
-/// The first stream, of `valid` with one byte set (SplitMix64 from seed 1, at most 20000 tries), on
-/// which Arrow's reader panics: a seed next to the guarded code (AQ5-R1 and AQ5-R2).
-fn ipc_that_panics_arrow(valid: &[u8]) -> Vec<u8> {
-    let mut state: u64 = 1;
-    let mut next = || {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    for _ in 0..20_000 {
-        let mut bytes = valid.to_vec();
-        let at = (next() % bytes.len() as u64) as usize;
-        bytes[at] = next() as u8;
-        if arrow_reader_panics(&bytes) {
-            return bytes;
-        }
-    }
-    panic!("no stream of one byte set panics Arrow's reader in 20000 tries")
-}
-
 fn write(folder: &Path, name: &str, bytes: &[u8]) {
     std::fs::create_dir_all(folder).expect("the seed folder");
     std::fs::write(folder.join(name), bytes).expect("a seed written");
@@ -302,7 +254,6 @@ fn main() {
             .nth(1)
             .expect("the corpus folder, as the first argument"),
     );
-    let thresholds = Arc::new(Thresholds::default());
     // (name, the batches): one batch of a few rows; a run cut into batches of 7; a resumed run (two
     // attempts, the second rewriting steps); and a run with a gradient spike.
     let mut runs: Vec<(&str, Vec<RecordBatch>)> = vec![("small", vec![batch(&rows(4, 1, 0, None))])];
@@ -312,9 +263,6 @@ fn main() {
     runs.push(("resumed", resumed.chunks(10).map(batch).collect()));
     runs.push(("spike", rows(40, 1, 0, Some(30)).chunks(16).map(batch).collect()));
     for (name, batches) in &runs {
-        let stream = ipc(batches);
-        detect_stream(Cursor::new(&stream), &thresholds).unwrap_or_else(|error| panic!("{name}: detect: {error}"));
-        write(&out.join("detect_stream"), &format!("seed-{name}"), &stream);
         let put = put_bytes(&put_messages(batches));
         let decoded =
             decode_put(put_from_bytes(&put)).unwrap_or_else(|status| panic!("{name}: decode_put: {status:?}"));
@@ -325,15 +273,13 @@ fn main() {
         assert!(steps > 0, "{name}: decode_put gave no step rows");
         write(&out.join("decode_put"), &format!("seed-{name}"), &put);
         println!(
-            "{name}: {} batches, IPC stream {} bytes, DoPut seed {} bytes, {steps} step rows",
+            "{name}: {} batches, DoPut seed {} bytes, {steps} step rows",
             batches.len(),
-            stream.len(),
             put.len()
         );
     }
-    // Two seeds Arrow panics on, which the guard must turn into errors: the small run's batch with its
-    // body cut to half (the suite's `cut_body`) for `decode_put`, and the small run's IPC stream
-    // with one byte set for `detect_stream`.
+    // A seed Arrow panics on, which the guard must turn into an error: the small run's batch with its
+    // body cut to half (the suite's `cut_body`).
     let small = &runs[0].1;
     let mut messages = put_messages(small);
     let body = messages[1].data_body.to_vec();
@@ -344,17 +290,5 @@ fn main() {
         other => panic!("the cut body: decode_put gave {:?}", other.map(|batches| batches.len())),
     }
     write(&out.join("decode_put"), "seed-malformed", &put);
-    let stream = ipc_that_panics_arrow(&ipc(small));
-    match decode_guard::offline(std::panic::AssertUnwindSafe(|| {
-        detect_stream(Cursor::new(&stream), &thresholds)
-    })) {
-        Err(error) if error.starts_with(MALFORMED_INPUT) => {}
-        other => panic!("the set byte: detect gave {other:?}"),
-    }
-    write(&out.join("detect_stream"), "seed-malformed", &stream);
-    println!(
-        "malformed: DoPut seed {} bytes, IPC stream {} bytes",
-        put.len(),
-        stream.len()
-    );
+    println!("malformed: DoPut seed {} bytes", put.len());
 }

@@ -1,6 +1,6 @@
-//! A `DoPut` stream's messages, decoded as the server decodes them (`ingest::decode_put`), and the step
-//! rows that come out judged (`detect::judge`). It must return rows or an error, never panic. A batch
-//! Arrow's reader panics on is an error (`INVALID_ARGUMENT`, a malformed record batch) since the decode
+//! A `DoPut` stream's messages, decoded as the server decodes them (`ingest::decode_put`). It must return rows
+//! or an error, never panic. (Until Nov 30, 2026 the step rows that came out were judged as well, by the server's
+//! own detectors, `detect::judge`; they were taken out.) A batch Arrow's reader panics on is an error (`INVALID_ARGUMENT`, a malformed record batch) since the decode
 //! is guarded (wave AR, lane AR-4); an `INTERNAL` status saying the decode panicked is a panic the guard
 //! caught outside Arrow, and fails the run.
 //!
@@ -10,11 +10,8 @@
 //! fuzzer spends its time on the batches and not on the descriptor's one check.
 #![no_main]
 
-use std::sync::Arc;
-
 use arrow_flight::{FlightData, FlightDescriptor};
 use libfuzzer_sys::fuzz_target;
-use tensorquill_server::detect::{judge, report, Thresholds};
 use tensorquill_server::ingest::decode_put;
 
 fn parts(mut data: &[u8]) -> Vec<Vec<u8>> {
@@ -46,19 +43,11 @@ fuzz_target!(|data: &[u8]| {
         }
         messages.push(message);
     }
-    let decoded = match decode_put(messages) {
-        Ok(decoded) => decoded,
+    match decode_put(messages) {
         // `ingest.rs`'s status for a panic the guard caught outside Arrow (`INTERNAL`).
         Err(status) if status.message() == "the decode of a message of the stream panicked" => {
             panic!("the decode panicked outside Arrow: {status:?}");
         }
-        Err(_) => return,
-    };
-    let steps: Vec<_> = decoded
-        .iter()
-        .flat_map(|batch| batch.step_rows.iter().map(|(_, rows)| rows.clone()))
-        .collect();
-    if let Ok(detectors) = judge(0, &steps, &Arc::new(Thresholds::default())) {
-        let _ = report("fuzz", 0, &detectors, 0);
+        Ok(_) | Err(_) => {}
     }
 });
