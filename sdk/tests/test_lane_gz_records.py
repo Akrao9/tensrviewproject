@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -255,9 +256,67 @@ def test_the_watcher_reads_members_longer_than_its_chunk_and_moves_only_past_wha
     tail.poll()
     assert [r["step"] for r in tail.records] == list(range(13)) and tail.left_out == 1
     assert tail._offset == len(members[0]) + 9 + len(members[1]) + len(members[2])
+    assert tail._digest.digest() == hashlib.sha256(path.read_bytes()[: tail._offset]).digest()
     with path.open("ab") as file:
         file.write(members[2][30:])
     assert tail.poll() and [r["step"] for r in tail.records][-7:] == list(range(6, 13)) and tail.restarts == 0
+    assert tail._offset == path.stat().st_size
+    assert tail._digest.digest() == hashlib.sha256(path.read_bytes()).digest()
+
+
+class _CountingPath(type(Path())):
+    """A path whose files count the bytes read through them (`read` only), in `READ`."""
+
+    READ: list = [0]
+
+    def open(self, *args, **kwargs):  # type: ignore[override]
+        opened = super().open(*args, **kwargs)
+        count = self.READ
+
+        class Counted:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def read(self, *a):
+                data = self.inner.read(*a)
+                count[0] += len(data)
+                return data
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+        return Counted(opened)
+
+
+def test_a_cut_tail_longer_than_several_chunks_is_read_once_and_then_not_until_the_file_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(evidence._Tail, "GZIP_CHUNK", 4096)
+    whole = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(3)))
+    big = sink.gzip_member(b"".join(json.dumps({**r, "pad": os.urandom(600).hex()}).encode() + b"\n"
+                                    for r in _records(60, start=3)), level=1)
+    assert len(big) > 10 * 4096
+    path = _CountingPath(tmp_path / "gzc.rank0.jsonl.gz")
+    path.write_bytes(whole + big[: len(big) - 10])  # a cut tail many chunks long, no session after it
+    tail = evidence._Tail(path, None)
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [0, 1, 2] and tail._offset == len(whole)
+    for _ in range(3):  # nothing changed: nothing of the tail is read again
+        _CountingPath.READ[0] = 0
+        tail.poll()
+        assert _CountingPath.READ[0] <= 2 * evidence._Tail.CHECKED_BYTES, _CountingPath.READ[0]
+    assert tail._digest.digest() == hashlib.sha256(whole).digest()
+    # A new session's member after the cut tail: the cut is passed over once, the member read, nothing again.
+    with path.open("ab") as file:
+        file.write(whole)
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [0, 1, 2, 0, 1, 2] and tail.left_out == 1 and tail.restarts == 0
+    assert tail._offset == path.stat().st_size
+    assert tail._digest.digest() == hashlib.sha256(path.read_bytes()).digest()
 
 
 def test_the_sender_reads_whole_members_and_its_offset_is_a_member_start(tmp_path):
