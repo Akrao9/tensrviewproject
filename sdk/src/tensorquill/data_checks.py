@@ -197,8 +197,10 @@ class EpochOrder:
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "EpochOrder":
         if self.found is not None:
             return self
-        epoch, current, count, first, shuffle, sampler_epoch, previous, previous_count, previous_epoch, previous_sampler, equal = (
-            self.epoch, self.current, self.count, self.first, self.shuffle, self.sampler_epoch, self.previous, self.previous_count, self.previous_epoch, self.previous_sampler, self.equal)
+        epoch, current, count, first, shuffle, sampler_epoch = (
+            self.epoch, self.current, self.count, self.first, self.shuffle, self.sampler_epoch)
+        previous, previous_count, previous_epoch, previous_sampler, equal = (
+            self.previous, self.previous_count, self.previous_epoch, self.previous_sampler, self.equal)
         for record in records:
             data = _data(record)
             if data is None or not ((_int(data.get("batches")) or 0) > 0):
@@ -238,8 +240,10 @@ class EpochOrder:
                     "through_step": int(record["step"]),
                 }
                 break
-        (self.epoch, self.current, self.count, self.first, self.shuffle, self.sampler_epoch, self.previous, self.previous_count, self.previous_epoch, self.previous_sampler, self.equal) = (
-            epoch, current, count, first, shuffle, sampler_epoch, previous, previous_count, previous_epoch, previous_sampler, equal)
+        self.epoch, self.current, self.count, self.first, self.shuffle, self.sampler_epoch = (
+            epoch, current, count, first, shuffle, sampler_epoch)
+        self.previous, self.previous_count, self.previous_epoch, self.previous_sampler, self.equal = (
+            previous, previous_count, previous_epoch, previous_sampler, equal)
         return self
 
 def _hashed_steps(records: list[dict[str, Any]]) -> dict[int, list[tuple[int, int, str]]]:

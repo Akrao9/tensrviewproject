@@ -995,7 +995,8 @@ class _UpdateSpikes:
         self.key, self.window, self.alpha = key, window, alpha
         # attempt, total, each parameter's update size, each parameter's gradient norm (or None), the
         # learning rates the record carries (or None), its clip calls above 1 (or None)
-        self.before: tuple[Any, float, dict[str, float], Mapping[str, Any] | None, list[float] | None, int | None] | None = None
+        self.before: tuple[Any, float, dict[str, float], Mapping[str, Any] | None, list[float] | None,
+                           int | None] | None = None
         self.not_compared: dict[str, int] | None = None
         self.compared = 0  # the pairs compared, judged or among the first `window`
         self.recent: deque[float] = deque(maxlen=window)  # the last `window` changes that were not flagged

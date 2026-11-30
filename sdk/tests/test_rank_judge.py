@@ -229,6 +229,16 @@ def test_records_of_several_ranks_or_runs_and_a_malformed_record_are_refused_as_
         judge.feed([_record(3), {**_record(4), "step": -1}])
 
 
+def test_a_judge_that_keeps_no_samples_gives_the_same_evidence_with_its_samples_empty():
+    records = [_record(s) for s in range(200)]
+    judge = ev.RankJudge(samples=False)
+    for start in range(0, 200, 30):
+        assert judge.feed(records[start:start + 30]) == "ok"
+    given, full = judge.evidence(), ev.build_evidence(records)
+    assert given["samples"] == [] and full["samples"] and judge.moe.samples == []
+    assert _text({**given, "samples": full["samples"]}) == _text(full)
+
+
 # --- costs, counted --------------------------------------------------------------------------
 
 
