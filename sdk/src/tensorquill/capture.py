@@ -1278,7 +1278,12 @@ class _WriterQueue(queue.Queue):
     The training thread puts through `offer`, which waits for the queue's lock at most `QUEUE_LOCK_SECONDS`: an
     exception raised into the training thread inside `queue.Queue.put` (at the return of `Condition.__enter__`)
     can leave the lock taken for good, and `put_nowait` would then wait on it for ever. The writer holds the
-    lock for a few microseconds a block, so a lock not free within that bound is taken as lost."""
+    lock for a few microseconds a block, so a lock not free within that bound is taken as lost and capture stops
+    (`Session._queue_lost`). Limits: a writer held inside the lock for longer (the process stopped and resumed,
+    extreme CPU starvation) is taken as lost too, where `put_nowait` waited and wrote everything; the lock was
+    seen taken in none of about 85,000 real puts. A signal handler that calls `close()` while the training thread
+    is inside `offer`'s `with` block (a few microseconds a block) finds the lock taken by its own thread, and after
+    the bound capture stops."""
 
     last_taken: Any = None
 
@@ -1291,9 +1296,10 @@ class _WriterQueue(queue.Queue):
         """Whether the lock stayed taken for `QUEUE_LOCK_SECONDS`. Only the training thread, the one signal handlers
         run on, can lose it, so once it is seen free the `with` that follows waits at most for the writer's few
         microseconds. The `with` takes it in C, with no point between its taking and the block where an exception
-        raised into this thread could come; `acquire(timeout=...)` returns to Python first, which has one (read
-        from CPython 3.12's bytecode, where handlers run at a call's return, a function's start and a backward jump;
-        the other versions CI runs are not read)."""
+        raised into this thread could come, on CPython 3.10 to 3.13 by their bytecode (SETUP_WITH, or BEFORE_WITH
+        with no periodic check); `acquire(timeout=...)` returns to Python first, which has one. On 3.14 the
+        `__enter__` call is a CALL that ends with a periodic check before SETUP_WITH, so a handler can run with the
+        lock taken and outside the block, leaving it taken: the bound then stops capture, and nothing hangs."""
         if not self.mutex.locked():
             return False
         for _ in range(100):  # the writer's hold: a few microseconds, so yield the interpreter first
@@ -1823,15 +1829,22 @@ def _install_scaler_watch(scaler: Any) -> _ScalerWatch:
     watch = _ScalerWatch(scaler.update, had_attribute)
 
     def update(*args: Any, **kwargs: Any) -> Any:
+        # Nothing is taken back here: until `_scaler_after_update` begins, the step has not ended. An exception out
+        # of the scaler's own update (the job's call, or a signal handler's while it runs) leaves the step's values
+        # pending, and the job's next `scaler.update()` ends the step with them, as before (`_take_back_step`);
+        # what `_scaler_before_update` read is read again then. A cut once the scaler's update has returned, in
+        # `_scaler_after_update` or between two sessions', takes the step back. Not told apart: a signal whose
+        # handler raises as the scaler's update returns, before the result is kept; the job sees the scaler's update
+        # raise after it had run, and the step's values stay pending as for the job's own exception.
+        sessions = list(watch.sessions)
+        ends = [session._scaler_before_update(scaler) for session in sessions]
+        out = watch.original(*args, **kwargs)
         try:
-            sessions = list(watch.sessions)
-            ends = [session._scaler_before_update(scaler) for session in sessions]
-            out = watch.original(*args, **kwargs)
             for session, end in zip(sessions, ends):
                 session._scaler_after_update(end)
         except BaseException:
-            for session in list(watch.sessions):
-                session._take_back_step()  # an exception raised into this thread cut the step's end short
+            for session in sessions:
+                session._take_back_step()  # a cut between the sessions' ends of the step
             raise
         return out
 
@@ -2241,7 +2254,13 @@ class Session:
         self._handing: Any = None  # the item `_enqueue` was last given, for `_hand_over`
         self._lock_gone = False  # the queue's lock stayed taken (`_queue_lost`): nothing puts again
         # The step `_commit` is writing into the ring, until it is committed (`_take_back_step`).
-        self._commit_cut: tuple[int, int, int, bool] | None = None
+        self._commit_cut: tuple[int, int, int, bool, int] | None = None
+        # A flush() or close() made on this thread (a signal handler's) while a step's end was being written took
+        # that step back: (its number, the count of steps committed before it), until the ring is mended
+        # (`_mend_abandoned`). The hand-over now running on this thread, with what it would set back (`_hand_over`).
+        self._commit_abandoned: tuple[int, int] | None = None
+        self._hand_over_saved: tuple[int, list[Any], list[Any]] | None = None
+        self._queue_ended = False  # close() has put the writer's end: nothing is put or flushed after it
         self._launched: Any = None  # the pinned transfer the hand-over now running started (`_hand_over`)
         self._update_moved = False  # the hand-over now running moved the newest update row to row 0 (`_hand_over`)
         self._update_spare: torch.Tensor | None = None  # row 0 of `_ring_update` as it was before that move
@@ -4033,6 +4052,8 @@ class Session:
         if self._stopped:
             self._count_stopped(step)
             return
+        if self._commit_abandoned is not None:
+            self._mend_abandoned()  # a flush() or close() inside the last step's end took it back (a handler that raised)
         self._take_traced_late()  # on the step it followed, before that step can be written below
         if self._launch_read is None or self._launch_parked:
             self._start_launch_read()  # the end of the first step: the launch's second read (contract 2)
@@ -4094,7 +4115,7 @@ class Session:
         # From here to the store of `_commit_cut = None` below the step is not committed: an exception raised
         # into this thread in between (a signal handler's: `sys.exit` in a SIGTERM handler, Ctrl-C) takes it back
         # whole (`_take_back_step`, called by the hooks and `step()` that end a step).
-        self._commit_cut = (row, current, self._steps_committed, self._probe_off_written)
+        self._commit_cut = (row, current, self._steps_committed, self._probe_off_written, threading.get_ident())
         if has_act and self._grads_recorded:
             torch._foreach_copy_((self._ring_act[row], self._grad_ring()[row]), (self._act, self._grad))
             torch._foreach_zero_((self._act, self._grad))
@@ -4191,6 +4212,9 @@ class Session:
         self._next_step = current + 1
         self._steps_committed += 1
         self._commit_cut = None  # the step is committed: this store is the point (`_take_back_step`)
+        if self._commit_abandoned is not None:
+            self._mend_abandoned()  # a flush() or close() inside this step's end took it back (a handler that returned)
+            return
         if self._phase != "train":
             # A committed training step is training stepping: whatever pause was announced is over.
             # This also clears a phase left behind by a callback that missed its end.
@@ -4227,11 +4251,15 @@ class Session:
         the flush that follows it) leaves the step written; what is thrown away then is only the next step's
         start, so its record has no `step_time`. Not covered: a cut in the training code itself (the forward, the backward) or in PyTorch's own code between
         the optimizer's update and its hooks, whose partial values are carried into the step that ends next, as
-        before; and a cut in `step()` before its arguments are checked and converted. Never raises: the host
+        before; and a cut in `step()` before its arguments are checked and converted. Also limits: on the manual
+        path `_scaler_verdict_late` is not reset, so a late scaler verdict read for the cut step can be read for the
+        next; with two sessions on one optimizer only the session whose hook the exception came through takes its
+        step back; and a rank that takes a step back and goes on is numbered one step behind the other ranks from
+        then on (the drift check pairs ranks by step number). Never raises: the host
         stores cannot fail, and a device buffer that cannot be zeroed is said in a warning (`_warn` never raises)."""
         cut, self._commit_cut = self._commit_cut, None
         if cut is not None:
-            row, current, steps_committed, probe_off_written = cut
+            row, current, steps_committed, probe_off_written, _ = cut
             for name in _RING_LISTS:
                 del getattr(self, name)[row:]
             self._next_step, self._steps_committed, self._probe_off_written = current, steps_committed, probe_off_written
@@ -4239,7 +4267,8 @@ class Session:
         self._grads_recorded = self._clip_recorded = self._update_recorded = False
         self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
         self._stepped = self._foreign_stepped = False
-        lost = sorted(self._pending_scalars)
+        lost = sorted(self._pending_scalars) + [f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})"
+                                                  for _ in [0] if self._pending_checkpoint]
         self._pending_lr, self._pending_amp, self._pending_scalars, self._pending_checkpoint = None, {}, {}, {}
         if self._data_step is not None:
             self._data_step = DataStep()
@@ -4266,8 +4295,9 @@ class Session:
             _warn(f"TensorQuill could not clear a buffer of the step it took back ({_short(failed[0])}); the next "
                   "step's activation statistics or router counts may include that step's.", stacklevel=3)
         if lost:
-            shown = ", ".join(repr(n) for n in lost[:5]) + (f" and {len(lost) - 5} more" if len(lost) > 5 else "")
-            _warn(f"TensorQuill left out the scalar{'s' if len(lost) != 1 else ''} {shown}, logged for step "
+            shown = ", ".join(n if n.startswith("the checkpoint") else repr(n) for n in lost[:5]) + (
+                f" and {len(lost) - 5} more" if len(lost) > 5 else "")
+            _warn(f"TensorQuill left out {shown}, logged for step "
                   f"{self._next_step}: an exception raised during that step's end (as a signal handler's) cut it short, "
                   "so its record is not written and the next step ended takes its number.", stacklevel=3)
 
@@ -4297,9 +4327,14 @@ class Session:
         writer thread writes them as it writes step records: `flush()` does not wait for the file."""
         if self._closed_call("flush()"):
             return
+        skip, abandon = self._entered_inside_step_end("flush()")
+        if skip:
+            return
         self._take_traced_late()
         self._flush(hold_newest=False)
         self._put_scalar_records()
+        if abandon is not None:
+            self._commit_abandoned = abandon
 
     def _put_scalar_records(self) -> None:
         """Queue the scalar-only records no block of steps took, in a block with no steps (`_decode`).
@@ -4336,24 +4371,73 @@ class Session:
         said = [getattr(self, name).copy() for name in _NOTES_SAID]
         self._handing = self._launched = None
         self._update_moved = False
+        outer, self._hand_over_saved = self._hand_over_saved, (threading.get_ident(), saved, said)
         try:
             hand(*args, **kwargs)
         except BaseException:
-            item = self._handing
-            held = None if item is None else self._queue.holds(item)
-            if held is None and item is not None:
-                self._queue_lost()
-            elif not held:
-                for name, value in zip(_RING_STATE + _NOTES_SAID, saved + said):
-                    setattr(self, name, value)
-                try:
-                    if self._update_moved and self._update_spare is not None:
-                        self._ring_update[0].copy_(self._update_spare)
-                    if self._launched is not None:
-                        self._launched.drop()
-                except Exception:  # noqa: BLE001  the training's own exception is what goes on
-                    pass
+            self._set_back_unless_put(saved, said)
             raise
+        finally:
+            self._hand_over_saved = outer
+
+    def _set_back_unless_put(self, saved: list[Any], said: list[Any]) -> None:
+        """`_hand_over`'s setting back: the ring as `saved` and `said` hold it, unless the item was put."""
+        item = self._handing
+        held = None if item is None else self._queue.holds(item)
+        if held is None and item is not None:
+            self._queue_lost()
+        elif not held:
+            for name, value in zip(_RING_STATE + _NOTES_SAID, saved + said):
+                setattr(self, name, value)
+            try:
+                if self._update_moved and self._update_spare is not None:
+                    self._ring_update[0].copy_(self._update_spare)
+                if self._launched is not None:
+                    self._launched.drop()
+            except Exception:  # noqa: BLE001  the training's own exception is what goes on
+                pass
+
+    def _entered_inside_step_end(self, what: str) -> tuple[bool, tuple[int, int] | None]:
+        """`flush()` or `close()` called on the thread that is ending a step, part way (a signal handler's, as a
+        SIGTERM handler that closes the session before it exits): the ring is half written or half handed over.
+
+        In `_commit`'s writing of the step, that step is taken back first (`_take_back_step`), said once in a
+        warning, and the call goes on with the ring as it was before the step. If the handler then returns
+        instead of raising, the rest of that `_commit` writes the step into a ring that was handed over; the next
+        flush or step end throws that away (`_mend_abandoned`): the step is not written, and the next one takes
+        its number. In a hand-over, `close()` sets the ring back unless its item was put (`_set_back_unless_put`)
+        and closes; what the hand-over does after the handler returns, on a closed session, is passed over
+        (`_queue_ended`). Returns whether to do nothing (a `flush()` inside a hand-over: the hand-over under way
+        hands the ring over, or is set back if the handler raises, and a later flush does it), and the mark the
+        caller sets once its own flush is done (`_commit_abandoned`), or None."""
+        me = threading.get_ident()
+        cut = self._commit_cut
+        if cut is not None and cut[4] == me:
+            current, committed = cut[1], cut[2]
+            self._take_back_step()
+            _warn(f"TensorQuill took step {current} back: {what} was called (from a signal handler) while that step's "
+                  "end was being written, so its record is not written and the next step ended takes its number.",
+                  stacklevel=4)
+            return False, (current, committed)
+        running = self._hand_over_saved
+        if running is not None and running[0] == me:
+            if what == "flush()":
+                return True, None
+            self._hand_over_saved = None
+            self._set_back_unless_put(running[1], running[2])
+        return False, None
+
+    def _mend_abandoned(self) -> None:
+        """After a step taken back by a `flush()` or `close()` inside its end (`_entered_inside_step_end`): what the
+        rest of that `_commit` wrote into the ring once the handler returned is thrown away, and the step number
+        and count are set back. That flush left the ring empty, so it is emptied again. Run where that `_commit`
+        reaches its commit point (the handler returned), else at the next step end or flush (it raised). One test
+        of an attribute a step end, nothing more in normal running."""
+        current, committed = self._commit_abandoned
+        self._commit_abandoned = None
+        for name in _RING_LISTS:
+            del getattr(self, name)[:]
+        self._next_step, self._steps_committed = current, committed
 
     def _clear_ring_lists(self) -> None:
         self._steps = []
@@ -4388,8 +4472,10 @@ class Session:
         changes. After a stop nothing is drained: the value is lost with its step (a stated limit)."""
         if self._error is not None and not self._stopped:
             self._stop(self._error)
-        if self._stopped:
+        if self._stopped or self._queue_ended:
             return
+        if self._commit_abandoned is not None:
+            self._mend_abandoned()
         self._take_traced_late()
         self._say_new_trainable()
         try:
@@ -4397,6 +4483,8 @@ class Session:
         except Exception as error:  # noqa: BLE001
             if _from_signal_handler(error):
                 raise  # the job's own (an alarm's timeout), not the flush's: set back and raised on (`_hand_over`)
+            if self._queue_ended:
+                return  # a hand-over a handler's close() interrupted, going on over a closed session: passed over
             self._stop(error, f"moving a block of steps off the device raised {_short(error)}", reason="flush_error")
 
     def _take_unfrozen(self) -> None:
@@ -5091,6 +5179,8 @@ class Session:
 
     def _enqueue(self, item: Any) -> None:
         """`_put`'s hand-over, for a block or a pinned path's item (`_Pending`): never waits while training."""
+        if self._queue_ended:
+            return  # after close() put the writer's end (a hand-over a signal handler's close() interrupted, going on)
         self._handing = item
         # In `close()` no training step waits, and a writer that is slow but working gets until the close's
         # deadline to make room for the last block.
@@ -5421,6 +5511,9 @@ class Session:
             # copies of the queue and the ring are dropped with the session.
             self._replica_group = None
             return
+        # Called from a signal handler in the middle of a step's end: that step is taken back, or the hand-over under
+        # way set back, before the ring is flushed (`_entered_inside_step_end`).
+        _, abandon = self._entered_inside_step_end("close()")
         # Everything close() waits for shares this one budget: the writer, the beat file's last beat and the
         # stop notice (`_seconds`: less, from the `atexit` close's own budget).
         budget = CLOSE_SECONDS if _seconds is None else max(0.0, min(CLOSE_SECONDS, _seconds))
@@ -5434,8 +5527,11 @@ class Session:
             # No block of step records was left to carry them (no step since the last flush, or
             # none at all): a block with no steps does (`_decode`).
             self._put_scalar_records()
+        if abandon is not None:
+            self._commit_abandoned = abandon
         if not self._stopped:
             done = self._queue.offer(None, max(deadline - time.monotonic(), 0.0))
+            self._queue_ended = True
             if done == "locked":
                 self._queue_lost()
             elif done == "full":
