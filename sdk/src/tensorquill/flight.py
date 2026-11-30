@@ -738,7 +738,11 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
     record["step"] = row["step"]
     if seq is not None:
         record["seq"] = seq
-    extra = json.loads(row["extra_json"]) if row.get("extra_json") else {}
+    unread: dict[str, str] = {}
+    extra = _text_back(row, "extra_json", "extra_json", unread) if row.get("extra_json") else {}
+    if not isinstance(extra, dict):
+        unread.setdefault("extra_json", "extra_json is not a JSON object")
+        extra = {}
     for key, (column, convert) in _FIELDS.items():
         if key in _STRUCT_MAPS:
             pairs = row.get(column)
@@ -746,18 +750,24 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
                 refused = extra.pop(key) if isinstance(extra.get(key), dict) else None
                 record[key] = _structs_back(pairs, refused)
             elif row.get(_JSON_COLUMNS[key]) is not None:
-                record[key] = json.loads(row[_JSON_COLUMNS[key]])
+                value = _text_back(row, _JSON_COLUMNS[key], key, unread)
+                if key not in unread:
+                    record[key] = value
             continue
         if key == "probe":
             if row.get(column) is not None:
-                record[key] = _probe_back(row)
+                _text_back(row, column, key, unread)  # said here when its text is not JSON
+                if key not in unread:
+                    record[key] = _probe_back(row)
             continue
         value = row.get(column)
         if value is None:
             if key in _ALWAYS and seq is None:
                 record[key] = None
         elif convert in (_json, _ordered_json):
-            record[key] = json.loads(value)
+            value = _text_back(row, column, key, unread)
+            if key not in unread:
+                record[key] = value
         elif column in _MAP_COLUMNS:
             record[key] = {k: _plain(v) for k, v in value}  # an empty map stays a dict
         else:
@@ -770,7 +780,26 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
             if key in record and isinstance(extra.get(key), dict):
                 record[key] = {**record[key], **extra.pop(key)}
         record.update(extra)
+    if unread:
+        record[COLUMNS_NOT_READ] = unread
     return record
+
+
+# The key a record read back from a part carries when a JSON-text column of its row held text that is not JSON
+# (a sender other than this SDK's can write one): the record's key, or "extra_json", to why. The field is then
+# absent from the record, as the server's Rust detectors read such a row (no checkpoint on that record, say),
+# and the rest of the row is read. Before Nov 30, 2026 the reader raised there, and a store holding such a row
+# could not be read at all.
+COLUMNS_NOT_READ = "columns_not_read"
+
+
+def _text_back(row: Mapping[str, Any], column: str, key: str, unread: dict[str, str]) -> Any:
+    """`row[column]` parsed as JSON, or None with `unread[key]` saying why when it is not JSON text."""
+    try:
+        return json.loads(row[column])
+    except (TypeError, ValueError) as error:
+        unread[key] = f"{column} is not JSON text ({type(error).__name__}: {str(error)[:120]})"
+        return None
 
 
 def _structs_back(pairs: Iterable[tuple[str, Any]], refused: Mapping[str, Any] | None) -> dict[str, Any]:
