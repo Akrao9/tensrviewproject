@@ -1071,14 +1071,15 @@ def test_after_an_undone_close_nothing_new_is_recorded_and_the_pending_value_kee
 @pytest.mark.parametrize("cuts", [1, 2])
 @pytest.mark.parametrize("name", ["_attach_pending", "close"])
 def test_a_close_cut_at_any_line_before_the_writer_is_told_to_end_keeps_what_was_pending(tmp_path, name, cuts):
-    """A close() cut at each line of `_attach_pending` (and of `close()` up to the writer being told to end), once or
+    """A close() cut at each line of `_attach_pending` (and of `close()` from marking itself closed, round 6, up to the
+    writer being told to end), once or
     twice, then the close that finishes: every step written once, the value pending at the first close on the newest
     step exactly once, the scalar-only record written once, and the file closed. On 5cf8c24 a cut in
     `_attach_pending` after it had taken the value out lost it."""
     code, lines = _code_lines(name)
     if name == "close":
         source = inspect.getsource(capture).splitlines()
-        start = next(n for n in lines if source[n - 1].strip() == "for undo in (")
+        start = next(n for n in lines if source[n - 1].strip() == "self._closed, self._close_owed = True, False")
         end = next(n for n in lines if n > start and source[n - 1].strip() == "except BaseException:")
         lines = [n for n in lines if start <= n < end]
     fired = 0
@@ -1111,3 +1112,33 @@ def test_a_close_cut_at_any_line_before_the_writer_is_told_to_end_keeps_what_was
         assert session.writer_error is None, f"line {line}: {session.writer_error!r}"
         _closed_after_undo(path)
     assert fired >= 3
+
+
+def test_a_warning_an_undone_close_held_is_given_by_the_close_that_finishes(tmp_path):
+    """A value logged after `flush()` with no step in memory is left out at close with one warning, held until the
+    writer has ended (`_close_said`). A close cut short after it had held that warning, in its scalar-only records,
+    and undone: the close that finishes gives it. On b258a57 the undo dropped the held warning and the value was
+    already marked said, so no close said it."""
+    import warnings
+
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    path = tmp_path / "said.jsonl"
+    session = tensorquill.init(model, run_id="said", every=50, sink=JsonlSink(path), heartbeat_seconds=None)
+    for _ in range(3):
+        opt.zero_grad()
+        model(torch.randn(3, 4)).sum().backward()
+        opt.step()
+    session.flush()
+    session.log(after_flush=1.0)
+    code, lines = _code_lines("_put_scalar_records")
+    fired = [False]
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        with pytest.raises(Cut), _cut_at(code, lines[0], fired):
+            session.close()
+        assert fired[0] and session._close_owed
+        session.close()
+    left_out = [w for w in said if "left out" in str(w.message) and "after_flush" in str(w.message)]
+    assert len(left_out) == 1, [str(w.message)[:80] for w in said]
+    assert read_end_marker(path)["state"] == "closed"

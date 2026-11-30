@@ -5506,17 +5506,19 @@ class Session:
         `close()` or during it."""
         if self._closed and not self._close_owed:
             return
-        self._closed, self._close_owed = True, False
-        _open_sessions.discard(self)  # closed now: the `atexit` close passes it by
         # From here to the writer being told to end, an exception raised into this thread (a second Ctrl-C, a signal
         # whose handler raises while a handler's close() runs) undoes this close: it stays closed to every other
         # call (no step, `log`, `data` or `flush()` is taken), and owes its end (`_close_owed`), so a later
         # close(), the job's or the atexit one, runs it again: it flushes what is left (a cut hand-over is set back,
-        # `_hand_over`; a value pending stays pending, `_attach_pending`) and closes. Not undone: a cut in the call
+        # `_hand_over`; a value pending stays pending, `_attach_pending`; a warning it held, as for a value left out,
+        # is given by it, `_close_said`) and closes. The session is marked closed inside the undo, so no line between
+        # that mark and the undo can be cut without it. Not undone: a cut in the call
         # that tells the writer to end (`offer`) or after it, while close() waits for the writer up to its bound, where
         # a second Ctrl-C most likely lands: the steps already handed over are written as far as the writer gets
         # before the process exits, and the file reads as not closed.
         try:
+            self._closed, self._close_owed = True, False
+            _open_sessions.discard(self)  # closed now: the `atexit` close passes it by
             for undo in (
                 lambda: datawait.unwatch(self),
                 lambda: [handle.remove() for handle in self._optimizer_handles],
@@ -5546,7 +5548,9 @@ class Session:
             deadline = time.monotonic() + budget
             if not self._stopped:
                 self._close_by = deadline  # the last block may wait for room, up to the deadline (`_put`)
-                self._close_said = []  # a value left out for want of a step is said below, unless capture stops
+                # A value left out for want of a step is said below, unless capture stops; what an undone close had
+                # to say is kept for this one.
+                self._close_said = [] if self._close_said is None else self._close_said
                 self._take_traced_late()
                 self._attach_pending()  # logged after the last step ended: on that step (`log`)
                 self._flush(hold_newest=False)  # the public `flush()` does nothing once closed
@@ -5557,7 +5561,7 @@ class Session:
                 self._commit_abandoned = abandon
             room = max(deadline - time.monotonic(), 0.0)  # inside the undo: its calls are points where a cut can come
         except BaseException:
-            self._close_owed, self._close_by, self._close_said = True, None, None
+            self._closed, self._close_owed, self._close_by = True, True, None
             _open_sessions.add(self)
             raise
         if not self._stopped:
