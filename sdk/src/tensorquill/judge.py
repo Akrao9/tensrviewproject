@@ -1,0 +1,1408 @@
+"""The judge: the Python detectors over a server's store, and `python -m tensorquill serve`.
+
+From 0.1.0's one-engine work the detectors run in Python only. A server started with `--no-detect` and
+`TENSORQUILL_JUDGE_TOKEN` stores what it receives and judges nothing; the judge (`Judge`) reads the parts it
+stored, judges each rank with a `RankJudge`, and hands every rank's report and the run's cross-rank object
+back over the server's judge intake (`PUT /v1/judge/...`, server/README.md, "The judge's intake"). The
+server stays the store's one writer: the judge never writes into the store.
+
+`python -m tensorquill serve <the server's own flags>` (`serve_main`) is the one command: it starts the
+server as a child with `--no-detect`, an HTTP listener and a fresh token in the child's environment only,
+passes the server's own lines through unchanged, and runs the judge beside it in this process.
+
+What a report holds (`report_from_evidence`) is what the Rust detectors' report held (`fn report` in
+server/src/detect.rs), made from `RankJudge.evidence()`, with one key more, `"engine": "python"`. Read back
+through `read_server_report` and `_report_evidence` it gives the evidence `build_evidence` gives on the same
+records, but for the keys a report never carried (the per-step samples, the weight trends, the router names
+and sizes and `top_k`, `superseded_rows`, one rank's own `replica`, `memory` in one rank's view) and three
+values a report cannot carry as they are: a NaN or an infinity is `null` (as in the Rust report), a string
+with a lone surrogate has U+FFFD in its place, and an integer too large for a double is `null`.
+
+This module imports only the standard library and the package's core at its top; pyarrow is imported where
+a part is read, and `serve` says which extra to install when it is missing.
+"""
+
+from __future__ import annotations
+
+import copy
+import http.client
+import json
+import math
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Mapping
+
+from . import evidence as _ev
+from .data_checks import (
+    DATA_STALL_STEPS,
+    DUPLICATE_WINDOW,
+    ORDER_COMPARE,
+    ORDER_MIN_BATCHES,
+    SCHEDULER_SLACK,
+    _hashed_steps,
+    _ranks_compared,
+    detect_duplicate_batches,
+)
+from .evidence_system import (
+    INPUT_RISE,
+    INPUT_SHARE,
+    INPUT_WINDOW,
+    MEMORY_GROWTH_BYTES,
+    MEMORY_GROWTH_FRACTION,
+    MEMORY_GROWTH_READINGS,
+    MEMORY_RESERVED_FRACTION,
+    THROTTLE_REPORTED,
+)
+from .identity import is_scalar_record
+
+ENGINE = "python"
+TOKEN_ENV = "TENSORQUILL_JUDGE_TOKEN"
+DEFAULT_INTERVAL = 2.0
+# The address `serve` gives the server when neither --http-listen nor --ui is given (D17 of the read API's
+# contract: `--ui` turns on `--http-listen 127.0.0.1:50052`; this server has no `--ui` yet).
+DEFAULT_HTTP = "127.0.0.1:50052"
+FLIGHT_EXTRA = "pip install 'tensorquill[flight]'"
+
+# Each part the judge reads, appended here when it is a list (tests read it), and one JSON line a part in
+# the file this variable names: how a test counts the reads of a `serve` command in another process.
+PART_READS: list[dict[str, Any]] | None = None
+PART_READS_ENV = "TENSORQUILL_JUDGE_READS"
+
+
+# --- the report ------------------------------------------------------------------------------------
+
+
+def report_thresholds(options: Mapping[str, Any]) -> dict[str, Any]:
+    """The thresholds a report lists as applied: the six options (`THRESHOLD_NAMES`, `top_k` as a report gives
+    it, None for "what the run recorded") and every fixed constant the Rust report listed
+    (`Thresholds::applied` in detect.rs), by the same names. `read_server_report` reads `spike_sustain`."""
+    six = {**_ev.THRESHOLD_DEFAULTS, **{k: v for k, v in options.items() if k in _ev.THRESHOLD_NAMES}}
+    six["top_k"] = _ev._top_k_option(six["top_k"])
+    fixed = {
+        "activation_dead_rise": _ev.ACT_DEAD_RISE, "activation_drift_factor": _ev.ACT_DRIFT_FACTOR,
+        "activation_spike_factor": _ev.ACT_SPIKE_FACTOR, "attention_collapse_ratio": _ev.ATTN_COLLAPSE_RATIO,
+        "attention_logit_factor": _ev.ATTN_LOGIT_FACTOR, "attention_min_history": _ev.ATTN_MIN_HISTORY,
+        "attention_sustain": _ev.ATTN_SUSTAIN, "attention_uniform": _ev.ATTN_UNIFORM,
+        "attention_uniform_rise": _ev.ATTN_UNIFORM_RISE, "attention_window": _ev.ATTN_WINDOW,
+        "data_stall_steps": DATA_STALL_STEPS, "diversity_drop": _ev.DIVERSITY_DROP,
+        "duplicate_window": DUPLICATE_WINDOW, "input_rise": INPUT_RISE, "input_share": INPUT_SHARE,
+        "input_window": INPUT_WINDOW, "memory_growth_bytes": MEMORY_GROWTH_BYTES,
+        "memory_growth_fraction": MEMORY_GROWTH_FRACTION, "memory_growth_readings": MEMORY_GROWTH_READINGS,
+        "memory_reserved_fraction": MEMORY_RESERVED_FRACTION, "order_compare": ORDER_COMPARE,
+        "order_min_batches": ORDER_MIN_BATCHES, "overload_jump": _ev.OVERLOAD_JUMP,
+        "resume_lr_tolerance": _ev.RESUME_LR_TOLERANCE, "scale_floor": _ev.SCALE_FLOOR,
+        "scale_skip_run": _ev.SCALE_SKIP_RUN, "scheduler_slack": SCHEDULER_SLACK, "spike_factor": _ev.SPIKE_FACTOR,
+        "spike_sustain": _ev.SPIKE_SUSTAIN, "spike_window": _ev.SPIKE_WINDOW, "stall_steps": _ev.STALL_STEPS,
+        "throttle_reported": list(THROTTLE_REPORTED), "update_alpha": _ev.UPDATE_ALPHA,
+    }
+    return dict(sorted({**fixed, **six}.items()))
+
+
+_SPELLED = ("nan", "inf", "-inf")
+
+
+def _context_nulls(incident: dict[str, Any]) -> dict[str, Any]:
+    """An incident whose scalar context (`scalars`) gives a value that is not finite as null, as the Rust report did:
+    a rank's parts give the capture's spelling of one ("nan"), and its file a float, which a report carries as null
+    either way."""
+    context = incident.get("scalars")
+    if isinstance(context, Mapping):
+        incident["scalars"] = {
+            name: ({key: (None if isinstance(value, str) and value in _SPELLED else value) for key, value in entry.items()}
+                   if isinstance(entry, Mapping) else entry)
+            for name, entry in context.items()}
+    return incident
+
+
+def report_from_evidence(
+    evidence: Mapping[str, Any],
+    *,
+    attempt: int,
+    last_step: int | None,
+    steps: int,
+    rebuilds: int = 0,
+    moe_flagged: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One rank's report, as the server stores it as `rank=<rank>/incidents.json`, from the evidence of a
+    `RankJudge` fed that rank's records (one-engine contract J5: the inverse of what `read_server_report`
+    and `_report_evidence` read).
+
+    `attempt` and `last_step` are those of the newest part the judge was fed, as its name gives them: what
+    `read_server_report` calls current, and what the intake compares with the store (I5, I5b). `steps` is
+    how many records were judged (readers ask only whether it is 0), `rebuilds` how often the rank was
+    judged again from its first part. `moe_flagged` is `{"samples", "last_step"}` of the MoE samples with
+    an overloaded or dead expert (`RankJudge.moe_flagged`).
+
+    The incidents are the evidence's own (with `class`, and `scalars` where a step had them), less any read
+    from a status, which a report never holds. `kind_checks` is the evidence's entry for each kind the report
+    covers (`SERVER_KINDS`, listed under `checked`), `replica_drift`'s as `build_evidence` gives it for one
+    rank; the other kinds are the reader's to work out from the status (`other_kind_checks`). The value is not
+    made safe for the wire here: `report_body` does that."""
+    incidents = [_context_nulls(dict(i)) for i in evidence.get("incidents") or ()
+                 if isinstance(i, Mapping) and i.get("kind") not in _ev._STATUS_INCIDENT_KINDS]
+    checks = evidence.get("kind_checks") or {}
+    options: dict[str, Any] = {name: evidence[name] for name in ("overload_threshold", "starve_window", "starve_ratio")
+                               if name in evidence}
+    if isinstance(evidence.get("thresholds"), Mapping):
+        options.update(evidence["thresholds"])
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "source": "tensorquill-server",
+        "engine": ENGINE,
+        "run_id": evidence.get("run_id"),
+        "rank": evidence.get("rank"),
+        "attempt": attempt,
+        "last_step": last_step,
+        "steps": steps,
+        "rebuilds": rebuilds,
+        "checked": list(_ev.SERVER_KINDS),
+        "not_checked": [dict(item) for item in evidence.get("not_checked") or ()],
+        "kind_checks": {kind: dict(checks[kind]) for kind in _ev.SERVER_KINDS if isinstance(checks.get(kind), Mapping)},
+        "thresholds": report_thresholds(options),
+        "moe_flagged": dict(moe_flagged) if moe_flagged is not None else {"samples": 0, "last_step": None},
+        "memory": evidence.get("memory"),
+        "head_trends": dict(evidence["head_trends"]) if evidence.get("head_trends") else None,
+        "incidents": incidents,
+    }
+    for key in ("moe_source", *_ev.MEASUREMENT_BLOCKS, "skipped_updates", "checkpoint_tensors"):
+        if isinstance(evidence.get(key), Mapping) and evidence[key]:
+            report[key] = dict(evidence[key])
+    return report
+
+
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def wire_safe(value: Any) -> Any:
+    """`value` as every reader of the server reads it back (I3b; serde_json's rules): a float that is not
+    finite, and an integer a double cannot hold, as null (the Rust report wrote null for both); a string or a
+    key with a lone surrogate (Python's `json` reads the escape of one into a string) with U+FFFD in its
+    place, since the intake refuses the escape `json.dumps` would write for it. A tuple is a list, and a key
+    that is not text is its `str`, as `json.dumps` writes it."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, int):
+        try:
+            float(value)
+        except OverflowError:
+            return None
+        return value
+    if isinstance(value, str):
+        return _LONE_SURROGATE.sub("\ufffd", value)
+    if isinstance(value, Mapping):
+        return {wire_safe(key if isinstance(key, str) else json.dumps(key)): wire_safe(item)
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [wire_safe(item) for item in value]
+    return wire_safe(str(value))
+
+
+def report_body(document: Mapping[str, Any]) -> bytes:
+    """A report or a cross-rank object as the bytes of one PUT: strict JSON in UTF-8, made safe by `wire_safe`."""
+    return json.dumps(wire_safe(document), ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
+# --- the cross-rank object -------------------------------------------------------------------------
+
+# What the replica comparison reads of an observation (`_observation_read`, `_compare_one_group`, `_attribution`),
+# and of each of its parameters: the rest of an observation is not kept.
+_OBSERVATION_KEYS = ("v", "launch", "group", "device", "projection", "signature", "params", "unread")
+_PARAMETER_KEYS = ("fp", "sig", "shape", "dtype")
+_IDENTITY = ("schema_version", "run_id", "rank", "attempt", "step")
+
+
+def _replica_part(record: Mapping[str, Any]) -> dict[str, Any]:
+    """What the replica comparison reads of a record: its identity, its gathered spread (`replica_spread*`) and its
+    observation with only the keys the comparison reads."""
+    part = {key: value for key, value in record.items()
+            if key in _IDENTITY or (key.startswith("replica") and key != "replica")}
+    observation = record.get("replica")
+    if isinstance(observation, Mapping):
+        kept = {key: observation[key] for key in _OBSERVATION_KEYS if key in observation}
+        if isinstance(kept.get("params"), Mapping):
+            kept["params"] = {name: ({key: row[key] for key in _PARAMETER_KEYS if key in row}
+                                     if isinstance(row, Mapping) else row) for name, row in kept["params"].items()}
+        part["replica"] = kept
+    elif "replica" in record:
+        part["replica"] = observation
+    return part
+
+
+def _observed(record: Mapping[str, Any]) -> bool:
+    return _ev._observation(record) is not None or _ev._held_spread_table(record) is not None
+
+
+def _hashed(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """A record's batch, as `_hashed_steps` reads it, with nothing else: None when it drew no hashed batch."""
+    data = record.get("data")
+    if not isinstance(data, Mapping) or not isinstance(data.get("batch_hash"), str) or not data.get("batch_hash"):
+        return None
+    return {"run_id": record.get("run_id"), "rank": record.get("rank", 0), "attempt": record.get("attempt", 0),
+            "step": record["step"],
+            "data": {key: data[key] for key in ("batches", "batch_hash", "data_rank") if key in data}}
+
+
+_GENERATIONS = iter(range(1, 2**62))
+
+
+class RankCross:
+    """What one rank gives its run's cross-rank object (contract J6), kept between looks: its last
+    `DUPLICATE_WINDOW` steps with a batch hash, as `detect_duplicate_batches` reads them (the effective run's, in
+    step order), and the records holding a replica observation or a gathered spread that its run's comparison
+    has not taken yet (`pending`), each with only what the comparison reads (`_replica_part`). The comparison
+    (`RunReplica`) keeps the observations it was given, so a rank keeps none.
+
+    `feed` takes the records of the rank's next part, as its `RankJudge` takes them forward (a feed the judge took
+    forward never replaces a step, so the window is appended to). `whole` makes one from every part of the rank,
+    the attempts resolved over all of them as `resolve_attempts` resolves them, one part's records alive at a
+    time. A new one has a new `generation`, which tells the run's comparison to forget the rank's earlier
+    observations first. `names` are the parts it was fed, `newest` the attempt and last step of the newest of
+    them (what its share of the object covers)."""
+
+    def __init__(self, rank: int) -> None:
+        self.rank = rank
+        self.generation = next(_GENERATIONS)
+        self.hashed: deque[tuple[int, int, str]] = deque(maxlen=DUPLICATE_WINDOW)
+        self.pending: list[dict[str, Any]] = []
+        self.names: set[str] = set()
+        self.newest: tuple[int, int] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]], name: str | None = None) -> None:
+        training = [r for r in records if not is_scalar_record(r) and r.get("rank", 0) == self.rank]
+        self.hashed.extend(_hashed_steps(_ev.resolve_attempts(training)).get(self.rank, []))
+        self.pending.extend(_replica_part(r) for r in training if _observed(r))
+        if name is not None:
+            self.names.add(name)
+
+    @classmethod
+    def whole(cls, rank: int, chunks: Iterable[tuple[str, Iterable[Mapping[str, Any]]]]) -> "RankCross":
+        """Every part of a rank, as `(name, records)` in the store's order: the batches are kept (each with only its
+        hash, share and identity) and each attempt's first step, so that the attempts are resolved over the whole
+        rank once every part was read; the observations go to `pending` as they come."""
+        built = _Whole(rank)
+        for name, records in chunks:
+            built.add(name, records)
+        return built.finish()
+
+
+class RunReplica(_ev._ReplicaObservations):
+    """One run's replica comparison kept between looks (`compare_replicas`'s rules, `_ReplicaObservations`), given
+    each rank's observations as they come (`take`), and able to forget a rank (`forget`) that is judged again.
+
+    What a look costs is what is new: each launch and step's share of the result (`_cell`) is kept, and made again
+    only when an observation or a gathered spread of that launch and step came; the result is then put together
+    from the kept shares (a sort of every step entry). A launch and step whose every entry is complete and that
+    holds every rank seen observing under its launch is final: its observations are let go, each kept as a digest
+    of its JSON, and only its share is kept. Observations of a step still missing a rank are kept until it comes
+    (all of them, for a rank that never reports). A rank judged again (`forget`, then `take` of all its records,
+    then `settle`) that gives a final step the same observation leaves it final; anything else that touches a final
+    step (another observation, a gathered spread that changes what it covers, a rank that no longer gives it) sets
+    `spoiled`: the comparison must then be made again from every rank's records.
+
+    Measured on an M1 Pro, Nov 30, 2026 (load average 7 to 180 from other work), with observations at every step
+    and 50 new steps a rank: a look took 0.044 s and 0.15 s at 6,500 and 65,000 steps of 2 ranks of 20
+    parameters (690 MB at the most), and 0.31 s and 0.93 s for 8 ranks (50 and 20 parameters), against 27 s and
+    1.36 GB at 65,000 steps of 2 ranks when every step was compared again at each look."""
+
+    def __init__(self, tolerance: float) -> None:
+        super().__init__(tolerance)
+        self.shares: dict[tuple[Any, int], Any] = {}
+        self.touched: set[tuple[Any, int]] = set()
+        self.final: set[tuple[Any, int]] = set()
+        self.observing: dict[Any, set[int]] = {}  # launch: every rank that sent an observation under it
+        self.rank_covers: dict[int, dict[Any, dict[str, set[str]]]] = {}
+        self.forgotten: dict[int, set[tuple[Any, int]]] = {}  # final steps a forgotten rank is to give again
+        self.covers_before: dict[Any, Any] = {}
+        self.spoiled = False
+
+    def _touch(self, key: tuple[Any, int]) -> None:
+        if key in self.final:
+            self.spoiled = True
+        self.touched.add(key)
+
+    def take(self, rank: int, records: Iterable[Mapping[str, Any]]) -> None:
+        """One rank's next records (`_replica_part` of each, in the rank's order)."""
+        given = _ev._ReplicaObservations(self.tolerance)
+        given.keeps = self.keeps  # which attempt keeps a launch is the run's
+        given.feed(records)
+        for key, seen in given.cells.items():
+            for number, observation in seen.items():
+                self.observing.setdefault(key[0], set()).add(number)
+                if key in self.final:
+                    if self.cells[key].get(number) == _digest(observation):
+                        self.forgotten.get(number, set()).discard(key)  # the same observation given again
+                    else:
+                        self.spoiled = True
+                    continue
+                self._touch(key)
+                self.cells.setdefault(key, {})[number] = observation
+        for key, held in given.covers.items():
+            mine = self.rank_covers.setdefault(rank, {}).setdefault(key, {"covered": set(), "over": set()})
+            total = self.covers.setdefault(key, {"covered": set(), "over": set()})
+            before = {part: set(total[part]) for part in ("covered", "over")}
+            for part in ("covered", "over"):
+                mine[part] |= held[part]
+                total[part] |= held[part]
+            if key[0] is not None and total != before and key not in self.covers_before:
+                self._touch((key[0][0], key[1]))
+        for key, ranks in given.aside.items():
+            self.aside.setdefault(key, set()).update(ranks)
+        self.legacy.extend(given.legacy)
+        self.made = None
+
+    def forget(self, rank: int) -> None:
+        """Everything the rank gave, as if it had given nothing; its final steps wait for it to give them again
+        (`settle`)."""
+        for key in [key for key, seen in self.cells.items() if rank in seen]:
+            if key in self.final:
+                self.forgotten.setdefault(rank, set()).add(key)
+                continue
+            self._touch(key)
+            del self.cells[key][rank]
+            if not self.cells[key]:
+                del self.cells[key]
+                self.shares.pop(key, None)
+        for ranks in self.observing.values():
+            ranks.discard(rank)
+        for key in [key for key in self.keeps if key[1] == rank]:
+            del self.keeps[key]
+        for key in list(self.aside):
+            self.aside[key].discard(rank)
+            if not self.aside[key]:
+                del self.aside[key]
+        self.legacy = [entry for entry in self.legacy if entry.get("rank") != rank]
+        for key in self.rank_covers.pop(rank, {}):
+            if key not in self.covers_before:
+                self.covers_before[key] = copy.deepcopy(self.covers.get(key))
+            others = [mine[key] for mine in self.rank_covers.values() if key in mine]
+            if others:
+                self.covers[key] = {part: set().union(*(o[part] for o in others)) for part in ("covered", "over")}
+            else:
+                self.covers.pop(key, None)
+        self.made = None
+
+    def settle(self) -> None:
+        """After the ranks forgotten were given their records again: a final step one of them did not give again,
+        or a gathered spread that now covers otherwise, is touched; a spread that covers as before is not."""
+        for keys in self.forgotten.values():
+            for key in keys:
+                self.spoiled = True
+                self.touched.add(key)
+        self.forgotten = {}
+        for key, before in self.covers_before.items():
+            if key[0] is not None and self.covers.get(key) != before:
+                self._touch((key[0][0], key[1]))
+        self.covers_before = {}
+
+    def _cell(self, launch: Any, step: int, seen: Mapping[int, Mapping[str, Any]]) -> Any:
+        key = (launch, step)
+        if key in self.shares and key not in self.touched:
+            return self.shares[key]
+        share = super()._cell(launch, step, seen)
+        self.shares[key] = share
+        self.touched.discard(key)
+        steps = share[0]
+        if steps and all(e.get("coverage") == "complete" for e in steps) and set(seen) >= self.observing.get(launch, set()):
+            self.final.add(key)
+            self.cells[key] = {number: _digest(observation) for number, observation in seen.items()}
+        return share
+
+    def current(self) -> dict[str, Any]:
+        """The result, not copied: a caller only reads it."""
+        if self.made is None:
+            self.made = self._compare()
+        return self.made[0]
+
+
+def _digest(observation: Any) -> str:
+    """An observation as the text that tells it from another, kept for a final step in its place."""
+    return json.dumps(observation, sort_keys=True, default=repr, allow_nan=True)
+
+
+def _duplicates(ranks: Mapping[int, RankCross]) -> tuple[dict[str, Any] | None, list[int]]:
+    records = [{"rank": rank, "step": step, "data": {"batches": 1, "batch_hash": digest, "data_rank": share}}
+               for rank, cross in sorted(ranks.items()) for step, share, digest in cross.hashed]
+    found = detect_duplicate_batches(records)
+    return ({k: v for k, v in found.items() if k != "kind"} if found else None), _ranks_compared(_hashed_steps(records))
+
+
+def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: float) -> dict[str, Any]:
+    duplicates, compared = _duplicates(ranks)
+    result = dict(replica.current())
+    if "legacy" in result:  # in step order, then rank, whatever order the ranks' records were given in
+        result["legacy"] = sorted(result["legacy"], key=lambda entry: (entry["step"], entry["rank"]))
+    return {"duplicate_batches": duplicates, "ranks_compared": compared,
+            "replica": _ev._replica_object(result, tolerance)}
+
+
+def cross_rank_object(ranks: Mapping[int, RankCross], tolerance: float) -> dict[str, Any]:
+    """The run's cross-rank object as the intake takes it (I6) and a status carries it, from each rank's
+    `RankCross` (whose pending observations it takes): `duplicate_batches` without its `kind` (None when nothing
+    is duplicated), `ranks_compared` always, and `replica`, every rank's observations compared (`compare_replicas`)
+    as the server's status object (`v`, `tolerance`; empty lists for a run without observations, as the Rust
+    server wrote it), with `legacy` in step order. The judge keeps a `RunReplica` a run instead, and adds
+    `covers` (`Judge`)."""
+    replica = RunReplica(tolerance)
+    for rank, cross in sorted(ranks.items()):
+        replica.take(rank, cross.pending)
+        cross.pending = []
+    return _object(ranks, replica, tolerance)
+
+
+def _object_body(document: Mapping[str, Any]) -> bytes:
+    """`report_body`, without its walk over every value when the object holds nothing it changes (a large replica
+    object is mostly plain numbers)."""
+    try:
+        return json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (ValueError, TypeError, UnicodeEncodeError):
+        return report_body(document)
+
+
+# The two entries the Rust report always listed in `not_checked` (`detect.rs`), in its words: the server never has
+# these files. Readers leave them out (`_report_evidence`, the server's run state); a report keeps the format.
+_SERVER_NOT_CHECKED = (
+    {"check": "flight_recorder", "kinds": ["collective_hang", "collective_desync"],
+     "reason": "PyTorch's Flight Recorder dumps stay on the training nodes; python -m tensorquill reads them"},
+    {"check": "traincheck", "kinds": ["traincheck_violation"],
+     "reason": "TrainCheck's results are not sent to the server; python -m tensorquill reads them"},
+)
+
+
+# --- the worker ------------------------------------------------------------------------------------
+
+# The intake's cap on one body (one-engine contract I3).
+INTAKE_CAP = 64 * 1024 * 1024
+
+
+class _Rank:
+    """What the judge keeps of one rank between looks: its `RankJudge` and `RankCross` (None until it is judged, and
+    again once dropped), the names of the parts they were fed (relative to the rank's folder; a part is immutable,
+    so a name read is never read again), how often the rank was judged again from its first part for a
+    `"start_over"`, whether a report is still to be handed over, and the parts its judge raised on (`bad`, with
+    each one's size and time then: tried again once either changes)."""
+
+    __slots__ = ("judge", "cross", "read", "rebuilds", "pending", "skipped", "skipped_at", "bad")
+
+    def __init__(self) -> None:
+        self.judge: _ev.RankJudge | None = None
+        self.cross: RankCross | None = None
+        self.read: set[str] = set()
+        self.rebuilds = 0
+        self.pending = False
+        # J4: a rank whose stored report was current when the judge started is left alone, with the names of the
+        # parts then stored and the report's attempt and last step, until a part is added.
+        self.skipped: set[str] | None = None
+        self.skipped_at: tuple[int, int] | None = None
+        self.bad: dict[str, tuple[int, int] | None] = {}
+
+    def drop(self) -> None:
+        """Forget what was judged: the rank is judged again from its first part at the next look."""
+        self.judge, self.cross, self.read = None, None, set()
+
+
+class _Run:
+    """What the judge keeps of one run between looks: its replica comparison, the generation of each rank's
+    `RankCross` it was given, and when its cross-rank object may be made next (`Judge`)."""
+
+    __slots__ = ("replica", "given", "next_at", "took")
+
+    def __init__(self, tolerance: float) -> None:
+        self.replica = RunReplica(tolerance)
+        self.given: dict[int, int] = {}
+        self.next_at = 0.0
+        self.took = 0.0
+
+
+class _Stopped(Exception):
+    """A stop asked while a look reads a rank: the look ends at the next part."""
+
+
+def _checked_thresholds(given: Mapping[str, Any]) -> dict[str, Any]:
+    """The detector options given, refused as the server's `--thresholds` refuses them: a key that is not one of
+    the six, or a value the detectors refuse (`check_thresholds`)."""
+    unknown = sorted(set(given) - set(_ev.THRESHOLD_NAMES))
+    if unknown:
+        raise ValueError(f"unknown thresholds: {', '.join(map(str, unknown))}")
+    _ev.check_thresholds(**given)
+    return dict(given)
+
+
+def _address_parts(address: str) -> tuple[str, int]:
+    host, _, port = address.rpartition(":")
+    return host.strip("[]"), int(port)
+
+
+def _stat(path: Path) -> tuple[int, int] | None:
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_size, found.st_mtime_ns
+
+
+def _newest_of(folder: Path, names: Iterable[str]) -> tuple[int, int] | None:
+    """The attempt and last step of the newest of these parts of a rank, by their names and the rank's stored order."""
+    order = _ev.stored_attempt_order(folder)[0]
+    best: tuple[Any, ...] | None = None
+    for name in names:
+        directory, _, file_name = name.rpartition("/")
+        key, _, value = directory.partition("=")
+        match = _ev._PART_NAME.search(file_name)
+        number = _ev._attempt_number(value) if key == "attempt" else None
+        if match is None or number is None:
+            continue
+        ranked = (_ev._attempt_place(order, number), int(match.group(2)), number)
+        if best is None or ranked > best:
+            best = ranked
+    return (best[2], best[1]) if best is not None else None
+
+
+class Judge:
+    """The judge worker (one-engine contract J2 to J7): the Python detectors over a server's store on local disk,
+    handing each rank's report and each run's cross-rank object to the server's intake at `address` with `token`.
+
+    **A look** lists the runs and their ranks, feeds each rank's `RankJudge` (`samples=False`) the parts it has
+    not read, a part at a time, and PUTs a report for each rank that got rows; then, for each run one of whose
+    ranks got rows, the cross-rank object. A part the judge refuses (`"start_over"`) means the rank is judged again
+    from its first part (`rebuild`, through `RankJudge.feed_all`, one part's records alive at a time), and only
+    that raises the report's `rebuilds`. No part's records are kept after they are fed.
+
+    **A part that cannot be read or judged** (cut short, empty, gone between the listing and the reading, or one
+    the judge raises on) is waited at: the rank keeps what it judged, its report and its share of the run's
+    object stay at the part before, and only that part is tried again, at each look. One line is said for it, and
+    said again only for another problem; the memory of it goes when the rank reads past it. A part the judge
+    raised on stops that judge (R8), so the rank is judged again up to the part before, at once, not counted as a
+    rebuild, and that part is tried again only once its size or time changes. An error while a report's evidence
+    is built is said once and tried at the next look.
+
+    **The cross-rank object** carries, in its `replica` object, `covers`: each rank's attempt and last step its
+    share was made from. It follows the reports, never ahead of them, and reports never wait for it: when making
+    it took longer than the interval, it is made no more often than every ten times that long. The rule that
+    keeps it from being lost: at the first look, a run whose status holds no object, or one whose `covers` is not
+    exactly the attempt and last step of each rank's current stored report, is a run whose object is made once
+    more (its ranks left alone at the start have their parts read for it). So a stop at any point (before the
+    object, between it and a report, or the server's own stop before it wrote a status with the object) leaves
+    a status that either covers every report or is made again at the next start. An object over the intake's
+    64 MiB is sent without the replica comparison, its `replica` saying under `not_made` that it was not made.
+
+    At the first look a rank whose stored report is current (`read_server_report`, with this judge's thresholds)
+    is left alone (J4); once a part is added it is judged from its first part, once.
+
+    A PUT that fails is tried again at the next look; `409 report_before_held` drops the rank's state, so it is
+    judged again from its first part; `409 report_ahead_of_store` (the listing raced the store) is tried again
+    at the next look. One rank's error is one line (said again only when it changes) and the others go on.
+    """
+
+    def __init__(
+        self,
+        store: str | os.PathLike[str],
+        address: str,
+        token: str,
+        *,
+        thresholds: Mapping[str, Any] | None = None,
+        log: Any = None,
+        timeout: float = 120.0,
+        interval: float = DEFAULT_INTERVAL,
+        statuses: bool = True,
+    ) -> None:
+        given = _checked_thresholds(thresholds or {})
+        self.store = Path(store)
+        self.address = address
+        self.host, self.port = _address_parts(address)
+        self.token = token
+        self.given = {k: v for k, v in given.items() if v is not None}
+        self.options = {**_ev.THRESHOLD_DEFAULTS, **self.given}
+        self.timeout = timeout
+        self.interval = interval
+        self.statuses = statuses  # False: the server writes no status (--watchdog-seconds 0), so none holds an object
+        self.log = log if log is not None else (lambda line: print(f"tensorquill judge: {line}", file=sys.stderr, flush=True))
+        self.ranks: dict[tuple[str, int], _Rank] = {}
+        self.runs: dict[str, _Run] = {}
+        self.dirty: set[str] = set()  # runs whose cross-rank object is to be made and handed over
+        self.remake: set[str] = set()  # runs whose comparison is made again from every rank's parts
+        self.looks = 0
+        self._said: dict[Any, str] = {}
+        self._stop: threading.Event | None = None
+
+    @property
+    def tolerance(self) -> float:
+        return float(self.options["drift_tolerance"])
+
+    # --- one look ---------------------------------------------------------------------------------
+
+    def look(self, stop: threading.Event | None = None) -> None:
+        """One pass over the store: every rank fed its new parts and reported, then the cross-rank objects."""
+        self._stop = stop
+        runs_folder = self.store / "runs"
+        try:
+            with os.scandir(runs_folder) as entries:
+                runs = [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
+        except FileNotFoundError:
+            runs = []
+        except OSError as error:
+            self._say("store", f"the store's runs cannot be listed ({error})")
+            runs = []
+        for run_entry in sorted(runs, key=lambda e: e.name):
+            run, run_folder = run_entry.name, Path(run_entry.path)
+            try:
+                with os.scandir(run_folder) as entries:
+                    rank_entries = sorted((e for e in entries if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
+            except OSError as error:
+                self._say(("run", run), f"run {run}: its ranks cannot be listed ({error})")
+                continue
+            for entry in rank_entries:
+                if stop is not None and stop.is_set():
+                    return
+                rank = _ev.rank_number(entry.name)
+                if rank is None:
+                    continue
+                try:
+                    if self._rank(run, rank, Path(entry.path)):
+                        self.dirty.add(run)
+                except _Stopped:
+                    return
+                except Exception as error:  # one rank's error is its own (J7)
+                    state = self.ranks.get((run, rank))
+                    if state is not None:
+                        state.drop()
+                    self._say(("rank", run, rank), f"run {run} rank {rank}: {type(error).__name__}: {error}; judged"
+                              " again from its first part at the next look")
+            if self.looks == 0 and run not in self.dirty and not self._object_covers_reports(run, run_folder):
+                self.dirty.add(run)
+            if run in self.dirty and not (stop is not None and stop.is_set()):
+                try:
+                    self._cross_rank(run, run_folder)
+                except _Stopped:
+                    return
+                except Exception as error:
+                    self.remake.add(run)  # what its comparison was given may be lost: made again from every rank
+                    self._say(("cross", run), f"run {run}: its cross-rank object was not made ({type(error).__name__}:"
+                              f" {error}); tried again at the next look")
+        self.looks += 1
+
+    def _rank(self, run: str, rank: int, folder: Path) -> bool:
+        """Feed one rank its new parts and hand over its report. True when the rank got rows."""
+        state = self.ranks.get((run, rank))
+        parts = _ev._parquet_parts(folder, rank)
+        names = [part.relative_to(folder).as_posix() for part in parts]
+        if state is None:
+            state = self.ranks[(run, rank)] = _Rank()
+            # Current with every threshold this judge applies: a report judged by other thresholds is judged again.
+            # `read_server_report` compares the five; `top_k` is compared here, since None asks it nothing.
+            asked = {name: value for name, value in self.options.items() if value is not None and name != "top_k"}
+            look = _ev.read_server_report(folder, **asked) if self.looks == 0 and parts else None
+            applied = ((look or {}).get("report") or {}).get("thresholds") or {}
+            if (look is not None and look["state"] == "current" and "top_k" in applied
+                    and applied["top_k"] == _ev._top_k_option(self.options["top_k"])):
+                state.skipped, state.skipped_at = set(names), tuple(look["stored"])
+                return False
+        for name in [name for name in state.bad if name not in names]:
+            del state.bad[name]  # gone from the store: nothing to wait for
+        if not parts and state.judge is None:
+            # A rank folder with no part yet (its attempts file, or scalar-only objects): nothing to judge, and
+            # nothing it gives the run's cross-rank object, which must not wait for it.
+            state.cross = state.cross or RankCross(rank)
+            return False
+        if state.skipped is not None:
+            if set(names) <= state.skipped:
+                return False
+            state.skipped = state.skipped_at = None
+            state.cross, state.read = None, set()
+        new = [(part, name) for part, name in zip(parts, names) if name not in state.read]
+        fed = False
+        if new:
+            if state.judge is None:
+                # From its first part, a part at a time: the first feed takes its part in any order, each later
+                # part forward (`RankJudge`).
+                state.judge, state.cross, state.read = _ev.RankJudge(rank=rank, samples=False, **self.options), \
+                    RankCross(rank), set()
+            fed = self._forward(run, rank, folder, state, new)
+            if fed:
+                state.pending = True
+        if state.pending and state.judge is not None:
+            self._report(run, rank, folder, state)
+        return fed
+
+    def _waits(self, state: _Rank, part: Path, name: str) -> bool:
+        """Whether the rank waits at this part without trying it: one its judge raised on, unchanged since (tried
+        again, it would stop the judge again). A part that could not be read is tried again at each look."""
+        if name not in state.bad:
+            return False
+        if state.bad[name] is not None and _stat(part) == state.bad[name]:
+            return True
+        del state.bad[name]
+        return False
+
+    def _wait_at(self, run: str, rank: int, state: _Rank, part: Path, name: str, error: BaseException, what: str) -> None:
+        if what == "judged":
+            state.bad[name] = _stat(part)
+        self._say(("part", run, rank), f"run {run} rank {rank}: its part {name} cannot be {what} ({type(error).__name__}:"
+                  f" {error}); the rank waits at it, and its report and its share of the run's cross-rank object stay"
+                  " at the part before it, until the part changes or goes")
+
+    def _forward(self, run: str, rank: int, folder: Path, state: _Rank, new: list[tuple[Path, str]]) -> bool:
+        """Feed the rank its new parts in order, up to a part it waits at. True when any was fed."""
+        fed = False
+        for part, name in new:
+            if self._waits(state, part, name):
+                break
+            try:
+                records = self._read(run, rank, part)
+            except _Stopped:
+                raise
+            except Exception as error:
+                self._wait_at(run, rank, state, part, name, error, "read")
+                break
+            assert state.judge is not None and state.cross is not None
+            try:
+                answer = state.judge.feed(records)
+            except Exception as error:
+                # The judge refuses from now on (R8): judged again up to the part before, which is then waited at.
+                self._wait_at(run, rank, state, part, name, error, "judged")
+                del records
+                self._judge_parts(run, rank, folder, state, [p for p, n in self._listed(folder, rank) if n in state.read])
+                return True
+            if answer == _ev.START_OVER:
+                del records
+                self.rebuild(run, rank, folder, state)
+                return True
+            state.cross.feed(records, name)
+            state.read.add(name)
+            fed = True
+            self._said.pop(("part", run, rank), None)  # read past what it waited at: a new problem is said again
+        return fed
+
+    def _listed(self, folder: Path, rank: int) -> list[tuple[Path, str]]:
+        return [(part, part.relative_to(folder).as_posix()) for part in _ev._parquet_parts(folder, rank)]
+
+    def rebuild(self, run: str, rank: int, folder: Path, state: _Rank) -> None:
+        """Judge the rank again from its first part, after a `"start_over"`, and count it. The parts are listed once,
+        before the first reading, up to the first one the rank waits at or whose footer cannot be read (`feed_all`
+        reads them twice or more, and a part that comes between two readings must not be in the second)."""
+        state.rebuilds += 1
+        usable: list[Path] = []
+        for part, name in self._listed(folder, rank):
+            if self._waits(state, part, name):
+                break
+            try:
+                import pyarrow.parquet as pq
+
+                pq.read_metadata(part)
+            except Exception as error:
+                self._wait_at(run, rank, state, part, name, error, "read")
+                break
+            usable.append(part)
+        self._judge_parts(run, rank, folder, state, usable)
+
+    def _judge_parts(self, run: str, rank: int, folder: Path, state: _Rank, parts: list[Path]) -> None:
+        """A new judge and `RankCross` for the rank, fed these parts through `RankJudge.feed_all`: `chunks` reads them
+        again at each call, one part's records alive at a time, and the first reading also makes the `RankCross`
+        (`RankCross.whole`). A part that cannot be read on the way is waited at, and the rank is judged at the next
+        look from its first part, a part at a time."""
+        judge = _ev.RankJudge(rank=rank, samples=False, **self.options)
+        made: list[RankCross] = []
+        at: list[tuple[Path, str]] = []
+        calls = [0]
+
+        def chunks() -> Iterator[list[dict[str, Any]]]:
+            calls[0] += 1
+            built = _Whole(rank) if calls[0] == 1 else None  # the first reading reads every part
+            for part in parts:
+                name = part.relative_to(folder).as_posix()
+                at[:] = [(part, name)]
+                records = self._read(run, rank, part)
+                if built is not None:
+                    built.add(name, records)
+                yield records
+                del records
+            if built is not None:
+                made.append(built.finish())
+
+        state.judge, state.cross, state.read = None, None, set()
+        try:
+            judge.feed_all(chunks)
+        except _Stopped:
+            raise
+        except Exception as error:
+            if at:
+                self._wait_at(run, rank, state, at[0][0], at[0][1], error, "read")
+            return
+        state.judge, state.cross = judge, made[0] if made else _Whole(rank).finish()
+        state.read = {part.relative_to(folder).as_posix() for part in parts}
+
+    def _read(self, run: str, rank: int, part: Path) -> list[dict[str, Any]]:
+        if self._stop is not None and self._stop.is_set():
+            raise _Stopped  # a stop asked in the middle of a rank: what it read so far is dropped
+        records = _ev._checked_part(part)
+        said = {"run": run, "rank": rank, "part": part.name, "records": len(records)}
+        if PART_READS is not None:
+            PART_READS.append(said)
+        where = os.environ.get(PART_READS_ENV)
+        if where:
+            with open(where, "a", encoding="utf-8") as out:
+                out.write(json.dumps(said) + "\n")
+        return records
+
+    def report(self, folder: Path, state: _Rank) -> dict[str, Any] | None:
+        """The rank's report now, or None when nothing was judged."""
+        judge = state.judge
+        newest = _newest_of(folder, state.read)
+        if judge is None or newest is None or not getattr(judge, "count", 0):
+            return None
+        made = report_from_evidence(judge.evidence(), attempt=newest[0], last_step=newest[1], steps=judge.count,
+                                    rebuilds=state.rebuilds, moe_flagged=judge.moe_flagged())
+        checks = {item.get("check") for item in made["not_checked"]}
+        made["not_checked"].extend(dict(item) for item in _SERVER_NOT_CHECKED if item["check"] not in checks)
+        return made
+
+    def _report(self, run: str, rank: int, folder: Path, state: _Rank) -> None:
+        where = f"run {run} rank {rank}"
+        try:
+            made = self.report(folder, state)
+        except _Stopped:
+            raise
+        except Exception as error:
+            # The judge is not stopped by it (R8's exception for the evidence): said once, tried at the next look.
+            self._say(("evidence", run, rank), f"{where}: its evidence could not be built ({type(error).__name__}:"
+                      f" {error}); tried again at the next look")
+            return
+        self._said.pop(("evidence", run, rank), None)
+        if made is None:
+            state.pending = False
+            return
+        path = f"/v1/judge/runs/{_quote(run)}/ranks/{rank}/report"
+        status, code, message = self.put(path, report_body(made))
+        if status == 204:
+            state.pending = False
+            self._said.pop(("put", run, rank), None)
+        elif status == 409 and code == "report_before_held":
+            # J7: the server holds a later report than this judge's (another judge's, or one made before a
+            # restart from parts since replaced): what is judged here is dropped and made again from the first part.
+            state.drop()
+            self._say(("put", run, rank), f"{where}: the server holds a later report ({message}); judged again"
+                      " from its first part")
+        else:
+            self._say(("put", run, rank), f"{where}: the report was not taken ({status or 'no answer'} {code}:"
+                      f" {message}); tried again at the next look")
+
+    # --- the cross-rank object --------------------------------------------------------------------
+
+    def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
+        """At the first look: whether the run's status holds a cross-rank object whose `covers` is the attempt and
+        last step of each rank's current stored report (its ranks left alone, J4). A run with no such rank holds
+        nothing to cover."""
+        expected = {str(rank): list(state.skipped_at) for (named, rank), state in self.ranks.items()
+                    if named == run and state.skipped is not None and state.skipped_at is not None}
+        if not expected or not self.statuses:
+            return True  # nothing to cover, or no status to hold the object (made again only as ranks change)
+        status = _ev.read_watchdog(run_folder / "watchdog.json")
+        replica = (status or {}).get("replica")
+        covers = replica.get("covers") if isinstance(replica, Mapping) else None
+        if not isinstance(covers, Mapping):
+            return False
+        return {str(k): list(v) if isinstance(v, list) else v for k, v in covers.items()} == expected
+
+    def _cross_rank(self, run: str, run_folder: Path) -> None:
+        now = time.monotonic()
+        held = self.runs.get(run)
+        if held is not None and now < held.next_at:
+            return  # made no more often than ten times its last duration: the reports go meanwhile
+        crosses: dict[int, RankCross] = {}
+        covers: dict[str, list[int]] = {}
+        for (named, rank), state in sorted(self.ranks.items()):
+            if named != run:
+                continue
+            if state.cross is None and state.skipped is not None:
+                # Left alone at the start (J4): its parts read for the run's object only.
+                state.cross = self._whole(run, rank, run_folder / f"rank={rank}", state)
+            if state.cross is None:
+                continue  # being judged again: the object is made from the ranks that have something
+            crosses[rank] = state.cross
+            newest = _newest_of(run_folder / f"rank={rank}", state.cross.names)
+            if newest is not None:
+                covers[str(rank)] = list(newest)
+        started = time.perf_counter()
+        if held is None or run in self.remake:
+            held = self.runs[run] = _Run(self.tolerance)
+            if run in self.remake:
+                crosses = self._remade(run, run_folder, crosses)
+        self._give(held, crosses)
+        if held.replica.spoiled:
+            # A step thought final was touched (a rank judged again, a late spread): made again from every rank's
+            # records, read from the parts each rank's share was made from.
+            held = self.runs[run] = _Run(self.tolerance)
+            self._give(held, self._remade(run, run_folder, crosses))
+        self.remake.discard(run)
+        made = _object(crosses, held.replica, self.tolerance)
+        made["replica"]["covers"] = covers
+        body = _object_body(made)
+        if len(body) > INTAKE_CAP:
+            body = self._not_made(run, made, f"its object is {len(body)} bytes, over the intake's {INTAKE_CAP} bytes")
+        took = time.perf_counter() - started
+        held.took = took
+        held.next_at = time.monotonic() + 10 * took if took > self.interval else 0.0
+        status, code, message = self.put(f"/v1/judge/runs/{_quote(run)}/cross-rank", body)
+        if status == 413:
+            body = self._not_made(run, made, f"the intake refused its size ({message})")
+            status, code, message = self.put(f"/v1/judge/runs/{_quote(run)}/cross-rank", body)
+        if status == 204:
+            self.dirty.discard(run)
+            self._said.pop(("cross", run), None)
+        else:
+            self._say(("cross", run), f"run {run}: the cross-rank object was not taken ({status or 'no answer'} {code}:"
+                      f" {message}); tried again at the next look")
+
+    def _give(self, held: _Run, crosses: Mapping[int, RankCross]) -> None:
+        """Each rank's pending observations to the run's comparison, which first forgets a rank whose §RankCross§ is
+        new (judged again) or gone."""
+        for rank, cross in crosses.items():
+            if held.given.get(rank) != cross.generation:
+                held.replica.forget(rank)
+                held.given[rank] = cross.generation
+            held.replica.take(rank, cross.pending)
+            cross.pending = []
+        for rank in [rank for rank in held.given if rank not in crosses]:
+            held.replica.forget(rank)
+            del held.given[rank]
+        held.replica.settle()
+
+    def _remade(self, run: str, run_folder: Path, crosses: Mapping[int, RankCross]) -> dict[int, RankCross]:
+        """Each rank's §RankCross§ made again from the parts its current one was made from."""
+        out = {}
+        for rank, cross in crosses.items():
+            state = self.ranks[(run, rank)]
+            state.cross = out[rank] = self._whole(run, rank, run_folder / f"rank={rank}", state, names=cross.names)
+        return out
+
+    def _not_made(self, run: str, made: Mapping[str, Any], why: str) -> bytes:
+        """The object without the replica comparison, which says it was not made and why."""
+        replica = made["replica"]
+        self._say(("not_made", run), f"run {run}: the ranks' replica comparison is not sent: {why}; the status says it"
+                  " was not made")
+        kept = {"v": replica.get("v"), "tolerance": replica.get("tolerance"), "steps": [], "replica_drift": [],
+                "covers": replica.get("covers"), "not_made": why}
+        return report_body({**made, "replica": kept})
+
+    def _whole(self, run: str, rank: int, folder: Path, state: _Rank, names: Iterable[str] | None = None) -> RankCross:
+        """A rank's `RankCross` from its parts (those `names`, or every part listed up to one it waits at)."""
+        wanted = set(names) if names is not None else None
+        chosen: list[tuple[Path, str]] = []
+        for part, name in self._listed(folder, rank):
+            if wanted is not None:
+                if name in wanted:
+                    chosen.append((part, name))
+                continue
+            if self._waits(state, part, name):
+                break
+            chosen.append((part, name))
+        built = _Whole(rank)
+        for part, name in chosen:
+            try:
+                records = self._read(run, rank, part)
+            except _Stopped:
+                raise
+            except Exception as error:
+                self._wait_at(run, rank, state, part, name, error, "read")
+                break
+            built.add(name, records)
+        return built.finish()
+
+    # --- the intake -------------------------------------------------------------------------------
+
+    def put(self, path: str, body: bytes) -> tuple[int, str, str]:
+        """One PUT on a connection of its own (every intake answer closes it): the status, the error's code and
+        message (empty for 204), or `(0, "unreachable", why)`. `http.client`, not `urllib`, so that no proxy
+        setting of the environment ever sees the token."""
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        try:
+            connection.putrequest("PUT", path, skip_host=True, skip_accept_encoding=True)
+            connection.putheader("Host", self.address)
+            connection.putheader("Authorization", f"Bearer {self.token}")
+            connection.putheader("Content-Type", "application/json")
+            connection.putheader("Content-Length", str(len(body)))
+            connection.endheaders(body)
+            response = connection.getresponse()
+            data = response.read()
+            status = response.status
+        except (OSError, http.client.HTTPException) as error:
+            return 0, "unreachable", str(error) or type(error).__name__
+        finally:
+            connection.close()
+        if status == 204:
+            return status, "", ""
+        try:
+            error = json.loads(data)["error"]
+            return status, str(error.get("code", "")), str(error.get("message", ""))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return status, "", data[:200].decode("utf-8", "replace")
+
+    def _say(self, key: Any, line: str) -> None:
+        """Log `line` unless it is what was said last for `key`: a rank whose PUT fails the same way at every
+        look is one line, not one a look."""
+        if self._said.get(key) != line:
+            self._said[key] = line
+            self.log(line)
+
+
+class _Whole:
+    """`RankCross.whole` fed a part at a time: the parts' batches and attempts kept slim until `finish` resolves them."""
+
+    def __init__(self, rank: int) -> None:
+        self.rank = rank
+        self.slim: list[dict[str, Any]] = []
+        self.firsts: dict[Any, dict[str, Any]] = {}
+        self.cross = RankCross(rank)
+
+    def add(self, name: str, records: Iterable[Mapping[str, Any]]) -> None:
+        rank = self.rank
+        for record in records:
+            if is_scalar_record(record) or record.get("rank", 0) != rank:
+                continue
+            key, step = (_ev._run_of(record), record.get("attempt", 0)), int(record["step"])
+            first = self.firsts.get(key)
+            if first is None:
+                first = self.firsts[key] = {"run_id": record.get("run_id"), "rank": rank, "attempt": key[1], "step": step}
+                self.slim.append(first)
+            elif step < first["step"]:
+                first["step"] = step
+            batch = _hashed(record)
+            if batch is not None:
+                self.slim.append(batch)
+            if _observed(record):
+                self.cross.pending.append(_replica_part(record))
+        self.cross.names.add(name)
+
+    def finish(self) -> RankCross:
+        self.cross.hashed.extend(_hashed_steps(_ev.resolve_attempts(self.slim)).get(self.rank, []))
+        self.slim, self.firsts = [], {}
+        return self.cross
+
+
+def _quote(text: str) -> str:
+    from urllib.parse import quote
+
+    return quote(text, safe="")
+
+
+# --- the command -----------------------------------------------------------------------------------
+
+USAGE = """usage: python -m tensorquill serve [--judge-interval SECONDS] <tensorquill-server's own flags>
+
+Starts tensorquill-server as a child with --no-detect, an HTTP listener (--http-listen 127.0.0.1:50052
+unless you give --http-listen) and a fresh token for its judge intake, passes its lines through as
+they are, and judges the store it writes with the Python detectors in this process, handing every
+rank's report and each run's cross-rank object to it. The store must be on local disk. Stop it with
+Ctrl-C or SIGTERM: the server is stopped and its exit status is this command's. Needs pyarrow
+(""" + FLIGHT_EXTRA + """).
+
+  --judge-interval SECONDS  how often the judge looks at the store (default 2)
+
+The server's own flags follow (tensorquill-server --help):
+"""
+
+_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+)://")
+_START_HTTP = "tensorquill-server http on "
+_STORE_LINE = re.compile(r"^tensorquill-server: records .*, store (.+)$")
+
+
+def _say(line: str) -> None:
+    print(f"python -m tensorquill serve: {line}", file=sys.stderr, flush=True)
+
+
+def _flag_value(args: list[str], name: str) -> tuple[bool, str | None]:
+    """Whether `name` is among `args` (as `--name`, `--name VALUE` or `--name=VALUE`) and its last value."""
+    found, value = False, None
+    for index, arg in enumerate(args):
+        if arg == name:
+            found = True
+            value = args[index + 1] if index + 1 < len(args) else None
+        elif arg.startswith(name + "="):
+            found, value = True, arg[len(name) + 1:]
+    return found, value
+
+
+def local_store(store: str) -> Path | None:
+    """The folder of a store the server names `store` (`--store` or its start line), or None when it is not on
+    local disk: `file://` is a folder, any other scheme (`s3://`, `gs://`) is not, and a plain path is one."""
+    matched = _SCHEME.match(store)
+    if matched is None:
+        return Path(store)
+    if matched.group(1).lower() != "file":
+        return None
+    from urllib.parse import unquote, urlparse
+
+    return Path(unquote(urlparse(store).path))
+
+
+def _server_args(argv: list[str]) -> tuple[list[str], float]:
+    """`argv` without `--judge-interval`, and its value."""
+    out: list[str] = []
+    interval = DEFAULT_INTERVAL
+    skip = False
+    for index, arg in enumerate(argv):
+        if skip:
+            skip = False
+            continue
+        if arg == "--judge-interval":
+            if index + 1 >= len(argv):
+                raise ValueError("--judge-interval needs a number of seconds")
+            interval, skip = float(argv[index + 1]), True
+        elif arg.startswith("--judge-interval="):
+            interval = float(arg.split("=", 1)[1])
+        else:
+            out.append(arg)
+    if not (math.isfinite(interval) and interval > 0):
+        raise ValueError(f"--judge-interval must be a number of seconds above 0, got {interval}")
+    return out, interval
+
+
+def _status(address: str) -> dict[str, Any] | None:
+    host, port = _address_parts(address)
+    connection = http.client.HTTPConnection(host, port, timeout=5)
+    try:
+        connection.putrequest("GET", "/v1/status", skip_host=True, skip_accept_encoding=True)
+        connection.putheader("Host", address)
+        connection.endheaders()
+        response = connection.getresponse()
+        body = response.read()
+        return json.loads(body) if response.status == 200 else None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        connection.close()
+
+
+class _Child:
+    """The server as a child: its two streams passed through line by line, as they are, and what its start
+    lines say (the read API's address, and the store a --records server chose)."""
+
+    def __init__(self, command: list[str], env: Mapping[str, str]) -> None:
+        self.address: str | None = None
+        self.store: str | None = None
+        self.started = threading.Event()  # the read API's start line came, or the server ended
+        self.ended = threading.Event()
+        # A session of its own: a Ctrl-C (or a hang-up) at the terminal reaches this process alone, which stops the
+        # server once, by SIGTERM. The server stays this process's child, which is what --exit-with-parent watches.
+        self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, env=dict(env), start_new_session=True)
+        self._threads = [
+            threading.Thread(target=self._pass, args=(self.process.stdout, sys.stdout, True), daemon=True),
+            threading.Thread(target=self._pass, args=(self.process.stderr, sys.stderr, False), daemon=True),
+        ]
+        for thread in self._threads:
+            thread.start()
+        threading.Thread(target=self._wait, daemon=True).start()
+
+    def _pass(self, stream: Any, out: Any, is_stdout: bool) -> None:
+        target = getattr(out, "buffer", None)
+        for line in iter(stream.readline, b""):
+            try:
+                if target is not None:
+                    target.write(line)
+                else:
+                    out.write(line.decode("utf-8", "replace"))
+                out.flush()
+            except (OSError, ValueError):
+                pass
+            text = line.decode("utf-8", "replace").rstrip("\r\n")
+            if is_stdout and text.startswith(_START_HTTP) and self.address is None:
+                self.address = text[len(_START_HTTP):].strip()
+                self.started.set()
+            elif not is_stdout and self.store is None:
+                found = _STORE_LINE.match(text)
+                if found:
+                    self.store = found.group(1)
+        stream.close()
+
+    def _wait(self) -> None:
+        self.process.wait()
+        for thread in self._threads:
+            thread.join(5)
+        self.ended.set()
+        self.started.set()
+
+    def stop(self, timeout: float = 120.0) -> int:
+        """SIGTERM, a wait of `timeout` seconds, then SIGKILL; the exit status as a shell gives it."""
+        if self.process.poll() is None:
+            try:
+                self.process.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        try:
+            self.process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            _say(f"tensorquill-server did not stop within {timeout:g} s of SIGTERM; killing it")
+            self.process.kill()
+            self.process.wait()
+        self.ended.wait(10)
+        return _exit_status(self.process.returncode)
+
+
+def _exit_status(code: int | None) -> int:
+    if code is None:
+        return 1
+    return 128 - code if code < 0 else code
+
+
+def serve_main(argv: list[str]) -> int:
+    """`python -m tensorquill serve [--judge-interval S] <server flags>` (one-engine contract J1): the server as a
+    child and the judge in this process. Returns the exit status.
+
+    Decisions, with why: a `--no-detect` given is taken (it is what this command gives); a
+    `TENSORQUILL_JUDGE_TOKEN` in the environment is not used, and said so: the child gets a fresh token, so no
+    other process holds the intake's token unless it reads this process's child's environment; `--thresholds` is
+    passed to the server and judged by here. A store that is not on local disk is refused before anything starts.
+    The server's lines are passed through unchanged; this command's own lines start with
+    `python -m tensorquill serve:` and the judge's with `tensorquill judge:`."""
+    if any(arg in ("-h", "--help") for arg in argv):
+        print(USAGE, flush=True)
+        from .server_detect import find_binary
+
+        binary = find_binary()
+        if binary and os.path.isfile(binary):
+            return subprocess.call([binary, "--help"])
+        return 0
+    try:
+        args, interval = _server_args(argv)
+    except ValueError as error:
+        _say(str(error))
+        return 2
+    thresholds: dict[str, Any] = {}
+    given, text = _flag_value(args, "--thresholds")
+    if given:
+        try:
+            thresholds = json.loads(text or "")
+            if not isinstance(thresholds, dict):
+                raise ValueError("not a JSON object")
+            _checked_thresholds(thresholds)
+        except ValueError as error:
+            _say(f"--thresholds: {error}")
+            return 2
+    store_given, store_text = _flag_value(args, "--store")
+    store: Path | None = None
+    if store_given and store_text:
+        store = local_store(store_text)
+        if store is None:
+            _say(f"the judge reads a store on local disk in this version, and {store_text} is not one (cloud stores are"
+                 " judged from 0.2.0)")
+            return 2
+    from .server_detect import find_binary
+
+    binary = find_binary()
+    if not binary or not os.path.isfile(binary):
+        _say(f"tensorquill-server was not found ({binary or 'not on PATH, and TENSORQUILL_SERVER_BIN is not set'}):"
+             " pip install tensorquill-server, or build it (cargo build in server/) and set TENSORQUILL_SERVER_BIN")
+        return 2
+    try:
+        import pyarrow.parquet  # noqa: F401  # the judge reads the server's Parquet parts
+    except ImportError:
+        _say(f"the judge reads the server's Parquet parts with pyarrow, which is not installed: {FLIGHT_EXTRA}")
+        return 2
+    command = [binary, *args]
+    if "--no-detect" not in args:
+        command.append("--no-detect")
+    if not any(arg == "--exit-with-parent" or arg.startswith("--exit-with-parent=") for arg in args):
+        # The server stops when this process ends, however it ends (a SIGKILL among them): never left running. With
+        # this process's pid, a server that starts after this process ended (a SIGKILL a moment after the start)
+        # sees it at once.
+        command.append(f"--exit-with-parent={os.getpid()}")
+    if not _flag_value(args, "--http-listen")[0] and "--ui" not in args:
+        command += ["--http-listen", DEFAULT_HTTP]
+    env = dict(os.environ)
+    if env.get(TOKEN_ENV):
+        _say(f"{TOKEN_ENV} is set in this environment and is not used: the server gets a fresh token of its own")
+    token = secrets.token_urlsafe(32)
+    env[TOKEN_ENV] = token
+
+    stop = threading.Event()
+    signalled: list[int] = []
+    child: _Child | None = None
+
+    def on_signal(number: int, _frame: Any) -> None:
+        signalled.append(number)
+        stop.set()
+        if child is not None and child.process.poll() is None:
+            try:
+                child.process.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    previous = {number: signal.signal(number, on_signal) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        child = _Child(command, env)
+        # The read API's start line, or the server's end (a refusal at its start, --version, a port in use).
+        while not child.started.wait(0.2):
+            if stop.is_set():
+                break
+        if child.ended.is_set() or child.address is None:
+            code = child.stop()
+            if not signalled and code != 0:
+                _say(f"tensorquill-server stopped at its start (exit status {code})")
+            return code
+        deadline = time.monotonic() + 60
+        status = None
+        while not stop.is_set() and not child.ended.is_set() and time.monotonic() < deadline:
+            status = _status(child.address)
+            if status is not None and status.get("judge_intake") is True:
+                break
+            status = None
+            stop.wait(0.1)
+        if signalled:
+            return child.stop()
+        if child.ended.is_set():
+            code = child.stop()
+            _say(f"tensorquill-server stopped at its start (exit status {code})")
+            return code or 1
+        if status is None:
+            _say("the server's judge intake did not come on within 60 s (/v1/status judge_intake): stopping it")
+            child.stop()
+            return 1
+        if store is None:
+            for _ in range(50):
+                if child.store is not None:
+                    break
+                time.sleep(0.1)
+            store = local_store(child.store) if child.store is not None else None
+            if store is None:
+                _say(f"the server's store ({child.store or 'not named on its start lines'}) is not a folder on local"
+                     " disk: stopping it")
+                child.stop()
+                return 2
+        watchdog = _flag_value(args, "--watchdog-seconds")[1]
+        try:
+            statuses = watchdog is None or float(watchdog) != 0
+        except ValueError:
+            statuses = True
+        judge = Judge(store, child.address, token, thresholds=thresholds, interval=interval, statuses=statuses)
+        threading.Thread(target=lambda: (child.ended.wait(), stop.set()), daemon=True).start()
+        failed = ""
+        while not stop.is_set():
+            try:
+                judge.look(stop)
+                failed = ""
+            except Exception as error:  # a fault of the judge itself: said once, and the next look tries again
+                said = f"a look at the store failed ({type(error).__name__}: {error}); tried again at each look"
+                if said != failed:
+                    _say(said)
+                failed = said
+            stop.wait(interval)
+        if signalled:
+            return child.stop()
+        code = child.stop()
+        _say(f"tensorquill-server stopped while the judge ran (exit status {code}): the judge stops with it")
+        return code or 1
+    finally:
+        if child is not None and child.process.poll() is None:
+            child.stop()
+        for number, handler in previous.items():
+            signal.signal(number, handler)

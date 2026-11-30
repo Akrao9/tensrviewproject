@@ -155,6 +155,13 @@ struct Args {
     /// again. 0 never gives a run up.
     #[arg(long, default_value_t = 72.0, value_parser = hours)]
     abandon_hours: f64,
+    /// Stop as SIGTERM stops the server (its last flush stored, the store left whole and its lock freed) within
+    /// about a second of the process that started it ending, seen as this process's parent changing. For a
+    /// supervisor that runs the server as its child (python -m tensorquill serve), so that killing the supervisor
+    /// never leaves the server running. With =PID, the supervisor's own pid: a server whose parent is not that
+    /// process when it starts (the supervisor ended before) stops at once. Unix only.
+    #[arg(long, value_name = "PID", num_args = 0..=1, require_equals = true, default_missing_value = "0")]
+    exit_with_parent: Option<u32>,
 }
 
 #[derive(Subcommand)]
@@ -308,25 +315,41 @@ fn detect(
 /// the line and after the status writer had started; a SIGTERM in between met the default action
 /// and killed the process with nothing written, or was dropped while the handler was being
 /// registered and the server went on running.
+///
+/// With `--exit-with-parent` the parent this process had when the signals were asked for is noted (or, with
+/// `--exit-with-parent=PID`, the parent it is to have), and a change (the parent ended and this process was given to
+/// another, init or a subreaper) is a stop as well. The parent is read by `getppid` at once and again every 250 ms;
+/// no process is looked for by its number, which another process can be given. Without a PID, a parent that ended
+/// before this process asked (a few milliseconds after its start) is not seen; with one, it is.
 struct StopSignals {
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    parent: Option<libc::pid_t>,
 }
 
 impl StopSignals {
-    fn register() -> std::io::Result<Self> {
+    fn register(exit_with_parent: Option<u32>) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
             Ok(Self {
                 terminate: signal(SignalKind::terminate())?,
                 interrupt: signal(SignalKind::interrupt())?,
+                parent: exit_with_parent.map(|given| match libc::pid_t::try_from(given) {
+                    Ok(pid) if pid > 0 => pid,
+                    // SAFETY: `getppid` takes no argument, cannot fail and touches no memory of this process.
+                    _ => unsafe { libc::getppid() },
+                }),
             })
         }
         #[cfg(not(unix))]
-        Ok(Self {})
+        {
+            let _ = exit_with_parent;
+            Ok(Self {})
+        }
     }
 
     /// Whether a SIGTERM or Ctrl-C has come since `register`, without waiting.
@@ -341,9 +364,30 @@ impl StopSignals {
         tokio::select! {
             _ = self.terminate.recv() => {}
             _ = self.interrupt.recv() => {}
+            _ = parent_gone(self.parent) => {}
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Returns once this process's parent is no longer `parent` (`--exit-with-parent`), looked at at once and then every
+/// 250 ms; never with no parent to watch. Says so on standard error the first time.
+#[cfg(unix)]
+async fn parent_gone(parent: Option<libc::pid_t>) {
+    let Some(parent) = parent else {
+        return std::future::pending().await;
+    };
+    loop {
+        // SAFETY: `getppid` takes no argument, cannot fail and touches no memory of this process.
+        if unsafe { libc::getppid() } != parent {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                say_err!("tensorquill-server: the process that started it has ended (--exit-with-parent): stopping");
+            }
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
 
@@ -361,10 +405,15 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     // The stop signals first of all: a SIGTERM at any moment of the start is then an ordinary stop, never the
     // default action (exit 143 to a supervisor). Every step of the start below that writes is followed by a look
     // at them, and a signal seen there ends the start cleanly, with nothing half-written.
-    let stop = StopSignals::register().map_err(|error| format!("cannot listen for SIGTERM: {error}"));
+    let stop =
+        StopSignals::register(args.exit_with_parent).map_err(|error| format!("cannot listen for SIGTERM: {error}"));
     // Held since the first instruction of main (`hold_stop_signals`): let through now that they are the server's.
     hold_stop_signals(false);
     let mut stop = stop?;
+    #[cfg(not(unix))]
+    if args.exit_with_parent.is_some() {
+        return Err("--exit-with-parent watches the parent process on Unix only".into());
+    }
     // --records (folder route section 1.3, Q3 a): no Flight listener, and --listen with it refused in 0.1.0.
     if args.records.is_some() && listen_given {
         return Err(
