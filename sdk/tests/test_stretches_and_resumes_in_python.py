@@ -1,8 +1,8 @@
 """Python's verdict after each stretch of the server tests' runs, after a rollback and across resumes and restarts.
 
-Lane 4H added this file on Nov 30, 2026. `test_server_detectors.py` streams these record sets to the server a stretch
-at a time and holds its report after each stretch to `build_evidence` on the records sent so far; what Python gives
-on each prefix was asserted only through that comparison. Here those verdicts are written out, as
+Lane 4H added this file on Nov 30, 2026. The server comparison tests (removed with the Rust detectors) streamed these
+record sets to the server a stretch at a time and held its report after each stretch to `build_evidence` on the
+records sent so far; what Python gives on each prefix was asserted only through that comparison. Here those verdicts are written out, as
 `build_evidence` gave them on Nov 30, 2026 at commit 9cf4507 (where the server tests passed), at the same cut
 points, so they stand when the Rust engine goes.
 
@@ -27,7 +27,7 @@ def _found(records: list[dict]) -> list[tuple[str, int]]:
 
 
 def flagged(records: list[dict]) -> dict:
-    """The MoE samples Python flags: how many, and the last step (as `test_server_detectors.flagged`)."""
+    """The MoE samples Python flags: how many, and the last step (as the server comparison tests counted them)."""
     steps = [s["step"] for s in tensorquill.build_evidence(records)["samples"]
              if not s.get("missing") and s["routed_tokens"] > 0 and (s["overloaded"] or s["dead"])]
     return {"samples": len(steps), "last_step": max(steps, default=None)}
@@ -131,7 +131,7 @@ def _resume_stretches():
 
 
 def test_resumes_and_restarts_are_compared_with_the_attempts_before_them():
-    """`test_server_detectors.py::test_resumes_and_restarts_are_compared_with_the_attempts_before_them`, on Python's
+    """The server comparison test of resumes and restarts (removed with the Rust detectors), on Python's
     evidence of the records sent so far after each stretch."""
     sent: list[dict] = []
     by_stretch = {}

@@ -2,7 +2,8 @@
 the CLI's output and the server's `watchdog.json`.
 
 The rule it is held to above all: the state never reads `healthy` while required evidence is
-missing or stale. The server half needs `pyarrow` and the server binary.
+missing or stale. The server half needs `pyarrow` and the server binary; there the server's
+`run_state` is judged from the reports of the judge beside it (`test_watch_all_ranks.Run`).
 """
 
 from __future__ import annotations
@@ -182,12 +183,15 @@ def server_state(run) -> dict:
     return json.loads((run.folder / "watchdog.json").read_text())["run_state"]
 
 
-def wait_for_state(run, wanted: str) -> dict:
+def wait_for_state(run, wanted: str, codes: list[str] | None = None) -> dict:
+    """The server's run state once it reads `wanted`, and, when `codes` is given, with exactly those reason
+    codes: a status written before the judge's report of every rank is counted can already read `wanted`
+    with others."""
     deadline = time.monotonic() + 10
     while True:
         try:
             found = server_state(run)
-            if found["state"] == wanted:
+            if found["state"] == wanted and (codes is None or [r["code"] for r in found["reasons"]] == codes):
                 return found
         except (FileNotFoundError, KeyError, ValueError):
             pass
@@ -227,7 +231,7 @@ def test_a_stopped_server_and_a_rank_never_judged_are_unknown_in_both(tmp_path):
 
     run = twa.Run(tmp_path, *twa.FAST, *QUICK_STATUS)
     sender = run.keep_open(0, twa.steady(60), world_size=3)  # ranks 1 and 2 never come
-    found = wait_for_state(run, "unknown")
+    found = wait_for_state(run, "unknown", ["ranks_unknown"])  # once rank 0's report is counted
     evidence, _ = twa.look(run, tmp_path / "a")
     assert comparable(evidence["run_state"]) == comparable(found)
     assert next(r for r in found["reasons"] if r["code"] == "ranks_unknown")["ranks"] == [1, 2]
@@ -305,7 +309,9 @@ def test_no_detect_is_unknown_in_both(tmp_path):
     evidence, _ = twa.look(run, tmp_path / "a")
     assert comparable(evidence["run_state"]) == comparable(found)
     assert {r["code"] for r in found["reasons"]} == {"no_steps", "ranks_unknown"}
-    assert "--no-detect" in next(r for r in found["reasons"] if r["code"] == "ranks_unknown")["detail"]
+    # The reason says the ranks' reports come from a judge, none of which runs here (`--no-detect` in the words of a
+    # server of protocol 5, the judge's command in those of one of protocol 6).
+    assert ev._status_says_no_judge({"run_state": found})
     assert run.server.terminate() == 0
 
 

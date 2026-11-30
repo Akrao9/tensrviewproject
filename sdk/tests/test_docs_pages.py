@@ -6,10 +6,8 @@ describes.
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import math
-import os
 import re
 import sys
 import types
@@ -27,7 +25,6 @@ import tensorquill
 from tensorquill import compact as compact_mod
 from tensorquill import evidence
 from tensorquill import evidence as ev
-from tensorquill import evidence, server_detect
 from tensorquill import mcp_server
 from tensorquill import tracker
 from tensorquill.identity import BOUNDS, MalformedRecordError, check
@@ -440,15 +437,8 @@ def test_the_run_sheet_says_what_the_system_check_holds_the_data_wait_and_power_
 # Wave AO's seam (lane AO-S): what no lane of wave AO could test alone, on the joined tree.
 #
 # 4. The pages: each sentence the seam wrote or removed, read as the page has it, beside the code it
-#    describes (`sdk/README.md`, `sdk/RUN_ON_YOUR_JOB.md`, the bake-off's README, `detect.rs`'s module
-#    note and `WAVE_AL_CONTRACT.md`).
+#    describes (`sdk/README.md`, `sdk/RUN_ON_YOUR_JOB.md`, the bake-off's README and `WAVE_AL_CONTRACT.md`).
 # --------------------------------------------------------------------------------------------------
-
-
-BINARY = server_detect.find_binary()
-needs_pyarrow = pytest.mark.skipif(importlib.util.find_spec("pyarrow") is None, reason="pyarrow is not installed")
-needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
-                                  reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
 
 
 def _step(attempt: int, step: int, run_id: str = "r", **more) -> dict:
@@ -629,16 +619,15 @@ def test_no_difference_of_the_engines_on_moe_records_is_left_on_the_page():
         assert gone not in text, gone
 
 
-@needs_pyarrow
-@needs_binary
 @pytest.mark.parametrize("recorded", ["nan", "inf", None, True, 10**400])
-def test_both_engines_take_a_diversity_that_is_not_a_finite_number_from_the_counts(recorded):
+def test_a_diversity_that_is_not_a_finite_number_is_taken_from_the_counts(recorded):
+    """The diversity of step 10 is worked out from the counts: finite, and not the 0.9 the other steps recorded
+    (the replaced test held the Rust detectors, since retired, to the same value)."""
     rows = [{"schema_version": 1, "run_id": "r", "rank": 0, "step": step, "moe": {"router": [37, 1, 1, 1]},
              "moe_top_k": {"router": 1}, "moe_stats": {"router": {"diversity": recorded if step == 10 else 0.9}}}
             for step in range(30)]
-    python, rust = ([s["diversity"] for s in evidence.build_evidence(rows, detectors=engine)["samples"] if s["step"] == 10]
-                    for engine in ("python", "rust"))
-    assert python == rust and python[0] != 0.9 and math.isfinite(python[0])
+    found = [s["diversity"] for s in evidence.build_evidence(rows, detectors="python")["samples"] if s["step"] == 10]
+    assert len(found) == 1 and found[0] != 0.9 and math.isfinite(found[0])
 
 
 def test_the_data_wait_bullet_says_a_nested_fetch_is_counted_once():
@@ -721,13 +710,6 @@ def test_the_bake_offs_page_counts_the_verifiers_four_tables():
             "counts (the status label is the evidence's flag; the first table, at step 1,750, has no earlier step to "
             "compare with, Nov 26)") in text
     assert "the three layer 31 expert load tables" not in text
-
-
-def test_the_server_detectors_module_note_says_both_engines_judge_experts_per_token_alike():
-    text = _flat(_page("server/src/detect.rs").replace("//!", ""))
-    assert ("*Experts per token.* A record is judged with the `moe_top_k` known when it arrives, here and in Python "
-            "since wave AO (BUG-13), so a run that changes it in mid-run is judged step by step alike.") in text
-    assert "Python applies the last `moe_top_k` recorded in the run" not in text
 
 
 def test_the_contract_turns_item_5_of_lane_al_4s_list_and_names_the_seq_drop_beside_s15():

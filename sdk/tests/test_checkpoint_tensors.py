@@ -559,28 +559,6 @@ def test_one_ranks_evidence_from_a_server_report_carries_its_block_unchanged(tmp
     assert "checkpoint_tensors_by_rank" not in ev.all_ranks_evidence(clean)
 
 
-def test_the_rust_path_carries_the_servers_block(monkeypatch):
-    """`build_evidence(detectors="rust")` takes `checkpoint_tensors` from the server's report, as it
-    takes `skipped_updates`: a stand-in report with the block, and one without."""
-    import tensorquill.server_detect as server_detect
-
-    body = CASES["a_resume_with_two_tensors_verified_missing"]
-    python = ev.build_evidence(body["records"], detectors="python")
-    for block in (BLOCK, None):
-        def report(records, **kwargs):
-            samples = []
-            return {"incidents": [dict(i) for i in python["incidents"] if i["kind"] in ev.SERVER_KINDS],
-                    "checked": list(ev.SERVER_KINDS), "samples": samples,
-                    "thresholds": {"overload_threshold": ev.OVERLOAD_THRESHOLD, "drift_tolerance": ev.DRIFT_TOLERANCE,
-                                   "starve_window": ev.STARVE_WINDOW, "starve_ratio": ev.STARVE_RATIO, "top_k": None,
-                                   "update_window": ev.UPDATE_WINDOW, "spike_sustain": ev.SPIKE_SUSTAIN},
-                    "kind_checks": {k: python["kind_checks"][k] for k in ev.SERVER_KINDS},
-                    **({"checkpoint_tensors": block} if block is not None else {})}
-        monkeypatch.setattr(server_detect, "server_report", report)
-        evidence = ev.build_evidence(body["records"], detectors="rust")
-        assert evidence.get("checkpoint_tensors") == block
-
-
 # --- the author's second amendment (Nov 21, 2026) -------------------------------------------
 
 DEEP_ROWS = CASES["one_matching_name_under_a_key_named_model"]["given"]["model"]

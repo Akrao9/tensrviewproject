@@ -9,8 +9,9 @@ argument. `ssh` itself is not run.
 
 What these tests hold:
 
-- all six tools answer through that pipe on a store the real server wrote (two runs, one with
-  two ranks and a gradient spike), and the server ends when the client closes its input;
+- all six tools answer through that pipe on a store the real server wrote, its reports written by
+  the judge beside it (two runs, one with two ranks and a gradient spike), and the server ends
+  when the client closes its input;
 - text the remote shell prints on standard output before the server starts (a `.bashrc` that
   echoes, a login banner) reaches the client ahead of the first reply: with a newline it is a
   first line that is not JSON, and without one it is joined to the reply to `initialize`, so
@@ -123,17 +124,18 @@ def capture(tmp_path) -> Path:
 @pytest.fixture
 def store(tmp_path) -> Path:
     """`runs/rm1` (two ranks; rank 1 has a gradient spike in `blocks.2.weight` at step 70) and
-    `runs/rm1-twin` (one rank, no spike), streamed to the real `tensorquill-server`, with every
-    rank's report current. Returns the folder of `rm1`."""
+    `runs/rm1-twin` (one rank, no spike), streamed to the real `tensorquill-server` started with the
+    judge beside it, with every rank's report from the judge current. Returns the folder of `rm1`."""
     pytest.importorskip("pyarrow.flight")
     from tensorquill.flight import send_file
-    from test_flight_e2e import BINARY, Server
+    from test_flight_e2e import BINARY
+    from _judge_harness import start_server
 
     if BINARY is None:
         pytest.skip("tensorquill-server is not built")
     root = tmp_path / "store"
     sent = [(RUN, 0, None), (RUN, 1, SPIKE), (TWIN, 0, None)]
-    server = Server(root, 0, "--flush-steps", "50", "--flush-seconds", "0.2")
+    server = start_server(root, "--flush-steps", "50", "--flush-seconds", "0.2")
     try:
         for run_id, rank, spike in sent:
             path = write_capture(tmp_path / f"{run_id}.rank{rank}.jsonl", dense(120, rank=rank, run=run_id, spike=spike))
@@ -146,8 +148,7 @@ def store(tmp_path) -> Path:
         assert server.terminate() == 0
     finally:
         if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait(20)
+            server.kill()
     return root / "runs" / RUN
 
 

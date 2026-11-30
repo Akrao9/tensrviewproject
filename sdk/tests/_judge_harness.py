@@ -21,6 +21,10 @@ from tensorquill.judge import find_binary
 SDK = Path(__file__).resolve().parents[1]
 BINARY = find_binary()
 HAS_BINARY = bool(BINARY) and os.path.isfile(BINARY)
+# Given to every server a test starts through `serve`. A server with no detectors of its own takes the flag as one
+# that changes nothing; a server that still has them (before the Rust detectors left the server) needs it before it
+# takes a judge's reports: its intake refuses a token without it. So the tests run against either.
+NO_DETECT = ("--no-detect",)
 try:  # each test is collected and skipped without pyarrow
     import pyarrow  # noqa: F401
     HAS_PYARROW = True
@@ -70,7 +74,9 @@ class Served:
         self.reads = base / f"reads-{time.monotonic_ns()}.jsonl"
         command = [sys.executable, "-m", "tensorquill", "serve", "--records", str(records), "--store", str(store),
                    "--flush-seconds", "0.2", "--watchdog-seconds", "0.3", "--http-listen", "127.0.0.1:0",
-                   "--judge-interval", str(interval), *extra]
+                   "--judge-interval", str(interval), *NO_DETECT, *extra]
+        if "--no-detect" in extra:
+            command.remove("--no-detect")  # once: the server refuses a flag given twice
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                         env=serve_env(base, TENSORQUILL_JUDGE_READS=str(self.reads), **(env or {})),
                                         cwd=SDK)
@@ -170,3 +176,91 @@ def stored_rows(store: Path, run: str, rank: int) -> list[tuple[int, int]]:
     """Every stored row's attempt and step, of every part of the rank."""
     folder = store / "runs" / run / f"rank={rank}"
     return [(r.get("attempt", 0), int(r["step"])) for part in ev._parquet_parts(folder, rank) for r in ev._read_part(part)]
+
+
+class JudgedServer:
+    """A server with the judge beside it, as a test of the store's readers wants one: `python -m tensorquill serve
+    --listen 127.0.0.1:0 --store <store> --http-listen 127.0.0.1:0 <extra>`, with the interface of
+    `test_flight_e2e.Server` (`process`, `port`, `endpoint`, `terminate`, `kill`). Every rank's
+    `incidents.json` and the run's cross-rank object come from the judge, judged every `interval` seconds. A
+    `--thresholds` among `extra` is the judge's. `process` is the command; its server is its child."""
+
+    def __init__(self, store: Path, port: int = 0, *extra: str, interval: float = 0.1,
+                 env: dict[str, str] | None = None) -> None:
+        base = Path(store).parent
+        command = [sys.executable, "-m", "tensorquill", "serve", "--listen", f"127.0.0.1:{port}", "--store", str(store),
+                   "--judge-interval", str(interval), *NO_DETECT, *extra]
+        if "--no-detect" in extra:
+            command.remove("--no-detect")  # once: the server refuses a flag given twice
+        if not any(arg == "--http-listen" or arg.startswith("--http-listen=") for arg in extra):
+            command += ["--http-listen", "127.0.0.1:0"]  # never serve's fixed default: tests run side by side
+        full = serve_env(base, **(env or {}))
+        # The caller's own state and cache folders (conftest sets them for the session), not ones under the store.
+        for name in ("XDG_STATE_HOME", "XDG_CACHE_HOME"):
+            if os.environ.get(name):
+                full[name] = os.environ[name]
+        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=full,
+                                        cwd=SDK)
+        self.err: list[str] = []
+        self.out: list[str] = []
+        threading.Thread(target=self._keep, args=(self.process.stderr, self.err), daemon=True).start()
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                self.process.wait(30)
+                raise AssertionError("serve ended before its server listened:\n" + "\n".join(self.err))
+            self.out.append(line.rstrip("\n"))
+            if line.startswith("tensorquill-server listening on "):
+                break
+        self.port = int(line.rsplit(":", 1)[1])
+        self.endpoint = f"grpc://127.0.0.1:{self.port}"
+        threading.Thread(target=self._keep, args=(self.process.stdout, self.out), daemon=True).start()
+
+    @staticmethod
+    def _keep(stream: Any, into: list[str]) -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                into.append(line.rstrip("\n"))
+        except (OSError, ValueError):  # closed under the reader
+            pass
+
+    @property
+    def server_pid(self) -> int | None:
+        found = [pid for pid in children(self.process.pid) if "tensorquill-server" in _command(pid)]
+        return found[0] if found else None
+
+    def terminate(self) -> int:
+        """SIGTERM to the command, which stops its server with SIGTERM (the server writes what it has buffered) and
+        exits with the server's status."""
+        self.process.send_signal(signal.SIGTERM)
+        code = self.process.wait(60)
+        return code
+
+    def kill(self) -> None:
+        """SIGKILL of the server, then of the command: whatever was only in the server's memory is gone."""
+        server = self.server_pid
+        if server is not None:
+            try:
+                os.kill(server, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            self.process.kill()
+        except ProcessLookupError:
+            pass
+        self.process.wait(30)
+        if server is not None:
+            deadline = time.monotonic() + 10
+            while alive(server) and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+
+def start_server(store: Path, *extra: str, interval: float = 0.1):
+    """The server a store's tests start: with the judge beside it (`JudgedServer`), or, when `extra` holds
+    `--no-detect`, the binary alone (`test_flight_e2e.Server`), which judges nothing and writes no report: what a
+    server started with `--no-detect` was before the Rust detectors were retired."""
+    if "--no-detect" in extra:
+        from test_flight_e2e import Server
+
+        return Server(store, 0, *extra)
+    return JudgedServer(store, 0, *extra, interval=interval)

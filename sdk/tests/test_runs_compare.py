@@ -7,7 +7,8 @@
 - the two verbs reach both entry points, and a path of the same name is written `./runs`.
 
 The seeded runs are the toy Llama of `examples/seeded_failures.py` on CPU (about a minute;
-skipped without `transformers`). The real-server test needs the binary.
+skipped without `transformers`). The real-server tests need the binary; their reports are the
+judge's, written beside a server started through `python -m tensorquill serve`.
 """
 
 from __future__ import annotations
@@ -833,8 +834,10 @@ def test_two_runs_in_a_real_servers_store_are_listed_and_compared_by_name(tmp_pa
         pytest.skip("tensorquill-server is not built")
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MLFLOW_RUN_ID"):
         monkeypatch.delenv(name, raising=False)
+    from _judge_harness import judged, start_server
+
     store = tmp_path / "store"
-    server = e2e.Server(store, 0, "--flush-seconds", "0.2", "--watchdog-seconds", "0.2")
+    server = start_server(store, "--flush-seconds", "0.2", "--watchdog-seconds", "0.2")
     try:
         monkeypatch.setenv("TENSORQUILL_ENDPOINT", server.endpoint)
         toy_run(tmp_path / "local" / "run-1.rank0.jsonl", "run-1", 40, "routers", project="granite",
@@ -842,6 +845,11 @@ def test_two_runs_in_a_real_servers_store_are_listed_and_compared_by_name(tmp_pa
         toy_run(tmp_path / "local" / "run-2.rank0.jsonl", "run-2", 40, "full", project="granite",
                 name="debug", config={"capture": "full"})
         monkeypatch.delenv("TENSORQUILL_ENDPOINT")
+        # The judge reports on each run within its interval of the rows being stored.
+        deadline = time.monotonic() + 30
+        while not all(judged(store, run_id, {0: 39}) for run_id in ("run-1", "run-2")):
+            assert time.monotonic() < deadline, "the judge did not report on both runs"
+            time.sleep(0.05)
     finally:
         assert server.terminate() == 0
     rows = tensorquill.list_runs(store, project="granite")
@@ -858,7 +866,7 @@ def test_two_runs_in_a_real_servers_store_are_listed_and_compared_by_name(tmp_pa
     assert all("no part was read" in run["read_from"]["judged_by"] for run in from_store["runs"])
     assert from_store["setup"]["differs"] == from_local["setup"]["differs"] == [
         {"field": "config.capture", "values": {"A": "routers", "B": "full"}}]
-    # The server's report and the detectors here agree on what each run checked of the server's kinds.
+    # The judge's report in the store and the detectors here agree on what each run checked of the server's kinds.
     server_kinds = set(ev.SERVER_KINDS)
     pick = lambda result: {item["kind"]: item["looked"] for item in result["checked"]["differs"] if item["kind"] in server_kinds}  # noqa: E731
     assert pick(from_store) == pick(from_local) and pick(from_store)["grad_spike"] == {"A": "not_configured", "B": "checked"}
@@ -892,8 +900,10 @@ def test_runs_of_two_ranks_streamed_to_a_real_server_are_compared_on_every_rank_
         sent["a", rank] = (local_run(local, "a", dense(120, run="a", rank=rank), rank=rank, project="granite", name="a"), 119)
         sent["b", rank] = (local_run(local, "b", drifted("b", rank) if rank == 1 else dense(120, run="b", rank=rank),
                                      rank=rank, project="granite", name="b"), 119)
+    from _judge_harness import start_server
+
     store = tmp_path / "store"
-    server = e2e.Server(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2", "--watchdog-seconds", "0.2")
+    server = start_server(store, "--flush-steps", "50", "--flush-seconds", "0.2", "--watchdog-seconds", "0.2")
     try:
         for (run_id, rank), (path, last) in sent.items():
             assert send_file(path, server.endpoint, run_id, rank, timeout=30.0)
@@ -901,7 +911,7 @@ def test_runs_of_two_ranks_streamed_to_a_real_server_are_compared_on_every_rank_
         for (run_id, rank), (_, last) in sent.items():
             while (look := ev.read_server_report(store / "runs" / run_id / f"rank={rank}"))["state"] != "current" or (
                     look["report"].get("last_step") != last):
-                assert time.monotonic() < deadline, f"the server did not report on {run_id} rank {rank}: {look['reason']}"
+                assert time.monotonic() < deadline, f"the judge did not report on {run_id} rank {rank}: {look['reason']}"
                 time.sleep(0.05)
     finally:
         assert server.terminate() == 0
@@ -917,7 +927,7 @@ def test_runs_of_two_ranks_streamed_to_a_real_server_are_compared_on_every_rank_
     assert all(run["read_from"]["all_ranks"] and run["read_from"]["judged_ranks"] == [0, 1] for run in from_store["runs"])
     brief = lambda result: [(e["kind"], e["in"], e["first_step"], e["where"], e["ranks"], e["absent_from"])  # noqa: E731
                             for e in result["incidents"]["entries"]]
-    # The server's reports and the detectors here find the same incident, on the same rank.
+    # The judge's reports in the store and the detectors here find the same incident, on the same rank.
     assert brief(from_store) == brief(from_local) and [e[4] for e in brief(from_store)] == [{"B": [1]}]
     server_kinds = set(ev.SERVER_KINDS)
     pick = lambda result: {i["kind"]: i["looked"] for i in result["checked"]["differs"] if i["kind"] in server_kinds}  # noqa: E731

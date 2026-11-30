@@ -97,17 +97,16 @@ def test_importing_it_loads_neither_torch_nor_pyarrow():
     assert done.stdout.strip() == "[]"
 
 
-# --- Item 2: the row for the Rust detectors and for the sender (the page's boundary, lane F) -------
+# --- Item 2: the row for the sender (the page's boundary, lane F) --------------------------------
 
 import hashlib  # noqa: E402
 
-from tensorquill import flight, server_detect  # noqa: E402
+from tensorquill import flight  # noqa: E402
 
 pytest.importorskip("pyarrow")
 
 NEW_1 = [(name, body) for name, body in SECTION_1 if body["status"] == "new"]
 PINS_1 = [(name, body) for name, body in SECTION_1 if body["status"] == "pin"]
-STREAMS = {"records_stream": server_detect.records_stream, "run_stream": server_detect.run_stream}
 
 
 @pytest.mark.parametrize("name,body", NEW_1, ids=[name for name, _ in NEW_1])
@@ -115,24 +114,6 @@ def test_record_to_row_refuses_a_new_case_with_the_named_error(name, body):
     with pytest.raises(MalformedRecordError) as raised:
         flight.record_to_row(body["given"]["record"])
     assert raised.value.field == body["field"]
-
-
-@pytest.mark.parametrize("stream", sorted(STREAMS))
-@pytest.mark.parametrize("name,body", NEW_1, ids=[name for name, _ in NEW_1])
-def test_a_stream_refuses_a_new_case_with_the_named_error(name, body, stream):
-    with pytest.raises(MalformedRecordError) as raised:
-        STREAMS[stream]([GOOD, body["given"]["record"]])
-    assert raised.value.field == body["field"]
-    assert raised.value.where == identity.in_list(1)
-
-
-@pytest.mark.parametrize("stream", sorted(STREAMS))
-@pytest.mark.parametrize("name,body", PINS_1, ids=[name for name, _ in PINS_1])
-def test_a_pinned_case_still_makes_a_stream(name, body, stream):
-    import pyarrow as pa
-
-    table = pa.ipc.open_stream(STREAMS[stream]([body["given"]["record"]])).read_all()
-    assert table.num_rows == 1
 
 
 @pytest.mark.parametrize("name,body", PINS_1, ids=[name for name, _ in PINS_1])
@@ -164,15 +145,6 @@ def test_sdk06_a_refusal_leaves_moved_as_it_was_passed():
     moved = []
     flight.record_to_row({**GOOD, "grad_norm": 10**400}, None, moved)
     assert moved == ["grad_norm"]  # a valid record still says what it moved
-
-
-def test_the_stream_names_the_place_in_the_order_the_records_were_passed():
-    """`stream_order` sorts by rank, attempt and step; the error names the caller's position."""
-    records = [{**GOOD, "step": 9}, {**GOOD, "step": 8}, {**GOOD, "step": 1, "attempt": "1"}, {**GOOD, "step": 0}]
-    for stream in STREAMS.values():
-        with pytest.raises(MalformedRecordError) as raised:
-            stream(records)
-        assert raised.value.where == "record 2 of the records passed"
 
 
 # Valid records of many shapes: identity fields absent, moved values, a logged bool, nested JSON.
@@ -211,28 +183,6 @@ def test_a_valid_record_s_row_is_protocol_5_s():
     """The rows of VALID are pinned in protocol 5's layout, as they were in protocol 4's on the base."""
     assert _rows_digest(None) == PROTOCOL_5_ROWS
     assert _rows_digest(flight.flight_schema()) == PROTOCOL_5_ROWS_SCHEMA
-
-
-
-@pytest.mark.parametrize("stream", sorted(STREAMS))
-def test_a_valid_stream_is_byte_for_byte_the_stream_of_the_base_rows(stream):
-    """The stream is the base's construction over the rows: built here from `record_to_row`'s rows
-    in `stream_order`, as the base wrote it."""
-    import io
-
-    import pyarrow as pa
-
-    # Without `moe_top_k` past int32: the streams build rows without the schema's check, so Arrow
-    # refuses that value there with ArrowInvalid, on the base as after (not this page's).
-    third = {k: v for k, v in VALID[3].items() if k != "moe_top_k"}
-    given = [third, VALID[0], VALID[4], {k: v for k, v in VALID[1].items() if k != "run_id"}, VALID[2]]
-    rows = [flight.record_to_row(r if isinstance(r.get("run_id"), str) else {**r, "run_id": ""})
-            for r in server_detect.stream_order(given)]
-    schema = flight.flight_schema()
-    out = io.BytesIO()
-    with pa.ipc.new_stream(out, schema) as writer:
-        writer.write_batch(pa.RecordBatch.from_pylist(rows, schema=schema))
-    assert STREAMS[stream](given) == out.getvalue()
 
 
 # --- Item 3: the sender reading its own file, as on the base (a pin) -----------------------------

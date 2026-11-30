@@ -14,14 +14,12 @@ whether its rule has had enough history: `records` against `records_needed`, and
 degrade the run, and the summary and the listing by value name it apart from the kinds
 whose "nothing found" is a verdict.
 
-These tests are the Python side and need nothing but the SDK. test_server_detect.py holds
-the Rust report to the same values on every parity case, and runs `BOUNDARY` through Rust.
+These tests need nothing but the SDK.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 import pytest
@@ -31,14 +29,13 @@ import tensorquill.evidence as ev
 
 from test_capture import train
 
-DETECT_RS = Path(__file__).resolve().parents[2] / "server" / "src" / "detect.rs"
 ATTENTION = ("attention_collapse", "attention_uniform", "attention_logit_growth")
 WEIGHTS_AND_ACTIVATIONS = ("stalled_weights", "activation_spike", "activation_drift", "dead_activations")
 STALLS = ("job_stalled", "rank_silent")
 ACTIVE = {"schema_version": 1, "summary": "active", "ranks": [{"rank": 0, "state": "active"}]}
 MOE_NEEDS, STATUS_NEEDS = "moe: a router's expert counts", "the server's progress status (watchdog.json)"
 # What each of the server's kinds needs, by hand from its rules (`RECORDS_NEEDED` in evidence.py
-# lists them). The Rust unit test `what_each_kind_needs_is_these_numbers_...` has the same list.
+# lists them).
 BY_HAND = {
     "moe_imbalance": 11, "starved_experts": 50, "grad_spike": 13, "update_spike": 102, "stalled_weights": 3,
     "repeated_steps": 1,
@@ -109,36 +106,13 @@ def test_every_kind_gets_a_value_and_the_servers_kinds_each_have_an_input():
             assert check["enough_history"] == (check["value"] == "checked"), kind
 
 
-def rust_pairs(name: str) -> list[tuple[str, str]]:
-    source = DETECT_RS.read_text(encoding="utf-8")
-    found = re.search(rf"pub const {name}: \[\(&str, &str\); (\d+)\] = \[(.*?)\];", source, re.S)
-    assert found, f"{name} is not in server/src/detect.rs in the shape this test reads"
-    pairs = re.findall(r'\("([^"]*)",\s*"([^"]*)"\)', found.group(2))
-    assert len(pairs) == int(found.group(1))
-    return pairs
-
-
-def test_the_rust_tables_are_these_tables():
-    assert rust_pairs("KIND_INPUTS") == list(ev.KIND_INPUTS.items())
-    assert rust_pairs("INPUT_NEEDS") == list(ev.INPUT_NEEDS.items())
-
-
-def test_what_each_kind_needs_is_the_same_numbers_here_by_hand_and_in_rust():
+def test_what_each_kind_needs_is_the_same_numbers_here_by_hand():
     assert ev.RECORDS_NEEDED == BY_HAND and tuple(ev.RECORDS_NEEDED) == ev.SERVER_KINDS
     assert ev.records_needed() == BY_HAND
     # The window a run is judged with, not the default one.
     assert ev.records_needed(7) == {**BY_HAND, "starved_experts": 7}
     # And the baseline it is judged with: one record to compare the first with, and the one judged.
     assert ev.records_needed(update_window=30) == {**BY_HAND, "update_spike": 32}
-    source = DETECT_RS.read_text(encoding="utf-8")
-    # The table names the kinds in order; its numbers are expressions over the rules' constants,
-    # which a Rust unit test holds to the list it has by hand. That list is read here.
-    table = re.search(r"pub const RECORDS_NEEDED: \[\(&str, u64\); 26\] = \[(.*?)\n\];", source, re.S)
-    assert table, "RECORDS_NEEDED is not in server/src/detect.rs in the shape this test reads"
-    assert re.findall(r'^    \("([a-z_]+)",', table.group(1), re.M) == list(BY_HAND)
-    by_hand = re.search(r"let by_hand: \[u64; 26\] = \[(.*?)\];", source, re.S)
-    assert by_hand, "the Rust unit test's list is not in the shape this test reads"
-    assert [int(n) for n in re.findall(r"\d+", by_hand.group(1))] == list(BY_HAND.values())
 
 
 # --- not configured: the capture was never set up to provide it -------------------------------
@@ -503,7 +477,7 @@ def test_the_command_line_prints_the_count(tmp_path, capsys, monkeypatch):
 # One record set for every kind that needs more than one record. Each holds exactly
 # `records_needed` records carrying the kind's input, and its slowest rule reports on the last
 # of them. Without its first record (one record of history less) the same fault is not
-# reported. test_server_detect.py runs the same sets through the Rust detectors.
+# reported.
 
 GIB = 1024 ** 3
 
@@ -703,9 +677,8 @@ def test_a_file_from_before_the_field_is_never_read_as_enough_history(tmp_path):
 #   - history the same way: short on one rank is short for the run, with that rank named;
 #   - a judged rank whose report does not say what was checked means no count at all;
 #   - `unavailable` on one rank is `unavailable` for the run, and the run is `degraded`.
-# The stores are written by hand, with each rank's `kind_checks` as the Python table gives it
-# (test_server_detect.py holds the server's to the same values); test_watch_all_ranks.py has
-# the same cases through the real server.
+# The stores are written by hand, with each rank's `kind_checks` as the Python table gives it;
+# test_watch_all_ranks.py has the same cases through a real server and the judge.
 
 HAND_RUN = "handrun"
 WEIGHTS = {"weights_unchanged": [], "grad_norms": {"w": 1.0}}

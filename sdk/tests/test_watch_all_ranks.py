@@ -1,4 +1,4 @@
-"""`watch(run_folder, rank="all")`: one evidence file for every rank of a run, through the real server.
+"""`watch(run_folder, rank="all")`: one evidence file for every rank of a run, through the real server and the judge.
 
 A watcher of one rank reads that rank's `incidents.json` and the name of its newest part. Here
 the same is done for every `rank=<n>` folder of a run, and the run's `watchdog.json`, into one
@@ -12,6 +12,9 @@ evidence file of its own shape (`"view": "all_ranks"`). What these tests hold it
 - the file is written only when something changed, compared with what was last written;
 - ranks may appear and disappear between looks, and a server may be killed and restarted;
 - one look of 64 ranks is cheap.
+
+Each rank's report is the judge's: `Run` starts `python -m tensorquill serve` (`_judge_harness.start_server`), whose
+judge reports on every rank the server stores; a server started with `--no-detect` has no judge and writes no report.
 
 Needs `pyarrow` (the `flight` extra) and the server binary
 (`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`).
@@ -39,7 +42,8 @@ from tensorquill.evidence import incident_summary, read_server_report, watch  # 
 from tensorquill.flight import FlightSender, send_file  # noqa: E402
 
 from test_flight_e2e import BINARY, Server  # noqa: E402
-from test_server_detectors import FAST, RUN, everything, record, wobble  # noqa: E402
+from _judge_harness import start_server  # noqa: E402
+from test_streamed_record_sets import FAST, RUN, everything, record, wobble  # noqa: E402
 from test_server_reports import QUICK_STATUS, STATUS_OLD, no_part_is_read  # noqa: E402
 from test_traincheck import _summary, _violation  # noqa: E402
 
@@ -61,8 +65,7 @@ def servers_are_stopped():
     yield
     for server in STARTED:
         if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait(20)
+            server.kill()  # the server and, for a judged one, the command beside it
         if not server.process.stdout.closed:
             server.process.stdout.close()
     STARTED.clear()
@@ -93,7 +96,9 @@ class Run:
         self.server = self.start(*server_args)
 
     def start(self, *server_args: str) -> Server:
-        server = Server(self.store, 0, *server_args)
+        """The judge beside the server (`python -m tensorquill serve`), or the server alone with `--no-detect`
+        among `server_args` (`_judge_harness.start_server`)."""
+        server = start_server(self.store, *server_args)
         STARTED.append(server)
         return server
 
@@ -111,8 +116,8 @@ class Run:
         return self.tmp / f"{RUN}.rank{rank}.jsonl"
 
     def send(self, rank: int, records: list[dict], *, judged: bool = True) -> None:
-        """Send records for `rank` and return once they are stored and, if the server is
-        judging, reported on."""
+        """Send records for `rank` and return once they are stored and, if a judge runs beside the
+        server, reported on."""
         with self.file(rank).open("a", encoding="utf-8") as out:
             for item in records:
                 out.write(json.dumps({**item, "rank": rank}) + "\n")
@@ -126,7 +131,7 @@ class Run:
             look = read_server_report(self.rank_folder(rank))
             if look["stored"] == wanted and (look["state"] == "current" or not judged):
                 return
-            assert time.monotonic() < deadline, f"the server did not store and report on rank {rank}'s rows"
+            assert time.monotonic() < deadline, f"rank {rank}'s rows were not stored and reported on"
             time.sleep(0.05)
 
     def keep_open(self, rank: int, records: list[dict], world_size: int | None = None) -> FlightSender:
@@ -327,7 +332,7 @@ def test_a_report_that_is_missing_unreadable_or_not_this_rank_s_makes_the_rank_u
     assert first[0] == ("1 of 5 ranks are judged from tensorquill-server's current reports through step 59;"
                         " 4 are unknown, and nothing is said about incidents on them.")
     assert first[1] == "No incidents on the 1 judged rank (ranks 0)."
-    assert "  - rank 1 (missing): the server wrote no incidents.json for this rank" in summary
+    assert "  - rank 1 (missing): the server holds no incidents.json for this rank: no judge has reported on it" in summary
     assert "  - rank 2 (unreadable): incidents.json is not complete JSON" in summary
     assert "  - rank 3 (unusable): incidents.json is for run 'detect' rank 0, not this folder" in summary
     assert "  - rank 7 (nothing_stored): nothing is stored for this rank yet" in summary
@@ -489,8 +494,8 @@ def test_after_a_restart_without_detection_the_rank_that_sent_again_is_stale_and
     def on_update(evidence, path):
         seen.append(evidence)
         if len(seen) == 1:
-            # The server is killed and comes back with detection off. Only rank 1 reconnects, and what
-            # it sends is stored without being judged.
+            # The server is killed and comes back with no judge beside it. Only rank 1 reconnects, and
+            # what it sends is stored without being judged.
             run.restart(*FAST, "--no-detect", *QUICK_STATUS, kill=True)
             for sender in senders:
                 sender.close(0.0)
@@ -515,8 +520,8 @@ def test_after_a_restart_without_detection_the_rank_that_sent_again_is_stale_and
     assert "No incidents on the 3 judged ranks (ranks 0, 2-3)." in summary
     assert "  - rank 1 (stale): the server's report stops at step 59" in summary
 
-    # The next server judges: the rank sends again, the server rebuilds it from the store, and
-    # every rank is current once more.
+    # The next server has the judge beside it: the rank sends again, the judge judges it from the store,
+    # and every rank is current once more.
     run.restart(*FAST, *QUICK_STATUS)
     run.send(1, steady(130)[120:])
     evidence, summary = look(run, tmp_path / "again")
@@ -909,7 +914,8 @@ def test_the_scandir_walk_for_the_newest_part_finds_what_the_pathlib_walk_found(
 
 
 def stored_template(tmp_path: Path) -> dict:
-    """A report as the server writes it for a rank that has everything the detectors find (10 incidents)."""
+    """A report as the judge makes it, and the server stores it, for a rank that has everything the detectors find
+    (10 incidents)."""
     run = Run(tmp_path / "template", *FAST)
     run.tmp.mkdir(parents=True, exist_ok=True)
     run.send(0, everything())
@@ -1031,7 +1037,7 @@ def test_64_ranks_from_a_real_server_are_judged_grouped_and_cheap_to_look_at(tmp
 # --- What was checked, for the run ------------------------------------------------------------
 #
 # The rule itself is tested case by case in test_kind_checks.py, on stores written by hand.
-# Here the ranks' `kind_checks` are the real server's own.
+# Here the ranks' `kind_checks` are those of the reports the judge made and the real server stored.
 
 
 def test_what_was_checked_is_said_for_the_run_from_the_servers_own_reports(tmp_path):

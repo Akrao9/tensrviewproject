@@ -64,5 +64,5 @@ def test_a_batch_with_a_negative_step_is_refused_whole_and_the_next_valid_batch_
     assert valid == {"acks": [{**valid["acks"][0], "end_byte_offset": 200}]}, valid
     assert not list((store / "runs" / RUN).glob("rank=0/attempt=*/part--*.parquet"))   # no part of negative steps
     assert sorted(int(record["step"]) for record in stored_records(store, RUN)) == [0, 1]
-    report = json.loads((store / "runs" / RUN / "rank=0" / "incidents.json").read_text())
-    assert (report["steps"], report["last_step"]) == (2, 1)
+    status = json.loads((store / "runs" / RUN / "watchdog.json").read_text())   # the last status, written at the stop
+    assert next(entry for entry in status["ranks"] if entry["rank"] == 0)["last_step"] == 1, status

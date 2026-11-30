@@ -17,7 +17,8 @@ What these tests hold it to:
 - an unknown tool, a bad argument, a missing file and an unknown name each give a clear error,
   and the server answers the next request.
 
-Only the last test needs `pyarrow` and the server binary; it is skipped without them. The
+Only the last test needs `pyarrow` and the server binary; it is skipped without them. Its ranks'
+reports are the judge's, written beside a server started through `python -m tensorquill serve`. The
 rest need what the SDK needs.
 """
 
@@ -1057,15 +1058,16 @@ def test_a_listing_of_many_runs_and_a_comparison_of_fat_runs_stay_within_the_siz
 
 
 def test_a_store_written_by_the_real_server(start, tmp_path):
-    """Two ranks streamed to `tensorquill-server`: the all-ranks tool reads its reports, and
-    `get_series` reads its Parquet parts. Needs pyarrow and the server binary."""
+    """Two ranks streamed to a server with the judge beside it: the all-ranks tool reads the judge's
+    reports, and `get_series` reads the server's Parquet parts. Needs pyarrow and the server binary."""
     pytest.importorskip("pyarrow.flight")
     from tensorquill.flight import send_file
-    from test_flight_e2e import BINARY, Server
+    from test_flight_e2e import BINARY
+    from _judge_harness import start_server
 
     if BINARY is None:
         pytest.skip("tensorquill-server is not built")
-    server = Server(tmp_path / "store", 0, "--flush-steps", "50", "--flush-seconds", "0.2")
+    server = start_server(tmp_path / "store", "--flush-steps", "50", "--flush-seconds", "0.2")
     try:
         folder = tmp_path / "store" / "runs" / RUN
         for rank, spike in ((0, None), (1, (70, "blocks.2.weight", 400.0))):
@@ -1078,8 +1080,7 @@ def test_a_store_written_by_the_real_server(start, tmp_path):
         assert server.terminate() == 0
     finally:
         if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait(20)
+            server.kill()
     expected = ev.build_evidence(dense(120, rank=1, run=RUN, spike=(70, "blocks.2.weight", 400.0)))["incidents"]
     assert [i["kind"] for i in expected] == ["grad_spike"]
 

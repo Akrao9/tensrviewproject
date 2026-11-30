@@ -183,23 +183,26 @@ def test_the_run_entry_keeps_the_fewest_samples_and_each_ranks_list():
 
 
 def _store(tmp_path: Path, starting: bool) -> Path:
-    from test_flight_e2e import BINARY, Server
+    """Both ranks sent to a real server with the judge beside it, which writes each rank's report."""
+    from test_flight_e2e import BINARY
 
     if BINARY is None:
         pytest.skip("tensorquill-server is not built")
+    from _judge_harness import JudgedServer, judged
     from tensorquill.flight import send_file
 
     store = tmp_path / "store"
-    server = Server(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2")
+    steps = 5 if starting else 40
+    server = JudgedServer(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2")
     try:
         for rank in (0, 1):
             path = tmp_path / f"send.rank{rank}.jsonl"
-            path.write_text("".join(json.dumps(r) + "\n" for r in rank_records(rank, 5 if starting else 40, starting)))
+            path.write_text("".join(json.dumps(r) + "\n" for r in rank_records(rank, steps, starting)))
             assert send_file(path, server.endpoint, "evrun", rank, timeout=30.0)
         folder = store / "runs" / "evrun"
-        deadline = time.monotonic() + 20
-        while not all(ev.read_server_report(folder / f"rank={n}")["state"] == "current" for n in (0, 1)):
-            assert time.monotonic() < deadline, "the server did not report on both ranks"
+        deadline = time.monotonic() + 60
+        while not judged(store, "evrun", {0: steps - 1, 1: steps - 1}):
+            assert time.monotonic() < deadline, "the judge did not report on both ranks"
             time.sleep(0.05)
     finally:
         server.terminate()
@@ -208,8 +211,8 @@ def _store(tmp_path: Path, starting: bool) -> Path:
 
 @pytest.mark.parametrize("starting", [False, True], ids=["long", "starting_state"])
 def test_the_all_ranks_view_of_a_store_and_the_mcp_tools_keep_each_ranks_keys(tmp_path, starting):
-    """`_all_ranks_evidence` (a store's reports), the command line's summary of it, and the MCP
-    tools on the run folder: EV-02 (already on each rank's entry), EV-03, EV-04."""
+    """`_all_ranks_evidence` (a store's reports, the judge's), the command line's summary of it, and the
+    MCP tools on the run folder: EV-02 (already on each rank's entry), EV-03, EV-04."""
     pytest.importorskip("pyarrow.flight")
     folder = _store(tmp_path, starting)
     report = json.loads((folder / "rank=1" / "incidents.json").read_text())
@@ -250,38 +253,23 @@ def _grads_records() -> list[dict]:
     return rows
 
 
-def _rust_or_skip() -> None:
-    from tensorquill import server_detect
-
-    if server_detect.find_binary() is None:
-        pytest.skip("no tensorquill-server binary")
-    pytest.importorskip("pyarrow")
-
-
-def test_under_the_rust_detectors_the_server_alone_decides_unread_gradients(monkeypatch):
-    """The base ran Python's rule again on the Rust path, and added its entry to a report that had
-    none: two rules that could disagree. Now the server's report decides, and Python's rule is
-    the Python detectors' only."""
-    _rust_or_skip()
+def test_the_python_detectors_decide_unread_gradients_in_one_place(monkeypatch):
+    """The base ran Python's rule a second time after another engine's report, and added its entry to a
+    report that had none: two rules that could disagree. Python's rule is the detectors' own, and the
+    evidence holds one entry and the names it gives: the values the test that compared the two engines
+    asserted of both, before the Rust detectors were retired."""
     records = _grads_records()
-    rust_before = ev.build_evidence(records, detectors="rust")
     calls = []
     # `grads_not_read_entry` makes the entry from the judge's state (`RankJudge`), as
     # `grads_not_read_not_checked` makes it from records in hand.
     for name in ("grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"):
         real = getattr(ev, name)
         monkeypatch.setattr(ev, name, lambda *a, _real=real, _name=name, **k: calls.append(_name) or _real(*a, **k))
-    rust = ev.build_evidence(records, detectors="rust")
-    assert calls == []
-    assert json.dumps(rust, sort_keys=True) == json.dumps(rust_before, sort_keys=True)
     python = ev.build_evidence(records, detectors="python")
     assert set(calls) == {"grads_not_read_entry", "name_gradients_not_judged", "name_modules_not_judged"}
-    # The evidence of a run where it applies is what it was: the same entry and names in both engines.
-    entry = [i for i in rust["not_checked"] if i["check"] == "gradients"]
-    assert entry == [i for i in python["not_checked"] if i["check"] == "gradients"] and len(entry) == 1
-    for kind in ("grad_spike", "stalled_weights"):
-        assert rust["kind_checks"][kind] == python["kind_checks"][kind], kind
-    assert rust["kind_checks"]["grad_spike"]["value"] == "unavailable"
-    assert rust["kind_checks"]["stalled_weights"]["parameters_not_judged"] == ["emb.weight"]
+    entry = [i for i in python["not_checked"] if i["check"] == "gradients"]
+    assert len(entry) == 1, python["not_checked"]
+    assert python["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert python["kind_checks"]["stalled_weights"]["parameters_not_judged"] == ["emb.weight"]
     for kind in ACTIVATION:
-        assert rust["kind_checks"][kind]["modules_not_judged"] == ["n"] == python["kind_checks"][kind]["modules_not_judged"]
+        assert python["kind_checks"][kind]["modules_not_judged"] == ["n"], kind

@@ -5,7 +5,6 @@ hashes of two encodings are not compared across it.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -13,7 +12,6 @@ import pytest
 import tensorquill
 from tensorquill import data_checks as dc
 from tensorquill import evidence as ev
-from tensorquill import server_detect as sd
 
 from _reader_helpers import moe_records
 
@@ -25,32 +23,8 @@ from _reader_helpers import moe_records
 #   never configured.
 # - C16, the Python reader: batch hashes of two encodings were compared with each other.
 #
-# Most tests need neither `pyarrow` nor the server binary; those that run the Rust detectors are
-# skipped without them.
+# These tests need neither `pyarrow` nor the server binary.
 # --------------------------------------------------------------------------------------------------
-
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def real_binary() -> Path | None:
-    named = os.environ.get(sd.BINARY_ENV)
-    if named:
-        return Path(named)
-    target = ROOT / "server" / "target"
-    built = [p for p in (target / "debug" / sd.BINARY_NAME, target / "release" / sd.BINARY_NAME) if p.exists()]
-    return max(built, key=lambda p: p.stat().st_mtime) if built else None
-
-
-REAL = real_binary()
-try:
-    import pyarrow  # noqa: F401
-
-    HAVE_ARROW = True
-except ImportError:
-    HAVE_ARROW = False
-needs_rust = pytest.mark.skipif(REAL is None or not REAL.is_file() or not HAVE_ARROW,
-                                reason="needs the server binary and pyarrow")
 
 
 # --- E3: a kind that reports an incident is never `not_configured` ----------------------------------
@@ -80,11 +54,6 @@ def _e3_check(evidence: dict) -> None:
 
 def test_e3_a_resume_judged_from_the_loss_scale_is_checked_under_the_python_detectors():
     _e3_check(tensorquill.build_evidence(scaler_reset(), detectors="python"))
-
-
-@needs_rust
-def test_e3_a_resume_judged_from_the_loss_scale_is_checked_under_the_rust_detectors():
-    _e3_check(tensorquill.build_evidence(scaler_reset(), detectors="rust", server_binary=REAL))
 
 
 def test_e3_a_kind_without_its_input_and_without_an_incident_stays_not_configured():

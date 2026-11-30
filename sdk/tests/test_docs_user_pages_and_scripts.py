@@ -435,7 +435,7 @@ def test_the_readme_says_it_once_where_a_reader_looks_for_what_can_wait_or_raise
 
 # --- 5. Wave AF/AG: the sentences the lanes left, entered once the merged code does what they say ------
 
-from test_flight_e2e import BINARY  # noqa: E402
+from tensorquill.judge import find_binary  # noqa: E402
 
 from tensorquill import divergence  # noqa: E402
 from tensorquill import flight  # noqa: E402
@@ -443,8 +443,7 @@ from tensorquill import identity  # noqa: E402
 from tensorquill import runs as runs_module  # noqa: E402
 
 AG_CASES = json.loads((FIXTURES / "wave_af" / "cases_ag.json").read_text())["cases"]
-needs_server = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
-ENGINES = ["python", pytest.param("rust", marks=needs_server)]
+BINARY = find_binary()
 NEW = flat(section(README, "Records that cannot be placed, every rank's keys, and routers with no tokens"))
 
 
@@ -457,25 +456,18 @@ def identity_file(path: Path, **bad: Any) -> Path:
     return path
 
 
-def server_env() -> dict[str, str]:
-    return {**child_env(), **({"TENSORQUILL_SERVER_BIN": str(BINARY)} if BINARY else {})}
-
-
 @pytest.mark.parametrize("bad", [{"attempt": 1.0}, {"rank": True}, {"step": -3}, {"schema_version": 99},
                                  {"attempt": None}, {"step": "1"}])
-@pytest.mark.parametrize("engine", ENGINES)
-def test_a_record_that_cannot_be_placed_refuses_the_input_in_every_offline_reader(tmp_path, monkeypatch, bad, engine):
-    if BINARY:
-        monkeypatch.setenv("TENSORQUILL_SERVER_BIN", str(BINARY))
+def test_a_record_that_cannot_be_placed_refuses_the_input_in_every_offline_reader(tmp_path, bad):
     capture = identity_file(tmp_path / "m.rank0.jsonl", **bad)
     [(field, value)] = bad.items()
     with pytest.raises(identity.MalformedRecordError) as raised:
-        ev.build_evidence(ev.load_records(capture), detectors=engine)
+        ev.build_evidence(ev.load_records(capture), detectors="python")
     error = raised.value
     assert isinstance(error, ValueError) and (error.field, error.value) == (field, value)
     assert str(error).startswith(f"{field} is ") and f"{capture}, line 4" in str(error) and error.reason
-    done = subprocess.run([sys.executable, "-m", "tensorquill", str(capture), "--detectors", engine], cwd=tmp_path,
-                          env=server_env(), capture_output=True, text=True, timeout=120)
+    done = subprocess.run([sys.executable, "-m", "tensorquill", str(capture), "--detectors", "python"], cwd=tmp_path,
+                          env=child_env(), capture_output=True, text=True, timeout=120)
     assert done.returncode == 2 and done.stdout == ""
     assert done.stderr.splitlines() == [f"tensorquill: error: {error}"]  # one line, no traceback
     assert not list(tmp_path.glob("*.evidence.json"))  # no evidence written
@@ -504,36 +496,6 @@ def test_an_mcp_tool_answers_the_error_and_the_next_call_and_the_listing_does_no
     assert row["run_state"] is None and row["evidence"]["state"] == "missing"
 
 
-@needs_server
-@pytest.mark.parametrize(("column", "value", "said"), [
-    ("step", -3, "row 3: step is -3, not an integer of 0 or more; the input is refused"),
-    ("rank", -3, "row 3: rank is -3, not an integer of 0 or more; the input is refused"),
-    # Version 2 is protocol 5's row (wave AL, section 3), so 3 is the version refused since then.
-    ("schema_version", 3, "row 3: schema_version is 3; this server reads versions 0, 1 and 2; the input is refused"),
-    (None, None, None),
-])
-def test_offline_detect_refuses_a_negative_key_and_carries_attempt_order(tmp_path, column, value, said):
-    import pyarrow as pa
-
-    rows = [{"schema_version": 1, "run_id": "m", "rank": 0, "attempt": 1, "step": s, "grad_norm": 1.0} for s in range(5)]
-    table = pa.Table.from_batches([flight.records_to_batch(rows)])
-    if column:
-        index = table.schema.get_field_index(column)
-        values = table.column(column).to_pylist()
-        values[2] = value
-        table = table.set_column(index, table.schema.field(column), pa.array(values, table.schema.field(column).type))
-    stream = tmp_path / "rows.arrow"
-    with pa.OSFile(str(stream), "wb") as out, pa.ipc.new_stream(out, table.schema) as writer:
-        writer.write_table(table)
-    done = subprocess.run([str(BINARY), "detect", str(stream)], capture_output=True, text=True, timeout=120)
-    if column is None:
-        assert done.returncode == 0 and json.loads(done.stdout)["attempt_order"] == "first_seen"
-        assert "carry `attempt_order` (`first_seen`), as a live report does" in NEW
-    else:
-        assert done.returncode == 1 and done.stderr.strip() == f"tensorquill-server: {said}"
-        assert "exits with status 1 and one line naming the row, the field and the value" in NEW
-
-
 def test_the_capture_writes_a_negative_step_as_given_and_the_file_is_then_refused(tmp_path):
     path = tmp_path / "n.rank0.jsonl"
     # Wave AO (BUG-05, lane AO-1, accepted Nov 26): `init` refuses a negative `start_step` before
@@ -556,6 +518,7 @@ def test_the_capture_writes_a_negative_step_as_given_and_the_file_is_then_refuse
 
 
 def test_the_sender_skips_and_counts_what_it_does_not_send_and_sends_an_unread_version():
+    pytest.importorskip("pyarrow")  # the rows are built against the Arrow schema
     good = {"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 0, "step": 0, "grad_norm": 1.0}
     records = [good, {**good, "step": 1, "attempt": -3}, {**good, "step": 2, "rank": -1}, {**good, "step": 3, "attempt": None},
                {**good, "step": 4, "schema_version": 99}, {**good, "step": 5}]
@@ -601,13 +564,10 @@ def test_two_runs_observed_differently_say_so_under_provenance_differs():
     assert "`provenance_differs`" in NEW and "`provenance_differs`**" in AGENT
 
 
-@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("name", list(AG_CASES))
-def test_a_router_recorded_with_no_tokens_is_named_as_the_pages_say(monkeypatch, engine, name):
-    if BINARY:
-        monkeypatch.setenv("TENSORQUILL_SERVER_BIN", str(BINARY))
+def test_a_router_recorded_with_no_tokens_is_named_as_the_pages_say(name):
     given = AG_CASES[name]["given"]
-    found = ev.build_evidence(given["records"] if isinstance(given, dict) else given, detectors=engine)
+    found = ev.build_evidence(given["records"] if isinstance(given, dict) else given, detectors="python")
     entries = [e for e in found.get("not_checked", []) if e.get("check") == "moe_routing"]
     values = {kind: found["kind_checks"][kind]["value"] for kind in ("moe_imbalance", "starved_experts")}
     if name == "every_router_recorded_with_no_tokens":
@@ -745,11 +705,8 @@ def test_with_auto_step_off_the_gradients_are_read_at_session_step():
     assert "call it before `optimizer.zero_grad()`, or call `session.record_grads()` before clearing" in flat(README)
 
 
-@pytest.mark.parametrize("engine", ENGINES)
-def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_by_no_detector(monkeypatch, engine):
+def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_by_no_detector():
     """AUD-3 of the correctness audit, run here first."""
-    if BINARY:
-        monkeypatch.setenv("TENSORQUILL_SERVER_BIN", str(BINARY))
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 2))
     sink = MemorySink()
@@ -768,7 +725,7 @@ def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_by_no_det
     [load] = [r for r in sink.records if "load" in (r.get("checkpoint") or {})]
     assert load["checkpoint"]["load"]["tensors"]["missing"] == {"count": 1, "names": ["2.weight"]}
     assert len({r["attempt"] for r in sink.records}) == 1
-    found = ev.build_evidence(sink.records, detectors=engine)
+    found = ev.build_evidence(sink.records, detectors="python")
     assert found["kind_checks"]["resume_incomplete"]["value"] == "checked"
     assert "resume_incomplete" not in [i["kind"] for i in found["incidents"]] and "checkpoint_tensors" not in found
     assert "**Only a load at the start of a later attempt is judged.**" in flat(GUIDE) and "**Only a load at the start of a later attempt is judged.**" in flat(README)
@@ -821,174 +778,30 @@ def test_the_trend_memo_is_stated_without_a_claim_of_speed():
     assert "faster" not in NEW and "speed" not in NEW
 
 
-# --- 6. The incremental Rust watcher, protocol 4, and the compact file's replica lists -------------
+# --- 6. The protocol the pages give, the watch passages, and the compact file's replica lists ---------
 
 from tensorquill import compact as compact_module  # noqa: E402
-from tensorquill import server_detect as sd  # noqa: E402
+from tensorquill import judge  # noqa: E402
 
 WATCH_RUST = flat(README[README.index("**Watching through Rust.**"):README.index("**All ranks.** `--rank all --detectors rust`")])
 WATCH_GUIDE = flat(GUIDE[GUIDE.index("**Watching while the job trains.**"):GUIDE.index("**All ranks at once.**")])
 COMPACT = flat(section(README, "Compact evidence and the trigger"))
-needs_protocol_5 = pytest.mark.skipif(BINARY is None or sd.binary_protocol(BINARY) != sd.PROTOCOL,
-                                      reason="no tensorquill-server of this SDK's protocol (TENSORQUILL_SERVER_BIN)")
-
-
-def watched_records(steps, *, attempt: int = 0, router: str = "r0") -> list[dict[str, Any]]:
-    return [{"schema_version": 1, "run_id": "w", "rank": 0, "attempt": attempt, "step": s, "ts": 1000.0 + s,
-             "grad_norm": 1.0 + 0.001 * (s % 7), "scalars": {"train/loss": 1.0 / (s + 1)},
-             "moe": {router: [5 + s % 3, 4, 6, 5]}, "moe_top_k": {router: 1}} for s in steps]
-
-
-def protocol_4(tmp: Path) -> Path:
-    """A stand-in binary of protocol 4, the one before protocol 5's row layout: it answers `protocol`
-    and fails anything else."""
-    path = tmp / "old" / "tensorquill-server"
-    path.parent.mkdir(parents=True)
-    path.write_text('#!/bin/sh\nif [ "$1" = protocol ]; then echo 4; exit 0; fi\necho "ran $*" >&2; exit 3\n')
-    path.chmod(0o755)
-    return path
-
-
-def run_command(tmp: Path, binary: Path, *args: str) -> subprocess.CompletedProcess:
-    path = tmp / "w.rank0.jsonl"
-    if not path.exists():
-        path.write_text("".join(json.dumps(r) + "\n" for r in watched_records(range(30))))
-    env = {**child_env(), sd.BINARY_ENV: str(binary)}
-    return subprocess.run([sys.executable, "-m", "tensorquill", str(path), *args, "--interval", "0.05",
-                           "-o", str(tmp / "out.json")], cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
-
-
-def quoted(text: str, start: str) -> str:
-    """The backticked message in `text` that starts with `start`."""
-    return re.search(r"`(" + re.escape(start) + r"[^`]*)`", text).group(1)
+needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
+                                  reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
 
 
 def test_the_protocol_the_pages_give_is_the_sdks():
-    assert sd.PROTOCOL == 5
+    assert judge.PROTOCOL == 6
     assert ("both speak protocol 5 since Nov 24, 2026 (4 before), when protocol 5's row layout was added; "
             "protocol 4 came on Nov 21, 2026 with `detect --follow`") in flat(README)
     assert "The SDK and `tensorquill-server` must be built from the same version (protocol 5)." in WATCH_GUIDE
     assert "must be built again after you upgrade the SDK" in flat(README) and "must be built again after you upgrade the SDK" in WATCH_GUIDE
 
 
-@needs_protocol_5
+@needs_binary
 def test_this_trees_binary_prints_the_protocol_the_pages_give():
     done = subprocess.run([str(BINARY), "protocol"], capture_output=True, text=True, timeout=30)
-    assert (done.returncode, done.stdout) == (0, f"{sd.PROTOCOL}\n")
-
-
-def test_a_watch_with_a_binary_of_another_protocol_prints_the_message_the_readme_quotes(tmp_path):
-    old = protocol_4(tmp_path)
-    said = quoted(flat(README), "--watch needs the Rust detectors: <binary> speaks protocol 4").replace("<binary>", str(old))
-    for args in (("--watch",), ("--watch", "--detectors", "rust")):
-        done = run_command(tmp_path, old, *args)
-        assert done.returncode == 2 and not (tmp_path / "out.json").exists()
-        assert done.stderr.strip().splitlines()[-1] == f"__main__.py: error: {said}"
-        assert "ran " not in done.stderr  # stopped before any look
-
-
-def test_one_read_with_a_binary_of_another_protocol_refuses_rust_and_falls_back_with_auto(tmp_path):
-    old = protocol_4(tmp_path)
-    mismatch = quoted(flat(README), "--watch needs the Rust detectors: ").split(": ", 1)[1].split(". To watch")[0]
-    mismatch = mismatch.replace("<binary>", str(old))
-    done = run_command(tmp_path, old, "--detectors", "rust")
-    assert done.returncode == 2 and not (tmp_path / "out.json").exists()
-    assert done.stderr.strip().splitlines()[-1].endswith(mismatch)
-    warning = quoted(flat(README), "tensorquill: warning: using the Python detectors")
-    head = warning.replace("<binary>", str(old))
-    tail = "`--detectors python` asks for the Python detectors without this warning"
-    assert "ends by saying that `--detectors python` asks for the Python detectors without this warning" in flat(README)
-    for args in ((), ("--detectors", "auto")):
-        (tmp_path / "out.json").unlink(missing_ok=True)
-        done = run_command(tmp_path, old, *args)
-        assert done.returncode == 0 and (tmp_path / "out.json").exists()
-        warned = [line for line in done.stderr.splitlines() if line.startswith("tensorquill: warning: ")]
-        assert len(warned) == 1 and warned[0].startswith(head) and warned[0].endswith(tail), warned
-
-
-@needs_protocol_5
-def test_the_follower_judges_an_append_alone_and_every_change_the_pages_name_in_full(monkeypatch):
-    monkeypatch.setenv(sd.BINARY_ENV, str(BINARY))
-    pytest.importorskip("pyarrow")
-    first = watched_records(range(20))
-    changes = {
-        "late rows": [*first, *watched_records([5])],
-        "a resume": [*first, *watched_records([10], attempt=1)],
-        "a truncated file": first[:15],
-        "a router not seen before": [*first, *watched_records([20], router="r9")],
-    }
-    follow = sd.FollowedDetect()
-    try:
-        follow.report(first)
-        assert follow.last["mode"] == "full" and follow.last["why"] == "first look"
-        follow.report([*first, *watched_records(range(20, 25))])
-        assert (follow.last["mode"], follow.last["records_sent"], follow.last["rows_read"]) == ("append", 5, 5)
-        follow.report([*first, *watched_records(range(20, 25))], thresholds={"update_window": 20})
-        assert follow.last["mode"] == "full" and follow.last["why"] == "the thresholds changed"
-        for name, records in changes.items():
-            follow.close()
-            follow.report(first)
-            follow.report(records)
-            assert follow.last["mode"] == "full" and follow.last["records_sent"] == len(records), (name, follow.last)
-    finally:
-        follow.close()
-    assert follow._process is None
-    for words in ("keeps one `tensorquill-server detect --samples --follow` process for the whole watch",
-                  "late rows of an earlier step, a new attempt (a resume), a file rewritten, truncated or replaced",
-                  "is judged again at once, in full, with no new record needed",
-                  "refuses one that names a router it has not seen"):
-        assert words in WATCH_RUST, words
-    assert "Each rebuild still converts every record read so far" not in README
-    assert "those run over every record read so far at each rebuild made here" not in README
-    assert "keeps one `tensorquill-server detect --follow` process for the whole watch" in WATCH_GUIDE
-
-
-@needs_protocol_5
-def test_the_watch_command_s_follow_child_ends_when_the_watcher_is_killed(tmp_path):
-    import signal
-    import time
-
-    pytest.importorskip("pyarrow")
-    path = tmp_path / "w.rank0.jsonl"
-    path.write_text("".join(json.dumps(r) + "\n" for r in watched_records(range(30))))
-    env = {**child_env(), sd.BINARY_ENV: str(BINARY)}
-    watcher = subprocess.Popen([sys.executable, "-m", "tensorquill", str(path), "--watch", "--interval", "0.05",
-                                "-o", str(tmp_path / "out.json")], cwd=tmp_path, env=env,
-                               stdout=subprocess.DEVNULL, stderr=(tmp_path / "watcher.stderr").open("wb"))
-
-    def table() -> list[str]:
-        # -ww: whole lines. On Linux CI (981fe6c) no child was found here; the cause is not known (see
-        # test_watch_follow), so a failure below says what the table held.
-        return subprocess.run(["ps", "-A", "-ww", "-o", "pid=,ppid=,command="], capture_output=True,
-                              text=True).stdout.splitlines()
-
-    def followers() -> list[int]:
-        return [int(line.split()[0]) for line in table()
-                if line.split()[1:2] == [str(watcher.pid)] and "detect --samples --follow" in line]
-
-    def seen() -> str:
-        return (f"no evidence or no follow child: watcher pid {watcher.pid}, ended with {watcher.poll()}, evidence "
-                f"written {(tmp_path / 'out.json').exists()}; lines naming the server: "
-                f"{[line for line in table() if 'tensorquill-server' in line]}; the watcher's standard error: "
-                f"{(tmp_path / 'watcher.stderr').read_text(errors='replace')[-600:]!r}")
-
-    try:
-        deadline = time.monotonic() + 60
-        while not (tmp_path / "out.json").exists() or not followers():
-            assert time.monotonic() < deadline and watcher.poll() is None, seen()
-            time.sleep(0.05)
-        child = followers()[0]
-        watcher.send_signal(signal.SIGKILL)
-        watcher.wait(timeout=30)
-        deadline = time.monotonic() + 30
-        while subprocess.run(["ps", "-p", str(child)], capture_output=True).returncode == 0:
-            assert time.monotonic() < deadline, "the follow child outlived its killed watcher"
-            time.sleep(0.05)
-    finally:
-        if watcher.poll() is None:
-            watcher.kill()
-            watcher.wait()
-    assert "when the watcher is killed with SIGTERM or SIGKILL, because it then reads the end of its input" in WATCH_RUST
+    assert (done.returncode, done.stdout) == (0, f"{judge.PROTOCOL}\n")
 
 
 def test_the_memory_the_pages_give_is_the_detector_child_s_not_the_watcher_s():

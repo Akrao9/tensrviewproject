@@ -191,18 +191,19 @@ def test_the_compiler_gate_tests_import_in_a_checkout_whose_path_is_short():
 REPO = SDK.parent
 
 
-# The skip reasons a test gives when it has no binary, or no pyarrow to hand it records, as written today:
-# a `skipif` of its own, or `server_detect.server_binary()`'s error (lane W3's tests skip with that text).
+# The skip reasons a test gives when it has no binary, or no pyarrow to hand it records, as written today: a
+# `skipif` or `pytest.skip` of its own, or `pytest.importorskip`'s. (Until the Rust detectors were retired,
+# `server_detect`'s errors for a missing binary or one of another protocol were among them; that module went.)
 SERVER_SKIPS = (
     "tensorquill-server is not built",
     "tensorquill-server is not built (TENSORQUILL_SERVER_BIN)",
     "TENSORQUILL_SERVER_BIN names no server binary",
-    "needs the server binary and pyarrow",
-    "needs the server binary: set TENSORQUILL_SERVER_BIN",
-    "the Rust detectors need the tensorquill-server binary and none was found: pip install tensorquill-server",
-    "/x/tensorquill-server speaks protocol 4 and this tensorquill needs protocol 5: install a tensorquill and a "
-    "tensorquill-server that match",
+    "needs the server binary and pyarrow (TENSORQUILL_SERVER_BIN)",
+    "needs the server binary (TENSORQUILL_SERVER_BIN) and pyarrow",
+    "needs the built tensorquill-server and POSIX signals",
+    "pyarrow or tensorquill-server is not here",
     "pyarrow is not installed",
+    "pyarrow is not installed (the judge reads the server's parts)",
     "could not import 'pyarrow': No module named 'pyarrow'",
 )
 
@@ -229,10 +230,11 @@ def selected_paths(step: str) -> list[str]:
 
 def test_xc10_the_server_job_runs_the_whole_suite_not_a_list_of_files():
     """A list misses every later lane's file (V7, W2 and W3 were missed) and every file that reaches
-    the binary through a helper, so the job names no file: pytest's `testpaths`, all of `tests/`."""
+    the binary through a helper, so the job names no file: pytest's `testpaths`, all of `tests/`. (V7's file
+    went with the Rust detectors; its Python halves are in files of other names.)"""
     paths = selected_paths(server_pytest_step())
     assert paths in ([], ["tests"], ["tests/"]), paths
-    for name in ("test_lane_v7_server_detect.py", "test_lane_w2_attempt_order.py", "test_lane_w3_detector_rules.py"):
+    for name in ("test_lane_w2_attempt_order.py", "test_lane_w3_detector_rules.py"):
         assert (SDK / "tests" / name).exists(), name  # the files the fixed list left out are in the folder it runs
 
 

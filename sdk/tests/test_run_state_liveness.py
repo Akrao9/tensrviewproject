@@ -6,13 +6,13 @@ and `liveness_reason` in the rank's entry of `watchdog.json`, and its own `run_s
 `degraded` reason `liveness_not_checked`, which names `rank_silent` and `job_stalled`
 (WAVE_AS_CONTRACT.md section 5.4, Q10 (a), the owner's: never called silent or lost, the stall kinds
 unavailable, the run degraded). Python's `run_state` and `other_kind_checks` knew nothing of it, so
-for the same status the two engines gave different run states and the two kinds read `checked`.
+for the same status the server and Python gave different run states and the two kinds read `checked`.
 
 The cases are shared with `server/tests/ingest/liveness_reason.rs`
 (`sdk/tests/fixtures/ranks_unknown/cases.json`, its `liveness_not_checked` object). The rest holds
-the evidence (both detector engines), the all-ranks view, the CLI's run state line, the run listing,
+the evidence, the all-ranks view, the CLI's run state line, the run listing,
 the MCP tools and the watcher to the same reason, and one store the real server wrote from a records
-folder with no beat file.
+folder with no beat file (served by `python -m tensorquill serve`, whose judge reports on the rank).
 """
 
 from __future__ import annotations
@@ -77,7 +77,8 @@ def test_the_shared_case_gives_the_written_run_state(name):
 
 
 def test_every_case_the_server_can_read_is_read_by_both_engines():
-    """Only the case with no status at all is Python's alone: the server's run state has its own status."""
+    """Only the case with no status at all is Python's alone: the server's run state (`server/src/watchdog.rs`,
+    which reads the cases' `engines` key) has its own status."""
     assert {name for name, case in CASES.items() if case.get("engines", ["python", "rust"]) != ["python", "rust"]} == {
         "beside_no_status"}
 
@@ -122,12 +123,9 @@ def _records(steps: int = 30) -> list[dict]:
              "grad_norm": 0.9 + (s * 37 % 21) / 100} for s in range(steps)]
 
 
-@pytest.mark.parametrize("detectors", ["python", "rust"])
-def test_the_evidence_reads_degraded_with_the_reason_in_both_engines(detectors, tmp_path):
-    if detectors == "rust":
-        _need_rust()
+def test_the_evidence_reads_degraded_with_the_reason():
     status = _status_of("one_rank_not_checked")
-    found = tensorquill.build_evidence(_records(), watchdog=status, detectors=detectors)
+    found = tensorquill.build_evidence(_records(), watchdog=status)
     assert found["run_state"] == {"state": "degraded", "reasons": [_written(CASES["one_rank_not_checked"]["expected"]["liveness"])]}
     for kind in STALLS:
         assert (found["kind_checks"][kind]["value"], found["kind_checks"][kind]["check"]) == ("unavailable", "liveness")
@@ -135,29 +133,18 @@ def test_the_evidence_reads_degraded_with_the_reason_in_both_engines(detectors, 
     assert "not_checked" not in found
     assert ev.incident_summary(found).splitlines()[1].endswith("2 unavailable (job_stalled, rank_silent)")
     # Without the keys the same records read healthy and the stall kinds checked.
-    plain = tensorquill.build_evidence(_records(), watchdog=_status_of("an_older_status_without_the_keys"),
-                                       detectors=detectors)
+    plain = tensorquill.build_evidence(_records(), watchdog=_status_of("an_older_status_without_the_keys"))
     assert plain["run_state"] == {"state": "healthy", "reasons": []}
     assert all(plain["kind_checks"][kind]["value"] == "checked" for kind in STALLS)
 
 
-def test_both_engines_give_the_same_evidence_beside_a_not_judged_rank():
-    _need_rust()
-    status = _status_of("beside_a_lost_rank")
-    python = tensorquill.build_evidence(_records(), watchdog=status, detectors="python")
-    rust = tensorquill.build_evidence(_records(), watchdog=status, detectors="rust")
-    for key in ("incidents", "kind_checks", "run_state"):
-        assert python[key] == rust[key], key
-    assert python.get("not_checked") == rust.get("not_checked")
-    assert [r["code"] for r in python["run_state"]["reasons"]] == CASES["beside_a_lost_rank"]["expected"]["codes"]
-
-
-def _need_rust():
-    pytest.importorskip("pyarrow")
-    from test_flight_e2e import BINARY
-
-    if BINARY is None:
-        pytest.skip("tensorquill-server is not built")
+def test_the_evidence_beside_a_not_judged_rank_has_the_case_s_run_state():
+    expected = CASES["beside_a_lost_rank"]["expected"]
+    found = tensorquill.build_evidence(_records(), watchdog=_status_of("beside_a_lost_rank"))
+    assert [r["code"] for r in found["run_state"]["reasons"]] == expected["codes"]
+    assert found["run_state"]["state"] == expected["state"]
+    assert next(r for r in found["run_state"]["reasons"] if r["code"] == "liveness_not_checked") == _written(
+        expected["liveness"])
 
 
 def test_a_stop_notice_read_later_goes_before_the_liveness_reason(tmp_path):
@@ -243,18 +230,17 @@ def test_the_run_listing_and_its_mcp_tool_say_degraded(tmp_path):
 
 def test_the_server_s_reason_and_python_s_are_the_same_for_a_folder_with_no_beat_file(tmp_path):
     pytest.importorskip("pyarrow")
-    from test_flight_e2e import BINARY
+    from _judge_harness import HAS_BINARY, Served
 
-    if BINARY is None:
+    if not HAS_BINARY:
         pytest.skip("tensorquill-server is not built")
     records, store = tmp_path / "records", tmp_path / "store"
     records.mkdir()
     rows = [{**r, "run_id": "liveness", "attempt": 1} for r in _records(40)]
     (records / "liveness.rank0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / "cache"), "XDG_STATE_HOME": str(tmp_path / "state")}
-    server = subprocess.Popen([str(BINARY), "--records", str(records), "--store", str(store), "--flush-seconds", "0.2",
-                               "--watchdog-seconds", "0.5"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                              env=env)
+    # The server over the records folder, and the judge beside it, whose report on rank 0 the server's run state
+    # counts: without one the rank is not judged and the state reads `unknown`.
+    served = Served(tmp_path, records, store)
     status_file = store / "runs" / "liveness" / "watchdog.json"
     try:
         deadline = time.monotonic() + 60
@@ -272,16 +258,11 @@ def test_the_server_s_reason_and_python_s_are_the_same_for_a_folder_with_no_beat
             time.sleep(0.1)
         entry = status["ranks"][0]
         assert (entry["state"], entry["liveness"], entry["liveness_reason"]) == ("active", "not_checked", NO_BEAT)
-        rust = next(r for r in status["run_state"]["reasons"] if r["code"] == "liveness_not_checked")
+        server_reason = next(r for r in status["run_state"]["reasons"] if r["code"] == "liveness_not_checked")
         found = tensorquill.build_evidence(store / "runs" / "liveness")
         python = next(r for r in found["run_state"]["reasons"] if r["code"] == "liveness_not_checked")
-        assert python == rust == REASON
+        assert python == server_reason == REASON
         assert found["run_state"]["state"] == status["run_state"]["state"] == "degraded"
         assert all(found["kind_checks"][kind]["value"] == "unavailable" for kind in STALLS)
     finally:
-        server.terminate()
-        try:
-            server.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait(timeout=30)
+        served.stop()

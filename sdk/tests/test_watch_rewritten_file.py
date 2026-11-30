@@ -2,7 +2,7 @@
 
 The watcher took a `.jsonl` file as unchanged when its length and both 4 KiB ends were what they
 were. Its modification time (`st_mtime_ns`) now joins that signature: a rewrite of the same length
-and ends with another modification time is read again, by both engines. An append is still read
+and ends with another modification time is read again and judged again. An append is still read
 as an append, and a `touch` that changes no byte gives the same evidence bytes.
 
 Times are set with `os.utime(ns=...)`, never by waiting, and what is read is counted, not timed.
@@ -124,21 +124,9 @@ def test_a_touch_reads_the_file_again_and_finds_the_same_records(tmp_path):
     assert tail.records == kept
 
 
-def _engine(engine: str) -> dict:
-    if engine == "rust":
-        from tensorquill import server_detect
-
-        if server_detect.find_binary() is None:
-            pytest.skip("no tensorquill-server binary")
-        pytest.importorskip("pyarrow")
-    return {"detectors": engine}
-
-
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_the_watcher_judges_a_rewrite_in_place_again(tmp_path, engine):
-    """`watch` on the file, with either engine: the second look sees the rewrite and judges the
-    new values, as one read of the rewritten file does."""
-    options = _engine(engine)
+def test_the_watcher_judges_a_rewrite_in_place_again(tmp_path):
+    """`watch` on the file: the second look sees the rewrite and judges the new values, as one read of
+    the rewritten file does."""
     path = tmp_path / "w.jsonl"
     write_run(path)
     seen: list[dict] = []
@@ -148,16 +136,14 @@ def test_the_watcher_judges_a_rewrite_in_place_again(tmp_path, engine):
         if len(seen) == 1:
             rewrite_in_place(path, SPIKE_AT, "99.0")
 
-    ev.watch(path, tmp_path / "out.json", interval=0.0, polls=2, on_update=update, **options)
+    ev.watch(path, tmp_path / "out.json", interval=0.0, polls=2, on_update=update)
     assert len(seen) == 2, "the rewrite was not read: nothing was written for it"
-    once = ev.build_evidence(path, **options)
+    once = ev.build_evidence(path)
     assert [i["kind"] for i in seen[1]["incidents"]] == [i["kind"] for i in once["incidents"]]
     assert seen[1]["incidents"] != seen[0]["incidents"]
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_a_touch_gives_the_same_evidence_bytes(tmp_path, engine):
-    options = _engine(engine)
+def test_a_touch_gives_the_same_evidence_bytes(tmp_path):
     path = tmp_path / "w.jsonl"
     write_run(path)
     out = tmp_path / "out.json"
@@ -168,7 +154,7 @@ def test_a_touch_gives_the_same_evidence_bytes(tmp_path, engine):
         if len(written) == 1:
             touch(path)
 
-    ev.watch(path, out, interval=0.0, polls=2, on_update=update, **options)
+    ev.watch(path, out, interval=0.0, polls=2, on_update=update)
     # The touch was read again (a second write), and it changed no byte of the evidence.
     assert len(written) == 2 and written[1] == written[0]
     assert out.read_bytes() == written[0]

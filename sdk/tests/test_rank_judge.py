@@ -5,8 +5,8 @@ record fed (lane 1 of the one-engine work, Nov 30, 2026; the one-engine contract
   fed in pieces of 1, 7, 64 and all at once, and in pieces of irregular sizes, gives at each look the
   evidence text `build_evidence` gives on the records fed so far, every key; a feed answered
   `"start_over"` is followed by a new judge fed every record so far in one feed, as a caller does.
-  The same with `rank=` for the sets of several ranks. The server's detectors, judged on the same
-  prefixes, are the second anchor for the kinds they check.
+  The same with `rank=` for the sets of several ranks. The golden files are the second anchor
+  (`test_golden.py`): `build_evidence` on each whole set gives its golden file.
 - `"start_over"` (R2): a later attempt that replaces steps judged, a late row of a replaced attempt,
   a row at or before a step judged, a step that is not an `int`, a new or larger router and the first
   clipping record each refuse the feed and the judge; the evidence stays that of the records judged,
@@ -17,14 +17,11 @@ record fed (lane 1 of the one-engine work, Nov 30, 2026; the one-engine contract
   and chunking, and holds one chunk of the records at a time.
 - The caller's records changed after a feed change nothing the judge gives.
 - The costs (R3, R5), counted, not timed: a feed hands every state only its new records; a trend is
-  found again only when its series got a point (as the server's `trend_computations` counts, in
-  `server/tests/ingest/trend_memo.rs`); the work of a feed and of the look after it does not grow
-  with the records fed before (`server/tests/detect_cost_as_history_grows.rs` and
-  `server/tests/ingest/trend_cost.rs` time the same for the server); and no record fed, nor a copy
-  of one, is reachable from the judge.
+  found again only when its series got a point; the work of a feed and of the look after it does not
+  grow with the records fed before; and no record fed, nor a copy of one, is reachable from the judge.
+  (Until Nov 30, 2026 the server's Rust detectors were held to the same by tests of their own.)
 
-The golden record sets are made here as `test_golden.py` makes them, without `pyarrow`; only the
-comparison with the server's detectors needs it and the binary.
+The golden record sets are made here as `test_golden.py` makes them, without `pyarrow` or the binary.
 """
 
 from __future__ import annotations
@@ -158,34 +155,6 @@ def test_every_golden_record_set_fed_in_pieces_gives_what_build_evidence_gives()
             states.add(evidence["run_state"]["state"])
     # What the prefixes of the golden sets reach, so the rule above is held over each of them.
     assert len(kinds) >= 20 and len(not_checked) >= 4 and len(states) >= 2, (sorted(kinds), not_checked, states)
-
-
-def test_the_server_s_detectors_on_the_same_prefixes_give_what_the_judge_gives():
-    """The second anchor, while the Rust detectors exist: on prefixes of each golden set, the judge
-    fed in pieces of 7 and the server's detectors on the same records give the same frozen keys
-    (`incidents`, `kind_checks`, `not_checked`, `run_state`, `samples`), compared as
-    `test_golden.py` compares the two engines."""
-    golden = pytest.importorskip("test_golden")
-    from test_server_detectors import differences
-
-    if golden.BINARY is None or not Path(golden.BINARY).is_file():
-        pytest.skip("no tensorquill-server binary: none built (cargo build --manifest-path server/Cargo.toml), or"
-                    " TENSORQUILL_SERVER_BIN names no file")
-    compared = 0
-    for name in golden.NAMES:
-        records = golden.records(name)
-        for end in sorted({len(records) // 3, (2 * len(records)) // 3, len(records)} - {0}):
-            prefix = records[:end]
-            try:
-                rust = ev.build_evidence([dict(r) for r in prefix], detectors="rust", server_binary=golden.BINARY)
-            except ValueError:
-                continue
-            *_, text = (text for _, text in _looks(prefix, 7))
-            ours = golden.untagged(golden.parsed(golden.text(golden.tagged(json.loads(text)))))
-            found = [d for key in golden.FROZEN for d in differences(ours.get(key, []), rust.get(key, []), key)]
-            assert found == [], (name, end, found[:3])
-            compared += 1
-    assert compared > 50
 
 
 # --- start_over ------------------------------------------------------------------------------

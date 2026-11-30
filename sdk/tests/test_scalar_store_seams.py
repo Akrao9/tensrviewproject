@@ -6,7 +6,7 @@
    explicit step is not built.
 2. The joined paths no lane could test alone, with a real server of this tree: a real session that calls
    `session.log({...}, step=N)` between training steps, streamed; the store; `load_records`, `scalar_series`,
-   MCP `get_series` and `build_evidence` under both engines; a resend from byte 0.
+   MCP `get_series` and `build_evidence`; a resend from byte 0.
 
 Tests skip one by one without pyarrow, NumPy, Transformers or the server binary; none needs git history."""
 
@@ -329,15 +329,13 @@ def _judged(document: dict) -> dict:
 
 
 @needs_server
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_build_evidence_on_the_store_gives_what_the_training_records_alone_give(streamed, engine):
+def test_build_evidence_on_the_store_gives_what_the_training_records_alone_give(streamed):
     path, run, _ = streamed
     mixed = evidence.load_records(run, scalars=True, all_attempts=True)
     training, scalar = evidence.set_apart_scalars(mixed)
     assert scalar
-    with_scalars = evidence.build_evidence(mixed, detectors=engine)
-    alone = evidence.build_evidence(training, detectors=engine)
-    assert with_scalars.get("detectors", engine) == engine
+    with_scalars = evidence.build_evidence(mixed)
+    alone = evidence.build_evidence(training)
     assert _judged(with_scalars) == _judged(alone)
     assert "repeated_steps" not in [i["kind"] for i in with_scalars["incidents"]]
 

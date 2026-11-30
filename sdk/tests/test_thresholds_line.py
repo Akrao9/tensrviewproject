@@ -8,14 +8,14 @@ line and the summary is what it was.
 
 The first tests need nothing but the package. Those that take the `store` fixture need `pyarrow`
 (the `flight` extra) and the server binary, as `test_reader_thresholds.py` does, and are skipped
-without them.
+without them; their reports are the judge's, written beside a server started through
+`python -m tensorquill serve` with the `--thresholds` the judge applies.
 """
 
 from __future__ import annotations
 
 import json
 import math
-import os
 import signal
 import subprocess
 import sys
@@ -25,6 +25,8 @@ import pytest
 
 import tensorquill
 from tensorquill.evidence import THRESHOLD_DEFAULTS, THRESHOLD_NAMES, incident_summary, thresholds_line
+
+from test_mcp_server import child_env
 
 # Every one differs from its default (the values of `test_reader_thresholds.APPLIED`).
 APPLIED = {"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2,
@@ -145,8 +147,7 @@ def store():
     yield helpers
     for server in [*helpers.STARTED, *test_watch_all_ranks.STARTED]:
         if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait(20)
+            server.kill()
         if not server.process.stdout.closed:
             server.process.stdout.close()
     helpers.STARTED.clear()
@@ -184,10 +185,16 @@ def test_the_all_ranks_view_says_so_and_at_the_defaults_does_not(tmp_path, store
     assert summary.splitlines()[-1] == SERVER_LINE == thresholds_line(evidence)
 
     # The server comes back at its defaults and only rank 2 sends again: ranks 0 and 1 are still
-    # judged by the other values, and the line names them and not rank 2.
+    # judged by the other values, and the line names them and not rank 2. A judge that starts judges
+    # again every rank whose report lists other thresholds, so ranks 0 and 1's reports from the first
+    # judge are put back, as a judge stopped before it reached them leaves them (their stored rows did
+    # not change, so those reports are current).
+    first = {rank: run.report_file(rank).read_bytes() for rank in (0, 1)}
     run.restart(*store.FAST)
     run.send(2, records[200:])
     assert run.server.terminate() == 0
+    for rank, report in first.items():
+        run.report_file(rank).write_bytes(report)
     evidence, summary = store.all_ranks(run, tmp_path / "mixed.json")
     assert len(evidence["thresholds_by_rank"]) == 2
     assert summary.splitlines()[-1] == SERVER_LINE.replace("the server applied ", "the server applied on ranks 0-1: ")
@@ -206,10 +213,7 @@ def test_the_command_line_prints_the_line_for_every_look_it_reports(tmp_path, st
         """What `--watch` on one rank prints for its first look."""
         process = subprocess.Popen(
             [sys.executable, "-m", "tensorquill", str(folder), "--watch", "--interval", "0.2", "-o", str(out)],
-            cwd=tmp_path, stdout=subprocess.PIPE, text=True,
-            # Since Nov 17, 2026 `--watch` needs the Rust detectors' binary before its first look: it is told where
-            # the binary this test's server runs from is, as an installed tensorquill-server would be found.
-            env={**os.environ, "TENSORQUILL_SERVER_BIN": str(store.BINARY)},
+            cwd=tmp_path, stdout=subprocess.PIPE, text=True, env=child_env(),
             # A process started from a background shell job inherits SIGINT as ignored.
             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
@@ -274,18 +278,18 @@ def capture(folder):
     return path
 
 
-def command(*args, cwd, env=None) -> subprocess.CompletedProcess:
+def command(*args, cwd) -> subprocess.CompletedProcess:
     cwd.mkdir(parents=True, exist_ok=True)
     return subprocess.run([sys.executable, "-m", "tensorquill", *map(str, args)], cwd=cwd, capture_output=True,
-                          text=True, timeout=120, env=env)
+                          text=True, timeout=120, env=child_env())
 
 
-def watched(*args, out, cwd, env=None) -> str:
+def watched(*args, out, cwd) -> str:
     """What `--watch` prints for its first look, written to `out`."""
     cwd.mkdir(parents=True, exist_ok=True)
     process = subprocess.Popen(
         [sys.executable, "-m", "tensorquill", *map(str, args), "--watch", "--interval", "0.2", "-o", str(out)],
-        cwd=cwd, stdout=subprocess.PIPE, text=True, env=env,
+        cwd=cwd, stdout=subprocess.PIPE, text=True, env=child_env(),
         # A process started from a background shell job inherits SIGINT as ignored.
         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
     )
@@ -345,34 +349,13 @@ def test_one_read_of_a_local_file_prints_the_line_and_at_the_defaults_prints_wha
 @pytest.mark.parametrize("mode", [[], ["--compact"]], ids=["plain", "compact"])
 def test_watching_a_local_file_prints_the_line_and_at_the_defaults_does_not(tmp_path, mode):
     path = capture(tmp_path)
-    # Since Nov 17, 2026 `--watch` needs the Rust detectors unless `--detectors python` is typed. This
-    # test needs nothing but the package, so it types it; the next test watches through Rust.
+    # `--detectors python`, the default and only value, typed as a user may type it.
     python = ("--detectors", "python")
     loud = watched(path, *mode, *python, *flags(APPLIED), out=tmp_path / "loud.json", cwd=tmp_path)
     assert loud.count(HERE_LINE + "\n") == 1 and loud.index(HERE_LINE) < loud.index("Run state:")
     quiet = watched(path, *mode, *python, *flags(TYPED_DEFAULTS), out=tmp_path / "quiet.json", cwd=tmp_path)
     assert "Run state:" in quiet and PREFIX not in quiet and "(default" not in quiet
     assert "thresholds" not in json.loads((tmp_path / "quiet.json").read_text(encoding="utf-8"))
-
-
-def test_the_rust_detectors_on_a_local_file_print_the_same_line_as_the_python_ones(tmp_path, store):
-    path = capture(tmp_path)
-    env = {**os.environ, "TENSORQUILL_SERVER_BIN": str(store.BINARY)}
-    for name, mode in ONE_READ_MODES.items():
-        for detectors in ("python", "rust"):
-            out = tmp_path / f"{name}-{detectors}.json"
-            done = command(path, "-o", out, *mode, "--detectors", detectors, *flags(APPLIED), cwd=tmp_path, env=env)
-            assert done.returncode == 0, done.stderr
-            assert done.stdout.count(HERE_LINE + "\n") == 1, (name, detectors)
-            assert json.loads(out.read_text(encoding="utf-8"))["thresholds"] == APPLIED
-        quiet = command(path, "-o", tmp_path / "quiet.json", *mode, "--detectors", "rust", cwd=tmp_path, env=env)
-        assert quiet.returncode == 0, quiet.stderr
-        assert "Run state:" in quiet.stdout and PREFIX not in quiet.stdout
-        assert "thresholds" not in json.loads((tmp_path / "quiet.json").read_text(encoding="utf-8"))
-    loud = watched(path, "--detectors", "rust", *flags(APPLIED), out=tmp_path / "watched.json", cwd=tmp_path, env=env)
-    assert loud.count(HERE_LINE + "\n") == 1
-    quiet = watched(path, "--detectors", "rust", out=tmp_path / "watched-quiet.json", cwd=tmp_path, env=env)
-    assert "Run state:" in quiet and PREFIX not in quiet
 
 
 def test_a_read_of_a_stores_parts_without_watch_prints_the_line_for_the_options_typed(tmp_path, store):

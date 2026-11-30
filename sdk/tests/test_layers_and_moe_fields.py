@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import math
 from pathlib import Path
@@ -310,21 +309,20 @@ def test_moe_source_waits_for_the_first_step_that_counted_the_router():
 # ==== Lane AL-4′ (wave AL, step 2) ================================================================
 # Lane AL-4′ (wave AL, step 2): what the Python engine reads of `layers` and `moe_stats`.
 #
-# `WAVE_AL_CONTRACT.md` section 1.5, as both engines read it:
+# `WAVE_AL_CONTRACT.md` section 1.5:
 #
 # - An entry of `layers` that is not an object, and a `layers` value that is not an object, are
 #   absent to every detector: read, not raised on (cases `layers_entry_not_object`,
 #   `layers_value_not_object`).
 # - Row S5, the owner's approved change of detector behaviour (Nov 24): a row whose only `layers`
-#   entries are not objects holds no layer, as Rust reads it (case `layers_only_entries_not_object`).
+#   entries are not objects holds no layer (case `layers_only_entries_not_object`).
 #   That is the input count's side; the `layers_not_read` coverage's side is tested here on its own,
 #   since no case record says `layers_not_read`.
 # - A router's `diversity` that is not a finite number (a bool, a string, `null`, a non-finite
-#   value, an entry that is not an object) is taken from the counts, as Rust's `Number` reads it, so
-#   the per-step samples match `detect --samples` (case `moe_stats_diversity_refused`).
+#   value, an entry that is not an object) is taken from the counts, in every per-step sample
+#   (case `moe_stats_diversity_refused`).
 #
-# The samples comparison needs the server binary (`TENSORQUILL_SERVER_BIN`, or one beside the
-# interpreter) and pyarrow, and skips without them; everything else needs only the SDK.
+# Everything here needs only the SDK.
 
 
 HERE = Path(__file__).parent
@@ -436,73 +434,36 @@ def test_a_moe_stats_entry_or_value_that_is_not_an_object_is_taken_from_the_coun
     assert [s["diversity"] for s in samples if s["step"] >= 3] == pytest.approx([_from_counts([25, 5, 5, 5])] * 3)
 
 
-def _binary():
-    if importlib.util.find_spec("pyarrow") is None:
-        return None
-    from tensorquill.server_detect import find_binary
-
-    return find_binary()
+def _recorded_diversity(record: dict, router: str):
+    """The record's `diversity` for `router` when it is a finite number (not a bool), else None."""
+    stats = record.get("moe_stats")
+    entry = stats.get(router) if isinstance(stats, dict) else None
+    value = entry.get("diversity") if isinstance(entry, dict) else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    return None
 
 
 @pytest.mark.parametrize("name", ["moe_stats_diversity_refused", "moe_stats_real_fields", "moe_stats_float_in_int_field"])
-def test_the_per_step_samples_match_detect_samples(name):
-    """Case `moe_stats_diversity_refused` (section 1.5): `build_evidence`'s samples against the
-    binary's `detect --samples`, through the SDK's Rust path. Two cases that already agree are
-    pinned beside it."""
-    binary = _binary()
-    if binary is None:
-        pytest.skip("tensorquill-server is not built (TENSORQUILL_SERVER_BIN), or pyarrow is not installed")
+def test_each_case_s_samples_take_a_diversity_that_is_not_a_finite_number_from_the_counts(name):
+    """Case `moe_stats_diversity_refused` (section 1.5), and two cases whose records hold numbers there: each
+    per-step sample's `diversity` is the record's where that is a finite number, and the counts' otherwise."""
     records = CASES[name]["records"]
-    python = evidence.build_evidence(copy.deepcopy(records), detectors="python")["samples"]
-    rust = evidence.build_evidence(copy.deepcopy(records), detectors="rust", server_binary=binary)["samples"]
-    assert len(python) == len(rust)
-    for ours, theirs in zip(python, rust):
-        assert {k: v for k, v in ours.items() if k != "diversity"} == {k: v for k, v in theirs.items() if k != "diversity"}
-        assert ours["diversity"] == pytest.approx(theirs["diversity"], rel=1e-12, abs=0.0), ours["step"]
+    samples = evidence.build_evidence(copy.deepcopy(records), detectors="python")["samples"]
+    by_step = {r["step"]: r for r in records}
+    assert samples
+    for sample in samples:
+        record = by_step[sample["step"]]
+        recorded = _recorded_diversity(record, sample["router"])
+        want = _from_counts(record["moe"][sample["router"]]) if recorded is None else recorded
+        assert sample["diversity"] == pytest.approx(want, rel=1e-12, abs=0.0), sample["step"]
 
 
 def test_the_refused_diversity_case_is_one_where_the_two_readings_differ():
-    """The comparison above would pass for a wrong reason if `float(true)` gave the counts' value:
+    """The test above would pass for a wrong reason if `float(true)` gave the counts' value:
     it does not at the step the incident is reported."""
     records = CASES["moe_stats_diversity_refused"]["records"]
     router = "model.layers.0.block_sparse_moe.router"
     at = next(r for r in records if r["step"] == 14)
     assert at["moe_stats"][router]["diversity"] is True
     assert _from_counts(at["moe"][router]) != pytest.approx(1.0)
-
-
-S5_INPUTS = {
-    # Every entry not an object, no gradient at all: what S5 moves in the input counts (`numbers` too).
-    "only_entries_not_objects_no_gradient": [
-        {"schema_version": 1, "run_id": "s5", "rank": 0, "attempt": 1, "step": s, "ts": float(s), "layers": {"a": 5, "b": 5}}
-        for s in range(12)],
-    # The `layers_not_read` coverage's side.
-    "only_entries_not_objects_layers_not_read": [
-        {"schema_version": 1, "run_id": "s5", "rank": 0, "attempt": 1, "step": s, "ts": float(s), "layers": {"a": 5},
-         "layers_not_read": {"model.layers.9": "a module the capture could not read"}} for s in range(12)],
-    "a_layers_value_not_an_object_no_gradient": [
-        {"schema_version": 1, "run_id": "s5", "rank": 0, "attempt": 1, "step": s, "ts": float(s), "layers": [1, 2]}
-        for s in range(12)],
-}
-
-
-@pytest.mark.parametrize("name", list(S5_INPUTS))
-def test_row_s5_reads_as_rust_reads_it(name):
-    """Row S5 on both engines: the kinds' values, the incidents and the `layers` entry of
-    `not_checked` are the same under `detectors="python"` and `"rust"`."""
-    binary = _binary()
-    if binary is None:
-        pytest.skip("tensorquill-server is not built (TENSORQUILL_SERVER_BIN), or pyarrow is not installed")
-    records = S5_INPUTS[name]
-    python = evidence.build_evidence(copy.deepcopy(records), detectors="python")
-    rust = evidence.build_evidence(copy.deepcopy(records), detectors="rust", server_binary=binary)
-    kinds = ("non_finite", "activation_spike", "activation_drift", "dead_activations", "grad_spike")
-    assert {k: python["kind_checks"].get(k) for k in kinds} == {k: rust["kind_checks"].get(k) for k in kinds}
-    # No layer is read: not checked (`not_configured`, or `unavailable` where the capture said why).
-    assert python["kind_checks"]["activation_spike"]["value"] in ("not_configured", "unavailable")
-    assert python["incidents"] == rust["incidents"]
-
-    def layers(built: dict) -> list:
-        return [x for x in built.get("not_checked") or () if x.get("check") == "layers"]
-
-    assert layers(python) == layers(rust)

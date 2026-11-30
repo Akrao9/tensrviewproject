@@ -8,8 +8,9 @@ an agent woken by `--on-incident` that passed the id it was given was refused (p
 whatever the server was started on.
 
 End to end here means the real `python -m tensorquill ... --watch --on-incident` command and the
-real `python -m tensorquill.mcp_server` over stdio, on a store a real server wrote, with two
-ranks that show the same kind at the same step and name different things.
+real `python -m tensorquill.mcp_server` over stdio, on a store a real server wrote with the judge
+beside it (which writes each rank's report), with two ranks that show the same kind at the same
+step and name different things.
 """
 
 from __future__ import annotations
@@ -57,8 +58,7 @@ def servers():
     yield
     for server in twa.STARTED:
         if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait(20)
+            server.kill()
         if not server.process.stdout.closed:
             server.process.stdout.close()
     twa.STARTED.clear()
@@ -66,7 +66,7 @@ def servers():
 
 def watch_until(folder: Path, view: str, out: Path, command: str, enough, seconds: float = 90.0) -> str:
     """The real watcher on the run folder, until `enough()` or the time is up; what it printed."""
-    env = {**child_env(), "TENSORQUILL_SERVER_BIN": str(twa.BINARY)}
+    env = child_env()
     watcher = subprocess.Popen(
         [sys.executable, "-m", "tensorquill", str(folder), "--rank", view, "--watch", "--interval", "0.1",
          "--output", str(out), "--on-incident", command],

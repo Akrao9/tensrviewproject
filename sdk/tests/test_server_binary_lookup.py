@@ -1,8 +1,8 @@
-"""Lane AE4: the tests and the Rust detectors find the same server binary.
+"""Lane AE4: the tests and the SDK find the same server binary.
 
 `conftest.py` names the binary built under `server/target` in `TENSORQUILL_SERVER_BIN` when nothing
 else has, so `_server_binary()` in test_flight_e2e.py (which decides whether a test skips) and
-`server_detect.find_binary` (which `detectors="rust"` uses and which does not look under
+`tensorquill.judge.find_binary` (which `python -m tensorquill serve` uses and which does not look under
 `server/target`) agree. These tests need no built server: they use empty folders and fake files.
 """
 
@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 import conftest
-from tensorquill import server_detect
+from tensorquill import judge
 
 VAR = conftest.SERVER_BIN_ENV
 
@@ -93,20 +93,14 @@ def test_the_tests_lookup_and_the_conftest_choice_agree(tmp_path, monkeypatch):
         assert VAR not in os.environ
 
 
-def test_the_sdk_lookup_finds_what_conftest_named(tmp_path):
+def test_the_sdk_lookup_finds_what_conftest_named(tmp_path, monkeypatch):
+    """The lookup `serve` starts its server from takes the binary conftest named."""
     made = build(tmp_path / "target", "debug")
     env = {}
     conftest.name_built_server(env, tmp_path / "target")
     # `find_binary` reads os.environ; give it this one for the call
-    old = os.environ.get(VAR)
-    os.environ[VAR] = env[VAR]
-    try:
-        assert server_detect.find_binary() == str(made["debug"])
-    finally:
-        if old is None:
-            os.environ.pop(VAR, None)
-        else:
-            os.environ[VAR] = old
+    monkeypatch.setenv(VAR, env[VAR])
+    assert judge.find_binary() == str(made["debug"])
 
 
 def test_a_fresh_pytest_run_names_the_binary_before_a_test_module_is_imported(tmp_path):

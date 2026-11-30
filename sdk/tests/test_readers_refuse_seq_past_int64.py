@@ -26,7 +26,7 @@ import pytest
 import tensorquill
 from tensorquill import evidence
 from tensorquill.identity import MalformedRecordError, check
-from tensorquill.server_detect import find_binary
+from tensorquill.judge import find_binary
 
 BINARY = find_binary()
 INT64_MAX = 2**63 - 1
@@ -34,7 +34,7 @@ PAST = 2**63
 REASON = "a scalar-only record needs a seq, an integer of 0 or more that Int64 holds"
 
 
-def needs_rust() -> None:
+def needs_server() -> None:
     pytest.importorskip("pyarrow")
     if BINARY is None:
         pytest.skip("tensorquill-server is not built")
@@ -114,33 +114,18 @@ def test_load_records_refuses_records_in_memory_by_their_place():
     assert (raised.value.field, raised.value.where) == ("seq", "record 3 of the records passed")
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_build_evidence_refuses_the_file_with_either_engine(engine, tmp_path):
-    if engine == "rust":
-        needs_rust()
+def test_build_evidence_refuses_the_file_with_either_engine(tmp_path):
     path = _write(tmp_path / "as6.rank0.jsonl", _records(PAST))
     with pytest.raises(MalformedRecordError) as raised:
-        tensorquill.build_evidence(path, detectors=engine, **({"server_binary": BINARY} if engine == "rust" else {}))
+        tensorquill.build_evidence(path)
     assert (raised.value.field, raised.value.where) == ("seq", f"{path}, line 4")
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_both_engines_read_the_largest_seq_int64_holds(engine, tmp_path):
-    if engine == "rust":
-        needs_rust()
+def test_both_engines_read_the_largest_seq_int64_holds(tmp_path):
     path = _write(tmp_path / "as6.rank0.jsonl", _records(INT64_MAX))
-    found = tensorquill.build_evidence(path, detectors=engine, **({"server_binary": BINARY} if engine == "rust" else {}))
+    found = tensorquill.build_evidence(path)
     assert found["kind_checks"]["grad_spike"]["value"] == "checked"
     assert evidence.scalar_series(path)["eval/loss"] == [[2, 1.5]]
-
-
-def test_the_rust_route_refuses_by_place():
-    pytest.importorskip("pyarrow")
-    from tensorquill.server_detect import records_stream
-
-    with pytest.raises(MalformedRecordError) as raised:
-        records_stream(_records(PAST))
-    assert (raised.value.field, raised.value.where) == ("seq", "record 3 of the records passed")
 
 
 def test_the_command_line_exits_2_with_one_line(tmp_path):
@@ -243,7 +228,7 @@ def test_rows_to_send_leaves_the_line_out_and_names_it_as_before():
 
 
 def test_the_sender_skips_the_line_says_it_once_and_stores_the_rest(tmp_path, capfd):
-    needs_rust()
+    needs_server()
     import pyarrow.parquet as pq
     from tensorquill.flight import FlightSender
     from test_flight_e2e import Server, stored_records

@@ -1,15 +1,15 @@
 """Wave AL, step 1's seam (`WAVE_AL_CONTRACT.md` sections 3, 5 and 9): what no lane owned, and the
 owner's answers to the lanes' decisions (Nov 24, 2026).
 
-1. Protocol 5: `server_detect.PROTOCOL` and `PROTOCOL` in `server/src/main.rs` are both 5 (D13), each
-   with a line saying what 5 changed, and this tree's binary prints it. The pages give the same number.
-2. One row-version list in the server: `ingest::SUPPORTED_ROW_VERSIONS` is what ingest stores and
-   what `detect` reads (0, 1 and 2); live, a batch of metadata version 1 may hold 0 and 1 of them only
-   (`ingest::ROW_VERSIONS`, the owner's decision of Nov 25, 2026).
+1. The protocol: `judge.PROTOCOL` and `PROTOCOL` in `server/src/main.rs` are both 6 since the Rust detectors
+   were retired (5 from wave AL, D13), each side keeps its line saying what 5 changed, and this tree's binary
+   prints the number. The pages give the number too.
+2. One row-version list in the server: `ingest::SUPPORTED_ROW_VERSIONS` is what ingest stores (0, 1 and 2);
+   live, a batch of metadata version 1 may hold 0 and 1 of them only (`ingest::ROW_VERSIONS`, the owner's
+   decision of Nov 25, 2026).
 3. One wording of the server's refusal of a batch metadata version, read by both sides from
    `fixtures/wave_al/refusal.json`: the sender recognises a protocol 4 server's and this server's.
-4. The known differences on a name Arrow cannot encode, the Python side (the Rust side is in
-   `server/src/detect/typed_columns_tests.rs`).
+4. A name Arrow cannot encode, through the Python reader: every layer of such a row is read back.
 5. Lane AL-1's row-version rule, its limit closed by step 2 (row S1): a scalar-only record of version 2 is
    stored apart and read back; a version 2 record without the mark is stored and its part refused.
 6. The README's passages on the versions, an older server, a downgrade and the probe's columns.
@@ -28,8 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from tensorquill import flight, identity
-from tensorquill import server_detect as sd
+from tensorquill import flight, identity, judge
 
 SDK = Path(__file__).resolve().parents[1]
 REPO = SDK.parent
@@ -50,7 +49,7 @@ def server_source(name: str) -> str:
 
 
 def _binary() -> str | None:
-    path = os.environ.get(sd.BINARY_ENV)
+    path = judge.find_binary()
     return path if path and Path(path).is_file() else None
 
 
@@ -58,32 +57,34 @@ BINARY = _binary()
 needs_binary = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
 
 
-# --- 1. Protocol 5 -----------------------------------------------------------------------------
+# --- 1. The protocol ---------------------------------------------------------------------------
 
 
-def test_the_sdk_and_the_server_source_speak_protocol_5():
-    assert sd.PROTOCOL == 5
+def test_the_sdk_and_the_server_source_speak_protocol_6():
+    assert judge.PROTOCOL == 6
     [number] = re.findall(r"^const PROTOCOL: u32 = (\d+);$", server_source("main.rs"), re.M)
-    assert int(number) == 5
+    assert int(number) == 6
+    # The SDK's line for 6 says what changed: the detectors left the server.
+    sdk = flat((SDK / "src" / "tensorquill" / "judge.py").read_text(encoding="utf-8").replace("\n# ", "\n"))
+    six = sdk[sdk.index("6 (Nov 30, 2026"):][:400]
+    assert "Rust detectors" in six and "Python" in six and "judge" in six, six
 
 
 def test_each_side_says_what_protocol_5_changed():
-    """A line for 5 beside the lines for 3 and 4, naming the contract and what `detect` now reads."""
-    main = flat(server_source("main.rs"))
-    sdk = flat((SDK / "src" / "tensorquill" / "server_detect.py").read_text(encoding="utf-8"))
-    for text, start in ((main, "/// 5 (Nov 24, 2026, wave AL"), (sdk, "# 5 (wave AL, Nov 24, 2026)")):
-        assert start in text, start
-        line = text[text.index(start):][:600]
-        for words in ("`WAVE_AL_CONTRACT.md`", "`layers` and `moe_stats`", "`probe_maps`", "`probe_histograms`",
-                      "row version 2", "`record_version`"):
-            assert words in line, (start, words)
+    """The SDK's history of the number has a line for 5 beside the lines for 3 and 4, naming what protocol 5's row
+    layout is. (The server's own history beside `PROTOCOL` in main.rs is the server's to keep, and is not pinned
+    here since the Rust detectors that line names left the server.)"""
+    sdk = flat((SDK / "src" / "tensorquill" / "judge.py").read_text(encoding="utf-8").replace("\n# ", "\n"))
+    line = sdk[sdk.index("5 (Nov 24, 2026):"):][:300]
+    for words in ("protocol 5's row layout", "`layers` and `moe_stats`", "the probe split in three", "row version 2"):
+        assert words in line, words
 
 
 @needs_binary
-def test_this_trees_binary_prints_protocol_5():
+def test_this_trees_binary_prints_protocol_6():
     done = subprocess.run([BINARY, "protocol"], capture_output=True, text=True, timeout=30)
-    assert (done.returncode, done.stdout, done.stderr) == (0, "5\n", "")
-    assert sd.binary_protocol(BINARY) == sd.PROTOCOL
+    assert (done.returncode, done.stdout, done.stderr) == (0, "6\n", "")
+    assert judge.binary_protocol(BINARY) == judge.PROTOCOL and judge.protocol_problem(BINARY) is None
 
 
 def test_the_pages_give_protocol_5_and_quote_a_binary_of_protocol_4():
@@ -102,17 +103,15 @@ def test_the_pages_give_protocol_5_and_quote_a_binary_of_protocol_4():
 # --- 2. One row-version list -------------------------------------------------------------------
 
 
-def test_the_server_keeps_one_row_version_list_read_by_ingest_and_detect():
-    ingest, detect = server_source("ingest.rs"), server_source("detect.rs")
+def test_the_server_keeps_one_row_version_list_read_by_ingest():
+    ingest = server_source("ingest.rs")
     assert "pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];" in ingest
-    assert "STORED_ROW_VERSIONS" not in ingest and "STORED_ROW_VERSIONS" not in detect
-    assert not re.search(r"\bconst ROW_VERSIONS\b", detect)
+    assert "STORED_ROW_VERSIONS" not in ingest
     # What ingest stores (RS10): the versions its batch's metadata version allows, from the one table
     # (the owner's decision of Nov 25, 2026: 0 and 1 under metadata 1, the whole list under 2).
     assert "pub const ROW_VERSIONS: [(i64, &[i32]); 2]" in ingest
     assert "(SCHEMA_VERSIONS[1], &SUPPORTED_ROW_VERSIONS)," in ingest
     assert "!readable.contains(" in ingest
-    assert "!crate::ingest::SUPPORTED_ROW_VERSIONS.contains(" in detect  # what `check_keys` reads
 
 
 # --- 3. One wording for the server's refusal, read by both sides (the owner's seam note) ------------
@@ -144,10 +143,9 @@ def test_the_sender_of_this_package_says_an_older_server_reads_its_versions():
     assert "It reads batch schema_versions 1 and 3 and this tensorquill sends version 2" in said
 
 
-# --- 4. Known differences on a name Arrow cannot encode, pinned on each side (not fixed) --------------
-# The owner, Nov 24, 2026, on lane AL-3's decisions 3 and 4. The Rust sides are
-# `a_protocol_4_row_with_a_name_arrow_cannot_encode_reads_no_layer_in_rust` and
-# `a_name_arrow_cannot_encode_is_not_read_by_non_finite` (`server/src/detect/typed_columns_tests.rs`).
+# --- 4. A name Arrow cannot encode, through the Python reader --------------------------------------
+# The owner, Nov 24, 2026, on lane AL-3's decisions 3 and 4, pinned the known differences between the
+# engines on such a name; the Rust detectors, which read no layer of such a row, were retired since.
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "wave_al" / "cases.json").read_text(encoding="utf-8"))
 SURROGATE_CASE = next(case for case in CASES["cases"] if case["name"] == "layers_name_arrow_cannot_encode")
@@ -169,8 +167,8 @@ def _activation_checks(records) -> dict:
 
 
 def test_python_reads_every_layer_of_a_protocol_4_row_with_a_name_arrow_cannot_encode():
-    """Rust reads no layer of such a row (its activation kinds `not_configured`, the case's `today`
-    `rust_raw`); Python reads the row back to the record, every layer and the name included."""
+    """Python reads the row back to the record, every layer and the name included (the Rust detectors, since
+    retired, read no layer of such a row)."""
     records = SURROGATE_CASE["records"]
     assert any("bad\ud800" in record["layers"] for record in records)
     rows = [_protocol_4_row(record) for record in records]
@@ -180,14 +178,11 @@ def test_python_reads_every_layer_of_a_protocol_4_row_with_a_name_arrow_cannot_e
     assert _activation_checks(back) == dict.fromkeys(ACTIVATION_KINDS, "checked")
     today = SURROGATE_CASE["today"]
     assert {kind: today["python"]["kind_checks"][kind] for kind in ACTIVATION_KINDS} == _activation_checks(back)
-    assert {kind: today["rust_raw"]["kind_checks"][kind] for kind in ACTIVATION_KINDS} == dict.fromkeys(
-        ACTIVATION_KINDS, "not_configured")
 
 
-def test_python_names_a_non_finite_field_of_a_name_arrow_cannot_encode_where_rust_does_not():
-    """In protocol 5's layout the entry travels in `extra_json`, whose whole text Rust cannot parse (the
-    lone surrogate's escape), so Rust's `non_finite` names no layer there; Python reads the row back to
-    the record and names the layer."""
+def test_python_names_a_non_finite_field_of_a_name_arrow_cannot_encode():
+    """In protocol 5's layout the entry travels in `extra_json` (the lone surrogate's escape, which the Rust
+    detectors, since retired, could not parse); Python reads the row back to the record and names the layer."""
     records = [{"schema_version": 1, "run_id": "s", "rank": 0, "attempt": 1, "step": step, "ts": float(step),
                 "grad_norm": 1.0, "layers": {"model.layers.0": {"mean": 0.0, "std": 1.0, "abs_max": 3.0,
                                                                 "zero_frac": 0.0}}} for step in range(3)]
@@ -424,7 +419,7 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     assert list(table) == ["The protocol", "Batch metadata `schema_version`", "Row `schema_version`",
                            "Record `schema_version`"]
     protocol, metadata, row, record = table.values()
-    assert "`server_detect.PROTOCOL`" in protocol[0] and protocol[1].startswith(f"{sd.PROTOCOL} (4)")
+    assert "`server_detect.PROTOCOL`" in protocol[0] and protocol[1].startswith(f"{judge.PROTOCOL} (4)")
     assert "`flight.SCHEMA_VERSION`" in metadata[0] and metadata[1].startswith(f"{flight.SCHEMA_VERSION} (1)")
     assert "`flight.ROW_VERSION`" in row[0] and row[1].startswith(f"{flight.ROW_VERSION} (0 or 1: the record's own), with the record's own version in `record_version`")
     assert "`identity.SCHEMA_VERSIONS`" in record[0]

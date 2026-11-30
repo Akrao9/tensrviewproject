@@ -43,9 +43,11 @@ from tensorquill.flight import FlightSender, offset_path, read_binding  # noqa: 
 
 from test_flight import append, record, wait_for  # noqa: E402
 from test_flight_e2e import BINARY, Server, stored_records  # noqa: E402
-from test_server_detectors import FAST  # noqa: E402
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
+
+# The flush settings the server tests share: a part at every 50 steps, or after 0.2 s.
+FAST = ("--flush-steps", "50", "--flush-seconds", "0.2")
 RUN = "run-a"   # what `test_flight.record` writes
 # Parts stored at once, and the status written at every change within a fifth of a second.
 OPTIONS = (*FAST, "--watchdog-seconds", "0.2")

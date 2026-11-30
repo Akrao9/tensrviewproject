@@ -6,13 +6,11 @@ the step before by more than `baseline / (0.05 * sqrt(rise))`, where `baseline` 
 that change over the last `update_window` steps that were not flagged and `rise` is how far the
 total gradient norm rose. Here: the number recorded is the step PyTorch applied, on every path Adam takes; the
 optimizer patterns the capture already handles; an optimizer that cannot be read is said, never
-silent; the rule's edges; a seeded fault on a CPU toy; and the same answers from the server.
+silent; the rule's edges (`UPDATE_CASES`, which other test files read too); and a seeded fault on a CPU toy.
 """
 from __future__ import annotations
 
 import math
-import re
-from pathlib import Path
 
 import pytest
 import torch
@@ -21,7 +19,6 @@ from torch import nn
 import tensorquill
 from tensorquill import evidence as ev
 
-DETECT_RS = Path(__file__).resolve().parents[2] / "server" / "src" / "detect.rs"
 NEEDS = "update_rms with grad_norm or clip_grad_norm (updates=True)"
 
 
@@ -603,13 +600,6 @@ def test_a_checked_replica_drift_says_that_equal_replicas_do_not_rule_out_corrup
                                  [{"check": "x", "kinds": ["replica_drift"], "reason": "why"}])
     assert "note" not in unavailable["replica_drift"]
     assert list(ev.KIND_NOTES) == ["replica_drift"]
-
-
-def test_the_servers_note_is_this_note():
-    source = DETECT_RS.read_text(encoding="utf-8")
-    found = re.search(r'pub const KIND_NOTES: \[\(&str, &str\); 1\] = \[\(\s*"replica_drift",\s*"(.*?)",\s*\)\];', source, re.S)
-    assert found, "KIND_NOTES is not in server/src/detect.rs in the shape this test reads"
-    assert re.sub(r"\\\n\s*", "", found.group(1)) == ev.KIND_NOTES["replica_drift"]
 
 
 # --- a seeded fault on a CPU toy ---------------------------------------------------------------

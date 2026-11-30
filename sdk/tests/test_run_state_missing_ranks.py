@@ -17,7 +17,8 @@ AR-4's proposals, each held here:
 4. the incident's text says "and N more".
 
 A status with no such key reads exactly as before (the first tests, which pass on the base too).
-The last test runs the real server and holds Python's run state from its status to the server's.
+The last test runs the real server, with the judge beside it to report on the connected rank, and
+holds Python's run state from its status to the server's.
 """
 
 from __future__ import annotations
@@ -32,6 +33,8 @@ import pytest
 
 from tensorquill import evidence
 from tensorquill.evidence import MAX_EXPECTED_RANKS, run_state
+
+from _judge_harness import HAS_BINARY, JudgedServer
 
 NOW = 1_700_000_000_000
 
@@ -145,20 +148,16 @@ def test_the_text_says_how_many_more():
     assert "ranks 2, 3, 4, 5, 6, 7, 8, 9 and 1492 more never connected" in text, text
 
 
-# --- Both engines, on a live server ----------------------------------------------------------------
+# --- Python and the server's run state, on a live server ---------------------------------------------
 
 
-pytest.importorskip("pyarrow.flight")
-from test_flight_e2e import BINARY, Server  # noqa: E402
-
-needs_server = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
-
-
-@needs_server
+@pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
 def test_the_python_run_state_counts_what_the_servers_counts(tmp_path, monkeypatch):
     """Rank 1500 alone, with no world size: the server lists 1,000 of the 1,500 ranks below it and
-    counts the rest. Its run state (Rust, in `watchdog.json`) and Python's, from the same status,
-    name the same unknown ranks: each lists the lowest 1,000 and counts the others (lane AS-1)."""
+    counts the rest. Its run state (`server/src/watchdog.rs`, in `watchdog.json`), judged from the
+    report of the judge beside it, and Python's, from the same status, name the same unknown ranks:
+    each lists the lowest 1,000 and counts the others (lane AS-1)."""
+    pytest.importorskip("pyarrow.flight")
     import torch
 
     import tensorquill
@@ -170,7 +169,7 @@ def test_the_python_run_state_counts_what_the_servers_counts(tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RANK", "1500")
     store = tmp_path / "store"
-    server = Server(store, 0, "--silent-seconds", "1", "--start-seconds", "1", "--watchdog-seconds", "0.2")
+    server = JudgedServer(store, 0, "--silent-seconds", "1", "--start-seconds", "1", "--watchdog-seconds", "0.2")
     status_file = store / "runs" / "many" / "watchdog.json"
     try:
         model = torch.nn.Linear(2, 1)
@@ -191,15 +190,15 @@ def test_the_python_run_state_counts_what_the_servers_counts(tmp_path, monkeypat
                 status = None
             unknown = next((r for r in (status or {}).get("run_state", {}).get("reasons", ())
                             if r.get("code") == "ranks_unknown"), None)
-            # The count is there, and the server's report of rank 1500 is current (it is judged).
+            # The count is there, and the judge's report of rank 1500 is current (it is judged).
             if status and status.get("missing_ranks_omitted") and unknown \
                     and len(unknown["ranks"]) + unknown.get("ranks_omitted", 0) == 1500:
                 break
             time.sleep(0.2)
         assert status and status.get("missing_ranks_omitted") == 500, status
         assert status["missing_ranks"] == list(range(1000))
-        rust = next(r for r in status["run_state"]["reasons"] if r["code"] == "ranks_unknown")
-        # Python's own engine over the store (it reads the same `watchdog.json`), and its run state
+        served = next(r for r in status["run_state"]["reasons"] if r["code"] == "ranks_unknown")
+        # Python's evidence over the store (it reads the same `watchdog.json`), and its run state
         # from this status alone with the connected rank judged.
         whole = tensorquill.build_evidence(store / "runs" / "many")
         python_whole = next((r for r in whole["run_state"]["reasons"] if r["code"] == "ranks_unknown"), {})
@@ -207,10 +206,10 @@ def test_the_python_run_state_counts_what_the_servers_counts(tmp_path, monkeypat
         session.close()
     finally:
         server.terminate()
-    # Before this item Python counted the listed 1,000 only. Since lane AS-1 both engines list the
+    # Before this item Python counted the listed 1,000 only. Since lane AS-1 the server and Python list the
     # lowest 1,000 of the 1,500 and count the other 500, Python from the status alone and in its
-    # engine over the store.
+    # evidence over the store.
     assert (python["ranks"], python["ranks_omitted"]) == (list(range(1000)), 500), python.get("detail")
     assert python["detail"].startswith("1500 ranks without a current report"), python["detail"]
-    assert rust["ranks"] == python["ranks"] and rust["ranks_omitted"] == 500, rust
+    assert served["ranks"] == python["ranks"] and served["ranks_omitted"] == 500, served
     assert (python_whole["ranks"], python_whole.get("ranks_omitted")) == (python["ranks"], 500), python_whole.get("detail")
