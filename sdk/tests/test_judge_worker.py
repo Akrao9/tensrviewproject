@@ -345,9 +345,9 @@ def _settled(served: Served, writer: _Writer) -> None:
 
 @pytest.mark.parametrize("killed", ["both", "server", "judge"])
 def test_a_kill_while_the_run_writes_loses_nothing_and_stores_no_step_twice(tmp_path, killed):
-    """`both`: the command, its server and its reaper at once (a machine's crash). `server`: the server alone,
-    and the command ends non-zero saying so. `judge`: the command alone (SIGKILL, which it cannot catch), and its
-    reaper stops the server within seconds, which leaves the store free for the next start."""
+    """`both`: the command and its server at once (a machine's crash). `server`: the server alone, and the command
+    ends non-zero saying so. `judge`: the command alone (SIGKILL, which it cannot catch), and its server, started
+    with --exit-with-parent, stops within seconds, which leaves the store free for the next start."""
     records = tmp_path / "records"
     records.mkdir()
     writer = _Writer(records, 200)

@@ -142,7 +142,7 @@ class Served:
         return code
 
     def kill(self) -> None:
-        """Every process of it, at once: the command, its server and its reaper."""
+        """Every process of it, at once: the command and its server."""
         pids = [self.process.pid, *children(self.process.pid)]
         for pid in pids:
             try:

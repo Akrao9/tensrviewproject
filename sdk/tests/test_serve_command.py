@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,7 @@ import pytest
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 
-from _judge_harness import HAS_BINARY, HAS_PYARROW, SDK, Served, judged, serve_env
+from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, SDK, Served, judged, serve_env
 
 def needs_server(test):
     """Skipped, one by one, without pyarrow or the binary."""
@@ -156,6 +157,49 @@ def test_a_server_that_refuses_its_flags_ends_the_command_with_its_status_and_it
     assert done.returncode == 2, done.stdout + done.stderr
     assert "unexpected argument '--no-such-flag'" in done.stderr
     assert _own(done.stderr) == ["python -m tensorquill serve: tensorquill-server stopped at its start (exit status 2)"]
+
+
+def _servers_on(store: Path) -> list[str]:
+    listed = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True, check=True).stdout
+    return [line for line in listed.splitlines() if "tensorquill-server" in line and str(store) in line]
+
+
+@needs_server
+def test_a_sigkill_of_the_command_at_any_moment_leaves_no_server_and_a_free_store(tmp_path):
+    """Round 2, item 3: the server is started with --exit-with-parent, so a SIGKILL of the command (which it cannot
+    catch) at ten moments from its start to its serving leaves no server 3 s later, and the next server takes the
+    store at once (its lock is free)."""
+    import random
+
+    chosen = random.Random(20261130)
+    records = _records(tmp_path / "records", steps=200)
+    store = tmp_path / "store"
+    delays = sorted(round(chosen.uniform(0.0, 4.0), 2) for _ in range(10))
+    for delay in delays:
+        command = subprocess.Popen([sys.executable, "-m", "tensorquill", "serve", "--records", str(records), "--store",
+                                    str(store), "--http-listen", "127.0.0.1:0", "--flush-seconds", "0.2"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=serve_env(tmp_path),
+                                   cwd=SDK)
+        time.sleep(delay)
+        command.send_signal(signal.SIGKILL)
+        command.wait(30)
+        deadline = time.monotonic() + 3.0
+        while _servers_on(store) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _servers_on(store) == [], f"a server outlived its command killed {delay} s after its start"
+        if not (store / "store.json").exists():
+            continue  # killed before the server made the store
+        server = subprocess.Popen([os.environ.get("TENSORQUILL_SERVER_BIN") or str(BINARY), "--listen", "127.0.0.1:0",
+                                   "--store", str(store), "--catalog", "off"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, env=serve_env(tmp_path))
+        try:
+            began = time.monotonic()
+            line = server.stdout.readline()
+            assert line.startswith("tensorquill-server listening on "), (delay, line)
+            assert time.monotonic() - began < 5, f"the store's lock was held after a kill {delay} s in"
+        finally:
+            server.terminate()
+            server.wait(30)
 
 
 def test_help_says_what_serve_adds_then_the_servers_own_flags(tmp_path):

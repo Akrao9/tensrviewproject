@@ -624,33 +624,6 @@ Ctrl-C or SIGTERM: the server is stopped and its exit status is this command's. 
 The server's own flags follow (tensorquill-server --help):
 """
 
-# Started beside the server, with the read end of a pipe whose write end only this process holds: when this
-# process ends without saying "done" (SIGKILL, a crash), the pipe ends, and the server is stopped, by SIGTERM
-# and after 30 s by SIGKILL. macOS has no parent-death signal, and the server has no flag to watch its parent.
-_REAPER = """
-import os, signal, sys, time
-pid = int(sys.argv[1])
-signal.signal(signal.SIGINT, signal.SIG_IGN)
-said = sys.stdin.buffer.read()
-if said.startswith(b"done"):
-    sys.exit(0)
-try:
-    os.kill(pid, signal.SIGTERM)
-except ProcessLookupError:
-    sys.exit(0)
-deadline = time.monotonic() + 30
-while time.monotonic() < deadline:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        sys.exit(0)
-    time.sleep(0.1)
-try:
-    os.kill(pid, signal.SIGKILL)
-except ProcessLookupError:
-    pass
-"""
-
 _SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+)://")
 _START_HTTP = "tensorquill-server http on "
 _STORE_LINE = re.compile(r"^tensorquill-server: records .*, store (.+)$")
@@ -732,7 +705,8 @@ class _Child:
         self.store: str | None = None
         self.started = threading.Event()  # the read API's start line came, or the server ended
         self.ended = threading.Event()
-        # A session of its own: a Ctrl-C at the terminal reaches this process alone, which stops the server once.
+        # A session of its own: a Ctrl-C (or a hang-up) at the terminal reaches this process alone, which stops the
+        # server once, by SIGTERM. The server stays this process's child, which is what --exit-with-parent watches.
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, env=dict(env), start_new_session=True)
         self._threads = [
@@ -851,6 +825,9 @@ def serve_main(argv: list[str]) -> int:
     command = [binary, *args]
     if "--no-detect" not in args:
         command.append("--no-detect")
+    if "--exit-with-parent" not in args:
+        # The server stops when this process ends, however it ends (a SIGKILL among them): never left running.
+        command.append("--exit-with-parent")
     if not _flag_value(args, "--http-listen")[0] and "--ui" not in args:
         command += ["--http-listen", DEFAULT_HTTP]
     env = dict(os.environ)
@@ -873,11 +850,8 @@ def serve_main(argv: list[str]) -> int:
                 pass
 
     previous = {number: signal.signal(number, on_signal) for number in (signal.SIGINT, signal.SIGTERM)}
-    reaper: subprocess.Popen[bytes] | None = None
     try:
         child = _Child(command, env)
-        reaper = subprocess.Popen([sys.executable, "-I", "-c", _REAPER, str(child.process.pid)], stdin=subprocess.PIPE,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         # The read API's start line, or the server's end (a refusal at its start, --version, a port in use).
         while not child.started.wait(0.2):
             if stop.is_set():
@@ -937,15 +911,5 @@ def serve_main(argv: list[str]) -> int:
     finally:
         if child is not None and child.process.poll() is None:
             child.stop()
-        if reaper is not None and reaper.stdin is not None:
-            try:
-                reaper.stdin.write(b"done")
-                reaper.stdin.close()
-            except OSError:
-                pass
-            try:
-                reaper.wait(5)
-            except subprocess.TimeoutExpired:
-                reaper.kill()
         for number, handler in previous.items():
             signal.signal(number, handler)
