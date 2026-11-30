@@ -1499,10 +1499,11 @@ def measurement_blocks(records: list[dict[str, Any]]) -> dict[str, dict[str, Any
 
 class _TrendSeries:
     """One series of `robust_trend` fed point by point in step order, with its two thirds kept
-    sorted as the points come (`bisect`), so that the trend is found again only when the series got
-    a point since the last time, and then without sorting the series (lane 1 of the one-engine work;
-    as the server's `trend_computations` counts it). Keeps one step and one value a point.
-    `computations` counts the trends found."""
+    sorted (lane 1 of the one-engine work; as the server's `trend_computations` counts it): the trend
+    is found again only when the series got a point since the last time, the new points taken into
+    the sorted thirds one at a time (`bisect`) when they are few, and the two thirds sorted again
+    when they are many or a call before was cut short (`trend`). Keeps one step and one value a
+    point. `computations` counts the trends found."""
 
     __slots__ = ("steps", "values", "low", "high", "start", "end", "made", "computations")
 
@@ -1529,9 +1530,12 @@ class _TrendSeries:
         # Nothing below is kept unless this call ends: an error (`KeyboardInterrupt` too) anywhere after
         # this line leaves `made` None, and the next call sorts the thirds in again from the points.
         self.made = None
-        # A call before was cut short, or more than an eighth of the points came since the last call:
-        # the thirds are sorted again, one sort each (as cheap as taking in an eighth one at a time).
-        if made is None or 8 * (n - made[0]) > n:
+        # A call before was cut short, or more than 400 points, or more than an eighth of the series,
+        # came since the last call: the thirds are sorted again, one sort each. Measured on an M1 Pro,
+        # Nov 30, 2026, random values: taking new points in one at a time costs as much as sorting
+        # again at about 300 new points of 6,500 (0.32 ms), 480 of 65,000 (4.0 ms) and 650 of 650,000
+        # (52 ms); one at a time, 8,125 new points of 65,000 took 81 ms against 4.6 ms sorted again.
+        if made is None or n - made[0] > 400 or 8 * (n - made[0]) > n:
             k = max(1, n // 3)
             self.low, self.high, self.start, self.end = (
                 (sorted(values[:k]), sorted(values[n - k:]), n - k, n) if n >= TREND_MIN_POINTS else ([], [], 0, 0))
@@ -8828,10 +8832,11 @@ class RankJudge:
     about 0.6 kB a record); the samples took 18, 200 and 2,013 MB.
 
     A look costs what was fed since the last look: each trend takes its new points into its sorted
-    thirds when it is next asked for (`_TrendSeries.trend`), one at a time while they are fewer than
-    an eighth of the series, else by sorting the two thirds again. 64,350 points taken in one at a
-    time made a look take 643 ms (the lane's reviewer, Nov 30, 2026); sorted again, a series of 65,000
-    random points takes 4.4 ms (M1 Pro, Nov 30, 2026).
+    thirds when it is next asked for (`_TrendSeries.trend`), one at a time while they are at most 400
+    and at most an eighth of the series, else by sorting the two thirds again, near where the two
+    cost the same (the comment there has the figures). 64,350 points taken in one at a time made a
+    look take 643 ms (the lane's reviewer, Nov 30, 2026); sorted again, a series of 65,000 random
+    points takes 4.4 ms (M1 Pro, Nov 30, 2026).
 
     **`feed_all`** judges a rank read twice chunk by chunk, as one feed of every record would, and
     holds one chunk of records at a time: for the judge worker, after "start_over" or at its start.
@@ -8939,7 +8944,11 @@ class RankJudge:
         own steps go back, every record of that attempt (a deep copy each). So when the caller makes a
         chunk, none of the records it gave before is held (counted with weak references,
         `test_feed_all_holds_no_record_of_the_caller_s_across_a_chunk`): one record of `feed_all`'s
-        own is, and the caller may clear, refill or change its maps.
+        own is, and the caller may clear, refill or change its maps for the next chunk. That copy costs:
+        chunks of 1 took about 25% longer than chunks of 650 at 6,500 Granite records (10.1 s against
+        8.1 s, the lane's reviewer, Nov 30, 2026), one deep copy a chunk. Not protected: records inside
+        one chunk that share a nested object the caller overwrites while it is still giving that chunk;
+        only reuse across chunks is.
 
         The second reading is compared with the first, place by place: the number of records of the
         rank, each one's step, attempt, rank and run ID, its routers with their sizes and whether it
@@ -8950,8 +8959,8 @@ class RankJudge:
         run ID (superseded rows, repeated steps) and the contents of its replica observation and
         gathered spread (the replica comparison). Every other value, and the gathered spreads again
         for `replica_drift`, is judged from the second reading: a second reading that keeps what is
-        compared and changes the contents of an observation or a spread is judged with the first
-        reading's for the replica comparison and the second's for the rest."""
+        compared and changes the contents of an observation or a spread is not refused: it is judged with
+        the first reading's for the replica comparison and the second's for the rest."""
         self._refuse()
         if self._given or self._started or self.state != "ok":
             raise RuntimeError("feed_all judges a rank from its first record: this RankJudge was fed before")

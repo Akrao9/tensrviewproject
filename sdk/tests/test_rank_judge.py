@@ -403,30 +403,40 @@ def test_a_trend_kept_as_points_come_is_the_whole_series_trend_at_every_length_a
 
 
 def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_before(monkeypatch):
-    """Counted: the records each state is handed, the values a trend sorts in (`bisect.insort`) and
-    the comparisons of replica observations made, for 100 new records after 1,000 and after 3,000."""
+    """Counted: the records each state is handed, and the points the trends take in, one at a time
+    (`bisect.insort`) and by sorting (every item `sorted` sorts in the evidence module), for 100 new
+    records after 1,000 and after 3,000."""
 
     def work(history: int) -> tuple[int, int]:
         judge = ev.RankJudge()
         for start in range(0, history, 500):
             judge.feed([_probed(s) for s in range(start, min(history, start + 500))])
         judge.evidence()
-        counted = {"records": 0, "sorted_in": 0}
+        counted = {"records": 0, "sorted_in": 0, "sorted": 0}
         real = ev.bisect.insort
         monkeypatch.setattr(ev.bisect, "insort", lambda *a, **k: counted.__setitem__(
             "sorted_in", counted["sorted_in"] + 1) or real(*a, **k))
+
+        def sorting(items, **k):
+            items = list(items)
+            counted["sorted"] += len(items)
+            return sorted(items, **k)
+
+        monkeypatch.setattr(ev, "sorted", sorting, raising=False)
         fed: dict[str, int] = {}
         _count_feeds(monkeypatch, judge, fed)
         judge.feed([_probed(s) for s in range(history, history + 100)])
         judge.evidence()
         monkeypatch.undo()
-        return sum(fed.values()), counted["sorted_in"]
+        return sum(fed.values()), counted["sorted_in"], counted["sorted"]
 
     # 100 new points are fewer than an eighth of either series, so each is taken in point by point.
     small, large = work(1_000), work(3_000)
     assert small[0] == large[0]
-    # The thirds of a trend move by about a third of the new points each: not by the history.
+    # The thirds of a trend move by about a third of the new points each: not by the history; and no
+    # trend is sorted again (what else the look sorts does not grow with the history either).
     assert large[1] <= small[1] + 10, (small, large)
+    assert large[2] <= small[2] + 10, (small, large)
 
 
 def _reachable(root) -> list[object]:
@@ -618,7 +628,7 @@ def test_an_error_while_the_evidence_is_built_does_not_stop_the_judge(monkeypatc
     assert memo.path == ("incremental", 60)
 
 
-def test_a_trend_cut_short_by_an_error_goes_on_from_where_it_was(monkeypatch):
+def test_a_trend_cut_short_by_an_error_is_sorted_again_at_the_next_look(monkeypatch):
     """A trend's sorted thirds hold their points at every statement: an error inside `trend` (here
     from `bisect.insort` on its fifth call) leaves them whole, and the next look gives the trend of
     the whole series."""
@@ -1140,3 +1150,94 @@ def test_feed_all_refuses_a_second_reading_without_a_replica_observation_the_fir
     judge = ev.RankJudge(rank=0)
     with pytest.raises(RuntimeError, match="other records"):
         judge.feed_all(chunks)
+
+
+# --- a trend's new points: one at a time, or sorted again --------------------------------------
+
+
+def _taken_in(monkeypatch, series) -> tuple[int, int]:
+    """The points `series.trend()` takes in one at a time (`bisect.insort`) and by sorting."""
+    counted = [0, 0]
+    real = ev.bisect.insort
+    monkeypatch.setattr(ev.bisect, "insort", lambda *a, **k: counted.__setitem__(0, counted[0] + 1) or real(*a, **k))
+
+    def sorting(items, **k):
+        items = list(items)
+        counted[1] += len(items)
+        return sorted(items, **k)
+
+    monkeypatch.setattr(ev, "sorted", sorting, raising=False)
+    try:
+        series.trend()
+    finally:
+        monkeypatch.undo()
+    return counted[0], counted[1]
+
+
+def _series(points: int, start: int = 0):
+    rng = random.Random(points)
+    series = ev._TrendSeries()
+    for step in range(start, start + points):
+        series.add(step, rng.random())
+    return series
+
+
+def test_a_few_new_points_are_taken_in_one_at_a_time_whatever_the_series_holds(monkeypatch):
+    """100 new points on a series of 10,000 and of 30,000: about 133 taken in one at a time (100 into
+    the last third, a third of them into the first), none sorted; the same work on either."""
+    work = []
+    for size in (10_000, 30_000):
+        series = _series(size)
+        series.trend()
+        for step in range(size, size + 100):
+            series.add(step, 0.5)
+        work.append(_taken_in(monkeypatch, series))
+        assert series.trend() == ev.robust_trend(series.steps, series.values)
+    assert work[0] == work[1] and work[0][1] == 0 and 100 <= work[0][0] <= 140, work
+
+
+@pytest.mark.parametrize("size,new", [(1_000, 200), (10_000, 500)], ids=["more than an eighth", "more than 400"])
+def test_many_new_points_sort_the_thirds_again(monkeypatch, size, new):
+    """More than an eighth of the series new, or more than 400: the two thirds are sorted again, and
+    no point is taken in one at a time."""
+    series = _series(size)
+    series.trend()
+    for step in range(size, size + new):
+        series.add(step, 0.5)
+    one_at_a_time, sorted_again = _taken_in(monkeypatch, series)
+    total = size + new
+    assert one_at_a_time == 0 and sorted_again == 2 * (total // 3), (one_at_a_time, sorted_again)
+    assert series.trend() == ev.robust_trend(series.steps, series.values)
+
+
+def test_a_look_cut_short_while_it_takes_in_a_few_points_one_at_a_time_is_sorted_again():
+    """120 points (130 - i), a look, 10 more: fewer than an eighth, taken in one at a time; a look cut
+    at each line of those loops, at the 1st, 2nd and 6th time it runs, leaves the next look giving
+    `robust_trend` of the whole series (`last` 22.0; were the cut thirds kept, 21.0)."""
+    import inspect
+
+    lines, first = inspect.getsourcelines(ev._TrendSeries.trend)
+    loops = [first + at for at, text in enumerate(lines)
+             if "bisect.insort" in text or "self.end += 1" in text or "self.start += 1" in text or "del high" in text]
+    assert len(loops) >= 5, loops
+    cut = 0
+    for line in loops:
+        for hit in (1, 2, 6):
+            series = ev._TrendSeries()
+            for i in range(120):
+                series.add(i, 130.0 - i)
+            series.trend()
+            for i in range(120, 130):
+                series.add(i, 130.0 - i)
+            tracer, seen = _cut_at(ev._TrendSeries.trend.__code__, line, hit)
+            sys.settrace(tracer)
+            try:
+                series.trend()
+            except _Interrupt:
+                cut += 1
+            finally:
+                sys.settrace(None)
+            assert series.trend() == ev.robust_trend(series.steps, series.values), (line, hit)
+    expected = ev.robust_trend(list(range(130)), [130.0 - i for i in range(130)])
+    assert expected is not None and expected["last"] == 22.0
+    assert cut >= 6, cut
