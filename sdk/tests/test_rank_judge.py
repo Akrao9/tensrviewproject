@@ -33,7 +33,9 @@ import functools
 import gc
 import importlib.util
 import json
+import math
 import random
+import re
 import sys
 import tempfile
 import tracemalloc
@@ -483,28 +485,61 @@ def _wreck(value) -> None:
         value[:] = [7]
 
 
-def test_records_changed_by_the_caller_after_a_feed_change_nothing_judged():
-    """The judge copies what it keeps of a record (the scalars a context names, a weight check's
-    norms, a save manifest, the dtypes, the gradient norms of the record before): the caller's
-    records changed in place after each feed, the evidence is what the records as fed give."""
-    sets = {**_golden_sets(), "probed": [_probed(s) for s in range(200)]}
-    for name, records in sets.items():
-        if len({r.get("rank", 0) for r in records}) > 1:
+def _every_list() -> dict[str, list[dict]]:
+    return {**_golden_sets(), **dict(_fixture_sets()), **INTERLEAVED}
+
+
+def _variants(records) -> list[dict]:
+    if "pass rank=" in _full(records):
+        return [{"rank": r} for r in sorted({int(x.get("rank", 0)) for x in records})]
+    return [{}]
+
+
+@pytest.mark.parametrize("looks_between", [False, True], ids=["no look between", "a look after each feed"])
+def test_records_changed_by_the_caller_after_each_feed_change_nothing_judged(looks_between):
+    """What the judge keeps of a record it copies (the replica observation, the scalars a context
+    names, a weight check's norms, a save manifest, the dtypes, the gradient norms of the record
+    before): over every golden set and fixture list, fed one record at a time, each record's every
+    nested map and list changed in place right after its feed (before any look, or with a look after
+    each feed), the last evidence is what `build_evidence` gives on clean copies. After "start_over"
+    a new judge is fed clean copies of every record so far, which are changed in turn."""
+    compared = 0
+    for name, records in _every_list().items():
+        if looks_between and len(records) > 400:
             continue
+        for options in _variants(records):
+            want = _full(records, **options)
+            if want.startswith(("ValueError", "MalformedRecordError")):
+                continue
+            clean = json.loads(json.dumps(records, default=str))
+            judge = ev.RankJudge(**options)
+            for at in range(len(clean)):
+                given = [json.loads(json.dumps(clean[at]))]
+                if judge.feed(given) == "start_over":
+                    judge = ev.RankJudge(**options)
+                    given = json.loads(json.dumps(clean[:at + 1]))
+                    judge.feed(given)
+                for record in given:
+                    for value in record.values():
+                        _wreck(value)
+                if looks_between:
+                    judge.evidence()
+            assert _text(judge.evidence()) == _full(clean, **options), (name, options)
+            compared += 1
+    assert compared > 500, compared
+
+
+def test_feed_all_changes_no_record_it_reads():
+    """Neither reading of `feed_all` copies a record (its docstring): no rule changes one."""
+    for name, records in _every_list().items():
         given = json.loads(json.dumps(records, default=str))
-        held = json.loads(json.dumps(records, default=str))
-        judge = ev.RankJudge()
-        half = len(given) // 2
-        judge.feed(given[:half])
-        for record in given[:half]:
-            for value in record.values():
-                _wreck(value)
-        if judge.feed(given[half:]) != "ok":
+        before = json.dumps(given, sort_keys=True)
+        try:
+            ev.RankJudge(rank=_variants(records)[0].get("rank")).feed_all(
+                lambda: iter([given[i:i + 7] for i in range(0, len(given), 7)]))
+        except ValueError:
             continue
-        for record in given[half:]:
-            for value in record.values():
-                _wreck(value)
-        assert _text(judge.evidence()) == _full(held), name
+        assert json.dumps(given, sort_keys=True) == before, name
 
 
 # --- an error inside a rule --------------------------------------------------------------------
@@ -547,6 +582,59 @@ def test_a_watcher_whose_judge_stopped_at_an_error_starts_a_new_one():
     memo.current._stop(RuntimeError("stopped"))
     assert _text(ev._build_evidence(records, memo)) == _full(records)
     assert memo.path == ("full", "the judge stopped at an error")
+
+
+def test_an_error_while_the_evidence_is_built_does_not_stop_the_judge(monkeypatch):
+    """No rule state changes while the evidence is built: an error there is raised at that look, the
+    judge goes on, and the next look gives what `build_evidence` gives, through `evidence` and through
+    a watcher's `_build_evidence` alike (the same rule on both paths)."""
+    records = [_probed(s) for s in range(160)]
+    real, calls = ev.kind_checks, []
+
+    def failing(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ZeroDivisionError("a builder broke")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ev, "kind_checks", failing)
+    judge = ev.RankJudge()
+    judge.feed(records[:100])
+    with pytest.raises(ZeroDivisionError):
+        judge.evidence()
+    assert judge._error is None
+    assert judge.feed(records[100:]) == "ok"
+    assert _text(judge.evidence()) == _full(records)
+    calls.clear()
+    memo = ev._Incremental()
+    with pytest.raises(ZeroDivisionError):
+        ev._build_evidence(records[:100], memo)
+    assert memo.current._error is None
+    assert _text(ev._build_evidence(records, memo)) == _full(records)
+    assert memo.path == ("incremental", 60)
+
+
+def test_a_trend_cut_short_by_an_error_goes_on_from_where_it_was(monkeypatch):
+    """A trend's sorted thirds hold their points at every statement: an error inside `trend` (here
+    from `bisect.insort` on its fifth call) leaves them whole, and the next look gives the trend of
+    the whole series."""
+    judge = ev.RankJudge()
+    judge.feed([_probed(s) for s in range(60)])
+    judge.evidence()
+    judge.feed([_probed(s) for s in range(60, 120)])
+    real, calls = ev.bisect.insort, []
+
+    def failing(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 5:
+            raise MemoryError("cut short")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ev.bisect, "insort", failing)
+    with pytest.raises(MemoryError):
+        judge.evidence()
+    assert judge._error is None
+    assert _text(judge.evidence()) == _full([_probed(s) for s in range(120)])
 
 
 # --- feed_all ----------------------------------------------------------------------------------
@@ -628,6 +716,167 @@ def test_feed_all_then_feed_goes_on_forward():
     assert judge.feed(records[200:]) == "ok"
     assert _text(judge.evidence()) == _full(records)
     assert judge.feed([_record(10)]) == "start_over"
+
+
+def _second_reading(change) -> BaseException:
+    """The error `feed_all` raises when its second reading of 40 records has record 25 changed by
+    `change`; the judge refuses from then on."""
+    reads = []
+    first = [_record(s) for s in range(40)]
+
+    def chunks():
+        reads.append(1)
+        given = [dict(r) for r in first]
+        if len(reads) > 1:
+            given[25] = change(dict(given[25]))
+        return iter([given[:20], given[20:]])
+
+    judge = ev.RankJudge()
+    with pytest.raises((RuntimeError, ev.MalformedRecordError)) as raised:
+        judge.feed_all(chunks)
+    with pytest.raises(type(raised.value)):
+        judge.evidence()
+    return raised.value
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda r: {**r, "step": 99}, id="another step"),
+    pytest.param(lambda r: {**r, "rank": 1}, id="another rank"),
+    pytest.param(lambda r: {**r, "run_id": "other"}, id="another run"),
+    pytest.param(lambda r: {**r, "attempt": 2}, id="another attempt"),
+    pytest.param(lambda r: {**r, "moe": {**r["moe"], "r3": [1] * 8}}, id="a new router"),
+    pytest.param(lambda r: {**r, "moe": {**r["moe"], "r1": r["moe"]["r1"] + [1]}}, id="a larger router"),
+    pytest.param(lambda r: {k: v for k, v in r.items() if k != "clip_grad_norm"}, id="clip_grad_norm dropped"),
+])
+def test_feed_all_refuses_a_second_reading_with_other_records(change):
+    assert "other records" in str(_second_reading(change))
+
+
+def test_feed_all_checks_the_second_reading_s_identity():
+    error = _second_reading(lambda r: {**r, "attempt": "bad"})
+    assert isinstance(error, ev.MalformedRecordError) and "record 25 of the records passed" in str(error)
+
+
+def test_feed_all_judges_the_values_the_second_reading_gives():
+    """Values other than those compared are not compared (the docstring): they are judged as read."""
+    reads = []
+    first = [_record(s) for s in range(40)]
+
+    def chunks():
+        reads.append(1)
+        return iter([[{**r, "scalars": {"loss": 9.0}} if len(reads) > 1 else dict(r) for r in first]])
+
+    judge = ev.RankJudge()
+    judge.feed_all(chunks)
+    assert _text(judge.evidence()) == _full([{**r, "scalars": {"loss": 9.0}} for r in first])
+
+
+# Written from the whole-run judgment of the base, commit 9cf4507, which shares no code with
+# `_passes` (the scratch script of lane 1 read the base's `build_evidence` on each list). The lists
+# whose attempts do not come together or whose steps go back, which take `_passes`'s reading once an
+# attempt and the attempt held whole; no golden set does.
+EXPECTED_FROM_THE_BASE = {
+    "wave_ae/cases.json/cases/a_step_written_twice_within_one_run/given/records_b": {
+        "incidents": [["repeated_steps", 30]], "not_checked": [], "state": "unhealthy", "samples": 0,
+        "gradient_trend": {"series": "grad_norm", "points": 61, "first_step": 0, "last_step": 59, "first": 1.003,
+                           "last": 1.003, "growth": 1.0, "per_100_steps": 0.0}},
+    "wave_an/cases.json/cases/17/input/scalar_only": {
+        "incidents": [["repeated_steps", 2]], "not_checked": [], "state": "unhealthy", "samples": 0},
+    "late rows below a later attempt": {
+        "incidents": [["moe_imbalance", 130], ["starved_experts", 49], ["grad_spike", 120], ["activation_spike", 125]],
+        "not_checked": ["resume_lr"], "state": "unhealthy", "superseded_rows": 10, "samples": 280,
+        "gradient_trend": {"series": "clip_grad_norm", "points": 140, "first_step": 0, "last_step": 139,
+                           "first": 1.1566437204592357, "last": 1.160084043892254, "growth": 1.002974402032505,
+                           "per_100_steps": 0.0031642574813884445}},
+    "late rows a later attempt replaced": {
+        "incidents": [["starved_experts", 49]], "not_checked": ["resume_lr"], "state": "unhealthy",
+        "superseded_rows": 5, "samples": 120,
+        "gradient_trend": {"series": "clip_grad_norm", "points": 60, "first_step": 0, "last_step": 59,
+                           "first": 1.1596696244162747, "last": 1.161816975456841, "growth": 1.001851692064149,
+                           "per_100_steps": 0.004629230160372554}},
+    "a step written twice and steps that go back": {
+        "incidents": [["starved_experts", 42], ["repeated_steps", 12]], "not_checked": [], "state": "unhealthy",
+        "samples": 114,
+        "gradient_trend": {"series": "clip_grad_norm", "points": 57, "first_step": 0, "last_step": 49,
+                           "first": 1.1600083856754064, "last": 1.1567841457596155, "growth": 0.9972205029242839,
+                           "per_100_steps": -0.008966119599084079}},
+    "the smallest case": {"incidents": [["repeated_steps", 0]], "not_checked": [], "state": "unhealthy", "samples": 6},
+}
+
+
+def _close(a, b) -> bool:
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_close(a[k], b[k]) for k in a)
+    if isinstance(a, float) and isinstance(b, float):
+        return math.isclose(a, b, rel_tol=1e-12, abs_tol=0.0)
+    return a == b
+
+
+@pytest.mark.parametrize("name", list(EXPECTED_FROM_THE_BASE))
+def test_the_reading_once_an_attempt_and_the_attempt_held_whole_give_the_base_s_evidence(name):
+    """Expected values that do not come from `_passes`: the base's, above, and a property every
+    evidence has (the samples in step order). One feed and `feed_all` in chunks of 1, 7 and an
+    attempt's stretch."""
+    records = {**dict(_fixture_sets()), **INTERLEAVED}[name]
+    expected = EXPECTED_FROM_THE_BASE[name]
+    texts = [_one_feed(records)] + [_feed_all(records, size)[0] for size in (1, 7, "attempt")]
+    for text in texts:
+        evidence = json.loads(text)
+        found = {"incidents": [[i["kind"], i["step"]] for i in evidence["incidents"]],
+                 "not_checked": [i["check"] for i in evidence.get("not_checked", ())],
+                 "state": evidence["run_state"]["state"], "samples": len(evidence["samples"]),
+                 **{key: evidence[key] for key in ("gradient_trend", "superseded_rows") if key in evidence}}
+        assert _close(found, expected), (name, found)
+        steps = [sample["step"] for sample in evidence["samples"]]
+        assert steps == sorted(steps)
+
+
+def _tagged(value):
+    """A value as a golden file holds it (`test_golden.tagged`): a NaN or an infinity as `$float`."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"$float": "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"}
+    if isinstance(value, dict):
+        return {key: _tagged(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_tagged(item) for item in value]
+    return value
+
+
+def _changes(held, now, path: str) -> list[str]:
+    """`test_golden.changes`: kinds, keys, lengths, order, integers and text exactly, a finite
+    number to 1e-12."""
+    if type(held) is not type(now):
+        return [f"{path}: {held!r} != {now!r}"]
+    if isinstance(held, dict):
+        out = [f"{path}: keys differ"] if set(held) != set(now) else []
+        return out + [d for key in sorted(set(held) & set(now)) for d in _changes(held[key], now[key], f"{path}.{key}")]
+    if isinstance(held, list):
+        if len(held) != len(now):
+            return [f"{path}: {len(held)} items != {len(now)}"]
+        return [d for i, (a, b) in enumerate(zip(held, now)) for d in _changes(a, b, f"{path}[{i}]")]
+    same = math.isclose(held, now, rel_tol=1e-12, abs_tol=0.0) if isinstance(held, float) else held == now
+    return [] if same else [f"{path}: {held!r} != {now!r}"]
+
+
+def test_feed_all_gives_the_stored_golden_outputs():
+    """The golden files hold what the whole-run judgment gave before the judge existed: `feed_all` in
+    chunks of 7 and of an attempt's stretch gives each file's frozen keys."""
+    golden = Path(__file__).parent / "golden"
+    frozen = ("incidents", "kind_checks", "not_checked", "run_state", "samples")
+    compared = 0
+    for name, records in _golden_sets().items():
+        path = golden / (re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".json")
+        held = json.loads(path.read_text(encoding="utf-8"))
+        for size in (7, "attempt"):
+            chunks = _by_attempt(records) if size == "attempt" else [records[i:i + 7] for i in range(0, len(records), 7)]
+            judge = ev.RankJudge()
+            judge.feed_all(lambda: iter([[dict(r) for r in c] for c in chunks]))
+            evidence = judge.evidence()
+            now = json.loads(json.dumps(_tagged({key: evidence.get(key, []) for key in frozen}), allow_nan=False))
+            found = [d for key in frozen for d in _changes(held[key], now[key], key)]
+            assert found == [], (name, size, found[:5])
+            compared += 1
+    assert compared > 140
 
 
 def test_feed_all_is_refused_on_a_judge_fed_before_and_when_the_chunks_change():

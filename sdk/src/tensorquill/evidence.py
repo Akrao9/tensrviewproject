@@ -680,7 +680,7 @@ class _ScalarContext:
         self.row_layout = array("q")  # -1: nothing a context can name
         self.row_start = array("q")
         self.numbers = array("d")
-        self.kinds = bytearray()  # 0: the float itself, 1: an integer, 2: another value (\`extras\`)
+        self.kinds = bytearray()  # 0: the float itself, 1: an integer, 2: another value (`extras`)
         self.extras: dict[int, Any] = {}
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ScalarContext":
@@ -8084,10 +8084,12 @@ class _ReplicaObservations:
                 held["covered"].update(str(name) for name, values in table.items() if _spread_values(values))
                 held["over"].update(over)
                 if observation is None:  # an old capture: judged as before, on its own (contract 6)
-                    legacy.append({"rank": rank, "step": step, "drift": bool(over), **({"parameters": over} if over else {})})
+                    legacy.append({"rank": rank, "step": step, "drift": bool(over),
+                                   **({"parameters": copy.deepcopy(over)} if over else {})})
             if observation is None:
                 continue
-            observation = _observation_read(observation)
+            # A copy: the caller's record is not kept (its `group`, `params` and the rest are read later).
+            observation = copy.deepcopy(_observation_read(observation))
             launch = observation.get("launch")
             if launch is not None:
                 attempt = record.get("attempt", 0)
@@ -8725,6 +8727,14 @@ class _Incremental:
 START_OVER = "start_over"
 
 
+def _whole_run_fact(record: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What a record says of the whole-run facts (`_router_sizes`, `_gradient_key`): its routers
+    with their sizes, in its order, and whether its `clip_grad_norm` holds a value."""
+    moe = record.get("moe")
+    sizes = tuple(_router_sizes([record]).items()) if isinstance(moe, Mapping) else ()
+    return sizes, _carried(record.get("clip_grad_norm"))
+
+
 class RankJudge:
     """One rank's detectors, fed that rank's records a batch at a time.
 
@@ -8812,13 +8822,20 @@ class RankJudge:
     (about 99 kB a record read, so about 6.4 GB at 65,000, not run), `feed_all` at 139 MB with
     6,500 and 177 MB with 65,000, holding 8.7 and 45.6 MB after; it took 58 s against 51 s at 6,500
     (both under `tracemalloc`), its chunks read twice. `build_evidence`'s own path, one feed, runs
-    the same passes over the records in hand: 1.006 times the base's time at 650 records and 0.985
-    at 6,500 (median of 9 and 5 runs, load average 4 to 8 from other work).
+    the same passes over the records in hand, with no comparison of a second reading: 1.005 times the
+    base's time at 650 records and 0.986 at 6,500 (median of 9 and 5 runs, load average 3.5 to 4.6
+    from other work, Nov 30, 2026).
 
-    **An error.** Any exception out of `feed`, `feed_all` or `evidence` (a malformed record, records
-    of several ranks or runs, a rule that raised) stops the judge for good: the rules' states may hold
-    part of that feed, so every later `feed` and `evidence` raises that first error, and the caller
-    makes a new judge. The samples `evidence` hands out are the judge's own list (`_MoeSamples`): a
+    **An error.** Any exception out of `feed` or `feed_all` (a malformed record, records of several
+    ranks or runs, a rule that raised, chunks that changed between their readings) stops the judge
+    for good: the rules' states may hold part of that feed, so every later `feed`, `feed_all` and
+    `evidence` raises that first error, and the caller makes a new judge. An error while the evidence
+    is built (`evidence`, or `build_evidence` and the watcher on a judge they hold) changes no rule
+    state and does not stop the judge: it is raised at that look and the next look builds again, with
+    no rebuild of the rank. The builders that keep anything between looks keep it whole across an
+    error: a trend's sorted thirds hold their points at every statement (`_TrendSeries.trend` goes
+    on from where an error cut it), the replica comparison and the repeated steps are stored only
+    once made. The samples `evidence` hands out are the judge's own list (`_MoeSamples`): a
     reader must not change them in place.
     """
 
@@ -8885,19 +8902,31 @@ class RankJudge:
         written, each time it is called (a caller reads the store's parts again). Only a judge fed
         nothing takes it; it answers "ok", and `feed` goes on forward from there.
 
-        It reads the chunks twice (`_passes`): once to check them and resolve the attempts, keeping
-        per record of the rank its step, its attempt and the number of its whole-run facts (24 bytes
-        a record, and each distinct set of routers with their sizes once), and once to judge them.
-        The second reading is once for each attempt instead when an attempt's records do not come
-        together (a late row of an attempt after a later one began), and an attempt whose own steps go
-        back is held whole while it is judged: a store's parts, read attempt by attempt, give neither.
-        At any time one chunk of records, and the 24 bytes a record, are held. The chunks must give
-        the same records each time: other records the second time raise `RuntimeError`."""
+        It reads the chunks at least twice (`_passes`): once to check them and resolve the attempts,
+        keeping per record of the rank its step, its attempt and the number of its whole-run facts (24
+        bytes a record, and each distinct set of routers with their sizes once), and once to judge
+        them. `chunks` is called once more for each attempt instead of once when an attempt's records
+        do not come together (a late row of an attempt after a later one began): 1 + the number of
+        attempts calls then (10 on the reviewer's mutation lists). An attempt whose own steps go back
+        is held whole while it is judged. A store's parts, read attempt by attempt, give neither case.
+
+        Held at any time: the 24 bytes a record, the last row of the step being read (for the resume
+        rules), and lists of references to the records of the chunk being read. Neither reading copies
+        a record: what a rule keeps of one it copies itself, and no rule changes a record. So at a
+        chunk boundary the record maps alive are the caller's: the chunk it is making, and the one
+        before when the caller still holds it.
+
+        The second reading is compared with the first, place by place: the number of records of the
+        rank, each one's step, attempt, rank and run ID, its routers with their sizes and whether it
+        clips (the whole-run facts), and each record's identity check (`check_identity`) again. Any
+        difference raises `RuntimeError` (an identity error raises `MalformedRecordError`) and stops
+        the judge. Other values are not compared: a second reading that keeps those and changes another
+        value is judged with the values it gives."""
         self._refuse()
         if self._given or self._started or self.state != "ok":
             raise RuntimeError("feed_all judges a rank from its first record: this RankJudge was fed before")
         try:
-            self._passes(self._checked(chunks()), lambda: self._again(chunks()))
+            self._passes(self._checked(chunks()), lambda: self._again(chunks()), verify=True)
             return "ok"
         except BaseException as error:
             self._stop(error)
@@ -8905,29 +8934,41 @@ class RankJudge:
 
     def _checked(self, chunks: Iterable[Iterable[Mapping[str, Any]]]) -> Iterable[list[dict[str, Any]]]:
         """`feed_all`'s first reading: each chunk checked as `feed` checks it, its training records of
-        the rank given on; the ranks and runs are checked once every chunk was read, as one feed
-        checks them, before anything is judged in the second reading."""
+        the rank given on (the caller's own maps: this reading keeps none of them, and the rules
+        change none); the ranks and runs are checked once every chunk was read, as one feed checks
+        them, before anything is judged in the second reading."""
         held, ranks, runs = set(self._held), set(self._ranks), set(self._runs)
         for chunk in chunks:
-            given: list[dict[str, Any]] = []
+            given: list[Any] = []
             for item in chunk:
                 check_identity(item, in_list(self._given))
                 self._given += 1
-                given.append(dict(item))
+                given.append(item)
             training = self._own(given, held, ranks, runs)
+            given = chunk = None  # type: ignore[assignment]  # let the chunk go before the next is read
             if training:
                 yield training
+            training = None  # type: ignore[assignment]
         self._check_ranks(ranks, runs)
         self._ranks, self._runs, self._held = ranks, runs, held
 
     def _again(self, chunks: Iterable[Iterable[Mapping[str, Any]]]) -> Iterable[list[dict[str, Any]]]:
-        """`feed_all`'s second reading: each chunk's training records of the rank."""
+        """`feed_all`'s second reading: each chunk's training records of the rank, each record
+        checked again (`check_identity`, named by its place among all the records read)."""
+        index = 0
         for chunk in chunks:
-            training, _ = set_apart_scalars([dict(item) for item in chunk])
+            given: list[Any] = []
+            for item in chunk:
+                check_identity(item, in_list(index))
+                index += 1
+                given.append(item)
+            training, _ = set_apart_scalars(given)
+            given = chunk = None  # type: ignore[assignment]
             if self.rank is not None:
                 training = [r for r in training if r.get("rank", 0) == self.rank]
             if training:
                 yield training
+            training = None  # type: ignore[assignment]
 
     def _own(self, given: list[dict[str, Any]], held: set[int], ranks: set[int], runs: set[Any]) -> list[dict[str, Any]]:
         """The training records of the judged rank among `given`; the ranks and runs seen are added
@@ -8961,8 +9002,8 @@ class RankJudge:
                 " records from the first, in one feed or with feed_all")
 
     def _stop(self, error: BaseException) -> None:
-        """Any error out of `feed`, `feed_all` or `evidence` stops the judge for good: the states may
-        hold part of a feed, so every later call raises the first error, and the caller starts over."""
+        """Any error out of `feed` or `feed_all` stops the judge for good: the states may hold part of
+        a feed, so every later call raises the first error, and the caller starts over."""
         if self._error is None:
             self._error = error
 
@@ -9044,7 +9085,7 @@ class RankJudge:
         self.has_scalars = False
         self.step_attempts: dict[Any, None] = {}  # attempts in step order (`newest_attempt`)
 
-    def _passes(self, first: Iterable[list[dict[str, Any]]], again: Any) -> None:
+    def _passes(self, first: Iterable[list[dict[str, Any]]], again: Any, verify: bool = False) -> None:
         """Judges a rank's training records given twice, chunk by chunk, in the order they were
         written: `first` once, then `again()` (a new iterator of the same chunks) once, or once for
         each attempt when an attempt's records do not come together (`feed_all`).
@@ -9097,9 +9138,7 @@ class RankJudge:
                     if step < lowest[number][0]:
                         lowest[number] = [step, index, record.get("run_id")]
                     last_of[number] = step
-                moe = record.get("moe")
-                sizes = tuple(_router_sizes([record]).items()) if isinstance(moe, Mapping) else ()
-                fact = (sizes, _carried(record.get("clip_grad_norm")))
+                fact = _whole_run_fact(record)
                 number_of_fact = fact_of.get(fact)
                 if number_of_fact is None:
                     number_of_fact = fact_of[fact] = len(fact_of)
@@ -9107,6 +9146,7 @@ class RankJudge:
                 attempts.append(number)
                 facts.append(number_of_fact)
                 index += 1
+            chunk = None  # type: ignore[assignment]  # let the chunk go before the next is read
         if not started:
             return
         self._started = True
@@ -9117,7 +9157,7 @@ class RankJudge:
         for number in reversed(range(len(lowest))):
             cutoff[number] = cut
             cut = min(cut, lowest[number][0])
-        # The whole-run facts of the records that count, read in step order (\`_router_sizes\`).
+        # The whole-run facts of the records that count, read in step order (`_router_sizes`).
         first_place: dict[int, tuple[int, int]] = {}
         last_step: int | None = None
         for place in range(index):
@@ -9145,22 +9185,29 @@ class RankJudge:
         counted = [number for number in range(len(lowest)) if lowest[number][0] < cutoff[number]]
         self.run_id: Any = lowest[counted[0]][2] if counted else None
         self._rule_states()
+        same = (attempt_of, facts, fact_of) if verify else None
         if together and all(ordered):
-            self._second(again(), steps, attempts, cutoff, ordered, None, index)
+            self._second(again(), steps, attempts, cutoff, ordered, None, index, same)
         else:
             for number in range(len(lowest)):
-                self._second(again(), steps, attempts, cutoff, ordered, number, index)
+                self._second(again(), steps, attempts, cutoff, ordered, number, index, same)
 
     def _second(self, chunks: Iterable[list[dict[str, Any]]], steps: Any, attempts: Any, cutoff: list[Any],
-                ordered: list[bool], only: int | None, total: int) -> None:
-        """One second pass of `_passes`: the records of attempt `only`, or of every attempt."""
+                ordered: list[bool], only: int | None, total: int, same: Any = None) -> None:
+        """One second pass of `_passes`: the records of attempt `only`, or of every attempt. With
+        `same` (`feed_all`: the attempts' numbers, each record's facts number and the facts' numbers),
+        each record is compared with what the first reading kept at its place."""
         place = 0
         pending: list[Any] = []  # the last row read of the step the resume rules have not yet read
         held: list[tuple[int, int, dict[str, Any]]] = []  # the attempt's records, when its steps go back
+        rank = next(iter(self._ranks), None)
         for chunk in chunks:
             counted: list[dict[str, Any]] = []
             for record in chunk:
-                if place >= total or int(record["step"]) != steps[place]:
+                if place >= total or int(record["step"]) != steps[place] or (same is not None and (
+                        same[0].get(record.get("attempt", 0)) != attempts[place]
+                        or same[2].get(_whole_run_fact(record)) != same[1][place]
+                        or int(record.get("rank", 0)) != rank or _run_of(record) not in self._runs)):
                     raise RuntimeError("feed_all's chunks gave other records the second time they were read")
                 number = attempts[place]
                 place += 1
@@ -9172,6 +9219,7 @@ class RankJudge:
                 self._second_row(number, steps[place - 1], record, cutoff, pending, counted)
             if counted:
                 self._feed_rules(counted)
+            chunk = counted = None  # type: ignore[assignment]  # let the chunk go before the next is read
         if place != total:
             raise RuntimeError("feed_all's chunks gave other records the second time they were read")
         if held:
@@ -9287,11 +9335,8 @@ class RankJudge:
         the judge's own (`_MoeSamples`): a reader must not change them in place."""
         if self._error is not None:
             raise self._error
-        try:
-            return _build_evidence([], None, judge=self, rank=self.rank, **self.options)
-        except BaseException as error:
-            self._stop(error)
-            raise
+        # An error while the evidence is built does not stop the judge (the class docstring).
+        return _build_evidence([], None, judge=self, rank=self.rank, **self.options)
 
     def _ruled(self) -> dict[str, Any]:
         """What the rules found, as `_build_evidence` puts it into the evidence: the samples, the
