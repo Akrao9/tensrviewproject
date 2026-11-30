@@ -208,6 +208,17 @@ def test_a_new_attempt_after_the_newest_step_and_a_first_feed_of_any_order_are_j
     assert _text(judge.evidence()) == _full([*first, *then])
 
 
+def test_experts_per_token_that_change_in_mid_run_are_judged_forward():
+    """`moe_top_k` is read step by step (`_MoeSamples`, BUG-13), so a change of it is no whole-run fact."""
+    records = [_record(s) for s in range(120)]
+    for record in records[60:]:
+        record["moe_top_k"] = {"r1": 1, "r2": 3}
+    judge = ev.RankJudge()
+    assert judge.feed(records[:60]) == "ok" and judge.feed(records[60:]) == "ok"
+    assert _text(judge.evidence()) == _full(records)
+    assert judge.evidence()["top_k"] == {"r1": 1, "r2": 3}
+
+
 def test_records_of_several_ranks_or_runs_and_a_malformed_record_are_refused_as_build_evidence_refuses_them():
     other_rank = [_record(s) for s in range(5)] + [{**_record(5), "rank": 1}]
     other_run = [_record(s) for s in range(5)] + [{**_record(5), "run_id": "other"}]
@@ -223,6 +234,11 @@ def test_records_of_several_ranks_or_runs_and_a_malformed_record_are_refused_as_
     assert judge.feed(other_rank[:3]) == "ok" and judge.feed(other_rank[3:]) == "ok"
     assert _text(judge.evidence()) == _full(other_rank, rank=0)
     assert judge.evidence()["ranks_in_source"] == [0, 1]
+    # A feed refused with "start_over" is not judged: its ranks are not among those the source held.
+    judge = ev.RankJudge(rank=0)
+    assert judge.feed(other_rank[:3]) == "ok"
+    assert judge.feed([_record(1), {**_record(9), "rank": 2}]) == "start_over"
+    assert "ranks_in_source" not in judge.evidence()
     judge = ev.RankJudge()
     judge.feed([_record(s) for s in range(3)])
     with pytest.raises(ev.MalformedRecordError, match="record 4 of the records passed"):
@@ -276,20 +292,72 @@ def test_a_feed_hands_every_state_only_its_new_records(monkeypatch):
     assert all(fed[name] == 100 for name in SAMPLE_STATES)
 
 
+def _probed(step: int, modules=("a.0", "a.1"), norm: bool = True) -> dict:
+    """`_record` with, every fifth step, a probe of attention modules (their largest logit)."""
+    record = _record(step)
+    if not norm:
+        record = {k: v for k, v in record.items() if k not in ("grad_norm", "clip_grad_norm")}
+    if step % 5 == 0 and modules:
+        record["probe"] = {"attention": {m: {"max_logit": [2.0 + step / (20 + i)]} for i, m in enumerate(modules)}}
+    return record
+
+
+def _found(judge) -> dict[str, int]:
+    series = {"gradient": judge.measurements.gradient, **judge.measurements.attention}
+    return {name: s.computations for name, s in series.items()}
+
+
 def test_a_trend_is_found_again_only_when_its_series_got_a_point():
+    """`server/tests/ingest/trend_memo.rs` and `the_memoized_report_is_the_unmemoized_one_at_every_part`
+    (`trend_cost_tests.rs`): a look finds a series' trend again only when the series got a point,
+    and what it gives is the whole-run function's at every look."""
     judge = ev.RankJudge()
-    judge.feed([_record(s) for s in range(100)])
+    records = [_probed(s) for s in range(100)]
+    judge.feed(records)
     judge.evidence()
-    made = judge.measurements.computations()
+    made = _found(judge)
+    assert made == {"gradient": 1, "a.0": 1, "a.1": 1}
     judge.evidence()
-    assert judge.measurements.computations() == made, "a look with nothing new finds no trend again"
-    without = [{k: v for k, v in _record(s).items() if k not in ("grad_norm", "clip_grad_norm")} for s in range(100, 110)]
-    judge.feed(without)
-    judge.evidence()
-    assert judge.measurements.computations() == made, "no point for the gradient series: no trend found"
-    judge.feed([_record(s) for s in range(110, 120)])
-    judge.evidence()
-    assert judge.measurements.computations() == made + 1
+    assert _found(judge) == made, "a look with nothing new finds no trend again"
+    parts = [
+        ([_probed(s, modules=(), norm=False) for s in range(100, 110)], {}),  # nothing a trend reads
+        ([_probed(s, modules=(), norm=True) for s in range(110, 120)], {"gradient"}),
+        ([_probed(s, modules=("a.1",), norm=False) for s in range(120, 130)], {"a.1"}),
+        ([_probed(s) for s in range(130, 140)], {"gradient", "a.0", "a.1"}),
+    ]
+    for part, changed in parts:
+        before = _found(judge)
+        judge.feed(part)
+        records += part
+        assert _text(judge.evidence()) == _full(records)
+        assert {name for name, n in _found(judge).items() if n != before.get(name, 0)} == set(changed)
+    # A resume after the newest step continues every series (`trend_memo.rs`, its resume).
+    resumed = [{**_probed(s), "attempt": 2} for s in range(140, 150)]
+    before = _found(judge)
+    assert judge.feed(resumed) == "ok"
+    assert _text(judge.evidence()) == _full(records + resumed)
+    assert {name for name, n in _found(judge).items() if n != before[name]} == {"gradient", "a.0", "a.1"}
+
+
+def test_a_trend_kept_as_points_come_is_the_whole_series_trend_at_every_length_and_flush_size():
+    """`a_series_trend_is_the_whole_series_form_at_every_length` and `at_random_flush_sizes`
+    (`trend_cost_tests.rs`): `_TrendSeries.trend` equals `robust_trend` over the whole series, to the
+    bit, with repeated steps and values, ties, zeros and negative values."""
+    rng = random.Random(29)
+    for case in range(40):
+        series = ev._TrendSeries()
+        steps: list[int] = []
+        values: list[float] = []
+        step = rng.randrange(3)
+        length = rng.randrange(1, 400)
+        while len(values) < length:
+            for _ in range(1 if case % 2 else rng.randint(1, 37)):
+                step += rng.choice((0, 1, 1, 2, 50))
+                value = rng.choice((0.0, -1.5, 3.25, rng.uniform(-5, 5), rng.uniform(0, 1e-9), 1e9))
+                series.add(step, value)
+                steps.append(step)
+                values.append(value)
+            assert series.trend() == ev.robust_trend(steps, values), (case, len(values))
 
 
 def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_before(monkeypatch):
@@ -299,7 +367,7 @@ def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_befo
     def work(history: int) -> tuple[int, int]:
         judge = ev.RankJudge()
         for start in range(0, history, 500):
-            judge.feed([_record(s) for s in range(start, min(history, start + 500))])
+            judge.feed([_probed(s) for s in range(start, min(history, start + 500))])
         judge.evidence()
         counted = {"records": 0, "sorted_in": 0}
         real = ev.bisect.insort
@@ -307,7 +375,7 @@ def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_befo
             "sorted_in", counted["sorted_in"] + 1) or real(*a, **k))
         fed: dict[str, int] = {}
         _count_feeds(monkeypatch, judge, fed)
-        judge.feed([_record(s) for s in range(history, history + 100)])
+        judge.feed([_probed(s) for s in range(history, history + 100)])
         judge.evidence()
         monkeypatch.undo()
         return sum(fed.values()), counted["sorted_in"]
@@ -318,16 +386,38 @@ def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_befo
     assert large[1] <= small[1] + 10, (small, large)
 
 
-def test_no_record_fed_is_kept():
-    class Record(dict):
-        __slots__ = ("__weakref__",)
+class _Record(dict):
+    __slots__ = ("__weakref__",)
 
+
+def _kept(records, cut: int) -> list[int]:
+    """The places of the records still alive after a judge was fed them in two feeds and asked for
+    its evidence, the judge still held."""
     judge = ev.RankJudge()
-    records = [Record(_record(s)) for s in range(200)]
-    refs = [weakref.ref(r) for r in records]
-    judge._take(records[:120])
-    judge._take(records[120:])
+    given = [_Record(r) for r in records]
+    refs = [weakref.ref(r) for r in given]
+    judge._take(given[:cut])
+    if judge._take(given[cut:]) == "start_over":
+        judge = ev.RankJudge()
+        judge._take(given)
     judge.evidence()
-    del records
+    del given
     gc.collect()
-    assert [r for r in refs if r() is not None] == []
+    alive = [at for at, ref in enumerate(refs) if ref() is not None]
+    del judge
+    return alive
+
+
+def test_no_record_fed_is_kept():
+    assert _kept([_probed(s) for s in range(200)], 120) == []
+
+
+def test_no_record_of_a_golden_set_is_kept():
+    """Every golden set, so the states of the probe, the weight checks, the checkpoints, the data,
+    the replica and the system readings are asked too."""
+    golden = pytest.importorskip("test_golden")
+    for name in golden.NAMES:
+        records = [dict(r) for r in golden.records(name)]
+        if len({r.get("rank", 0) for r in records}) > 1:
+            records = [r for r in records if r.get("rank", 0) == records[0].get("rank", 0)]
+        assert _kept(records, len(records) // 2) == [], name

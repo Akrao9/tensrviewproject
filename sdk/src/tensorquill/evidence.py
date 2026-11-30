@@ -8727,10 +8727,13 @@ class RankJudge:
     Measured on an Apple M1 Pro (16 GB, Python 3.12.3, load average 4 to 7 from other work), Nov 30,
     2026, on `v1-gpu-ec089de/granite-collapse/granite-full.jsonl` (650 records of 24 routers, about
     27 kB each) repeated with its steps renumbered and fed 650 at a time: feeding 650 more records
-    took 1.28, 1.14 and 1.14 ms a record after 650, 6,500 and 65,000 (the whole-run Python judgment
-    was about 1.1 ms a record), and `evidence()` after it 1.5, 4.4 and 27 ms, nearly all of it the
-    copy of the samples list it hands out. The judge held 3.6, 7.7 and 44.6 MB besides its samples
-    (`tracemalloc`), about 0.6 kB a record; the samples took 18, 200 and 2,013 MB.
+    took 1.28, 1.14 and 1.14 ms a record after 650, 6,500 and 65,000 records (1.17, 1.19 and 1.22
+    with `samples=False`; the whole-run Python judgment was about 1.1 ms a record). `evidence()` after
+    it took 1.5, 4.4 and 27 ms, and 1.1, 1.6 and 6.6 ms with `samples=False`: the rest is the copy of
+    the samples list handed out. What still grows without samples is `_TrendSeries`: inserting a point
+    into a sorted third moves the entries after it (`bisect.insort`, a memory move linear in the
+    history, at C speed). The judge held 3.6, 7.7 and 44.6 MB besides its samples (`tracemalloc`,
+    about 0.6 kB a record); the samples took 18, 200 and 2,013 MB.
     """
 
     def __init__(
@@ -8787,7 +8790,7 @@ class RankJudge:
             self._error = error
             raise
         training, scalar_only = set_apart_scalars(given)
-        self._held.update(int(r.get("rank", 0)) for r in training)
+        held = self._held | {int(r.get("rank", 0)) for r in training}
         if self.rank is not None:
             training = [r for r in training if r.get("rank", 0) == self.rank]
             scalar_only = [r for r in scalar_only if r.get("rank", 0) == self.rank]
@@ -8806,7 +8809,7 @@ class RankJudge:
             raise
         state = self._take(training)
         if state == "ok":
-            self._ranks, self._runs = ranks, runs
+            self._ranks, self._runs, self._held = ranks, runs, held
         return state
 
     def _take(self, records: list[dict[str, Any]]) -> str:
