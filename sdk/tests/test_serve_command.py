@@ -36,6 +36,12 @@ def _records(folder: Path, steps: int = 30, run: str = "cmd") -> Path:
     return folder
 
 
+def _own(stderr: str) -> list[str]:
+    """The command's own lines: torch, which the package imports, may warn on standard error first (with no NumPy,
+    as in some CI jobs)."""
+    return [line for line in stderr.splitlines() if line.startswith("python -m tensorquill serve:")]
+
+
 def _serve(tmp_path: Path, *argv: str, **env: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-m", "tensorquill", "serve", *argv], capture_output=True, text=True,
                           timeout=120, env=serve_env(tmp_path, **env), cwd=SDK)
@@ -45,7 +51,7 @@ def test_a_store_that_is_not_on_local_disk_is_refused_before_anything_starts(tmp
     done = _serve(tmp_path, "--store", "s3://bucket/prefix", "--listen", "127.0.0.1:0")
     assert done.returncode == 2
     assert done.stdout == ""
-    assert done.stderr.strip().splitlines() == [
+    assert _own(done.stderr) == [
         "python -m tensorquill serve: the judge reads a store on local disk in this version, and s3://bucket/prefix"
         " is not one (cloud stores are judged from 0.2.0)"]
 
@@ -63,7 +69,8 @@ def test_thresholds_the_detectors_refuse_are_refused_before_anything_starts(tmp_
 def test_without_the_binary_it_says_so_and_starts_nothing(tmp_path):
     done = _serve(tmp_path, "--store", str(tmp_path / "store"), TENSORQUILL_SERVER_BIN=str(tmp_path / "nowhere"))
     assert done.returncode == 2 and done.stdout == ""
-    assert done.stderr.startswith("python -m tensorquill serve: tensorquill-server was not found (")
+    [said] = _own(done.stderr)
+    assert said.startswith("python -m tensorquill serve: tensorquill-server was not found (")
 
 
 def test_without_pyarrow_it_names_the_extra_and_starts_nothing(tmp_path):
@@ -78,7 +85,7 @@ def test_without_pyarrow_it_names_the_extra_and_starts_nothing(tmp_path):
     done = subprocess.run([sys.executable, "-m", "tensorquill", "serve", "--store", str(tmp_path / "store")],
                           capture_output=True, text=True, timeout=60, env=env, cwd=SDK)
     assert done.returncode == 2 and done.stdout == ""
-    assert done.stderr.strip().splitlines() == [
+    assert _own(done.stderr) == [
         "python -m tensorquill serve: the judge reads the server's Parquet parts with pyarrow, which is not installed:"
         " pip install 'tensorquill[flight]'"]
 
@@ -100,7 +107,7 @@ def test_the_servers_lines_pass_through_and_a_stop_signal_stops_it_with_its_stat
     assert served.out[0] == f"tensorquill-server http on {served.address}"
     assert served.out[1] == f"http://{served.address}"
     assert len(served.out) == 2, served.said()
-    assert served.err[0] == f"tensorquill-server: records {tmp_path / 'records'}, store {tmp_path / 'store'}"
+    assert f"tensorquill-server: records {tmp_path / 'records'}, store {tmp_path / 'store'}" in served.err
     assert "tensorquill-server: the judge's intake is on (PUT /v1/judge/...; TENSORQUILL_JUDGE_TOKEN given)" in served.err
     assert not any(line.startswith(("python -m tensorquill serve:", "tensorquill judge:")) for line in served.err), \
         served.said()
@@ -148,7 +155,7 @@ def test_a_server_that_refuses_its_flags_ends_the_command_with_its_status_and_it
     done = _serve(tmp_path, "--records", str(_records(tmp_path / "records")), "--no-such-flag")
     assert done.returncode == 2, done.stdout + done.stderr
     assert "unexpected argument '--no-such-flag'" in done.stderr
-    assert done.stderr.strip().splitlines()[-1] == "python -m tensorquill serve: tensorquill-server stopped at its start (exit status 2)"
+    assert _own(done.stderr) == ["python -m tensorquill serve: tensorquill-server stopped at its start (exit status 2)"]
 
 
 def test_help_says_what_serve_adds_then_the_servers_own_flags(tmp_path):

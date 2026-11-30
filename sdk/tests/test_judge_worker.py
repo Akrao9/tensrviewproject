@@ -119,8 +119,8 @@ def _rank_differences(served: Served, run: str, rank: int, file: Path) -> list[s
     got = ev._report_evidence(folder, look, status)
     want = tensorquill.build_evidence(file, watchdog=status)
     # A difference of the two readers that is not the report's: `build_evidence` gives the status's
-    # `duplicate_batches` incident the rank's scalar context, the store reader (`_report_evidence`) does not, with
-    # the Rust report as with the judge's.
+    # `duplicate_batches` incident the rank's scalar context, and the store reader (`_report_evidence`) adds none to
+    # an incident it takes from the status, whatever made the report.
     for incident in want["incidents"]:
         if incident["kind"] in ev._STATUS_INCIDENT_KINDS:
             incident.pop("scalars", None)

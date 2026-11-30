@@ -210,7 +210,14 @@ class RankCross:
     in step order), and each record holding a replica observation or a gathered spread, as written, with only
     the keys the comparison reads (one entry an observed step, as `RankJudge` keeps them). It is fed the same
     records as the rank's `RankJudge`, in the same feeds: a feed the judge took forward never replaces a step,
-    so the window is appended to; a rank judged again from its first part gets a new one."""
+    so the window is appended to; a rank judged again from its first part gets a new one.
+
+    A limit: the observations are compared by the Python reader's `compare_replicas`, which has no bound, where
+    the Rust server's live comparison (`Bounds` in server/src/detect/replica.rs) lists at most 256 steps, holds at
+    most 32 MiB of observations and says what it dropped under `omitted`. So every observed step is kept and
+    compared again after each look at which a rank got rows. Measured on an M1 Pro, Nov 30, 2026 (load 8 to 10):
+    two ranks observing 20 parameters at every step took 0.98 s for a 0.9 MB object at 6,500 steps, and 27 s for
+    9.2 MB at 65,000, with 1.36 GB at the most."""
 
     def __init__(self, rank: int) -> None:
         self.rank = rank
@@ -403,10 +410,13 @@ class Judge:
         names = [part.relative_to(folder).as_posix() for part in parts]
         if state is None:
             state = self.ranks[(run, rank)] = _Rank()
-            # Current with every threshold this judge applies, `top_k` aside (`read_server_report` cannot be asked
-            # for "what the run recorded"): a report judged by other thresholds is judged again.
-            asked = {name: value for name, value in self.options.items() if value is not None}
-            if self.looks == 0 and parts and _ev.read_server_report(folder, **asked)["state"] == "current":
+            # Current with every threshold this judge applies: a report judged by other thresholds is judged again.
+            # `read_server_report` compares the five; `top_k` is compared here, since None asks it nothing.
+            asked = {name: value for name, value in self.options.items() if value is not None and name != "top_k"}
+            look = _ev.read_server_report(folder, **asked) if self.looks == 0 and parts else None
+            applied = ((look or {}).get("report") or {}).get("thresholds") or {}
+            if (look is not None and look["state"] == "current" and "top_k" in applied
+                    and applied["top_k"] == _ev._top_k_option(self.options["top_k"])):
                 state.skipped = set(names)
                 return False
         if not parts and state.judge is None:
