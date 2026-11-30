@@ -651,3 +651,27 @@ def test_bug11_a_group_or_launch_the_comparison_cannot_read_establishes_no_cover
     step = {"launch": None, "group": [0, 1]} if why == "launch" else {"launch": LAUNCH, "group": None}
     assert found["steps"] == [{**step, "step": 49, "coverage": "not_established", "why": why}]
     assert found["replica_drift"] == [] and found.get("attribution") is None
+
+
+def _two_ranks(second: float) -> list[dict]:
+    """Two ranks' observations of one parameter at three steps; rank 1's norm fingerprint is `second`."""
+    def row(rank, step, fp):
+        return {"schema_version": 1, "run_id": "r", "rank": rank, "attempt": 1, "step": step,
+                "replica": {"v": 1, "launch": "l", "group": [0, 1], "params": {"w": {"fp": [fp, 2.0, 0.5]}}}}
+
+    return [row(rank, step, 1.0 if rank == 0 else second) for step in range(3) for rank in (0, 1)]
+
+
+@pytest.mark.parametrize("second, tolerance, verdict", [
+    (1.0, 0.0, "agree"),   # equal fingerprints at a tolerance of 0: a spread of 0 is not above it
+    (1.5, 0.4, "agree"),   # a spread of exactly 0.4 (0.5 over the mean norm 1.25) at 0.4: not above it
+    (1.5, 0.39, "drift"),  # the same spread above a smaller tolerance
+])
+def test_a_fingerprint_spread_equal_to_the_tolerance_is_not_drift(second, tolerance, verdict):
+    """The observations' comparison calls a parameter drifted only when a spread is above the tolerance, as the
+    gathered spreads' rule does: a spread equal to it agrees. Comparing with >= would call equal fingerprints at a
+    tolerance of 0, and a spread exactly at the tolerance, drift."""
+    assert 0.5 / 1.25 == 0.4
+    found = ev.compare_replicas(_two_ranks(second), tolerance=tolerance)
+    assert [step["fingerprints"] for step in found["steps"]] == [verdict] * 3
+    assert bool(found["replica_drift"]) is (verdict == "drift")
