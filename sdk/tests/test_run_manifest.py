@@ -385,7 +385,20 @@ def real_server(store: Path):
 
     if e2e.BINARY is None:
         pytest.skip("tensorquill-server is not built")
-    return e2e.Server(store, 0, "--flush-seconds", "0.2", "--watchdog-seconds", "0.2")
+    from _judge_harness import start_server
+
+    # With the judge beside it (`python -m tensorquill serve`): a rank's report is the judge's.
+    return start_server(store, "--flush-seconds", "0.2", "--watchdog-seconds", "0.2")
+
+
+def reports_current(store: Path, run_ids, timeout: float = 60.0) -> None:
+    """Wait until rank 0 of each run has a current report (the judge's), the store's parts all judged."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not all(ev.read_server_report(store / "runs" / run_id / "rank=0")["state"] == "current" for run_id in run_ids):
+        assert time.monotonic() < deadline, "the judge did not report on every run"
+        time.sleep(0.1)
 
 
 def streamed(model, tmp_path: Path, monkeypatch, endpoint: str, run_id: str, **labels) -> None:
@@ -407,6 +420,7 @@ def test_two_runs_of_one_project_are_told_apart_in_a_servers_store_by_every_read
         streamed(toy_moe, tmp_path, monkeypatch, server.endpoint, "run-1", project="granite", name="baseline",
                  config={"lr": 0.01})
         streamed(toy_moe, tmp_path, monkeypatch, server.endpoint, "run-2", project="granite", name="after-the-fix")
+        reports_current(store, ("run-1", "run-2"))
     finally:
         assert server.terminate() == 0
     for run_id, name in (("run-1", "baseline"), ("run-2", "after-the-fix")):

@@ -40,7 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import replica_proof as proof  # noqa: E402
 from tensorquill.evidence import compare_replicas  # noqa: E402
 from test_replica_driver import (  # noqa: E402
-    LAUNCH, OTHER_LAUNCH, SDK, _free_port, _passing, _plan, _records, _server_binary,
+    LAUNCH, OTHER_LAUNCH, SDK, _free_port, _passing, _plan, _records, _serve, _server_binary,
     _stand_in_compare_replicas,
 )
 from test_replica_attribution_contract import DOCUMENT as ATTRIBUTION_CASES  # noqa: E402
@@ -597,11 +597,9 @@ def test_the_learning_arm_needs_no_numpy(tmp_path):
 
 
 def _server(store: Path) -> tuple[subprocess.Popen, int]:
-    server = subprocess.Popen(
-        [str(_server_binary()), "--listen", "127.0.0.1:0", "--store", str(store), "--watchdog-seconds", "0.5",
-         "--flush-seconds", "0.3"], stdout=subprocess.PIPE, text=True,
-        env={k: v for k, v in os.environ.items() if k != "TENSORQUILL_TOKEN"},
-    )
+    """The server with its judge (`python -m tensorquill serve`, as `test_replica_driver._serve` starts it): the run's
+    `replica` object in `watchdog.json` is the judge's, since the server compares nothing itself."""
+    server = _serve(store)
     return server, int(server.stdout.readline().rsplit(":", 1)[1])
 
 
