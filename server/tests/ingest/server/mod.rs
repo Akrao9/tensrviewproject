@@ -417,11 +417,6 @@ mod store {
         pub range_gets: AtomicUsize,
         pub in_flight: AtomicUsize,
         pub max_in_flight: AtomicUsize,
-        /// While set, a write of an `incidents.json` waits (a report is held back; the server's own detectors' until
-        /// Nov 30, 2026, a judge's since).
-        pub hold_incidents: AtomicBool,
-        /// How many writes of an `incidents.json` have waited on `hold_incidents`.
-        pub held_incidents: AtomicUsize,
         /// While set, every read of an object fails.
         pub fail_gets: AtomicBool,
         /// Whole-object reads in progress, and the most at once.
@@ -437,9 +432,6 @@ mod store {
         pub status_gets: AtomicUsize,
         /// The next this-many writes of an `attempts.json` fail (and are not stored).
         pub fail_order_puts: AtomicUsize,
-        /// The next this-many writes of an `incidents.json` fail (and are not stored); other writes
-        /// are not touched (L17).
-        pub fail_incident_puts: AtomicUsize,
         /// Reads and writes of the store's `store.json` (L3, lane AA3, Nov 20, 2026), kept apart from
         /// the counts and knobs above as the attempt order is: a server reads it once, and writes it
         /// once when the store has none.
@@ -515,28 +507,10 @@ mod store {
                         self.inner.put_opts(location, payload, opts).await
                     };
                 }
-                if location.as_ref().ends_with("incidents.json")
-                    && self
-                        .knobs
-                        .fail_incident_puts
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
-                        .is_ok()
-                {
-                    return Err(object_store::Error::Generic {
-                        store: "TestStore",
-                        source: "injected failure of a report".into(),
-                    });
-                }
                 self.knobs.puts.fetch_add(1, Ordering::SeqCst);
                 let now = self.knobs.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 self.knobs.max_in_flight.fetch_max(now, Ordering::SeqCst);
                 self.wait().await;
-                if location.as_ref().ends_with("incidents.json") && self.knobs.hold_incidents.load(Ordering::SeqCst) {
-                    self.knobs.held_incidents.fetch_add(1, Ordering::SeqCst);
-                    while self.knobs.hold_incidents.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                }
                 let fail = self
                     .knobs
                     .fail_puts

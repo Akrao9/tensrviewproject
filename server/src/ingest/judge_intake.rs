@@ -384,7 +384,7 @@ impl Ingest {
 
     /// The run's cross-rank object from the judge, written into `status` in the shapes a status carries them:
     /// `ranks_compared` always, `replica` and `duplicate_batches` when they are objects (omitted when null, as
-    /// a status of a server with `--no-detect` omits them), and the status's `incidents` again when
+    /// a status with no cross-rank object omits them), and the status's `incidents` again when
     /// `duplicate_batches` is one; `replica_version` is the object's version, for the status's signature. False
     /// when the intake holds none for the run.
     pub(super) fn cross_rank_into(&self, run_id: &str, status: &mut Value) -> bool {

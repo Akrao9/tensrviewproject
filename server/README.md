@@ -431,7 +431,7 @@ rank's newest part.
 Pro, Nov 30, 2026): the intake reads it as a stream and keeps the body and each incident's kind,
 182 MiB of RSS at the most; with the status file on, each status pass copies every held report's
 kinds (474 MiB at the most); and the catalog parses the stored report whole, as it does the
-server's own, so with the defaults the process peaked at 994 to 1,097 MiB during the PUT and 1,486
+server's own until Nov 30, 2026, so with the defaults the process peaked at 994 to 1,097 MiB during the PUT and 1,486
 to 2,451 MiB while the report was read back through `GET .../report` (five runs), and stayed at 1.0
 to 1.8 GB after (macOS keeps freed blocks).
 

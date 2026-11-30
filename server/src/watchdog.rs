@@ -2554,27 +2554,11 @@ pub struct RankReport {
 }
 
 impl RankReport {
-    /// What the run state keeps of a report document (`incidents.json`, the judge's or one stored before):
-    /// its incidents' kinds and its `not_checked` checks, `flight_recorder` and `traincheck` left out (sources
-    /// the server never has), at `attempt` and `last_step`. Not behind; the caller says when it is.
-    pub fn of_document(document: &Value, attempt: i64, last_step: Option<i64>) -> Self {
-        let names = |list: &Value, key: &str| -> Vec<String> {
-            list.as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item[key].as_str())
-                .map(str::to_string)
-                .collect()
-        };
-        Self::of_names(
-            attempt,
-            last_step,
-            names(&document["incidents"], "kind"),
-            names(&document["not_checked"], "check"),
-        )
-    }
-
-    /// [`RankReport::of_document`] from the names already read: the incidents' kinds and the `not_checked` checks.
+    /// What the run state keeps of a report (`incidents.json`, the judge's or one stored before), from the names
+    /// `judge::read_report` read: the incidents' kinds and the `not_checked` checks, `flight_recorder` and
+    /// `traincheck` left out (sources the server never has), at `attempt` and `last_step`. Not behind; the caller
+    /// says when it is. (Until Nov 30, 2026 `of_document` read them from a parsed report, for the server's own
+    /// detectors' reports.)
     pub fn of_names(attempt: i64, last_step: Option<i64>, kinds: Vec<String>, checks: Vec<String>) -> Self {
         RankReport {
             attempt,

@@ -129,8 +129,8 @@
 //! ([`crate::judge::read_report`]; until lane 2S's second round a tree of it was built, many times the text): the
 //! body, and each incident's kind as a string for the run state, 181 to 183 MiB at the most with the catalog and the
 //! status file off (four runs, two of them after the third round made the reader strict). Each status pass then copies the kinds of every report held (`Ingest::write_statuses`, the run state),
-//! 474 MiB at the most with the catalog off (one run); and the catalog parses the stored report whole, as it does the
-//! server's own: with both on, the default, 994 to 1,097 MiB at the most during the PUT and 1,486 to 2,451 MiB while
+//! 474 MiB at the most with the catalog off (one run); and the catalog parses the stored report whole, as it did the
+//! server's own detectors' report: with both on, the default, 994 to 1,097 MiB at the most during the PUT and 1,486 to 2,451 MiB while
 //! the report was then read back whole (`GET .../report`, five runs). This Mac's allocator keeps freed blocks: the
 //! process stayed at 1.0 to 1.8 GB after. The text alone (64 MiB) and the kinds are what the intake adds; the rest is
 //! what the status passes and the catalog spend on any report with that many incidents.

@@ -17,7 +17,7 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,17 +89,13 @@ fn batch(rows: &[Value]) -> RecordBatch {
 
 // --- a local store that can be told to fail --------------------------------------------------------
 
-/// A local store that can be told to fail the reads of parts (a rebuild of the detectors reads them;
-/// the step watermark reads only their names), the writes of `scalars-*` objects and the writes of
-/// `incidents.json`.
+/// A local store that can be told to fail the writes of `scalars-*` objects. (Until Nov 30, 2026 it could fail
+/// the reads of parts and the writes of `incidents.json` too, for the server's own detectors' rebuilds and
+/// reports.)
 #[derive(Debug)]
 struct FaultStore {
     inner: Arc<dyn ObjectStore>,
-    fail_part_gets: AtomicBool,
     fail_scalar_puts: AtomicBool,
-    fail_incident_puts: AtomicBool,
-    /// Writes of an `incidents.json` failed so far.
-    incident_puts_failed: AtomicUsize,
 }
 
 impl std::fmt::Display for FaultStore {
@@ -112,10 +108,7 @@ impl FaultStore {
     fn new(root: &Path) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(LocalFileSystem::new_with_prefix(root).unwrap()),
-            fail_part_gets: AtomicBool::new(false),
             fail_scalar_puts: AtomicBool::new(false),
-            fail_incident_puts: AtomicBool::new(false),
-            incident_puts_failed: AtomicUsize::new(0),
         })
     }
 }
@@ -140,12 +133,7 @@ impl ObjectStore for FaultStore {
         Self: 'async_trait,
     {
         let name = location.filename().unwrap_or_default();
-        if (name.starts_with("scalars-") && self.fail_scalar_puts.load(Ordering::SeqCst))
-            || (name == "incidents.json" && self.fail_incident_puts.load(Ordering::SeqCst))
-        {
-            if name == "incidents.json" {
-                self.incident_puts_failed.fetch_add(1, Ordering::SeqCst);
-            }
+        if name.starts_with("scalars-") && self.fail_scalar_puts.load(Ordering::SeqCst) {
             return futures::future::err(failure()).boxed();
         }
         self.inner.put_opts(location, payload, opts)
@@ -174,10 +162,6 @@ impl ObjectStore for FaultStore {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        let name = location.filename().unwrap_or_default();
-        if name.starts_with("part-") && self.fail_part_gets.load(Ordering::SeqCst) {
-            return futures::future::err(failure()).boxed();
-        }
         self.inner.get_opts(location, options)
     }
 
