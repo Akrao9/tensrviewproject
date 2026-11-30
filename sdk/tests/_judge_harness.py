@@ -41,11 +41,48 @@ def serve_env(base: Path, **extra: str) -> dict[str, str]:
     return env
 
 
+PROC = Path("/proc")
+HAS_PROC = (PROC / "self" / "stat").is_file()
+
+
+def processes() -> list[tuple[int, int, str, str]]:
+    """Every process as (pid, parent pid, state, command line). Read from /proc where there is one (Linux), and
+    from `ps` elsewhere (macOS), with one `-o` for each column and an unlimited width: procps reads `-o a=,b=` as
+    one column named "a,b=" or as two, by its personality, and cuts a command line to the terminal's width, or to
+    `COLUMNS`, when it chooses to."""
+    if HAS_PROC:
+        return read_proc(PROC)
+    listed = subprocess.run(["ps", "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "command="],
+                            capture_output=True, text=True, check=True,
+                            env={key: value for key, value in os.environ.items() if key != "COLUMNS"}).stdout
+    found = []
+    for line in listed.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3:
+            found.append((int(parts[0]), int(parts[1]), parts[2], parts[3] if len(parts) == 4 else ""))
+    return found
+
+
+def read_proc(root: Path) -> list[tuple[int, int, str, str]]:
+    """`processes` from a /proc folder: each numbered folder's `stat` and `cmdline`."""
+    found = []
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:  # ended while listed
+            continue
+        # pid (comm) state ppid ...: comm may hold spaces and parentheses, so split after the last ")".
+        fields = stat[stat.rindex(")") + 2:].split()
+        found.append((int(entry.name), int(fields[1]), fields[0], command))
+    return found
+
+
 def children(pid: int) -> list[int]:
     """The processes whose parent is `pid`."""
-    listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
-    return [int(child) for child, parent in (line.split() for line in listed.splitlines() if line.strip())
-            if int(parent) == pid]
+    return [child for child, parent, _, _ in processes() if parent == pid]
 
 
 def alive(pid: int) -> bool:
@@ -55,9 +92,22 @@ def alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    # A zombie is not running: ask ps for its state.
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(state) and not state.startswith("Z")
+    # A zombie is not running.
+    return any(found == pid and not state.startswith("Z") for found, _, state, _ in processes())
+
+
+def servers_under(pid: int) -> list[int]:
+    """The tensorquill-server processes whose parent is `pid` (a serve command's server)."""
+    return [child for child, parent, _, command in processes() if parent == pid and "tensorquill-server" in command]
+
+
+def process_table(pid: int) -> str:
+    """For an assertion's message: how the processes were read, `pid`'s children and every process whose command
+    line holds tensorquill-server, each as pid, parent, state and command."""
+    table = processes()
+    shown = [row for row in table if row[1] == pid or "tensorquill-server" in row[3]]
+    return "\n".join([f"processes read from {'/proc' if HAS_PROC else 'ps'} ({len(table)} listed); serve is {pid}:",
+                      *(f"  {child} {parent} {state} {command}" for child, parent, state, command in shown)])
 
 
 class Served:
@@ -98,8 +148,8 @@ class Served:
 
     @property
     def server_pid(self) -> int:
-        found = [pid for pid in children(self.process.pid) if "tensorquill-server" in _command(pid)]
-        assert len(found) == 1, (found, self.said())
+        found = servers_under(self.process.pid)
+        assert len(found) == 1, f"{found}\n{process_table(self.process.pid)}\n{self.said()}"
         return found[0]
 
     def get(self, path: str) -> tuple[int, Any]:
@@ -138,23 +188,26 @@ class Served:
     def stop(self, sig: int = signal.SIGTERM, timeout: float = 60.0) -> int:
         if self.process.poll() is None:
             self.process.send_signal(sig)
-        code = self.process.wait(timeout)
+        try:
+            code = self.process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            table = process_table(self.process.pid)
+            self.process.kill()  # its server, started with --exit-with-parent, follows
+            raise AssertionError(f"serve did not end within {timeout:g} s of signal {sig}\n{table}\n{self.said()}") \
+                from None
         time.sleep(0.1)
         return code
 
     def kill(self) -> None:
-        """Every process of it, at once: the command and its server."""
-        pids = [self.process.pid, *children(self.process.pid)]
-        for pid in pids:
+        """Every process of it, at once: the command and its server (found first, so that a lookup that finds no
+        server fails here instead of leaving the server to stop by --exit-with-parent)."""
+        pids = [self.process.pid, self.server_pid, *children(self.process.pid)]
+        for pid in dict.fromkeys(pids):
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         self.process.wait(30)
-
-
-def _command(pid: int) -> str:
-    return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
 
 
 def judged(store: Path, run: str, ranks: dict[int, int]) -> bool:
@@ -218,19 +271,29 @@ class JudgedServer:
 
     @property
     def server_pid(self) -> int | None:
-        found = [pid for pid in children(self.process.pid) if "tensorquill-server" in _command(pid)]
+        found = servers_under(self.process.pid)
         return found[0] if found else None
 
     def terminate(self) -> int:
         """SIGTERM to the command, which stops its server with SIGTERM (the server writes what it has buffered) and
         exits with the server's status."""
         self.process.send_signal(signal.SIGTERM)
-        code = self.process.wait(60)
-        return code
+        try:
+            return self.process.wait(60)
+        except subprocess.TimeoutExpired:
+            table = process_table(self.process.pid)
+            self.process.kill()  # its server, started with --exit-with-parent, follows
+            raise AssertionError("serve did not end within 60 s of a SIGTERM\n" + table + "\n" +
+                                 "\n".join(["stdout:", *self.out, "stderr:", *self.err])) from None
 
     def kill(self) -> None:
-        """SIGKILL of the server, then of the command: whatever was only in the server's memory is gone."""
+        """SIGKILL of the server, then of the command: whatever was only in the server's memory is gone, and the
+        server writes no stop mark (its last status still says it runs). While the command runs its server must be
+        found: a SIGKILL of the command alone would let the server stop cleanly (--exit-with-parent) and write the
+        mark, which is another case than the one a kill stands for."""
         server = self.server_pid
+        assert server is not None or self.process.poll() is not None, \
+            f"no server found under serve to kill\n{process_table(self.process.pid)}"
         if server is not None:
             try:
                 os.kill(server, signal.SIGKILL)

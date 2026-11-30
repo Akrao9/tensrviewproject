@@ -20,7 +20,7 @@ import pytest
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 
-from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, SDK, Served, judged, serve_env
+from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, SDK, Served, alive, judged, processes, process_table, serve_env
 
 
 def needs_server(test):
@@ -160,7 +160,7 @@ def test_the_servers_lines_pass_through_and_a_stop_signal_stops_it_with_its_stat
     assert "tensorquill-server: the judge's intake is on (PUT /v1/judge/...; TENSORQUILL_JUDGE_TOKEN given)" in served.err
     assert not any(line.startswith(("python -m tensorquill serve:", "tensorquill judge:")) for line in served.err), \
         served.said()
-    assert subprocess.run(["ps", "-p", str(server)], capture_output=True).returncode != 0  # the server is gone
+    assert not alive(server)  # the server is gone
 
 
 @pytest.mark.parametrize("given", ["no-detect", "token"])
@@ -208,8 +208,33 @@ def test_a_server_that_refuses_its_flags_ends_the_command_with_its_status_and_it
 
 
 def _servers_on(store: Path) -> list[str]:
-    listed = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True, check=True).stdout
-    return [line for line in listed.splitlines() if "tensorquill-server" in line and str(store) in line]
+    """Each running server on `store`, as its pid and command line."""
+    return [f"{pid} {command}" for pid, _, state, command in processes()
+            if "tensorquill-server" in command and str(store) in command and not state.startswith("Z")]
+
+
+def test_the_process_table_is_read_from_proc_as_linux_writes_it(tmp_path):
+    """The harness finds a serve command's server from /proc on Linux (`ps` elsewhere); this reads a /proc folder
+    made here, so that the Linux reading is checked on every machine: a parent's pid read after the last ")" of
+    `stat` (a process name may hold one), the command line's NUL-separated words, and a process that ended while
+    the folder was listed left out."""
+    from _judge_harness import read_proc
+
+    def made(pid: int, name: str, state: str, parent: int, words: list[str]) -> None:
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "stat").write_text(f"{pid} ({name}) {state} {parent} {pid} {pid} 0 -1 4194560 0\n")
+        (tmp_path / str(pid) / "cmdline").write_bytes(b"".join(word.encode() + b"\0" for word in words))
+
+    made(10, "python3.12", "S", 1, ["/usr/bin/python3", "-m", "tensorquill", "serve"])
+    made(11, "tensorquill-ser", "S", 10, ["/home/runner/work/a/a/server/target/debug/tensorquill-server", "--store", "s"])
+    made(12, "a) name (b", "Z", 10, [])
+    (tmp_path / "13").mkdir()  # ended while listed
+    (tmp_path / "self").mkdir()
+    assert sorted(read_proc(tmp_path)) == [
+        (10, 1, "S", "/usr/bin/python3 -m tensorquill serve"),
+        (11, 10, "S", "/home/runner/work/a/a/server/target/debug/tensorquill-server --store s"),
+        (12, 10, "Z", ""),
+    ]
 
 
 @needs_server
@@ -243,6 +268,8 @@ def test_a_sigkill_of_the_command_at_any_moment_leaves_no_server_and_a_free_stor
             threading.Thread(target=watch, daemon=True).start()
             if when == "serving":
                 assert started.wait(60), "the command did not start its server"
+                # The lookup below finds a running server: without this, a lookup that found none would pass.
+                assert len(_servers_on(store)) == 1, process_table(command.pid)
             time.sleep(delay)
             if started.is_set():
                 serving += 1
