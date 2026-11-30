@@ -49,9 +49,11 @@ from .sink import (
 from .data_checks import (
     CHANGES_LISTED,
     DATA_STALL_STEPS,
+    ResumeState,
     detect_data_stalled,
     detect_epoch_order_repeated,
     detect_resume_state,
+    resume_state_result,
 )
 from .evidence_system import (
     INPUT_WINDOW,
@@ -937,83 +939,101 @@ def _update_spikes_judged(
     """`detect_update_spikes`'s incident, and the pairs it did not compare because a split total
     met more than one clip call: `{"comparisons", "step", "compared"}`, with `compared` the pairs
     it did compare, or None when every pair was compared."""
-    key = _gradient_key(records)
-    # attempt, total, each parameter's update size, each parameter's gradient norm (or None), the
-    # learning rates the record carries (or None), its clip calls above 1 (or None)
-    before: tuple[Any, float, dict[str, float], Mapping[str, Any] | None, list[float] | None, int | None] | None = None
-    not_compared: dict[str, int] | None = None
-    compared = 0  # the pairs compared, judged or among the first `window`
-    recent: deque[float] = deque(maxlen=window)  # the last `window` changes that were not flagged
-    first: dict[str, Any] | None = None
-    spike_count, spikes = 0, []  # every flagged record counted; the first 20 kept (lane AD11)
-    for record in sorted(records, key=lambda r: r["step"]):
-        if record.get("step_skipped"):
-            continue
-        sizes = record.get("update_rms")
-        total = _finite(record.get(key))
-        if not isinstance(sizes, Mapping) or total is None:
-            continue
-        own = {str(name): size for name, size in ((n, _finite(v)) for n, v in sizes.items()) if size is not None}
-        if not own:
-            continue
-        attempt = record.get("attempt", 0)
-        grads = record.get("grad_norms") if isinstance(record.get("grad_norms"), Mapping) else None
-        # R on both sides is the largest update over the parameters both records name (L13, Nov 20,
-        # 2026): a parameter recorded from a later step on (unfrozen after `init`), or one that is
-        # left out of this record, is not a jump. Records that share no parameter are not compared,
-        # and their change joins no baseline. The gradient totals are taken over the parameters
-        # both name too (`_shared_totals`).
-        shared = [name for name in own if name in before[2]] if before is not None and before[0] == attempt else []
-        calls = _clip_calls(record)
-        split = _split_totals(total, grads, before[1], before[3]) if shared else None
-        if shared and split is not None and (calls is not None or before[5] is not None):
-            # The split assumes one clip call scaled every gradient by one factor (WAVE_AE_CONTRACT.md,
-            # section 1): with more than one the pair is not compared, and its change joins no baseline.
-            if not_compared is None:
-                not_compared = {"comparisons": 0, "step": int(record["step"])}
-            not_compared["comparisons"] += 1
-        elif shared:
-            compared += 1
-            largest, was = max(own[name] for name in shared), max(before[2][name] for name in shared)
-            now, then = split if split is not None else (total, before[1])
-            change, rise = abs(largest - was), max(0.0, now - then)
-            if len(recent) < window:
-                recent.append(change)
-            else:
-                baseline = math.fsum(recent) / window
-                threshold = baseline / (alpha * math.sqrt(rise)) if rise > 0 and baseline > 0 else None
-                if threshold is None or change <= threshold:
+    state = _UpdateSpikes(_gradient_key(records), window, alpha)
+    return state.feed(sorted(records, key=lambda r: r["step"])).result()
+
+
+class _UpdateSpikes:
+    """`_update_spikes_judged`'s state, fed records in step order with the run's gradient key (a
+    whole-run fact, `_gradient_key`). Keeps the record before (its update sizes, norms and learning
+    rates), the last `window` changes, the first incident and the first 20 flagged steps."""
+
+    def __init__(self, key: str, window: int = UPDATE_WINDOW, alpha: float = UPDATE_ALPHA) -> None:
+        self.key, self.window, self.alpha = key, window, alpha
+        # attempt, total, each parameter's update size, each parameter's gradient norm (or None), the
+        # learning rates the record carries (or None), its clip calls above 1 (or None)
+        self.before: tuple[Any, float, dict[str, float], Mapping[str, Any] | None, list[float] | None, int | None] | None = None
+        self.not_compared: dict[str, int] | None = None
+        self.compared = 0  # the pairs compared, judged or among the first `window`
+        self.recent: deque[float] = deque(maxlen=window)  # the last `window` changes that were not flagged
+        self.first: dict[str, Any] | None = None
+        self.spike_count, self.spikes = 0, []  # every flagged record counted; the first 20 kept (lane AD11)
+
+    def result(self) -> tuple[dict[str, Any] | None, dict[str, int] | None]:
+        not_compared = None if self.not_compared is None else {**self.not_compared, "compared": self.compared}
+        if self.first is None:
+            return None, not_compared
+        return ({"kind": "update_spike", **copy.deepcopy(self.first), "spike_count": self.spike_count,
+                 "spike_steps": list(self.spikes)}, not_compared)
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_UpdateSpikes":
+        key, window, alpha, recent = self.key, self.window, self.alpha, self.recent
+        before = self.before
+        for record in records:
+            if record.get("step_skipped"):
+                continue
+            sizes = record.get("update_rms")
+            total = _finite(record.get(key))
+            if not isinstance(sizes, Mapping) or total is None:
+                continue
+            own = {str(name): size for name, size in ((n, _finite(v)) for n, v in sizes.items()) if size is not None}
+            if not own:
+                continue
+            attempt = record.get("attempt", 0)
+            grads = record.get("grad_norms") if isinstance(record.get("grad_norms"), Mapping) else None
+            # R on both sides is the largest update over the parameters both records name (L13, Nov 20,
+            # 2026): a parameter recorded from a later step on (unfrozen after `init`), or one that is
+            # left out of this record, is not a jump. Records that share no parameter are not compared,
+            # and their change joins no baseline. The gradient totals are taken over the parameters
+            # both name too (`_shared_totals`).
+            shared = [name for name in own if name in before[2]] if before is not None and before[0] == attempt else []
+            calls = _clip_calls(record)
+            split = _split_totals(total, grads, before[1], before[3]) if shared else None  # type: ignore[index]
+            if shared and split is not None and (calls is not None or before[5] is not None):  # type: ignore[index]
+                # The split assumes one clip call scaled every gradient by one factor (WAVE_AE_CONTRACT.md,
+                # section 1): with more than one the pair is not compared, and its change joins no baseline.
+                if self.not_compared is None:
+                    self.not_compared = {"comparisons": 0, "step": int(record["step"])}
+                self.not_compared["comparisons"] += 1
+            elif shared:
+                assert before is not None
+                self.compared += 1
+                largest, was = max(own[name] for name in shared), max(before[2][name] for name in shared)
+                now, then = split if split is not None else (total, before[1])
+                change, rise = abs(largest - was), max(0.0, now - then)
+                if len(recent) < window:
                     recent.append(change)
                 else:
-                    step = int(record["step"])
-                    spike_count += 1
-                    if len(spikes) < 20:
-                        spikes.append(step)
-                    if first is None:
-                        moved = sorted(
-                            ({"name": name, "update_rms": own[name], "previous": before[2][name],
-                              "change": abs(own[name] - before[2][name])}
-                             for name in shared),
-                            key=lambda p: (-p["change"], p["name"]),
-                        )
-                        lr, lr_before = _lr_list(record), before[4]
-                        first = {
-                            "step": step, "update_rms": largest, "previous": was, "change": change,
-                            "baseline": baseline, "threshold": threshold, "grad_norm": now,
-                            "grad_norm_before": then, "grad_rise": rise, "parameters": moved[:10],
-                            # The learning rates at the flagged record and at the one it was compared
-                            # with, each only where that record carries them (rules contract, part 4).
-                            # The rule does not read them.
-                            **({"lr": lr} if lr is not None else {}),
-                            **({"lr_before": lr_before} if lr_before is not None else {}),
-                        }
-        before = (attempt, total, own, grads, _lr_list(record), calls)
-    if not_compared is not None:
-        not_compared["compared"] = compared
-    if first is None:
-        return None, not_compared
-    return {"kind": "update_spike", **first, "spike_count": spike_count, "spike_steps": spikes}, not_compared
-
+                    baseline = math.fsum(recent) / window
+                    threshold = baseline / (alpha * math.sqrt(rise)) if rise > 0 and baseline > 0 else None
+                    if threshold is None or change <= threshold:
+                        recent.append(change)
+                    else:
+                        step = int(record["step"])
+                        self.spike_count += 1
+                        if len(self.spikes) < 20:
+                            self.spikes.append(step)
+                        if self.first is None:
+                            moved = sorted(
+                                ({"name": name, "update_rms": own[name], "previous": before[2][name],
+                                  "change": abs(own[name] - before[2][name])}
+                                 for name in shared),
+                                key=lambda p: (-p["change"], p["name"]),
+                            )
+                            lr, lr_before = _lr_list(record), before[4]
+                            self.first = {
+                                "step": step, "update_rms": largest, "previous": was, "change": change,
+                                "baseline": baseline, "threshold": threshold, "grad_norm": now,
+                                "grad_norm_before": then, "grad_rise": rise, "parameters": moved[:10],
+                                # The learning rates at the flagged record and at the one it was compared
+                                # with, each only where that record carries them (rules contract, part 4).
+                                # The rule does not read them.
+                                **({"lr": lr} if lr is not None else {}),
+                                **({"lr_before": lr_before} if lr_before is not None else {}),
+                            }
+            before = (attempt, total, own, grads, _lr_list(record), calls)
+        self.before = before
+        return self
 
 def _lr_list(record: Mapping[str, Any]) -> list[float] | None:
     """A record's `lr` list (one rate a parameter group), or None when it carries none, or one
@@ -2443,38 +2463,56 @@ def _loss_scale_judged(
     `{"recorded_steps", "skipped_steps", "streak"}`, as the behaviour cases' `counters_at_end`
     states them whether or not anything was raised, and `partial_steps` after them only when it
     is above zero (WAVE_AE_CONTRACT.md, section 4)."""
-    streak, skipped, total, partial, first = 0, 0, 0, 0, None
-    for record in sorted(records, key=lambda r: r["step"]):
-        if "step_skipped" not in record:
-            continue
-        by = skipped_by(record)
-        if by == "caller" and record.get("scaler_applied") is True:
-            total += 1  # the scaler applied this update: observed, and the streak ends
-            streak = 0
-        elif partial_step(record):
-            total += 1  # some optimizers' updates were applied: counted apart, and the streak ends
-            partial += 1
-            streak = 0
-        elif by != "caller":
-            total += 1
-            skipped += by is not None
-            streak = streak + 1 if by is not None else 0
-        scale = _finite(record.get("grad_scale"))
-        if first is None and (streak >= run or (scale is not None and scale < floor)):
-            first = {
-                "kind": "loss_scale_trouble",
-                "step": int(record["step"]),
-                "consecutive_skips": streak,
-                "grad_scale": scale,
-                "reason": "skips" if streak >= run else "scale",
-            }
-    partial_count = {"partial_steps": partial} if partial else {}
-    if first is not None:
-        first["skipped_steps"] = skipped
-        first["recorded_steps"] = total
-        first.update(partial_count)
-    return first, {"recorded_steps": total, "skipped_steps": skipped, "streak": streak, **partial_count}
+    return _LossScale(run, floor).feed(sorted(records, key=lambda r: r["step"])).result()
 
+
+class _LossScale:
+    """`_loss_scale_judged`'s state, fed records in step order: the streak and counts so far and
+    the first incident."""
+
+    __slots__ = ("run", "floor", "streak", "skipped", "total", "partial", "first")
+
+    def __init__(self, run: int = SCALE_SKIP_RUN, floor: float = SCALE_FLOOR) -> None:
+        self.run, self.floor = run, floor
+        self.streak, self.skipped, self.total, self.partial = 0, 0, 0, 0
+        self.first: dict[str, Any] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LossScale":
+        run, floor = self.run, self.floor
+        for record in records:
+            if "step_skipped" not in record:
+                continue
+            by = skipped_by(record)
+            if by == "caller" and record.get("scaler_applied") is True:
+                self.total += 1  # the scaler applied this update: observed, and the streak ends
+                self.streak = 0
+            elif partial_step(record):
+                self.total += 1  # some optimizers' updates were applied: counted apart, and the streak ends
+                self.partial += 1
+                self.streak = 0
+            elif by != "caller":
+                self.total += 1
+                self.skipped += by is not None
+                self.streak = self.streak + 1 if by is not None else 0
+            scale = _finite(record.get("grad_scale"))
+            streak = self.streak
+            if self.first is None and (streak >= run or (scale is not None and scale < floor)):
+                self.first = {
+                    "kind": "loss_scale_trouble",
+                    "step": int(record["step"]),
+                    "consecutive_skips": streak,
+                    "grad_scale": scale,
+                    "reason": "skips" if streak >= run else "scale",
+                }
+        return self
+
+    def result(self) -> tuple[dict[str, Any] | None, dict[str, int]]:
+        partial_count = {"partial_steps": self.partial} if self.partial else {}
+        first = None
+        if self.first is not None:
+            first = {**self.first, "skipped_steps": self.skipped, "recorded_steps": self.total, **partial_count}
+        return first, {"recorded_steps": self.total, "skipped_steps": self.skipped, "streak": self.streak,
+                       **partial_count}
 
 def detect_repeated_steps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Return step numbers recorded more than once, as after a resume without `start_step`.
@@ -2485,29 +2523,78 @@ def detect_repeated_steps(records: list[dict[str, Any]]) -> dict[str, Any] | Non
     numbering, and the steps it shares with earlier attempts are reported. So is a step
     written twice within one attempt.
     """
-    seen: dict[tuple[Any, int, int], int] = {}
-    for record in records:
-        key = (record.get("rank", 0), record.get("attempt", 0), int(record["step"]))
-        seen[key] = seen.get(key, 0) + 1
-    repeated_steps = {step for (_, _, step), n in seen.items() if n > 1}
-    for rank in {rank for rank, _, _ in seen}:
-        steps: dict[int, set[int]] = {}
-        for r, attempt, step in seen:
-            if r == rank:
-                steps.setdefault(attempt, set()).add(step)
-        attempts = list(steps)  # in the order they first appear (contract 1)
-        start = min(steps[attempts[0]])
-        earlier = set(steps[attempts[0]])
-        for attempt in attempts[1:]:
-            if min(steps[attempt]) <= start:
-                repeated_steps |= steps[attempt] & earlier
-            earlier |= steps[attempt]
-    repeated = sorted(repeated_steps)
-    if not repeated:
-        return None
-    return {"kind": "repeated_steps", "step": repeated[0], "repeated": len(repeated),
-            "steps": repeated[:20]}
+    return _RepeatedSteps().feed(records).result()
 
+
+class _RepeatedSteps:
+    """`detect_repeated_steps`'s state, fed every attempt's records in the order they were written.
+
+    Kept per step: how often each (rank, attempt, step) was written, and each attempt's steps. The
+    steps a restarted numbering repeats are kept up to date as rows come; when an attempt appears or
+    the first step of an attempt moves earlier (which can change which attempts restarted the
+    numbering), they are worked out again from the steps kept at the next `result`."""
+
+    __slots__ = ("seen", "twice", "attempts", "lowest", "shared", "stale")
+
+    def __init__(self) -> None:
+        self.seen: dict[tuple[Any, Any, int], int] = {}
+        self.twice: set[int] = set()  # steps written more than once by one attempt
+        self.attempts: dict[Any, dict[Any, set[int]]] = {}  # rank -> attempt -> steps, attempts as they appear
+        self.lowest: dict[tuple[Any, Any], int] = {}  # (rank, attempt) -> its first step
+        self.shared: set[int] = set()  # steps a restarted numbering wrote again
+        self.stale = False
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_RepeatedSteps":
+        seen, attempts, lowest = self.seen, self.attempts, self.lowest
+        for record in records:
+            rank, attempt, step = record.get("rank", 0), record.get("attempt", 0), int(record["step"])
+            key = (rank, attempt, step)
+            count = seen.get(key, 0) + 1
+            seen[key] = count
+            if count > 1:
+                self.twice.add(step)
+                continue
+            steps = attempts.setdefault(rank, {})
+            if attempt not in steps:
+                steps[attempt] = set()
+                self.stale = True
+            if step < lowest.get((rank, attempt), step + 1):
+                if (rank, attempt) in lowest:
+                    self.stale = True
+                lowest[(rank, attempt)] = step
+            steps[attempt].add(step)
+            if self.stale:
+                continue
+            order = list(steps)
+            start = lowest[(rank, order[0])]
+            place = order.index(attempt)
+            restarted = [a for a in order[1:] if lowest[(rank, a)] <= start]
+            if attempt in restarted and any(step in steps[a] for a in order[:place]):
+                self.shared.add(step)
+            if any(step in steps[a] for a in restarted if order.index(a) > place):
+                self.shared.add(step)
+        return self
+
+    def _work_out(self) -> None:
+        shared: set[int] = set()
+        for steps in self.attempts.values():
+            order = list(steps)  # in the order they first appear (contract 1)
+            start = min(steps[order[0]])
+            earlier = set(steps[order[0]])
+            for attempt in order[1:]:
+                if min(steps[attempt]) <= start:
+                    shared |= steps[attempt] & earlier
+                earlier |= steps[attempt]
+        self.shared, self.stale = shared, False
+
+    def result(self) -> dict[str, Any] | None:
+        if self.stale:
+            self._work_out()
+        repeated = sorted(self.twice | self.shared)
+        if not repeated:
+            return None
+        return {"kind": "repeated_steps", "step": repeated[0], "repeated": len(repeated),
+                "steps": repeated[:20]}
 
 RESUME_LR_TOLERANCE = 1e-6  # relative; the same scheduler restored gives the same value
 
@@ -2546,46 +2633,75 @@ def detect_resume_lr_changes(
         attempts = by_rank.setdefault(record.get("rank", 0), {})
         attempts.setdefault(record.get("attempt", 0), {})[int(record["step"])] = _lr_values(record)
     changes: list[dict[str, Any]] = []
-
-    def skip(rank: Any, step: int, reason: str, **numbers: Any) -> None:
-        if not_checked is not None:
-            not_checked.append({"check": "resume_lr", "step": step, "rank": rank, "reason": reason, **numbers})
-
     for rank, attempts in sorted(by_rank.items(), key=lambda kv: str(kv[0])):
-        order = list(attempts)  # in the order they first appear (contract 1)
-        run_start = min(attempts[order[0]])
-        first_lr = attempts[order[0]][run_start]
-        history: dict[int, tuple[list[float], int]] = {}  # step -> (learning rate, attempt)
-        for attempt in order:
-            steps = attempts[attempt]
-            resumed_at = min(steps)
-            if attempt != order[0] and resumed_at > run_start:
-                result = _compare_resume(history, steps[resumed_at], resumed_at, first_lr)
+        state = _ResumeLr(rank)
+        for attempt, steps in attempts.items():
+            for step in sorted(steps):
+                state.row(attempt, step, steps[step])
+        changes.extend(state.changes)
+        if not_checked is not None:
+            not_checked.extend(state.skipped)
+    return resume_lr_incident(changes)
+
+
+_NO_ATTEMPT = object()
+
+
+class _ResumeLr:
+    """`detect_resume_lr_changes`'s state for one rank, fed its rows attempt by attempt in the order
+    the attempts first appear, each attempt's steps in order and each once (`row`). Kept per step:
+    the learning rate of the run's history as it stands (every earlier attempt with each rollback
+    applied, and the attempt being read). `skipped` holds the rank's `not_checked` entries."""
+
+    def __init__(self, rank: Any) -> None:
+        self.rank = rank
+        self.attempt: Any = _NO_ATTEMPT
+        self.run_start = 0
+        self.first_lr: list[float] | None = None
+        self.history: dict[int, tuple[list[float], Any]] = {}  # step -> (learning rate, attempt)
+        self.changes: list[dict[str, Any]] = []
+        self.skipped: list[dict[str, Any]] = []
+
+    def row(self, attempt: Any, step: int, lr: list[float] | None) -> None:
+        if self.attempt is _NO_ATTEMPT:
+            self.attempt, self.run_start, self.first_lr = attempt, step, lr
+        elif attempt != self.attempt:
+            # A later attempt: this row is its first step.
+            self.attempt, resumed_at = attempt, step
+            if resumed_at > self.run_start:
+                result = _compare_resume(self.history, lr, resumed_at, self.first_lr)
                 if isinstance(result, str):
-                    skip(rank, resumed_at, result)
+                    self._skip(resumed_at, result)
                 elif result is not None and result["basis"] == "extrapolated" and not result["equals_first_lr"]:
-                    skip(
-                        rank, resumed_at,
+                    self._skip(
+                        resumed_at,
                         "the earlier attempts ended before the resume step, so the learning rate cannot be"
                         " compared at the same step; a schedule that changes there looks the same",
                         expected_lr=result["expected_lr"], resumed_lr=result["resumed_lr"],
                     )
                 elif result is not None:
-                    changes.append({"step": resumed_at, "rank": rank, "attempt": attempt, **result})
+                    self.changes.append({"step": resumed_at, "rank": self.rank, "attempt": attempt, **result})
             # This attempt rolls back whatever earlier attempts recorded from its first step on.
-            history = {k: v for k, v in history.items() if k < resumed_at}
-            history.update({k: (v, attempt) for k, v in steps.items() if v is not None})
+            self.history = {k: v for k, v in self.history.items() if k < resumed_at}
+        if lr is not None:
+            self.history[step] = (lr, attempt)
+
+    def _skip(self, step: int, reason: str, **numbers: Any) -> None:
+        self.skipped.append({"check": "resume_lr", "step": step, "rank": self.rank, "reason": reason, **numbers})
+
+
+def resume_lr_incident(changes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """`detect_resume_lr_changes`'s incident from every rank's changes."""
     if not changes:
         return None
-    changes.sort(key=lambda c: c["step"])
+    changes = sorted(changes, key=lambda c: c["step"])
     return {
         "kind": "resume_lr_change",
         "step": changes[0]["step"],
         "resumes": len(changes),
-        "changes": changes[:5],
+        "changes": copy.deepcopy(changes[:5]),
         "note": "an observation: some restarts change the schedule on purpose",
     }
-
 
 def _compare_resume(
     history: dict[int, tuple[list[float], int]],
@@ -8433,13 +8549,32 @@ class RankJudge:
         self.memory = _LatestMemory()
         self.top_k = _LastTopK()
         self.superseded = _Superseded()
+        self.update = _UpdateSpikes(self._grad_key, options["update_window"])
+        self.loss_scale = _LossScale()
+        self.repeated = _RepeatedSteps()
+        rank = every[0].get("rank", 0) if every else 0
+        self.resume_lr = _ResumeLr(rank)
+        self.resume_state = ResumeState(rank)
         self.count = 0  # the records that count
         self.run_id: Any = records[0].get("run_id") if records else None
         self.newest_ts: float | None = None
         self.has_scalars = False
         self.step_attempts: dict[Any, None] = {}  # attempts in step order (`newest_attempt`)
         self._feed_arrival(every)
+        # The resume rules read every attempt as `detect_resume_lr_changes` groups it: attempt by
+        # attempt in the order they first appear, each attempt's steps in order, each step once (the
+        # last row written for it). A later feed's rows already come in that order.
+        grouped: dict[Any, dict[int, dict[str, Any]]] = {}
+        for record in every:
+            grouped.setdefault(record.get("attempt", 0), {})[int(record["step"])] = record
+        for attempt, steps in grouped.items():
+            for step in sorted(steps):
+                self._resume_row(attempt, step, steps[step])
         self._feed_rules(records)
+
+    def _resume_row(self, attempt: Any, step: int, record: Mapping[str, Any]) -> None:
+        self.resume_lr.row(attempt, step, _lr_values(record))
+        self.resume_state.row(attempt, step, record)
 
     def _refused(self, records: list[dict[str, Any]]) -> str | None:
         """Why `records` cannot be judged forward, or None."""
@@ -8476,11 +8611,14 @@ class RankJudge:
         self._every.extend(records)
         self._records.extend(records)
         self._feed_arrival(records)
+        for record in records:
+            self._resume_row(record.get("attempt", 0), int(record["step"]), record)
         self._feed_rules(records)
 
     def _feed_arrival(self, records: list[dict[str, Any]]) -> None:
         """Feeds the states that read every attempt the records in the order they were written."""
         self.superseded.feed(records)
+        self.repeated.feed(records)
 
     def _feed_rules(self, records: list[dict[str, Any]]) -> None:
         """Feeds the rules kept in states the records that count, in step order."""
@@ -8500,6 +8638,8 @@ class RankJudge:
         self.skipped.feed(records)
         self.memory.feed(records)
         self.top_k.feed(records)
+        self.update.feed(records)
+        self.loss_scale.feed(records)
         made = self.moe.feed(records)
         self.starved.feed(made)
         self.starved_firsts.feed(made)
@@ -8549,24 +8689,19 @@ class RankJudge:
         starved_hit = self.starved_firsts.result()
         if starved_hit is not None:
             incidents.append(starved_hit)
-        grad_hit = self.grad.result()
-        update_judged = _update_spikes_judged(records, window=options["update_window"])
-        for detector in (
-            lambda found: grad_hit, lambda found: update_judged[0],
-            detect_stalled_weights, detect_repeated_steps, detect_loss_scale_trouble,
-        ):
-            # Only this detector looks at what a later attempt replaced.
-            detector_records = every_attempt if detector is detect_repeated_steps else records
-            hit = detector(detector_records)
+        update_judged = self.update.result()
+        # `repeated_steps` alone looks at what a later attempt replaced.
+        for hit in (self.grad.result(), update_judged[0], detect_stalled_weights(records), self.repeated.result(),
+                    self.loss_scale.result()[0]):
             if hit is not None:
                 incidents.append(hit)
-        not_checked: list[dict[str, Any]] = []
-        tensor_entries: list[dict[str, Any]] = []  # each judged resume's `tensors` (`checkpoint_tensors`)
-        resume_hit = detect_resume_lr_changes(every_attempt, not_checked=not_checked)
+        not_checked: list[dict[str, Any]] = copy.deepcopy(self.resume_lr.skipped)
+        resume_hit = resume_lr_incident(self.resume_lr.changes)
         if resume_hit is not None:
             incidents.append(resume_hit)
-        incidents.extend(hit for hit in detect_resume_state(
-            every_attempt, not_checked=not_checked, tensors=tensor_entries) if hit is not None)
+        incidents.extend(hit for hit in resume_state_result([self.resume_state], not_checked) if hit is not None)
+        # each judged resume's `tensors` (`checkpoint_tensors`)
+        tensor_entries = copy.deepcopy(self.resume_state.tensors)
         for data_detector in (detect_data_stalled, detect_epoch_order_repeated):
             data_hit = data_detector(records)
             if data_hit is not None:
