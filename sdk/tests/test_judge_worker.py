@@ -281,6 +281,27 @@ def test_a_run_judged_before_a_restart_is_not_judged_again_and_a_rank_that_grows
         assert again.stop() == 0, again.said()
 
 
+def test_a_report_judged_by_other_thresholds_is_judged_again_at_a_start(tmp_path):
+    """J4 asks whether a stored report is current with the thresholds this judge applies: one judged by others is
+    not, so the rank is judged again from its first part, and its report lists the thresholds now applied."""
+    records = tmp_path / "records"
+    records.mkdir()
+    _write(records, "two", 0, _two_ranks(60)[0])
+    served = Served(tmp_path, records, tmp_path / "store")
+    try:
+        served.wait_for(lambda: judged(served.store, "two", {0: 59}), "the rank judged")
+    finally:
+        assert served.stop() == 0, served.said()
+    again = Served(tmp_path, records, tmp_path / "store", "--thresholds", '{"starve_window": 7}')
+    try:
+        folder = again.store / "runs" / "two" / "rank=0"
+        again.wait_for(lambda: ev.read_server_report(folder, starve_window=7)["state"] == "current",
+                       "the rank judged again with the thresholds given")
+        assert {read["part"] for read in again.part_reads()} == {p.name for p in ev._parquet_parts(folder, 0)}
+    finally:
+        assert again.stop() == 0, again.said()
+
+
 class _Writer:
     """Two ranks' files written at about 20 steps a second each, as a training job writes them."""
 

@@ -277,6 +277,10 @@ class _Rank:
         self.judge, self.cross, self.read, self.cross_only = None, None, set(), False
 
 
+class _Stopped(Exception):
+    """A stop asked while a look reads a rank: the look ends at the next part."""
+
+
 def _checked_thresholds(given: Mapping[str, Any]) -> dict[str, Any]:
     """The detector options given, refused as the server's `--thresholds` refuses them: a key that is not one of
     the six, or a value the detectors refuse (`check_thresholds`)."""
@@ -336,11 +340,13 @@ class Judge:
         self.dirty: set[str] = set()  # runs whose cross-rank object is to be handed over
         self.looks = 0
         self._said: dict[Any, str] = {}
+        self._stop: threading.Event | None = None
 
     # --- one look ---------------------------------------------------------------------------------
 
     def look(self, stop: threading.Event | None = None) -> None:
         """One pass over the store: every rank fed its new parts and reported, then the cross-rank objects."""
+        self._stop = stop
         runs_folder = self.store / "runs"
         try:
             with os.scandir(runs_folder) as entries:
@@ -367,6 +373,11 @@ class Judge:
                 try:
                     if self._rank(run, rank, Path(entry.path)):
                         self.dirty.add(run)
+                except _Stopped:
+                    state = self.ranks.get((run, rank))
+                    if state is not None:
+                        state.drop()
+                    return
                 except Exception as error:  # one rank's error is its own (J7)
                     state = self.ranks.get((run, rank))
                     if state is not None:
@@ -378,6 +389,8 @@ class Judge:
             if run in self.dirty and not (stop is not None and stop.is_set()):
                 try:
                     self._cross_rank(run, run_folder)
+                except _Stopped:
+                    return
                 except Exception as error:
                     self._say(("cross", run), f"run {run}: its cross-rank object was not made ({type(error).__name__}:"
                               f" {error}); tried again at the next look")
@@ -390,9 +403,17 @@ class Judge:
         names = [part.relative_to(folder).as_posix() for part in parts]
         if state is None:
             state = self.ranks[(run, rank)] = _Rank()
-            if self.looks == 0 and parts and _ev.read_server_report(folder, **self.given)["state"] == "current":
+            # Current with every threshold this judge applies, `top_k` aside (`read_server_report` cannot be asked
+            # for "what the run recorded"): a report judged by other thresholds is judged again.
+            asked = {name: value for name, value in self.options.items() if value is not None}
+            if self.looks == 0 and parts and _ev.read_server_report(folder, **asked)["state"] == "current":
                 state.skipped = set(names)
                 return False
+        if not parts and state.judge is None:
+            # A rank folder with no part yet (its attempts file, or scalar-only objects): nothing to judge, and
+            # nothing it gives the run's cross-rank object, which must not wait for it.
+            state.cross = state.cross or RankCross(rank)
+            return False
         if state.skipped is not None:
             if set(names) <= state.skipped:
                 return False
@@ -448,6 +469,8 @@ class Judge:
         state.read = {part.relative_to(folder).as_posix() for part in parts}
 
     def _read(self, run: str, rank: int, part: Path) -> list[dict[str, Any]]:
+        if self._stop is not None and self._stop.is_set():
+            raise _Stopped  # a stop asked in the middle of a rank: what it read so far is dropped
         records = _ev._checked_part(part)
         said = {"run": run, "rank": rank, "part": part.name, "records": len(records)}
         if PART_READS is not None:
