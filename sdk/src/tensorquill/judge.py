@@ -1728,10 +1728,11 @@ def serve_main(argv: list[str]) -> int:
 
     def on_signal(number: int, _frame: Any) -> None:
         # Takes no lock: Python runs a handler in the main thread between two of its steps, which may be inside
-        # `stop.wait()` while it holds the Event's lock, and `stop.set()` here then waits for that lock forever (a
-        # serve stuck so for hours, its server never sent SIGTERM, was found on macOS on Nov 30, 2026; a Linux CI run
-        # the same day saw a SIGTERM'd serve not end within 60 s). The signal is noted and passed on to the server;
-        # `stop` is set by `_stop_on_signal`'s thread. Popen.poll and send_signal take their lock without waiting.
+        # `stop.wait()` while it holds the Event's lock, and `stop.set()` here then waits for that lock forever, before
+        # the server is sent SIGTERM (a serve whose main thread had been blocked for hours in a lock acquire inside
+        # this handler was found on macOS on Nov 30, 2026; a Linux CI run the same day saw a SIGTERM'd serve not end
+        # within 60 s). The signal is noted and passed on to the server; `stop` is set by `_stop_on_signal`'s
+        # thread. Popen.poll and send_signal take their lock without waiting.
         signalled.append(number)
         if child is not None and child.process.poll() is None:
             try:

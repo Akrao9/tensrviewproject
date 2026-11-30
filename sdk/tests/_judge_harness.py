@@ -37,6 +37,7 @@ def serve_env(base: Path, **extra: str) -> dict[str, str]:
         env["TENSORQUILL_SERVER_BIN"] = str(BINARY)
     env["XDG_STATE_HOME"] = str(base / "state")
     env["XDG_CACHE_HOME"] = str(base / "cache")
+    env["PYTHONFAULTHANDLER"] = "1"  # a serve stopped by SIGABRT (a test's timeout) writes every thread's stack
     env.update(extra)
     return env
 
@@ -72,11 +73,11 @@ def read_proc(root: Path) -> list[tuple[int, int, str, str]]:
         try:
             stat = (entry / "stat").read_text()
             command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
-        except OSError:  # ended while listed
+            # pid (comm) state ppid ...: comm may hold spaces and parentheses, so split after the last ")".
+            fields = stat[stat.rindex(")") + 2:].split()
+            found.append((int(entry.name), int(fields[1]), fields[0], command))
+        except (OSError, ValueError, IndexError):  # ended while listed, or a stat this does not read
             continue
-        # pid (comm) state ppid ...: comm may hold spaces and parentheses, so split after the last ")".
-        fields = stat[stat.rindex(")") + 2:].split()
-        found.append((int(entry.name), int(fields[1]), fields[0], command))
     return found
 
 
@@ -99,6 +100,19 @@ def alive(pid: int) -> bool:
 def servers_under(pid: int) -> list[int]:
     """The tensorquill-server processes whose parent is `pid` (a serve command's server)."""
     return [child for child, parent, _, command in processes() if parent == pid and "tensorquill-server" in command]
+
+
+def stack_dump(process: subprocess.Popen) -> None:
+    """Ends `process` (a serve that did not stop) with SIGABRT, so that it writes each thread's stack to its stderr
+    (serve_env sets PYTHONFAULTHANDLER), and then with SIGKILL if it is still there 10 s later; its server, started
+    with --exit-with-parent, follows. The stderr reader is given a moment to take the dump."""
+    try:
+        process.send_signal(signal.SIGABRT)
+        process.wait(10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(10)
+    time.sleep(0.5)
 
 
 def process_table(pid: int) -> str:
@@ -192,7 +206,7 @@ class Served:
             code = self.process.wait(timeout)
         except subprocess.TimeoutExpired:
             table = process_table(self.process.pid)
-            self.process.kill()  # its server, started with --exit-with-parent, follows
+            stack_dump(self.process)
             raise AssertionError(f"serve did not end within {timeout:g} s of signal {sig}\n{table}\n{self.said()}") \
                 from None
         time.sleep(0.1)
@@ -282,7 +296,7 @@ class JudgedServer:
             return self.process.wait(60)
         except subprocess.TimeoutExpired:
             table = process_table(self.process.pid)
-            self.process.kill()  # its server, started with --exit-with-parent, follows
+            stack_dump(self.process)
             raise AssertionError("serve did not end within 60 s of a SIGTERM\n" + table + "\n" +
                                  "\n".join(["stdout:", *self.out, "stderr:", *self.err])) from None
 

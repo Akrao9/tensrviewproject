@@ -209,7 +209,7 @@ def test_a_stop_signal_that_lands_while_the_command_waits_on_its_stop_event_stop
         out, err = done.communicate(timeout=60)
     except subprocess.TimeoutExpired:
         server = [pid for pid, parent, _, command in processes() if parent == done.pid and "tensorquill-server" in command]
-        done.kill()  # its server, started with --exit-with-parent, follows
+        done.send_signal(signal.SIGABRT)  # each thread's stack to stderr (PYTHONFAULTHANDLER); its server follows
         out, err = done.communicate()
         raise AssertionError(f"the command did not end within 60 s of a SIGTERM (its server {server})\n{err}")
     assert "SIGTERM sent with the lock held" in err, err
