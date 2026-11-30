@@ -1651,6 +1651,14 @@ def server_command(binary: str, args: list[str], parent: int) -> list[str]:
     return command
 
 
+def _stop_on_signal(signalled: list[int], stop: threading.Event, every: float = 0.05) -> None:
+    """Sets `stop` within `every` seconds of a signal noted in `signalled`, from a thread of its own: the signal
+    handler cannot set it (`serve_main`'s `on_signal`). Ends when `stop` is set, by this or by the server's end."""
+    while not stop.wait(every):
+        if signalled:
+            stop.set()
+
+
 def serve_main(argv: list[str]) -> int:
     """`python -m tensorquill serve [--judge-interval S] <server flags>` (one-engine contract J1): the server as a
     child and the judge in this process. Returns the exit status.
@@ -1719,8 +1727,12 @@ def serve_main(argv: list[str]) -> int:
     child: _Child | None = None
 
     def on_signal(number: int, _frame: Any) -> None:
+        # Takes no lock: Python runs a handler in the main thread between two of its steps, which may be inside
+        # `stop.wait()` while it holds the Event's lock, and `stop.set()` here then waits for that lock forever (a
+        # serve stuck so for hours, its server never sent SIGTERM, was found on macOS on Nov 30, 2026; a Linux CI run
+        # the same day saw a SIGTERM'd serve not end within 60 s). The signal is noted and passed on to the server;
+        # `stop` is set by `_stop_on_signal`'s thread. Popen.poll and send_signal take their lock without waiting.
         signalled.append(number)
-        stop.set()
         if child is not None and child.process.poll() is None:
             try:
                 child.process.send_signal(signal.SIGTERM)
@@ -1728,11 +1740,12 @@ def serve_main(argv: list[str]) -> int:
                 pass
 
     previous = {number: signal.signal(number, on_signal) for number in (signal.SIGINT, signal.SIGTERM)}
+    threading.Thread(target=_stop_on_signal, args=(signalled, stop), daemon=True).start()
     try:
         child = _Child(command, env)
         # The read API's start line, or the server's end (a refusal at its start, --version, a port in use).
         while not child.started.wait(0.2):
-            if stop.is_set():
+            if signalled or stop.is_set():
                 break
         if child.ended.is_set() or child.address is None:
             code = child.stop()
@@ -1794,5 +1807,6 @@ def serve_main(argv: list[str]) -> int:
     finally:
         if child is not None and child.process.poll() is None:
             child.stop()
+        stop.set()  # ends _stop_on_signal's thread
         for number, handler in previous.items():
             signal.signal(number, handler)

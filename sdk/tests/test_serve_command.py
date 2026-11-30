@@ -163,6 +163,61 @@ def test_the_servers_lines_pass_through_and_a_stop_signal_stops_it_with_its_stat
     assert not alive(server)  # the server is gone
 
 
+_HELD = '''
+import os, signal, sys, threading, types
+from tensorquill import judge as jd
+
+armed, fired = [], []
+real_status = jd._status
+
+
+def status(address):
+    armed.append(True)
+    return real_status(address)
+
+
+class Held(threading.Event):
+    def wait(self, timeout=None):
+        if armed and not fired and threading.current_thread() is threading.main_thread():
+            fired.append(True)
+            with self._cond:
+                os.write(2, b"SIGTERM sent with the lock held\\n")
+                os.kill(os.getpid(), signal.SIGTERM)
+                for _ in range(100000):  # Python steps with the lock held: the handler runs among them
+                    pass
+        return super().wait(timeout)
+
+
+jd._status = status
+jd.threading = types.SimpleNamespace(**{**vars(threading), "Event": Held})
+sys.exit(jd.serve_main(sys.argv[1:]))
+'''
+
+
+@needs_server
+def test_a_stop_signal_that_lands_while_the_command_waits_on_its_stop_event_stops_it(tmp_path):
+    """A SIGTERM handled while the main thread holds the lock inside `stop.wait()` (Python runs a handler between
+    two steps of the main thread, wherever they are). The handler took that Event's lock and waited for it forever,
+    so the command never passed the signal on and never ended; it now takes no lock. Made certain here by an Event
+    whose `wait` sends the signal itself with its lock held, once the server has started."""
+    script = tmp_path / "held.py"
+    script.write_text(_HELD)
+    done = subprocess.Popen([sys.executable, str(script), "--records", str(_records(tmp_path / "records")), "--store",
+                             str(tmp_path / "store"), "--http-listen", "127.0.0.1:0", "--flush-seconds", "0.2"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=serve_env(tmp_path), cwd=SDK)
+    try:
+        out, err = done.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        server = [pid for pid, parent, _, command in processes() if parent == done.pid and "tensorquill-server" in command]
+        done.kill()  # its server, started with --exit-with-parent, follows
+        out, err = done.communicate()
+        raise AssertionError(f"the command did not end within 60 s of a SIGTERM (its server {server})\n{err}")
+    assert "SIGTERM sent with the lock held" in err, err
+    assert done.returncode == 0, out + err
+    assert out.splitlines()[0].startswith("tensorquill-server http on "), out
+    assert _servers_on(tmp_path / "store") == []
+
+
 @pytest.mark.parametrize("given", ["no-detect", "token"])
 @needs_server
 def test_a_no_detect_or_a_token_given_by_the_user_is_taken_or_replaced(tmp_path, given):
