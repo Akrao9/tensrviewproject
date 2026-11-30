@@ -209,7 +209,7 @@ fn is_status(path: &str) -> bool {
 /// fails on it. (Until Nov 18, 2026 the flusher was aborted, and the stopped status was written before the
 /// buffers. Until Nov 30, 2026 the flush also judged the part with the server's own detectors, and this test held
 /// the order through the rank's `incidents.json`; after that it read only the status's `last_step`, which the
-/// watchdog knows when the batch is accepted, so it no longer held the order: round 2 of lane 4R's review.)
+/// watchdog knows when the batch is accepted, so it no longer held the order until a later change the same day.)
 #[tokio::test]
 async fn a_stop_lets_a_flush_in_progress_finish_and_writes_the_stopped_status_last() {
     use std::sync::atomic::Ordering;
@@ -278,7 +278,7 @@ async fn a_stop_lets_a_flush_in_progress_finish_and_writes_the_stopped_status_la
 /// A stop with rows only buffered (no flush is due): `Ingest::stop` stores them as a part (`shutdown`) and only
 /// then begins the stopped status, so the last `watchdog.json` comes after the last part. A stop that wrote the
 /// stopped status before the buffers (`shutdown` after `write_watchdog_stopped`, as before Nov 18, 2026) fails
-/// here: the store's record of writes shows the part begun after the last status. Round 2 of lane 4R's review.
+/// here: the store's record of writes shows the part begun after the last status (Nov 30, 2026).
 #[tokio::test]
 async fn a_stop_stores_the_buffered_rows_before_it_begins_the_stopped_status() {
     let store = TestStore::new();

@@ -145,6 +145,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from . import manifest as _manifest
+from .jsontext import loads as _json_loads
 from .identity import is_scalar_record
 from .sink import (
     GZIP_SUFFIX,
@@ -195,7 +196,7 @@ def _first_record(path: Path) -> dict[str, Any] | None:
     if not line.endswith(b"\n"):
         return None
     try:
-        found = json.loads(line)
+        found = _json_loads(line)
     except ValueError:
         return None
     return found if isinstance(found, dict) else None
@@ -326,7 +327,7 @@ def _decode_head(groups: tuple[bytes, bytes, bytes], decoded: dict[Any, Any]) ->
     found = decoded.get(groups, decoded)
     if found is decoded:
         try:
-            run, rank, attempt = (json.loads(group) for group in groups)
+            run, rank, attempt = (_json_loads(group) for group in groups)
             found = (rank, (run if isinstance(run, str) else "", attempt))
         except ValueError:
             found = None
@@ -524,7 +525,7 @@ def _last_of(lines: list[bytes]) -> dict[str, Any] | None:
         if not line.strip():
             continue
         try:
-            found = json.loads(line)
+            found = _json_loads(line)
         except ValueError:
             return None
         if is_scalar_record(found):
@@ -589,7 +590,7 @@ def _record_of(line: bytes) -> dict[str, Any] | None:
     if not line.strip():
         return None
     try:
-        found = json.loads(line)
+        found = _json_loads(line)
     except ValueError:
         return None
     return found if isinstance(found, dict) else None
@@ -1462,7 +1463,7 @@ def _read_evidence_file(records: Path) -> tuple[dict[str, Any] | None, dict[str,
     if path is None:
         return None, {"state": "missing", "detail": f"no evidence file beside {records.name}"}
     try:
-        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence = _json_loads(path.read_text(encoding="utf-8"))
         written = path.stat().st_mtime
     except FileNotFoundError:
         return None, {"state": "missing", "detail": f"no evidence file beside {records.name}"}

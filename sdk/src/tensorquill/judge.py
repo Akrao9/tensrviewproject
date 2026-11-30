@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
 from . import evidence as _ev
+from .jsontext import loads as _json_loads
 from .data_checks import (
     DATA_STALL_STEPS,
     DUPLICATE_WINDOW,
@@ -1400,7 +1401,7 @@ class Judge:
         if status == 204:
             return status, "", ""
         try:
-            error = json.loads(data)["error"]
+            error = _json_loads(data)["error"]
             return status, str(error.get("code", "")), str(error.get("message", ""))
         except (ValueError, KeyError, TypeError, AttributeError):
             return status, "", data[:200].decode("utf-8", "replace")
@@ -1538,7 +1539,7 @@ def _status(address: str) -> dict[str, Any] | None:
         connection.endheaders()
         response = connection.getresponse()
         body = response.read()
-        return json.loads(body) if response.status == 200 else None
+        return _json_loads(body) if response.status == 200 else None
     except (OSError, http.client.HTTPException, ValueError):
         return None
     finally:
@@ -1686,7 +1687,7 @@ def serve_main(argv: list[str]) -> int:
     given, text = _flag_value(args, "--thresholds")
     if given:
         try:
-            thresholds = json.loads(text or "")
+            thresholds = _json_loads(text or "")
             if not isinstance(thresholds, dict):
                 raise ValueError("not a JSON object")
             _checked_thresholds(thresholds)

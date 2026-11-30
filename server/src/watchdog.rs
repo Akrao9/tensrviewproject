@@ -2636,7 +2636,7 @@ const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 
 /// Why a rank has no current report, in the detail of the run state's `ranks_unknown` reason, on a server without the
 /// judge's intake (no `TENSORQUILL_JUDGE_TOKEN`): no judge can report to it, so the words name the command that runs
-/// one (the coordinator's decision of Nov 30, 2026, when the server's own detectors were taken out). The detectors
+/// one (since Nov 30, 2026, when the server's own detectors were taken out). The detectors
 /// run in the Python judge, which `python -m tensorquill serve` starts beside this server, and a rank is judged only
 /// by the report the judge gives for it. The words hold no `--no-detect`, which Python's `_status_says_no_detect`
 /// looks for (and which changes nothing since that date); Python's readers know the sentence by "the judge", which
@@ -2646,7 +2646,7 @@ python -m tensorquill serve starts this server with its judge)";
 
 /// [`NO_JUDGE`]'s counterpart on a server with the judge's intake on (a judge is attached, as under
 /// `python -m tensorquill serve`): the judge has simply not reported a current one for the rank yet, so the words do
-/// not send the user to start one (round 2 of lane 4R's review, Nov 30, 2026).
+/// not send the user to start one (Nov 30, 2026).
 pub const JUDGE_PENDING: &str = " (its reports come from the judge, which has not yet reported a current one for them)";
 
 /// The run state of `run_state` in `evidence.py` (the reference), from this server's own view:
@@ -4677,7 +4677,7 @@ mod tests {
             ("unknown".into(), vec!["ranks_unknown".into()])
         );
         // No report at all (a bare server, or no judge has reported yet): no rank is judged, and the reason says
-        // why in one sentence that names the judge's command and no `--no-detect` (the coordinator's decision of
+        // why in one sentence that names the judge's command and no `--no-detect` (since
         // Nov 30, 2026; until then a server with `--no-detect` said so here).
         assert_eq!(
             state_of(&two_ranks("active"), &[]),

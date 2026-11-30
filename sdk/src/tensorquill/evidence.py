@@ -34,6 +34,7 @@ from typing import Any, Callable, Iterable, Mapping
 from . import manifest as _manifest
 # A record's identity fields (WAVE_AF_CONTRACT.md, section 1): checked where records are loaded,
 # before either engine is chosen, by lane F's one check (`identity.check`).
+from .jsontext import loads as _json_loads
 from .flight import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead
 from .identity import (
     MAX_EXPECTED_RANKS, MalformedRecordError, check as check_identity, in_file, in_list, in_part, is_scalar_record,
@@ -1831,7 +1832,7 @@ def read_watchdog(source: str | Path | Mapping[str, Any] | None) -> dict[str, An
         document: Any = dict(source)
     else:
         try:
-            document = json.loads(Path(source).read_text(encoding="utf-8"))
+            document = _json_loads(Path(source).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
     if not isinstance(document, dict) or document.get("schema_version") != 1 or "ranks" not in document:
@@ -3103,7 +3104,7 @@ def load_records(
             records = []
             for number, line in enumerate(read_records(path)[0].decode("utf-8").splitlines(), 1):
                 if line.strip():
-                    record = json.loads(line)
+                    record = _json_loads(line)
                     check_identity(record, in_file(path, number))
                     records.append(record)
     else:
@@ -3239,7 +3240,7 @@ def read_jsonl(path: str | Path) -> tuple[list[dict[str, Any]], int]:
         if not line.strip():
             continue
         try:
-            record = json.loads(line)
+            record = _json_loads(line)
         except ValueError:
             record = None
         if isinstance(record, dict):
@@ -3543,7 +3544,7 @@ def stored_attempt_order(rank_folder: Path) -> tuple[list[int] | None, str]:
     file lists attempts that were in the store before it, `by: "store"`) or `"numeric"` (no
     readable file: the attempts go by number, as stores written before the file existed do)."""
     try:
-        document = json.loads((rank_folder / ATTEMPT_ORDER_FILE).read_text(encoding="utf-8"))
+        document = _json_loads((rank_folder / ATTEMPT_ORDER_FILE).read_text(encoding="utf-8"))
         entries = document["attempts"]
         order = [entry["attempt"] for entry in entries]
     except (OSError, ValueError, KeyError, TypeError):
@@ -3978,7 +3979,7 @@ class _Tail:
         for number, line in enumerate(whole, self._lines + 1):
             if line.strip():
                 try:
-                    record = json.loads(line)
+                    record = _json_loads(line)
                 except ValueError:
                     record = None
                 if isinstance(record, dict):
@@ -4034,7 +4035,7 @@ class _Tail:
             for number, line in enumerate(whole, self._lines + 1):
                 if line.strip():
                     try:
-                        record = json.loads(line)
+                        record = _json_loads(line)
                     except ValueError:
                         record = None
                     if isinstance(record, dict):
@@ -4998,6 +4999,35 @@ def thresholds_line(evidence: Mapping[str, Any]) -> str | None:
     return f"Thresholds that are not the defaults: {who} {', '.join(off)}."
 
 
+# What a rank's `missing` report reads, by what the run's status says of the ranks with no current report. A server
+# with the judge's intake on (under `python -m tensorquill serve`) says the judge "has not yet reported" on them
+# (`JUDGE_PENDING` in server/src/watchdog.rs): the judge is running, and the reader must not send the user to
+# start it. Every other server (one started on its own, or an older one with `--no-detect`) gets the sentence
+# that names the command.
+MISSING_NO_JUDGE = ("the server holds no incidents.json for this rank: no judge has reported on it (python -m"
+                    " tensorquill serve runs the judge beside the server)")
+MISSING_JUDGE_PENDING = ("the server holds no incidents.json for this rank yet: the judge beside it is running and has"
+                         " not reported on this rank yet")
+_JUDGE_PENDING_WORDS = "which has not yet reported"
+
+
+def _missing_reason(folder: Path) -> str:
+    """The reason of a `missing` report of the rank folder `folder` (`MISSING_JUDGE_PENDING` or `MISSING_NO_JUDGE`),
+    from the run's status beside it: read only here, when a rank has parts and no report."""
+    status = read_watchdog(folder.parent / "watchdog.json")
+    state = status.get("run_state") if status else None
+    reasons = state.get("reasons") if isinstance(state, Mapping) else None
+    number = rank_number(folder.name)
+    for reason in reasons if isinstance(reasons, list) else ():
+        if not isinstance(reason, Mapping) or reason.get("code") != "ranks_unknown":
+            continue
+        ranks = reason.get("ranks")
+        named = not isinstance(ranks, list) or number in ranks or len(ranks) >= LISTED_RANKS
+        if named and _JUDGE_PENDING_WORDS in str(reason.get("detail") or ""):
+            return MISSING_JUDGE_PENDING
+    return MISSING_NO_JUDGE
+
+
 def read_server_report(
     folder: str | Path,
     *,
@@ -5057,16 +5087,15 @@ def read_server_report(
     except FileNotFoundError:
         if stored is None and not unknown:
             return result("nothing_stored", "nothing is stored for this rank yet")
-        return result("missing", "the server holds no incidents.json for this rank: no judge has reported on it"
-                      " (python -m tensorquill serve runs the judge beside the server)")
+        return result("missing", _missing_reason(folder))
     except OSError as error:
         return result("unreadable", f"incidents.json cannot be read ({error})")
     except UnicodeDecodeError:
         # Not UTF-8 (a file cut or overwritten by something else): unreadable this time, as a cut file is,
-        # where it raised out of every reader (a reviewer of lane 2P, Nov 30, 2026).
+        # where it raised out of every reader until Nov 30, 2026.
         return result("unreadable", "incidents.json is not UTF-8 text")
     try:
-        report = json.loads(text)
+        report = _json_loads(text)
     except ValueError:
         return result("unreadable", "incidents.json is not complete JSON")
     if (
@@ -9764,7 +9793,7 @@ def _build_evidence(
     rank_checks: dict[str, dict[str, Any]]
     # The rules are judged by a `RankJudge`: `watch` keeps one between looks (`_Incremental`)
     # and feeds it each look's new records; `RankJudge.evidence` hands its own; a single read
-    # feeds a new one every record (lane 1 of the one-engine work).
+    # feeds a new one every record (since Nov 30, 2026).
     if judge is None:
         options = {"overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
                    "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
@@ -11458,7 +11487,7 @@ def _main() -> None:
 
         _runs.main(sys.argv[1], sys.argv[2:])
         return
-    # `serve`: the server as a child and the Python detectors judging its store (one-engine work, lane 2P).
+    # `serve`: the server as a child and the Python detectors judging its store (since Nov 30, 2026).
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
         from .judge import serve_main
 

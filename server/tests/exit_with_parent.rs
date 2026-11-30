@@ -1,4 +1,4 @@
-//! `--exit-with-parent` (lane 2P of the one-engine work, round 2): a server whose parent ends stops as at SIGTERM,
+//! `--exit-with-parent` (Nov 30, 2026): a server whose parent ends stops as at SIGTERM,
 //! within about a second: its last flush is stored, every status of its runs says it stopped, and the store's lock
 //! is free for the next server. A program of its own because, on Linux, it makes itself the subreaper of the
 //! orphaned server to read its exit status, which is a setting of the whole process.

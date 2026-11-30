@@ -851,7 +851,7 @@ fn the_shared_cases_hold() {
             }
         });
     }
-    // Every case of the file is run: none is passed over (until round 2 of lane 4R's review, the two cases that
+    // Every case of the file is run: none is passed over (until later on Nov 30, 2026, the two cases that
     // expected a start refused for want of `--no-detect` were, until `make_cases.py` wrote the file without them).
     assert_eq!(
         ran.load(std::sync::atomic::Ordering::SeqCst),
@@ -962,7 +962,7 @@ fn judge_puts_leave_no_connection_behind() {
     assert!(took < Duration::from_secs(60), "{took:?}");
 }
 
-// --- Lane 4R (Nov 30, 2026): the server with no detectors of its own --------------------------------------------
+// --- Nov 30, 2026: the server with no detectors of its own ------------------------------------------------------
 
 /// A case of this file's own, in the shared cases' shape (`server` and `steps`), run as they are.
 fn own_case(server: Value, steps: Value) {
@@ -975,7 +975,7 @@ const NO_JUDGE: &str = "no judge has reported a current one for them: python -m 
 /// The same with the intake on (a judge attached that has not reported yet), as `watchdog.rs`'s `JUDGE_PENDING`.
 const JUDGE_PENDING: &str = "its reports come from the judge, which has not yet reported a current one for them";
 
-/// The coordinator's decision of Nov 30, 2026 (lane 4R): `--no-detect` changes nothing, and the intake needs only the
+/// Since Nov 30, 2026: `--no-detect` changes nothing, and the intake needs only the
 /// token and `--http-listen`. A server given the token without `--no-detect` starts with the intake on and takes a
 /// report; one without `--http-listen` is refused naming that flag alone.
 #[test]

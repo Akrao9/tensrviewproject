@@ -176,6 +176,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from .jsontext import loads as _json_loads
 from .evidence import (
     ALL_RANKS_VIEW, INCIDENT_CLASSES, _group_line, _rank_ranges, incident_class, json_safe, rank_is_stopped,
     replace_atomically,
@@ -215,7 +216,7 @@ def _names_evidence(state_path: Path, evidence: Path) -> bool:
     absolute path `_save` wrote, and the state file is beside that file, so the file's name is what
     is compared: a run folder moved or mounted elsewhere with its files still matches."""
     try:
-        document = json.loads(state_path.read_text(encoding="utf-8"))
+        document = _json_loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     named = document.get("evidence") if isinstance(document, dict) else None
@@ -902,7 +903,7 @@ class Trigger:
             self._log(f"trigger: {self._state_path} could not be read ({error}): nothing counts as fired")
             return
         try:
-            document = json.loads(text)
+            document = _json_loads(text)
             deliveries = document["deliveries"]
             if document.get("version") != STATE_VERSION or not isinstance(deliveries, list):
                 raise ValueError("not a version this trigger reads")

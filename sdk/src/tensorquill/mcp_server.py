@@ -50,6 +50,7 @@ from . import compact as _compact
 from . import compare as _compare
 from . import manifest as _manifest
 from . import runs as _runs
+from .jsontext import loads as _json_loads
 from .identity import MalformedRecordError, check as check_identity, in_file, is_scalar_record
 from .sink import GZIP_SUFFIX, RECORDS_SUFFIX, is_records_path, read_end_marker, read_records, writers_block
 from .evidence import (
@@ -203,7 +204,7 @@ def _complete_lines(path: Path) -> tuple[list[dict[str, Any]], int]:
         if not line.strip():
             continue
         try:
-            record = json.loads(line)
+            record = _json_loads(line)
         except ValueError:
             record = None
         if isinstance(record, dict):
@@ -281,7 +282,7 @@ class Source:
     def document(self, path: Path) -> dict[str, Any]:
         def read() -> dict[str, Any]:
             try:
-                found = json.loads(path.read_text(encoding="utf-8"))
+                found = _json_loads(path.read_text(encoding="utf-8"))
             except OSError as error:
                 raise ToolError(f"{path} cannot be read ({error}).") from None
             except ValueError:
@@ -837,7 +838,7 @@ def _stall_of_episode(source: "Source", opened: Mapping[str, Any], wanted: str, 
                  " start the server on that file to look a stall up by the id the trigger gave")
     state_path = state_path_handed(where)  # the one the trigger keeps, for any output name (wave AP, AO-06)
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state = _json_loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise no(f"the trigger's state file {state_path} is missing or cannot be read, so nothing says which stall episode"
                  " is open. It is kept beside the evidence file the trigger named (`TENSORQUILL_EVIDENCE`): start the"
@@ -2654,7 +2655,7 @@ def handle_line(source: Source, line: bytes) -> bytes | None:
     """The reply line to one line of input, without its newline, or None when there is none. It is
     at most `MAX_ANSWER_BYTES` long with its newline (`_reply_line`); a batch's, an answer each."""
     try:
-        message = json.loads(line.decode("utf-8"))
+        message = _json_loads(line.decode("utf-8"))
     except ValueError as error:
         return _reply_line(_error(None, PARSE_ERROR, f"Parse error: the line is not JSON ({error})."))
     try:

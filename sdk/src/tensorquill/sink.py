@@ -16,6 +16,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Iterator, NamedTuple, Protocol
 
+from .jsontext import loads as _json_loads
 from .manifest import _say
 
 try:  # POSIX only; where there is none, a records file is written unlocked
@@ -987,7 +988,7 @@ def _read_stop_notice(records: Path) -> dict[str, Any] | None:
     that holds: no file, one that cannot be read or is not one TensorQuill wrote, or one whose
     `records_bytes` is not the file's size now (the file was written after it). Never raises."""
     try:
-        document = json.loads(stop_notice_path(records).read_text(encoding="utf-8"))
+        document = _json_loads(stop_notice_path(records).read_text(encoding="utf-8"))
         size = document.get("records_bytes") if isinstance(document, dict) else None
         if (not isinstance(document, dict) or document.get("marker") != STOP_MARKER
                 or not isinstance(size, int) or isinstance(size, bool) or records.stat().st_size != size):
@@ -1042,7 +1043,7 @@ def read_end_marker(records_file: str | Path) -> dict[str, Any]:
         return stopped
     path = end_marker_path(records)
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = _json_loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {"state": "not_closed", "detail": (
             "no end marker beside the file: the job may still be running, or it was killed or never called"

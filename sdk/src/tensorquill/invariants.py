@@ -26,6 +26,8 @@ and both started from the same step.
 from __future__ import annotations
 
 import json
+
+from .jsontext import loads as _json_loads
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +68,7 @@ def read_traincheck(source: str | Path) -> dict[str, Any]:
     firsts: list[int] = []
     for file in files:
         try:
-            document = json.loads(file.read_text(encoding="utf-8"))
+            document = _json_loads(file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise ValueError(f"{file} is not readable JSON: {error}") from error
         if (

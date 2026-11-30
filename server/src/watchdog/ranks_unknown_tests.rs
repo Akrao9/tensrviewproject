@@ -214,7 +214,7 @@ fn a_thousand_ranks_are_listed_whole_with_no_count() {
 /// The status of a small run, written as before to the byte: ranks 0, 1 and 3 of a world of 6, past
 /// the floor, so 2, 4 and 5 are missing and the run is degraded. Pinned on `ce9da4a`, with
 /// `written_at_ms` set to 0. The `ranks_unknown` reason's detail ends with `watchdog::NO_JUDGE` since Nov 30,
-/// 2026 (lane 4R, the server's detectors taken out); nothing else of the pin changed then.
+/// 2026 (the server's detectors taken out); nothing else of the pin changed then.
 #[test]
 fn a_small_run_s_status_is_written_as_before_to_the_byte() {
     let (mut status, _) = settled(&[0, 1, 3], Some(6));

@@ -29,7 +29,7 @@ import tensorquill
 
 from _judge_harness import HAS_BINARY, start_server
 
-# The record sets, `differences` and `reference` live in _records.py since Nov 30, 2026 (lane 4H); imported
+# The record sets, `differences` and `reference` live in _records.py since Nov 30, 2026; imported
 # back here so that every `from test_streamed_record_sets import ...` keeps working.
 from _records import (  # noqa: F401
     ATTEMPT_KINDS, DATA_KINDS, PORTED, RUN, differences, edges, everything, moe_edges, one_parameter, record, reference,
