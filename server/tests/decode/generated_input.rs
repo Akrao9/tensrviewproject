@@ -1,12 +1,14 @@
 //! Lane AQ-5 (SV7): the decode of what a client sends, driven with seeded random and mutated input.
 //!
-//! Two entries, each from bytes up to the rows the detectors receive, and on to the detectors:
+//! One entry, from bytes up to the rows the server stores:
 //!
 //! - `ingest::decode_put`: the `DoPut` stream's messages in (a descriptor, a schema, record batches
 //!   with their `app_metadata`), each batch's rows out as the server takes them apart before placing or
-//!   keeping anything. The step rows that come out are then judged (`detect::judge`).
-//! - `detect::detect_stream`: an Arrow IPC stream in, the report out (`tensorquill-server detect`,
-//!   which the SDK's Rust detectors use).
+//!   keeping anything.
+//!
+//! Until Nov 30, 2026 the step rows that came out were then judged by the server's detectors
+//! (`detect::judge`), and `detect::detect_stream` (`tensorquill-server detect`: an Arrow IPC stream in, a
+//! report out) was a second entry; both went with the detectors.
 //!
 //! Each is given seeded random bytes and valid input mutated byte by byte, and must never panic: it
 //! returns rows (or a report) or an error. A panic is caught (`catch_unwind`) and named with its seed
@@ -22,16 +24,14 @@ use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use crate::support::{map_of, thresholds};
+use crate::support::map_of;
 use arrow::datatypes::{DataType, Field, Fields, Schema};
-use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::{FlightData, FlightDescriptor};
 use futures::TryStreamExt;
 use serde_json::{json, Value};
 use tensorquill_server::decode_guard;
-use tensorquill_server::detect;
 use tensorquill_server::ingest::decode_put;
 
 const ITERATIONS: u64 = 300;
@@ -218,18 +218,6 @@ fn batch(rows: &[Value]) -> RecordBatch {
     batch
 }
 
-/// The batches as one Arrow IPC stream: what `tensorquill-server detect` reads.
-fn ipc(batches: &[RecordBatch]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut writer = StreamWriter::try_new(&mut out, &schema()).unwrap();
-    for batch in batches {
-        writer.write(batch).unwrap();
-    }
-    writer.finish().unwrap();
-    drop(writer);
-    out
-}
-
 fn metadata(end: i64) -> Vec<u8> {
     format!(
         "{{\"schema_version\":2,\"run_id\":\"{RUN}\",\"rank\":0,\"end_byte_offset\":{end},\"sender_attempt\":1,\"world_size\":1}}"
@@ -341,17 +329,6 @@ fn mutate(rng: &mut Rng, bytes: &mut Vec<u8>) -> String {
     }
 }
 
-/// A valid IPC stream with one to three mutations.
-fn mutated_ipc(rng: &mut Rng, _: u64) -> (Vec<u8>, String) {
-    let mut bytes = ipc(&valid_batches(rng));
-    let times = 1 + rng.below(3);
-    let what = (0..times)
-        .map(|_| mutate(rng, &mut bytes))
-        .collect::<Vec<_>>()
-        .join(", ");
-    (bytes, what)
-}
-
 /// A valid `DoPut` stream with one part of one message mutated.
 fn mutated_put(rng: &mut Rng, _: u64) -> (Vec<FlightData>, String) {
     let mut messages = put_messages(&valid_batches(rng));
@@ -382,52 +359,18 @@ fn is_malformed(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::InvalidArgument && status.message().starts_with("a malformed record batch")
 }
 
-/// The decode of a `DoPut` stream, and the detectors over its step rows. A panic in the decode that
-/// was not raised in Arrow comes back as an `INTERNAL` status (the guard ends the stream with it):
-/// that is an `Err` here, and fails the test as a panic does.
-fn put_then_judge(messages: Vec<FlightData>) -> Outcome {
-    let decoded = match decode_put(messages) {
-        Ok(decoded) => decoded,
-        Err(status) if is_malformed(&status) => return Ok("refused as a malformed record batch"),
+/// The decode of a `DoPut` stream. A panic in the decode that was not raised in Arrow comes back as an
+/// `INTERNAL` status (the guard ends the stream with it): that is an `Err` here, and fails the test as a
+/// panic does.
+fn put_decode(messages: Vec<FlightData>) -> Outcome {
+    match decode_put(messages) {
+        Ok(_) => Ok("decoded"),
+        Err(status) if is_malformed(&status) => Ok("refused as a malformed record batch"),
         Err(status) if status.code() == tonic::Code::Internal && status.message().contains("panicked") => {
-            return Err(format!("the decode panicked outside Arrow: {status:?}"));
+            Err(format!("the decode panicked outside Arrow: {status:?}"))
         }
-        Err(_) => return Ok("refused"),
-    };
-    let steps: Vec<RecordBatch> = decoded
-        .iter()
-        .flat_map(|batch| batch.step_rows.iter().map(|(_, rows)| rows.clone()))
-        .collect();
-    if let Ok(detectors) = detect::judge(0, &steps, &thresholds()) {
-        let _ = detect::report(RUN, 0, &detectors, 0);
-    }
-    Ok("decoded")
-}
-
-/// What `detect::detect_stream` gave, as an outcome.
-fn detect_outcome(result: Result<Value, String>) -> Outcome {
-    match result {
-        Ok(_) => Ok("judged"),
-        Err(error) if error.starts_with(decode_guard::MALFORMED_INPUT) => Ok("refused as a malformed record batch"),
         Err(_) => Ok("refused"),
     }
-}
-
-/// `tensorquill-server detect` on `bytes`, twice: as `main` runs it, `detect::detect_stream` inside
-/// `decode_guard::offline`; and the library function called directly, with no guard around it (since
-/// wave AR, lane AR-7, its reads are guarded themselves: `decode_guard::collect_batches`). The two
-/// must give the same outcome; a panic of the direct call fails the test as any panic does.
-fn detect_bytes(bytes: &[u8]) -> Outcome {
-    let command = detect_outcome(decode_guard::offline(AssertUnwindSafe(|| {
-        detect::detect_stream(Cursor::new(bytes), &thresholds())
-    })));
-    let direct = detect_outcome(detect::detect_stream(Cursor::new(bytes), &thresholds()));
-    if direct != command {
-        return Err(format!(
-            "called directly, detect_stream gave {direct:?}; inside offline, {command:?}"
-        ));
-    }
-    command
 }
 
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -481,7 +424,7 @@ fn never_panics<T>(
 }
 
 #[test]
-fn the_valid_input_decodes_to_its_rows_on_both_entries() {
+fn the_valid_input_decodes_to_its_rows() {
     let mut rng = Rng::new(1);
     let batches = valid_batches(&mut rng);
     let sent: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -499,8 +442,6 @@ fn the_valid_input_decodes_to_its_rows_on_both_entries() {
         "every row of a valid stream is a step row or a scalar-only row"
     );
     assert!(decoded.iter().all(|batch| batch.dropped.is_empty()));
-    let report = detect::detect_stream(Cursor::new(ipc(&batches)), &thresholds()).expect("a valid stream is judged");
-    assert!(report["steps"].as_u64().unwrap() > 0, "{report}");
 }
 
 #[test]
@@ -520,24 +461,6 @@ fn a_put_stream_refused_by_its_metadata_or_descriptor_is_an_error_not_a_panic() 
     ]));
     assert!(decode_put(messages).is_err());
     assert!(decode_put(Vec::new()).unwrap().is_empty());
-}
-
-#[test]
-fn random_bytes_never_panic_the_detect_stream_decode() {
-    never_panics(
-        "random_bytes_detect",
-        11,
-        |rng, _| {
-            let length = rng.below(4096) as usize;
-            (rng.bytes(length), format!("{length} random bytes"))
-        },
-        |bytes| detect_bytes(&bytes),
-    );
-}
-
-#[test]
-fn mutated_ipc_streams_never_panic_the_detect_stream_decode_or_the_detectors() {
-    never_panics("mutated_ipc_detect", 12, mutated_ipc, |bytes| detect_bytes(&bytes));
 }
 
 #[test]
@@ -564,19 +487,19 @@ fn random_flight_messages_never_panic_the_put_decode() {
             }
             (messages, format!("{count} random messages"))
         },
-        put_then_judge,
+        put_decode,
     );
 }
 
 #[test]
-fn mutated_put_streams_never_panic_the_put_decode_or_the_detectors() {
-    never_panics("mutated_put", 14, mutated_put, put_then_judge);
+fn mutated_put_streams_never_panic_the_put_decode() {
+    never_panics("mutated_put", 14, mutated_put, put_decode);
 }
 
 #[test]
-fn mutated_column_values_never_panic_the_detectors() {
+fn mutated_column_values_never_panic_the_put_decode() {
     // The body of a record batch holds the values: a mutation there keeps the stream decodable more
-    // often than one in a header, so more of these inputs reach the detectors.
+    // often than one in a header, so more of these inputs reach past the decode of the batch.
     never_panics(
         "mutated_body_put",
         15,
@@ -597,7 +520,7 @@ fn mutated_column_values_never_panic_the_detectors() {
             }
             (messages, what.join(", "))
         },
-        put_then_judge,
+        put_decode,
     );
 }
 
@@ -616,21 +539,6 @@ fn cut_body() -> Vec<FlightData> {
     let body = messages[1].data_body.to_vec();
     messages[1].data_body = body[..body.len() / 2].to_vec().into();
     messages
-}
-
-/// Whether Arrow's own stream reader, unguarded by TensorQuill, panics on `bytes`. Run inside the
-/// guard only so the hook stays quiet for it; the reader itself is arrow's.
-fn arrow_reader_panics(bytes: &[u8]) -> Option<String> {
-    let read = AssertUnwindSafe(|| {
-        arrow::ipc::reader::StreamReader::try_new(Cursor::new(bytes), None)
-            .map(|reader| reader.collect::<Result<Vec<_>, _>>().is_ok())
-            .is_ok()
-    });
-    match decode_guard::guard(read) {
-        Ok(_) => None,
-        Err(decode_guard::Caught::Arrow(text)) => Some(text),
-        Err(decode_guard::Caught::Other(payload)) => Some(panic_text(payload.as_ref())),
-    }
 }
 
 /// Whether Arrow Flight's own decoder, unguarded by TensorQuill, panics on `messages`: the decoder over
@@ -692,44 +600,8 @@ fn mutated_put_streams_that_panic_arrow_s_decoder_give_the_malformed_batch_statu
 #[test]
 fn a_put_batch_whose_body_is_cut_short_is_refused_without_a_panic() {
     // AQ5-R1 on the live path (turned on in wave AR, lane AR-4).
-    let found = run(&put_then_judge, cut_body());
+    let found = run(&put_decode, cut_body());
     assert_eq!(found, Ok("refused as a malformed record batch"));
     let status = decode_put(cut_body()).unwrap_err();
     assert!(is_malformed(&status), "{status:?}");
-}
-
-#[test]
-fn mutated_ipc_streams_that_panic_arrow_s_reader_give_detect_s_error() {
-    // AQ5-R1 and AQ5-R2 on `tensorquill-server detect` (turned on in wave AR, lane AR-4): every mutated
-    // stream of seed 12 that panics arrow's own reader ends `detect` with its malformed-batch error, no
-    // panic. The first such input is also what the rest of this file rests on: at the default number
-    // of iterations seed 12 still gives one, and when an arrow release stops panicking this says so.
-    let mut rng = Rng::new(12);
-    let mut found = Vec::new();
-    let mut panicking = 0;
-    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    for iteration in 0..iterations() {
-        let (bytes, what) = mutated_ipc(&mut rng, iteration);
-        let Some(arrow_text) = arrow_reader_panics(&bytes) else {
-            continue;
-        };
-        panicking += 1;
-        *kinds
-            .entry(arrow_text.split(':').next().unwrap_or_default().to_string())
-            .or_default() += 1;
-        let outcome = run(&|bytes: Vec<u8>| detect_bytes(&bytes), bytes);
-        if outcome != Ok("refused as a malformed record batch") {
-            found.push(format!(
-                "iteration {iteration}: {what}: arrow said {arrow_text:?}; detect gave {outcome:?}"
-            ));
-        }
-    }
-    for (kind, count) in &kinds {
-        eprintln!("seed 12: {count} mutated streams panic arrow's reader with {kind:?}");
-    }
-    assert!(
-        panicking > 0,
-        "no mutated stream of seed 12 panics arrow's reader any more"
-    );
-    assert!(found.is_empty(), "{}", found.join("\n"));
 }

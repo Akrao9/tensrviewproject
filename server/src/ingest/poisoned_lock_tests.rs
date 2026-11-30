@@ -4,7 +4,8 @@
 //! Each test poisons one mutex the way a panic under it would (a thread that holds it panics), then
 //! makes the requests that take that mutex: a `DoPut` stream with a run manifest, rows and one row
 //! with no step, ended as `close()` ends it; the readers (`dropped_rows`, `runs_held`,
-//! `watchdog_statuses`, `trend_computations`); the watchdog's pass, which writes the run's status
+//! `watchdog_statuses`; until Nov 30, 2026 also `trend_computations`, which went with the server's detectors);
+//! the watchdog's pass, which writes the run's status
 //! and lets go of settled runs; a timed flush; the clean-up of a run nothing holds, which takes every
 //! map; the end of a stream that named no run; and a stream of another run. The poisoning is done
 //! from the test, not from a panic inside product code: no input reaches a panic under these locks,
@@ -186,7 +187,6 @@ async fn serves(server: &Server, root: &Path, lock: &str) {
         server.ingest.watchdog_statuses().contains_key(&run),
         "{lock} poisoned: the run has no status"
     );
-    let _ = server.ingest.trend_computations(&run, 0).await;
     // The read API's reader of what a rank holds and has not stored (lane FR-4).
     let _ = server.ingest.held(&run, 0);
     // The watchdog's pass: the run's status is written, and the run, finished, is let go of.
@@ -235,8 +235,6 @@ macro_rules! served_after_a_panic_under {
 served_after_a_panic_under! {
     served_after_a_panic_under_buffers: buffers,
     served_after_a_panic_under_written: written,
-    served_after_a_panic_under_data_windows: data_windows,
-    served_after_a_panic_under_replicas: replicas,
     served_after_a_panic_under_reports: reports,
     served_after_a_panic_under_stored: stored,
     served_after_a_panic_under_manifests: manifests,

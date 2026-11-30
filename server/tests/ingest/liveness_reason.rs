@@ -82,7 +82,7 @@ fn the_shared_cases_give_the_written_run_state() {
     for (name, case) in cases.iter().filter(|(_, case)| read_by_rust(case)) {
         read += 1;
         let given = &case["given"];
-        let state = run_state(&status_of(given), &reports_of(given), true);
+        let state = run_state(&status_of(given), &reports_of(given));
         let expected = &case["expected"];
         assert_eq!(state["state"], expected["state"], "{name}: {state}");
         let codes: Vec<&Value> = state["reasons"]

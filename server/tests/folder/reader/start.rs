@@ -404,52 +404,6 @@ fn r7_a_pipe_closed_before_the_first_line_keeps_the_server_serving() {
     );
 }
 
-/// `detect ... | true` and `detect ... | head -c 1`: a quiet exit 0, nothing on standard error.
-#[test]
-fn r7_detect_into_a_closed_pipe_is_a_quiet_exit() {
-    use std::io::{Read, Write};
-    let lines: String = (0..200).map(|step| line_of("fr-detect", 0, 1, step)).collect();
-    let chunk = tensorquill_server::convert::convert_chunk(lines.as_bytes(), "fr-detect", 1000, 1 << 24).unwrap();
-    let batch = chunk.converted.batch;
-    let mut stream = Vec::new();
-    {
-        let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut stream, &batch.schema()).unwrap();
-        writer.write(&batch).unwrap();
-        writer.finish().unwrap();
-    }
-    for (args, read_one) in [
-        (vec!["detect"], false),
-        (vec!["detect"], true),
-        (vec!["detect", "--run"], false),
-        (vec!["detect", "--run"], true),
-    ] {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
-            .args(&args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        if !read_one {
-            drop(stdout);
-            child.stdin.take().unwrap().write_all(&stream).unwrap();
-        } else {
-            child.stdin.take().unwrap().write_all(&stream).unwrap();
-            let mut one = [0u8; 1];
-            stdout.read_exact(&mut one).unwrap();
-            drop(stdout);
-        }
-        let out = child.wait_with_output().unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            (out.status.code(), stderr.as_ref()),
-            (Some(0), ""),
-            "{args:?}, one byte read {read_one}"
-        );
-    }
-}
-
 // --- Round 8: the review of round 7 -----------------------------------------------------------------------------------
 
 /// Review of round 7, finding 4: every start error names its path, and a server that fails to start writes nothing

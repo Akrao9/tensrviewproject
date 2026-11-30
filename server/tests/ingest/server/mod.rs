@@ -417,13 +417,9 @@ mod store {
         pub range_gets: AtomicUsize,
         pub in_flight: AtomicUsize,
         pub max_in_flight: AtomicUsize,
-        /// While set, a write of an `incidents.json` waits (the detectors' report is held back).
-        pub hold_incidents: AtomicBool,
-        /// How many writes of an `incidents.json` have waited on `hold_incidents`.
-        pub held_incidents: AtomicUsize,
         /// While set, every read of an object fails.
         pub fail_gets: AtomicBool,
-        /// Whole-object reads (a part read by a rebuild) in progress, and the most at once.
+        /// Whole-object reads in progress, and the most at once.
         pub gets_in_flight: AtomicUsize,
         pub max_gets_in_flight: AtomicUsize,
         /// Reads and writes of a rank's `attempts.json` (contract 1), kept apart from the counts and
@@ -432,18 +428,39 @@ mod store {
         pub order_gets: AtomicUsize,
         pub order_puts: AtomicUsize,
         /// Reads of a run's `watchdog.json`, also counted in `gets`: a server reads it once per run to
-        /// take up the replica result it carries (lane Z3, Nov 20, 2026).
+        /// take up the cross-rank fields it carries (lane Z3, Nov 20, 2026; with the judge's intake since Nov 30).
         pub status_gets: AtomicUsize,
         /// The next this-many writes of an `attempts.json` fail (and are not stored).
         pub fail_order_puts: AtomicUsize,
-        /// The next this-many writes of an `incidents.json` fail (and are not stored); other writes
-        /// are not touched (L17).
-        pub fail_incident_puts: AtomicUsize,
         /// Reads and writes of the store's `store.json` (L3, lane AA3, Nov 20, 2026), kept apart from
         /// the counts and knobs above as the attempt order is: a server reads it once, and writes it
         /// once when the store has none.
         pub store_id_gets: AtomicUsize,
         pub store_id_puts: AtomicUsize,
+        /// Every write of a part, a scalars object, a status or a report, in the order the store saw them:
+        /// `begin <path>` when it reaches the store and `end <path>` once it is stored (or failed), for the
+        /// tests of the order the stop writes in.
+        pub writes: std::sync::Mutex<Vec<String>>,
+        /// While set, a write of a `part-*` object waits before it is stored.
+        pub hold_parts: AtomicBool,
+        /// How many writes of a `part-*` object have waited on `hold_parts`.
+        pub held_parts: AtomicUsize,
+        /// Writes given up before they ended: their future was dropped (a task aborted) while it waited.
+        pub abandoned_puts: AtomicUsize,
+    }
+
+    /// Counts a write in `abandoned_puts` if it is dropped before `done` is set.
+    struct Abandoned<'a> {
+        knobs: &'a Knobs,
+        done: bool,
+    }
+
+    impl Drop for Abandoned<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                self.knobs.abandoned_puts.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -514,25 +531,18 @@ mod store {
                         self.inner.put_opts(location, payload, opts).await
                     };
                 }
-                if location.as_ref().ends_with("incidents.json")
-                    && self
-                        .knobs
-                        .fail_incident_puts
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
-                        .is_ok()
-                {
-                    return Err(object_store::Error::Generic {
-                        store: "TestStore",
-                        source: "injected failure of a report".into(),
-                    });
-                }
                 self.knobs.puts.fetch_add(1, Ordering::SeqCst);
                 let now = self.knobs.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 self.knobs.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                let mut guard = Abandoned {
+                    knobs: &self.knobs,
+                    done: false,
+                };
+                self.knobs.writes.lock().unwrap().push(format!("begin {location}"));
                 self.wait().await;
-                if location.as_ref().ends_with("incidents.json") && self.knobs.hold_incidents.load(Ordering::SeqCst) {
-                    self.knobs.held_incidents.fetch_add(1, Ordering::SeqCst);
-                    while self.knobs.hold_incidents.load(Ordering::SeqCst) {
+                if location.as_ref().contains("/part-") && self.knobs.hold_parts.load(Ordering::SeqCst) {
+                    self.knobs.held_parts.fetch_add(1, Ordering::SeqCst);
+                    while self.knobs.hold_parts.load(Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
@@ -553,6 +563,8 @@ mod store {
                     self.inner.put_opts(location, payload, opts).await
                 };
                 self.knobs.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.knobs.writes.lock().unwrap().push(format!("end {location}"));
+                guard.done = true;
                 result
             }
             .boxed()
@@ -689,7 +701,7 @@ fn read_status(root: &Path) -> serde_json::Value {
 }
 
 mod binary;
-mod rebuilds;
+mod reports;
 mod store_writes;
 mod streams;
 mod watchdog;

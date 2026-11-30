@@ -182,10 +182,34 @@ async fn a_finished_run_keeps_its_verdict_when_the_server_stops() {
 // Object-store behaviour that differs from local disk: a write that reports failure, latency,
 // the listings a restart costs. `TestStore` is an in-memory store with knobs.
 
-/// A stop that comes while the timed flush is judging a part it has just stored: the flush is let
-/// finish, so that part's `incidents.json` is written, and the stopped status is written last,
-/// with the rank judged. (Until Nov 18, 2026 the flusher was aborted, which could leave the
-/// report behind the part for good, and the stopped status was written before the buffers.)
+/// Where in the store's record of writes (`Knobs::writes`) the last entry `what` (`begin` or `end`) of a path
+/// that `is` holds stands, if any.
+fn last_write(store: &TestStore, what: &str, is: impl Fn(&str) -> bool) -> Option<usize> {
+    let writes = store.knobs.writes.lock().unwrap();
+    writes.iter().rposition(|entry| {
+        entry
+            .strip_prefix(what)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .is_some_and(&is)
+    })
+}
+
+fn is_part(path: &str) -> bool {
+    path.contains("/part-")
+}
+
+fn is_status(path: &str) -> bool {
+    path.ends_with("watchdog.json")
+}
+
+/// A stop that comes while the timed flush is storing a part: the flush is let finish (its write is never
+/// dropped, and the part is written once), its rows are acknowledged, and the stopped status is begun only after
+/// the part is stored. The part's write is held in the test store until the stop has been asked for; a stop that
+/// aborted the flusher (`task.abort()` in place of `task.await` in `Ingest::stop`) drops that write, and this test
+/// fails on it. (Until Nov 18, 2026 the flusher was aborted, and the stopped status was written before the
+/// buffers. Until Nov 30, 2026 the flush also judged the part with the server's own detectors, and this test held
+/// the order through the rank's `incidents.json`; after that it read only the status's `last_step`, which the
+/// watchdog knows when the batch is accepted, so it no longer held the order: round 2 of lane 4R's review.)
 #[tokio::test]
 async fn a_stop_lets_a_flush_in_progress_finish_and_writes_the_stopped_status_last() {
     use std::sync::atomic::Ordering;
@@ -198,30 +222,97 @@ async fn a_stop_lets_a_flush_in_progress_finish_and_writes_the_stopped_status_la
     let ingest = Ingest::new(Storage::new(store.clone(), "".into()), config);
     let tasks = [ingest.spawn_flusher(), ingest.spawn_watchdog()];
     let server = serve_ingest(ingest, None).await;
-    // Every request to the store takes 300 ms, so the detectors' read of a part and the write of
-    // its incidents.json take the better part of a second after the part is acknowledged.
-    store.knobs.delay_ms.store(300, Ordering::SeqCst);
+    store.knobs.hold_parts.store(true, Ordering::SeqCst);
     let mut put = open(&server, 0).await;
     put.send(batch(0, 0..10), 100).await;
-    assert_eq!(put.ack().await, Ok(100), "stored by the timed flush");
-    assert!(json_in(&store, "runs/run-a/rank=0/incidents.json").await.is_null());
+    until_within("the timed flush writing the part", SLOW_BOUND, || {
+        store.knobs.held_parts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let ingest = server.ingest.clone();
+    let stopping = tokio::spawn(async move { ingest.stop(tasks).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !stopping.is_finished(),
+        "the stop did not wait for the flush in progress"
+    );
+    store.knobs.hold_parts.store(false, Ordering::SeqCst);
+    stopping.await.unwrap().unwrap();
 
-    server.ingest.stop(tasks).await.unwrap();
-    let incidents = json_in(&store, "runs/run-a/rank=0/incidents.json").await;
-    assert_eq!(incidents["last_step"], 9, "{incidents}");
+    assert_eq!(
+        store.knobs.abandoned_puts.load(Ordering::SeqCst),
+        0,
+        "a write was dropped: {:?}",
+        store.knobs.writes.lock().unwrap()
+    );
+    let begun_parts = store
+        .knobs
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.starts_with("begin ") && is_part(entry))
+        .count();
+    assert_eq!(begun_parts, 1, "{:?}", store.knobs.writes.lock().unwrap());
+    assert_eq!(put.ack().await, Ok(100), "the flush in progress acknowledged its rows");
+    let (part_stored, status_begun) = (
+        last_write(&store, "end", is_part),
+        last_write(&store, "begin", is_status),
+    );
+    assert!(
+        part_stored.is_some() && status_begun > part_stored,
+        "{:?}",
+        store.knobs.writes.lock().unwrap()
+    );
     let status = json_in(&store, "runs/run-a/watchdog.json").await;
     assert_eq!(
         (status["summary"].as_str(), status["server_running"].as_bool()),
         (Some("server_stopped"), Some(false))
     );
-    let codes = run_state_codes(&status);
-    assert!(
-        !codes.iter().any(|code| code == "no_steps" || code == "ranks_unknown"),
-        "{status}"
-    );
+    assert_eq!(status["ranks"][0]["last_step"], 9, "{status}");
     // Nothing is taken after the stop.
     put.send(batch(0, 10..20), 200).await;
     assert_eq!(put.ack().await, Err(Code::Unavailable));
+}
+
+/// A stop with rows only buffered (no flush is due): `Ingest::stop` stores them as a part (`shutdown`) and only
+/// then begins the stopped status, so the last `watchdog.json` comes after the last part. A stop that wrote the
+/// stopped status before the buffers (`shutdown` after `write_watchdog_stopped`, as before Nov 18, 2026) fails
+/// here: the store's record of writes shows the part begun after the last status. Round 2 of lane 4R's review.
+#[tokio::test]
+async fn a_stop_stores_the_buffered_rows_before_it_begins_the_stopped_status() {
+    let store = TestStore::new();
+    let config = IngestConfig {
+        flush_interval: Duration::from_secs(3600),
+        watchdog_interval: Duration::from_millis(50),
+        ..manual()
+    };
+    let ingest = Ingest::new(Storage::new(store.clone(), "".into()), config);
+    let tasks = [ingest.spawn_flusher(), ingest.spawn_watchdog()];
+    let server = serve_ingest(ingest, None).await;
+    let mut put = open(&server, 0).await;
+    put.send(batch(0, 0..10), 100).await;
+    until_within("the rows taken", SLOW_BOUND, || {
+        server.ingest.watchdog_statuses()[RUN]["ranks"][0]["last_step"] == 9
+    })
+    .await;
+    // A status written while the rows wait, so that the record holds one before the stop as well.
+    until_within("a status written while the rows wait", SLOW_BOUND, || {
+        last_write(&store, "end", is_status).is_some()
+    })
+    .await;
+    assert_eq!(last_write(&store, "begin", is_part), None, "the rows are only buffered");
+    server.ingest.stop(tasks).await.unwrap();
+    let (part_begun, part_stored) = (last_write(&store, "begin", is_part), last_write(&store, "end", is_part));
+    let status_begun = last_write(&store, "begin", is_status);
+    assert!(
+        part_begun.is_some() && part_stored > part_begun && status_begun > part_stored,
+        "the stopped status must be begun after the last part is stored: {:?}",
+        store.knobs.writes.lock().unwrap()
+    );
+    let status = json_in(&store, "runs/run-a/watchdog.json").await;
+    assert_eq!(status["summary"], "server_stopped", "{status}");
+    assert_eq!(put.ack().await, Ok(100));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -429,8 +520,8 @@ async fn a_status_that_cannot_be_read_does_not_stop_the_server_or_the_other_runs
 
 // --- Lane V6 (Nov 19, 2026): the server's watchdog and ingest ----------------------------------
 
-/// RS14. With the watchdog's interval at zero (the status file off), a stop writes and judges
-/// what is buffered and writes no status: it wrote one at shutdown.
+/// RS14. With the watchdog's interval at zero (the status file off), a stop writes what is buffered and writes
+/// no status: it wrote one at shutdown.
 #[tokio::test]
 async fn with_the_status_file_off_a_stop_writes_no_status() {
     let dir = tempfile::tempdir().unwrap();
@@ -454,9 +545,7 @@ async fn with_the_status_file_off_a_stop_writes_no_status() {
     .await;
     server.ingest.stop([]).await.unwrap();
     assert_eq!(stored_steps(dir.path())[&1], (0..10).collect::<Vec<_>>());
-    let run = dir.path().join("runs").join(RUN);
-    assert!(run.join("rank=1").join("incidents.json").exists());
-    assert!(!run.join("watchdog.json").exists());
+    assert!(!dir.path().join("runs").join(RUN).join("watchdog.json").exists());
 }
 
 fn batch_of(run_id: &str, rank: i32, steps: std::ops::Range<i64>) -> RecordBatch {
@@ -494,7 +583,7 @@ async fn a_short_run(server: &TestServer, run_id: &str, steps: std::ops::Range<i
 /// RS13. A long-lived server lets a run go once its status reads finished, is written so, and
 /// the grace has passed: twenty short runs one after another leave nothing held. A rank of a run
 /// let go that comes back is taken as after a restart: its watermark from the store (a resend
-/// stores nothing twice) and its detectors rebuilt from the store.
+/// stores nothing twice).
 #[tokio::test]
 async fn finished_runs_are_let_go_and_one_that_comes_back_is_taken_as_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -559,14 +648,6 @@ async fn finished_runs_are_let_go_and_one_that_comes_back_is_taken_as_after_a_re
         })
         .collect();
     assert_eq!(steps, (0..20).collect::<Vec<_>>());
-    let incidents = json_file(
-        &dir.path()
-            .join("runs")
-            .join("run-3")
-            .join("rank=0")
-            .join("incidents.json"),
-    );
-    assert_eq!(incidents["last_step"], 19, "{incidents}");
     server.ingest.write_watchdog().await;
     let status = json_file(&dir.path().join("runs").join("run-3").join("watchdog.json"));
     assert_eq!(status["summary"], "finished", "{status}");
@@ -618,20 +699,15 @@ async fn with_the_status_file_off_a_finished_run_is_let_go_of() {
     until("the finished run let go of", || server.ingest.runs_held() == 0).await;
     server.ingest.stop([task]).await.unwrap();
     assert!(!dir.path().join("runs").join("run-0").join("watchdog.json").exists());
-    assert!(dir
-        .path()
-        .join("runs")
-        .join("run-0")
-        .join("rank=0")
-        .join("incidents.json")
-        .exists());
 }
 
 // --- Lane Y4 (Nov 20, 2026): dropped rows in the status, a report whose write failed -----------
 
-/// Lane Z3. A run's replica result is taken up from its last `watchdog.json` before the server
-/// writes over it. When that read fails, no status is written for the run until it succeeds: the
-/// result written before is never replaced by one that lacks it.
+/// Lane Z3's rule, kept for the judge's cross-rank object (one-engine contract I8): with the judge's intake on, a
+/// run's cross-rank fields (its `replica` result among them) are taken up from its last `watchdog.json` before the
+/// server writes over it. When that read fails, no status is written for the run until it succeeds: the result
+/// written before is never replaced by one that lacks it. (Until Nov 30, 2026 the server's own replica comparison
+/// took it up, with or without the intake.)
 #[tokio::test]
 async fn a_status_that_cannot_be_read_is_not_written_over_until_its_replica_result_is_taken_up() {
     use std::sync::atomic::Ordering;
@@ -648,7 +724,11 @@ async fn a_status_that_cannot_be_read_is_not_written_over_until_its_replica_resu
         .put(&path, serde_json::to_vec(&before).unwrap().into())
         .await
         .unwrap();
-    let server = start_on(store.clone(), manual(), None).await;
+    let config = IngestConfig {
+        judge_intake: true,
+        ..manual()
+    };
+    let server = start_on(store.clone(), config, None).await;
     let _put = open(&server, 0).await;
     until("the run is watched", || {
         server.ingest.watchdog_statuses().contains_key(RUN)

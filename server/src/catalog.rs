@@ -4,7 +4,7 @@
 //! Every row is derived from an object the server has already put in the store, or from a listing of
 //! the store, so deleting the file loses nothing but time. The file is never under the store root and
 //! never on a network filesystem (D24): [`place`] chooses it by the filesystem's type. A catalog write
-//! never holds back an acknowledgement or the detectors: `storage.rs` offers an event after each put
+//! never holds back an acknowledgement or a status: `storage.rs` offers an event after each put
 //! has returned, on a channel of fixed length that never waits ([`events`]); one thread of its own
 //! applies them ([`writer`]); builds and resyncs read the store in tasks of the server's runtime
 //! ([`build`]); readers take read-only connections through a guard ([`read`]).

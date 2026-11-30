@@ -1,15 +1,17 @@
 # Fuzz targets of the server's decode
 
-Two `cargo fuzz` targets, from the bytes a client sends up to the rows the detectors receive:
+One `cargo fuzz` target, from the bytes a client sends up to the rows the server stores:
 
 - `decode_put`: a `DoPut` stream's messages through `ingest::decode_put`, the decode the server's
-  `run_stream` and `accept` do before anything is placed or kept, and the step rows on through
-  `detect::judge`.
-- `detect_stream`: any bytes as the Arrow IPC stream `tensorquill-server detect` reads.
+  `run_stream` and `accept` do before anything is placed or kept.
 
-Each must give rows (or a report) or an error and never panic. The ordinary suite runs a bounded,
-seeded version of both in `../tests/decode/generated_input.rs`, with nothing added to the
-server's dependencies.
+It must give rows or an error and never panic. The ordinary suite runs a bounded, seeded version of it in
+`../tests/decode/generated_input.rs`, with nothing added to the server's dependencies.
+
+Until Nov 30, 2026 there were two targets: `decode_put` also judged the step rows with the server's own
+detectors (`detect::judge`), and `detect_stream` gave any bytes to `tensorquill-server detect`'s reader.
+The judging and `detect_stream` went with the detectors; the first runs of both targets are kept below as
+they were measured, with them.
 
 This folder is a package with its own workspace, so the server's `Cargo.toml` and `Cargo.lock` are
 not touched by it. Running it needs `cargo-fuzz` and a nightly toolchain (`libfuzzer-sys` comes as a
@@ -23,27 +25,20 @@ and the decode under test is the one the server runs. From `server/`:
     cargo +nightly fuzz build
     cargo run --manifest-path fuzz/Cargo.toml --example seeds -- fuzz/corpus
     cargo +nightly fuzz run decode_put fuzz/corpus/decode_put -- -max_total_time=600 -timeout=30
-    cargo +nightly fuzz run detect_stream fuzz/corpus/detect_stream -- -max_total_time=600 -timeout=30
 
-`examples/seeds.rs` writes five seeds a target, each checked before it is written: four valid runs
-as the SDK sends them (a small one of 4 steps in one batch, 30 steps in batches of 7, a resumed run of
-two attempts, 40 steps with a gradient spike), and one that Arrow panics on and the guard refuses (for
-`decode_put` the small run's batch with its body cut to half; for `detect_stream` the small run's
-stream with one byte set). `-timeout=30` reports an input that runs over 30 seconds; libFuzzer's own
+`examples/seeds.rs` writes five seeds, each checked before it is written: four valid runs as the SDK
+sends them (a small one of 4 steps in one batch, 30 steps in batches of 7, a resumed run of two
+attempts, 40 steps with a gradient spike), and one that Arrow panics on and the guard refuses (the small
+run's batch with its body cut to half). `-timeout=30` reports an input that runs over 30 seconds; libFuzzer's own
 default is 1200 seconds, longer than a run of ten minutes. `corpus/`, `artifacts/`, `target/` and
 `Cargo.lock` are left out of git (`.gitignore`).
 
 Since wave AR (lane AR-4) the decode is guarded (`src/decode_guard.rs`). The panics `arrow-ipc` 60.1.0
 raises on a record batch message whose header names buffers its body does not hold (`AQ5-R1` and
-`AQ5-R2`) end the live stream with `INVALID_ARGUMENT` naming a malformed record batch, and `detect` with
-its error exit; the guard keeps the panic hook quiet for them. So:
-
-- `decode_put` treats that status as an error like any other. An `INTERNAL` status saying the decode
-  panicked is a panic the guard caught outside Arrow: the target panics on it, so the run stops there.
-- `detect_stream` runs `detect::detect_stream` inside `decode_guard::offline`, as `main` runs
-  `detect`. Since lane AR-7 the reads in `src/detect.rs` are guarded themselves
-  (`decode_guard::collect_batches`), so `detect_stream` alone returns the malformed-batch error too;
-  `offline` stands behind it, as it does in `main`.
+`AQ5-R2`) end the live stream with `INVALID_ARGUMENT` naming a malformed record batch; the guard keeps the panic
+hook quiet for them. So `decode_put` treats that status as an error like any other. An `INTERNAL` status
+saying the decode panicked is a panic the guard caught outside Arrow: the target panics on it, so the run
+stops there.
 
 libFuzzer's own hook aborts on a panic. The guard's hook is installed after it, at the first guarded
 call, and is kept quiet only for a panic raised in an Arrow crate during a guarded call, which it lets

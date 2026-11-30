@@ -43,7 +43,7 @@ BINARY_NAME = "tensorquill-server"
 # `layers` and `moe_stats` as typed map columns in the model's order, the probe split into
 # `probe_json`, `probe_maps` and `probe_histograms`, and row version 2 with the record's own
 # version in `record_version`.
-PROTOCOL = 5
+PROTOCOL = 6
 INSTALL_HINT = "pip install tensorquill-server"
 DETECTOR_CHOICES = ("auto", "python", "rust")
 _BATCH_ROWS = 500
