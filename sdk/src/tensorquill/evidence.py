@@ -8079,31 +8079,28 @@ def _same_record(kept: Mapping[str, Any], given: Mapping[str, Any]) -> bool:
 
 
 class _Incremental:
-    """The detectors that read every record, kept between a watcher's looks (lane AD11, OPEN_BUGS
-    section 9: `--watch` judged the whole run again at every look, 8.1 s at 10,000 steps).
+    """A watcher's `RankJudge`, kept between its looks (lane AD11, OPEN_BUGS section 9: `--watch` judged
+    the whole run again at every look, 8.1 s at 10,000 steps).
 
-    `judge` is handed a look's records as `build_evidence` judges them (resolved, in step order) and
-    gives the MoE samples, the `moe_imbalance` sample and the starting state (`_RouterStarts`), and
-    the `starved_experts`, `grad_spike`, activation and `non_finite` incidents. When the records
-    judged at the last look are the first records of this one, each the same record, and nothing
-    the states were made with has changed, only the records after them are fed to the states: this
-    look's evidence is what a full judgment would give, since each state is what feeding it every
-    record in step order would leave. Otherwise every state starts again from the first record
-    (`path` says which, and why):
+    `judge` is handed a look's records as `build_evidence` reads them (every attempt, in the order
+    they were written). When the records handed at the last look are the first records of this one,
+    each the same record, and the options are the same, only the records after them are fed to the
+    judge kept; otherwise, or when the judge answers `"start_over"` (see `RankJudge`), a new judge
+    is fed every record in one feed. `path` says which, and why: `("incremental", new records)`
+    or `("full", why)`, where `why` is
 
-    - the first look;
-    - another option (the six thresholds) or whole-run fact the states read: the routers and their
-      sizes, their top-k, and whether the run clips (`clip_grad_norm`), which picks the gradient
-      series of every step;
-    - a record judged before that is not the same or not in its place: rows that came late and sort
-      before the newest step, an attempt that replaced steps already judged, a file that was cut
-      short, replaced or rewritten and read again from the start (`_Tail` says which rewrite it does
-      not detect);
-    - a step that is not a whole number, which the states' own step order might not keep.
+    - "first look";
+    - "thresholds or a whole-run fact changed": another option (the six thresholds), or a record that
+      changes a whole-run fact the judge read (a new router or a larger one, the first record that
+      clips);
+    - "records judged before changed": a file that was cut short, replaced or rewritten and read
+      again from the start (`_Tail` says which rewrite it does not detect);
+    - the judge's own reason for `"start_over"` (`RankJudge.why`): a row of an attempt that is
+      not the newest, a row at or before a step judged, a step that is not a whole number.
 
-    Everything else in the evidence is made again at every look from every record, as before: those
-    passes are cheap and some read the arrival order or files outside the records. Each look's
-    `samples` is a new list of the samples kept here, which readers must not change in place.
+    The watcher's records are kept here for that comparison (`_Tail` holds the same objects); the
+    judge keeps no whole record. Each look's `samples` is a new list of the samples the judge keeps,
+    which readers must not change in place.
     """
 
     def __init__(self) -> None:
@@ -8111,76 +8108,387 @@ class _Incremental:
         self.records: list[Mapping[str, Any]] = []
         self.path: tuple[str, Any] = ("full", "first look")
         self.texts: list[str] = []  # each sample's JSON text, for the watcher's writer (`samples_text`)
-        self.handed: list[dict[str, Any]] | None = None  # the last `samples` list given out
+        self.current: RankJudge | None = None
 
-    def _start(self, key: Any, router_sizes: Mapping[str, int], fixed_top_k: Mapping[str, int],
-               overload_threshold: float, starve_window: int, starve_ratio: float, grad_key: str) -> None:
-        self.key = key
-        self.records = []
-        self.texts = []
-        # Each router's experts per token is read step by step from the records (BUG-13): 1 before
-        # any, unless `top_k=` fixes it.
-        self.moe = _MoeSamples(dict(router_sizes), {}, overload_threshold, fixed_top_k)
-        self.starved = _StarvedMarks(starve_window, starve_ratio)
-        self.starved_firsts = _StarvedFirsts()
-        self.starts = _RouterStarts()
-        self.grad = _GradSpikes(grad_key)
-        self.activation = _ActivationAnomalies()
-        self.non_finite = _NonFinite()
-
-    def judge(self, records: list[dict[str, Any]], *, router_sizes: Mapping[str, int],
-              router_top_k: Mapping[str, int], overload_threshold: float, starve_window: int,
-              starve_ratio: float, options: tuple[Any, ...], top_k: int | Mapping[str, int] | None = None) -> dict[str, Any]:
-        grad_key = _gradient_key(records)
-        key = repr((overload_threshold, starve_window, starve_ratio, options, list(router_sizes.items()),
-                    list(router_top_k.items()), grad_key))
+    def judge(self, records: list[dict[str, Any]], options: Mapping[str, Any]) -> "RankJudge":
+        key = repr(sorted(options.items()))
         kept = self.records
         why = None
-        if self.key is None:
+        if self.current is None:
             why = "first look"
         elif key != self.key:
             why = "thresholds or a whole-run fact changed"
         elif len(records) < len(kept) or not all(map(_same_record, kept, records)):
             why = "records judged before changed"
-        elif not all(type(r["step"]) is int for r in records):
-            why = "a step that is not a whole number"
         if why is None:
             new = records[len(kept):]
-            self.path = ("incremental", len(new))
-        else:
-            self._start(key, router_sizes, _fixed_top_k(router_sizes, top_k), overload_threshold, starve_window,
-                        starve_ratio, grad_key)
-            new = records
+            assert self.current is not None
+            if self.current._take(new) == "ok":
+                self.path = ("incremental", len(new))
+            else:
+                why = self.current.why
+                if why == "a whole-run fact changed":
+                    why = "thresholds or a whole-run fact changed"
+        if why is not None:
+            self.current = RankJudge(**options)
+            self.current._take(records)
+            self.texts = []
             self.path = ("full", why)
+        self.key = key
         self.records = list(records)
-        made = self.moe.feed(new)
-        self.starved.feed(made)
-        self.starved_firsts.feed(made)
-        self.starts.feed(made)
-        self.grad.feed(new)
-        self.activation.feed(new)
-        self.non_finite.feed(new)
-        self.handed = list(self.moe.samples)
-        return {
-            "samples": self.handed,
-            "moe_hit": self.starts.first(),
-            "starting": self.starts.starting(),
-            "starved_hit": self.starved_firsts.result(),
-            "grad_hit": self.grad.result(),
-            "activation": self.activation.result(),
-            "non_finite_hit": self.non_finite.result(),
-        }
+        assert self.current is not None
+        return self.current
 
     def samples_text(self, evidence: Mapping[str, Any]) -> str | None:
         """The JSON text of `evidence["samples"]` as `write_evidence` writes it, when that is the list
-        the last `judge` gave and none of it was replaced; each sample's text is made once. None
+        the judge gave last and none of it was replaced; each sample's text is made once. None
         otherwise, and the writer makes it all."""
         samples = evidence.get("samples")
-        if samples is None or samples is not self.handed or len(self.texts) > len(samples):
+        if (samples is None or self.current is None or samples is not self.current.handed
+                or len(self.texts) > len(samples)):
             return None
         for sample in samples[len(self.texts):]:
             self.texts.append(_json_text(sample))
         return "[" + ",".join(self.texts) + "]"
+
+
+START_OVER = "start_over"
+
+
+class RankJudge:
+    """One rank's detectors, fed that rank's records a batch at a time.
+
+        judge = RankJudge(rank=None, overload_threshold=..., drift_tolerance=..., starve_window=...,
+                          starve_ratio=..., top_k=..., update_window=...)
+        judge.feed(records)   # "ok", or "start_over"
+        judge.evidence()      # build_evidence(every record fed, the same options)
+
+    The options are `build_evidence`'s six detector options and `rank`, refused as it refuses them
+    (`check_thresholds`). `build_evidence` itself judges through a judge fed once (lane 1 of the
+    one-engine work, Nov 30, 2026), so each rule has one code path.
+
+    **The first feed** that holds a record of the judged rank takes the records as `build_evidence`
+    takes them, in the order they were written: any attempts, rows of an attempt that a later one
+    replaced, steps in any order. It reads the whole-run facts (each router and its largest size,
+    whether the run clips: `_router_sizes`, `_gradient_key`), resolves the attempts
+    (`resolve_attempts`), puts the steps in order and feeds the rules.
+
+    **Every later feed** is judged forward only, as the server's detectors append (`continues` in
+    `detect.rs`). It answers `"start_over"`, and judges none of the records it was handed, when
+    one of them cannot be judged that way:
+
+    - a row of an attempt that is not the newest (a late row of a replaced attempt);
+    - a row at or before the newest step judged: a later attempt that replaces steps judged, a row
+      that came late, a step written twice;
+    - a step that is not an `int` (and so might not keep the rules' order), here or in a feed before;
+    - a whole-run fact that changes: a router not seen before or larger than before, or the first
+      record that clips (its gradient series is the whole run's).
+
+    A new attempt whose first step is after every step judged continues. After `"start_over"` the
+    judge refuses to be fed (`RuntimeError`) and `evidence()` is still the evidence of the records
+    it judged; `why` says what was refused. The caller makes a new judge and feeds it the rank's
+    records **from the first, in one feed**, since a first feed takes any order: fed again in pieces
+    from the first, the same row would be refused again.
+
+    Records of another rank (with `rank` given, only their ranks are noted, as `ranks_in_source`),
+    of several ranks (no `rank`) or of several runs raise the `ValueError` `build_evidence` raises,
+    and so does every later call; a record whose identity is not valid raises `MalformedRecordError`,
+    named by its place among every record fed.
+    """
+
+    def __init__(
+        self,
+        *,
+        rank: int | None = None,
+        overload_threshold: float = OVERLOAD_THRESHOLD,
+        drift_tolerance: float = DRIFT_TOLERANCE,
+        starve_window: int = STARVE_WINDOW,
+        starve_ratio: float = STARVE_RATIO,
+        top_k: int | Mapping[str, int] | None = None,
+        update_window: int = UPDATE_WINDOW,
+    ) -> None:
+        check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
+                         starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
+                         update_window=update_window, none_given=True)
+        self.rank = rank
+        self.options: dict[str, Any] = {
+            "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
+            "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+            "update_window": update_window,
+        }
+        self.state = "ok"
+        self.why: str | None = None  # what a "start_over" refused
+        self.handed: list[dict[str, Any]] | None = None  # the last `samples` list given out
+        self._error: BaseException | None = None
+        self._given = 0  # records handed to `feed`, for the place a malformed one is named by
+        self._held: set[int] = set()  # every rank of the training records handed (`ranks_in_source`)
+        self._ranks: set[int] = set()  # the ranks judged: one at most
+        self._runs: set[Any] = set()  # the runs of the training records judged
+        self._scalar_runs: dict[Any, set[Any]] = {}  # the runs of the scalar-only records, by rank
+        self._started = False
+        # TEMPORARY (lane 1, step by step): the records the rules not yet kept in states read.
+        self._every: list[dict[str, Any]] = []
+        self._records: list[dict[str, Any]] = []
+
+    # --- feeding ---------------------------------------------------------------------------
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> str:
+        """Judges `records`, the next records of the rank in the order they were written: "ok", or
+        "start_over" when they cannot be judged forward (the class docstring)."""
+        if self._error is not None:
+            raise self._error
+        if self.state != "ok":
+            raise RuntimeError(
+                f"this RankJudge answered \"start_over\" ({self.why}): make a new one and feed it the rank's"
+                " records from the first, in one feed")
+        given: list[dict[str, Any]] = []
+        try:
+            for item in records:
+                check_identity(item, in_list(self._given))
+                self._given += 1
+                given.append(dict(item))
+        except Exception as error:
+            self._error = error
+            raise
+        training, scalar_only = set_apart_scalars(given)
+        self._held.update(int(r.get("rank", 0)) for r in training)
+        if self.rank is not None:
+            training = [r for r in training if r.get("rank", 0) == self.rank]
+            scalar_only = [r for r in scalar_only if r.get("rank", 0) == self.rank]
+        ranks = self._ranks | {int(r.get("rank", 0)) for r in training}
+        for record in scalar_only:
+            self._scalar_runs.setdefault(record.get("rank", 0), set()).add(_run_of(record))
+        runs = self._runs | {_run_of(r) for r in training}
+        try:
+            if len(ranks) > 1:
+                raise ValueError(f"these records come from ranks {sorted(ranks)}; pass rank= to read one of them")
+            scalar_runs = (set().union(*self._scalar_runs.values()) if not ranks
+                           else self._scalar_runs.get(next(iter(ranks)), set()))
+            check_one_run([{"run_id": run} for run in runs | scalar_runs])
+        except ValueError as error:
+            self._error = error
+            raise
+        state = self._take(training)
+        if state == "ok":
+            self._ranks, self._runs = ranks, runs
+        return state
+
+    def _take(self, records: list[dict[str, Any]]) -> str:
+        """Judges training records of the one rank and run, checked and copied already."""
+        if self.state != "ok":
+            raise RuntimeError(f"this RankJudge answered \"start_over\" ({self.why})")
+        if not records:
+            return "ok"
+        if not self._started:
+            self._started = True
+            self._first(records)
+            return "ok"
+        why = self._refused(records)
+        if why is not None:
+            self.state, self.why = START_OVER, why
+            return START_OVER
+        self._append(records)
+        return "ok"
+
+    def _first(self, every: list[dict[str, Any]]) -> None:
+        records = sorted(resolve_attempts(every), key=lambda r: int(r["step"]))
+        self._every = list(every)
+        self._records = records
+        self._attempts = dict.fromkeys(r.get("attempt", 0) for r in every)
+        self._whole_steps = all(type(r["step"]) is int for r in every)
+        self._last_step = max((r["step"] for r in records), default=None) if self._whole_steps else None
+        self._router_sizes = _router_sizes(records)
+        self._grad_key = _gradient_key(records)
+        options = self.options
+        self.moe = _MoeSamples(dict(self._router_sizes), {}, options["overload_threshold"],
+                               _fixed_top_k(self._router_sizes, options["top_k"]))
+        self.starved = _StarvedMarks(options["starve_window"], options["starve_ratio"])
+        self.starved_firsts = _StarvedFirsts()
+        self.starts = _RouterStarts()
+        self.grad = _GradSpikes(self._grad_key)
+        self.activation = _ActivationAnomalies()
+        self.non_finite = _NonFinite()
+        self._feed_rules(records)
+
+    def _refused(self, records: list[dict[str, Any]]) -> str | None:
+        """Why `records` cannot be judged forward, or None."""
+        if not self._whole_steps:
+            return "a step that is not a whole number"
+        attempts = list(self._attempts)
+        newest = attempts[-1]
+        last = self._last_step
+        for record in records:
+            step = record["step"]
+            if type(step) is not int:
+                return "a step that is not a whole number"
+            attempt = record.get("attempt", 0)
+            if attempt != newest:
+                if attempt in attempts:
+                    return "a row of an attempt that is not the newest"
+                attempts.append(attempt)
+                newest = attempt
+            if last is not None and step <= last:
+                return "a row at or before a step judged"
+            last = step
+        sizes = self._router_sizes
+        for name, size in _router_sizes(records).items():
+            if name not in sizes or size > sizes[name]:
+                return "a whole-run fact changed"
+        if self._grad_key != "clip_grad_norm" and _gradient_key(records) == "clip_grad_norm":
+            return "a whole-run fact changed"
+        return None
+
+    def _append(self, records: list[dict[str, Any]]) -> None:
+        for record in records:
+            self._attempts.setdefault(record.get("attempt", 0))
+        self._last_step = records[-1]["step"]
+        self._every.extend(records)
+        self._records.extend(records)
+        self._feed_rules(records)
+
+    def _feed_rules(self, records: list[dict[str, Any]]) -> None:
+        """Feeds the rules kept in states the records that count, in step order."""
+        made = self.moe.feed(records)
+        self.starved.feed(made)
+        self.starved_firsts.feed(made)
+        self.starts.feed(made)
+        self.grad.feed(records)
+        self.activation.feed(records)
+        self.non_finite.feed(records)
+
+    # --- what was judged ---------------------------------------------------------------------
+
+    def evidence(self) -> dict[str, Any]:
+        """`build_evidence` on every record fed, with the same options."""
+        if self._error is not None:
+            raise self._error
+        return _build_evidence([], None, judge=self, rank=self.rank, **self.options)
+
+    def _ruled(self) -> dict[str, Any]:
+        """What the rules found, as `_build_evidence` puts it into the evidence: the samples, the
+        incidents of the rules in their order, `not_checked`, the kind checks, each judged resume's
+        `tensors` and the routers."""
+        if not self._started:
+            self._first([])
+        options = self.options
+        records, every_attempt = self._records, self._every
+        router_sizes = self._router_sizes
+        routers = list(router_sizes)
+        router_top_k = _router_top_k(records, routers, options["top_k"])
+        self.handed = list(self.moe.samples)
+        samples = self.handed
+        incidents: list[dict[str, Any]] = []
+        moe_hit = self.starts.first()
+        if moe_hit is not None:
+            incidents.append(
+                {
+                    "kind": "moe_imbalance",
+                    "step": moe_hit["step"],
+                    "layer": moe_hit["layer"],
+                    "router": moe_hit.get("router", f"layer-{moe_hit['layer']:02}"),
+                    "diversity": moe_hit["diversity"],
+                    "overloaded": moe_hit["overloaded"],
+                    "dead": moe_hit["dead"],
+                    # A router collapsed since its first step: when it began is `step`, when it
+                    # became reportable is `reportable_step` (rules contract, part 3).
+                    **{key: moe_hit[key] for key in ("since_start", "reportable_step") if key in moe_hit},
+                }
+            )
+        starved_hit = self.starved_firsts.result()
+        if starved_hit is not None:
+            incidents.append(starved_hit)
+        grad_hit = self.grad.result()
+        update_judged = _update_spikes_judged(records, window=options["update_window"])
+        for detector in (
+            lambda found: grad_hit, lambda found: update_judged[0],
+            detect_stalled_weights, detect_repeated_steps, detect_loss_scale_trouble,
+        ):
+            # Only this detector looks at what a later attempt replaced.
+            detector_records = every_attempt if detector is detect_repeated_steps else records
+            hit = detector(detector_records)
+            if hit is not None:
+                incidents.append(hit)
+        not_checked: list[dict[str, Any]] = []
+        tensor_entries: list[dict[str, Any]] = []  # each judged resume's `tensors` (`checkpoint_tensors`)
+        resume_hit = detect_resume_lr_changes(every_attempt, not_checked=not_checked)
+        if resume_hit is not None:
+            incidents.append(resume_hit)
+        incidents.extend(hit for hit in detect_resume_state(
+            every_attempt, not_checked=not_checked, tensors=tensor_entries) if hit is not None)
+        for data_detector in (detect_data_stalled, detect_epoch_order_repeated):
+            data_hit = data_detector(records)
+            if data_hit is not None:
+                incidents.append(data_hit)
+        incidents.extend(self.activation.result())
+        incidents.extend(detect_attention_anomalies(records, not_checked=not_checked))
+        non_finite_hit = self.non_finite.result()
+        if non_finite_hit is not None:
+            incidents.append(non_finite_hit)
+        incidents.extend(detect_system_incidents(records, not_checked))
+        refused = refused_routers_not_checked(records)
+        if refused is not None:
+            not_checked.append(refused)
+        # Routers recorded with no tokens on any step (section 8): right after the refused ones.
+        unread_routers = routers_not_read_not_checked(records)
+        if unread_routers is not None:
+            not_checked.append(unread_routers)
+        not_read = update_not_read_not_checked(records)
+        if not_read is not None:
+            not_checked.append(not_read)
+        # Right after `update_size`, the other entry of `update_spike`, and before `gradients`: where
+        # the server puts it (WAVE_AE_CONTRACT.md, `clip_groups_beside_other_entries`).
+        clip_groups = update_spike_not_checked(update_judged[1])
+        if clip_groups is not None:
+            not_checked.append(clip_groups)
+        grads_unread = grads_not_read_not_checked(records)
+        if grads_unread is not None:
+            not_checked.append(grads_unread)
+        layers_unread = layers_not_read_not_checked(records)
+        if layers_unread is not None:
+            not_checked.append(layers_unread)
+        rank_checks = kind_checks(input_counts(records), not_checked, starve_window=options["starve_window"],
+                                  update_window=options["update_window"])
+        _name_starting_state(rank_checks, self.starts.starting())
+        # The Python detectors' own: under the Rust ones the server's report names them.
+        name_gradients_not_judged(rank_checks, not_checked)
+        name_modules_not_judged(rank_checks, not_checked)
+        return {
+            "samples": samples, "incidents": incidents, "not_checked": not_checked, "rank_checks": rank_checks,
+            "tensors": tensor_entries, "routers": routers, "expert_count": max(router_sizes.values(), default=0),
+            "router_top_k": router_top_k,
+        }
+
+    def _parts(self) -> dict[str, Any]:
+        """The rest of the evidence that is read from the records (`_record_parts`)."""
+        return _record_parts(self._records, self._every, self.options["drift_tolerance"])
+
+
+def _record_parts(records: list[dict[str, Any]], every_attempt: list[dict[str, Any]],
+                  drift_tolerance: float) -> dict[str, Any]:
+    """What `_build_evidence` reads from the records besides the rules' incidents, under either
+    detectors: `records` the records that count in step order, `every_attempt` every record as
+    written. `newest_ts` and `context` are functions, called only where needed."""
+    observed = any(_observation(r) is not None for r in every_attempt)
+    return {
+        "last_step": max((int(r["step"]) for r in records), default=0),
+        "newest_ts": lambda: _newest_stamp(records),
+        "drift_hit": _replica_drift(records, drift_tolerance),
+        "replica": _replica_judged(every_attempt, drift_tolerance, None) if observed else None,
+        "replica_records": (sum(_observation(r) is not None or _held_spread_table(r) is not None for r in records)
+                            if observed else 0),
+        "has_scalars": any(record.get("scalars") for record in records),
+        "context": lambda step: scalar_context(records, step),
+        "run_id": records[0].get("run_id") if records else None,
+        "trends": weight_norm_trends(records),
+        "head_trends": head_logit_trends(records),
+        "memory": latest_memory(records),
+        "moe_source": moe_source(records),
+        "skipped_updates": skipped_updates(records),
+        "superseded": superseded_rows(every_attempt),
+        "measurements": measurement_blocks(records),
+        "steps_judged": bool(records),
+        "attempt": newest_attempt(records),
+    }
 
 
 def build_evidence(
@@ -8302,13 +8610,15 @@ def _build_evidence(
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
     follow: Any = None,
     identity_checked: bool = False,
+    judge: "RankJudge | None" = None,
 ) -> dict[str, Any]:
     """`build_evidence`, with the states of the detectors that read every record kept in `memo` when
     one is given (`watch`), and else in a state made for this read (lane AD11). With the Rust
     detectors, `follow` (a `server_detect.FollowedDetect`, `watch`) keeps the binary's detectors
     between looks and judges only what was appended; without it, `server_report` judges every record.
     `identity_checked` says the records handed in were checked already (`watch`: its `_Tail` checks
-    each as it reads it), so they are copied and not checked again."""
+    each as it reads it), so they are copied and not checked again. `judge` is a `RankJudge` whose
+    records are the source (`RankJudge.evidence`): nothing is read, and its rules' states are used."""
     # "auto" becomes one of the two here. One frame deeper than before lane AD11 put `build_evidence`
     # in front of this function, so the warning still names the caller's file (wave AD's seam).
     detectors = _detectors_option(detectors, server_binary, stacklevel=4)
@@ -8317,13 +8627,21 @@ def _build_evidence(
                      starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
                      update_window=update_window, none_given=True)
     held_ranks: list[int] | None = None
+    if judge is not None:
+        every_attempt = []
+        left_out = 0
+        ranks = sorted(judge._ranks)
+        if rank is not None:
+            held_ranks = sorted(judge._held)
     # The training records alone are judged: no engine judges a scalar-only record, and none is a
     # step, so the evidence is the training records' (WAVE_AL_CONTRACT.md section 4.6, Q4 a). A file's
     # or a list's scalar-only records are read too, and set apart only once the records are known to
     # be of one run, theirs included, as `scalar_series` and the MCP series check them (BUG-29). A
     # store's `scalars-*` objects are not read for it: a store's rank folder is of one run.
     whole = not (isinstance(source, (str, Path)) and Path(source).is_dir())
-    if rank is not None and whole:
+    if judge is not None:
+        pass  # read by the judge as it was fed
+    elif rank is not None and whole:
         # A file or list is read whole either way: the ranks it holds are kept, so the evidence
         # can say it judged one of several (L21). A store's rank folder holds one rank.
         everything, left_out = _load_counted(source, None, checked=identity_checked, scalars=True)
@@ -8331,30 +8649,33 @@ def _build_evidence(
         own = [r for r in everything if r.get("rank", 0) == rank]
     else:
         own, left_out = _load_counted(source, rank, checked=identity_checked, scalars=whole)
-    every_attempt, scalar_only = set_apart_scalars(own)
-    if attempt_order:
-        every_attempt = in_attempt_order(every_attempt, attempt_order)
-    ranks = sorted({int(r.get("rank", 0)) for r in every_attempt})
-    if len(ranks) > 1:
-        raise ValueError(f"these records come from ranks {ranks}; pass rank= to read one of them")
-    # The judged rank's scalar-only records: another rank's are that rank's.
-    check_one_run([*every_attempt, *(r for r in scalar_only if not ranks or r.get("rank", 0) == ranks[0])])
-    # Lane W3's step-order rule: the effective run is judged in step order, rows of one step in
-    # the order they arrived (a stable sort). Arrival order stays in `every_attempt`, for the
-    # analyses that are about arrival (which attempt came first, repeats, resumes).
-    records = sorted(resolve_attempts(every_attempt), key=lambda r: int(r["step"]))
-    router_sizes = _router_sizes(records)
-    routers = list(router_sizes)
-    expert_count = max(router_sizes.values(), default=0)
-    router_top_k = _router_top_k(records, routers, top_k)
+    if judge is None:
+        every_attempt, scalar_only = set_apart_scalars(own)
+        if attempt_order:
+            every_attempt = in_attempt_order(every_attempt, attempt_order)
+        ranks = sorted({int(r.get("rank", 0)) for r in every_attempt})
+        if len(ranks) > 1:
+            raise ValueError(f"these records come from ranks {ranks}; pass rank= to read one of them")
+        # The judged rank's scalar-only records: another rank's are that rank's.
+        check_one_run([*every_attempt, *(r for r in scalar_only if not ranks or r.get("rank", 0) == ranks[0])])
     samples: list[dict[str, Any]]
     incidents: list[dict[str, Any]]
     not_checked: list[dict[str, Any]]
     rank_checks: dict[str, dict[str, Any]]
     from_rust: list[dict[str, Any]] | None = None
     tensor_entries: list[dict[str, Any]] = []  # each judged resume's `tensors` (`checkpoint_tensors`)
+    report: Mapping[str, Any] = {}
     if detectors == "rust" and every_attempt:
         from .server_detect import server_report
+
+        # Lane W3's step-order rule: the effective run is judged in step order, rows of one step in
+        # the order they arrived (a stable sort). Arrival order stays in `every_attempt`, for the
+        # analyses that are about arrival (which attempt came first, repeats, resumes).
+        records = sorted(resolve_attempts(every_attempt), key=lambda r: int(r["step"]))
+        router_sizes = _router_sizes(records)
+        routers = list(router_sizes)
+        expert_count = max(router_sizes.values(), default=0)
+        router_top_k = _router_top_k(records, routers, top_k)
 
         asked = {
             "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
@@ -8414,87 +8735,26 @@ def _build_evidence(
         # names `modules_not_judged` and `starting_state`. Before wave AF a second pass here added
         # Python's entry to a report that had none, for a server that did not read the key yet
         # (WAVE_AF_CONTRACT.md, section 2, "the stale post-pass"): one rule, the server's.
+        parts = _record_parts(records, every_attempt, drift_tolerance)
     else:
-        # The detectors that read every record are kept in states (`_Incremental`): `watch` keeps one
-        # between looks and feeds it each look's new records; a single read starts one here.
-        judged = (memo if memo is not None else _Incremental()).judge(
-            records, router_sizes=router_sizes, router_top_k=router_top_k, overload_threshold=overload_threshold,
-            starve_window=starve_window, starve_ratio=starve_ratio,
-            options=(drift_tolerance, _top_k_option(top_k), update_window), top_k=top_k)
-        samples = judged["samples"]
-        incidents = []
-        moe_hit = judged["moe_hit"]
-        if moe_hit is not None:
-            incidents.append(
-                {
-                    "kind": "moe_imbalance",
-                    "step": moe_hit["step"],
-                    "layer": moe_hit["layer"],
-                    "router": moe_hit.get("router", f"layer-{moe_hit['layer']:02}"),
-                    "diversity": moe_hit["diversity"],
-                    "overloaded": moe_hit["overloaded"],
-                    "dead": moe_hit["dead"],
-                    # A router collapsed since its first step: when it began is `step`, when it
-                    # became reportable is `reportable_step` (rules contract, part 3).
-                    **{key: moe_hit[key] for key in ("since_start", "reportable_step") if key in moe_hit},
-                }
-            )
-        starved_hit = judged["starved_hit"]
-        if starved_hit is not None:
-            incidents.append(starved_hit)
-        update_judged = _update_spikes_judged(records, window=update_window)
-        for detector in (
-            lambda found: judged["grad_hit"], lambda found: update_judged[0],
-            detect_stalled_weights, detect_repeated_steps, detect_loss_scale_trouble,
-        ):
-            # Only this detector looks at what a later attempt replaced.
-            detector_records = every_attempt if detector is detect_repeated_steps else records
-            hit = detector(detector_records)
-            if hit is not None:
-                incidents.append(hit)
-        not_checked = []
-        resume_hit = detect_resume_lr_changes(every_attempt, not_checked=not_checked)
-        if resume_hit is not None:
-            incidents.append(resume_hit)
-        incidents.extend(hit for hit in detect_resume_state(
-            every_attempt, not_checked=not_checked, tensors=tensor_entries) if hit is not None)
-        for data_detector in (detect_data_stalled, detect_epoch_order_repeated):
-            data_hit = data_detector(records)
-            if data_hit is not None:
-                incidents.append(data_hit)
-        incidents.extend(judged["activation"])
-        incidents.extend(detect_attention_anomalies(records, not_checked=not_checked))
-        non_finite_hit = judged["non_finite_hit"]
-        if non_finite_hit is not None:
-            incidents.append(non_finite_hit)
-        incidents.extend(detect_system_incidents(records, not_checked))
-        refused = refused_routers_not_checked(records)
-        if refused is not None:
-            not_checked.append(refused)
-        # Routers recorded with no tokens on any step (section 8): right after the refused ones.
-        unread_routers = routers_not_read_not_checked(records)
-        if unread_routers is not None:
-            not_checked.append(unread_routers)
-        not_read = update_not_read_not_checked(records)
-        if not_read is not None:
-            not_checked.append(not_read)
-        # Right after `update_size`, the other entry of `update_spike`, and before `gradients`: where
-        # the server puts it (WAVE_AE_CONTRACT.md, `clip_groups_beside_other_entries`).
-        clip_groups = update_spike_not_checked(update_judged[1])
-        if clip_groups is not None:
-            not_checked.append(clip_groups)
-        grads_unread = grads_not_read_not_checked(records)
-        if grads_unread is not None:
-            not_checked.append(grads_unread)
-        layers_unread = layers_not_read_not_checked(records)
-        if layers_unread is not None:
-            not_checked.append(layers_unread)
-        rank_checks = kind_checks(
-            input_counts(records), not_checked, starve_window=starve_window, update_window=update_window)
-        _name_starting_state(rank_checks, judged["starting"])
-        # The Python detectors' own: under the Rust ones the server's report names them (above).
-        name_gradients_not_judged(rank_checks, not_checked)
-        name_modules_not_judged(rank_checks, not_checked)
+        # The rules are judged by a `RankJudge`: `watch` keeps one between looks (`_Incremental`)
+        # and feeds it each look's new records; `RankJudge.evidence` hands its own; a single read
+        # feeds a new one every record (lane 1 of the one-engine work).
+        if judge is None:
+            options = {"overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
+                       "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+                       "update_window": update_window}
+            if memo is not None:
+                judge = memo.judge(every_attempt, options)
+            else:
+                judge = RankJudge(**options)
+                judge._take(every_attempt)
+        ruled = judge._ruled()
+        samples, incidents, not_checked, rank_checks = (
+            ruled["samples"], ruled["incidents"], ruled["not_checked"], ruled["rank_checks"])
+        tensor_entries = ruled["tensors"]
+        routers, expert_count, router_top_k = ruled["routers"], ruled["expert_count"], ruled["router_top_k"]
+        parts = judge._parts()
     status = read_watchdog(watchdog if watchdog is not None else _watchdog_beside(source))
     # A status is expected where a server stores the run (a directory of its parts, or one
     # part) or when one was named. A local file or a list of records has no server to miss.
@@ -8503,9 +8763,8 @@ def _build_evidence(
     )
     stream_incidents = detect_watchdog_incidents(status)
     incidents.extend(stream_incidents)
-    last_step = max((int(r["step"]) for r in records), default=0)
-    def newest_ts() -> float | None:
-        return _newest_stamp(records)
+    last_step = parts["last_step"]
+    newest_ts = parts["newest_ts"]
 
     traincheck_summary, recorder_summary = _check_other_sources(
         incidents, stream_incidents, not_checked, last_step=last_step, newest_ts=newest_ts,
@@ -8514,7 +8773,7 @@ def _build_evidence(
     if from_rust is not None:
         drift_hit = next((i for i in from_rust if i.get("kind") == "replica_drift"), None)
     else:
-        drift_hit = _replica_drift(records, drift_tolerance)
+        drift_hit = parts["drift_hit"]
     if drift_hit is not None:
         incidents.append(drift_hit)
     # The ranks' replica observations (SDK-22). Every record as written, in attempt order: a rank's
@@ -8522,31 +8781,31 @@ def _build_evidence(
     # records compare with no other rank, so they raise nothing here and the kind's entry says
     # which ranks were not in the records read; the gathered spreads above are judged as before.
     replica: dict[str, Any] | None = None
-    if any(_observation(r) is not None for r in every_attempt):
-        result, replica_details = _replica_judged(every_attempt, drift_tolerance, None)
+    if parts["replica"] is not None:
+        result, replica_details = parts["replica"]
         replica = _replica_object(result, drift_tolerance)
         observed_hit = _replica_incident(replica, replica_details)
         if observed_hit is not None:
             incidents.append(observed_hit)
         rank_checks["replica_drift"] = replica_kind_check(
             rank_checks["replica_drift"], replica, all_ranks=False,
-            records=sum(_observation(r) is not None or _held_spread_table(r) is not None for r in records),
+            records=parts["replica_records"],
             held_ranks=held_ranks or ())
 
-    if any(record.get("scalars") for record in records):
+    if parts["has_scalars"]:
         rust_made = {id(incident) for incident in from_rust or ()}  # these carry their scalars already
         for incident in incidents:
             if id(incident) in rust_made:
                 continue
-            context = scalar_context(records, incident["step"])
+            context = parts["context"](incident["step"])
             if context:
                 incident["scalars"] = context
     with_classes(incidents)
 
-    run_id = records[0].get("run_id") if records else None
-    trends = weight_norm_trends(records)
-    head_trends = head_logit_trends(records)
-    memory = latest_memory(records)
+    run_id = parts["run_id"]
+    trends = parts["trends"]
+    head_trends = parts["head_trends"]
+    memory = parts["memory"]
     evidence = {
         "schema_version": 1,
         "run_id": run_id,
@@ -8562,7 +8821,7 @@ def _build_evidence(
         "expert_count": expert_count,
         "router_names": routers,
         # How each router's counts reached the capture (rules contract, part 7), where it said.
-        **({"moe_source": sourced} if (sourced := moe_source(records)) else {}),
+        **({"moe_source": sourced} if (sourced := parts["moe_source"]) else {}),
         "overload_threshold": overload_threshold,
         "top_k": router_top_k,
         "starve_window": starve_window,
@@ -8586,7 +8845,7 @@ def _build_evidence(
         # Skipped updates by who reported them: the server's, else counted here (contract, section 1).
         **({"skipped_updates": skipped} if (skipped := (
             dict(report["skipped_updates"]) if from_rust is not None and isinstance(report.get("skipped_updates"), Mapping)
-            else skipped_updates(records))) else {}),
+            else parts["skipped_updates"])) else {}),
         # What each judged resume's load said of the checkpoint's tensors (CHECKPOINT_TENSOR_CONTRACT.md,
         # section 4): the server's block, else built here; only where a load recorded `tensors`.
         **({"checkpoint_tensors": tensors_block} if (tensors_block := (
@@ -8594,11 +8853,11 @@ def _build_evidence(
             if from_rust is not None else checkpoint_tensors_block(tensor_entries))) else {}),
         **({"lines_left_out": left_out} if left_out else {}),
         # Rows of an attempt after a later attempt's first row (contract 1): kept, not progress.
-        **({"superseded_rows": late} if (late := superseded_rows(every_attempt)) else {}),
+        **({"superseded_rows": late} if (late := parts["superseded"]) else {}),
         **({"weight_trends": trends} if trends else {}),
         # The four measurements (rules contract, part 6), made here from the records under either
         # detectors, as `weight_trends` is.
-        **measurement_blocks(records),
+        **parts["measurements"],
         **({"head_trends": head_trends} if head_trends else {}),
         **({"memory": memory} if memory else {}),
         **({"flight_recorder": recorder_summary} if recorder_summary else {}),
@@ -8615,8 +8874,8 @@ def _build_evidence(
     # Every kind, in the order `INCIDENT_CLASSES` lists them, none called not configured beside its incident.
     evidence["kind_checks"] = checked_where_reported(
         {kind: {**rank_checks, **others}[kind] for kind in INCIDENT_CLASSES}, incidents)
-    evidence["run_state"] = _per_rank_run_state(evidence, status, _status_age(status), steps_judged=bool(records),
-                                                attempt=newest_attempt(records))
+    evidence["run_state"] = _per_rank_run_state(evidence, status, _status_age(status), steps_judged=parts["steps_judged"],
+                                                attempt=parts["attempt"])
     ended = _records_file(source, records_file)
     return with_writers(evidence, writers_block(ended) if ended else None)
 
