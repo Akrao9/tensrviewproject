@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("pyarrow.flight", reason="the flight extra is not installed")
+pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
 import pyarrow.parquet as pq  # noqa: E402
 
 import conftest  # noqa: E402
@@ -36,7 +36,8 @@ import record_generator  # noqa: E402
 
 _named = os.environ.get(conftest.SERVER_BIN_ENV)
 BINARY = Path(_named) if _named else conftest.built_server_binary()
-pytestmark = pytest.mark.skipif(BINARY is None or not BINARY.is_file(), reason="no built server under server/target")
+pytestmark = pytest.mark.skipif(BINARY is None or not BINARY.is_file(),
+                                reason="tensorquill-server is not built")
 FOLDER_CASES = json.loads((HERE / "fixtures" / "folder_route" / "cases.json").read_text())["cases"]
 
 

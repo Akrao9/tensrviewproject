@@ -15,6 +15,7 @@ import bisect
 import contextvars
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -3289,9 +3290,19 @@ class _Tail:
     place of the same length and the same ends. An append, which also moves the time, grows the file
     and is still read as an append, from the offset. A `touch` that changes no byte is read again
     and gives the same records. A `.jsonl.gz` file in that case is read again whole and its bytes
-    compared with the ones read (a SHA-256 kept as they are read): read again from the start only
-    if one changed, so a writer killed in a write before its first byte (which moves the time and
-    adds nothing) is no rewrite.
+    `[0, offset)` compared with the ones read (a SHA-256 of exactly the bytes decoded, kept as they
+    are read): read again from the start only if one of them changed, so a write stopped by the
+    writer's death before its first byte, which can move the time and add nothing, is no rewrite.
+    What is known of that: Linux's buffered write path (ext4's and the generic one) updates the time
+    before it copies and returns having written nothing when a fatal signal is pending, read from
+    the kernel's source on Nov 29, 2026 and not measured on Linux; on macOS (APFS) a write that
+    failed with EFAULT and wrote no byte moved the time too (measured Nov 29, 2026); other
+    filesystems may differ. A rewrite of a gzip file's bytes after the offset (a member not yet
+    complete) no longer reads it again from the start, as it did before; the records are the same
+    either way. The cost: each move of the time without growth reads `[0, offset)` whole once (512
+    MiB took 0.26 s from the page cache on an M1 Pro, Nov 29, 2026); where the time moves before
+    every look (some network or FUSE filesystems, or a process that touches the file) that is every
+    look, and a file of several GB on a network filesystem can take seconds a look.
 
     The limit: a rewrite in place that keeps the same file, at least the same length, the same
     first and last CHECKED_BYTES (4 KiB) of what was read, and the same modification time (or one
@@ -3360,8 +3371,8 @@ class _Tail:
                     # Written to since the last read without growing: rewritten in place (EV-07). The
                     # size compared is the file's at that read, not what was read of it, so a last
                     # line finished since is an append. A gzip file is only ever appended to, and a
-                    # write the writer's death cut before its first byte moves the time and adds
-                    # nothing (Linux updates it before copying): its bytes read are compared whole.
+                    # write the writer's death stopped before its first byte can move the time and
+                    # add nothing (see the class's text): its bytes read are compared whole.
                     if is_gzip_records(self.source):
                         return self._rewritten_gzip()
                     return True
@@ -3389,25 +3400,44 @@ class _Tail:
                 left -= len(block)
         return digest.digest() != self._digest.digest()
 
+    GZIP_CHUNK = 4 << 20  # the file's bytes read and decoded at a time by `_poll_gzip`
+
     def _poll_gzip(self) -> list[dict[str, Any]]:
         """The records of the gzip members written since the last read (`sink.read_members`): the
         offset counts the file's bytes and stays at a member's start, so a member still being written
         is read once it is complete. A cut member passed over is one line left out, as a torn line is.
-        The windows compared for a rewrite (`_jsonl_changed`) are of the file's own bytes."""
+        The file's bytes are read once, `GZIP_CHUNK` at a time (more for a member that does not fit),
+        and the members are decoded from those bytes, so the hash (`_digest`) and the windows compared
+        for a rewrite (`_jsonl_changed`) are of exactly the bytes decoded, and a rewrite between two
+        reads cannot be hashed in their place. The offset moves only past bytes hashed: a file cut short
+        meanwhile is read as far as it holds."""
         new: list[dict[str, Any]] = []
+        digest = self._digest.copy()
+        head, last, pieces = self._head, self._last, []
         with self.source.open("rb") as file:
             found = os.fstat(file.fileno())
-            got = read_members(file, self._offset, found.st_size)
-            if got.end > self._offset:
-                file.seek(self._offset)
-                read = file.read(got.end - self._offset)
-                last = read[-self.CHECKED_BYTES:]
-                head = b""
-                if not self._offset:
-                    file.seek(0)
-                    head = file.read(min(got.end, self.CHECKED_BYTES))
+            at, want = self._offset, self.GZIP_CHUNK
+            while at < found.st_size:
+                file.seek(at)
+                chunk = file.read(min(want, found.st_size - at))
+                if not chunk:
+                    break
+                got = read_members(io.BytesIO(chunk), 0, len(chunk))
+                if got.end == 0:
+                    if at + len(chunk) >= found.st_size or len(chunk) < want:
+                        break  # a member not complete at the file's end: waited on
+                    want *= 2  # a member, or a cut one and the member after it, longer than the chunk
+                    continue
+                used = chunk[: got.end]
+                digest.update(used)
+                if len(head) < self.CHECKED_BYTES and at < self.CHECKED_BYTES:
+                    head += used[: self.CHECKED_BYTES - len(head)]
+                last = (last + used[-self.CHECKED_BYTES:])[-self.CHECKED_BYTES:]
+                pieces.append(got.data)
+                at += got.end
+                want = self.GZIP_CHUNK
         self._size_and_time = (found.st_size, found.st_mtime_ns)
-        whole = got.data.splitlines()
+        whole = b"".join(pieces).splitlines()
         for number, line in enumerate(whole, self._lines + 1):
             if line.strip():
                 try:
@@ -3420,13 +3450,11 @@ class _Tail:
                 else:
                     self.left_out += 1  # a cut member, or a line torn inside one: counted, and said
         self._lines += len(whole)
-        if got.end > self._offset:
+        if at > self._offset:
             if not self._offset:
                 self._file = (found.st_dev, found.st_ino)
-                self._head = head
-            self._digest.update(read)
-            self._offset = got.end
-            self._last = (self._last + last)[-self.CHECKED_BYTES:]
+            self._head, self._last, self._digest = head, last, digest
+            self._offset = at
         return new
 
     def poll(self) -> bool:
