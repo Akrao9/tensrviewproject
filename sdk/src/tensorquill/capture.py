@@ -2261,6 +2261,7 @@ class Session:
         self._commit_abandoned: tuple[int, int] | None = None
         self._hand_over_saved: tuple[int, list[Any], list[Any]] | None = None
         self._queue_ended = False  # close() has put the writer's end: nothing is put or flushed after it
+        self._close_owed = False  # a close() cut short before the writer was told to end: closed, its end owed
         self._launched: Any = None  # the pinned transfer the hand-over now running started (`_hand_over`)
         self._update_moved = False  # the hand-over now running moved the newest update row to row 0 (`_hand_over`)
         self._update_spare: torch.Tensor | None = None  # row 0 of `_ring_update` as it was before that move
@@ -3436,17 +3437,21 @@ class Session:
         """At `close()`: what was logged since the last step ended goes on the newest step in memory,
         but for a name that step already holds (a loop that logs its loss after `optimizer.step()`
         has every loss one step late, and the last one pending: it does not replace the step's own)."""
-        pending, self._pending_scalars = self._pending_scalars, {}
+        pending = self._pending_scalars
         if not pending:
             return
+        # Cleared only once attached (or said left out), so a close() cut short here keeps it pending for the close
+        # that finishes; attaching again adds nothing, since a name the step holds is not replaced.
         row = self._newest_scalars()
         if row is None:
             self._no_step_for(pending, "close")
+            self._pending_scalars = {}
             return
         added = {name: value for name, value in pending.items() if name not in row}
         if added:
             self._ring_scalars[-1] = {**row, **added}
             self._mark_held("scalars")
+        self._pending_scalars = {}
 
     def _log_mirrored(self, values: dict[str, Any]) -> None:
         """`log(values)` for a value the mirror brought from a tracker's call (`mirror._log_into`): the
@@ -5499,59 +5504,64 @@ class Session:
         the writer has ended, and not at all when capture has stopped by then (`_no_step_for`): the
         stop's warning is then the one thing `close()` says, whether the sink's failure came before
         `close()` or during it."""
-        if self._closed:
+        if self._closed and not self._close_owed:
             return
-        self._closed = True
+        self._closed, self._close_owed = True, False
         _open_sessions.discard(self)  # closed now: the `atexit` close passes it by
-        for undo in (
-            lambda: datawait.unwatch(self),
-            lambda: [handle.remove() for handle in self._optimizer_handles],
-            lambda: _unwatch_clipping(self),
-            self._unwatch_scaler,
-            self._unwatch_mirror,
-        ):
-            try:
-                undo()
-            except Exception:  # noqa: BLE001
-                pass
+        # From here to the writer being told to end, an exception raised into this thread (a second Ctrl-C, a signal
+        # whose handler raises while a handler's close() runs) undoes this close: it stays closed to every other
+        # call (no step, `log`, `data` or `flush()` is taken), and owes its end (`_close_owed`), so a later
+        # close(), the job's or the atexit one, runs it again: it flushes what is left (a cut hand-over is set back,
+        # `_hand_over`; a value pending stays pending, `_attach_pending`) and closes. Not undone: a cut in the call
+        # that tells the writer to end (`offer`) or after it, while close() waits for the writer up to its bound, where
+        # a second Ctrl-C most likely lands: the steps already handed over are written as far as the writer gets
+        # before the process exits, and the file reads as not closed.
         try:
-            forked = os.getpid() != self._pid
-        except Exception:  # noqa: BLE001
-            forked = False
-        if forked:
-            # The file, its marker, the sink and the stream are the parent's; this process's
-            # copies of the queue and the ring are dropped with the session.
-            self._replica_group = None
-            return
-        # Called from a signal handler in the middle of a step's end: that step is taken back, or the hand-over under
-        # way set back, before the ring is flushed (`_entered_inside_step_end`).
-        _, abandon = self._entered_inside_step_end("close()")
-        # Everything close() waits for shares this one budget: the writer, the beat file's last beat and the
-        # stop notice (`_seconds`: less, from the `atexit` close's own budget).
-        budget = CLOSE_SECONDS if _seconds is None else max(0.0, min(CLOSE_SECONDS, _seconds))
-        deadline = time.monotonic() + budget
-        if not self._stopped:
-            self._close_by = deadline  # the last block may wait for room, up to the deadline (`_put`)
-            self._close_said = []  # a value left out for want of a step is said below, unless capture stops
+            for undo in (
+                lambda: datawait.unwatch(self),
+                lambda: [handle.remove() for handle in self._optimizer_handles],
+                lambda: _unwatch_clipping(self),
+                self._unwatch_scaler,
+                self._unwatch_mirror,
+            ):
+                try:
+                    undo()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
+                forked = os.getpid() != self._pid
+            except Exception:  # noqa: BLE001
+                forked = False
+            if forked:
+                # The file, its marker, the sink and the stream are the parent's; this process's
+                # copies of the queue and the ring are dropped with the session.
+                self._replica_group = None
+                return
+            # Called from a signal handler in the middle of a step's end: that step is taken back, or the hand-over
+            # under way set back, before the ring is flushed (`_entered_inside_step_end`).
+            _, abandon = self._entered_inside_step_end("close()")
+            # Everything close() waits for shares this one budget: the writer, the beat file's last beat and the
+            # stop notice (`_seconds`: less, from the `atexit` close's own budget).
+            budget = CLOSE_SECONDS if _seconds is None else max(0.0, min(CLOSE_SECONDS, _seconds))
+            deadline = time.monotonic() + budget
+            if not self._stopped:
+                self._close_by = deadline  # the last block may wait for room, up to the deadline (`_put`)
+                self._close_said = []  # a value left out for want of a step is said below, unless capture stops
                 self._take_traced_late()
                 self._attach_pending()  # logged after the last step ended: on that step (`log`)
                 self._flush(hold_newest=False)  # the public `flush()` does nothing once closed
                 # No block of step records was left to carry them (no step since the last flush, or
                 # none at all): a block with no steps does (`_decode`).
                 self._put_scalar_records()
-            except BaseException:
-                # An exception raised into this thread before the writer was told to end (a second Ctrl-C, a
-                # signal whose handler raises while a handler's close() runs): this close is undone, so a later
-                # close(), the job's or the atexit one, flushes what is left (a cut hand-over is set back,
-                # `_hand_over`) and closes. The hooks stay off: no step is recorded in between.
-                self._closed, self._close_by, self._close_said = False, None, None
-                _open_sessions.add(self)
-                raise
-        if abandon is not None:
-            self._commit_abandoned = abandon
+            if abandon is not None:
+                self._commit_abandoned = abandon
+            room = max(deadline - time.monotonic(), 0.0)  # inside the undo: its calls are points where a cut can come
+        except BaseException:
+            self._close_owed, self._close_by, self._close_said = True, None, None
+            _open_sessions.add(self)
+            raise
         if not self._stopped:
-            done = self._queue.offer(None, max(deadline - time.monotonic(), 0.0))
+            done = self._queue.offer(None, room)
             self._queue_ended = True
             if done == "locked":
                 self._queue_lost()
@@ -6515,7 +6525,7 @@ def _close_open_sessions() -> None:
     try:
         me = os.getpid()
         with _exit_lock:
-            sessions = [s for s in list(_open_sessions) if not s._closed and s._pid == me]
+            sessions = [s for s in list(_open_sessions) if (not s._closed or s._close_owed) and s._pid == me]
         exception = _uncaught_exception()
         ends = time.monotonic() + EXIT_CLOSE_SECONDS
     except Exception:  # noqa: BLE001  nothing here may change how the interpreter exits
