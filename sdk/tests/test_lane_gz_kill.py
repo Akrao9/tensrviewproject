@@ -24,6 +24,7 @@ turn; the cut at every byte is also tested in `test_lane_gz_records.py` and the 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -314,6 +315,7 @@ def test_a_member_cut_by_the_writer_s_death_at_each_place(tmp_path):
             assert [line + b"\n" for line in lines] == want, cut
             assert tail.restarts == 0, cut
             assert tail.left_out == 1, cut
+            assert tail._digest.digest() == hashlib.sha256(path.read_bytes()[: tail._offset]).digest(), cut
             steps = [json.loads(line)["step"] for line in want if line != sink.CUT_LINE]
             assert [r["step"] for r in tail.records] == steps, cut
             data, cuts = sink.read_records(path)

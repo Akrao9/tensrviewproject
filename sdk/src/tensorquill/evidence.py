@@ -36,6 +36,8 @@ from .identity import (
     MAX_EXPECTED_RANKS, MalformedRecordError, check as check_identity, in_file, in_list, in_part, is_scalar_record,
 )
 from .sink import (
+    MEMBER_MOST_BYTES,
+    _inflate,
     beside_records,
     is_gzip_records,
     is_records_path,
@@ -3276,6 +3278,16 @@ def _write_output(evidence: Mapping[str, Any], path: Path, named: bool, compact_
     return write_compact(evidence, path, window=compact_window, named=named)
 
 
+def _sink_member_length(data: bytes) -> int | None:
+    """The whole length a member of the sink's at the start of `data` declares in its fixed header
+    (`sink.gzip_member`'s TQ field), when it is one and its length is within what a reader takes
+    (`sink.MEMBER_MOST_BYTES` and a MiB more for the deflate data's own overhead); else None."""
+    if len(data) < 20 or data[:4] != b"\x1f\x8b\x08\x04" or data[10:16] != b"\x08\x00TQ\x04\x00":
+        return None
+    length = int.from_bytes(data[16:20], "little")
+    return length if 30 <= length <= MEMBER_MOST_BYTES + (1 << 20) else None
+
+
 class _Tail:
     """Reads what is new in a `.jsonl` file or a directory of Parquet parts.
 
@@ -3302,7 +3314,11 @@ class _Tail:
     either way. The cost: each move of the time without growth reads `[0, offset)` whole once (512
     MiB took 0.26 s from the page cache on an M1 Pro, Nov 29, 2026); where the time moves before
     every look (some network or FUSE filesystems, or a process that touches the file) that is every
-    look, and a file of several GB on a network filesystem can take seconds a look.
+    look, and a file of several GB on a network filesystem can take seconds a look. A gzip file whose
+    offset is followed by nothing complete (a cut tail, a member still being written) costs a look
+    nothing while it is the same file with the same size and the same modification and change
+    times, and one look ahead through that tail, a block at a time, each time one of them changes
+    (`_poll_gzip`).
 
     The limit: a rewrite in place that keeps the same file, at least the same length, the same
     first and last CHECKED_BYTES (4 KiB) of what was read, and the same modification time (or one
@@ -3334,6 +3350,9 @@ class _Tail:
         self._lines = 0  # the lines of the `.jsonl` file read so far: a refusal names the next ones by number
         # A gzip file's bytes read so far, `[0, _offset)`, as one SHA-256 (`_poll_gzip`, `_rewritten_gzip`).
         self._digest: Any = hashlib.sha256()
+        # A gzip file's device, inode, size, modification and change times and offset when nothing complete
+        # followed the offset (`_poll_gzip`).
+        self._stalled: tuple[int, ...] | None = None
 
     def _restart(self) -> None:
         self.records = []
@@ -3347,6 +3366,7 @@ class _Tail:
         self.left_out = 0
         self._lines = 0
         self._digest = hashlib.sha256()
+        self._stalled = None
         self.restarts += 1
 
     @staticmethod
@@ -3406,36 +3426,92 @@ class _Tail:
         """The records of the gzip members written since the last read (`sink.read_members`): the
         offset counts the file's bytes and stays at a member's start, so a member still being written
         is read once it is complete. A cut member passed over is one line left out, as a torn line is.
-        The file's bytes are read once, `GZIP_CHUNK` at a time (more for a member that does not fit),
-        and the members are decoded from those bytes, so the hash (`_digest`) and the windows compared
-        for a rewrite (`_jsonl_changed`) are of exactly the bytes decoded, and a rewrite between two
-        reads cannot be hashed in their place. The offset moves only past bytes hashed: a file cut short
-        meanwhile is read as far as it holds."""
+
+        The bytes are read `GZIP_CHUNK` at a time, and each chunk's members are decoded and hashed from
+        that one read, so the hash (`_digest`, of exactly `[0, offset)`) and the windows compared for a
+        rewrite (`_jsonl_changed`; the first one grows across looks up to 4 KiB while the file is
+        smaller) are of exactly the bytes decoded, and a rewrite between two reads cannot be hashed in
+        their place. Bytes after a chunk's last whole member are read again with the next chunk. A
+        member of the sink's longer than the chunk is read whole once, to the length its header
+        declares (at most `sink.MEMBER_MOST_BYTES` and a MiB), and decoded and hashed from that read: when
+        the chunk's own part of it inflates as good deflate data, once the file holds that length. If
+        that read does not decode and the file ends there, nothing complete is taken to follow the
+        offset (below), with no look ahead; with bytes past it, the look ahead below is made. Any other chunk with no whole member (a cut
+        member before the next one, a member with no TQ field, one past `sink.MEMBER_MOST_BYTES`) is
+        followed by a look ahead through the file, a block at a time (`read_members` to the end of the
+        first complete member), and then that stretch alone is read once and decoded and hashed from
+        that read, so such a member is inflated twice. When nothing complete follows the offset (a cut
+        tail no session followed, a member past the bound, one still being written), that is
+        remembered with the file's device, inode, size, modification and change times, and later looks
+        read nothing until one of them changes (a file put in its place, an append, a rewrite in place,
+        which moves the change time even when the modification time is set back; also a `chmod` or a
+        `touch`, which cost one look and no restart). Each change costs one such look, which reads the
+        tail a block of 1 MiB at a time and holds that block and, for a member that completes, about
+        twice its text while its pieces are joined (`sink._inflate`), the text bounded by
+        `sink.MEMBER_MOST_BYTES`; or, for a sink member longer than the chunk whose start inflates, its
+        declared length read whole (bounded as above). The limit: on a filesystem that reports inode 0
+        and a change time that does not move (and on Windows before Python 3.12, where `st_ctime` is
+        the creation time), a same-size, same-time replacement or rewrite of a tail not yet read is not
+        seen until the size or a time changes. The offset moves only past bytes hashed: a file cut short meanwhile
+        is read as far as it holds."""
         new: list[dict[str, Any]] = []
         digest = self._digest.copy()
         head, last, pieces = self._head, self._last, []
         with self.source.open("rb") as file:
             found = os.fstat(file.fileno())
-            at, want = self._offset, self.GZIP_CHUNK
-            while at < found.st_size:
-                file.seek(at)
-                chunk = file.read(min(want, found.st_size - at))
-                if not chunk:
-                    break
-                got = read_members(io.BytesIO(chunk), 0, len(chunk))
-                if got.end == 0:
-                    if at + len(chunk) >= found.st_size or len(chunk) < want:
-                        break  # a member not complete at the file's end: waited on
-                    want *= 2  # a member, or a cut one and the member after it, longer than the chunk
-                    continue
-                used = chunk[: got.end]
-                digest.update(used)
-                if len(head) < self.CHECKED_BYTES and at < self.CHECKED_BYTES:
-                    head += used[: self.CHECKED_BYTES - len(head)]
-                last = (last + used[-self.CHECKED_BYTES:])[-self.CHECKED_BYTES:]
-                pieces.append(got.data)
-                at += got.end
-                want = self.GZIP_CHUNK
+            at = self._offset
+            stalled = None  # the file and the offset once nothing complete follows the offset
+            key = (found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns, at)
+            if self._stalled != key:
+                while at < found.st_size:
+                    file.seek(at)
+                    chunk = file.read(min(self.GZIP_CHUNK, found.st_size - at))
+                    if not chunk:
+                        break
+                    got = read_members(io.BytesIO(chunk), 0, len(chunk))
+                    if got.end == 0 and at + len(chunk) < found.st_size:
+                        # A member of the sink's longer than the chunk: its header gives its length, so it is
+                        # read whole once and decoded from that read, with no look ahead.
+                        length = _sink_member_length(chunk)
+                        # Only for a member whose deflate data is good as far as the chunk holds it: zeros or junk
+                        # after a header (as a crash can leave) fail at once, and are not read whole.
+                        if (length is not None and at + length <= found.st_size
+                                and _inflate(io.BytesIO(chunk), 20, len(chunk), MEMBER_MOST_BYTES)[0] == "short"):
+                            file.seek(at)
+                            whole = file.read(length)
+                            whole_got = read_members(io.BytesIO(whole), 0, len(whole))
+                            if whole_got.end:
+                                chunk, got = whole, whole_got
+                            elif at + length >= found.st_size:
+                                # Not a member, and nothing past it: remembered as nothing complete, with no look
+                                # ahead over the same bytes; the next change of the file looks again. With bytes
+                                # past it (a new session's member after a cut one), the look ahead below finds them.
+                                stalled = key[:-1] + (at,)
+                                break
+                    if got.end == 0:
+                        ahead = 0
+                        if at + len(chunk) < found.st_size:
+                            # A member, or a cut one and the member after it, longer than the chunk: where
+                            # the first complete member ends, found through the file a block at a time.
+                            ahead = read_members(file, at, found.st_size, most_bytes=1).end - at
+                        if ahead <= 0:
+                            stalled = key[:-1] + (at,)  # the offset it stopped at, past what this look read
+                            break
+                        file.seek(at)
+                        chunk = file.read(ahead)
+                        got = read_members(io.BytesIO(chunk), 0, len(chunk))
+                        if got.end == 0:
+                            break  # the stretch changed since the look ahead: the next look reads it
+                    used = chunk[: got.end]
+                    digest.update(used)
+                    if len(head) < self.CHECKED_BYTES and at < self.CHECKED_BYTES:
+                        head += used[: self.CHECKED_BYTES - len(head)]
+                    last = (last + used[-self.CHECKED_BYTES:])[-self.CHECKED_BYTES:]
+                    pieces.append(got.data)
+                    at += got.end
+            else:
+                stalled = self._stalled
+        self._stalled = stalled
         self._size_and_time = (found.st_size, found.st_mtime_ns)
         whole = b"".join(pieces).splitlines()
         for number, line in enumerate(whole, self._lines + 1):

@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import io
 import json
 import os
 import random
 import sys
+import time
 import warnings
 from pathlib import Path
 
@@ -255,9 +257,210 @@ def test_the_watcher_reads_members_longer_than_its_chunk_and_moves_only_past_wha
     tail.poll()
     assert [r["step"] for r in tail.records] == list(range(13)) and tail.left_out == 1
     assert tail._offset == len(members[0]) + 9 + len(members[1]) + len(members[2])
+    assert tail._digest.digest() == hashlib.sha256(path.read_bytes()[: tail._offset]).digest()
     with path.open("ab") as file:
         file.write(members[2][30:])
     assert tail.poll() and [r["step"] for r in tail.records][-7:] == list(range(6, 13)) and tail.restarts == 0
+    assert tail._offset == path.stat().st_size
+    assert tail._digest.digest() == hashlib.sha256(path.read_bytes()).digest()
+
+
+class _CountingPath(type(Path())):
+    """A path whose files count the bytes read through them (`read` only), in `READ`."""
+
+    READ: list = [0]
+    LARGEST: list = [0]  # the most bytes one read gave
+
+    def open(self, *args, **kwargs):  # type: ignore[override]
+        opened = super().open(*args, **kwargs)
+        count = self.READ
+
+        class Counted:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def read(self, *a):
+                data = self.inner.read(*a)
+                count[0] += len(data)
+                _CountingPath.LARGEST[0] = max(_CountingPath.LARGEST[0], len(data))
+                return data
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+        return Counted(opened)
+
+
+def test_a_cut_tail_longer_than_several_chunks_is_read_once_and_then_not_until_the_file_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(evidence._Tail, "GZIP_CHUNK", 4096)
+    whole = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(3)))
+    big = sink.gzip_member(b"".join(json.dumps({**r, "pad": os.urandom(600).hex()}).encode() + b"\n"
+                                    for r in _records(60, start=3)), level=1)
+    assert len(big) > 10 * 4096
+    path = _CountingPath(tmp_path / "gzc.rank0.jsonl.gz")
+    path.write_bytes(whole + big[: len(big) - 10])  # a cut tail many chunks long, no session after it
+    tail = evidence._Tail(path, None)
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [0, 1, 2] and tail._offset == len(whole)
+    for _ in range(3):  # nothing changed: nothing of the tail is read again
+        _CountingPath.READ[0] = 0
+        tail.poll()
+        assert _CountingPath.READ[0] <= 2 * evidence._Tail.CHECKED_BYTES, _CountingPath.READ[0]
+    assert tail._digest.digest() == hashlib.sha256(whole).digest()
+    # A new session's member after the cut tail: the cut is passed over once, the member read, nothing again.
+    with path.open("ab") as file:
+        file.write(whole)
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [0, 1, 2, 0, 1, 2] and tail.left_out == 1 and tail.restarts == 0
+    assert tail._offset == path.stat().st_size
+    assert tail._digest.digest() == hashlib.sha256(path.read_bytes()).digest()
+
+
+def _member_of_size(size: int, start: int = 100) -> bytes:
+    """A member of stored blocks (level 0) of exactly `size` bytes, its one record's padding tuned to it."""
+    for pad in range(0, 4000):
+        member = sink.gzip_member(json.dumps({"schema_version": 1, "run_id": "gzw", "rank": 0, "attempt": 1,
+                                              "step": start, "pad": "x" * pad}).encode() + b"\n", level=0)
+        if len(member) == size:
+            return member
+    raise AssertionError(f"no member of {size} bytes")
+
+
+def _keep_time(path: Path, found: os.stat_result) -> None:
+    os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns))
+
+
+def test_a_cut_member_alone_replaced_by_another_file_of_its_size_and_time_is_read(tmp_path):
+    """The review of round 5 (its case s2): with nothing complete read yet (offset 0), the file is replaced by another
+    of the same size and modification time (as `cp -p`, `rsync -t` or `tar` leave one). The look that found nothing
+    complete keeps the file's device and inode too, so the new file is read at the next look."""
+    cut = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(5)), level=0)[:-20]
+    path = tmp_path / "gzw.rank0.jsonl.gz"
+    path.write_bytes(cut)
+    tail = evidence._Tail(path, None)
+    tail.poll()
+    tail.poll()
+    assert tail.records == []
+    found = path.stat()
+    other = tmp_path / "other.rank0.jsonl.gz"
+    other.write_bytes(_member_of_size(len(cut)))
+    _keep_time(other, found)
+    os.replace(other, path)
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (found.st_size, found.st_mtime_ns)
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [100]
+
+
+def test_a_cut_tail_rewritten_in_place_to_whole_members_of_its_size_and_time_is_read(tmp_path):
+    """The review of round 5 (its case s1): a cut tail rewritten in place, same size, the modification time set back.
+    The change time moves with the rewrite (`os.utime` cannot set it back) and is part of what the look that found
+    nothing complete keeps, so the members are read at the next look; no restart, since the bytes read did not
+    change."""
+    first = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(3)))
+    cut = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(5, start=3)), level=0)[:-20]
+    path = tmp_path / "gzw.rank0.jsonl.gz"
+    path.write_bytes(first + cut)
+    tail = evidence._Tail(path, None)
+    tail.poll()
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [0, 1, 2]
+    found = path.stat()
+    time.sleep(0.01)
+    with path.open("r+b") as file:
+        file.seek(len(first))
+        file.write(_member_of_size(len(cut)))
+    _keep_time(path, found)
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (found.st_size, found.st_mtime_ns)
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [0, 1, 2, 100] and tail.restarts == 0
+
+
+def _junk_after_a_header(length: int, good: bytes = b"") -> bytes:
+    """A member header of the sink's declaring `length` bytes, then `good` (the start of real deflate data, or
+    nothing), then zeros to that length: what a crash can leave."""
+    header = sink.gzip_member(b"{}\n")[:16] + length.to_bytes(4, "little")
+    return (header + good).ljust(length, b"\x00")
+
+
+def test_a_header_followed_by_junk_is_not_read_whole_at_each_change_of_the_file(tmp_path, monkeypatch):
+    """The review of round 6: an unfinished tail whose header declares a length the file holds, the rest zeros.
+    Its start fails to inflate at once, so it is not read whole: a look after a change of the file (a `chmod`)
+    reads it a block at a time, never in one read past the block, and a look with no change reads nothing."""
+    monkeypatch.setattr(evidence._Tail, "GZIP_CHUNK", 64 * 1024)
+    first = sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(3)))
+    path = _CountingPath(tmp_path / "gzj.rank0.jsonl.gz")
+    path.write_bytes(first + _junk_after_a_header(3 << 20))
+    tail = evidence._Tail(path, None)
+    _CountingPath.LARGEST[0] = 0
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [0, 1, 2] and _CountingPath.LARGEST[0] <= 1 << 20
+    for _ in range(2):
+        os.chmod(path, 0o600 if path.stat().st_mode & 0o077 else 0o644)
+        _CountingPath.LARGEST[0] = 0
+        tail.poll()
+        assert _CountingPath.LARGEST[0] <= 1 << 20, _CountingPath.LARGEST[0]
+        _CountingPath.READ[0] = 0
+        tail.poll()
+        assert _CountingPath.READ[0] <= 2 * evidence._Tail.CHECKED_BYTES
+    assert tail.restarts == 0 and tail._offset == len(first)
+
+
+def test_a_declared_length_read_that_does_not_decode_is_remembered_with_no_look_ahead(tmp_path, monkeypatch):
+    """A member whose start is good deflate data and whose declared length, to the file's end, holds junk past it: read
+    whole once to its declared length, which does not decode; that is remembered, so the next looks read nothing while
+    the file stays as it was, and no look ahead runs over the same bytes. A member after it is still read."""
+    monkeypatch.setattr(evidence._Tail, "GZIP_CHUNK", 4096)
+    real = sink.gzip_member(b"".join(json.dumps({**r, "pad": os.urandom(400).hex()}).encode() + b"\n"
+                                     for r in _records(40)), level=1)
+    path = _CountingPath(tmp_path / "gzd.rank0.jsonl.gz")
+    path.write_bytes(_junk_after_a_header(len(real) + 50_000, real[20: 20 + 8192]))
+    decode, on_the_file = evidence.read_members, []
+
+    def counted(file, *args, **kwargs):
+        if not isinstance(file, io.BytesIO):
+            on_the_file.append(1)
+        return decode(file, *args, **kwargs)
+
+    monkeypatch.setattr(evidence, "read_members", counted)
+    tail = evidence._Tail(path, None)
+    tail.poll()
+    assert tail.records == [] and on_the_file == []
+    _CountingPath.READ[0] = 0
+    tail.poll()
+    assert _CountingPath.READ[0] == 0 and on_the_file == []
+    with path.open("ab") as file:
+        file.write(sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(2, start=50))))
+    tail.poll()
+    assert [r["step"] for r in tail.records] == [50, 51] and tail.left_out == 1
+
+
+def test_a_member_of_the_sink_s_longer_than_the_chunk_is_read_once_with_no_look_ahead(tmp_path, monkeypatch):
+    """The review of round 5: a member longer than `GZIP_CHUNK` is read whole to the length its header declares and
+    inflated once; the look ahead through the file (`read_members` on the file itself) is not made."""
+    monkeypatch.setattr(evidence._Tail, "GZIP_CHUNK", 1024)
+    members = [sink.gzip_member(b"".join(json.dumps({**r, "pad": os.urandom(300).hex()}).encode() + b"\n"
+                                         for r in _records(20, start=s)), level=1) for s in (0, 20)]
+    assert all(len(member) > 4 * 1024 for member in members)
+    path = tmp_path / "gzw.rank0.jsonl.gz"
+    path.write_bytes(b"".join(members))
+    decode, on_the_file = evidence.read_members, []
+
+    def counted(file, *args, **kwargs):
+        if not isinstance(file, io.BytesIO):
+            on_the_file.append(1)
+        return decode(file, *args, **kwargs)
+
+    monkeypatch.setattr(evidence, "read_members", counted)
+    tail = evidence._Tail(path, None)
+    tail.poll()
+    assert [r["step"] for r in tail.records] == list(range(40)) and on_the_file == []
+    assert tail._digest.digest() == hashlib.sha256(path.read_bytes()).digest()
 
 
 def test_the_sender_reads_whole_members_and_its_offset_is_a_member_start(tmp_path):
