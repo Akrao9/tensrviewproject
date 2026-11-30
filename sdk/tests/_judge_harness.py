@@ -122,11 +122,12 @@ class Served:
             return False
         return status == 200 and body.get("judge_intake") is True
 
-    def wait_for(self, done, what: str, timeout: float = 90.0) -> None:
+    def wait_for(self, done, what: str, timeout: float = 90.0, said=None) -> None:
         deadline = time.monotonic() + timeout
         while not done():
             assert self.process.poll() is None, f"serve ended ({self.process.returncode}) waiting for {what}\n{self.said()}"
-            assert time.monotonic() < deadline, f"no {what} within {timeout:g} s\n{self.said()}"
+            assert time.monotonic() < deadline, \
+                f"no {what} within {timeout:g} s{f' ({said()})' if said else ''}\n{self.said()}"
             time.sleep(0.1)
 
     def part_reads(self) -> list[dict]:

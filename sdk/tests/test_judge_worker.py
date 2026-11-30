@@ -168,9 +168,26 @@ def _expected_cross(files: list[Path]) -> dict:
 
 
 def _cross_differences(served: Served, run: str, files: list[Path]) -> list[str]:
+    """Where the status's cross-rank object differs from the Python functions on the files, `legacy` in step order
+    (the judge's order, whatever order the ranks' records came in), and where its `covers` differs from the
+    attempt and last step of each rank's report."""
     status = json.loads((served.store / "runs" / run / "watchdog.json").read_text(encoding="utf-8"))
     expected = _expected_cross(files)
-    return differences(expected, {key: status.get(key) for key in expected}, f"{run} watchdog.json")
+    if isinstance(expected["replica"], dict) and "legacy" in expected["replica"]:
+        expected["replica"]["legacy"] = sorted(expected["replica"]["legacy"], key=lambda e: (e["step"], e["rank"]))
+    found = {key: status.get(key) for key in expected}
+    covers = found["replica"].pop("covers", None) if isinstance(found["replica"], dict) else None
+    reports = {}
+    for folder in sorted((served.store / "runs" / run).glob("rank=*")):
+        try:
+            report = json.loads((folder / "incidents.json").read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        reports[str(report["rank"])] = [report["attempt"], report["last_step"]]
+    out = differences(expected, found, f"{run} watchdog.json")
+    if covers != reports:
+        out.append(f"{run} watchdog.json replica.covers {covers} != the reports' {reports}")
+    return out
 
 
 def _cross_written(served: Served, run: str, ranks: list[int]) -> bool:
@@ -302,6 +319,27 @@ def test_a_report_judged_by_other_thresholds_is_judged_again_at_a_start(tmp_path
         assert again.stop() == 0, again.said()
 
 
+def test_a_stop_once_the_reports_are_current_never_loses_the_cross_rank_object(tmp_path):
+    """The reviewer's reproduction of round 2, item 1, with the real command: two ranks of 2,000 steps (a batch drawn
+    twice at step 40, a drift at step 60), SIGINT as soon as rank 1's report reads current, before the object can
+    have been handed over. Restarted, the command makes the object, and it is the Python functions' on the files."""
+    records = tmp_path / "records"
+    records.mkdir()
+    files = [_write(records, "two", rank, own) for rank, own in _two_ranks(2000).items()]
+    served = Served(tmp_path, records, tmp_path / "store")
+    served.wait_for(lambda: judged(served.store, "two", {1: 1999}), "rank 1 judged", timeout=180)
+    assert served.stop(signal.SIGINT) == 0, served.said()
+    again = Served(tmp_path, records, tmp_path / "store")
+    try:
+        again.wait_for(lambda: _cross_differences(again, "two", files) == [], "the run's cross-rank object",
+                       timeout=180, said=lambda: _cross_differences(again, "two", files)[:4])
+        status = json.loads((again.store / "runs" / "two" / "watchdog.json").read_text(encoding="utf-8"))
+        assert status["duplicate_batches"]["step"] == 40 and status["ranks_compared"] == [0, 1]
+        assert any(i.get("step") == 60 for i in status["replica"]["replica_drift"])
+    finally:
+        assert again.stop() == 0, again.said()
+
+
 class _Writer:
     """Two ranks' files written at about 20 steps a second each, as a training job writes them."""
 
@@ -336,7 +374,8 @@ def _settled(served: Served, writer: _Writer) -> None:
     writer.thread.join(60)
     last = len(writer.records[0]) - 1
     served.wait_for(lambda: judged(served.store, "live", {0: last, 1: last}), "both ranks judged through the end")
-    served.wait_for(lambda: _cross_differences(served, "live", writer.paths) == [], "the run's cross-rank object")
+    served.wait_for(lambda: _cross_differences(served, "live", writer.paths) == [], "the run's cross-rank object",
+                    said=lambda: _cross_differences(served, "live", writer.paths)[:5])
     for rank in (0, 1):
         rows = stored_rows(served.store, "live", rank)
         assert len(rows) == len(set(rows)) == last + 1, f"rank {rank}: {len(rows)} rows, {len(set(rows))} distinct"

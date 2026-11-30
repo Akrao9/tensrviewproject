@@ -8111,39 +8111,57 @@ class _ReplicaObservations:
             self.made = self._compare()
         return copy.deepcopy(self.made)
 
-    def _compare(self) -> tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]]:
-        tolerance, legacy, covers, cells, aside = self.tolerance, self.legacy, self.covers, self.cells, self.aside
+    def _cell(self, launch: Any, step: int, seen: Mapping[int, Mapping[str, Any]]) -> tuple[
+            list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[tuple[Any, ...], dict[str, Any]]]:
+        """One launch and step's share of `_compare`: its step entries, the incidents it raises, its attribution
+        entries and the spreads of those incidents' parameters. It reads the cell's observations (`seen`) and the
+        gathered spreads kept for its launch and step (`covers`), nothing else (a judge keeps each cell's share
+        until one of those changes)."""
+        tolerance, covers = self.tolerance, self.covers
         steps: list[dict[str, Any]] = []
         raised: list[dict[str, Any]] = []
         attribution: list[dict[str, Any]] = []
         details: dict[tuple[Any, ...], dict[str, Any]] = {}
-        for (launch, step), seen in cells.items():
-            named = {tuple(o.get("group") or ()) for o in seen.values()}
-            if launch is None:
-                steps.append({"launch": None, "group": list(next(iter(named))) if len(named) == 1 else None, "step": step,
-                              "coverage": "not_established", "why": "launch"})
+        named = {tuple(o.get("group") or ()) for o in seen.values()}
+        if launch is None:
+            steps.append({"launch": None, "group": list(next(iter(named))) if len(named) == 1 else None, "step": step,
+                          "coverage": "not_established", "why": "launch"})
+            return steps, raised, attribution, details
+        unlike = sorted(named)
+        overlapping = any(set(a) & set(b) for at, a in enumerate(unlike) for b in unlike[at + 1:])
+        outside = any(rank not in (o.get("group") or ()) for rank, o in seen.items())
+        if overlapping or outside:
+            steps.append({"launch": launch, "group": None, "step": step, "coverage": "not_established", "why": "group"})
+            return steps, raised, attribution, details
+        for group in unlike:
+            members = {rank: o for rank, o in seen.items() if tuple(o.get("group") or ()) == group}
+            entry: dict[str, Any] = {"launch": launch, "group": list(group), "step": step}
+            missing = [rank for rank in group if rank not in members]
+            if missing:
+                steps.append({**entry, "coverage": "insufficient", "missing": missing})
                 continue
-            unlike = sorted(named)
-            overlapping = any(set(a) & set(b) for at, a in enumerate(unlike) for b in unlike[at + 1:])
-            outside = any(rank not in (o.get("group") or ()) for rank, o in seen.items())
-            if overlapping or outside:
-                steps.append({"launch": launch, "group": None, "step": step, "coverage": "not_established", "why": "group"})
-                continue
-            for group in unlike:
-                members = {rank: o for rank, o in seen.items() if tuple(o.get("group") or ()) == group}
-                entry: dict[str, Any] = {"launch": launch, "group": list(group), "step": step}
-                missing = [rank for rank in group if rank not in members]
-                if missing:
-                    steps.append({**entry, "coverage": "insufficient", "missing": missing})
-                    continue
-                facts, drifted = _compare_one_group(members, tolerance)
-                decided = covers.get(((launch, group), step), {}).get("covered", set())
-                steps.append({**entry, "coverage": "complete", **({"gathered": sorted(decided)} if decided else {}), **facts})
-                attribution.extend(_attribution(members, facts, {"step": step, "launch": launch, "group": list(group)}, tolerance))
-                mine = [name for name in facts.get("drift_parameters", ()) if name not in decided]
-                if mine:  # a gathered spread of this launch, group and step decides the parameters it holds
-                    raised.append({"step": step, "parameters": mine, "source": "replica", "launch": launch, "group": list(group)})
-                    details[(step, launch, group)] = {name: drifted[name] for name in mine}
+            facts, drifted = _compare_one_group(members, tolerance)
+            decided = covers.get(((launch, group), step), {}).get("covered", set())
+            steps.append({**entry, "coverage": "complete", **({"gathered": sorted(decided)} if decided else {}), **facts})
+            attribution.extend(_attribution(members, facts, {"step": step, "launch": launch, "group": list(group)}, tolerance))
+            mine = [name for name in facts.get("drift_parameters", ()) if name not in decided]
+            if mine:  # a gathered spread of this launch, group and step decides the parameters it holds
+                raised.append({"step": step, "parameters": mine, "source": "replica", "launch": launch, "group": list(group)})
+                details[(step, launch, group)] = {name: drifted[name] for name in mine}
+        return steps, raised, attribution, details
+
+    def _compare(self) -> tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]]:
+        tolerance, legacy, covers, aside = self.tolerance, self.legacy, self.covers, self.aside
+        steps: list[dict[str, Any]] = []
+        raised: list[dict[str, Any]] = []
+        attribution: list[dict[str, Any]] = []
+        details: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for (launch, step), seen in self.cells.items():
+            cell_steps, cell_raised, cell_attribution, cell_details = self._cell(launch, step, seen)
+            steps.extend(cell_steps)
+            raised.extend(cell_raised)
+            attribution.extend(cell_attribution)
+            details.update(cell_details)
         for (launch, group, step), ranks in aside.items():
             steps.append({"launch": launch, "group": list(group), "step": step, "coverage": "not_established",
                           "why": "attempt", "ranks": sorted(ranks)})
@@ -8228,6 +8246,11 @@ def _replica_from_status(status: Mapping[str, Any] | None) -> tuple[dict[str, An
         return None, {"code": "status_without_replica",
                       "detail": f"the server's status has no `replica` result ({why}): the ranks' replica observations"
                                 " are not compared here"}
+    if isinstance(found, Mapping) and found.get("not_made"):
+        # A judge that could not hand the comparison over (its object over the intake's cap) says so, and why.
+        return None, {"code": "status_replica_not_made",
+                      "detail": f"the ranks' replica comparison was not made ({found['not_made']}): the ranks' replica"
+                                " observations are not compared here"}
     if (not isinstance(found, Mapping) or not isinstance(found.get("steps"), list)
             or not isinstance(found.get("replica_drift"), list) or _finite(found.get("tolerance")) is None):
         return None, {"code": "status_replica_unreadable",
