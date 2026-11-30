@@ -2634,13 +2634,20 @@ pub fn with_classes(incidents: &mut [Value]) {
 
 const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 
-/// Why a rank has no current report, in the detail of the run state's `ranks_unknown` reason (the coordinator's
-/// decision of Nov 30, 2026, when the server's own detectors were taken out): the detectors run in the Python
-/// judge, which `python -m tensorquill serve` starts beside this server, and a rank is judged only by the
-/// report the judge gives for it. The same words with the judge's intake on or off. They hold no `--no-detect`,
-/// which Python's `_status_says_no_detect` looks for (and which changes nothing since that date).
+/// Why a rank has no current report, in the detail of the run state's `ranks_unknown` reason, on a server without the
+/// judge's intake (no `TENSORQUILL_JUDGE_TOKEN`): no judge can report to it, so the words name the command that runs
+/// one (the coordinator's decision of Nov 30, 2026, when the server's own detectors were taken out). The detectors
+/// run in the Python judge, which `python -m tensorquill serve` starts beside this server, and a rank is judged only
+/// by the report the judge gives for it. The words hold no `--no-detect`, which Python's `_status_says_no_detect`
+/// looks for (and which changes nothing since that date); Python's readers know the sentence by "the judge", which
+/// both this and [`JUDGE_PENDING`] hold.
 pub const NO_JUDGE: &str = " (its reports come from the judge, and no judge has reported a current one for them: \
 python -m tensorquill serve starts this server with its judge)";
+
+/// [`NO_JUDGE`]'s counterpart on a server with the judge's intake on (a judge is attached, as under
+/// `python -m tensorquill serve`): the judge has simply not reported a current one for the rank yet, so the words do
+/// not send the user to start one (round 2 of lane 4R's review, Nov 30, 2026).
+pub const JUDGE_PENDING: &str = " (its reports come from the judge, which has not yet reported a current one for them)";
 
 /// The run state of `run_state` in `evidence.py` (the reference), from this server's own view:
 /// the status, and the reports it holds per rank (the judge's, through the intake, or ones stored before that a
@@ -2660,9 +2667,16 @@ python -m tensorquill serve starts this server with its judge)";
 /// run unhealthy.
 ///
 /// The ranks without a current report are named in one reason, `ranks_unknown`, whose detail ends with
-/// [`NO_JUDGE`]. Until Nov 30, 2026 the server ran detectors of its own, and the words said whether it did,
-/// whether it ran with `--no-detect` or whether its reports came from the judge.
+/// [`NO_JUDGE`] (this function: a server without the judge's intake) or [`JUDGE_PENDING`]
+/// ([`run_state_with_intake`] with the intake on). Until Nov 30, 2026 the server ran detectors of its own, and the
+/// words said whether it did, whether it ran with `--no-detect` or whether its reports came from the judge.
 pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>) -> Value {
+    run_state_with_intake(status, reports, false)
+}
+
+/// [`run_state`] for a server whose judge's intake is on (`intake`) or off: the two differ only in the words for
+/// the ranks without a current report ([`JUDGE_PENDING`] or [`NO_JUDGE`]).
+pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>, intake: bool) -> Value {
     let mut reasons: Vec<Value> = Vec::new();
     let ranks: Vec<i32> = status["ranks"]
         .as_array()
@@ -2786,12 +2800,13 @@ pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>) -> Value {
     unknown.sort_unstable();
     unknown.dedup();
     if !unknown.is_empty() {
+        let why = if intake { JUDGE_PENDING } else { NO_JUDGE };
         // The lowest `LISTED_RANKS` listed, the others counted, and the detail gives them all.
         let count = unknown.len();
         unknown.truncate(LISTED_RANKS);
         let mut reason = json!({
             "state": "unknown", "code": "ranks_unknown", "ranks": unknown,
-            "detail": format!("{count} rank{} without a current report from this server{NO_JUDGE}: nothing is said about incidents on them",
+            "detail": format!("{count} rank{} without a current report from this server{why}: nothing is said about incidents on them",
                 if count == 1 { "" } else { "s" }),
         });
         if count > LISTED_RANKS {
@@ -4682,6 +4697,21 @@ mod tests {
             detail.contains("python -m tensorquill serve") && !detail.contains("--no-detect"),
             "{detail}"
         );
+        // With the judge's intake on, a judge is attached and has not reported yet: the words say so and do not
+        // send the user to start one; both sentences hold "the judge", which Python's readers look for.
+        let pending = run_state_with_intake(&two_ranks("active"), &BTreeMap::new(), true)["reasons"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            pending,
+            format!("2 ranks without a current report from this server{JUDGE_PENDING}: nothing is said about incidents on them")
+        );
+        assert!(
+            !pending.contains("python -m tensorquill serve") && pending.contains("the judge"),
+            "{pending}"
+        );
+        assert!(detail.contains("the judge"), "{detail}");
         // A rank below world_size that never connected, before the status calls it missing.
         let mut early = two_ranks("active");
         early["world_size"] = json!(3);

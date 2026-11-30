@@ -437,6 +437,30 @@ mod store {
         /// once when the store has none.
         pub store_id_gets: AtomicUsize,
         pub store_id_puts: AtomicUsize,
+        /// Every write of a part, a scalars object, a status or a report, in the order the store saw them:
+        /// `begin <path>` when it reaches the store and `end <path>` once it is stored (or failed), for the
+        /// tests of the order the stop writes in.
+        pub writes: std::sync::Mutex<Vec<String>>,
+        /// While set, a write of a `part-*` object waits before it is stored.
+        pub hold_parts: AtomicBool,
+        /// How many writes of a `part-*` object have waited on `hold_parts`.
+        pub held_parts: AtomicUsize,
+        /// Writes given up before they ended: their future was dropped (a task aborted) while it waited.
+        pub abandoned_puts: AtomicUsize,
+    }
+
+    /// Counts a write in `abandoned_puts` if it is dropped before `done` is set.
+    struct Abandoned<'a> {
+        knobs: &'a Knobs,
+        done: bool,
+    }
+
+    impl Drop for Abandoned<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                self.knobs.abandoned_puts.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -510,7 +534,18 @@ mod store {
                 self.knobs.puts.fetch_add(1, Ordering::SeqCst);
                 let now = self.knobs.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 self.knobs.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                let mut guard = Abandoned {
+                    knobs: &self.knobs,
+                    done: false,
+                };
+                self.knobs.writes.lock().unwrap().push(format!("begin {location}"));
                 self.wait().await;
+                if location.as_ref().contains("/part-") && self.knobs.hold_parts.load(Ordering::SeqCst) {
+                    self.knobs.held_parts.fetch_add(1, Ordering::SeqCst);
+                    while self.knobs.hold_parts.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
                 let fail = self
                     .knobs
                     .fail_puts
@@ -528,6 +563,8 @@ mod store {
                     self.inner.put_opts(location, payload, opts).await
                 };
                 self.knobs.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.knobs.writes.lock().unwrap().push(format!("end {location}"));
+                guard.done = true;
                 result
             }
             .boxed()

@@ -27,8 +27,8 @@ use tokio::net::TcpListener;
 
 /// The one number the Python SDK checks before it runs this binary (`tensorquill-server protocol`). It goes up
 /// by one whenever what the SDK relies on in this binary changes in a way an SDK built for the old number would
-/// get wrong. `PROTOCOL` in the SDK is the same number (`server_detect.py` until the one-engine work, then
-/// `judge.py`, where `python -m tensorquill serve` refuses a binary that prints another).
+/// get wrong. `PROTOCOL` in `sdk/src/tensorquill/judge.py` is the same number, and `python -m tensorquill serve`
+/// refuses a binary that prints another.
 ///
 /// 6 (Nov 30, 2026, the one-engine work): the server's own detectors and its `detect` subcommand are gone (the
 /// detectors run in Python, in the judge that `serve` starts beside the server, which hands its reports over
