@@ -17,6 +17,7 @@ use tensorquill_server::folder::to_ingest_fr4::Fr4Sink;
 use tensorquill_server::folder::{self, FolderConfig, Progress};
 use tensorquill_server::http::{self, Api, HttpConfig};
 use tensorquill_server::ingest::{Ingest, IngestConfig, DEFAULT_FLUSH_STEPS, DEFAULT_QUOTA_BYTES};
+use tensorquill_server::judge::{self, JudgeToken};
 use tensorquill_server::read::{CatalogIndex, Index, NoIndex};
 use tensorquill_server::say_err;
 use tensorquill_server::server::{check_bind, serve, Tls};
@@ -408,6 +409,36 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         )
         .into());
     }
+    // The judge's intake (one-engine contract I1): on only with a token in the environment, and then only on an
+    // ingest server with --no-detect and --http-listen; refused at start, naming what is missing, before any port is
+    // bound. The token is never printed.
+    let judge_token = JudgeToken::from_env(std::env::var_os(judge::TOKEN_ENV))?;
+    if judge_token.is_some() {
+        if args.records.is_none() && !listen_given && args.http_listen.is_some() {
+            return Err(format!(
+                "{} is set for a viewer (--http-listen without --listen or --records), which writes nothing: the judge's \
+                 intake is an ingest server's; give --listen or --records",
+                judge::TOKEN_ENV
+            )
+            .into());
+        }
+        let missing: Vec<&str> = [
+            (!args.no_detect).then_some("--no-detect"),
+            args.http_listen.is_none().then_some("--http-listen"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "{} is set: the judge's intake needs {} (the judge's reports take the place of the server's \
+                 detectors, and it is served on the read API's listener)",
+                judge::TOKEN_ENV,
+                missing.join(" and ")
+            )
+            .into());
+        }
+    }
     // The store: given, or the records folder's default store (section 3).
     let (store, chosen, made, records) = match (&args.records, args.store.clone()) {
         (Some(records), None) => {
@@ -494,6 +525,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         watchdog_interval: flag("--watchdog-seconds", args.watchdog_seconds)?,
         status_refresh: flag("--watchdog-seconds (three times it)", args.watchdog_seconds * 3.0)?,
         detect: !args.no_detect,
+        judge_intake: judge_token.is_some(),
         thresholds: Arc::new(args.thresholds.unwrap_or_default()),
         abandon_after: flag("--abandon-hours", args.abandon_hours * 3600.0)?,
         ..IngestConfig::default()
@@ -601,6 +633,15 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     if let (Some(made), false) = (&made, read_only) {
         write_source(made)?;
     }
+    if read_only && judge_token.is_some() {
+        return Err(format!(
+            "{} is set, and another server holds the store {}: the judge's intake needs the ingest role, so this server \
+             does not start as a viewer",
+            judge::TOKEN_ENV,
+            store_name(&store)
+        )
+        .into());
+    }
     if read_only {
         // A read-only server took no Flight listener (`flight` above).
         drop(listener);
@@ -693,6 +734,13 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
             let mut api = Api::new(config, read_store, root).with_index(index).with_held(held);
             if let Some(progress) = &folder_progress {
                 api = api.with_records(progress.clone());
+            }
+            if let Some(token) = &judge_token {
+                api = api.with_judge(ingest.clone(), token.clone());
+                say_err!(
+                    "tensorquill-server: the judge's intake is on (PUT /v1/judge/...; {} given)",
+                    judge::TOKEN_ENV
+                );
             }
             let api = Arc::new(api);
             let started = http::start(http_listener, api)?;

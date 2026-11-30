@@ -2554,6 +2554,44 @@ pub struct RankReport {
     pub behind: bool,
 }
 
+impl RankReport {
+    /// What the run state keeps of a report document (`incidents.json`, the server's detectors' or the judge's):
+    /// its incidents' kinds and its `not_checked` checks, `flight_recorder` and `traincheck` left out (sources
+    /// the server never has), at `attempt` and `last_step`. Not behind; the caller says when it is.
+    pub fn of_document(document: &Value, attempt: i64, last_step: Option<i64>) -> Self {
+        let names = |list: &Value, key: &str| -> Vec<String> {
+            list.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item[key].as_str())
+                .map(str::to_string)
+                .collect()
+        };
+        RankReport {
+            attempt,
+            last_step,
+            behind: false,
+            kinds: names(&document["incidents"], "kind"),
+            not_checked: names(&document["not_checked"], "check")
+                .into_iter()
+                .filter(|check| !matches!(check.as_str(), "flight_recorder" | "traincheck"))
+                .collect(),
+        }
+    }
+}
+
+/// Where a server's reports come from, for the run state's words about the ranks without one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judging {
+    /// Its own detectors (the default).
+    Detectors,
+    /// None: `--no-detect` without the judge's intake. No rank is judged.
+    Off,
+    /// The judge's intake (`--no-detect` with `TENSORQUILL_JUDGE_TOKEN`, one-engine contract I1): the reports the
+    /// judge gave, and those stored before that a start took up (I8).
+    Judge,
+}
+
 /// What each incident kind claims, as `INCIDENT_CLASSES` in `evidence.py` (the reference, and
 /// `test_incident_classes.py` holds the two identical; it reads this file as text): `invariant` (should never happen, by a
 /// fixed rule), `anomaly` (judged against the run's own baseline) or `observation` (context that
@@ -2631,6 +2669,14 @@ const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 /// a reason whose state is `healthy`, and every other kind, an unknown one among them, makes the
 /// run unhealthy.
 pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bool) -> Value {
+    run_state_judged_by(status, reports, if detect { Judging::Detectors } else { Judging::Off })
+}
+
+/// [`run_state`] for a server whose reports come from `judging`: with [`Judging::Off`] no rank is judged
+/// and the ranks without a report are said to be so because of `--no-detect`, as before; with
+/// [`Judging::Judge`] a current report judges its rank as the server's own does, and the ranks without one
+/// are said to have none from the judge (the reason's code and its first words unchanged).
+pub fn run_state_judged_by(status: &Value, reports: &BTreeMap<i32, RankReport>, judging: Judging) -> Value {
     let mut reasons: Vec<Value> = Vec::new();
     let ranks: Vec<i32> = status["ranks"]
         .as_array()
@@ -2714,7 +2760,11 @@ pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bo
             "detail": format!("{count} incident{} listed: {}", if count == 1 { "" } else { "s" }, kinds.join(", ")),
         }));
     }
-    let judged: Vec<i32> = ranks.iter().copied().filter(|rank| detect && current(rank)).collect();
+    let judged: Vec<i32> = ranks
+        .iter()
+        .copied()
+        .filter(|rank| judging != Judging::Off && current(rank))
+        .collect();
     if judged.is_empty() {
         reasons.push(json!({"state": "unknown", "code": "no_steps", "detail": "no step has been judged yet"}));
     }
@@ -2754,10 +2804,10 @@ pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bo
     unknown.sort_unstable();
     unknown.dedup();
     if !unknown.is_empty() {
-        let why = if detect {
-            ""
-        } else {
-            " (this server runs with --no-detect)"
+        let why = match judging {
+            Judging::Detectors => "",
+            Judging::Off => " (this server runs with --no-detect)",
+            Judging::Judge => " (its reports come from the judge, which has given none current for them)",
         };
         // The lowest `LISTED_RANKS` listed, the others counted, and the detail gives them all.
         let count = unknown.len();

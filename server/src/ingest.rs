@@ -239,6 +239,11 @@ pub struct IngestConfig {
     pub status_refresh: Duration,
     /// Whether the detectors run over each stored part and `incidents.json` is written (see `detect`).
     pub detect: bool,
+    /// Whether the judge's intake is on (one-engine contract I1: `TENSORQUILL_JUDGE_TOKEN` given, with
+    /// `detect` off): the reports and cross-rank objects a judge gives are stored and held as the
+    /// detectors' are (`ingest/judge_intake.rs`), the run state judges a rank by a current one, and at a
+    /// start or when a run comes back the ones stored before are taken up. Off by default.
+    pub judge_intake: bool,
     /// The options those detectors apply (`--thresholds`), echoed in every report.
     pub thresholds: Arc<crate::detect::Thresholds>,
     /// A run whose ranks have all been disconnected or finished for this long is abandoned: its
@@ -284,6 +289,7 @@ impl Default for IngestConfig {
             watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
             status_refresh: DEFAULT_WATCHDOG_INTERVAL * 3,
             detect: true,
+            judge_intake: false,
             thresholds: Arc::default(),
             abandon_after: crate::watchdog::DEFAULT_ABANDON,
             report_grace: DEFAULT_REPORT_GRACE,
@@ -1011,6 +1017,11 @@ pub struct Ingest {
     /// runs go and remembers them, so that no news falls between a run's letting go and its memory (round 6
     /// of lane FR-4). Taken before every other lock; nothing is awaited under it.
     telling: std::sync::RwLock<()>,
+    /// The judge's intake (`ingest/judge_intake.rs`): what it holds per run, the one lock every intake call
+    /// holds, and the count of cross-rank objects taken, their versions.
+    intake: Mutex<HashMap<String, judge_intake::IntakeRun>>,
+    intake_lock: tokio::sync::Mutex<()>,
+    intake_version: std::sync::atomic::AtomicU64,
 }
 
 impl Ingest {
@@ -1049,6 +1060,9 @@ impl Ingest {
             statused: Mutex::new(std::collections::HashSet::new()),
             residue: Mutex::new(std::collections::HashSet::new()),
             telling: std::sync::RwLock::new(()),
+            intake: Mutex::new(HashMap::new()),
+            intake_lock: tokio::sync::Mutex::new(()),
+            intake_version: std::sync::atomic::AtomicU64::new(0),
             used: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             stopping: tokio::sync::watch::Sender::new(false),
@@ -2059,24 +2073,7 @@ impl Ingest {
         // since its first attempt, numerically for a store without one, or numerically and then
         // as first seen for a store that had attempts before its file.
         document["attempt_order"] = serde_json::json!(self.watchdog.order(key).kind());
-        let names = |list: &serde_json::Value, key: &str| -> Vec<String> {
-            list.as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item[key].as_str())
-                .map(str::to_string)
-                .collect()
-        };
-        let report = RankReport {
-            attempt: detectors.attempt(),
-            last_step: detectors.last_step(),
-            behind: false,
-            kinds: names(&document["incidents"], "kind"),
-            not_checked: names(&document["not_checked"], "check")
-                .into_iter()
-                .filter(|check| !matches!(check.as_str(), "flight_recorder" | "traincheck"))
-                .collect(),
-        };
+        let report = RankReport::of_document(&document, detectors.attempt(), detectors.last_step());
         match self.storage.write_incidents(&key.0, key.1, &document).await {
             Ok(()) => {
                 buffer.report_failures = 0;
@@ -2260,6 +2257,8 @@ impl Ingest {
     pub async fn stop(&self, tasks: impl IntoIterator<Item = tokio::task::JoinHandle<()>>) -> Result<(), Status> {
         self.closed.store(true, Ordering::SeqCst);
         self.stopping.send_replace(true);
+        // A judge's call in progress ends before the last statuses; those after it are refused.
+        drop(self.intake_lock.lock().await);
         for task in tasks {
             let _ = task.await;
         }
@@ -2953,6 +2952,10 @@ impl Ingest {
         let windows = locked(&self.data_windows);
         let mut replicas = locked(&self.replicas);
         for (run_id, status) in statuses.iter_mut() {
+            // With the judge's intake, its cross-rank object for the run, when it gave one or one was taken up.
+            if self.cross_rank_into(run_id, status) {
+                continue;
+            }
             // The run's replica result (contract 8), once a result written before has been taken up:
             // a run whose last status could not be read has none in this status.
             if let Some(run) = replicas.get_mut(run_id).filter(|_| self.config.detect) {
@@ -3004,6 +3007,9 @@ impl Ingest {
                     Ok(true) => {
                         if self.config.detect {
                             self.take_up_replica(&run_id, status.get("replica"));
+                        }
+                        if self.config.judge_intake {
+                            self.seed_intake(&run_id, Some(&status));
                         }
                         restored += 1;
                         taken_up.extend(self.watchdog.rank_keys(&run_id));
@@ -3071,6 +3077,11 @@ impl Ingest {
         if self.config.detect {
             for run_id in self.watchdog.run_ids() {
                 self.replica_loaded(&run_id).await;
+            }
+        }
+        if self.config.judge_intake {
+            for run_id in self.watchdog.run_ids() {
+                self.intake_loaded(&run_id).await;
             }
         }
         // A run is let go of only as its status was written (round 6 of lane FR-4): of a run settled now whose
@@ -3239,6 +3250,7 @@ impl Ingest {
                 data_windows.remove(run_id);
                 replicas.remove(run_id);
                 manifests.remove(run_id);
+                locked(&self.intake).remove(run_id);
                 written.remove(run_id);
             }
         }
@@ -3285,6 +3297,10 @@ impl Ingest {
             if self.config.detect && !locked(&self.replicas).contains_key(&run_id) {
                 continue;
             }
+            // Nor, with the judge's intake, one whose cross-rank object written before has not been taken up.
+            if self.config.judge_intake && !locked(&self.intake).contains_key(&run_id) {
+                continue;
+            }
             // The comparison's version is for the signature below, not for readers.
             let replica_version = status
                 .as_object_mut()
@@ -3314,7 +3330,7 @@ impl Ingest {
                     )
                 })
                 .collect();
-            status["run_state"] = crate::watchdog::run_state(&status, &reports, self.config.detect);
+            status["run_state"] = crate::watchdog::run_state_judged_by(&status, &reports, self.judging());
             let watched = crate::watchdog::status_key(&status);
             let signature = serde_json::json!({
                 "watched": watched,
@@ -4596,6 +4612,8 @@ mod injected {
         }
     }
 }
+
+mod judge_intake;
 
 #[cfg(test)]
 mod stream_panic_tests;

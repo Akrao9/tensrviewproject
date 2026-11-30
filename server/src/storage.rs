@@ -806,6 +806,34 @@ impl Storage {
         self.order_of(run_id, rank, stored).await
     }
 
+    /// The newest part of a rank and the rank's order of attempts (`attempt_order`): `(attempt, last step)`
+    /// of the attempt that comes last in that order among those with a part, its last step the highest its
+    /// parts' names give (`i64::MAX` when none of its names gives one, so no report reads current beside
+    /// it); none when the rank has no part. One listing of the rank's folder and one read of its
+    /// `attempts.json`. For the judge's intake (one-engine contract I3 to I5, I8).
+    pub async fn newest_part(&self, run_id: &str, rank: i32) -> Result<Option<((i64, i64), AttemptOrder)>, Error> {
+        let parts = self.list_parts(run_id, rank).await?;
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let order = self.order_of(run_id, rank, distinct_attempts(&parts)).await?;
+        let place = |attempt: i64| order.position(attempt).unwrap_or(usize::MAX);
+        let Some(attempt) = parts
+            .iter()
+            .map(|part| part.attempt)
+            .max_by_key(|attempt| (place(*attempt), *attempt))
+        else {
+            return Ok(None);
+        };
+        let last = parts
+            .iter()
+            .filter(|part| part.attempt == attempt)
+            .map(|part| name_steps(&part.location).map_or(i64::MAX, |(_, last)| last))
+            .max()
+            .unwrap_or(i64::MAX);
+        Ok(Some(((attempt, last), order)))
+    }
+
     /// `attempt_order` for attempts already listed.
     async fn order_of(&self, run_id: &str, rank: i32, stored: Vec<i64>) -> Result<AttemptOrder, Error> {
         Ok(match self.read_attempts(run_id, rank).await? {
