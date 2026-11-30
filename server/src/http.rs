@@ -16,14 +16,15 @@
 //! by shutting its socket, whoever is polling it, since axum 0.8.9's `serve` sets none of hyper's timers
 //! and hyper is not a dependency of this crate.
 //!
-//! **Pipelined requests and a half-close.** Every request of this API is a `GET` with no body, so its head
-//! ends at its blank line. The connection counts the heads it has read and the requests its handler has
+//! **Pipelined requests and a half-close.** Every request of this API but the judge's intake (below) is a `GET`
+//! with no body, so its head ends at its blank line. The connection counts the heads it has read and the requests its handler has
 //! begun, and a request ends when its body has been taken whole and the connection then flushed: a
 //! client's end of input is passed on to hyper only when no request is in progress and every head read
 //! has begun, so requests sent in one write and then a half-close are each answered whole before hyper
 //! sees the end (on it hyper drops an answer still owed and the bytes it has not written). A request with
-//! a body, which this API never takes, leaves its body's bytes read as a head begun: after its answer the
-//! connection is closed at the header timeout rather than at the client's end.
+//! a body leaves its body's bytes read as a head begun: after its answer the connection would be closed at the
+//! header timeout rather than at the client's end, so the judge's intake, which takes bodies, closes the
+//! connection with each answer, and any other path never reads one.
 //!
 //! **Bounded memory.** Every read but a summary takes from the bodies' budget (`body_budget`), in one acquisition
 //! before it decodes anything, an estimate of what it will hold: under a read permit it reads what sizes it (the

@@ -1,6 +1,6 @@
 {
  "contract": "ONE_ENGINE_CONTRACT.md, section 3 (I1 to I8)",
- "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order` when given) and `incidents` (GET /v1/runs/{run}/incidents: [rank, kind] pairs, sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped.",
+ "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order` when given) and `incidents` (GET /v1/runs/{run}/incidents: [rank, kind] pairs, sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped.",
  "run": "judge-run",
  "steps": 10,
  "record": {
@@ -786,7 +786,13 @@
       "status": 204
      },
      "report": {
-      "last_step": 5
+      "last_step": 5,
+      "incidents": [
+       {
+        "kind": "grad_spike",
+        "step": 3
+       }
+      ]
      }
     },
     {
@@ -812,6 +818,7 @@
     {
      "do": "watchdog",
      "expect": {
+      "state": "unhealthy",
       "unknown_ranks": [
        0,
        1
@@ -866,7 +873,7 @@
     "I3",
     "I5"
    ],
-   "why": "Decided by lane 2S (the contract is silent): a report of an attempt the rank never stored is taken, placed after every attempt known, and judges nothing, since the status names another attempt.",
+   "why": "Decided by lane 2S (the contract is silent): a report of an attempt the rank never stored is taken while nothing else is held, and judges nothing, since the status names another attempt; it is placed before every stored attempt, so a report of a stored attempt replaces it and it is then 409.",
    "server": {
     "token": "ok",
     "no_detect": true
@@ -879,12 +886,19 @@
       "status": 204
      },
      "report": {
-      "attempt": 7
+      "attempt": 7,
+      "incidents": [
+       {
+        "kind": "grad_spike",
+        "step": 3
+       }
+      ]
      }
     },
     {
      "do": "watchdog",
      "expect": {
+      "state": "unhealthy",
       "unknown_ranks": [
        0,
        1
@@ -895,8 +909,27 @@
      "do": "put_report",
      "rank": 0,
      "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "state": "unknown",
+      "unknown_ranks": [
+       1
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
       "status": 409,
       "code": "report_before_held"
+     },
+     "report": {
+      "attempt": 7
      }
     }
    ]
@@ -1365,6 +1398,10 @@
      }
     },
     {
+     "do": "watchdog_kept",
+     "seconds": 1.5
+    },
+    {
      "do": "watchdog",
      "expect": {
       "summary": "finished",
@@ -1384,11 +1421,171 @@
    ]
   },
   {
+   "name": "a_finished_run_reads_judged_after_a_restart_with_the_token",
+   "rules": [
+    "I8"
+   ],
+   "why": "The same with the intake on again and no judge call: the finished run is let go of at the start and its status is not rewritten.",
+   "server": {
+    "token": "ok",
+    "no_detect": true,
+    "finished": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 1,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "summary": "finished",
+      "state": "healthy",
+      "unknown_ranks": []
+     }
+    },
+    {
+     "do": "restart",
+     "token": "ok"
+    },
+    {
+     "do": "watchdog_kept",
+     "seconds": 1.5
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "summary": "finished",
+      "state": "healthy",
+      "unknown_ranks": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_finished_run_brought_back_takes_up_its_stored_reports",
+   "rules": [
+    "I8"
+   ],
+   "why": "Decided by lane 2S: a report of a run let go of brings it back, and the other ranks' current stored reports are taken up with it, so the rewritten status judges every rank.",
+   "server": {
+    "token": "ok",
+    "no_detect": true,
+    "finished": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 1,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "summary": "finished",
+      "state": "healthy",
+      "unknown_ranks": []
+     }
+    },
+    {
+     "do": "restart",
+     "token": "ok"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "incidents": [
+       {
+        "kind": "grad_spike",
+        "step": 3
+       }
+      ]
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "summary": "finished",
+      "state": "unhealthy",
+      "unknown_ranks": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_report_before_the_stored_one_is_409_with_nothing_held",
+   "rules": [
+    "I5",
+    "I8"
+   ],
+   "why": "With no report held (a run let go of at a start), a report is compared with the rank's stored incidents.json.",
+   "server": {
+    "token": "ok",
+    "no_detect": true,
+    "finished": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "restart",
+     "token": "ok"
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 409,
+      "code": "report_before_held"
+     },
+     "report": {
+      "last_step": 5
+     }
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9
+     }
+    }
+   ]
+  },
+  {
    "name": "a_report_for_a_finished_run_let_go_of_rewrites_its_status",
    "rules": [
     "I8"
    ],
-   "why": "Decided by lane 2S: a report of a run let go of (finished, found so at a start) is stored and brings the run back, so its status is written again, still finished, judged by the new report and the stored current ones.",
+   "why": "Decided by lane 2S: a report of a run let go of (finished, found so at a start) is stored and brings the run back, so its status is written again, still finished, judged by the new report; the rank with no report stays unknown.",
    "server": {
     "token": null,
     "no_detect": true,

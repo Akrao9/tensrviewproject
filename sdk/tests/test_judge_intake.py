@@ -49,7 +49,7 @@ class Harness:
         self.store = base / "store"
         self.process: subprocess.Popen | None = None
         self.address = ""
-        self.stderr_lines: list[str] = []
+        self.kept: bytes | None = None
         self.records.mkdir(parents=True)
         for rank in (0, 1):
             path = self.records / f"{self.run}.rank{rank}.jsonl"
@@ -243,7 +243,13 @@ class Harness:
             self.wait_watchdog(step["expect"])
         elif kind == "restart":
             self.stop()
+            path = self.store / "runs" / self.run / "watchdog.json"
+            self.kept = path.read_bytes() if path.exists() else None
             self.start(step["token"])
+        elif kind == "watchdog_kept":
+            time.sleep(step["seconds"])
+            assert self.kept is not None
+            assert (self.store / "runs" / self.run / "watchdog.json").read_bytes() == self.kept
         elif kind == "stop":
             self.stop()
         elif kind == "start":

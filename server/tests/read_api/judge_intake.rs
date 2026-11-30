@@ -158,6 +158,8 @@ struct Harness {
     run: String,
     child: Option<Child>,
     address: String,
+    /// watchdog.json's bytes as the last restart's stop left them.
+    kept: Option<Vec<u8>>,
 }
 
 impl Harness {
@@ -192,6 +194,7 @@ impl Harness {
             run,
             child: None,
             address: String::new(),
+            kept: None,
         }
     }
 
@@ -468,7 +471,13 @@ impl Harness {
             "watchdog" => self.wait_watchdog(&step["expect"]),
             "restart" => {
                 self.stop();
+                self.kept = std::fs::read(self.store().join("runs").join(&self.run).join("watchdog.json")).ok();
                 self.start(&step["token"]);
+            }
+            "watchdog_kept" => {
+                std::thread::sleep(Duration::from_secs_f64(step["seconds"].as_f64().unwrap()));
+                let now = std::fs::read(self.store().join("runs").join(&self.run).join("watchdog.json")).unwrap();
+                assert_eq!(Some(now), self.kept, "watchdog.json was rewritten after the restart");
             }
             "stop" => self.stop(),
             "start" => self.start(&step["token"]),

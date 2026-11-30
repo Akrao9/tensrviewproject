@@ -167,10 +167,11 @@ CASES = [
      "why": "After a restart the part's time is not known, so a trailing report reads behind in watchdog.json at"
             " once: its rank is unknown while the report is held.",
      "server": {"token": "ok", "no_detect": True},
-     "steps": [{"do": "restart", "token": "ok"}, put(rank=1, report=report(last_step=5)),
+     "steps": [{"do": "restart", "token": "ok"},
+               put(rank=1, report=report(last_step=5, incidents=[{"kind": "grad_spike", "step": 3}])),
                {"do": "report", "rank": 1, "expect": {"status": 200, "last_step": 5, "behind": True}},
                put(rank=1, report=report(last_step=4), expect=409, code="report_before_held"),
-               watchdog(unknown_ranks=[0, 1])]},
+               watchdog(state="unhealthy", unknown_ranks=[0, 1])]},
     {"name": "report_ahead_of_the_store_is_taken", "rules": ["I3"],
      "why": "Decided by lane 2S (the contract is silent): a report whose last_step is past the newest stored part is"
             " taken and not behind; the judge reads only stored parts, so it means a judge's fault, not a refusal.",
@@ -179,11 +180,14 @@ CASES = [
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 50, "behind": False}},
                watchdog(unknown_ranks=[1])]},
     {"name": "report_of_an_attempt_not_stored_is_taken_and_judges_nothing", "rules": ["I3", "I5"],
-     "why": "Decided by lane 2S (the contract is silent): a report of an attempt the rank never stored is taken,"
-            " placed after every attempt known, and judges nothing, since the status names another attempt.",
+     "why": "Decided by lane 2S (the contract is silent): a report of an attempt the rank never stored is taken while"
+            " nothing else is held, and judges nothing, since the status names another attempt; it is placed before"
+            " every stored attempt, so a report of a stored attempt replaces it and it is then 409.",
      "server": {"token": "ok", "no_detect": True},
-     "steps": [put(report=report(attempt=7)), watchdog(unknown_ranks=[0, 1]),
-               put(expect=409, code="report_before_held")]},
+     "steps": [put(report=report(attempt=7, incidents=[{"kind": "grad_spike", "step": 3}])),
+               watchdog(state="unhealthy", unknown_ranks=[0, 1]),
+               put(), watchdog(state="unknown", unknown_ranks=[1]),
+               put(report=report(attempt=7), expect=409, code="report_before_held")]},
     {"name": "store_write_that_fails_is_503", "rules": ["I7"],
      "why": "A store write that fails is 503 and nothing is held; the same report taken once the store takes it.",
      "server": {"token": "ok", "no_detect": True},
@@ -245,12 +249,36 @@ CASES = [
      "steps": [put(), put(rank=1), watchdog(summary="finished", state="healthy", unknown_ranks=[]),
                {"do": "restart", "token": None},
                {"do": "v1_status", "expect": {"judge_intake": False}},
+               {"do": "watchdog_kept", "seconds": 1.5},
                watchdog(summary="finished", state="healthy", unknown_ranks=[]),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "behind": False}}]},
+    {"name": "a_finished_run_reads_judged_after_a_restart_with_the_token", "rules": ["I8"],
+     "why": "The same with the intake on again and no judge call: the finished run is let go of at the start and its"
+            " status is not rewritten.",
+     "server": {"token": "ok", "no_detect": True, "finished": True},
+     "steps": [put(), put(rank=1), watchdog(summary="finished", state="healthy", unknown_ranks=[]),
+               {"do": "restart", "token": "ok"},
+               {"do": "watchdog_kept", "seconds": 1.5},
+               watchdog(summary="finished", state="healthy", unknown_ranks=[])]},
+    {"name": "a_finished_run_brought_back_takes_up_its_stored_reports", "rules": ["I8"],
+     "why": "Decided by lane 2S: a report of a run let go of brings it back, and the other ranks' current stored"
+            " reports are taken up with it, so the rewritten status judges every rank.",
+     "server": {"token": "ok", "no_detect": True, "finished": True},
+     "steps": [put(), put(rank=1), watchdog(summary="finished", state="healthy", unknown_ranks=[]),
+               {"do": "restart", "token": "ok"},
+               put(report=report(incidents=[{"kind": "grad_spike", "step": 3}])),
+               watchdog(summary="finished", state="unhealthy", unknown_ranks=[])]},
+    {"name": "a_report_before_the_stored_one_is_409_with_nothing_held", "rules": ["I5", "I8"],
+     "why": "With no report held (a run let go of at a start), a report is compared with the rank's stored"
+            " incidents.json.",
+     "server": {"token": "ok", "no_detect": True, "finished": True},
+     "steps": [put(), {"do": "restart", "token": "ok"},
+               put(report=report(last_step=5), expect=409, code="report_before_held"),
+               {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9}}]},
     {"name": "a_report_for_a_finished_run_let_go_of_rewrites_its_status", "rules": ["I8"],
      "why": "Decided by lane 2S: a report of a run let go of (finished, found so at a start) is stored and brings the"
-            " run back, so its status is written again, still finished, judged by the new report and the stored"
-            " current ones.",
+            " run back, so its status is written again, still finished, judged by the new report; the rank with no"
+            " report stays unknown.",
      "server": {"token": None, "no_detect": True, "finished": True},
      "steps": [watchdog(summary="finished", unknown_ranks=[0, 1]),
                {"do": "restart", "token": "ok"},
@@ -285,7 +313,8 @@ def main() -> None:
             " run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`:"
             " text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there,"
             " `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server"
-            " with SIGTERM and starts it again with `token`; `stop` and `start` do the two halves; `block_report` puts a"
+            " with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and"
+            " `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a"
             " folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it;"
             " `edit_stored_report` sets keys of the stored incidents.json while the server is stopped."
         ),

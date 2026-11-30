@@ -11,8 +11,11 @@
 //! **What is looked at.** A report's rank is looked up in the store, not in memory: one listing of the
 //! rank's folder and one read of its `attempts.json` a call ([`Storage::newest_part`]), so a rank with no
 //! part is `404` and a report is dated against what is stored also after a restart. What the server holds
-//! of a rank is the last report taken (`reports`); one before it in the rank's order of attempts, or of the
-//! same attempt with a lower `last_step`, is `409`; the same `(attempt, last_step)` again replaces it.
+//! of a rank is the last report taken (`reports`), or, with none held, the rank's stored `incidents.json`
+//! (one read more); one before it in the rank's order of attempts, or of the same attempt with a lower
+//! `last_step`, is `409`; the same `(attempt, last_step)` again replaces it. An attempt the rank has no part of
+//! comes before every attempt it has: such a report is taken while nothing else is held, judges nothing (the
+//! status names another attempt), and never holds back a report of a stored attempt.
 //!
 //! **Runs the server does not watch.** A report of a rank of a run let go of (finished, and settled past
 //! `evict_after`, or found finished at a start) is stored, and brings the run back as news of it does
@@ -113,8 +116,17 @@ impl Ingest {
         let attempt = report["attempt"].as_i64().unwrap_or_default();
         let last_step = report["last_step"].as_i64();
         let taken = RankReport::of_document(&report, attempt, last_step);
-        let place = |at: (i64, i64)| (order.position(at.0).unwrap_or(usize::MAX), at.1);
-        if let Some(held) = locked(&self.reports).get(&key).map(reported) {
+        // An attempt the rank has no part of is placed before every attempt it has (`None` before `Some`): the judge
+        // reads stored parts only, so such a report is a judge's fault, and never holds back one of a stored attempt.
+        let place = |at: (i64, i64)| (order.position(at.0), at.1);
+        // What is held, or with nothing held (before the first status pass after a start, a run let go of, the
+        // status file off), the report the store holds.
+        let in_memory = locked(&self.reports).get(&key).map(reported);
+        let held = match in_memory {
+            Some(held) => Some(held),
+            None => self.stored_report_at(&key).await.map_err(store_refusal)?,
+        };
+        if let Some(held) = held {
             if place(reported(&taken)) < place(held) {
                 return Err(Refusal::new(
                     409,
@@ -165,6 +177,19 @@ impl Ingest {
         Ok(())
     }
 
+    /// Where the rank's stored `incidents.json` stops, when it is a report (the keys the intake checks): what a
+    /// report given while nothing is held is compared with (I5).
+    async fn stored_report_at(&self, key: &Key) -> Result<Option<(i64, i64)>, crate::storage::Error> {
+        let Some(document) = self.storage.read_incidents(&key.0, key.1).await? else {
+            return Ok(None);
+        };
+        if check_report(&document, &key.0, key.1).is_err() {
+            return Ok(None);
+        }
+        let attempt = document["attempt"].as_i64().unwrap_or_default();
+        Ok(Some((attempt, document["last_step"].as_i64().unwrap_or(i64::MIN))))
+    }
+
     /// I6: the run's cross-rank object (checked), held and written into every status of the run from its next
     /// write. A run with no part stored is `404`.
     async fn take_cross_rank(&self, run_id: &str, object: Value) -> Result<(), Refusal> {
@@ -173,6 +198,8 @@ impl Ingest {
         }
         check_cross_rank(&object)?;
         let no_part = || Refusal::not_found(format!("no part is stored for run {run_id:?}"));
+        // A run ID no stream could name has nothing stored: refused before the store is touched.
+        folder_key(run_id, 0).map_err(|_| no_part())?;
         let _one = self.intake_lock.lock().await;
         if *self.stopping.borrow() {
             return Err(Refusal::new(503, "stopping", "the server is stopping"));
