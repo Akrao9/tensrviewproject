@@ -187,6 +187,17 @@ def test_the_report_holds_what_the_rust_report_held_and_names_its_engine():
     assert {k: report["thresholds"][k] for k in ev.THRESHOLD_NAMES} == ev.THRESHOLD_DEFAULTS
 
 
+def test_a_scalar_that_is_not_finite_reads_null_in_an_incidents_context_as_in_the_rust_report():
+    """Round 2, item 7: a rank's parts spell a NaN scalar "nan" (the capture's spelling) and its file holds a float;
+    either way the incident's context carries null, as the Rust report did."""
+    incident = {"kind": "grad_spike", "step": 3,
+                "scalars": {"loss": {"value": "nan", "median_before": 1.0}, "x": {"value": math.inf, "median_before": None}}}
+    report = jd.report_from_evidence({"run_id": "r", "rank": 0, "incidents": [incident]}, attempt=1, last_step=3, steps=4)
+    back = json.loads(jd.report_body(report))
+    assert back["incidents"][0]["scalars"] == {"loss": {"value": None, "median_before": 1.0},
+                                               "x": {"value": None, "median_before": None}}
+
+
 def test_what_json_cannot_carry_is_made_safe_for_every_reader_of_the_server():
     """I3b: the intake takes only what every reader reads back. A lone surrogate (which Python's json reads from an
     escape into a string, and writes back as that escape) is U+FFFD, a NaN or an infinity is null, and so is an
