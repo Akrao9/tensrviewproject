@@ -1142,3 +1142,85 @@ def test_a_warning_an_undone_close_held_is_given_by_the_close_that_finishes(tmp_
     left_out = [w for w in said if "left out" in str(w.message) and "after_flush" in str(w.message)]
     assert len(left_out) == 1, [str(w.message)[:80] for w in said]
     assert read_end_marker(path)["state"] == "closed"
+
+# ---- the writer left asleep by a cut between a put and its notify; a warning cut before it was held --------------
+
+
+def test_a_cut_between_a_put_and_its_notify_does_not_leave_the_writer_asleep(tmp_path, monkeypatch):
+    """`offer` puts, then notifies. A close() cut between the two in a hand-over's put (undone), and again in the
+    finishing close's put of the writer's end (past the undo, not undone): two items queued and no notify. The writer
+    looks again within `WRITER_WAKE_SECONDS` and writes every step and the scalar-only record, then ends. On d041d94
+    its `get()` had no timeout and it slept for good: no step written, the file not closed."""
+    monkeypatch.setattr(capture, "CLOSE_SECONDS", 3.0)
+    code, lines = _code_lines("offer", capture._WriterQueue)
+    source = inspect.getsource(capture).splitlines()
+    line = next(n for n in lines if source[n - 1].strip() == "self.not_empty.notify()")
+    torch.manual_seed(0)
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    path = tmp_path / "asleep.jsonl"
+    session = tensorquill.init(model, run_id="asleep", every=4, sink=JsonlSink(path), heartbeat_seconds=None,
+                               capture="full")
+    for it in range(10):
+        _step(model, opt, session, it)
+    session.log(only=7.0, step=99)
+    import time
+
+    time.sleep(0.3)  # the writer has taken the blocks queued so far and sleeps on an empty queue
+    for _ in range(4):
+        fired = [False]
+        with pytest.raises(Cut), _cut_at(code, line, fired):
+            session.close()
+        assert fired[0]
+        if not session._close_owed:
+            break  # the cut came in the put of the writer's end: past the undo
+    assert not session._close_owed
+    session.close()  # closed: nothing more to do
+    session._worker.join(getattr(capture, "WRITER_WAKE_SECONDS", 1.0) + 3)  # its own wake-up: within a second
+    assert not session._worker.is_alive()
+    records = _records(path)
+    assert [r["step"] for r in records if r.get("seq") is None] == list(range(10))
+    assert len([r for r in records if r.get("seq") is not None and "only" in r["scalars"]]) == 1
+
+
+@pytest.mark.parametrize("cuts", [1, 2])
+def test_a_close_cut_inside_the_left_out_warning_says_it_once_when_made_again(tmp_path, cuts):
+    """A value logged after `flush()` with no step in memory, left out at close with one warning: a close() cut at
+    each line of `_no_step_for`, once or twice, then the close that finishes gives the warning exactly once. On
+    d041d94 a cut after the warning was marked said and before it was held lost it."""
+    import warnings
+
+    code, lines = _code_lines("_no_step_for")
+    fired = 0
+    for line in lines:
+        model = nn.Linear(4, 1)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        path = tmp_path / f"said-{line}-{cuts}.jsonl"
+        session = tensorquill.init(model, run_id="said", every=50, sink=JsonlSink(path), heartbeat_seconds=None)
+        for _ in range(3):
+            opt.zero_grad()
+            model(torch.randn(3, 4)).sum().backward()
+            opt.step()
+        session.flush()
+        session.log(after_flush=1.0)
+        hit = False
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            for _ in range(cuts):
+                once = [False]
+                try:
+                    with _cut_at(code, line, once):
+                        session.close()
+                except Cut:
+                    pass
+                hit = hit or once[0]
+                if not once[0]:
+                    break
+            session.close()
+        if not hit:
+            continue
+        fired += 1
+        left_out = [w for w in said if "left out" in str(w.message) and "after_flush" in str(w.message)]
+        assert len(left_out) == 1, f"line {line}: {[str(w.message)[:60] for w in said]}"
+        assert read_end_marker(path)["state"] == "closed", f"line {line}"
+    assert fired >= 3
