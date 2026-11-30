@@ -807,16 +807,6 @@ fn watchdog_view(status: &Value, expect: &Value) -> Value {
     })
 }
 
-/// A case whose `refused` names `--no-detect`: the start rule the coordinator retired on Nov 30, 2026 with the
-/// server's detectors (lane 4R), when `--no-detect` became a flag that changes nothing and the intake needs only the
-/// token and `--http-listen`. Such a case is passed over here, with a line, until `make_cases.py` (the SDK's side)
-/// writes it again; [`the_intake_needs_only_the_token_and_the_http_listener`] holds the rule that replaced it.
-fn retired_with_the_detectors(case: &Value) -> bool {
-    case["refused"]
-        .as_str()
-        .is_some_and(|refused| refused.contains("--no-detect"))
-}
-
 fn run_case(document: &Value, case: &Value) {
     let mut harness = Harness::new(document, case);
     if let Some(refused) = case["refused"].as_str() {
@@ -838,28 +828,18 @@ fn run_case(document: &Value, case: &Value) {
 #[test]
 fn the_shared_cases_hold() {
     let document = document();
-    let (retired, cases): (Vec<Value>, Vec<Value>) = document["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .cloned()
-        .partition(retired_with_the_detectors);
-    for case in &retired {
-        eprintln!(
-            "passed over: {} (it expects the start refused for want of --no-detect, a rule retired on Nov 30, 2026)",
-            case["name"]
-        );
-    }
+    let cases = document["cases"].as_array().unwrap().clone();
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let failures = Arc::new(Mutex::new(Vec::new()));
     for chunk in cases.chunks(3) {
         std::thread::scope(|scope| {
             for case in chunk {
-                let (document, failures) = (&document, failures.clone());
+                let (document, failures, ran) = (&document, failures.clone(), ran.clone());
                 scope.spawn(move || {
                     let name = case["name"].as_str().unwrap().to_string();
-                    if let Err(panic) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(document, case)))
-                    {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(document, case)));
+                    ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Err(panic) = outcome {
                         let message = panic
                             .downcast_ref::<String>()
                             .cloned()
@@ -871,6 +851,13 @@ fn the_shared_cases_hold() {
             }
         });
     }
+    // Every case of the file is run: none is passed over (until round 2 of lane 4R's review, the two cases that
+    // expected a start refused for want of `--no-detect` were, until `make_cases.py` wrote the file without them).
+    assert_eq!(
+        ran.load(std::sync::atomic::Ordering::SeqCst),
+        document["cases"].as_array().unwrap().len(),
+        "cases run against cases in the file"
+    );
     let failures = failures.lock().unwrap();
     assert!(
         failures.is_empty(),
@@ -982,8 +969,11 @@ fn own_case(server: Value, steps: Value) {
     run_case(&document(), &json!({"name": "own", "server": server, "steps": steps}));
 }
 
-/// The one reason a rank with no current report reads unknown, as `watchdog.rs`'s `NO_JUDGE` says it.
+/// The reason a rank with no current report reads unknown on a server without the judge's intake, as
+/// `watchdog.rs`'s `NO_JUDGE` says it.
 const NO_JUDGE: &str = "no judge has reported a current one for them: python -m tensorquill serve starts this server";
+/// The same with the intake on (a judge attached that has not reported yet), as `watchdog.rs`'s `JUDGE_PENDING`.
+const JUDGE_PENDING: &str = "its reports come from the judge, which has not yet reported a current one for them";
 
 /// The coordinator's decision of Nov 30, 2026 (lane 4R): `--no-detect` changes nothing, and the intake needs only the
 /// token and `--http-listen`. A server given the token without `--no-detect` starts with the intake on and takes a
@@ -995,7 +985,7 @@ fn the_intake_needs_only_the_token_and_the_http_listener() {
         json!([
             {"do": "v1_status", "expect": {"judge_intake": true}},
             {"do": "put_report", "rank": 0, "expect": {"status": 204}},
-            {"do": "watchdog", "expect": {"unknown_ranks": [1], "reason_has": NO_JUDGE}},
+            {"do": "watchdog", "expect": {"unknown_ranks": [1], "reason_has": JUDGE_PENDING}},
             {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "engine": "python"}},
         ]),
     );

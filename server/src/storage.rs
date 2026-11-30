@@ -1510,7 +1510,7 @@ mod tests {
             .unwrap();
 
         // Also place a part whose name gives no step range. (Until lane V7, Nov 19, 2026, this
-        // was `legacy.parquet`, which replay never reads: RS09.)
+        // was `legacy.parquet`, which `rank_parts` never lists: RS09.)
         let custom_path = storage.attempt_dir("run-1", 0, 1).join("part-legacy.parquet");
         let custom_batch = make_batch(20..30, 8);
         let mut buf = Vec::new();
@@ -1871,10 +1871,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rs09_the_watermark_counts_the_parts_replay_reads_and_no_other_file() {
+    async fn rs09_the_watermark_counts_the_parts_rank_parts_lists_and_no_other_file() {
         // Lane V7, Nov 19, 2026. A named part holds steps 0-1 and a file this server never
-        // names holds 2-3. Replay reads only the part, so the watermark is 1: with 3, ingest
-        // would drop the rows of steps 2 and 3 that replay never sees.
+        // names holds 2-3. `rank_parts` lists only the part (a reader of the rank reads what it
+        // lists), so the watermark is 1: with 3, ingest would drop the rows of steps 2 and 3 that
+        // no reader sees.
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let storage = Storage::new(store.clone(), Path::from("root"));
         storage
@@ -2123,7 +2124,7 @@ mod tests {
         let bare = storage.attempt_dir("r", 0, 3).join("scalars-x.parquet");
         put_parquet(spy.as_ref(), &bare, &seq_batch(2..6), false).await;
         assert_eq!(storage.max_seq("r", 0, 3).await.unwrap(), Some(5));
-        // D8: none of them is a part, so the step watermark and the replay's list are the parts'.
+        // D8: none of them is a part, so the step watermark and `rank_parts`' list are the parts'.
         assert_eq!(storage.max_step("r", 0, 1).await.unwrap(), Some(8));
         let parts = storage.rank_parts("r", 0).await.unwrap();
         let names: Vec<&str> = parts.iter().map(|part| part.location.filename().unwrap()).collect();

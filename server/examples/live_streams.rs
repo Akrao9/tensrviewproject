@@ -31,7 +31,6 @@
 //! with `python -m tensorquill serve` for that timing (a bare server writes none, and every batch is
 //! counted as not reported on). Start the server with `--flush-steps` equal to the source's rows per
 //! part, so each message is one flush. The client decodes Parquet and encodes Flight on the same machine,
-//! message is one flush. The client decodes Parquet and encodes Flight on the same machine,
 //! so it takes cores from the server it is timing; when paced, it prepares a batch in the
 //! second before the batch is due, which is after the server has dealt with the one before.
 //!

@@ -8,7 +8,8 @@
 //!
 //! Until Nov 30, 2026 the server's own detectors also read each row with its valid siblings, live and after a
 //! restart, the oversized value unreadable where a number is wanted (`detect/extra_json.rs`). They were taken
-//! out; Python's reading of such a row is the judge's (`sdk/tests/test_engines_oversized_integers.py`).
+//! out; Python's reading of such a row is the judge's, held by `sdk/tests/test_integers_past_int64_in_records.py`
+//! (`test_an_oversized_integer_in_a_json_field_is_unreadable_and_its_siblings_are_judged`).
 
 use crate::lane_aa3_support;
 

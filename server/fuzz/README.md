@@ -9,7 +9,7 @@ It must give rows or an error and never panic. The ordinary suite runs a bounded
 `../tests/decode/generated_input.rs`, with nothing added to the server's dependencies.
 
 Until Nov 30, 2026 there were two targets: `decode_put` also judged the step rows with the server's own
-detectors (`detect::judge`), and `detect_stream` gave any bytes to `tensorquill-server detect`'s reader. Both
+detectors (`detect::judge`), and `detect_stream` gave any bytes to `tensorquill-server detect`'s reader.
 The judging and `detect_stream` went with the detectors; the first runs of both targets are kept below as
 they were measured, with them.
 

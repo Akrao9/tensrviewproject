@@ -1364,11 +1364,11 @@ impl Ingest {
             .await
         {
             // A piece of the batch could not be taken (the quota, a write or a read of the store that
-            // failed) after others were: their rows are in the buffer, or stored and judged by the
-            // flush that tried to make room, and the step watermark is past them, so the batch sent
+            // failed) after others were: their rows are in the buffer, or stored by the flush that
+            // tried to make room, and the step watermark is past them, so the batch sent
             // again finds them not newer and never makes them progress. The watchdog is told of them
             // now, as it would have been had the batch been taken at once (AO-02, wave AP; until then
-            // the error returned first, and a rank whose rows were stored and judged read `last_step`
+            // the error returned first, and a rank whose rows were stored read `last_step`
             // null, its new attempt without steps, and the run unknown). The counts of rows not
             // newer and of rows dropped are left to the batch sent again, which counts them as it
             // would have. (A folder's rows of a run let go of tell it only when they kept something, and
@@ -2692,8 +2692,8 @@ impl Ingest {
     /// Nov 30, 2026), its report, the batch hashes, the manifest, the watchdog's clocks, and rebuilt every run's status
     /// at every pass. A run is let go of as a restart lets it go: a restarted server does not take
     /// up a finished or abandoned run either, and a rank of it that comes back is taken as after a
-    /// restart (its watermark read from the store, its detectors rebuilt from the store, the
-    /// watchdog watching it afresh). What that loses is the same as after a restart: a finished
+    /// restart (its watermark read from the store, the watchdog watching it afresh; until Nov 30,
+    /// 2026 also the server's own detectors rebuilt from the store). What that loses is the same as after a restart: a finished
     /// rank whose job starts again is not seen as reopened, and the run's ranks that do not come
     /// back are not in its new status.
     ///
@@ -2884,7 +2884,7 @@ impl Ingest {
                     )
                 })
                 .collect();
-            status["run_state"] = crate::watchdog::run_state(&status, &reports);
+            status["run_state"] = crate::watchdog::run_state_with_intake(&status, &reports, self.config.judge_intake);
             let watched = crate::watchdog::status_key(&status);
             let signature = serde_json::json!({
                 "watched": watched,

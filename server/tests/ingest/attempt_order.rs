@@ -8,7 +8,9 @@
 //! - BUG-08: an attempt stored but not listed in `attempts.json` goes just before the newest, by
 //!   number among such, as Python's `evidence._attempt_place` reads it; and a folder holding only
 //!   `scalars-*` objects is one of the rank's attempts. (Until Nov 30, 2026 a test here also held the server's
-//!   detectors' replay to that place; the rule is the Python judge's alone since.)
+//!   detectors' replay to that place; since, Python's reading is held by
+//!   `sdk/tests/test_ingest_attempt_order.py::test_bug08_python_places_an_unlisted_attempt_as_the_server_does` and
+//!   `::test_bug08_python_lists_a_stores_parts_in_that_order`.)
 //! - BUG-02, the server side: a row whose `record_version` is 2 and whose `seq` is null (a version 2
 //!   record that is not a scalar-only record) is dropped and counted, never stored as a training
 //!   step in a part that every Python reader then refuses.
