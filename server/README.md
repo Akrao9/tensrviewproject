@@ -359,7 +359,10 @@ half. That half is all the others have: while two reads that each take a half (a
 are being built, the shared part is full and a smaller read waits for a share. It is `503 busy` only
 when none comes back within its 2 s wait, as when the two pages are built from a store whose every
 read of their parts takes 2 s; on local disk a 16 MiB page is built in about a tenth of a second and
-the wait ends served. The read API holds at most the budget, the overdraft, 2.5 MiB for each of the
+the wait ends served. A limit of 0.1.0, measured on local disk on Nov 29, 2026: four `page_size=10000`
+pages asked at once over a rank of 7,500 one-row parts took 2.27 to 2.65 s, so a one-row page of
+another run asked meanwhile was `503 busy` 3 times of 3; at 6,000 parts it was served. A rank of
+thousands of one-row parts comes only from a flush every step. The read API holds at most the budget, the overdraft, 2.5 MiB for each of the
 4 reads it runs at once and 1.8 MiB for each of its 128 connections: 304 MiB with no overdraft. The
 process can stand above that, because the allocator keeps freed large blocks.
 
