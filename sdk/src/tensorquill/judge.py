@@ -64,6 +64,7 @@ from .evidence_system import (
     MEMORY_RESERVED_FRACTION,
     THROTTLE_REPORTED,
 )
+from .flight import COLUMNS_NOT_READ, ColumnsNotRead
 from .identity import is_scalar_record
 
 ENGINE = "python"
@@ -382,11 +383,20 @@ class RankCross:
         # Each attempt of the rank, in the order its records first came: its first and newest step and the launches
         # its observations named. What its run's comparison reads to know whether the rank is past a step.
         self.attempts: dict[Any, list[Any]] = {}
+        # Of the columns the comparisons read (`evidence.CROSS_RANK_COLUMNS`), those the store's reader could not read
+        # on some records: column to [records, lowest step, highest step].
+        self.unread: dict[str, list[int]] = {}
 
     def reached(self, record: Mapping[str, Any]) -> None:
         step = record["step"]
         if not isinstance(step, int):
             return
+        mark = record.get(COLUMNS_NOT_READ)
+        if isinstance(mark, ColumnsNotRead):
+            for column in mark:
+                if column in _ev.CROSS_RANK_COLUMNS:
+                    seen = self.unread.setdefault(column, [0, step, step])
+                    seen[0], seen[1], seen[2] = seen[0] + 1, min(seen[1], step), max(seen[2], step)
         held = self.attempts.setdefault(record.get("attempt", 0), [step, step, set()])
         held[0], held[1] = min(held[0], step), max(held[1], step)
         observation = _ev._observation(record)
@@ -673,8 +683,16 @@ def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: floa
     result = dict(replica.current())
     if "legacy" in result:  # in step order, then rank, whatever order the ranks' records were given in
         result["legacy"] = sorted(result["legacy"], key=lambda entry: (entry["step"], entry["rank"]))
-    return {"duplicate_batches": duplicates, "ranks_compared": compared,
-            "replica": _ev._replica_object(result, tolerance)}
+    replica_object = _ev._replica_object(result, tolerance)
+    unread = {str(rank): {column: {"records": count, "first_step": first, "last_step": last,
+                                   "kinds": [_ev.CROSS_RANK_COLUMNS[column]]}
+                          for column, (count, first, last) in sorted(cross.unread.items())}
+              for rank, cross in sorted(ranks.items()) if cross.unread}
+    if unread:
+        # The ranks whose batches or observations the store's reader could not read on some records: the readers call
+        # the kind not checked (`evidence._cross_unread`). Under `replica`, the one key of the three that may hold more.
+        replica_object["columns_not_read"] = unread
+    return {"duplicate_batches": duplicates, "ranks_compared": compared, "replica": replica_object}
 
 
 def cross_rank_object(ranks: Mapping[int, RankCross], tolerance: float) -> dict[str, Any]:
@@ -1206,7 +1224,9 @@ class Judge:
     def made_with(self) -> dict[str, Any]:
         """What the cross-rank functions read besides the records (`compare_replicas`'s `tolerance`, the judge's
         `drift_tolerance`; `detect_duplicate_batches`'s window, a constant): part of the object's mark."""
-        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW}
+        # `columns_not_read`: the object says which ranks' columns could not be read (since Nov 30, 2026), so one made
+        # before is made again at the first look.
+        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 1}
 
     def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
         """At the first look: whether the run's status holds a cross-rank object whose mark is what this judge would
@@ -1350,7 +1370,8 @@ class Judge:
                   " was not made")
         kept = {"v": replica.get("v"), "tolerance": replica.get("tolerance"), "steps": [], "replica_drift": [],
                 "covers": replica.get("covers"), "made_with": replica.get("made_with"), "not_made": why,
-                **({"waiting": replica["waiting"]} if "waiting" in replica else {})}
+                **({"waiting": replica["waiting"]} if "waiting" in replica else {}),
+                **({"columns_not_read": replica["columns_not_read"]} if "columns_not_read" in replica else {})}
         return report_body({**made, "replica": kept})
 
     def _whole(self, run: str, rank: int, folder: Path, state: _Rank, names: Iterable[str] | None = None) -> RankCross:

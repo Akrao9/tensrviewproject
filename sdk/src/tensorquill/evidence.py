@@ -4375,6 +4375,62 @@ class _ColumnsUnread:
         return out
 
 
+# The stored columns the cross-rank comparisons read, with the kind each makes from them: a rank's batches travel in
+# data_json (`duplicate_batches`), its replica observations in extra_json (`replica_drift`, the ranks' comparison).
+# The judge counts, for each rank, the records whose column it could not read (`judge.RankCross`), and the
+# cross-rank object carries them under `replica`'s `columns_not_read`, rank to column to `{"records",
+# "first_step", "last_step", "kinds"}` (the intake takes the cross-rank object's three keys only; `replica` may
+# hold more). Readers then call that kind not checked (`_cross_unread_check`).
+CROSS_RANK_COLUMNS: dict[str, str] = {"data_json": "duplicate_batches", "extra_json": "replica_drift"}
+
+
+def _cross_unread(status: Mapping[str, Any] | None, column: str) -> dict[int, Mapping[str, Any]]:
+    """The ranks whose `column` the judge could not read on some records, from the status's cross-rank object
+    (`CROSS_RANK_COLUMNS`), each with its count and steps."""
+    replica = status.get("replica") if isinstance(status, Mapping) else None
+    held = replica.get("columns_not_read") if isinstance(replica, Mapping) else None
+    found: dict[int, Mapping[str, Any]] = {}
+    for rank, columns in (held.items() if isinstance(held, Mapping) else ()):
+        if isinstance(columns, Mapping) and isinstance(columns.get(column), Mapping) and str(rank).isdigit():
+            found[int(rank)] = columns[column]
+    return found
+
+
+def _cross_unread_check(kind: str, column: str, check: Mapping[str, Any],
+                        unread: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
+    """`check`, a cross-rank kind's entry, made `unavailable`: some rank's `column` could not be read on records
+    that kind compares, so those steps were not compared with the other ranks'."""
+    ranks = sorted(unread)
+    said = []
+    for rank in ranks:
+        held = unread[rank]
+        count, first, last = held.get("records"), held.get("first_step"), held.get("last_step")
+        if isinstance(count, int) and isinstance(first, int) and isinstance(last, int):
+            where = f"step {first}" if first == last else f"steps {first} to {last}"
+            said.append(f"rank {rank} on {count} record{'s' if count != 1 else ''} ({where})")
+        else:
+            said.append(f"rank {rank}")
+    many = len(ranks) != 1
+    return {"value": "unavailable", "enough_history": False,
+            **{k: v for k, v in check.items() if k not in ("value", "enough_history", "check", "reason")},
+            "check": COLUMNS_NOT_READ_CHECK,
+            "reason": (f"{column} was stored but could not be read for {'; '.join(said)}, so {kind} did not compare"
+                       f" {'those ranks' if many else 'that rank'} with the others on those steps"),
+            "not_read_ranks": ranks}
+
+
+def _cross_unread_not_checked(checks: Any, not_checked: list[dict[str, Any]]) -> None:
+    """The `not_checked` entry of each cross-rank kind `_cross_unread_check` made `unavailable`, so the run reads
+    `degraded` as for a rank's own column not read."""
+    if not isinstance(checks, Mapping):
+        return
+    for column, kind in CROSS_RANK_COLUMNS.items():
+        check = checks.get(kind)
+        if isinstance(check, Mapping) and check.get("check") == COLUMNS_NOT_READ_CHECK and "not_read_ranks" in check:
+            not_checked.append({"check": COLUMNS_NOT_READ_CHECK, "column": column, "kinds": [kind],
+                                "ranks": list(check["not_read_ranks"]), "reason": check.get("reason")})
+
+
 class _RowsUnread(_ColumnsUnread):
     """The `_ColumnsUnread` a `RankJudge` feeds every row of every attempt, in the order written."""
 
@@ -6601,6 +6657,13 @@ def run_kind_checks(
                 f"rank{'s' if many else ''} {_rank_ranges(missed, 8)} recorded data and {'are' if many else 'is'} not"
                 " in the server's `ranks_compared`: it compares the ranks whose stores it has read since it started"
                 " (none right after a restart), and only batches with a batch hash")
+    # A rank whose batches could not be read on some steps (its data_json, `CROSS_RANK_COLUMNS`) was not compared there.
+    unread = dict(_cross_unread(status, "data_json"))
+    for rank, own in rank_checks.items():
+        if rank not in unread and own[_DATA_KIND].get("check") == COLUMNS_NOT_READ_CHECK:
+            unread[rank] = {}
+    if unread and duplicates["value"] == "checked":
+        duplicates = _cross_unread_check("duplicate_batches", "data_json", duplicates, unread)
     checks["duplicate_batches"] = duplicates
     return {kind: checks[kind] for kind in INCIDENT_CLASSES}
 
@@ -6778,6 +6841,7 @@ def combine_rank_evidence(
             checks["duplicate_batches"] = {"value": "not_configured", "enough_history": False,
                                            "needs": _CROSS_RANK_NEEDS["duplicate_batches"]}
         combined["kind_checks"] = checks
+        _cross_unread_not_checked({"duplicate_batches": checks["duplicate_batches"]}, not_checked)
     if replica_records is not None:
         listed = [dict(r) for r in replica_records]
         if any(_observation(r) is not None for r in listed):
@@ -6785,6 +6849,7 @@ def combine_rank_evidence(
             _fold_replica(combined, _replica_object(result, drift_tolerance), None, run_incidents, not_checked, details)
     else:
         _fold_replica(combined, *_replica_from_status(status), run_incidents, not_checked)
+    _cross_unread_not_checked({"replica_drift": (combined.get("kind_checks") or {}).get("replica_drift")}, not_checked)
     with_classes(run_incidents)
     incidents = [group["incident"] for group in groups] + run_incidents
     combined["run_state"] = run_state(
@@ -7135,6 +7200,7 @@ def _all_ranks_evidence(
     # The ranks' replica observations, compared by the server: its result is read from the status,
     # as everything here is (contract 8), and no part is opened for it.
     _fold_replica(evidence, *_replica_from_status(status), run_incidents, not_checked)
+    _cross_unread_not_checked(evidence.get("kind_checks"), not_checked)
     with_classes(run_incidents)
     if not_checked:
         evidence["not_checked"] = not_checked
@@ -8601,6 +8667,11 @@ def _fold_replica(
     checks = evidence.get("kind_checks")
     if isinstance(checks, dict) and isinstance(checks.get("replica_drift"), Mapping):
         checks["replica_drift"] = replica_kind_check(checks["replica_drift"], replica, all_ranks=True)
+        unread = _cross_unread({"replica": replica}, "extra_json")
+        if unread and checks["replica_drift"].get("value") in ("checked", "unavailable"):
+            # A rank whose observations or gathered spreads' scope could not be read on some steps (its extra_json)
+            # was not compared there, whatever the steps that were compared show: not "sent no observation".
+            checks["replica_drift"] = _cross_unread_check("replica_drift", "extra_json", checks["replica_drift"], unread)
         gap = replica_not_checked(checks["replica_drift"])
         if gap is not None:
             not_checked.append(gap)
