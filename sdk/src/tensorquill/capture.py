@@ -4074,6 +4074,18 @@ class Session:
                 self._count_stopped(step)
                 return
         self._say_router_problems(stacklevel=4)
+        # From here to the store of `_commit_cut = None` below the step is not committed: an exception raised
+        # into this thread in between (a signal handler's: `sys.exit` in a SIGTERM handler, Ctrl-C) takes it back
+        # whole (`_take_back_step`, called by the hooks and `step()` that end a step). The mark is stored before
+        # the row is read and before anything is written to a ring row, and the row is read again after it: a
+        # handler's `flush()` that ran before the store found no step to take back and emptied the ring, so the
+        # row the mark holds may be stale; one that ran after it took the step back (`_entered_inside_step_end`).
+        me = threading.get_ident()
+        self._commit_cut = (len(self._steps), current, self._steps_committed, self._probe_off_written, me)
+        row = len(self._steps)
+        cut = self._commit_cut
+        if cut is not None and cut[0] != row:
+            self._commit_cut = (row, *cut[1:])
         observed = None
         if self._replica_group is not None and self._replica_params and (current + 1) % self.replica_every == 0:
             # Like Megatron's check_weight_hash_across_dp_replicas_interval: a float64 pass over
@@ -4085,7 +4097,7 @@ class Session:
             elif self._obs_group is not None:
                 # This rank's own observation (contract 1), whether or not an explicit gather ran
                 # on this step: no collective, no store, nothing moved to the host here.
-                observed = self._observe_replicas(len(self._steps))
+                observed = self._observe_replicas(row)
         # A step `scaler.update()` ended with no optimizer stepping is one the scaler skipped: its
         # weights are the previous step's. Told on the host, with no sync. (The record's own
         # `step_skipped` is the scaler's verdict, read at the flush, or the caller's, `step()`.)
@@ -4107,15 +4119,10 @@ class Session:
         elif check_due and skipped:
             self._weight_check_owed = True
         self._recheck = weights_checked
-        row = len(self._steps)
         has_act = self._act.numel() > 0
         # The buffers the forward hooks write; their versions are kept over the zeroing below.
         hooked = ([self._act] if has_act else []) + self._counts_list
         hooked_versions = [buf._version for buf in hooked]
-        # From here to the store of `_commit_cut = None` below the step is not committed: an exception raised
-        # into this thread in between (a signal handler's: `sys.exit` in a SIGTERM handler, Ctrl-C) takes it back
-        # whole (`_take_back_step`, called by the hooks and `step()` that end a step).
-        self._commit_cut = (row, current, self._steps_committed, self._probe_off_written, threading.get_ident())
         if has_act and self._grads_recorded:
             torch._foreach_copy_((self._ring_act[row], self._grad_ring()[row]), (self._act, self._grad))
             torch._foreach_zero_((self._act, self._grad))
@@ -4255,7 +4262,11 @@ class Session:
         path `_scaler_verdict_late` is not reset, so a late scaler verdict read for the cut step can be read for the
         next; with two sessions on one optimizer only the session whose hook the exception came through takes its
         step back; and a rank that takes a step back and goes on is numbered one step behind the other ranks from
-        then on (the drift check pairs ranks by step number). Never raises: the host
+        then on (the drift check pairs ranks by step number). A handler's `close()` that lands just outside the
+        window (before the mark in `_commit`, in `_release_held`, in the post-step hook) finds no step to take back,
+        and puts the interrupted iteration's logged value on the previous step's record, by `close()`'s rule for a
+        value pending at close. A second signal whose exception comes out of that `close()` before the writer was
+        told to end undoes the close (`close()`), so a later one writes what is left. Never raises: the host
         stores cannot fail, and a device buffer that cannot be zeroed is said in a warning (`_warn` never raises)."""
         cut, self._commit_cut = self._commit_cut, None
         if cut is not None:
@@ -4431,8 +4442,9 @@ class Session:
         """After a step taken back by a `flush()` or `close()` inside its end (`_entered_inside_step_end`): what the
         rest of that `_commit` wrote into the ring once the handler returned is thrown away, and the step number
         and count are set back. That flush left the ring empty, so it is emptied again. Run where that `_commit`
-        reaches its commit point (the handler returned), else at the next step end or flush (it raised). One test
-        of an attribute a step end, nothing more in normal running."""
+        reaches its commit point (the handler returned), else at the next step end or flush (it raised). What the
+        take-back and this mending cost in normal running: two attribute tests and a `threading.get_ident()` call a
+        step end (about 60 ns), and about 1.3 µs a hand-over (`_hand_over`'s snapshot)."""
         current, committed = self._commit_abandoned
         self._commit_abandoned = None
         for name in _RING_LISTS:
@@ -5521,12 +5533,21 @@ class Session:
         if not self._stopped:
             self._close_by = deadline  # the last block may wait for room, up to the deadline (`_put`)
             self._close_said = []  # a value left out for want of a step is said below, unless capture stops
-            self._take_traced_late()
-            self._attach_pending()  # logged after the last step ended: on that step (`log`)
-            self._flush(hold_newest=False)  # the public `flush()` does nothing once closed
-            # No block of step records was left to carry them (no step since the last flush, or
-            # none at all): a block with no steps does (`_decode`).
-            self._put_scalar_records()
+            try:
+                self._take_traced_late()
+                self._attach_pending()  # logged after the last step ended: on that step (`log`)
+                self._flush(hold_newest=False)  # the public `flush()` does nothing once closed
+                # No block of step records was left to carry them (no step since the last flush, or
+                # none at all): a block with no steps does (`_decode`).
+                self._put_scalar_records()
+            except BaseException:
+                # An exception raised into this thread before the writer was told to end (a second Ctrl-C, a
+                # signal whose handler raises while a handler's close() runs): this close is undone, so a later
+                # close(), the job's or the atexit one, flushes what is left (a cut hand-over is set back,
+                # `_hand_over`) and closes. The hooks stay off: no step is recorded in between.
+                self._closed, self._close_by, self._close_said = False, None, None
+                _open_sessions.add(self)
+                raise
         if abandon is not None:
             self._commit_abandoned = abandon
         if not self._stopped:
