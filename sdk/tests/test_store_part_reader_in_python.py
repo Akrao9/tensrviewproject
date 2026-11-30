@@ -21,10 +21,8 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("pyarrow")
-
-import pyarrow as pa  # noqa: E402
-import pyarrow.parquet as pq  # noqa: E402
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
 
 from tensorquill import evidence, flight  # noqa: E402
 

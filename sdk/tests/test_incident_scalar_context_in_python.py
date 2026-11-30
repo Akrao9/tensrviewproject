@@ -25,7 +25,7 @@ import pytest
 
 from tensorquill import evidence
 from tensorquill.data_checks import detect_duplicate_batches
-from tensorquill.flight import record_to_row, row_to_record
+from tensorquill.flight import _plain, record_to_row, row_to_record
 
 
 # The case tables, copied unchanged from test_incident_scalar_context.py (Nov 30, 2026).
@@ -206,6 +206,28 @@ def test_d7_a_map_with_no_held_entry_travels_whole_as_before(scalars):
     row = record_to_row(record)
     assert row["scalars"] is None and json.loads(row["extra_json"]) == {"scalars": scalars}
     assert row_to_record(row) == _back(record)
+
+
+def _pairs(column: Any) -> Any:
+    return None if column is None else {k: _plain(v) for k, v in column}
+
+
+# Copied unchanged from test_incident_scalar_context.py (Nov 30, 2026).
+@pytest.mark.parametrize("scalars", [
+    {"loss": 2.0, "acc": "nan"},
+    {"loss": 2.0, "flag": True},
+    {"flag": True},
+    {"loss": 2**53 + 1, "acc": 0.5},
+    {},
+], ids=["numbers", "a bool", "a bool alone", "past 2**53", "empty"])
+def test_d7_a_map_with_nothing_refused_but_a_bool_makes_the_row_it_made_before(scalars):
+    """The rows lane W3 and wave AO made: a bool and an integer past 2**53 in `extra_json`, the rest in
+    the column (an empty map when nothing else is logged)."""
+    row = record_to_row(_record(4, scalars=scalars))
+    assert _pairs(row["scalars"]) == {k: float(v) if isinstance(v, int) else v
+                                      for k, v in scalars.items() if not isinstance(v, bool)}
+    aside = {k: v for k, v in scalars.items() if isinstance(v, bool) or (isinstance(v, int) and v > 2**53)}
+    assert (json.loads(row["extra_json"]) if row["extra_json"] else {}) == ({"scalars": aside} if aside else {})
 
 
 # --- RS12, and a step written twice compared across ranks ------------------------------------------------------

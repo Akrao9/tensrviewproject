@@ -6,10 +6,10 @@ records were held only by comparing the engines until then: `test_unreadable_map
 `test_layers_and_moe_fields.py::test_row_s5_reads_as_rust_reads_it` (row S5). The values are what
 `build_evidence(detectors="python")` gave on Nov 30, 2026 at commit 9cf4507, where both engines agreed.
 
-Already held in Python elsewhere, and not repeated here: a router entry out of range beside a valid router
-(`test_unreadable_map_entries.py::test_an_unreadable_router_beside_a_collapsed_one`, whose entries include
-`[2**63, 1]`), the A9 weight checks (`::test_a_weight_map_with_no_entry_the_column_carries_is_no_check`) and an
-unreadable spread entry that covers no drift (`::test_an_unreadable_spread_entry_does_not_cover_drift_seen_by_the_observations`).
+Also copied here, unchanged: three Python tests of `test_unreadable_map_entries.py` that the lane 4 test map named as
+the holders of risks it lists (the A9 weight checks, an unreadable spread entry that covers no drift, and a router
+entry out of range beside a valid router). That module imports `test_flight_e2e`, which skips the whole module
+without pyarrow, so CI's plain jobs never run them; with pyarrow they run there as well.
 
 Needs neither pyarrow nor the server binary.
 """
@@ -17,6 +17,8 @@ Needs neither pyarrow nor the server binary.
 from __future__ import annotations
 
 import copy
+import json
+from pathlib import Path
 
 import pytest
 
@@ -172,3 +174,69 @@ def test_row_s5_layers_not_read_beside_entries_that_are_not_objects():
                                      "kinds": ["activation_spike", "activation_drift", "dead_activations"],
                                      "modules": ["model.layers.9"], "reason": NOT_READ, "step": 0}]
     assert built["incidents"] == [] and built["run_state"]["state"] == "degraded"
+
+
+# --- copied unchanged from test_unreadable_map_entries.py (Nov 30, 2026), to run without pyarrow ----------------
+
+BAD_ENTRIES = ["x", {"a": 1}, 7, None, True, [1.0, 2.0], [True, 3], ["1", "2"], (100, 0, 0, 0), [2**63, 1], [-(2**63) - 1]]
+
+
+def _short(value):
+    return repr(value)[:24]
+
+
+def checks_of(built, name):
+    return [n for n in built.get("not_checked") or [] if n.get("check") == name]
+
+
+@pytest.mark.parametrize("bad", BAD_ENTRIES, ids=_short)
+def test_an_unreadable_router_beside_a_collapsed_one(bad):
+    records = [rec(s, moe={"bad": bad, "good": COLLAPSED}, moe_top_k={"good": 1}) for s in range(15)]
+    assert evidence._router_sizes(records) == {"good": 4}
+    assert evidence.routers_not_read_not_checked(records) is None
+    assert evidence.input_counts(records)["moe"] == 15
+    built = evidence.build_evidence(records, detectors="python")
+    assert kinds(built) == [("moe_imbalance", 0, "good", 1)]
+    assert checks_of(built, "moe_routing") == []
+    assert {s["router"] for s in evidence._moe_samples(records, {"good": 4}, {"good": 1}, evidence.OVERLOAD_THRESHOLD)} == {"good"}
+
+
+REPLICA_CASES = Path(__file__).parent / "fixtures" / "replica" / "incident_cases.json"
+
+
+def _scoped_case(bad):
+    document = json.loads(REPLICA_CASES.read_text())
+    records = copy.deepcopy(document["cases"]["explicit_spread_and_observations_on_one_step"]["records"])
+    for record in records:  # the gathered spread says nothing readable of w; the observations show w drift
+        record["replica_spread"]["w"] = bad
+    return records, document["tolerance"]
+
+
+EXPECTED_UNCOVERED = {
+    "gathered": ["b"],
+    "replica_drift": [{"step": 99, "parameters": ["w"], "source": "replica",
+                       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47", "group": [0, 1]}],
+}
+
+
+@pytest.mark.parametrize("bad", ["invalid", []], ids=_short)
+def test_an_unreadable_spread_entry_does_not_cover_drift_seen_by_the_observations(bad):
+    records, tolerance = _scoped_case(bad)
+    result = evidence.compare_replicas(records, tolerance=tolerance)
+    assert result["steps"][0]["gathered"] == EXPECTED_UNCOVERED["gathered"]
+    assert result["steps"][0]["drift_parameters"] == ["w"]
+    assert result["replica_drift"] == EXPECTED_UNCOVERED["replica_drift"]
+
+
+A9_RECORDS = [
+    {"run_id": "r", "rank": 0, "attempt": 1, "step": 0, "weight_norms": {"w": 1.0}},
+    {"run_id": "r", "rank": 0, "attempt": 1, "step": 50, "weight_norms": {"w": 2.0}},
+    {"run_id": "r", "rank": 0, "attempt": 1, "step": 100, "weight_norms": {"w": "not_a_number"}},
+]
+A9_EXPECTED = {"checks": 2, "parameters": 1, "largest": [{"name": "w", "ratio": 2.0, "step": 50, "previous_step": 0,
+                                                          "before": 1.0, "after": 2.0}]}
+
+
+def test_a_weight_map_with_no_entry_the_column_carries_is_no_check():
+    assert evidence.weight_jumps(copy.deepcopy(A9_RECORDS)) == A9_EXPECTED
+    assert evidence.build_evidence(copy.deepcopy(A9_RECORDS), detectors="python")["weight_jumps"] == A9_EXPECTED

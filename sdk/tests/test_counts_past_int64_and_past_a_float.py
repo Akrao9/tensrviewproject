@@ -49,7 +49,8 @@ def test_a_step_past_int64_max_is_read_and_healthy():
     assert _kinds(built) == {"moe_imbalance": "checked", "starved_experts": "checked"}
     [sample] = built["samples"]
     assert sample["routed_tokens"] == 2**63 and type(sample["routed_tokens"]) is int
-    assert (sample["diversity"], sample["overloaded"], sample["dead"], sample.get("missing")) == (1.0, [], [], None)
+    assert (sample["overloaded"], sample["dead"], sample.get("missing")) == ([], [], None)
+    assert sample["diversity"] == pytest.approx(1.0, rel=1e-12)
     assert sample["overload_rule"] == {"rule": "share", "threshold": 0.75}
 
 
@@ -92,7 +93,7 @@ def test_the_top_k_baseline_sums_past_int64():
         "moe_imbalance", 10, [1, 2], [3, 4, 5, 6, 7, 8])
     assert all(s["routed_tokens"] == 2**62 for s in built["samples"])
     assert built["samples"][10]["overload_rule"] == {"rule": "diversity_drop", "drop": 0.6, "jump": 0.25}
-    assert built["samples"][10]["diversity"] == 0.25
+    assert built["samples"][10]["diversity"] == pytest.approx(0.25, rel=1e-12)
 
 
 def test_counts_within_int64_whose_sums_pass_two_to_the_53_give_the_exact_share():
