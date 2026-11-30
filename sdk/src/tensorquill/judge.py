@@ -343,7 +343,8 @@ class Judge:
         """One pass over the store: every rank fed its new parts and reported, then the cross-rank objects."""
         runs_folder = self.store / "runs"
         try:
-            runs = sorted(entry for entry in os.scandir(runs_folder) if entry.is_dir(follow_symlinks=False))
+            with os.scandir(runs_folder) as entries:
+                runs = [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
         except FileNotFoundError:
             runs = []
         except OSError as error:
@@ -352,8 +353,8 @@ class Judge:
         for run_entry in sorted(runs, key=lambda e: e.name):
             run, run_folder = run_entry.name, Path(run_entry.path)
             try:
-                rank_entries = sorted((e for e in os.scandir(run_folder) if e.is_dir(follow_symlinks=False)),
-                                      key=lambda e: e.name)
+                with os.scandir(run_folder) as entries:
+                    rank_entries = sorted((e for e in entries if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
             except OSError as error:
                 self._say(("run", run), f"run {run}: its ranks cannot be listed ({error})")
                 continue
@@ -884,11 +885,16 @@ def serve_main(argv: list[str]) -> int:
                 return 2
         judge = Judge(store, child.address, token, thresholds=thresholds)
         threading.Thread(target=lambda: (child.ended.wait(), stop.set()), daemon=True).start()
+        failed = ""
         while not stop.is_set():
             try:
                 judge.look(stop)
-            except Exception as error:  # a fault of the judge itself: said, and the next look tries again
-                _say(f"a look at the store failed ({type(error).__name__}: {error})")
+                failed = ""
+            except Exception as error:  # a fault of the judge itself: said once, and the next look tries again
+                said = f"a look at the store failed ({type(error).__name__}: {error}); tried again at each look"
+                if said != failed:
+                    _say(said)
+                failed = said
             stop.wait(interval)
         if signalled:
             return child.stop()
