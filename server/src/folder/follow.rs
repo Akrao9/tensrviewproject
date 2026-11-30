@@ -1774,7 +1774,10 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
 
     /// Whether the follower has something of its own to come back for at the next poll.
     fn busy(&self) -> bool {
-        !self.pending.is_empty() || self.looking.is_some() || self.suspect.is_some() || self.wait.is_some()
+        // A look owed and not started (no I/O permit free: many ranks woken by one change of the folder) is come back
+        // for on the clock: parked, nothing else would bring it, and an end marker would go unread.
+        let look_owed = self.looked_at.is_none() && self.looking.is_none();
+        !self.pending.is_empty() || self.looking.is_some() || self.suspect.is_some() || self.wait.is_some() || look_owed
     }
 
     /// Follows the file until `stop` is set, and gives back the rows still open (see [`Self::into_stream`]).
@@ -1822,6 +1825,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             let mut job = self.looking.take();
             let mut changes = self.changes.take();
             let mut gone = false;
+            let mut by_change = false;
             let woke = tokio::select! {
                 _ = stopped(&mut stop) => None,
                 _ = tokio::time::sleep(wait), if timed => Some(None),
@@ -1840,10 +1844,20 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                         }
                         None => std::future::pending().await,
                     }
-                } => Some(None),
+                } => {
+                    by_change = true;
+                    Some(None)
+                }
             };
             if !gone {
                 self.changes = changes;
+            }
+            if by_change {
+                // The listing saw the records file or a file beside it change: the next pass looks beside the file
+                // whatever its poll says. Without it, a change that came within the poll of the last look (an end
+                // marker written soon after the last rows were read) found no look due, and the follower parked
+                // again on its old look; a closed session's records file never changes again, so it stayed so.
+                self.looked_at = None;
             }
             match woke {
                 None => break,
