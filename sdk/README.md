@@ -478,9 +478,11 @@ The first three read-here kinds come from sources that never reach the server: P
 ### Storing to S3 or GCS
 
 ```sh
-tensorquill-server --listen 0.0.0.0:50051 --store s3://my-bucket/tensorquill
-tensorquill-server --listen 0.0.0.0:50051 --store gs://my-bucket/tensorquill
+TENSORQUILL_TOKEN=<your secret> tensorquill-server --listen 0.0.0.0:50051 --store s3://my-bucket/tensorquill
+TENSORQUILL_TOKEN=<your secret> tensorquill-server --listen 0.0.0.0:50051 --store gs://my-bucket/tensorquill
 ```
+
+A store in S3 or GCS is not judged in this version (`python -m tensorquill serve` refuses it): the server stores the run and watches its liveness, and its ranks read unknown.
 
 Credentials come from the usual environment: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION`, or the instance or pod role (EC2, ECS, EKS web identity); for GCS `GOOGLE_APPLICATION_CREDENTIALS` (a service-account file) or the instance's own account. Shared credential files and `AWS_PROFILE` are not read. For an S3-compatible service (MinIO, an emulator) set `AWS_ENDPOINT_URL`, plus `AWS_ALLOW_HTTP=true` if it is `http://`. The server needs `GetObject`, `PutObject` and `ListBucket` on the prefix and nothing else; it never deletes. Credentials are never printed. S3 has run against the `moto` emulator through the real binary; **GCS has never run** (the code compiles and its builder is unit-tested), and nothing has run against real AWS, TLS to S3 or real latency. `python -m tensorquill --watch` and `load_records` still read a local directory only.
 
@@ -565,7 +567,8 @@ Since Nov 30, 2026 (protocol 6) the detectors run in Python only. `--detectors` 
 - **A server's store** is judged by the judge `python -m tensorquill serve` runs (see [Serving a store with the detectors](#serving-a-store-with-the-detectors)); a reader takes each rank's report, and `--recompute` judges the parts here.
 - **`duplicate_batches` across ranks** is the judge's, in the run's `watchdog.json`; on records in hand `tensorquill.detect_duplicate_batches(records)` gives it.
 - **The binary `serve` starts** is looked for in `TENSORQUILL_SERVER_BIN`, then beside the Python that is running (where `pip install tensorquill-server` puts it), then on `PATH` (`judge.find_binary`). It is started only when `tensorquill-server protocol` prints the number this package was built for (`judge.PROTOCOL`). The SDK and `tensorquill-server` must be built from the same version: both speak protocol 6 since Nov 30, 2026 (5 before, from Nov 24, 2026, when protocol 5's row layout was added). With a binary of another protocol `serve` stops before it starts anything, with exit status 2 and one line: `python -m tensorquill serve: <binary> speaks protocol 5 and this tensorquill needs protocol 6: install a tensorquill and a tensorquill-server that match (pip install --upgrade tensorquill tensorquill-server), or rebuild the binary from this source`. A binary you built with `cargo build` must be built again after you upgrade the SDK.
-- **Checked** in `tests/test_golden.py` (the Python detectors against the golden files of 57 record sets and the seven Gate 1 fixtures, numbers to 1e-12), `tests/test_rank_judge.py` (the judge fed in pieces gives what a whole-run judgment gives) and `tests/test_auto_detectors.py` (the refusal).
+- **What a one-read of a file shows differently.** Before Nov 30, 2026 one read of a file used the Rust detectors when the binary was installed, and a logged value that is not finite in an incident's context printed as `not finite` (`null` in the evidence). It now reads as the Python detectors always gave it: `train/loss nan` in the summary and `"nan"` in the evidence.
+- **Checked** in `tests/test_golden.py` (the Python detectors against the golden files of 65 record sets and the seven Gate 1 fixtures, numbers to 1e-12), `tests/test_golden_options.py` (under each of 18 threshold values, frozen from the tree where the two engines were last held equal), `tests/test_rank_judge.py` (the judge fed in pieces gives what a whole-run judgment gives) and `tests/test_auto_detectors.py` (the refusal).
 
 ### Detector thresholds
 
@@ -573,7 +576,7 @@ The detectors take six options: `build_evidence`'s keyword arguments, a flag eac
 
 ```sh
 python -m tensorquill run.rank0.jsonl --overload-threshold 0.5 --top-k 2
-python -m tensorquill serve --store /var/lib/tensorquill --thresholds '{"overload_threshold": 0.5, "top_k": 2}'
+python -m tensorquill serve --listen 127.0.0.1:50051 --store ./store --thresholds '{"overload_threshold": 0.5, "top_k": 2}'
 ```
 
 | Key | Default | What it sets |
@@ -811,7 +814,7 @@ Built Nov 16, 2026. "No incidents" means little without knowing what could have 
   - Checked in `tests/test_kind_checks.py` (15 tests on stores written by hand, each read through `all_ranks_evidence`, the watcher's file and `get_all_ranks_status`), `tests/test_watch_all_ranks.py` (the real server's reports) and `tests/test_mcp_server.py` (over the protocol).
 - **A rule that changed: a local file can read `healthy`.** Before, any evidence built without a server's `watchdog.json` read `degraded` (reason `no_status`). Now a `.jsonl` file or a list of records that no server was watching has its stall kinds `not_configured` and no such reason. A server's store whose status is missing, or a named status that cannot be read, still reads `degraded` with `no_status`.
 - **In each rank's report too.** `incidents.json` carries `kind_checks` for the 26 kinds read from step records, made by the same counts. `checked` and `not_checked` keep their names and shapes.
-- **Checked** in `tests/test_kind_checks.py` (Python only), and in `tests/test_golden.py` on the 57 record sets and the seven Gate 1 fixtures. Every one of the 25 kinds is `checked` in some set and `not_configured` in another, and the 11 kinds a `not_checked` entry can name are each `unavailable` in one.
+- **Checked** in `tests/test_kind_checks.py` (Python only), and in `tests/test_golden.py` on the 65 record sets and the seven Gate 1 fixtures. Every one of the 25 kinds is `checked` in some set and `not_configured` in another, and the 11 kinds a `not_checked` entry can name are each `unavailable` in one.
 - **Limits.**
   - `enough_history` holds a count of records against a fixed number. It does not follow each parameter's, module's or router's own history, and it does not know that a rule started over at a new attempt (see "Enough history" above). The run state has no reason for a kind that is warming up: a run a few steps old reads `healthy`.
   - Evidence built from the server's report by `--watch` carries `kind_checks`: the report's 26 and the reader's seven, with a status expected. A report from a server older than the key gives evidence without it. The server's own `watchdog.json` run state does not read it either; it still degrades on `not_checked`, which gives the same state.
@@ -1061,7 +1064,7 @@ A Boolean, a float (also a whole one, `1.0`), text and `null` are not integers. 
 - In the run's `kind_checks`, an activation kind's `modules_not_judged` is the union of the ranks' lists, and the MoE imbalance kind's `starting_state` gives each router once with the fewest samples any rank gives it; `modules_not_judged_by_rank` and `starting_state_by_rank` name each rank's list where the ranks differ.
 - `compare`'s divergence answer no longer lists `layers_not_read` and `moe_source` as series that were not compared: they say how a run's records were observed. Where the two runs differ in either, the answer has `provenance_differs` (`{key: {"a": ..., "b": ...}}`, null for a side whose records never said it), and the summary has one line naming it.
 
-**A router recorded with no tokens on every step** was not read. Both engines, offline and live, then list a `not_checked` entry `{"check": "moe_routing", "kinds": ["moe_imbalance", "starved_experts"], "routers": [...], "reason": ...}`, the routers sorted by name. While no router was read the two MoE kinds are `unavailable`, and the run reads `degraded`; with some read they are judged on those, and the entry names the others. A router with tokens on some records and zero counts on others is judged as before. Live, the entry is judged on what has arrived: there while a named router has had only zeros, gone at its first tokens. The entry reaches the all-ranks views with its ranks, and the MCP tools.
+**A router recorded with no tokens on every step** was not read. The detectors, on a file and in the judge, then list a `not_checked` entry `{"check": "moe_routing", "kinds": ["moe_imbalance", "starved_experts"], "routers": [...], "reason": ...}`, the routers sorted by name. While no router was read the two MoE kinds are `unavailable`, and the run reads `degraded`; with some read they are judged on those, and the entry names the others. A router with tokens on some records and zero counts on others is judged as before. Live, the entry is judged on what has arrived: there while a named router has had only zeros, gone at its first tokens. The entry reaches the all-ranks views with its ranks, and the MCP tools.
 
 **Malformed `layers` and `moe_stats` (Nov 24, 2026).** The detectors do not raise on these. A `layers` entry that is not an object, and a `layers` value that is not an object, are absent to every detector, and a record whose only `layers` entries are not objects holds no layer. A protocol 4 row's `layers_json` is read entry by entry the same way, so the rest of its layers are read. A router's `diversity` that is not a finite number (a bool, a string, `null`) is taken from the expert counts.
 

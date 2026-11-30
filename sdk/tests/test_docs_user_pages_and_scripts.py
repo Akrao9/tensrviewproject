@@ -804,6 +804,13 @@ def test_this_trees_binary_prints_the_protocol_the_pages_give():
     assert (done.returncode, done.stdout) == (0, f"{judge.PROTOCOL}\n")
 
 
+def test_the_pages_give_the_golden_record_sets_as_the_code_has_them():
+    from _cases import CASES
+
+    assert f"the golden files of {len(CASES)} record sets and the seven Gate 1 fixtures" in ONE_ENGINE
+    assert f"on the {len(CASES)} record sets and the seven Gate 1 fixtures" in flat(README)
+
+
 def test_the_pages_say_the_rust_detectors_were_retired_and_serve_refuses_another_protocol():
     """The pages say one engine: `rust` and `auto` refused with one line, and the line `serve` gives for a binary of
     another protocol, which `test_serve_command.py` holds to the code."""

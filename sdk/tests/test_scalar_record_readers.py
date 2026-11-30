@@ -468,3 +468,16 @@ def test_a_file_still_being_written_gives_the_merged_series_and_compares(tmp_pat
     found = compare_runs("a", "b", source=tmp_path)["divergence"]
     assert found["state"] == "diverged", found
     assert (found["divergence"]["name"], found["divergence"]["step"]) == ("eval/loss", 40)
+
+
+def test_a_scalar_only_record_with_a_bad_rank_is_refused_by_its_place_before_any_rule_runs():
+    """Every record is checked before the scalar-only ones are set apart (the holder of the deleted Rust stream's
+    test of the same): a scalar-only record whose rank is -1 refuses the records passed, by its place."""
+    name = next(n for n in SCALAR if any(r.get("record") == "scalars" for r in _records(n)))
+    records = _records(name)
+    place = next(i for i, r in enumerate(records) if r.get("record") == "scalars")
+    records[place]["rank"] = -1
+    with pytest.raises(MalformedRecordError) as raised:
+        evidence.build_evidence(records)
+    assert str(raised.value) == (f"rank is -1 at record {place} of the records passed: "
+                                 "tensorquill reads an integer of 0 or more")

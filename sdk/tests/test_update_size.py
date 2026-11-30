@@ -448,6 +448,22 @@ def quiet(count: int, start: int = 0, **more) -> list[dict]:
     return [step(at, big=0.010 + 0.001 * (at % 2), **more) for at in range(start, start + count)]
 
 
+@pytest.mark.parametrize("alpha, flagged", [(0.05, True), (0.02, True), (0.005, False), (0.001, False)])
+def test_update_alpha_sets_the_limit_and_changes_the_verdict(alpha, flagged):
+    """The limit is `baseline / (alpha * sqrt(rise))`: with a baseline of 0.001 and a rise of 4 it is 0.01 at the
+    default `UPDATE_ALPHA` (0.05), 0.025 at 0.02, 0.1 at 0.005 and 0.5 at 0.001, so a change of the largest update
+    of about 0.05 is flagged under the first two and not the last two; and `build_evidence`, which has no option
+    for it, judges with the default."""
+    records = quiet(6) + [step(6, big=0.060, total=5.0)]  # the largest update moves 0.010 -> 0.060; the norm rises 4
+    hit = ev.detect_update_spikes(records, window=4, alpha=alpha)
+    assert (hit is not None) is flagged
+    if hit is not None:
+        assert hit["threshold"] == pytest.approx(0.001 / (alpha * 2))
+    assert ev.UPDATE_ALPHA == 0.05
+    built = ev.build_evidence(records, update_window=4)
+    assert [i["kind"] for i in built["incidents"] if i["kind"] == "update_spike"] == ["update_spike"]
+
+
 def test_a_jump_past_the_baseline_is_flagged_only_when_the_gradient_norm_rose():
     records = quiet(6)  # five changes: four make the first baseline, the fifth is judged with no rise
     assert ev.detect_update_spikes(records, window=4) is None

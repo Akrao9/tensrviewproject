@@ -100,6 +100,20 @@ def store(tmp_path: Path) -> Path:
 RETIRED = ["rust", "auto"]
 
 
+def test_server_binary_is_refused_by_watch_at_once_as_build_evidence_refuses_it(tmp_path):
+    """`server_binary=` went with the Rust detectors. `build_evidence` refuses it as Python refuses any keyword it does
+    not take; `watch` says the same at its start, before any look, for a file that is not there yet and for the
+    all-ranks view (before, it was taken and raised TypeError only at the first look that had records)."""
+    with pytest.raises(TypeError) as built:
+        ev.build_evidence([], server_binary="x")
+    assert str(built.value) == "build_evidence() got an unexpected keyword argument 'server_binary'"
+    for rank in (None, "all"):
+        with pytest.raises(TypeError) as watched:
+            ev.watch(tmp_path / "not-yet.jsonl", tmp_path / "out.json", polls=1, rank=rank, server_binary="x")
+        assert str(watched.value) == "watch() got an unexpected keyword argument 'server_binary'"
+    assert not (tmp_path / "out.json").exists()
+
+
 def test_a_detectors_value_that_names_no_engine_is_refused_naming_the_one_value():
     """Not "rust" or "auto" but a name no engine ever had ("server", "", None): refused before anything is read,
     with the one value allowed, by build_evidence, watch and the all-ranks watcher alike."""

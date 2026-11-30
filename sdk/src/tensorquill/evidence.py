@@ -15,6 +15,7 @@ import bisect
 import contextvars
 import copy
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -5784,7 +5785,12 @@ def watch(
     `trigger` (a `trigger.Trigger`) fires once for each new incident: it is told of every look
     and handed each evidence written, and never raises into the watcher.
     """
-    # Said before the first look, not at the first rebuild hours into a run.
+    # Said before the first look, not at the first rebuild hours into a run: an option `build_evidence` does not take
+    # (`server_binary`, which went with the Rust detectors, among them) as Python says it of a call, and then the
+    # thresholds the detectors refuse.
+    unknown = [name for name in build_options if name not in _BUILD_OPTIONS]
+    if unknown:
+        raise TypeError(f"watch() got an unexpected keyword argument {unknown[0]!r}")
     check_thresholds(**{name: build_options[name] for name in THRESHOLD_NAMES if name in build_options})
     if isinstance(rank, str):
         if rank != ALL_RANKS:
@@ -6950,8 +6956,8 @@ def _all_ranks_evidence(
         states.setdefault(looks[number]["state"], []).append(number)
     steps = [looks[n]["report"].get("last_step") for n in judged if isinstance(looks[n]["report"].get("last_step"), int)]
     run_ids = [str(r["run_id"]) for n in judged if (r := looks[n]["report"]).get("run_id") is not None]
-    # The thresholds each judged rank's server applied. One server judges a run, so they agree,
-    # unless it was restarted with others and some ranks have not been rebuilt since.
+    # The thresholds each judged rank's report applied. One judge judges a run, so they agree,
+    # unless it was restarted with others and some ranks have not been judged again since.
     by_thresholds = _thresholds_by_rank({number: applied_thresholds(looks[number]["report"]) for number in judged})
     evidence = {
         "view": ALL_RANKS_VIEW,
@@ -8195,10 +8201,12 @@ def _replica_object(result: Mapping[str, Any], tolerance: float) -> dict[str, An
 
 
 # What a server's `ranks_unknown` reason holds when its reports come from a judge, or would: "--no-detect" (a
-# server of protocol 5 or before, started without its own detectors), "the judge" (protocol 5 with the judge's
-# intake on: "its reports come from the judge, which has given none current for them") and "python -m tensorquill
-# serve" (protocol 6, whose reason names the command that runs the judge).
-_NO_JUDGE_WORDS = ("--no-detect", "the judge", "python -m tensorquill serve")
+# server of protocol 5 or before started without its own detectors: "this server runs with --no-detect"), and "its
+# reports come from the judge", which each later sentence starts with (protocol 5 with the judge's intake on:
+# "... which has given none current for them"; protocol 6 with no judge attached: "..., and no judge has reported a
+# current one for them: python -m tensorquill serve starts this server with its judge"; protocol 6 with one
+# attached: "..., which has not yet reported a current one for them").
+_NO_JUDGE_WORDS = ("--no-detect", "its reports come from the judge")
 
 
 def _status_says_no_judge(status: Mapping[str, Any]) -> bool:
@@ -8227,8 +8235,8 @@ def _replica_from_status(status: Mapping[str, Any] | None) -> tuple[dict[str, An
         return None, None
     found = status.get("replica")
     if found is None:
-        why = ("no judge has given this server the ranks' comparison: python -m tensorquill serve runs the judge"
-               " beside the server" if _status_says_no_judge(status)
+        why = ("no judge has given this server the ranks' comparison yet (python -m tensorquill serve runs the judge"
+               " beside the server)" if _status_says_no_judge(status)
                else "no judge has given this server the ranks' comparison, or the server is an older"
                     " tensorquill-server")
         return None, {"code": "status_without_replica",
@@ -9607,6 +9615,10 @@ def build_evidence(
     )
 
 
+# The keyword options `watch` passes on to `build_evidence` (`rank` and `source` are `watch`'s own).
+_BUILD_OPTIONS = frozenset(inspect.signature(build_evidence).parameters) - {"source", "rank"}
+
+
 def _build_evidence(
     source: str | Path | Iterable[Mapping[str, Any]],
     memo: "_Incremental | None",
@@ -10811,8 +10823,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     differing = evidence.get("thresholds_by_rank") or ()
     if len(differing) > 1:
         usual = differing[0]["thresholds"]
-        lines.append("The judged ranks were not all judged by the same thresholds (a server restarted with others"
-                     " rebuilds a rank's report only when the rank sends again):")
+        lines.append("The judged ranks were not all judged by the same thresholds (a judge restarted with others"
+                     " judges a rank again only when the rank sends again):")
         for found in differing:
             changed = ", ".join(f"{name} {value!r}" for name, value in found["thresholds"].items()
                                 if found is differing[0] or not _same_threshold(value, usual.get(name)))
@@ -11417,8 +11429,9 @@ def _main() -> None:
         type=float,
         default=REPORT_GRACE_SECONDS,
         help="with --watch on a server's store: seconds the server's report may stay behind the stored parts "
-        "before it is called stale and the detectors run here (default: 30; a restarted server rebuilds a rank "
-        "from its whole store first, about 6 s for 64 ranks of 10,000 steps). With --rank all it is kept for each "
+        "before it is called stale and the detectors run here (default: 30; a judge started on a store it has not "
+        "judged reads each rank from its first part first: 10.7 s for one rank of 6,500 Granite records, measured on an "
+        "M1 Pro on Nov 30, 2026). With --rank all it is kept for each "
         "rank, and a stale rank is listed as unknown instead",
     )
     parser.add_argument(
