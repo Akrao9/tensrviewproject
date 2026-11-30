@@ -34,6 +34,7 @@ from typing import Any, Callable, Iterable, Mapping
 from . import manifest as _manifest
 # A record's identity fields (WAVE_AF_CONTRACT.md, section 1): checked where records are loaded,
 # before either engine is chosen, by lane F's one check (`identity.check`).
+from .flight import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead
 from .identity import (
     MAX_EXPECTED_RANKS, MalformedRecordError, check as check_identity, in_file, in_list, in_part, is_scalar_record,
 )
@@ -4280,6 +4281,75 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
     "flight_recorder": ("collective_hang", "collective_desync"),
     "traincheck": ("traincheck_violation",),
 }
+# The kinds whose input a stored row's JSON-text column holds (`flight.JSON_OBJECT_COLUMNS`): when that column
+# could not be read as a JSON object on a record (`flight.ColumnsNotRead`), these kinds are not judged on that
+# record, and the `columns_not_read` entry of `not_checked` makes each `unavailable` (`_ColumnsUnread`). From
+# `KIND_INPUTS`: `checkpoint` is in checkpoint_json, `data` in data_json, `cuda` and `nvml` in system_json, the
+# attention in probe_json, and protocol 4's `layers` (and so `non_finite`'s layer statistics) in layers_json; a
+# router's statistics in moe_stats_json are read by `moe_imbalance`'s diversity rule. `extra_json` holds, in both
+# row layouts, every field with no column of its own: the replica observation and its launch (`replica_drift`),
+# who skipped a step and whether the scaler applied it (`loss_scale_trouble`, and the steps `update_spike` and
+# `stalled_weights` leave out), the clip calls (`update_spike`), the optimizer's ownership and the weights' dtypes
+# (`stalled_weights`), and the capture's own words that a router, a gradient, a layer or an update could not be
+# read (`moe_refused`, `grads_not_read`, `layers_not_read`, `update_not_read`), whose kinds then cannot say so.
+COLUMN_KINDS: dict[str, tuple[str, ...]] = {
+    "extra_json": ("moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
+                   "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift"),
+    "layers_json": ("activation_spike", "activation_drift", "dead_activations", "non_finite"),
+    "moe_stats_json": ("moe_imbalance",),
+    "probe_json": ATTN_KINDS,
+    "data_json": ("resume_data_mismatch", "data_stalled", "epoch_order_repeated"),
+    "checkpoint_json": ("resume_incomplete",),
+    "system_json": ("memory_growth", "memory_pressure", "allocator_retries", "hardware_errors", "gpu_throttled"),
+}
+COLUMNS_NOT_READ_CHECK = "columns_not_read"
+
+
+class _ColumnsUnread:
+    """For each JSON-text column a record's mark names (`flight.ColumnsNotRead`, set only by the store's reader),
+    how many records of those that count it was not read on, the first and last step, and the first reason; fed
+    the records that count in step order. A `columns_not_read` key of any other type (a `.jsonl` line written
+    with that key) is not read."""
+
+    __slots__ = ("columns",)
+
+    def __init__(self) -> None:
+        self.columns: dict[str, list[Any]] = {}  # column -> [records, first step, last step, why]
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ColumnsUnread":
+        columns = self.columns
+        for record in records:
+            mark = record.get(COLUMNS_NOT_READ)
+            if not isinstance(mark, ColumnsNotRead):
+                continue
+            step = int(record["step"])
+            for column, why in mark.items():
+                seen = columns.get(column)
+                if seen is None:
+                    columns[column] = [1, step, step, str(why)]
+                else:
+                    seen[0] += 1
+                    seen[2] = step
+        return self
+
+    def entries(self) -> list[dict[str, Any]]:
+        """The `columns_not_read` entries of `not_checked`, one a column, in `JSON_OBJECT_COLUMNS`' order."""
+        out = []
+        for column in sorted(self.columns, key=lambda c: (JSON_OBJECT_COLUMNS.index(c) if c in JSON_OBJECT_COLUMNS
+                                                          else len(JSON_OBJECT_COLUMNS), c)):
+            count, first, last, why = self.columns[column]
+            kinds = list(COLUMN_KINDS.get(column, ()))
+            where = f"step {first}" if count == 1 else f"steps {first} to {last}"
+            out.append({
+                "check": COLUMNS_NOT_READ_CHECK, "column": column, "kinds": kinds, "records": count,
+                "first_step": first, "last_step": last,
+                "reason": (f"{column} was stored but could not be read on {count} record{'s' if count != 1 else ''}"
+                           f" ({where}; the first: {why}), so {', '.join(kinds) or 'no kind'} could not be judged"
+                           f" on {'it' if count == 1 else 'them'}"),
+            })
+        return out
+
+
 # The `not_checked` entries that leave the kinds they name `checked`: some of a kind's judgments
 # were not made and every other was. `clip_groups` (WAVE_AE_CONTRACT.md, section 1) names
 # `update_spike`, whose pairs that needed no split were judged.
@@ -9127,6 +9197,7 @@ class RankJudge:
         self.activation = _ActivationAnomalies()
         self.non_finite = _NonFinite()
         self.inputs = _InputCounts()
+        self.unread_columns = _ColumnsUnread()
         self.said = {field: _Said(field) for field in ("moe_refused", "update_not_read", "grads_not_read",
                                                        "layers_not_read")}
         self.routers_read = _RoutersRead()
@@ -9377,6 +9448,7 @@ class RankJudge:
             self.step_attempts.setdefault(_whole_attempt(record.get("attempt", 0)) or 0)
             self.replica_records += _observation(record) is not None or _held_spread_table(record) is not None
         self.inputs.feed(records)
+        self.unread_columns.feed(records)
         for said in self.said.values():
             said.feed(records)
         self.routers_read.feed(records)
@@ -9494,6 +9566,9 @@ class RankJudge:
         layers_unread = layers_not_read_entry(self.said["layers_not_read"])
         if layers_unread is not None:
             not_checked.append(layers_unread)
+        # Stored columns that could not be read (`flight.ColumnsNotRead`): last, so that a kind another entry names
+        # keeps that entry's reason.
+        not_checked.extend(self.unread_columns.entries())
         rank_checks = kind_checks(self.inputs.result(), not_checked, starve_window=options["starve_window"],
                                   update_window=options["update_window"])
         _name_starting_state(rank_checks, self.starts.starting())
