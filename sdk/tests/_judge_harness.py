@@ -21,10 +21,6 @@ from tensorquill.judge import find_binary
 SDK = Path(__file__).resolve().parents[1]
 BINARY = find_binary()
 HAS_BINARY = bool(BINARY) and os.path.isfile(BINARY)
-# Given to every server a test starts through `serve`. A server with no detectors of its own takes the flag as one
-# that changes nothing; a server that still has them (before the Rust detectors left the server) needs it before it
-# takes a judge's reports: its intake refuses a token without it. So the tests run against either.
-NO_DETECT = ("--no-detect",)
 try:  # each test is collected and skipped without pyarrow
     import pyarrow  # noqa: F401
     HAS_PYARROW = True
@@ -74,9 +70,7 @@ class Served:
         self.reads = base / f"reads-{time.monotonic_ns()}.jsonl"
         command = [sys.executable, "-m", "tensorquill", "serve", "--records", str(records), "--store", str(store),
                    "--flush-seconds", "0.2", "--watchdog-seconds", "0.3", "--http-listen", "127.0.0.1:0",
-                   "--judge-interval", str(interval), *NO_DETECT, *extra]
-        if "--no-detect" in extra:
-            command.remove("--no-detect")  # once: the server refuses a flag given twice
+                   "--judge-interval", str(interval), *extra]
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                         env=serve_env(base, TENSORQUILL_JUDGE_READS=str(self.reads), **(env or {})),
                                         cwd=SDK)
@@ -189,9 +183,7 @@ class JudgedServer:
                  env: dict[str, str] | None = None) -> None:
         base = Path(store).parent
         command = [sys.executable, "-m", "tensorquill", "serve", "--listen", f"127.0.0.1:{port}", "--store", str(store),
-                   "--judge-interval", str(interval), *NO_DETECT, *extra]
-        if "--no-detect" in extra:
-            command.remove("--no-detect")  # once: the server refuses a flag given twice
+                   "--judge-interval", str(interval), *extra]
         if not any(arg == "--http-listen" or arg.startswith("--http-listen=") for arg in extra):
             command += ["--http-listen", "127.0.0.1:0"]  # never serve's fixed default: tests run side by side
         full = serve_env(base, **(env or {}))

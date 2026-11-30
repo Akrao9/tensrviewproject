@@ -453,7 +453,7 @@ class RunReplica(_ev._ReplicaObservations):
         self.forgotten: dict[int, set[tuple[Any, int]]] = {}  # final steps a forgotten rank is to give again
         self.covers_before: dict[Any, Any] = {}
         self.progress: dict[int, list[tuple[int, int, frozenset[str]]]] = {}  # rank: its attempts (`RankCross.progress`)
-        self.launches: dict[Any, int] = {}  # each launch named by an observation, in the order it first came
+        self.after: dict[Any, set[Any]] = {}  # launch: the launches known to come after it (`_launch_order`)
         self.ended: set[int] = set()  # ranks the run's status says have ended
         self.spoiled = False
 
@@ -475,7 +475,6 @@ class RunReplica(_ev._ReplicaObservations):
         given.keeps = self.keeps  # which attempt keeps a launch is the run's
         given.feed(records)
         for key, seen in given.cells.items():
-            self.launches.setdefault(key[0], len(self.launches))
             for number, observation in seen.items():
                 self.observing.setdefault(key[0], set()).add(number)
                 if key in self.final:
@@ -546,33 +545,28 @@ class RunReplica(_ev._ReplicaObservations):
 
     def look_at(self, progress: Mapping[int, list[tuple[int, int, frozenset[str]]]], ended: Iterable[int]) -> None:
         """How far each rank's attempts reached (`RankCross.progress`), and the ranks that ended: what makes a step
-        final."""
+        final. The order of launches is read from the attempts too (`_launch_order`)."""
         if dict(progress) != self.progress or set(ended) != self.ended:
             self.progress, self.ended = dict(progress), set(ended)
+            self.after = _launch_order(self.progress)
             self.made = None
 
     def _past(self, rank: int, launch: Any, step: int) -> bool:
         """Whether the rank can no longer give an observation for this launch and step, as `compare_replicas` keys
         them: a step's observations are compared by launch, and only the rank's first attempt that observed under a
         launch keeps it (the rows of a later attempt under it are set aside). So: the rank ended; or its attempt that
-        keeps the launch reached past the step (an attempt's rows come in step order); or no attempt of it has
-        observed under the launch, and either its newest attempt observed under a launch that came after this one
-        (the rank moved on) or its newest attempt, which named no launch, runs from at or before the step to past it.
-        The newest step of another attempt, under another launch, never counts (round 4 of lane 2P: a resume under a
-        new launch took the old attempt's steps for the new launch's)."""
+        keeps the launch reached past the step (an attempt's rows come in step order); or, for a rank none of whose
+        attempts named the launch, it observed under a launch known to come after it (`_launch_order`). Nothing else
+        counts: not another attempt's newest step, not an attempt that named no launch however far it went (it may
+        still be under this launch), and not the order in which launches reached the comparison."""
         if rank in self.ended:
             return True
         attempts = self.progress.get(rank) or []
         for first, newest, launches in attempts:
             if launch in launches:
                 return newest > step
-        if not attempts:
-            return False
-        first, newest, launches = attempts[-1]
-        if launches:
-            place = self.launches.get(launch)
-            return place is not None and all(self.launches.get(other, -1) > place for other in launches)
-        return first <= step < newest
+        later = self.after.get(launch, set())
+        return any(other in later for _, _, launches in attempts for other in launches)
 
     def _cell(self, launch: Any, step: int, seen: Mapping[int, Mapping[str, Any]]) -> Any:
         key = (launch, step)
@@ -634,6 +628,30 @@ class RunReplica(_ev._ReplicaObservations):
         if self.made is None:
             self.made = self._compare()
         return self.made[0]
+
+
+def _launch_order(progress: Mapping[int, list[tuple[int, int, frozenset[str]]]]) -> dict[Any, set[Any]]:
+    """Which launches are known to come after which: a launch id is a random nonce (`tracker.new_launch`) and carries
+    no time, so the order is read from the ranks' attempts, in the order each rank's attempts came (the store's
+    attempt order): a launch named by a later attempt of a rank comes after one named by an earlier attempt of the
+    same rank, and so on through the ranks (each launch's set holds every launch reached that way). Launches no
+    rank names in two attempts are not ordered."""
+    after: dict[Any, set[Any]] = {}
+    for attempts in progress.values():
+        named = [launches for _, _, launches in attempts if launches]
+        for index, earlier in enumerate(named):
+            for later in named[index + 1:]:
+                for one in earlier:
+                    after.setdefault(one, set()).update(other for other in later if other not in earlier)
+    changed = True
+    while changed:  # through the ranks: after L1 comes L2, after L2 comes L3, so after L1 comes L3
+        changed = False
+        for one, laters in after.items():
+            more = set().union(*(after.get(other, set()) for other in laters)) - laters - {one}
+            if more:
+                laters |= more
+                changed = True
+    return after
 
 
 def _digest(observation: Any) -> bytes:
@@ -772,9 +790,9 @@ def _stat(path: Path) -> tuple[int, int] | None:
 
 def _regular(part: Path) -> None:
     """Raise `OSError` unless the part is a regular file, looked at without opening it (`stat`): a folder of a
-    part's name reads as no record, and a FIFO's open waits for a writer with no limit (round 4 of lane 2P). Every
-    path that opens a part asks this first: `Judge._read` (each part fed, the first look's, a rebuild's, and a rank
-    left alone that is read for its run's object) and `_open_part`."""
+    part's name reads as no record, and a FIFO's open waits for a writer with no limit. `_open_part` asks this
+    first, and every part is opened through it: by `Judge._read` (each part fed, the first look's, a rebuild's, and
+    a rank left alone that is read for its run's object, `_read_records`) and by a rebuild's footer read."""
     found = os.stat(part)
     if not stat.S_ISREG(found.st_mode):
         raise OSError(f"{part.name} is not a regular file")
@@ -792,6 +810,22 @@ def _open_part(part: Path) -> Any:
     except BaseException:
         os.close(descriptor)
         raise
+
+
+def _read_records(part: Path) -> list[dict[str, Any]]:
+    """A part's records, read as `evidence._checked_part` reads them (each row's identity checked, named by the part
+    and its row), from the file object `_open_part` opened: no reading of a part opens it by its path, so a part
+    put in place as a FIFO between the check and the open cannot make the read wait, whatever pyarrow does."""
+    import pyarrow.parquet as pq
+
+    from .flight import row_to_record
+
+    with _open_part(part) as opened:
+        table = pq.read_table(opened)
+    rows = [row_to_record(row) for row in table.to_pylist()]
+    for index, record in enumerate(rows):
+        _ev.check_identity(record, _ev.in_part(part, index))
+    return rows
 
 
 def _newest_of(folder: Path, names: Iterable[str]) -> tuple[int, int] | None:
@@ -923,6 +957,10 @@ class Judge:
                               " again from its first part at the next look")
             if self.looks == 0 and run not in self.dirty and not self._object_covers_reports(run, run_folder):
                 self.dirty.add(run)
+            # A run whose status shows every rank ended: one last object, then its comparison is let go.
+            ended = run in self.runs and self._all_ended(run, run_folder)
+            if ended and run in self.dirty:
+                self.runs[run].next_at = 0.0  # not held back by its pace: it is the last
             if run in self.dirty and not (stop is not None and stop.is_set()):
                 try:
                     self._cross_rank(run, run_folder)
@@ -932,7 +970,25 @@ class Judge:
                     self.remake.add(run)  # what its comparison was given may be lost: made again from every rank
                     self._say(("cross", run), f"run {run}: its cross-rank object was not made ({type(error).__name__}:"
                               f" {error}); tried again at the next look")
+            if ended and run not in self.dirty:
+                self._let_go(run)
         self.looks += 1
+
+    def _all_ended(self, run: str, run_folder: Path) -> bool:
+        """Whether the run's status says every rank the judge holds for it ended (`_ended`)."""
+        ranks = {rank for (named, rank), state in self.ranks.items() if named == run and state.cross is not None}
+        return bool(ranks) and ranks <= self._ended(run_folder)
+
+    def _let_go(self, run: str) -> None:
+        """A run whose every rank ended, its last object handed over: its comparison and the ranks' batch windows are
+        let go, since nothing can come for them. Should a rank of it come back after all (a later attempt), its object
+        is made again from every rank's parts (`remake`): one read of each part of the run."""
+        del self.runs[run]
+        for (named, _), state in self.ranks.items():
+            if named == run and state.cross is not None:
+                state.cross.hashed.clear()
+                state.cross.pending = []
+        self.remake.add(run)
 
     def _rank(self, run: str, rank: int, folder: Path) -> bool:
         """Feed one rank its new parts and hand over its report. True when the rank got rows."""
@@ -1092,8 +1148,7 @@ class Judge:
     def _read(self, run: str, rank: int, part: Path) -> list[dict[str, Any]]:
         if self._stop is not None and self._stop.is_set():
             raise _Stopped  # a stop asked in the middle of a rank: what it read so far is dropped
-        _regular(part)
-        records = _ev._checked_part(part)
+        records = _read_records(part)
         said = {"run": run, "rank": rank, "part": part.name, "records": len(records)}
         if PART_READS is not None:
             PART_READS.append(said)

@@ -1,6 +1,5 @@
-"""The judge worker against a real server (one-engine contract J2 to J8, lane 2P): `python -m tensorquill serve` over a
-records folder (the folder route), the server as its child with `--no-detect` and the judge in the command's
-process. What the server then shows of each rank, through `GET .../report`, `GET .../incidents` and the Python
+"""The judge worker against a real server (one-engine contract J2 to J8): `python -m tensorquill serve` over a
+records folder (the folder route), the server as its child and the judge in the command's process. What the server then shows of each rank, through `GET .../report`, `GET .../incidents` and the Python
 store readers, is `build_evidence` on the rank's file; the run's cross-rank object in `watchdog.json` is what the
 Python functions give on the files; a resume is one rebuild; a run judged before a restart is not judged again;
 and a kill of the command, its server or both, while the run keeps writing, loses nothing and stores no step
@@ -324,7 +323,7 @@ def test_a_report_judged_by_other_thresholds_is_judged_again_at_a_start(tmp_path
 
 
 def test_a_stop_once_the_reports_are_current_never_loses_the_cross_rank_object(tmp_path):
-    """The reviewer's reproduction of round 2, item 1, with the real command: two ranks of 2,000 steps (a batch drawn
+    """With the real command: two ranks of 2,000 steps (a batch drawn
     twice at step 40, a drift at step 60), SIGINT as soon as rank 1's report reads current, before the object can
     have been handed over. Restarted, the command makes the object, and it is the Python functions' on the files."""
     records = tmp_path / "records"
@@ -362,7 +361,7 @@ def test_a_finished_run_judged_after_it_settled_is_read_once_and_not_again(tmp_p
                   "closed_at": 0.0, "records_bytes": path.stat().st_size, "outcome": "closed"}
         (records / f"two.rank{rank}.end.json").write_text(json.dumps(marker), encoding="utf-8")
     store = tmp_path / "store"
-    bare = subprocess.Popen([str(BINARY), "--records", str(records), "--store", str(store), "--no-detect",
+    bare = subprocess.Popen([str(BINARY), "--records", str(records), "--store", str(store),
                              "--http-listen", "127.0.0.1:0", "--watchdog-seconds", "0.3", "--flush-seconds", "0.2"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             env=serve_env(tmp_path, TENSORQUILL_JUDGE_TOKEN=secrets.token_urlsafe(32)))
@@ -404,7 +403,7 @@ def _tolerance_differences(served: Served, files: list[Path], tolerance: float) 
 
 @pytest.mark.parametrize("first,then", [(0.01, 1e-6), (1e-6, 0.01)])
 def test_a_change_of_drift_tolerance_with_a_stop_before_the_object_is_made_good_at_the_next_start(tmp_path, first, then):
-    """Round 3, item 1, the reviewer's probe with the real command: two finished ranks of 3,000 steps, rank 1 off by
+    """A change of drift tolerance with the real command: two finished ranks of 3,000 steps, rank 1 off by
     1e-3 at step 60. Served at `first`; served at `then` and stopped (SIGINT) as soon as both reports show `then`,
     before the object can follow; served at `then` again: the object is made again, `compare_replicas`' at
     `then` (one drift at 1e-6, none at 0.01), though its covers matched the reports."""
@@ -456,7 +455,7 @@ def test_a_change_of_drift_tolerance_with_a_stop_before_the_object_is_made_good_
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFO on this system")
 def test_a_fifo_in_a_parts_place_with_the_real_command_is_waited_at_and_sigterm_stops_it(tmp_path):
-    """Round 4, item 2: a FIFO named as rank 0's next part, under the real command. The judge says one line and waits
+    """A FIFO named as rank 0's next part, under the real command. The judge says one line and waits
     at it while rank 1 goes on, and SIGTERM stops the command within its limits."""
     records = tmp_path / "records"
     records.mkdir()

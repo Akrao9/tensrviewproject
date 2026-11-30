@@ -1,4 +1,4 @@
-"""The judge's report (one-engine contract, rule J5, lane 2P): a rank's report made in Python from a `RankJudge`'s
+"""The judge's report (one-engine contract, rule J5): a rank's report made in Python from a `RankJudge`'s
 evidence (`judge.report_from_evidence`), read back through `read_server_report` and the store reader that exists
 (`_report_evidence`), gives the evidence `build_evidence` gives on the same records, in everything a store reader
 shows. Held over every golden record set and every list of records in the shared fixtures, one rank at a time,
@@ -188,7 +188,7 @@ def test_the_report_holds_what_the_rust_report_held_and_names_its_engine():
 
 
 def test_a_scalar_that_is_not_finite_reads_null_in_an_incidents_context_as_in_the_rust_report():
-    """Round 2, item 7: a rank's parts spell a NaN scalar "nan" (the capture's spelling) and its file holds a float;
+    """A rank's parts spell a NaN scalar "nan" (the capture's spelling) and its file holds a float;
     either way the incident's context carries null, as the Rust report did."""
     incident = {"kind": "grad_spike", "step": 3,
                 "scalars": {"loss": {"value": "nan", "median_before": 1.0}, "x": {"value": math.inf, "median_before": None}}}
@@ -269,7 +269,7 @@ def _status_beside(folder: Path, report: dict) -> None:
 
 @pytest.mark.parametrize("name", CHECKPOINT_RECORDS)
 def test_a_reports_checkpoint_tensors_reach_the_all_ranks_view_as_build_evidence_gives_them(tmp_path, name):
-    """Round 2, item 6: the block reaches `checkpoint_tensors_by_rank` through the reports (a report that dropped
+    """The block reaches `checkpoint_tensors_by_rank` through the reports (a report that dropped
     it survived before: no record list of the fixtures held one)."""
     records = [{"schema_version": 1, "run_id": "ckpt", **r} for r in CHECKPOINT[name]["records"]]
     want = tensorquill.build_evidence(records)
@@ -291,7 +291,7 @@ def test_some_checkpoint_case_holds_a_block():
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed (the golden record sets are made through it)")
 def test_a_reports_moe_flagged_is_what_the_samples_say_and_reaches_detection(tmp_path):
-    """Round 2, item 6: `moe_flagged` is the count of samples with an overloaded or dead expert and the last step
+    """`moe_flagged` is the count of samples with an overloaded or dead expert and the last step
     of one, as `compact` counts them from `build_evidence`'s samples, and `detection.moe_flagged` of the evidence
     read back is it (a report with zero survived before)."""
     from tensorquill.compact import _flagged
@@ -311,7 +311,7 @@ def test_a_reports_moe_flagged_is_what_the_samples_say_and_reaches_detection(tmp
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed (the golden record sets are made through it)")
 def test_a_reports_memory_is_build_evidences_and_gives_the_all_ranks_imbalance(tmp_path):
-    """Round 2, item 6: `memory` is the evidence's latest reading, and the all-ranks view's `memory_imbalance`
+    """`memory` is the evidence's latest reading, and the all-ranks view's `memory_imbalance`
     (`detect_memory_imbalance` over each judged rank's report's `memory`) is what it is over `build_evidence`'s
     (a report with null survived before)."""
     sets = [name for name in _golden_names() if tensorquill.build_evidence(_golden(name)).get("memory")]
@@ -334,7 +334,7 @@ def test_a_reports_memory_is_build_evidences_and_gives_the_all_ranks_imbalance(t
 
 @pytest.mark.parametrize("where", _cross_lists())
 def test_the_comparison_kept_between_looks_is_the_python_functions_whatever_the_pieces(where):
-    """Round 2, item 4: a run's comparison kept between looks (`RunReplica`), given each rank's records three at a
+    """A run's comparison kept between looks (`RunReplica`), given each rank's records three at a
     time with the ranks taking turns and the result looked at after each piece, then one rank forgotten and given
     all its records again, gives what `compare_replicas` gives on all the records (`legacy` in step order), and
     nothing is spoiled by giving a rank the same observations again."""
@@ -387,11 +387,12 @@ def _expected(records) -> dict:
     return found
 
 
-@pytest.mark.parametrize("how", ["past", "ended"])
+@pytest.mark.parametrize("how", ["later_launch", "ended"])
 def test_a_step_a_rank_never_gives_is_let_go_once_the_rank_is_past_it_or_ended(how):
-    """Round 3, item 3: a group of three of which rank 2 gives no observation. Its steps read insufficient, as
-    `compare_replicas` says at every look; once rank 2's records are past a step (`past`), or the status says rank 2
-    ended (`ended`), the step is final and its observations are let go, and the result does not change."""
+    """A group of three of which rank 2 gives no observation. Its steps read insufficient, as
+    `compare_replicas` says at every look; once rank 2 observes under a launch known to come after this one
+    (`later_launch`), or the status says rank 2 ended (`ended`), the step is final and its observations are let go,
+    and the result does not change."""
     kept = jd.RunReplica(ev.DRIFT_TOLERANCE)
     given: list[dict] = []
     for step in range(0, 200, 10):
@@ -399,12 +400,12 @@ def test_a_step_a_rank_never_gives_is_let_go_once_the_rank_is_past_it_or_ended(h
         for rank in (0, 1):
             kept.take(rank, [jd._replica_part(rows[rank])])
         given += rows
-        if how == "past":  # rank 2's attempt, which named no launch, runs past the step
-            kept.look_at({0: [(0, step, frozenset({"l"}))], 1: [(0, step, frozenset({"l"}))],
-                          2: [(0, step + 5, frozenset())]}, ())
+        if how == "later_launch":  # rank 2 observes under a launch rank 0's attempts give as after this one
+            kept.look_at({0: [(0, step, frozenset({"l"})), (0, 0, frozenset({"later"}))], 1: [(0, step, frozenset({"l"}))],
+                          2: [(0, 0, frozenset({"later"}))]}, ())
         assert differences(_expected(given), _result(kept), f"step {step}") == []
     held = [key for key, seen in kept.cells.items() if key not in kept.final]
-    if how == "past":
+    if how == "later_launch":
         assert held == []  # every step final: only digests kept
     else:
         assert len(held) == 20
@@ -418,29 +419,33 @@ def test_a_step_a_rank_never_gives_is_let_go_once_the_rank_is_past_it_or_ended(h
 
 
 def test_past_is_judged_within_the_launch_never_from_another_attempts_steps():
-    """Round 4, item 1: a rank whose attempt 1 under launch L1 reached step 79 is not past step 50 of launch L2
-    (its attempt 2, under L2, has not come yet); it is past L1's step 50, and once its attempt 2 observed under L2 up
-    to step 60, past L2's 50 and not its 70. A rank whose newest attempt observed under a later launch is past
-    every step of an earlier one; one whose newest attempt named no launch is past what that attempt spans."""
+    """A rank whose attempt 1 under launch L1 reached step 79 is not past step 50 of launch L2 (its attempt 2, under
+    L2, has not come yet); it is past L1's step 50, and once its attempt 2 observed under L2 up to step 60, past L2's
+    50 and not its 70. A rank that never named a launch is past it only once it observed under a launch known to
+    come after it (a rank whose attempts named both, in that order) or ended; an attempt that named no launch, however
+    far it went, and the order launches reached the comparison in, count for nothing."""
     kept = jd.RunReplica(ev.DRIFT_TOLERANCE)
-    kept.take(0, [jd._replica_part({**_observed_row(0, 0, [0, 1]), "replica": {**_observed_row(0, 0, [0, 1])["replica"],
-                                                                                "launch": "L1"}})])
-    kept.take(0, [jd._replica_part({**_observed_row(0, 40, [0, 1]), "attempt": 2,
-                                    "replica": {**_observed_row(0, 40, [0, 1])["replica"], "launch": "L2"}})])
     kept.look_at({1: [(0, 79, frozenset({"L1"}))]}, ())
     assert kept._past(1, "L1", 50) and not kept._past(1, "L2", 50)
     kept.look_at({1: [(0, 79, frozenset({"L1"})), (40, 60, frozenset({"L2"}))]}, ())
     assert kept._past(1, "L2", 50) and not kept._past(1, "L2", 70) and kept._past(1, "L1", 50)
-    kept.look_at({1: [(0, 79, frozenset({"L2"}))]}, ())
-    assert kept._past(1, "L1", 500)  # moved on to a later launch
-    kept.look_at({1: [(40, 90, frozenset())]}, ())
-    assert kept._past(1, "L2", 50) and not kept._past(1, "L2", 30) and not kept._past(1, "L2", 95)
+    # Rank 2 named only L2: past L1 once a rank's attempts give L1 before L2, never before.
+    kept.look_at({2: [(0, 9, frozenset({"L2"}))]}, ())
+    assert not kept._past(2, "L1", 5)
+    kept.look_at({2: [(0, 9, frozenset({"L2"}))], 0: [(0, 9, frozenset({"L1"})), (0, 9, frozenset({"L2"}))]}, ())
+    assert kept._past(2, "L1", 5) and not kept._past(2, "L3", 5)
+    # The other way round, L2 then L1 in rank 0's attempts: rank 2 under L2 is not past L1.
+    kept.look_at({2: [(0, 9, frozenset({"L2"}))], 0: [(0, 9, frozenset({"L2"})), (0, 9, frozenset({"L1"}))]}, ())
+    assert not kept._past(2, "L1", 5)
+    # An attempt that named no launch is past nothing, however far it went.
+    kept.look_at({1: [(0, 90, frozenset())]}, ())
+    assert not kept._past(1, "L2", 50)
     kept.look_at({}, {1})
     assert kept._past(1, "L2", 10**9)
 
 
 def test_a_late_gathered_spread_for_a_final_step_makes_its_share_again_without_spoiling():
-    """Round 3, item 2: rank 2 gives only gathered spreads scoped to ranks 0 and 1's group, after their steps were
+    """Rank 2 gives only gathered spreads scoped to ranks 0 and 1's group, after their steps were
     final. Each spread changes what the step's group covers: its share is made again from what was kept, the result
     is `compare_replicas`' on every record so far, and nothing is spoiled."""
     kept = jd.RunReplica(ev.DRIFT_TOLERANCE)
@@ -477,7 +482,7 @@ def test_a_final_step_given_another_observation_spoils_the_comparison():
 
 
 def test_an_incidents_file_that_is_not_utf8_reads_unreadable(tmp_path):
-    """A reviewer of lane 2P: `read_text` raised `UnicodeDecodeError` (a `ValueError`) out of every reader."""
+    """Before, `read_text` raised `UnicodeDecodeError` (a `ValueError`) out of every reader."""
     folder = tmp_path / "runs" / "r" / "rank=0"
     (folder / "attempt=1").mkdir(parents=True)
     (folder / "attempt=1" / "part-00000000-00000004.parquet").write_bytes(b"")

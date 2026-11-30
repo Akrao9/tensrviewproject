@@ -8398,9 +8398,12 @@ def replica_line(evidence: Mapping[str, Any]) -> str | None:
     check = (evidence.get("kind_checks") or {}).get("replica_drift")
     if not isinstance(evidence.get("replica"), Mapping) or not isinstance(check, Mapping):
         return None
+    # A judge that is making the comparison again shows the last one it made meanwhile (`replica_note`).
+    again = (f" {evidence['replica_note']['detail'][0].upper()}{evidence['replica_note']['detail'][1:]}."
+             if isinstance(evidence.get("replica_note"), Mapping) and evidence["replica_note"].get("detail") else "")
     coverage = check.get("coverage")
     if not isinstance(coverage, Mapping):  # a result with no step entry yet
-        return None
+        return again.strip() or None
     line = f"Replica observations: {coverage.get('compared', 0)} of {coverage.get('steps', 0)} step entries compared"
     gaps = coverage.get("not_compared") or ()
     if gaps:
@@ -8413,7 +8416,7 @@ def replica_line(evidence: Mapping[str, Any]) -> str | None:
     if differ:
         line += (f"; signatures differ at step {differ[-1]['step']} on {', '.join(differ[-1]['parameters'][:3])}"
                  " (evidence only: fingerprints decide drift)")
-    return line + "."
+    return line + "." + again
 
 
 def replica_across_ranks(
@@ -8446,6 +8449,15 @@ def _fold_replica(
             evidence["replica_not_stated"] = dict(not_stated)
         return
     evidence["replica"] = dict(replica)
+    if replica.get("remake_pending") is True:
+        # The judge is making the comparison again from every rank's parts, and sent the last one it made meanwhile.
+        covers = replica.get("covers") if isinstance(replica.get("covers"), Mapping) else {}
+        through = ", ".join(f"rank {rank} step {at[1]} of attempt {at[0]}" for rank, at in sorted(
+            covers.items(), key=lambda item: str(item[0])) if isinstance(at, list) and len(at) == 2)
+        evidence["replica_note"] = {
+            "code": "status_replica_remake_pending",
+            "detail": "the ranks' replica comparison is being made again from every rank's parts; the one shown is"
+                      f" the last made{f', through {through}' if through else ''}"}
     found = _replica_incident(replica, details)
     if found is not None:
         run_incidents.append(found)

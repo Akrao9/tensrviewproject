@@ -33,7 +33,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 import replica_proof as proof  # noqa: E402
-from _judge_harness import NO_DETECT  # noqa: E402
 from tensorquill.flight import offset_path, write_offset  # noqa: E402
 from tensorquill.sink import JsonlSink  # noqa: E402
 from test_replica_attribution_contract import attribution  # noqa: E402
@@ -975,8 +974,7 @@ def _serve(store: Path) -> subprocess.Popen:
     env["PYTHONPATH"] = str(SDK / "src")
     return subprocess.Popen(
         [sys.executable, "-m", "tensorquill", "serve", "--listen", "127.0.0.1:0", "--store", str(store),
-         "--watchdog-seconds", "0.5", "--flush-seconds", "0.3", "--http-listen", "127.0.0.1:0", "--judge-interval", "0.2",
-         *NO_DETECT],
+         "--watchdog-seconds", "0.5", "--flush-seconds", "0.3", "--http-listen", "127.0.0.1:0", "--judge-interval", "0.2"],
         stdout=subprocess.PIPE, text=True, env=env, cwd=SDK,
     )
 

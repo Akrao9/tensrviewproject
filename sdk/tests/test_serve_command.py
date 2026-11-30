@@ -1,4 +1,4 @@
-"""`python -m tensorquill serve` as a command (one-engine contract J1, lane 2P): the server's lines passed through as
+"""`python -m tensorquill serve` as a command (one-engine contract J1): the server's lines passed through as
 they are, its exit status on SIGTERM and SIGINT, what it refuses before it starts anything (a store that is not on
 local disk, thresholds the detectors refuse, no binary, a binary of another protocol, no pyarrow), the flags it adds,
 takes as given or keeps for itself, and the thresholds it judges by. The tests that start a server are skipped without
@@ -20,7 +20,7 @@ import pytest
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 
-from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, NO_DETECT, SDK, Served, judged, serve_env
+from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, SDK, Served, judged, serve_env
 
 
 def needs_server(test):
@@ -201,7 +201,7 @@ def test_thresholds_given_are_judged_by_and_listed_in_the_report(tmp_path):
 
 @needs_server
 def test_a_server_that_refuses_its_flags_ends_the_command_with_its_status_and_its_line(tmp_path):
-    done = _serve(tmp_path, "--records", str(_records(tmp_path / "records")), *NO_DETECT, "--no-such-flag")
+    done = _serve(tmp_path, "--records", str(_records(tmp_path / "records")), "--no-such-flag")
     assert done.returncode == 2, done.stdout + done.stderr
     assert "unexpected argument '--no-such-flag'" in done.stderr
     assert _own(done.stderr) == ["python -m tensorquill serve: tensorquill-server stopped at its start (exit status 2)"]
@@ -214,7 +214,7 @@ def _servers_on(store: Path) -> list[str]:
 
 @needs_server
 def test_a_sigkill_of_the_command_at_any_moment_leaves_no_server_and_a_free_store(tmp_path):
-    """Round 2, item 3: the server is started with --exit-with-parent=<the command's pid>, so a SIGKILL of the command
+    """The server is started with --exit-with-parent=<the command's pid>, so a SIGKILL of the command
     (which it cannot catch) at ten moments leaves no server 3 s later, and the next server takes the store at once
     (its lock is free). Five moments are from the command's start, before or while it starts the server; five are
     after the server's start line, while it serves, so that the test bites on a slow machine too."""
@@ -231,7 +231,7 @@ def test_a_sigkill_of_the_command_at_any_moment_leaves_no_server_and_a_free_stor
         for when, delay in plan:
             command = subprocess.Popen(
                 [sys.executable, "-m", "tensorquill", "serve", "--records", str(records), "--store", str(store),
-                 "--http-listen", "127.0.0.1:0", "--flush-seconds", "0.2", *NO_DETECT],
+                 "--http-listen", "127.0.0.1:0", "--flush-seconds", "0.2"],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=serve_env(tmp_path), cwd=SDK)
             started = threading.Event()
 

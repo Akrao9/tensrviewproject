@@ -1,4 +1,4 @@
-"""The judge's cross-rank object and its bad parts (round 2 of lane 2P, items 1 and 2), in this process against a real
+"""The judge's cross-rank object and its bad parts, in this process against a real
 server: a stop or a failure at any point between a run's rank reports and its cross-rank object never leaves the
 object lost (the object's `covers` and the start rule, `Judge`'s docstring); an object over the intake's cap is
 sent saying the comparison was not made, and the reports still go; a part that cannot be read keeps its rank
@@ -47,7 +47,7 @@ class Server:
     def start(self) -> None:
         env = serve_env(self.base, TENSORQUILL_JUDGE_TOKEN=self.token)
         self.process = subprocess.Popen(
-            [str(BINARY), "--records", str(self.records), "--store", str(self.store), "--no-detect", "--http-listen",
+            [str(BINARY), "--records", str(self.records), "--store", str(self.store), "--http-listen",
              "127.0.0.1:0", "--flush-seconds", "0.2", "--watchdog-seconds", "0.2", "--catalog", "off"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
         for line in iter(self.process.stdout.readline, ""):
@@ -89,10 +89,10 @@ def server(tmp_path):
         made.stop()
 
 
-def _wait(done, what: str, timeout: float = 60.0) -> None:
+def _wait(done, what, timeout: float = 60.0) -> None:
     deadline = time.monotonic() + timeout
     while not done():
-        assert time.monotonic() < deadline, f"no {what} within {timeout:g} s"
+        assert time.monotonic() < deadline, f"no {what() if callable(what) else what} within {timeout:g} s"
         time.sleep(0.05)
 
 
@@ -196,7 +196,7 @@ def _failing(judge: jd.Judge, which) -> None:
 
 @pytest.mark.parametrize("order", ["cross_raises", "cross_refused", "cross_then_no_report", "cross_then_one_report"])
 def test_a_stop_anywhere_between_reports_and_object_leaves_the_object_made_at_the_next_start(server, order):
-    """The orders of failure of round 2, item 1: the object never made (its making raised, or its PUT failed: the
+    """The orders of failure between the reports and the object: the object never made (its making raised, or its PUT failed: the
     status then holds no object while the ranks hold reports), and the object taken while no report or one
     report of two was. A fresh judge (a restart) makes the object again once, and it is then the Python
     functions' and covers each rank's report."""
@@ -259,8 +259,8 @@ def _break(part: Path, how: str) -> bytes:
 
 @pytest.mark.parametrize("how", ["zero_bytes", "truncated", "deleted", "directory", "scalars_only"])
 def test_a_bad_part_keeps_its_rank_waiting_while_the_other_rank_and_the_object_go_on(server, how):
-    """Round 2, item 2: rank 0's first part after step 59 cannot be read (empty, cut in half, deleted between the
-    judge's listing and its reading, a folder in its place: round 3, item 5), or a third rank folder holds only a
+    """Rank 0's first part after step 59 cannot be read (empty, cut in half, deleted between the
+    judge's listing and its reading, a folder in its place), or a third rank folder holds only a
     scalars object. Rank 1 is reported through
     its last step and the run's object is made, covering rank 0 at the part before; rank 0 keeps its judge, tries
     the bad part again at each look and reads no other part again; one line is said; no rebuild is counted. Once
@@ -278,14 +278,14 @@ def test_a_bad_part_keeps_its_rank_waiting_while_the_other_rank_and_the_object_g
     kept = bad.read_bytes()
     jd.PART_READS = []
     tried: list[str] = []
-    real_checked = ev._checked_part
+    real_checked = jd._read_records
 
     def checked(path):
         if path == bad:
             tried.append(path.name)
         return real_checked(path)
 
-    ev._checked_part = checked
+    jd._read_records = checked
     try:
         if how in ("zero_bytes", "truncated"):
             _break(bad, how)
@@ -345,11 +345,11 @@ def test_a_bad_part_keeps_its_rank_waiting_while_the_other_rank_and_the_object_g
         assert "waiting" not in server.status()["replica"]
     finally:
         jd.PART_READS = None
-        ev._checked_part = real_checked
+        jd._read_records = real_checked
 
 
 def test_an_object_slower_than_the_interval_is_made_less_often_and_the_reports_go_meanwhile(server, monkeypatch):
-    """Round 2, item 4: when making the object took longer than the interval, it is made no more often than every
+    """When making the object took longer than the interval, it is made no more often than every
     ten times that long, and the ranks' reports are not held back by it."""
     _written(server, 60, of=120)
     judge = server.judge()
@@ -378,7 +378,7 @@ def test_an_object_slower_than_the_interval_is_made_less_often_and_the_reports_g
 
 
 def test_an_error_while_the_evidence_is_built_is_said_once_and_tried_at_the_next_look(server, monkeypatch):
-    """Round 2, item 5: an error while a report's evidence is built does not stop the judge (`RankJudge` raises it
+    """An error while a report's evidence is built does not stop the judge (`RankJudge` raises it
     at that call only): one line a rank, no rebuild, and the report goes at the first look that builds it."""
     _written(server, 60)
     said: list[str] = []
@@ -404,7 +404,7 @@ def test_an_error_while_the_evidence_is_built_is_said_once_and_tried_at_the_next
 
 
 def test_a_report_ahead_of_the_store_is_said_once_tried_at_the_next_look_and_never_rebuilds(server, monkeypatch):
-    """Round 2, item 6: a report made from a part list holding a part the server does not hold yet (the listing
+    """A report made from a part list holding a part the server does not hold yet (the listing
     raced the store) is `409 report_ahead_of_store`: one line, the report tried again at the next look, no rebuild."""
     _written(server, 60)
     said: list[str] = []
@@ -437,7 +437,7 @@ def _report_tolerance(server: Server, rank: int):
 
 @pytest.mark.parametrize("first,then", [(0.01, 1e-6), (1e-6, 0.01)])
 def test_a_change_of_drift_tolerance_makes_the_object_again_though_its_covers_still_match(server, first, then):
-    """Round 3, item 1 (the reviewer's probe, in this process): rank 1 is off by 1e-3 at step 60. A judge at
+    """A change of drift tolerance, in this process: rank 1 is off by 1e-3 at step 60. A judge at
     `first` hands over the object; a judge at `then` hands over both reports and stops before the object (its PUT
     fails, as a stop would leave it); a judge at `then` started after it finds the reports current and the object's
     `covers` matching, and makes the object again because it was made with another tolerance (`made_with`). It is
@@ -462,7 +462,7 @@ def test_a_change_of_drift_tolerance_makes_the_object_again_though_its_covers_st
 
 
 def test_a_413_sends_the_object_again_without_the_comparison_saying_so(server, monkeypatch):
-    """Round 3, item 4: the intake answering 413 to the object (forced here) makes the judge send it again without
+    """The intake answering 413 to the object (forced here) makes the judge send it again without
     the comparison, `not_made` saying why; the status holds that, and the status reader names it."""
     _written(server, 60)
     said: list[str] = []
@@ -486,7 +486,7 @@ def test_a_413_sends_the_object_again_without_the_comparison_saying_so(server, m
 
 
 def test_a_part_that_comes_between_a_rebuilds_two_readings_is_read_at_the_next_look(server):
-    """Round 3, item 4: `rebuild` lists the parts once, before `feed_all`'s first reading. A part that appears
+    """`rebuild` lists the parts once, before `feed_all`'s first reading. A part that appears
     between the two readings (put back here while the first reads) is in neither: the rebuild judges what was
     listed, and the next look feeds the part forward. Re-listing at each reading would put it in the second only,
     and `feed_all` refuses a second reading that differs from the first."""
@@ -524,7 +524,7 @@ def test_a_part_that_comes_between_a_rebuilds_two_readings_is_read_at_the_next_l
 
 
 def test_reads_do_not_grow_with_the_looks_when_a_trailing_rank_sends_only_gathered_spreads(server):
-    """Round 3, item 2 (the reviewer's store shape): ranks 0 and 1 observe every ten steps; rank 2 comes later with
+    """Ranks 0 and 1 observe every ten steps; rank 2 comes later with
     gathered spreads scoped to their group and no observation, for steps already final. Each spread makes that
     step's share again from what was kept, so a look reads only the new parts, however many looks there were;
     the object is the Python functions' on the files at every look."""
@@ -584,7 +584,7 @@ def _resumed(first: int, resume_at: int, last: int, second_launch: str, every: i
 @pytest.mark.parametrize("case", ["80 steps", "400 steps", "10 steps from 0"])
 def test_a_resume_with_a_rank_one_part_behind_makes_no_remake_and_sends_the_object_at_every_look(server, case,
                                                                                                     second_launch):
-    """Round 4, item 1, the reviewer's three cases, under a new launch (L2) and under the same one (L1): attempt 1,
+    """Three resumes, under a new launch (L2) and under the same one (L1): attempt 1,
     then attempt 2 back at an earlier step, written a part at a time with one rank a part behind the other. The
     trailing rank's attempt-1 steps never make it past the new launch's steps: no remake, every look at which a
     rank got rows sends the object, and the object is the Python functions' on the files at every look; a look
@@ -655,7 +655,7 @@ def _wait_right(server: Server, timeout: float = 10.0) -> bool:
 
 
 def test_a_remake_that_waits_says_so_in_the_status_and_its_wait_falls_back(server, monkeypatch):
-    """Round 4, item 1: while a remake waits its turn, the last object taken whole is sent again with
+    """While a remake waits its turn, the last object taken whole is sent again with
     `remake_pending: true` beside its honest `covers`; and the count of remakes in a row, which sets the wait, falls
     back to one once 64 looks pass with none."""
     _written(server, 60, of=120)
@@ -672,6 +672,12 @@ def test_a_remake_that_waits_says_so_in_the_status_and_its_wait_falls_back(serve
     replica = server.status()["replica"]
     assert replica["covers"] == {"0": [1, 59], "1": [1, 59]}  # honest: what the object covers
     assert RUN in judge.dirty
+    # What a reader says: the all-ranks view names it, and so does its text.
+    view = ev.all_ranks_evidence(server.store / "runs" / RUN)
+    assert view["replica_note"]["code"] == "status_replica_remake_pending"
+    assert "rank 0 step 59 of attempt 1" in view["replica_note"]["detail"]
+    assert ("The ranks' replica comparison is being made again from every rank's parts; the one shown is the last"
+            " made, through rank 0 step 59 of attempt 1, rank 1 step 59 of attempt 1.") in ev._all_ranks_summary(view)
     judge.looks = held.remake_look + 70  # 64 looks and more with no remake since the last
     judge.look()
     assert judge.runs[RUN].remakes == 1 and judge.runs[RUN].remake_look == judge.looks  # one look after this one
@@ -687,7 +693,7 @@ def _fifo_in_place(server: Server, rank: int, name: str) -> Path:
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFO on this system")
 def test_a_fifo_in_a_parts_place_never_blocks_a_rebuild_or_a_rank_read_for_the_object(server):
-    """Round 4, item 2: a FIFO named as a part. A rebuild (its footer read) and the read of a rank left alone at the
+    """A FIFO named as a part. A rebuild (its footer read) and the read of a rank left alone at the
     start, for its run's object, each return at once with the one line, and the rank waits at it."""
     import threading
 
@@ -721,3 +727,111 @@ def test_a_fifo_in_a_parts_place_never_blocks_a_rebuild_or_a_rank_read_for_the_o
     assert fresh.ranks[(RUN, 0)].waits_at == "attempt=1/part-00000010-00000011.parquet"
     assert len([line for line in said2 if "is not a regular file" in line]) == 1, said2
     early.unlink()
+
+
+def _two_attempts(first: int, resume_at: int, last: int, launches: dict, every: int = 2) -> dict[int, list[dict]]:
+    """Two ranks, attempt 1 at steps 0 .. first - 1 and attempt 2 from resume_at to last - 1. `launches` gives for each
+    (rank, attempt) the launch its observations name: a launch, None for observations that name none, or "silent"
+    for an attempt that observes nothing."""
+    out = {}
+    for rank in (0, 1):
+        records = []
+        for attempt, steps in ((1, range(first)), (2, range(resume_at, last))):
+            launch = launches[(rank, attempt)]
+            for step in steps:
+                record = {"schema_version": 1, "run_id": RUN, "rank": rank, "attempt": attempt, "step": step,
+                          "ts": float(attempt * 10_000 + step), "loss": 1.0, "grad_norm": 1.0}
+                if step % every == 0 and launch != "silent":
+                    observation = {"v": 1, "group": [0, 1], "params": {"w": {"fp": [1.0, 2.0, 0.25]}}}
+                    if launch is not None:
+                        observation["launch"] = launch
+                    record["replica"] = observation
+                records.append(record)
+        out[rank] = records
+    return out
+
+
+def _run_part_by_part(server: Server, records: dict[int, list[dict]], chunk: int, lead: int) -> jd.Judge:
+    """Write the ranks' records a part at a time, the rank `lead` a part ahead, judging after each; at every look the
+    object is the functions' on the files and no remake was made. Returns the judge."""
+    chunks = {rank: [own[i:i + chunk] for i in range(0, len(own), chunk)] for rank, own in records.items()}
+    for rank in (0, 1):
+        (server.records / f"{RUN}.rank{rank}.jsonl").write_text("", encoding="utf-8")
+    server.start()
+    judge = server.judge()
+    written = {0: 0, 1: 0}
+    for look in range(len(chunks[0]) + 1):
+        for rank in (0, 1):
+            upto = min(look + 1 if rank == lead else look, len(chunks[rank]))
+            for index in range(written[rank], upto):
+                _write(server.records, RUN, rank, chunks[rank][index], mode="a")
+            written[rank] = upto
+        wanted = {rank: sum(len(c) for c in chunks[rank][:written[rank]]) for rank in (0, 1)}
+        _wait(lambda: all(_stored(server, rank) == wanted[rank] for rank in (0, 1)), "the written rows stored")
+        judge.look()
+        assert judge.runs.get(RUN) is None or judge.runs[RUN].remakes == 0, f"look {look}: a remake"
+        assert judge.runs.get(RUN) is None or not judge.runs[RUN].replica.spoiled, f"look {look}: spoiled"
+        if any(wanted.values()):
+            assert not _wait_right(server), f"look {look}: {_object_wrong(server)[:4]}"
+    return judge
+
+
+@pytest.mark.parametrize("shape", ["A no launch then L2", "B silent L1 then L2", "C rank 0 silent then leading"])
+def test_a_rank_that_never_named_a_launch_is_not_past_it_too_early(server, shape):
+    """Three shapes in which a step went final too early: (A) attempt 1's observations name no launch, then attempt
+    2 under L2 from step 0; (B) attempt 1 under L1 observes nothing, then attempt 2 under L2 from step 0; (C) rank 0
+    observes nothing in attempt 1 and leads into L2 while rank 1 is still under L1, so that L2 reaches the
+    comparison first. A rank none of whose attempts named a launch is past it only once it ends or observes under a
+    launch its ranks' attempts give as later: no remake, and the object is the functions' on the files at every look."""
+    launches = {
+        "A no launch then L2": {(0, 1): None, (1, 1): None, (0, 2): "L2", (1, 2): "L2"},
+        "B silent L1 then L2": {(0, 1): "silent", (1, 1): "silent", (0, 2): "L2", (1, 2): "L2"},
+        "C rank 0 silent then leading": {(0, 1): "silent", (1, 1): "L1", (0, 2): "L2", (1, 2): "L2"},
+    }[shape]
+    _run_part_by_part(server, _two_attempts(10, 0, 10, launches), chunk=2, lead=0)
+
+
+def test_a_run_whose_ranks_all_ended_holds_no_step_after_the_look_that_follows(server):
+    """Rank 1 observes nothing, so every step of ranks 0 and 1's group [0, 1] waits for it while the run goes on. Once
+    the status says both ranks finished, the next look makes the object once more and lets the run's comparison go:
+    no step is held."""
+    records = _two_attempts(40, 40, 40, {(0, 1): "L1", (1, 1): "silent", (0, 2): "L1", (1, 2): "silent"})
+    paths = {rank: _write(server.records, RUN, rank, own) for rank, own in records.items()}
+    server.start()
+    _wait(lambda: server.stored_through(0, 39) and server.stored_through(1, 39), "both ranks stored")
+    judge = server.judge()
+    _looks(judge, lambda: _object_right(server), "the object", server=server)
+    held = [key for key in judge.runs[RUN].replica.cells if key not in judge.runs[RUN].replica.final]
+    assert held, "rank 1's steps were not waited for: the test would not bite"
+    for rank, path in paths.items():
+        marker = {"marker": "tensorquill_run_end", "version": 1, "run_id": RUN, "rank": rank, "attempt": 1,
+                  "closed_at": 0.0, "records_bytes": path.stat().st_size, "outcome": "closed"}
+        (server.records / f"{RUN}.rank{rank}.end.json").write_text(json.dumps(marker), encoding="utf-8")
+        later = path.stat().st_mtime + 5
+        os.utime(path, (later, later))  # the folder reader looks again at a file whose time changed
+    _wait(lambda: {e.get("state") for e in server.status().get("ranks", ())} == {"finished"},
+          lambda: f"both ranks finished ({[(e.get('rank'), e.get('state')) for e in server.status().get('ranks', ())]})")
+    judge.look()
+    assert RUN not in judge.runs  # let go: no step held
+    assert _object_right(server)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFO on this system")
+def test_a_fifo_put_in_after_the_check_never_blocks_the_read(server, monkeypatch):
+    """A FIFO in a part's place that the check before the open misses (patched here to let it through): the read
+    opens the part itself, without waiting, and looks at what it opened before pyarrow reads it, so the look
+    returns at once with the one line and the rank waits at the part."""
+    import threading
+
+    _written(server, 60, of=120)
+    said: list[str] = []
+    judge = server.judge(said)
+    _looks(judge, lambda: judged(server.store, RUN, {0: 59, 1: 59}), "both judged")
+    attempt = next(server.folder(0).glob("attempt=*"))
+    os.mkfifo(attempt / "part-00000060-00000069.parquet")
+    monkeypatch.setattr(jd, "_regular", lambda part: None)
+    done = threading.Event()
+    threading.Thread(target=lambda: (judge.look(), done.set()), daemon=True).start()
+    assert done.wait(20), "the read blocked on the FIFO"
+    assert judge.ranks[(RUN, 0)].waits_at == f"{attempt.name}/part-00000060-00000069.parquet"
+    assert len([line for line in said if "is not a regular file" in line]) == 1, said
