@@ -68,6 +68,9 @@ env:
     print(f"shard {index} of {total} runs these {len(mine)}:")
     for path in mine:
         print("  " + name(path))
+    # PYTEST_ADDOPTS reaches pytest as one environment string, which Linux caps at 128 KiB (131,072 bytes). On Nov 30,
+    # 2026, with 293 test files, a server shard's string was about 22 KB on the runner (about 100 bytes a file left
+    # out), so a suite of about 1,300 files would need another way to hand a shard its files.
     ignored = " ".join(shlex.quote(f"--ignore={path}") for path in files if owner[path] != index - 1)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"addopts={ignored}\n")
@@ -371,9 +374,13 @@ jobs:
           overwrite: true
 
   shards-check:
-    # Each shard of the extras and server jobs listed every test pytest collects there and the tests of its own
-    # files, in the same environment as its run. This fails unless every shard of a job collected the same tests
-    # and the shards' own lists together hold each of them exactly once, module-level skips included.
+    # Each shard of the extras and server jobs listed every test pytest collects there (all.txt) and the tests of its
+    # own files (shard.txt), in the same environment as its run, and kept its run's log. This fails unless, for each
+    # job: every shard collected the same tests, and the list is not empty and holds as many ids as pytest's own count
+    # line says; no shard's own list is empty; the shards' own lists together hold each collected test exactly once,
+    # module-level skips included; and each shard's run reports one outcome for each test of its list and each of its
+    # module-level skips (passed, failed, skipped, xfailed and xpassed; a test with an error in its setup or teardown
+    # may be counted as an error instead or as well, so that equality is exact only when no shard had an error).
     name: Every test of the sharded jobs in exactly one shard
     needs: [extras, server]
     if: ${{ !cancelled() }}
@@ -391,45 +398,83 @@ jobs:
         with:
           pattern: pytest-log-*
           path: logs
-      - name: Compare the shards' lists
+      - name: Compare the shards' lists and runs
         shell: python
         run: |
-          import collections, pathlib, re, sys
+          import collections, os, pathlib, re, sys
 
-          def lines(path, test):
-              return sorted(line for line in path.read_text(encoding="utf-8").splitlines() if test(line))
-
-          def is_id(line):
-              return "::" in line and not line.startswith(("SKIPPED", "ERROR", "FAILED"))
-
-          def is_skip(line):
-              return line.startswith("SKIPPED")
-
+          IDS = pathlib.Path(os.environ.get("SHARD_IDS", "ids"))
+          LOGS = pathlib.Path(os.environ.get("SHARD_LOGS", "logs"))
           wrong = []
+
+          def text(path):
+              return path.read_text(encoding="utf-8").splitlines()
+
+          def ids(path):
+              return [line for line in text(path) if "::" in line and not line.startswith(("SKIPPED", "ERROR", "FAILED"))]
+
+          def module_skips(path):
+              # "SKIPPED [n] tests/x.py:12: reason", n modules skipped at that place for that reason.
+              found = []
+              for line in text(path):
+                  counted = re.match(r"SKIPPED \[(\d+)\]", line)
+                  if counted:
+                      found += [line] * int(counted.group(1))
+              return found
+
+          def stated_count(path):
+              found = [int(m.group(1)) for line in text(path) for m in [re.match(r"(\d+) tests? collected", line)] if m]
+              return found[-1] if found else None
+
           for job, total in (("extras", 2), ("server", 4)):
-              folders = sorted(pathlib.Path("ids").glob(f"ids-{job}-*"))
+              folders = sorted(IDS.glob(f"ids-{job}-*"))
               if len(folders) != total:
                   wrong.append(f"{job}: {len(folders)} shards listed their tests, not {total}")
                   continue
-              for kind, test in (("test ids", is_id), ("module-level skips", is_skip)):
-                  every = [lines(folder / "all.txt", test) for folder in folders]
-                  if any(found != every[0] for found in every[1:]):
-                      wrong.append(f"{job}: the shards did not collect the same {kind}")
-                  held = collections.Counter(line for folder in folders for line in lines(folder / "shard.txt", test))
-                  expected = collections.Counter(every[0])
-                  missing, extra = expected - held, held - expected
-                  for line in sorted(missing):
+              every = [sorted(ids(folder / "all.txt")) for folder in folders]
+              if not every[0]:
+                  wrong.append(f"{job}: the full collection is empty")
+              for folder, found in zip(folders, every):
+                  if found != every[0]:
+                      wrong.append(f"{job}: {folder.name} did not collect the same tests as {folders[0].name}")
+                  if stated_count(folder / "all.txt") != len(found):
+                      wrong.append(f"{job}: {folder.name}/all.txt holds {len(found)} ids, pytest said "
+                                   f"{stated_count(folder / 'all.txt')}")
+                  own = ids(folder / "shard.txt")
+                  if not own:
+                      wrong.append(f"{job}: {folder.name} has no test of its own")
+                  if stated_count(folder / "shard.txt") != len(own):
+                      wrong.append(f"{job}: {folder.name}/shard.txt holds {len(own)} ids, pytest said "
+                                   f"{stated_count(folder / 'shard.txt')}")
+              for kind, read in (("test ids", ids), ("module-level skips", module_skips)):
+                  expected = collections.Counter(read(folders[0] / "all.txt"))
+                  held = collections.Counter(line for folder in folders for line in read(folder / "shard.txt"))
+                  for line in sorted(expected - held):
                       wrong.append(f"{job}: in no shard: {line}")
-                  for line in sorted(extra):
-                      wrong.append(f"{job}: in more than one shard: {line}")
-                  shares = [len(lines(folder / "shard.txt", test)) for folder in folders]
-                  print(f"{job}: {sum(expected.values())} {kind} collected; by shard {shares}")
+                  for line in sorted(held - expected):
+                      wrong.append(f"{job}: in more than one shard, or in no full list: {line}")
+                  shares = [len(read(folder / "shard.txt")) for folder in folders]
+                  print(f"{job}: {sum(expected.values())} {kind} collected; by shard {shares}, together {sum(shares)}")
               totals = collections.Counter()
-              for log in sorted(pathlib.Path("logs").glob(f"pytest-log-{job}-*/*.log")):
-                  last = log.read_text(encoding="utf-8").rstrip().splitlines()[-1]
-                  print(f"  {log.parent.name}: {last}")
+              for folder in folders:
+                  shard = folder.name.rsplit("-", 1)[1]
+                  logs = sorted(LOGS.glob(f"pytest-log-{job}-{shard}/*.log"))
+                  if len(logs) != 1:
+                      wrong.append(f"{job}: shard {shard} left {len(logs)} run logs, not 1")
+                      continue
+                  last = text(logs[0])[-1] if text(logs[0]) else ""
+                  print(f"  shard {shard}: {last}")
+                  outcomes = collections.Counter()
                   for count, outcome in re.findall(r"(\d+) (passed|failed|skipped|xfailed|xpassed|errors?|deselected)", last):
-                      totals[outcome] += int(count)
+                      outcomes["error" if outcome.startswith("error") else outcome] += int(count)
+                  totals.update(outcomes)
+                  counted = sum(outcomes[o] for o in ("passed", "failed", "skipped", "xfailed", "xpassed"))
+                  listed = len(ids(folder / "shard.txt")) + len(module_skips(folder / "shard.txt"))
+                  if outcomes["deselected"]:
+                      wrong.append(f"{job}: shard {shard} deselected {outcomes['deselected']} tests")
+                  if not counted <= listed <= counted + outcomes["error"]:
+                      wrong.append(f"{job}: shard {shard} reported {counted} outcomes and {outcomes['error']} errors "
+                                   f"for {listed} tests and module-level skips listed")
               print(f"{job} in total: " + ", ".join(f"{count} {outcome}" for outcome, count in sorted(totals.items())))
           for line in wrong:
               print(f"::error::{line}")

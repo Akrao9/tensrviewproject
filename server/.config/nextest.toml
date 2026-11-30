@@ -10,7 +10,9 @@
 #   target's temporary folder, which holds across processes as it did across threads;
 # - the fault points ingest.rs's test-only module arms are a process's own, so each test sees only its own;
 # - the two heaviest tests of end_and_beat/runs_let_go_at_scale.rs are kept apart by a mutex (HEAVY), which separate
-#   processes do not share: the group below keeps them apart instead.
+#   processes do not share: the group below keeps them apart instead. It keeps them apart from each other only:
+#   each runs beside the tests of other programs, where under `cargo test` each program ran alone, so beside
+#   that program's own tests only.
 # The group's filter names the two tests by their function names only, at the end of the test's path, so it still
 # finds them when their file is renamed or becomes a module of another test program. `cargo nextest show-config
 # test-groups` (a step of CI's server-rust job) lists the tests it found.
