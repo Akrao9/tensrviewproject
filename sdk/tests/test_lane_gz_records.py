@@ -210,6 +210,56 @@ def test_the_watcher_reads_a_member_once_it_is_complete(tmp_path):
     assert tail.restarts == 0
 
 
+def test_a_rewrite_in_place_right_after_the_watcher_decodes_is_caught_at_its_next_look(tmp_path, monkeypatch):
+    """The review's scenario (round 4): the file is rewritten in place, same length, between the watcher's decoding
+    of new members and anything it does after. The watcher hashes exactly the bytes it decoded, so its next look
+    (the time moved, the file did not grow) finds the bytes changed and reads the file again. Before, the bytes were
+    read a second time for the hash, which then held the new bytes beside records of the old ones, and no later look
+    restarted."""
+    def text(value: str) -> bytes:
+        return b"".join(json.dumps({"schema_version": 1, "run_id": "rw", "rank": 0, "attempt": 1, "step": step,
+                                    "loss": value}).encode() + b"\n" for step in range(3))
+
+    path = tmp_path / "rw.rank0.jsonl.gz"
+    path.write_bytes(sink.gzip_member(text("0.1"), level=0))  # stored blocks: the same length for the same text length
+    rewrite = sink.gzip_member(text("0.2"), level=0)
+    assert len(rewrite) == path.stat().st_size
+    decode = evidence.read_members
+    calls = []
+
+    def decode_then_rewrite(*args, **kwargs):
+        got = decode(*args, **kwargs)
+        if not calls:
+            calls.append(1)
+            before = path.stat()
+            with path.open("r+b") as file:
+                file.write(rewrite)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+        return got
+
+    monkeypatch.setattr(evidence, "read_members", decode_then_rewrite)
+    tail = evidence._Tail(path, None)
+    tail.poll()
+    assert [r["loss"] for r in tail.records] == ["0.1"] * 3 and tail.restarts == 0
+    tail.poll()
+    assert tail.restarts == 1 and [r["loss"] for r in tail.records] == ["0.2"] * 3
+
+
+def test_the_watcher_reads_members_longer_than_its_chunk_and_moves_only_past_what_it_hashed(tmp_path, monkeypatch):
+    monkeypatch.setattr(evidence._Tail, "GZIP_CHUNK", 64)
+    path = tmp_path / "gzw.rank0.jsonl.gz"
+    members = [sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(n, start=s)))
+               for s, n in ((0, 5), (5, 1), (6, 7))]
+    path.write_bytes(members[0] + members[1][:9] + members[1] + members[2] + members[2][:30])
+    tail = evidence._Tail(path, None)
+    tail.poll()
+    assert [r["step"] for r in tail.records] == list(range(13)) and tail.left_out == 1
+    assert tail._offset == len(members[0]) + 9 + len(members[1]) + len(members[2])
+    with path.open("ab") as file:
+        file.write(members[2][30:])
+    assert tail.poll() and [r["step"] for r in tail.records][-7:] == list(range(6, 13)) and tail.restarts == 0
+
+
 def test_the_sender_reads_whole_members_and_its_offset_is_a_member_start(tmp_path):
     path = tmp_path / "gzw.rank0.jsonl.gz"
     members = [sink.gzip_member(b"".join(json.dumps(r).encode() + b"\n" for r in _records(n, start=s)))

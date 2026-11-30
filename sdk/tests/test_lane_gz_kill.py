@@ -232,7 +232,7 @@ def test_two_hundred_kills_while_members_are_written(tmp_path):
         finally:
             server.terminate()
             server.wait(30)
-        pytest.importorskip("pyarrow.parquet", reason="the flight extra is not installed")
+        pytest.importorskip("pyarrow.parquet", reason="pyarrow is not installed")
         import pyarrow.parquet as pq
 
         stored = sorted(row["step"] for part in (store / "runs" / "kill").rglob("part-*.parquet")
