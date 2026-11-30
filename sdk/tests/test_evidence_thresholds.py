@@ -1,12 +1,10 @@
-"""The thresholds a reader judges with: the Python detectors refuse what the Rust ones refuse, the command
-line and the watchers refuse them before reading anything, and `all_ranks_evidence` takes only what a
-server applies.
+"""The thresholds a reader judges with: the detectors refuse each value out of bounds, the command line and
+the watchers refuse them before reading anything, and `all_ranks_evidence` takes only what a server applies.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -15,7 +13,6 @@ import pytest
 
 import tensorquill
 from tensorquill import evidence as ev
-from tensorquill import server_detect as sd
 
 from _reader_helpers import moe_records
 
@@ -23,34 +20,10 @@ from _reader_helpers import moe_records
 # --------------------------------------------------------------------------------------------------
 # Lane V3 (wave V): the evidence core's open rows, each held by a test that failed before its fix.
 #
-# - E6 / DET-15: the Python detectors took thresholds the Rust detectors refuse.
+# - E6 / DET-15: the Python detectors took thresholds the Rust detectors (since retired) refused.
 #
-# Most tests need neither `pyarrow` nor the server binary; those that run the Rust detectors are
-# skipped without them.
+# The E6 tests need neither `pyarrow` nor the server binary.
 # --------------------------------------------------------------------------------------------------
-
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def real_binary() -> Path | None:
-    named = os.environ.get(sd.BINARY_ENV)
-    if named:
-        return Path(named)
-    target = ROOT / "server" / "target"
-    built = [p for p in (target / "debug" / sd.BINARY_NAME, target / "release" / sd.BINARY_NAME) if p.exists()]
-    return max(built, key=lambda p: p.stat().st_mtime) if built else None
-
-
-REAL = real_binary()
-try:
-    import pyarrow  # noqa: F401
-
-    HAVE_ARROW = True
-except ImportError:
-    HAVE_ARROW = False
-needs_rust = pytest.mark.skipif(REAL is None or not REAL.is_file() or not HAVE_ARROW,
-                                reason="needs the server binary and pyarrow")
 
 
 def write_jsonl(path: Path, records: list[dict]) -> Path:
@@ -69,9 +42,10 @@ def run_main(monkeypatch, capsys, *argv) -> tuple[int, str, str]:
     return status, out.out, out.err
 
 
-# --- E6 / DET-15: one options contract, the one `Thresholds::parse` in server/src/detect.rs keeps ---
+# --- E6 / DET-15: one options contract for every reader ---
 
-# Each value the Rust rules refuse, with what their message says.
+# Each value the detectors refuse, with what their message says. The bounds were first those of the Rust
+# detectors' options parser; they are the Python detectors' own since those were retired.
 REFUSED = [
     ({"starve_window": 0}, "starve_window must be at least 1"),
     ({"starve_window": -1}, "starve_window must be"),
@@ -95,7 +69,7 @@ REFUSED = [
     ({"starve_ratio": -0.5}, "starve_ratio must be a finite number of at least 0"),
     ({"starve_ratio": float("nan")}, "starve_ratio must be a finite number"),
 ]
-# The smallest values the Rust rules take, and whole numbers where a fraction is asked for.
+# The smallest values the detectors take, and whole numbers where a fraction is asked for.
 ACCEPTED = [
     {"overload_threshold": 0.0}, {"overload_threshold": 1}, {"drift_tolerance": 0.0}, {"starve_ratio": 0},
     {"starve_window": 1}, {"update_window": 1}, {"top_k": 1}, {"top_k": {"router": 1}}, {"top_k": None},
@@ -103,31 +77,14 @@ ACCEPTED = [
 
 
 @pytest.mark.parametrize("option, reason", REFUSED)
-def test_e6_the_python_detectors_refuse_what_the_rust_ones_refuse(option, reason):
+def test_e6_the_detectors_refuse_each_value_out_of_bounds(option, reason):
     with pytest.raises(ValueError, match=reason):
         tensorquill.build_evidence(moe_records(), detectors="python", **option)
 
 
 @pytest.mark.parametrize("option", ACCEPTED)
-def test_e6_the_smallest_values_the_rust_rules_take_are_taken(option):
+def test_e6_the_smallest_values_in_bounds_are_taken(option):
     tensorquill.build_evidence(moe_records(), detectors="python", **option)
-
-
-@needs_rust
-@pytest.mark.parametrize("option, reason", REFUSED)
-def test_e6_the_rust_detectors_refuse_every_value_the_python_ones_refuse(option, reason):
-    # The other half of the contract: nothing Python refuses is taken by Rust. Sent straight to the
-    # binary (`server_report`), past `check_thresholds`, which `build_evidence` applies first.
-    with pytest.raises(ValueError, match="the Rust detectors refuse these thresholds|cannot be sent as JSON"):
-        sd.server_report(moe_records(), thresholds=option, binary=REAL)
-
-
-@needs_rust
-@pytest.mark.parametrize("option", ACCEPTED)
-def test_e6_the_rust_detectors_take_every_value_the_python_ones_take(option):
-    applied = sd.server_report(moe_records(), thresholds=option, binary=REAL)["thresholds"]
-    assert all(ev._same_threshold(value, applied[name]) for name, value in option.items())
-    tensorquill.build_evidence(moe_records(), detectors="rust", server_binary=REAL, **option)
 
 
 @pytest.mark.parametrize("flag", [["--starve-window", "0"], ["--update-window", "0"], ["--top-k", "0"],

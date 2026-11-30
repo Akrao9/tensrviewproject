@@ -87,7 +87,7 @@ def _bool(value: Any) -> bool | None:
 
 def _number(value: Any) -> float | None:
     """A finite number, else None; a bool is not a number. An integer too large for a float is None
-    too, as `evidence._finite` reads it and the Rust detectors read it (`detect/extra_json.rs`)."""
+    too, as `evidence._finite` reads it (and as the retired Rust detectors read it)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:

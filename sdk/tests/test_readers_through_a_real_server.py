@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from tensorquill import evidence, server_detect
+from tensorquill import evidence, judge
 
 
 # --------------------------------------------------------------------------------------------------
@@ -33,7 +33,7 @@ from tensorquill import evidence, server_detect
 # --------------------------------------------------------------------------------------------------
 
 
-BINARY = server_detect.find_binary()
+BINARY = judge.find_binary()
 needs_pyarrow = pytest.mark.skipif(importlib.util.find_spec("pyarrow") is None, reason="pyarrow is not installed")
 needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
                                   reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")

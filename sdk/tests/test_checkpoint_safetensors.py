@@ -6,7 +6,7 @@ report `missing_tensors` or `shape_differs`. Now the model's weights are found i
 (`model.safetensors.index.json` and its shards, or the `.safetensors` files themselves) and from
 each file only the 8-byte little-endian header length N and the N-byte JSON header are read: no
 tensor byte. The listing is compared with the model by the rules a state dict already goes
-through (CHECKPOINT_TENSOR_CONTRACT.md, section 2), so both engines then read the load as they
+through (CHECKPOINT_TENSOR_CONTRACT.md, section 2), so the detectors then read the load as they
 read any other.
 
 A header that cannot be trusted is refused, never raised: the load then reads as a folder does
@@ -517,15 +517,8 @@ def _resume_finding(evidence):
     return hit["changes"][0]["findings"]
 
 
-def _server_binary():
-    chosen = os.environ.get("TENSORQUILL_SERVER_BIN")  # conftest names this checkout's build
-    if not chosen or not Path(chosen).exists():
-        pytest.skip("no tensorquill-server built under this checkout's server/target")
-    return Path(chosen).resolve()
-
-
 @pytest.mark.parametrize("change", ["missing", "shape"])
-def test_both_engines_say_the_same_of_a_folder_resume(tmp_path, change):
+def test_a_folder_resume_names_the_tensors_it_lost_or_reshaped(tmp_path, change):
     model = Net()
     state = own_state(model)
     if change == "missing":
@@ -544,14 +537,9 @@ def test_both_engines_say_the_same_of_a_folder_resume(tmp_path, change):
     block = python["checkpoint_tensors"]
     assert block["resumes"] == 1 and block["entries"][0]["state"] == "compared"
     assert block["entries"][0]["entry"] == "model.safetensors"
-    binary = _server_binary()
-    assert binary.is_relative_to(REPO.resolve()), f"{binary} is not this checkout's server"
-    rust = ev.build_evidence(records, detectors="rust")
-    assert _resume_finding(rust) == _resume_finding(python)
-    assert rust["checkpoint_tensors"] == block
 
 
-def test_both_engines_read_a_refused_folder_as_a_folder(tmp_path):
+def test_a_refused_folder_is_read_as_a_folder(tmp_path):
     model = Net()
     folder = tmp_path / "checkpoint-4"
     raw_file(folder / "model.safetensors", b"[1]")
@@ -564,9 +552,6 @@ def test_both_engines_read_a_refused_folder_as_a_folder(tmp_path):
     assert not any(f.get("finding") in ("missing_tensors", "shape_differs")
                    for i in python["incidents"] if i["kind"] == "resume_incomplete"
                    for c in i["changes"] for f in c["findings"])
-    _server_binary()
-    rust = ev.build_evidence(records, detectors="rust")
-    assert rust["checkpoint_tensors"] == python["checkpoint_tensors"]
 
 
 def test_a_trainer_resume_from_a_folder_missing_a_tensor(tmp_path):

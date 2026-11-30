@@ -1,6 +1,6 @@
 """An input that holds several run IDs, through every reader: `first_divergence` answers `no_answer` with
 `several_run_ids`, the listing shows the file in that state, `compare` names it, and the evidence, the
-command line, the Rust detectors and the MCP series refuse records of two runs.
+command line and the MCP series refuse records of two runs.
 """
 
 from __future__ import annotations
@@ -241,16 +241,9 @@ def test_a_run_that_is_found_reads_nothing_more(tmp_path, monkeypatch):
 # and `trigger.py` where the audit of the code found no report, a wrong report, or a report an
 # agent cannot parse. Each test failed on `main` at 1767a4a and passes with the lane's fix.
 #
-# Only the tests marked with `RUST` need the server binary (`TENSORQUILL_SERVER_BIN`); the
-# others run without it. Nothing here sends to a webhook or starts any command but a shell
+# None needs the server binary. Nothing here sends to a webhook or starts any command but a shell
 # `printf` into a file in the test's own temporary folder.
 # --------------------------------------------------------------------------------------------------
-
-
-_BINARY = os.environ.get("TENSORQUILL_SERVER_BIN")
-RUST = pytest.mark.skipif(
-    not (_BINARY and Path(_BINARY).is_file()), reason="needs the server binary: set TENSORQUILL_SERVER_BIN"
-)
 
 
 # --- 3. One run's evidence never shows another run's records -------------------------------------
@@ -276,24 +269,13 @@ def test_records_of_two_runs_are_refused_before_any_rule_runs(tmp_path, rows):
 
 
 def test_the_command_line_refuses_a_file_of_two_runs_with_a_usage_error(tmp_path, monkeypatch, capsys):
-    # As the Rust detectors' refusal reaches the user (parser.error), not as a traceback.
+    # A usage error (parser.error), not a traceback.
     shared = _capture(tmp_path / "shared.jsonl", [{**r, "grad_norm": "nan"} if r["step"] else r for r in TWO_RUNS])
     monkeypatch.setattr("sys.argv", ["tensorquill", str(shared), "--detectors", "python", "-o", str(tmp_path / "o.json")])
     with pytest.raises(SystemExit) as stopped:
         ev.main()
     assert stopped.value.code == 2 and "more than one run" in capsys.readouterr().err
     assert not (tmp_path / "o.json").exists()
-
-
-@RUST
-def test_the_rust_detectors_refuse_the_same_rows():
-    # The Rust side's own refusal (detect.rs `detect_rows`), unchanged here: both engines refuse.
-    with pytest.raises(ValueError, match="more than one run"):
-        tensorquill.build_evidence(TWO_RUNS, detectors="rust", server_binary=_BINARY)
-    from tensorquill.server_detect import server_report
-
-    with pytest.raises(RuntimeError, match="send one rank of one run"):
-        server_report(TWO_RUNS, binary=_BINARY)
 
 
 def test_a_later_attempt_of_another_run_does_not_roll_this_one_back():

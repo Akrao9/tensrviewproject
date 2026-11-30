@@ -7,7 +7,7 @@ file is checked against an oracle that does not use this package's reader: Pytho
 wrapper (`wbits=31`), member after member by its `unused_data`, on the bytes that session wrote.
 
 Read live after each kill (the sender's tail, `flight.read_batch`; the watcher, `evidence._Tail`) and once at the
-end (`sink.read_records`, `evidence.read_jsonl`, `build_evidence` by both engines), and by the server's folder
+end (`sink.read_records`, `evidence.read_jsonl`, `build_evidence`), and by the server's folder
 reader following the file through all of it: every complete member is read once, in order, each run of cut bytes
 is one line left out, nothing raises, and a live reader's offset is at a member's start.
 
@@ -208,9 +208,6 @@ def test_two_hundred_kills_while_members_are_written(tmp_path):
     read, left_out = evidence.read_jsonl(path)
     assert [r["step"] for r in read] == steps and left_out == whole.count(sink.CUT_LINE)
     assert evidence.build_evidence(path).get("lines_left_out", 0) == left_out
-    if binary is not None:
-        rust = evidence.build_evidence(path, detectors="rust", server_binary=binary)
-        assert rust.get("lines_left_out", 0) == left_out
     # The live readers: every complete member, each passed-over cut counted, none waited past.
     assert [line + b"\n" for line in sent_lines] == live
     assert [r["step"] for r in tail.records] == steps and tail.left_out == passed_over

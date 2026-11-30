@@ -1,5 +1,8 @@
 """Read the two nanoMoE arms written again on a later SDK (lane AE3, Nov 21, 2026).
 
+A record: it compares the Python detectors with the Rust ones (`detectors="rust"`), which were retired on Nov 30,
+2026, so it no longer runs on a later tree; the last commit it runs on is `334f3c9`.
+
 For each arm, build the evidence of the fresh capture and of the first run's capture with the
 Python detectors and with the Rust ones (`build_evidence(..., detectors=...)`, the second through
 the server named by `--server`), compare the two engines key by key, and set the fresh records

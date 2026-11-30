@@ -1,15 +1,16 @@
-"""Lane AJ-3 (Nov 22, 2026): A8 of `OPEN_BUGS.md` section 15. The raw Rust report's `moe_source`
-(`incidents.json`, `detect`, `detect --follow`) says what Python's `evidence.moe_source` says for the
-same records: of each router the first entry that is an object, holding only `form` and `point`.
+"""Lane AJ-3 (Nov 22, 2026): A8 of `OPEN_BUGS.md` section 15. Python's `evidence.moe_source` keeps, of each
+router, the first entry that is an object, holding only `form` and `point`.
 
 Python's reading is taken twice: `moe_source` over the records as `build_evidence` hands them to it
-(attempts resolved, then in step order), and `build_evidence(detectors="python")` itself.
-`server/src/detect/moe_tests.rs` holds the same cases in Rust alone."""
+(attempts resolved, then in step order), and `build_evidence(detectors="python")` itself. Also here: the
+Python detectors beside a refused gradient entry, the row round trip of an integer too large for a float,
+and a real server's store judged beside such an integer by the judge (`_judge_harness.JudgedServer`).
+Until the Rust detectors were retired this file also held the server's raw report equal to Python on the
+same cases."""
 
 from __future__ import annotations
 
 import copy
-import functools
 import json
 from pathlib import Path
 from typing import Any
@@ -19,21 +20,6 @@ import pytest
 from tensorquill import evidence
 
 _ABSENT = object()
-
-
-@functools.cache
-def _rust_missing() -> str | None:
-    try:
-        import pyarrow  # noqa: F401
-    except ImportError:
-        return "pyarrow is not installed"
-    from tensorquill.server_detect import server_binary
-
-    try:
-        server_binary()
-    except RuntimeError as error:
-        return str(error)
-    return None
 
 
 def row(step: int, attempt: int = 1, **fields: Any) -> dict[str, Any]:
@@ -96,43 +82,11 @@ def test_python_reads_the_case_as_expected(name: str) -> None:
     assert _key(evidence.build_evidence(records, detectors="python")) == expected
 
 
-@pytest.mark.parametrize("name", sorted(CASES))
-def test_the_raw_rust_report_matches_python(name: str) -> None:
-    missing = _rust_missing()
-    if missing:
-        pytest.skip(missing)
-    from tensorquill.server_detect import server_report
-
-    records, expected = CASES[name]
-    report = server_report(records)
-    # An absent key, not a present null: `.get` alone would pass on either.
-    assert _key(report) == _python(records) == expected, report.get("moe_source")
-
-
-@pytest.mark.parametrize("name", ["named", "nothing_kept"])
-def test_the_followed_report_matches_python(name: str) -> None:
-    missing = _rust_missing()
-    if missing:
-        pytest.skip(missing)
-    from tensorquill.server_detect import FollowedDetect, server_binary
-
-    records, expected = CASES[name]
-    followed = FollowedDetect(server_binary())
-    try:
-        report = followed.report(records)
-    finally:
-        followed.close()
-    assert _key(report) == _python(records) == expected, report.get("moe_source")
-
-
 # --- an incomplete `grad_norms` (the author, Nov 22, 2026) -----------------------------------
-# When either side of an `update_spike` comparison had a refused gradient entry, both engines
+# When either side of an `update_spike` comparison had a refused gradient entry, the detectors
 # compare the whole totals (the existing fallback). The expected results are written out: the
 # same records with the bad entry deleted are no control here, since deleting it also deletes
-# the evidence that the map was incomplete. Raw Rust on the typed column with the refused entry
-# in `extra_json` (WAVE_AJ_CONTRACT.md, section 1) is in per_parameter_tests.rs; through
-# `server_report` the case runs as the sender on this commit writes it, and once lane AJ-1's
-# sender is in, as the contract writes it.
+# the evidence that the map was incomplete.
 
 ALL = {"a": 3.0, "b": 4.0, "c": 12.0}
 SHARED = {"a": 3.0, "b": 4.0}
@@ -186,17 +140,6 @@ def test_python_compares_whole_totals_beside_a_refused_gradient(name: str) -> No
     assert _spikes(found) == _rounded(expected)
 
 
-@pytest.mark.parametrize("name", sorted(UPDATE_CASES))
-def test_the_raw_rust_report_compares_whole_totals_beside_a_refused_gradient(name: str) -> None:
-    missing = _rust_missing()
-    if missing:
-        pytest.skip(missing)
-    from tensorquill.server_detect import server_report
-
-    records, expected = UPDATE_CASES[name]
-    assert _spikes(server_report(records, thresholds={"update_window": 3})) == _rounded(expected)
-
-
 SIBLING = [row(0, grad_norms={"good": float("nan"), "bad": True})]
 
 
@@ -206,15 +149,6 @@ def _non_finite(found: dict[str, Any]) -> list[Any]:
 
 def test_python_keeps_a_valid_sibling_of_a_refused_gradient_non_finite() -> None:
     assert _non_finite(evidence.build_evidence(SIBLING, detectors="python")) == [["good"]]
-
-
-def test_the_raw_rust_report_keeps_a_valid_sibling_of_a_refused_gradient_non_finite() -> None:
-    missing = _rust_missing()
-    if missing:
-        pytest.skip(missing)
-    from tensorquill.server_detect import server_report
-
-    assert _non_finite(server_report(SIBLING)) == [["good"]]
 
 
 def stall_checks(at_2: Any) -> list[dict[str, Any]]:
@@ -246,42 +180,7 @@ def test_python_stall_streak_beside_a_refused_gradient(name: str) -> None:
     assert _stall_step(evidence.build_evidence(stall_checks(at_2), detectors="python")) == expected
 
 
-@pytest.mark.parametrize("name", sorted(STALL_CASES))
-def test_the_raw_rust_stall_streak_beside_a_refused_gradient(name: str) -> None:
-    missing = _rust_missing()
-    if missing:
-        pytest.skip(missing)
-    from tensorquill.server_detect import server_report
-
-    at_2, expected = STALL_CASES[name]
-    found = _stall_step(server_report(stall_checks(at_2)))
-    assert found == expected
-
-
-# --- The replica `[]` coverage through the raw run report --------------------------------------
-# Its twin on the same records, `test_unreadable_map_entries.py`, finds the binary only through
-# TENSORQUILL_SERVER_BIN or server/target; this one also finds an installed one, so both stay.
-
 REPLICA_CASES = Path(__file__).parent / "fixtures" / "replica" / "incident_cases.json"
-
-
-@pytest.mark.parametrize("bad", ["invalid", []], ids=["text", "empty"])
-def test_an_unreadable_spread_entry_does_not_cover_drift_in_the_raw_run_report(bad: Any) -> None:
-    """Lane AJ-2's case (`test_unreadable_map_entries.py`): with each rank's gathered spread
-    saying nothing readable of `w`, the observations' drift on `w` is raised from `replica`."""
-    missing = _rust_missing()
-    if missing:
-        pytest.skip(missing)
-    from tensorquill.server_detect import server_run_report
-
-    document = json.loads(REPLICA_CASES.read_text())
-    records = copy.deepcopy(document["cases"]["explicit_spread_and_observations_on_one_step"]["records"])
-    for record in records:
-        record["replica_spread"]["w"] = bad
-    replica = server_run_report(records)["replica"]
-    assert replica["steps"][0]["gathered"] == ["b"]
-    assert replica["replica_drift"] == [{"step": 99, "parameters": ["w"], "source": "replica",
-                                         "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47", "group": [0, 1]}]
 
 
 # --- a number too large for a float in `extra_json` (the author, Nov 22, 2026) ----------------
@@ -305,8 +204,9 @@ def test_the_row_round_trip_keeps_the_exact_integer() -> None:
 
 
 # Lane AB2's live-server pattern: one file per rank through `send_file`, the run's `replica` read
-# from its `watchdog.json`. The records are `drift_between_two_ranks` of the replica fixtures; the
-# verdict is written out here, not read from the fixture.
+# from its `watchdog.json`, where the judge beside the server puts it. The records are
+# `drift_between_two_ranks` of the replica fixtures; the verdict is written out here, not read from the
+# fixture. `test_cross_rank_objects_in_python.py` holds the same verdict on the records alone.
 DRIFT_ON_B = {
     "steps": [{"launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47", "group": [0, 1], "step": 99, "coverage": "complete",
                "fingerprints": "drift", "drift_parameters": ["b"], "signatures": "differ",
@@ -329,21 +229,19 @@ def _two_ranks(oversized: bool) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("oversized", [True, False], ids=["beside_10_400", "control"])
 def test_a_live_server_judges_a_replica_observation_beside_an_oversized_integer(tmp_path: Path, oversized: bool) -> None:
-    missing = _rust_missing()
-    if missing:
-        pytest.skip(missing)
     pytest.importorskip("pyarrow.flight")
     import time
 
+    from _judge_harness import JudgedServer
     from tensorquill.flight import send_file
-    from test_flight_e2e import BINARY, Server, stored_records
+    from test_flight_e2e import BINARY, stored_records
 
     if BINARY is None:
         pytest.skip("tensorquill-server is not built")
     records = _two_ranks(oversized)
     run = records[0]["run_id"]
     store = tmp_path / "store"
-    server = Server(store, 0, *LIVE)
+    server = JudgedServer(store, 0, *LIVE)
     try:
         for rank in (0, 1):
             file = tmp_path / f"{run}.rank{rank}.jsonl"

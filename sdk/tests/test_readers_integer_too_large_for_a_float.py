@@ -1,37 +1,28 @@
-"""An integer too large for a float in a record, read by every reader: unreadable to the Python detectors
-as to the Rust ones, not finite to `first_divergence`, no value in a series or the export; nothing
-raises.
+"""An integer too large for a float in a record, read by every reader: unreadable to the detectors, not
+finite to `first_divergence`, no value in a series or the export; nothing raises.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import math
-import os
 from pathlib import Path
 
 import pytest
 
-from tensorquill import evidence, server_detect
+from tensorquill import evidence
 
 
 # --------------------------------------------------------------------------------------------------
 # Wave AO's seam (lane AO-S): what no lane of wave AO could test alone, on the joined tree.
 #
 # 2. The two overflow guards no lane made (lane AO-9's list): an integer too large for a float is
-#    unreadable to the Python detectors, as the Rust detectors read it (`detect/extra_json.rs`), and
-#    not finite to `first_divergence`; nothing raises.
+#    unreadable to the Python detectors, as the Rust detectors read it (`detect/extra_json.rs`) until
+#    they were retired, and not finite to `first_divergence`; nothing raises.
 #
-# Records are written here by hand, in the shapes `JsonlSink` writes. Tests that need pyarrow or a
-# `tensorquill-server` binary (`TENSORQUILL_SERVER_BIN`) skip one by one without them.
+# Records are written here by hand, in the shapes `JsonlSink` writes. Tests that need NumPy, a newer
+# PyTorch or a page this checkout lacks skip one by one without it.
 # --------------------------------------------------------------------------------------------------
-
-
-BINARY = server_detect.find_binary()
-needs_pyarrow = pytest.mark.skipif(importlib.util.find_spec("pyarrow") is None, reason="pyarrow is not installed")
-needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
-                                  reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)")
 
 
 # --- 2. An integer too large for a float ----------------------------------------------------------------
@@ -72,21 +63,10 @@ def test_the_python_detectors_read_an_integer_too_large_for_a_float_as_unreadabl
     holds is neither a measurement nor a NaN or an infinity, so no `non_finite` fires."""
     found = evidence.build_evidence(_plain_run(**{place: True}), detectors="python")
     assert _judged(found) == _judged(evidence.build_evidence(_plain_run(), detectors="python"))
+    assert "non_finite" not in _judged(found)[1]
     assert evidence._finite(BIG) is None and evidence._finite(-BIG) is None
     assert evidence._is_non_finite(BIG) is False and evidence._is_non_finite(-BIG) is False
     assert evidence._is_non_finite(math.inf) is True and evidence._finite(2**1023) == float(2**1023)
-
-
-@needs_pyarrow
-@needs_binary
-@pytest.mark.parametrize("place", PLACES)
-def test_both_engines_judge_a_record_holding_an_integer_too_large_for_a_float_alike(place):
-    """The Rust detectors read such a number as unreadable where a float is wanted
-    (`detect/extra_json.rs`, wave AJ); the Python detectors now read it so too."""
-    records = _plain_run(**{place: True})
-    python, rust = (evidence.build_evidence(records, detectors=engine) for engine in ("python", "rust"))
-    assert _judged(python) == _judged(rust)
-    assert "non_finite" not in _judged(rust)[1]
 
 
 def _loss_run(run_id: str, third) -> list[dict]:
@@ -156,16 +136,6 @@ def test_the_python_detectors_read_such_an_integer_in_lr_data_wait_step_time_and
     assert _judged(found) == _judged(evidence.build_evidence(_timed_run(place, 1.0), detectors="python"))
 
 
-@needs_pyarrow
-@needs_binary
-@pytest.mark.parametrize("sign", [1, -1])
-@pytest.mark.parametrize("place", TIMED_PLACES)
-def test_both_engines_judge_such_an_integer_in_lr_data_wait_step_time_and_grad_scale_alike(place, sign):
-    records = _timed_run(place, sign * BIG)
-    python, rust = (evidence.build_evidence(records, detectors=engine) for engine in ("python", "rust"))
-    assert _judged(python) == _judged(rust)
-
-
 @pytest.mark.parametrize("sign", [1, -1])
 def test_a_throttled_gpus_reading_too_large_for_a_float_is_no_value(sign):
     """`gpu_throttled` carries the NVML reading at its step: such an integer there is no value."""
@@ -212,16 +182,6 @@ def test_a_memory_count_rust_cannot_hold_is_read_as_no_count(place, value):
     assert _judged(found) == _judged(evidence.build_evidence(_memory_run(place, None), detectors="python"))
 
 
-@needs_pyarrow
-@needs_binary
-@pytest.mark.parametrize("value", [BIG, -BIG, 2**64], ids=["big", "minus_big", "past_int64"])
-@pytest.mark.parametrize("place", ["total", "reserved", "allocated"])
-def test_both_engines_judge_a_memory_count_rust_cannot_hold_alike(place, value):
-    records = _memory_run(place, value)
-    python, rust = (evidence.build_evidence(records, detectors=engine) for engine in ("python", "rust"))
-    assert _judged(python) == _judged(rust)
-
-
 def test_a_step_too_large_for_a_float_gives_no_trend_and_is_refused_by_name():
     """Past a float's range no trend can place a step (`robust_trend`), so there is none. Since wave AR
     (AQ5-D6, `WAVE_AF_CONTRACT.md` section 12) a step past Int64 is not valid: the readers refuse the
@@ -253,20 +213,6 @@ def test_a_replica_fingerprint_too_large_for_a_float_reads_as_one_not_finite(at,
     big[at], nan[at] = sign * BIG, "nan"
     assert evidence._fingerprint(sign * BIG) != evidence._fingerprint(sign * BIG)  # NaN
     assert evidence.compare_replicas(_replica_records(big)) == evidence.compare_replicas(_replica_records(nan))
-
-
-@needs_pyarrow
-@needs_binary
-@pytest.mark.parametrize("at", [0, 1, 2])
-def test_both_engines_compare_a_replica_fingerprint_too_large_for_a_float_alike(at):
-    from tensorquill.server_detect import server_run_report
-
-    fp = [3.6, -1.2, 0.7]
-    fp[at] = BIG
-    records = _replica_records(fp)
-    python, rust = evidence.compare_replicas(records), server_run_report(records, binary=BINARY)["replica"]
-    for key in ("steps", "replica_drift", "attribution"):
-        assert python.get(key) == rust.get(key), key
 
 
 @pytest.mark.parametrize("sign", [1, -1])

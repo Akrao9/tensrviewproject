@@ -1,19 +1,17 @@
 """Joined checks of wave AD's trial tree: what no lane could run in its own tree, and what the
 author asked the trial to show.
 
-1. Both engines, through `build_evidence`, on every rule case that gives records.
 2. RS10 joined: the real server delivers the refusal and the production `FlightSender` resumes at
    the right byte. The sender builds every batch from one schema, so the refused batch is made by
    giving it, for that one batch, a schema whose `step` column is text; everything else is the
    production path on both sides. Reconnecting to a running server passes. The same run across a
    restart of the server itself is here too, stopped and killed, as the regression for the
    follow-up: its safe half passed before it, and the half it fixed (wave AE) passes now.
-3. A Rust-backed `--watch` on a file gives, at every look, what a fresh judgment of the file gives,
-   through a step appended, a new attempt, late rows of an old attempt and an attempt that replaces
-   judged steps, and again under another threshold.
 4. A long-lived all-ranks watcher on a live server's store gives, after each change, what a watcher
-   that has seen nothing before gives.
+   that has seen nothing before gives. The ranks' reports are the judge's, written beside a server
+   started through `python -m tensorquill serve`.
 
+Parts 1 and 3 compared the Rust detectors with the Python ones and went with the Rust detectors.
 All need the built server.
 """
 
@@ -21,7 +19,6 @@ from __future__ import annotations
 
 import json
 import time
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -34,35 +31,10 @@ from tensorquill.flight import FlightSender, offset_path, read_binding, send_fil
 
 from test_flight import append, record as sender_record, wait_for  # noqa: E402
 from test_flight_e2e import BINARY, Server, stored_records  # noqa: E402
-from test_lane_ad11_costs import _append, _lines, _record, _Script  # noqa: E402
-from test_server_detectors import FAST, RUN, record, wobble  # noqa: E402
+from test_streamed_record_sets import FAST, RUN, record, wobble  # noqa: E402
 from test_watch_all_ranks import Run, look, steady  # noqa: E402
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
-CASES = json.loads((Path(__file__).parent / "fixtures" / "rules" / "cases.json").read_text())["cases"]
-WITH_RECORDS = sorted(name for name, body in CASES.items() if "records" in body)
-JUDGED = ("incidents", "not_checked", "kind_checks", "run_state", "moe_source", *ev.MEASUREMENT_BLOCKS)
-
-
-def _same(a: Any, b: Any) -> bool:
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
-    if isinstance(a, float) and isinstance(b, (int, float)) or isinstance(b, float) and isinstance(a, (int, float)):
-        return abs(a - b) <= 1e-12 * max(1.0, abs(a), abs(b))
-    return a == b
-
-
-# --- 1 ------------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("name", WITH_RECORDS)
-def test_both_engines_give_the_same_evidence_on_a_rule_case(name):
-    records = CASES[name]["records"]
-    python = ev.build_evidence(records, detectors="python")
-    rust = ev.build_evidence(records, detectors="rust")
-    for key in JUDGED:
-        assert _same(python.get(key), rust.get(key)), f"{key}: python {python.get(key)!r}\nrust {rust.get(key)!r}"[:1500]
 
 
 # --- 2 ------------------------------------------------------------------------------------------
@@ -250,24 +222,6 @@ def test_rs10_across_a_server_restart_the_sender_moves_across_the_refused_bytes(
     assert [r.get("start_byte_offset") for r in seen["named"]] == [seen["after_a"]]
     assert seen["counted_by_sender"] == 1 and seen["saved_after_b"] == seen["after_b"]
     assert seen["stored"] == [0, 1, 2, 5, 6, 7]
-
-
-# --- 3 ------------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("options", [{}, {"starve_window": 30}], ids=["default_thresholds", "another_threshold"])
-def test_a_rust_backed_watch_gives_a_fresh_judgment_at_every_look(tmp_path, options):
-    path, out = tmp_path / "run.jsonl", tmp_path / "out.json"
-    changes = [
-        lambda: path.write_text(_lines(_record(s) for s in range(140))),
-        lambda: _append(path, [_record(s) for s in range(140, 150)]),                    # steps appended
-        lambda: _append(path, [_record(s, 2) for s in range(150, 160)]),                 # a new attempt after the newest step
-        lambda: _append(path, [_record(s, 1) for s in range(150, 155)]),                 # late rows of the old attempt
-        lambda: _append(path, [_record(s, 3) for s in range(145, 150)]),                 # an attempt replacing judged steps
-        lambda: _append(path, [_record(s, 3) for s in range(150, 171)] + [_record(160, 2)]),
-    ]
-    script = _Script(path, out, changes, detectors="rust", **options)   # each look is held to build_evidence(path, detectors="rust")
-    ev.watch(path, out, interval=0.0, polls=len(changes), trigger=script, detectors="rust", **options)
-    assert script.checked == len(changes), "a look wrote nothing"
 
 
 # --- 4 ------------------------------------------------------------------------------------------

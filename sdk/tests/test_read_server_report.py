@@ -2,8 +2,10 @@
 thresholds the detectors refuse, and evidence built from a server's report carries the report's
 `head_trends`.
 
-The Rust halves need `pyarrow` and the server binary (`TENSORQUILL_SERVER_BIN`, or one built
-in `server/target`); they are skipped without them.
+The reports of the last two tests are the judge's: records streamed to a server started through
+`python -m tensorquill serve`, whose judge writes each rank's `incidents.json`. Those two need
+`pyarrow` and the server binary (`TENSORQUILL_SERVER_BIN`, or one built in `server/target`) and are
+skipped without them.
 """
 
 from __future__ import annotations
@@ -23,14 +25,7 @@ try:
 except ImportError:  # pragma: no cover - the `flight` extra is not installed
     BINARY = None
 
-needs_rust = pytest.mark.skipif(BINARY is None, reason="pyarrow or tensorquill-server is not here")
-
-
-@pytest.fixture
-def rust(monkeypatch):
-    from tensorquill.server_detect import BINARY_ENV
-
-    monkeypatch.setenv(BINARY_ENV, str(BINARY))
+needs_server = pytest.mark.skipif(BINARY is None, reason="pyarrow or tensorquill-server is not here")
 
 
 # --- L15: a server report's thresholds and head trends ---------------------------------------
@@ -90,9 +85,9 @@ def _probed_run(run: str) -> list[dict]:
     return first + second
 
 
-@needs_rust
-def test_l15_evidence_from_a_servers_report_carries_head_trends(tmp_path, rust):
-    from test_server_detectors import FAST, Stream
+@needs_server
+def test_l15_evidence_from_a_servers_report_carries_head_trends(tmp_path):
+    from test_streamed_record_sets import FAST, Stream
 
     run = "y2-heads"
     records = _probed_run(run)
@@ -116,9 +111,9 @@ def test_l15_evidence_from_a_servers_report_carries_head_trends(tmp_path, rust):
     assert tensorquill.build_evidence(folder)["head_trends"] == python
 
 
-@needs_rust
-def test_l15_a_report_with_no_probe_head_gives_no_head_trends(tmp_path, rust):
-    from test_server_detectors import FAST, Stream
+@needs_server
+def test_l15_a_report_with_no_probe_head_gives_no_head_trends(tmp_path):
+    from test_streamed_record_sets import FAST, Stream
 
     run = "y2-no-heads"
     records = [{"schema_version": 1, "run_id": run, "rank": 0, "attempt": 1, "step": s, "ts": float(s),

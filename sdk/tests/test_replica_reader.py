@@ -1,24 +1,23 @@
 """Lane Z2 of the SDK-22 wave: the Python reader of replica observations (`evidence.py`).
 
 `REPLICA_OBSERVATION_CONTRACT.md` says what each rank records under `replica` and how a reader
-compares the ranks' records; `fixtures/replica/` holds its 39 cases, each with the object both
-engines must give. `evidence.compare_replicas` is the Python engine. It is written from the
-contract and does not use the reference reading in `test_replica_contract.py`, which this file
-does not import: three readings (the reference, this one, the server's) that agree on every case.
+compares the ranks' records; `fixtures/replica/` holds its 39 cases, each with the object a reader
+must give. `evidence.compare_replicas` is the reader. It is written from the contract and does not
+use the reference reading in `test_replica_contract.py`, which this file does not import: two
+readings (the reference and this one) that agree on every case.
 
 Fail before: this file run on an export of `633c9da` (the branch's base) gives 140 failed, 3
 errors, 4 passed, 1 skipped. The case tests fail on `compare_replicas`, which did not exist; the
 notes on the wiring tests say what each read there where that is not the point. The four that
 pass are controls: `test_there_are_39_cases`, `test_old_records_keep_todays_verdict_in_the_evidence`,
 `test_records_without_observations_leave_the_evidence_as_it_was` and
-`test_l21_a_file_of_one_rank_and_a_store_get_no_new_key`. The skip is the Rust-path test of L23,
-which needs a server binary.
+`test_l21_a_file_of_one_rank_and_a_store_get_no_new_key`. The skip was the Rust-path test of L23,
+which went with the Rust detectors.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import random
 import time
 from pathlib import Path
@@ -505,23 +504,6 @@ def test_l23_records_with_every_gradient_read_are_as_before():
     assert ev.grads_not_read_not_checked(_grads_records(None)) is None
 
 
-def test_l23_the_rust_path_says_the_same():
-    """The server reads no `grads_not_read` yet: `build_evidence` adds the entry to its report, so
-    both detectors give the same evidence. Needs the server binary."""
-    from tensorquill.server_detect import rust_ready
-
-    try:
-        rust_ready()
-    except RuntimeError as error:
-        pytest.skip(str(error))
-    records = _grads_records({"b.weight": "on meta"})
-    python, rust = ev.build_evidence(records), ev.build_evidence(records, detectors="rust")
-    assert [i for i in rust["not_checked"] if i["check"] == "gradients"] == \
-        [i for i in python["not_checked"] if i["check"] == "gradients"]
-    for kind in ev.GRADS_NOT_READ_KINDS:
-        assert rust["kind_checks"][kind] == python["kind_checks"][kind]
-
-
 # --- After review: an empty result, a one-rank job, a shared file, the server's tolerance -------
 
 
@@ -579,8 +561,7 @@ def test_a_servers_result_without_a_finite_tolerance_is_unreadable(tmp_path, not
 # records are written here, by hand, as `JsonlSink` writes them; none comes from a golden fixture.
 #
 # Needs nothing beyond the SDK and pytest, except where a test says so: the Rerun export tests
-# replace Rerun with a recorder and need NumPy, and the tests that compare the two engines need
-# pyarrow and a `tensorquill-server` binary (`TENSORQUILL_SERVER_BIN`); each skips on its own.
+# replace Rerun with a recorder and need NumPy, and skip on their own without it.
 # --------------------------------------------------------------------------------------------------
 
 
@@ -588,17 +569,16 @@ def test_a_servers_result_without_a_finite_tolerance_is_unreadable(tmp_path, not
 #
 # Python chose the run's gradient series by whether any record has the key `clip_grad_norm`, so
 # one explicit null switched `grad_spike`, `update_spike` and `gradient_trend` off `grad_norm` for
-# the whole run. Rust switches on a value its float64 column carries: a number, or the sink's
-# "nan", "inf" or "-inf". A null, or a value the column cannot carry (a bool, other text), is none.
+# the whole run. It now switches, as the Rust detectors did, on a value a float64 column carries: a
+# number, or the sink's "nan", "inf" or "-inf". A null, or a value the column cannot carry (a bool,
+# other text), is none.
 
-SERVER_BIN = os.environ.get("TENSORQUILL_SERVER_BIN")
 
-
-# ---- BUG-11: the replica comparison, read as replica.rs reads an observation -------------------
+# ---- BUG-11: the replica comparison, read as the Rust detectors read an observation -------------
 #
 # REPLICA_OBSERVATION_CONTRACT.md section 1: `v` is 1; `fp` is `[norm, sum]` or `[norm, sum,
-# projection]`; `sig` a decimal string. Rust reads a record of another `v` as naming no group, an
-# entry with fewer than two fingerprints (or none) as unread, and compares `sig` as JSON values.
+# projection]`; `sig` a decimal string. A record of another `v` names no group, an entry with fewer
+# than two fingerprints (or none) is unread, and `sig` is compared as JSON values.
 
 LAUNCH = "a" * 32
 
@@ -612,15 +592,6 @@ def _replica(rank: int, *, sig=None, fp=None, ranks=(0, 1), **replica) -> dict:
 
 def _steps(records: list[dict]) -> list[dict]:
     return evidence.compare_replicas(records)["steps"]
-
-
-def _rust_replica(records: list[dict]) -> dict:
-    pytest.importorskip("pyarrow")
-    if not SERVER_BIN or not Path(SERVER_BIN).exists():
-        pytest.skip("needs a tensorquill-server binary (TENSORQUILL_SERVER_BIN)")
-    from tensorquill.server_detect import server_run_report
-
-    return server_run_report(records, binary=SERVER_BIN)["replica"]
 
 
 @pytest.mark.parametrize("version", ["absent", 2, 1.0, True, "1"])
@@ -669,22 +640,14 @@ def test_bug11_pin_the_contracts_record_is_compared_as_before():
     assert found["steps"][0]["fingerprints"] == "drift" and len(found["replica_drift"]) == 1
 
 
-REPLICA_CASES = {
-    "no_v": [{**_replica(r, fp=[1.0 + 8 * r, 1.0]), "replica": {k: v for k, v in _replica(r, fp=[1.0 + 8 * r, 1.0])["replica"].items() if k != "v"}} for r in (0, 1)],
-    "short_fp": [_replica(r, sig="s", fp=[1.0 + 8 * r]) for r in (0, 1)],
-    "empty_fp": [_replica(r, sig="s", fp=[]) for r in (0, 1)],
-    "sig_int_text": [_replica(r, sig=123 if r == 0 else "123") for r in (0, 1)],
-    "sig_bool_int": [_replica(r, sig=True if r == 0 else 1) for r in (0, 1)],
-    "three_ranks_sig": [_replica(r, sig=123 if r == 0 else "123", ranks=(0, 1, 2)) for r in (0, 1, 2)],
-    "group_not_ints": [_replica(r, ranks=(0, "1")) for r in (0, 1)],
-    "launch_not_text": [_replica(r, launch=5) for r in (0, 1)],
-    "the_contracts": [_replica(r, sig="-4611686018427387904", fp=[1.25, -0.5, 0.125], projection="name-v1") for r in (0, 1)],
-}
-
-
-@pytest.mark.parametrize("name", sorted(REPLICA_CASES))
-def test_bug11_both_engines_give_the_same_replica_comparison(name):
-    records = REPLICA_CASES[name]
-    python, rust = evidence.compare_replicas(records), _rust_replica(records)
-    for key in ("steps", "replica_drift", "attribution"):
-        assert python.get(key) == rust.get(key), key
+# A group that is not a list of integers, and a launch that is not text, establish no coverage. What Python
+# gives today (Nov 30, 2026), which until the Rust detectors were retired was held only as their equal.
+@pytest.mark.parametrize("records,why", [
+    ([_replica(r, ranks=(0, "1")) for r in (0, 1)], "group"),
+    ([_replica(r, launch=5) for r in (0, 1)], "launch"),
+], ids=["group_not_ints", "launch_not_text"])
+def test_bug11_a_group_or_launch_the_comparison_cannot_read_establishes_no_coverage(records, why):
+    found = evidence.compare_replicas(records)
+    step = {"launch": None, "group": [0, 1]} if why == "launch" else {"launch": LAUNCH, "group": None}
+    assert found["steps"] == [{**step, "step": 49, "coverage": "not_established", "why": why}]
+    assert found["replica_drift"] == [] and found.get("attribution") is None

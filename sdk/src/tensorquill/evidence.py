@@ -1233,9 +1233,8 @@ def grads_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[str
     entry a kind would read "nothing found" for a parameter that was never looked at. The kinds
     the entry lists (`GRADS_NOT_READ_KINDS`) are `unavailable`; `stalled_weights` stays checked
     and names the parameters it did not judge (`name_gradients_not_judged`); a finding on what
-    was read always stands; and the run is `degraded`, as for any entry. This is the Python
-    detectors' rule; under the Rust ones the server's report gives the same entry, and
-    `build_evidence` takes it as the server wrote it (wave AF: no second pass adds this one).
+    was read always stands; and the run is `degraded`, as for any entry. A rank's report carries the
+    entry as the judge wrote it, and a reader takes it from there (wave AF: no second pass adds this one).
     """
     return grads_not_read_entry(_Said("grads_not_read").feed(records))
 
@@ -3514,8 +3513,8 @@ def check_one_run(records: Iterable[Mapping[str, Any]]) -> None:
 
 def run_of(record: Mapping[str, Any]) -> str:
     """A record's run ID, with "" for a record that names none (written before `run_id` existed,
-    or not a string): as the Rust detectors read it (`server_detect.records_stream`), so rows
-    with no run ID make one stream with each other and none with a named run."""
+    or not a string), so records with no run ID are of one run with each other and of none with a named
+    run (the sender sends such a record with "" in the run ID column too)."""
     run = record.get("run_id")
     return run if isinstance(run, str) else ""
 
@@ -4731,7 +4730,7 @@ def _newest_part(folder: Path) -> tuple[tuple[int, int] | None, Path | None, int
 
 
 def _top_k_option(top_k: int | Mapping[str, int] | None) -> int | dict[str, int] | None:
-    """`top_k` as it travels to the Rust detectors and comes back in a report's thresholds."""
+    """`top_k` as a report's thresholds list it."""
     if top_k is None or isinstance(top_k, int):
         return top_k
     return {str(name): int(k) for name, k in top_k.items()}
@@ -4747,8 +4746,8 @@ THRESHOLD_DEFAULTS: dict[str, Any] = {
 
 
 def _threshold_problem(name: str, value: Any) -> str | None:
-    """Why the Rust detectors would refuse `value` for the option `name`, or None. The contract
-    is `Thresholds::parse` in server/src/detect.rs, and so are the words: the three shares and
+    """Why the detectors refuse `value` for the option `name`, or None. The rule and its words
+    were the Rust detectors' (`Thresholds::parse`) until they were retired: the three shares and
     tolerances finite and at least 0 (a whole number is one), the two windows whole and at
     least 1, `top_k` None, a whole number of at least 1, or one per router name. A bool is
     none of these (JSON's `true` is not a number)."""
@@ -4770,8 +4769,8 @@ def _threshold_problem(name: str, value: Any) -> str | None:
 
 
 def check_thresholds(*, none_given: bool = False, **given: Any) -> None:
-    """Raise `ValueError` for a detector option the Rust detectors refuse (`_threshold_problem`),
-    so the Python detectors refuse the same ones (E6 / DET-15, Nov 19, 2026: they took a negative
+    """Raise `ValueError` for a detector option the detectors refuse (`_threshold_problem`)
+    (E6 / DET-15, Nov 19, 2026: the Python detectors took a negative
     tolerance, `top_k=0` or `starve_window=0` and judged with it). `given` is any of the six
     `THRESHOLD_NAMES`; one left out is not checked, nor one that is None (`top_k` aside), which
     `watch` and the command line read as "not given". `none_given=True` checks None too, for
@@ -4957,11 +4956,11 @@ def read_server_report(
     - `current`: the report covers every stored step, and no threshold given here differs
       from the one the server applied.
     - `nothing_stored`: no parts and no report yet.
-    - `missing`: parts, but no report (`--no-detect`, a server older than its detectors,
-      or the moment between the first part and its report).
+    - `missing`: parts, but no report (no judge runs beside the server, `python -m tensorquill
+      serve`, or the moment between the first part and its report).
     - `behind`: the report stops before the newest stored part. Normal for a moment after
-      each part; lasting, it means detection is off or failed, or the server died between
-      storing a part and reporting on it.
+      each part; lasting, it means no judge runs or its judging failed, or the judge stopped
+      between a part and its report.
     - `unreadable`: the file could not be read or parsed this time.
     - `unusable`: not a report for this rank, from a server with fewer kinds, ahead of the
       store, or beside parts whose names say nothing about their steps.
@@ -4987,8 +4986,8 @@ def read_server_report(
     except FileNotFoundError:
         if stored is None and not unknown:
             return result("nothing_stored", "nothing is stored for this rank yet")
-        return result("missing", "the server wrote no incidents.json for this rank (it ran with --no-detect, or is"
-                      " older than its detectors)")
+        return result("missing", "the server holds no incidents.json for this rank: no judge has reported on it"
+                      " (python -m tensorquill serve runs the judge beside the server)")
     except OSError as error:
         return result("unreadable", f"incidents.json cannot be read ({error})")
     except UnicodeDecodeError:
@@ -5615,20 +5614,22 @@ def _grace_alert_key(status: Mapping[str, Any] | None, status_age: float | None,
     )
 
 
-def _detectors_option(detectors: Any, server_binary: Any = None, *, stacklevel: int = 3) -> str:
-    """`detectors` as "python" or "rust". "auto" is decided here, once: Rust when the server
-    binary and `pyarrow` are there, and otherwise Python with one `RuntimeWarning` that says
-    what is missing and what installs it (`server_detect.resolve_detectors`)."""
-    if detectors not in ("auto", "python", "rust"):
-        raise ValueError(f"detectors must be 'auto', 'python' or 'rust', not {detectors!r}")
-    if detectors != "auto":
-        return str(detectors)
-    from .server_detect import resolve_detectors
+# The one value `detectors=` takes since the Rust detectors were retired (one-engine work, Nov 30, 2026). The
+# option stays so that a call or command line that names it keeps working, and one that asks for the Rust
+# detectors is told why it cannot have them.
+DETECTORS = ("python",)
+RUST_RETIRED = ("the Rust detectors were retired in this version: the Python detectors are the only ones, "
+                "detectors=\"python\" (--detectors python), the default")
 
-    chosen, why = resolve_detectors("auto", server_binary)
-    if why is not None:
-        warnings.warn(why, RuntimeWarning, stacklevel=stacklevel)  # at the caller of the public function
-    return chosen
+
+def _detectors_option(detectors: Any) -> str:
+    """`detectors` checked: "python", the default and only value. "rust" and "auto" (which chose between the two
+    engines) raise `ValueError` with `RUST_RETIRED`, anything else with the value allowed."""
+    if detectors == "python":
+        return "python"
+    if detectors in ("rust", "auto"):
+        raise ValueError(f"detectors={detectors!r}: {RUST_RETIRED}")
+    raise ValueError(f"detectors must be 'python', not {detectors!r}")
 
 
 def _stat_key(path: Path) -> tuple[int, int] | None:
@@ -5704,19 +5705,6 @@ def _report_freshness(look: Mapping[str, Any], judged: bool) -> dict[str, Any] |
 _INCREMENTAL_WATCH = True
 
 
-def _follow_for(build_options: Mapping[str, Any], old: Any = None) -> Any:
-    """A new `server_detect.FollowedDetect` for a watcher judging with the Rust detectors, `old`
-    closed first; None with the Python detectors, or when the watcher is told to judge every
-    record at every look (`_INCREMENTAL_WATCH` False, which the tests compare with)."""
-    if old is not None:
-        old.close()
-    if build_options.get("detectors") != "rust" or not _INCREMENTAL_WATCH:
-        return None
-    from .server_detect import FollowedDetect
-
-    return FollowedDetect(build_options.get("server_binary"))
-
-
 def watch(
     source: str | Path,
     output: str | Path | None = None,
@@ -5787,13 +5775,8 @@ def watch(
     and the detectors run here with it. `evidence["detection"]["thresholds"]` lists the five
     that were applied. For a `.jsonl` file one left out is `build_evidence`'s default.
 
-    `detectors="rust"` (with `server_binary`, as in `build_evidence`) judges through
-    `tensorquill-server detect` whenever the detectors run here: on every rebuild for a
-    `.jsonl` file, and for a server's store when its report cannot be used. Each rebuild sends
-    every record read so far. A missing binary or
-    `pyarrow` raises `RuntimeError` before the first look, not at the first rebuild.
-    `detectors="auto"` is decided once, before the first look, as `build_evidence` decides it.
-    The default here is "python"; the command line's `--watch` asks for "rust" (`main`).
+    `detectors` is "python", the default and only value; "rust" and "auto" raise `ValueError` before
+    the first look (`RUST_RETIRED`).
 
     `compact_window` writes the compact file instead of the full one (`compact.compact_evidence`,
     that many recorded steps each side of a MoE incident), as `<name>.compact.json` unless
@@ -5812,22 +5795,11 @@ def watch(
             trigger=trigger, **build_options,
         )
     source = Path(source)
-    # "auto" is decided once, here: every rebuild then uses the same detectors, and a fallback
-    # to Python is warned of once and not at every rebuild.
-    build_options["detectors"] = _detectors_option(
-        build_options.get("detectors", "python"), build_options.get("server_binary"))
-    if build_options["detectors"] == "rust":
-        # Said now, while someone is at the keyboard, not at the first rebuild hours into a run.
-        from .server_detect import rust_ready
-
-        rust_ready(build_options.get("server_binary"))
+    build_options["detectors"] = _detectors_option(build_options.get("detectors", "python"))
     picked_rank = rank
     tail = _Tail(source, picked_rank)
     # The costly detectors' states, kept between looks and fed only the new records (lane AD11).
     memo = _Incremental() if _INCREMENTAL_WATCH else None
-    # With the Rust detectors, the binary's detectors kept between looks (wave AF-W), as `memo` keeps
-    # the Python ones: one `detect --follow` child, judging only what was appended.
-    follow = _follow_for(build_options)
     written: Path | None = None
     done = 0
     status_file = build_options.pop("watchdog", None)
@@ -5878,7 +5850,6 @@ def watch(
                         emitted_grace = None
                         tail = _Tail(source, picked_rank)
                         memo = _Incremental() if _INCREMENTAL_WATCH else None
-                        follow = _follow_for(build_options, follow)
                     else:
                         tail.rank = picked_rank
                     dirs = None
@@ -5949,7 +5920,6 @@ def watch(
                         others_seen |= ranks_seen
                         tail = _Tail(source, picked_rank)
                         memo = _Incremental() if _INCREMENTAL_WATCH else None
-                        follow = _follow_for(build_options, follow)
                         grown = tail.poll()
                         folder = _rank_folder(source, picked_rank) if server_reports else None
                         emitted = None
@@ -5982,7 +5952,7 @@ def watch(
                     continue
                 here = {**adopted, **thresholds}
                 evidence = _build_evidence(
-                    tail.records, memo, follow=follow, identity_checked=True,  # the tail checked each as it read it
+                    tail.records, memo, identity_checked=True,  # the tail checked each as it read it
                     **{"run_manifest": source, "records_file": source, **build_options, **here,
                        **({"watchdog": status_file} if status_file else {})}
                 )
@@ -6004,9 +5974,8 @@ def watch(
             emitted = seen
             emitted_grace = grace_key
             samples_text = None
-            if report_look is None and compact_window is None:
-                samples_text = ((memo.samples_text(evidence) if memo is not None else None)
-                                or (follow.samples_text(evidence.get("samples")) if follow is not None else None))
+            if report_look is None and compact_window is None and memo is not None:
+                samples_text = memo.samples_text(evidence)
             written = _write_output(evidence, path, output is not None, compact_window, samples_text)
             if on_update is not None:
                 on_update(evidence, written)
@@ -6015,9 +5984,6 @@ def watch(
                 trigger.look(evidence, written, rank=own)
     except KeyboardInterrupt:
         pass
-    finally:
-        if follow is not None:
-            follow.close()  # on every way out: Ctrl-C, a record refused, an error, the last look
     return written
 
 
@@ -7336,8 +7302,7 @@ def all_ranks_evidence(
     report is taken with what its server applied, which the evidence lists under `thresholds`.
     A first look has no memory of earlier ones, so a rank whose report is behind its store is
     `behind` here where a running watcher would wait `report_grace` for it.
-    A threshold given here that no server can apply (`check_thresholds`: the Rust detectors'
-    contract, so not finite, negative, a window or `top_k` below 1, not a number, a bool) raises
+    A threshold given here that no server can apply (`check_thresholds`: not finite, negative, a window or `top_k` below 1, not a number, a bool) raises
     `ValueError` before anything is read; None is "not given".
     The evidence is `{"view": "all_ranks", ...}`: see `_all_ranks_evidence` and the README.
     """
@@ -7403,14 +7368,13 @@ def watch_all_ranks(
     `behind` on a first look, `stale`, `missing` or otherwise unjudged beside judged ranks gets no
     block: it is unknown by its state, so the block's absence does not mean every rank's judgment
     covers its store.
-    `detectors` ("auto", "python" or "rust") is accepted and changes nothing: every rank's incidents are
-    the Rust detectors' already, from its server's report, and no detector runs here, so the
-    server binary is not needed. Returns the evidence path, or None if nothing was written.
+    `detectors` is "python", the default and only value, and changes nothing here: every rank's incidents
+    come from its report, which the judge made (`python -m tensorquill serve`), and no detector runs here.
+    "rust" and "auto" raise `ValueError` (`RUST_RETIRED`). Returns the evidence path, or None if nothing
+    was written.
     """
     source = _all_ranks_source(source)
-    if build_options.pop("detectors", "python") not in ("auto", "python", "rust"):
-        raise ValueError("detectors must be 'auto', 'python' or 'rust'")
-    build_options.pop("server_binary", None)
+    _detectors_option(build_options.pop("detectors", "python"))
     if not server_reports:
         raise ValueError(
             "rank='all' cannot recompute: that would read the parts and run the detectors for every rank, one after"
@@ -8230,15 +8194,23 @@ def _replica_object(result: Mapping[str, Any], tolerance: float) -> dict[str, An
     return {"v": 1, "tolerance": tolerance, **result}
 
 
-def _status_says_no_detect(status: Mapping[str, Any]) -> bool:
-    """Whether the server's status says it runs with `--no-detect`. The status has no key for it;
-    its `run_state` says it in words, on the reason for the ranks without a current report
-    (`ranks_unknown`, `watchdog.rs`), which such a server gives for every rank it has heard of.
-    A server older than `run_state`, or one with no rank yet, does not say."""
+# What a server's `ranks_unknown` reason holds when its reports come from a judge, or would: "--no-detect" (a
+# server of protocol 5 or before, started without its own detectors), "the judge" (protocol 5 with the judge's
+# intake on: "its reports come from the judge, which has given none current for them") and "python -m tensorquill
+# serve" (protocol 6, whose reason names the command that runs the judge).
+_NO_JUDGE_WORDS = ("--no-detect", "the judge", "python -m tensorquill serve")
+
+
+def _status_says_no_judge(status: Mapping[str, Any]) -> bool:
+    """Whether the server's status says its ranks' reports and the ranks' comparison come from a judge (or would,
+    for a server with no detectors of its own). The status has no key for it; its `run_state` says it in words,
+    on the reason for the ranks without a current report (`ranks_unknown`, `watchdog.rs`; `_NO_JUDGE_WORDS`).
+    A server older than `run_state`, or one with no unjudged rank, does not say."""
     state = status.get("run_state")
     reasons = state.get("reasons") if isinstance(state, Mapping) else None
     return any(isinstance(reason, Mapping) and reason.get("code") == "ranks_unknown"
-               and "--no-detect" in str(reason.get("detail") or "") for reason in reasons or ())
+               and any(words in str(reason.get("detail") or "") for words in _NO_JUDGE_WORDS)
+               for reason in reasons or ())
 
 
 def _replica_from_status(status: Mapping[str, Any] | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -8246,17 +8218,19 @@ def _replica_from_status(status: Mapping[str, Any] | None) -> tuple[dict[str, An
     `watchdog.json`, contract 8), or why there is none: `(object, None)` or `(None, not_stated)`.
     `(None, None)` when there is no status, which the view already says.
 
-    A server with detection on writes `replica` in every status it writes, its last one when it
-    stops among them (an empty result for a run without observations). So a status without the
-    key is from a server started with `--no-detect` or from one older than the comparison
-    (contract 8: the first must not be called the second). The words say which when the status
-    says the server runs with `--no-detect` (`_status_says_no_detect`), and both otherwise."""
+    The object comes from the judge (`python -m tensorquill serve`), which hands it to the server after any
+    rank's rows change; the server writes it into every status. So a status without the key is from a server
+    no judge has given one, or from one older than the comparison (contract 8: the first must not be called the
+    second). The words say which when the status says its reports come from a judge (`_status_says_no_judge`),
+    and both otherwise."""
     if status is None:
         return None, None
     found = status.get("replica")
     if found is None:
-        why = ("the server runs with --no-detect, which writes none" if _status_says_no_detect(status)
-               else "a server started with --no-detect, or an older tensorquill-server")
+        why = ("no judge has given this server the ranks' comparison: python -m tensorquill serve runs the judge"
+               " beside the server" if _status_says_no_judge(status)
+               else "no judge has given this server the ranks' comparison, or the server is an older"
+                    " tensorquill-server")
         return None, {"code": "status_without_replica",
                       "detail": f"the server's status has no `replica` result ({why}): the ranks' replica observations"
                                 " are not compared here"}
@@ -8419,8 +8393,8 @@ def replica_line(evidence: Mapping[str, Any]) -> str | None:
     the steps that were not and the ranks missing from them, and the steps whose signatures
     differ (evidence, not an incident). None for evidence without a result. A status without one
     (`replica_not_stated`) gets no line: the view cannot tell whether any rank recorded an
-    observation, so the line would be on every run of an older server or one started with
-    `--no-detect`; the key says it."""
+    observation, so the line would be on every run of an older server or one no judge has given
+    the comparison; the key says it."""
     check = (evidence.get("kind_checks") or {}).get("replica_drift")
     if not isinstance(evidence.get("replica"), Mapping) or not isinstance(check, Mapping):
         return None
@@ -8554,7 +8528,6 @@ def _moe_samples(
 ) -> list[dict[str, Any]]:
     """The per-step MoE samples as the Python rules judge them: one for every record and
     router, with the experts found overloaded or dead there. `_mark_starved` adds the starved
-    ones. The Rust detectors make the same list (`tensorquill-server detect --samples`).
     `router_top_k` is each router's experts per token until a record gives one (`_MoeSamples`)."""
     return _MoeSamples(router_sizes, router_top_k, overload_threshold, fixed_top_k).feed(records)
 
@@ -9504,7 +9477,6 @@ class RankJudge:
         rank_checks = kind_checks(self.inputs.result(), not_checked, starve_window=options["starve_window"],
                                   update_window=options["update_window"])
         _name_starting_state(rank_checks, self.starts.starting())
-        # The Python detectors' own: under the Rust ones the server's report names them.
         name_gradients_not_judged(rank_checks, not_checked)
         name_modules_not_judged(rank_checks, not_checked)
         return {
@@ -9514,8 +9486,8 @@ class RankJudge:
         }
 
     def _parts(self) -> dict[str, Any]:
-        """The rest of the evidence that is read from the records, as `_record_parts` reads it from
-        records in hand."""
+        """The rest of the evidence that is read from the records besides the rules' incidents: the last step,
+        the replica observations, the scalar context, the trends, memory, the measurements and the like."""
         return {
             "last_step": self.max_step,
             "newest_ts": lambda: self.newest_ts,
@@ -9537,34 +9509,6 @@ class RankJudge:
         }
 
 
-def _record_parts(records: list[dict[str, Any]], every_attempt: list[dict[str, Any]],
-                  drift_tolerance: float) -> dict[str, Any]:
-    """What `_build_evidence` reads from the records besides the rules' incidents, under either
-    detectors: `records` the records that count in step order, `every_attempt` every record as
-    written. `newest_ts` and `context` are functions, called only where needed."""
-    observed = any(_observation(r) is not None for r in every_attempt)
-    return {
-        "last_step": max((int(r["step"]) for r in records), default=0),
-        "newest_ts": lambda: _newest_stamp(records),
-        "drift_hit": _replica_drift(records, drift_tolerance),
-        "replica": _replica_judged(every_attempt, drift_tolerance, None) if observed else None,
-        "replica_records": (sum(_observation(r) is not None or _held_spread_table(r) is not None for r in records)
-                            if observed else 0),
-        "has_scalars": any(record.get("scalars") for record in records),
-        "context": lambda step: scalar_context(records, step),
-        "run_id": records[0].get("run_id") if records else None,
-        "trends": weight_norm_trends(records),
-        "head_trends": head_logit_trends(records),
-        "memory": latest_memory(records),
-        "moe_source": moe_source(records),
-        "skipped_updates": skipped_updates(records),
-        "superseded": superseded_rows(every_attempt),
-        "measurements": measurement_blocks(records),
-        "steps_judged": bool(records),
-        "attempt": newest_attempt(records),
-    }
-
-
 def build_evidence(
     source: str | Path | Iterable[Mapping[str, Any]],
     *,
@@ -9579,7 +9523,6 @@ def build_evidence(
     flight_recorder_prefix: str | None = None,
     traincheck: str | Path | None = None,
     detectors: str = "python",
-    server_binary: str | os.PathLike[str] | None = None,
     run_manifest: str | Path | Mapping[str, Any] | None = None,
     update_window: int = UPDATE_WINDOW,
     records_file: str | Path | None = None,
@@ -9589,8 +9532,7 @@ def build_evidence(
 
     `attempt_order` gives each rank's attempts oldest first by `(run_id, rank)` where the
     records' own order cannot, as for a rank's several local files (`attempt_order_across`,
-    contract 1). The records are put in that order first (`in_attempt_order`), so the Python
-    detectors and the stream sent to the Rust ones judge the same order.
+    contract 1). The records are put in that order first (`in_attempt_order`).
 
     `run_end` says whether the session that wrote a local `.jsonl` file closed it
     (`sink.read_end_marker`): read from `source` when that is the file, or from `records_file`
@@ -9633,21 +9575,12 @@ def build_evidence(
     baseline of `update_spike` (`detect_update_spikes`), where the rule's paper averages once
     over the run's learning-rate warm-up.
 
-    `detectors="rust"` takes the incidents of the server's kinds (`SERVER_KINDS`) from the
-    Rust detectors, run here on the same records through `tensorquill-server detect`
-    (`server_binary`, else where `server_detect.find_binary` looks; needs `pyarrow`).
-    The six options above go to it as one JSON object (`--thresholds`). A value the Rust
-    rules refuse (a negative or non-finite number, a window or `top_k` below 1 or not whole,
-    a bool) raises `ValueError` under either detectors, before anything is read
-    (`check_thresholds`): the Python ones judge by the same contract.
-    The per-step `samples` come from that run too (`detect --samples`), so no MoE rule runs
-    here. The weight trends, the router names and sizes and the kinds read from other files
-    are still made here. The evidence then carries `"detectors": "rust"`.
-    `detectors="auto"` is "rust" when that binary reports the protocol number this package was
-    built for and `pyarrow` is installed, and otherwise "python" with one `RuntimeWarning`
-    naming what is missing and what installs it. The default stays "python": a library call
-    starts no process and gives the same evidence on every machine unless it is asked to. The
-    command line's default for one read is "auto" (`main`).
+    A value of the six options the detectors refuse (a negative or non-finite number, a window or
+    `top_k` below 1 or not whole, a bool) raises `ValueError` before anything is read
+    (`check_thresholds`).
+    `detectors` is "python", the default and only value: the detectors run in Python, here, and a
+    library call starts no process. "rust" and "auto" raise `ValueError` (`RUST_RETIRED`): the Rust
+    detectors were retired in this version.
 
     When one of the six options is not the default, the evidence lists all six as `thresholds`
     (the name a server's report gives them), and `thresholds_line` names those that differ. At
@@ -9657,7 +9590,7 @@ def build_evidence(
         source, None, rank=rank, overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
         starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k, watchdog=watchdog,
         flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix, traincheck=traincheck,
-        detectors=detectors, server_binary=server_binary, run_manifest=run_manifest, update_window=update_window,
+        detectors=detectors, run_manifest=run_manifest, update_window=update_window,
         records_file=records_file, attempt_order=attempt_order,
     )
 
@@ -9677,26 +9610,20 @@ def _build_evidence(
     flight_recorder_prefix: str | None = None,
     traincheck: str | Path | None = None,
     detectors: str = "python",
-    server_binary: str | os.PathLike[str] | None = None,
     run_manifest: str | Path | Mapping[str, Any] | None = None,
     update_window: int = UPDATE_WINDOW,
     records_file: str | Path | None = None,
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
-    follow: Any = None,
     identity_checked: bool = False,
     judge: "RankJudge | None" = None,
 ) -> dict[str, Any]:
     """`build_evidence`, with the states of the detectors that read every record kept in `memo` when
-    one is given (`watch`), and else in a state made for this read (lane AD11). With the Rust
-    detectors, `follow` (a `server_detect.FollowedDetect`, `watch`) keeps the binary's detectors
-    between looks and judges only what was appended; without it, `server_report` judges every record.
+    one is given (`watch`), and else in a state made for this read (lane AD11).
     `identity_checked` says the records handed in were checked already (`watch`: its `_Tail` checks
     each as it reads it), so they are copied and not checked again. `judge` is a `RankJudge` whose
     records are the source (`RankJudge.evidence`): nothing is read, and its rules' states are used."""
-    # "auto" becomes one of the two here. One frame deeper than before lane AD11 put `build_evidence`
-    # in front of this function, so the warning still names the caller's file (wave AD's seam).
-    detectors = _detectors_option(detectors, server_binary, stacklevel=4)
-    # Both detectors judge by one contract, the Rust one's: refused here before anything is read.
+    _detectors_option(detectors)
+    # Refused here before anything is read.
     check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                      starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
                      update_window=update_window, none_given=True)
@@ -9736,99 +9663,24 @@ def _build_evidence(
     incidents: list[dict[str, Any]]
     not_checked: list[dict[str, Any]]
     rank_checks: dict[str, dict[str, Any]]
-    from_rust: list[dict[str, Any]] | None = None
-    tensor_entries: list[dict[str, Any]] = []  # each judged resume's `tensors` (`checkpoint_tensors`)
-    report: Mapping[str, Any] = {}
-    if detectors == "rust" and every_attempt:
-        from .server_detect import server_report
-
-        # Lane W3's step-order rule: the effective run is judged in step order, rows of one step in
-        # the order they arrived (a stable sort). Arrival order stays in `every_attempt`, for the
-        # analyses that are about arrival (which attempt came first, repeats, resumes).
-        records = sorted(resolve_attempts(every_attempt), key=lambda r: int(r["step"]))
-        router_sizes = _router_sizes(records)
-        routers = list(router_sizes)
-        expert_count = max(router_sizes.values(), default=0)
-        router_top_k = _router_top_k(records, routers, top_k)
-
-        asked = {
-            "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
-            "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": _top_k_option(top_k),
-            "update_window": update_window,
-        }
-        report = (follow.report(every_attempt, thresholds=asked) if follow is not None
-                  else server_report(every_attempt, thresholds=asked, binary=server_binary, samples=True))
-        absent = [kind for kind in SERVER_KINDS if kind not in (report.get("checked") or ())]
-        if absent:
-            raise RuntimeError(
-                f"this tensorquill-server does not check {', '.join(absent)} (an older one): build it from the same version"
-            )
-        applied = report.get("thresholds") or {}
-        expected = {**asked, "spike_sustain": SPIKE_SUSTAIN}
-        differing = [name for name, value in expected.items() if not _same_threshold(value, applied.get(name))]
-        if differing:
-            raise RuntimeError(
-                "this tensorquill-server applies other thresholds than were asked for ("
-                + ", ".join(f"{name} {applied.get(name)!r}, here {expected[name]!r}" for name in differing)
-                + "): build the server from the same version"
-            )
-        # The samples are judged there too, by the rules that made the incidents.
-        samples = report["samples"]
-        named = [(s.get("layer"), s.get("router")) for s in samples[:len(routers)]]
-        if len(samples) != len(records) * len(routers) or named != list(enumerate(routers, 1)):
-            raise RuntimeError(
-                f"this tensorquill-server gave {len(samples)} MoE samples, for the routers"
-                f" {[name for _, name in named]}, where these {len(records)} records have the routers {routers}:"
-                " build the server from the same version"
-            )
-        rank_checks = report.get("kind_checks")
-        if not isinstance(rank_checks, dict) or any(
-            not isinstance(rank_checks.get(kind), dict) or rank_checks[kind].get("value") not in KIND_CHECK_VALUES
-            for kind in SERVER_KINDS
-        ):
-            raise RuntimeError(
-                "this tensorquill-server does not say what was checked (`kind_checks`, an older one): build it"
-                " from the same version"
-            )
-        if any(not isinstance(rank_checks[kind].get("enough_history"), bool) for kind in SERVER_KINDS):
-            raise RuntimeError(
-                "this tensorquill-server does not say whether each kind had enough history (`enough_history` in"
-                " `kind_checks`, an older one): build it from the same version"
-            )
-        rank_checks = {kind: dict(rank_checks[kind]) for kind in SERVER_KINDS}
-        from_rust = [dict(incident) for incident in report["incidents"]]
-        incidents = [i for i in from_rust if i.get("kind") != "replica_drift"]
-        # The server lists these two as not checked in every report, since it never has their
-        # files. Here they are checked when asked for.
-        not_checked = [
-            dict(item) for item in report.get("not_checked") or ()
-            if isinstance(item, dict) and item.get("check") not in ("flight_recorder", "traincheck")
-        ]
-        # Unread gradients (`grads_not_read`, L23) are the server's to decide here: it writes the
-        # `gradients` entry, makes its kinds `unavailable` and names `parameters_not_judged`, as it
-        # names `modules_not_judged` and `starting_state`. Before wave AF a second pass here added
-        # Python's entry to a report that had none, for a server that did not read the key yet
-        # (WAVE_AF_CONTRACT.md, section 2, "the stale post-pass"): one rule, the server's.
-        parts = _record_parts(records, every_attempt, drift_tolerance)
-    else:
-        # The rules are judged by a `RankJudge`: `watch` keeps one between looks (`_Incremental`)
-        # and feeds it each look's new records; `RankJudge.evidence` hands its own; a single read
-        # feeds a new one every record (lane 1 of the one-engine work).
-        if judge is None:
-            options = {"overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
-                       "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
-                       "update_window": update_window}
-            if memo is not None:
-                judge = memo.judge(every_attempt, options)
-            else:
-                judge = RankJudge(**options)
-                judge._take(every_attempt)
-        ruled = judge._ruled()
-        samples, incidents, not_checked, rank_checks = (
-            ruled["samples"], ruled["incidents"], ruled["not_checked"], ruled["rank_checks"])
-        tensor_entries = ruled["tensors"]
-        routers, expert_count, router_top_k = ruled["routers"], ruled["expert_count"], ruled["router_top_k"]
-        parts = judge._parts()
+    # The rules are judged by a `RankJudge`: `watch` keeps one between looks (`_Incremental`)
+    # and feeds it each look's new records; `RankJudge.evidence` hands its own; a single read
+    # feeds a new one every record (lane 1 of the one-engine work).
+    if judge is None:
+        options = {"overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
+                   "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
+                   "update_window": update_window}
+        if memo is not None:
+            judge = memo.judge(every_attempt, options)
+        else:
+            judge = RankJudge(**options)
+            judge._take(every_attempt)
+    ruled = judge._ruled()
+    samples, incidents, not_checked, rank_checks = (
+        ruled["samples"], ruled["incidents"], ruled["not_checked"], ruled["rank_checks"])
+    tensor_entries = ruled["tensors"]
+    routers, expert_count, router_top_k = ruled["routers"], ruled["expert_count"], ruled["router_top_k"]
+    parts = judge._parts()
     status = read_watchdog(watchdog if watchdog is not None else _watchdog_beside(source))
     # A status is expected where a server stores the run (a directory of its parts, or one
     # part) or when one was named. A local file or a list of records has no server to miss.
@@ -9844,10 +9696,7 @@ def _build_evidence(
         incidents, stream_incidents, not_checked, last_step=last_step, newest_ts=newest_ts,
         traincheck=traincheck, flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix,
     )
-    if from_rust is not None:
-        drift_hit = next((i for i in from_rust if i.get("kind") == "replica_drift"), None)
-    else:
-        drift_hit = parts["drift_hit"]
+    drift_hit = parts["drift_hit"]
     if drift_hit is not None:
         incidents.append(drift_hit)
     # The ranks' replica observations (SDK-22). Every record as written, in attempt order: a rank's
@@ -9867,10 +9716,7 @@ def _build_evidence(
             held_ranks=held_ranks or ())
 
     if parts["has_scalars"]:
-        rust_made = {id(incident) for incident in from_rust or ()}  # these carry their scalars already
         for incident in incidents:
-            if id(incident) in rust_made:
-                continue
             context = parts["context"](incident["step"])
             if context:
                 incident["scalars"] = context
@@ -9909,28 +9755,22 @@ def _build_evidence(
         }) else {}),
         "incidents": incidents,
         "samples": samples,
-        **({"detectors": "rust"} if from_rust is not None else {}),
         # The ranks' replica observations compared (`compare_replicas`), only where a record holds one.
         **({"replica": replica} if replica is not None else {}),
         **({"run_end": read_end_marker(ended)} if (ended := _records_file(source, records_file)) else {}),
         # Another process's file of the same run ID and rank beside it (`sink.writers_block`): this
         # file holds one of the rank's writers, not the rank's whole.
         **({"not_checked": not_checked} if not_checked else {}),
-        # Skipped updates by who reported them: the server's, else counted here (contract, section 1).
-        **({"skipped_updates": skipped} if (skipped := (
-            dict(report["skipped_updates"]) if from_rust is not None and isinstance(report.get("skipped_updates"), Mapping)
-            else parts["skipped_updates"])) else {}),
+        # Skipped updates by who reported them (contract, section 1).
+        **({"skipped_updates": skipped} if (skipped := parts["skipped_updates"]) else {}),
         # What each judged resume's load said of the checkpoint's tensors (CHECKPOINT_TENSOR_CONTRACT.md,
-        # section 4): the server's block, else built here; only where a load recorded `tensors`.
-        **({"checkpoint_tensors": tensors_block} if (tensors_block := (
-            (dict(served) if isinstance(served := report.get("checkpoint_tensors"), Mapping) else None)
-            if from_rust is not None else checkpoint_tensors_block(tensor_entries))) else {}),
+        # section 4); only where a load recorded `tensors`.
+        **({"checkpoint_tensors": tensors_block} if (tensors_block := checkpoint_tensors_block(tensor_entries)) else {}),
         **({"lines_left_out": left_out} if left_out else {}),
         # Rows of an attempt after a later attempt's first row (contract 1): kept, not progress.
         **({"superseded_rows": late} if (late := parts["superseded"]) else {}),
         **({"weight_trends": trends} if trends else {}),
-        # The four measurements (rules contract, part 6), made here from the records under either
-        # detectors, as `weight_trends` is.
+        # The four measurements (rules contract, part 6), made here from the records, as `weight_trends` is.
         **parts["measurements"],
         **({"head_trends": head_trends} if head_trends else {}),
         **({"memory": memory} if memory else {}),
@@ -11487,7 +11327,7 @@ def _main_all_ranks(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             on_update=report, report_grace=args.report_grace, **args.thresholds,
             flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
             traincheck=args.traincheck, compact_window=args.compact_window, trigger=args.trigger,
-            detectors=args.detectors or "auto",  # nothing runs here, so no binary is asked for
+            detectors=args.detectors or "python",  # no detector runs here: every rank's report is read
         )
     except MalformedRecordError:
         raise  # said by `main`, never as a usage error (this view reads no step record today)
@@ -11634,19 +11474,12 @@ def _main() -> None:
     )
     parser.add_argument(
         "--detectors",
-        choices=("auto", "python", "rust"),
-        help="whose detectors run here. rust: the incidents of the server's kinds come from the Rust detectors, "
-        "run on this file through `tensorquill-server detect` (the binary named by TENSORQUILL_SERVER_BIN, else the "
-        "one `pip install tensorquill-server` put beside this Python, else the one on PATH; needs pyarrow, "
-        "`pip install 'tensorquill[flight]'`). python: the Python detectors, which need neither. auto, the default "
-        "for one read: rust when the binary and pyarrow are there, and otherwise python with one warning that says "
-        "what to install. --watch needs the Rust detectors and stops before its first look when they are missing; "
-        "only `--detectors python` makes it watch with the Python ones. With --watch and the Rust detectors, one "
-        "detector process is kept for the watcher and is sent only the records appended since its last look; it reads "
-        "everything again after rows that arrive late, a new attempt, a file that was cut short or replaced, or a "
-        "change of thresholds. With --watch and the Python detectors, every record read so far is judged again at "
-        "each rebuild. With --rank all the option changes nothing: that view "
-        "takes every rank's incidents from its server's report and runs no detector, so it needs no binary",
+        metavar="python",
+        help="python, the default and only value: the detectors run in Python, here. The Rust detectors were retired "
+        "in this version, and rust or auto is refused. With --watch the detectors keep their state between looks and "
+        "judge only the records that are new, and judge every record again after rows that arrive late for an "
+        "attempt a later one replaced, a file that was cut short or replaced, or a change of thresholds. With "
+        "--rank all no detector runs here: every rank's incidents come from its report",
     )
     from . import compact as _compact, trigger as _trigger
 
@@ -11656,8 +11489,14 @@ def _main() -> None:
     args.compact_window = _compact.window_from_args(args)  # None: the full file
     args.trigger = _trigger.from_args(args, parser)  # None without --on-incident or --webhook
     args.thresholds = _given_thresholds(vars(args))  # only the ones typed
+    if args.detectors is not None:
+        try:
+            _detectors_option(args.detectors)
+        except ValueError as error:  # one line, exit status 2 as for a usage error
+            print(f"tensorquill: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
     try:
-        check_thresholds(**args.thresholds)  # a usage error with either detectors, never a traceback
+        check_thresholds(**args.thresholds)  # a usage error, never a traceback
     except ValueError as error:
         parser.error(str(error))
 
@@ -11688,42 +11527,16 @@ def _main() -> None:
                     print(state)
             print(f"updated {path}", flush=True)
 
-        # A watcher judges with the Rust detectors unless it is told `--detectors python`: a missing
-        # binary or pyarrow stops it here, before the first look, with what to install.
-        detectors = "python" if args.detectors == "python" else "rust"
-        if detectors == "rust":
-            from .server_detect import rust_ready
-
-            try:
-                rust_ready()
-            except RuntimeError as error:
-                parser.error(f"--watch needs the Rust detectors: {error}. To watch with the Python detectors, "
-                             "add --detectors python")
         print(f"watching {args.input} every {args.interval:g} s; Ctrl-C to stop", flush=True)
-        try:
-            watch(
-                args.input, args.output, interval=args.interval, rank=rank,
-                default_rank=0 if rank is None else None, on_update=report,
-                server_reports=not args.recompute, report_grace=args.report_grace, **args.thresholds,
-                flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
-                traincheck=args.traincheck, compact_window=args.compact_window, trigger=args.trigger,
-                detectors=detectors,
-            )
-        except (RuntimeError, ValueError) as error:
-            # The Rust path's own refusals: a binary that fails, thresholds its rules refuse. A record
-            # that is not valid is said by `main`, as with the Python detectors.
-            if detectors != "rust" or isinstance(error, MalformedRecordError):
-                raise
-            parser.error(str(error))
+        watch(
+            args.input, args.output, interval=args.interval, rank=rank,
+            default_rank=0 if rank is None else None, on_update=report,
+            server_reports=not args.recompute, report_grace=args.report_grace, **args.thresholds,
+            flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
+            traincheck=args.traincheck, compact_window=args.compact_window, trigger=args.trigger,
+        )
         return
 
-    # One read: the Rust detectors when they are installed, and otherwise the Python ones, said once.
-    from .server_detect import resolve_detectors
-
-    detectors, fallback = resolve_detectors(args.detectors or "auto")
-    if fallback is not None:
-        print(f"tensorquill: warning: {fallback}. `--detectors python` asks for the Python detectors without this "
-              "warning", file=sys.stderr)
     # A file is read whole and its rank picked by `build_evidence`, which then says which ranks the
     # file held (L21); a directory is read a rank at a time, as before.
     whole_file = not args.input.is_dir()
@@ -11738,20 +11551,15 @@ def _main() -> None:
     judged = rank if rank is not None else held[0] if len(held) == 1 else None
     own = records if rank is None else [r for r in records if r.get("rank", 0) == rank]
     try:
-        # A usage error with either detectors, as the Rust path gives it.
+        # A usage error, never a traceback.
         check_one_run([*own, *(r for r in scalar_only if judged is None or r.get("rank", 0) == judged)])
     except ValueError as error:
         parser.error(str(error))
-    try:
-        evidence = build_evidence(
-            records, rank=rank, **args.thresholds, watchdog=_watchdog_beside(args.input),
-            flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
-            traincheck=args.traincheck, detectors=detectors, run_manifest=args.input, records_file=args.input,
-        )
-    except (RuntimeError, ValueError) as error:
-        if detectors != "rust" or isinstance(error, MalformedRecordError):
-            raise
-        parser.error(str(error))
+    evidence = build_evidence(
+        records, rank=rank, **args.thresholds, watchdog=_watchdog_beside(args.input),
+        flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
+        traincheck=args.traincheck, run_manifest=args.input, records_file=args.input,
+    )
     if left_out:
         evidence["lines_left_out"] = left_out
     out_json = _write_output(

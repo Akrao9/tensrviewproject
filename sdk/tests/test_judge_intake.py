@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from tensorquill.server_detect import find_binary
+from tensorquill.judge import find_binary
 
 CASES_FILE = Path(__file__).parent / "fixtures" / "one_engine" / "cases.json"
 DOCUMENT = json.loads(CASES_FILE.read_text(encoding="utf-8"))

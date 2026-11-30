@@ -8,8 +8,9 @@ generated runs, `test_generated_engines.py`).
 - AQ5-D6. `identity.check` is bounded at int64 (`step`, `attempt`) and int32 (`rank`), the columns'
   types, and never raises into training.
 
-Each comparison with Rust needs `pyarrow` and the server binary (`TENSORQUILL_SERVER_BIN`), and is
-skipped without them, one by one.
+Until the Rust detectors were retired each rule here was also held equal between the two engines; the
+Python values asserted are unchanged. The sender tests need `pyarrow` and the server binary, and are
+skipped without them, one by one; nothing else needs either.
 """
 
 from __future__ import annotations
@@ -22,21 +23,6 @@ import pytest
 
 import tensorquill
 from tensorquill import evidence
-from tensorquill.server_detect import find_binary
-
-try:  # each test is collected and skipped without pyarrow
-    import pyarrow  # noqa: F401
-except ImportError:
-    pyarrow = None
-
-BINARY = find_binary()
-
-
-def needs_rust() -> None:
-    if pyarrow is None:
-        pytest.skip("pyarrow is not installed")
-    if BINARY is None:
-        pytest.skip("tensorquill-server is not built")
 
 
 def _record(step: int, **fields: Any) -> dict[str, Any]:
@@ -49,10 +35,8 @@ def _write(folder: Path, records: list[dict[str, Any]]) -> Path:
     return path
 
 
-def _both(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    needs_rust()
-    return (tensorquill.build_evidence(path),
-            tensorquill.build_evidence(path, detectors="rust", server_binary=BINARY))
+def _judged(path: Path) -> dict[str, Any]:
+    return tensorquill.build_evidence(path)
 
 
 def _check(found: dict[str, Any], kind: str) -> tuple[Any, Any]:
@@ -63,7 +47,7 @@ def _check(found: dict[str, Any], kind: str) -> tuple[Any, Any]:
 # --- AQ5-D1: a refused update_rms map is an absent key ------------------------------------------
 
 # Each `update_rms` value, and whether its column holds the map (an entry it carries: a number, the
-# sink's "nan", or a null, which Rust's map column keeps as an entry).
+# sink's "nan", or a null, which a map column keeps as an entry).
 UPDATE_MAPS = {
     "a text that is not the sink's spelling": ({"p0.weight": "nan "}, False),
     "the text NaN": ({"p0.weight": "NaN"}, False),
@@ -89,23 +73,21 @@ def test_d1_an_update_rms_map_counts_only_when_its_column_holds_an_entry(name):
 @pytest.mark.parametrize("name", sorted(UPDATE_MAPS))
 def test_d1_both_engines_count_update_spike_records_alike(name, tmp_path):
     sizes, held = UPDATE_MAPS[name]
-    python, rust = _both(_write(tmp_path, [_record(47, grad_norm=1.048992069, update_rms=sizes)]))
-    assert _check(python, "update_spike") == _check(rust, "update_spike")
+    python = _judged(_write(tmp_path, [_record(47, grad_norm=1.048992069, update_rms=sizes)]))
     assert _check(python, "update_spike") == (("checked", 1) if held else ("not_configured", 0))
 
 
 def test_d1_a_refused_map_is_absent_to_the_update_readers_too(tmp_path):
     """`update_spike` itself and `update_trends` already skip each refused entry (`_finite`), so a
-    record whose map is refused gives no update point in either engine; a run of them beside held ones
-    judges as the held ones alone."""
+    record whose map is refused gives no update point; a run of them beside held ones judges as the held
+    ones alone."""
     held = [_record(step, grad_norm=1.0 + 0.01 * step, update_rms={"w": 1e-3 * (1 + 0.01 * step)})
             for step in range(12)]
     refused = [_record(step, grad_norm=1.0, update_rms={"w": "nan "}) for step in range(12, 16)]
     path = _write(tmp_path, held + refused)
-    python, rust = _both(path)
-    assert python.get("update_trends") == rust.get("update_trends")
+    python = _judged(path)
     (tmp_path / "alone").mkdir()
-    alone, _ = _both(_write(tmp_path / "alone", held))
+    alone = _judged(_write(tmp_path / "alone", held))
     assert python.get("update_trends") == alone.get("update_trends")
     assert _check(python, "update_spike")[1] == _check(alone, "update_spike")[1] == 12
 
@@ -122,7 +104,7 @@ def _stall(grad_norm: Any) -> list[dict[str, Any]]:
             _record(37, grad_norms={"p0.weight": 0.51}, weights_unchanged=["p0.weight"])]
 
 
-# The middle record's `grad_norm`, and the incidents both engines report. A value the float64 column
+# The middle record's `grad_norm`, and the incidents reported. A value the float64 column
 # refuses is absent, as when the key is left out; a non-finite value the column carries (the sink's
 # "nan", "inf") is `non_finite`'s, and the stall's evidence is not taken from that step.
 STALL_GRAD_NORMS = {
@@ -150,8 +132,8 @@ def test_d3_a_refused_grad_norm_does_not_break_a_stall_in_python(name):
 @pytest.mark.parametrize("name", sorted(STALL_GRAD_NORMS))
 def test_d3_both_engines_report_the_stall_alike(name, tmp_path):
     grad_norm, kinds = STALL_GRAD_NORMS[name]
-    python, rust = _both(_write(tmp_path, _stall(grad_norm)))
-    assert sorted(i["kind"] for i in python["incidents"]) == sorted(i["kind"] for i in rust["incidents"]) == kinds
+    python = _judged(_write(tmp_path, _stall(grad_norm)))
+    assert sorted(i["kind"] for i in python["incidents"]) == kinds
 
 
 def _gradient_run(refused: Any) -> list[dict[str, Any]]:
@@ -172,16 +154,15 @@ def _gradient_run(refused: Any) -> list[dict[str, Any]]:
 @pytest.mark.parametrize("refused", ["NAN", True, [1.0], 10**400], ids=["text", "bool", "list", "big"])
 def test_d3_every_reader_of_grad_norm_reads_a_refused_value_as_absent(refused, tmp_path):
     """`grad_spike`, `update_spike`, `gradient_trend`, `non_finite` and the input counts read a refused
-    `grad_norm` as they read a left-out one, in both engines."""
+    `grad_norm` as they read a left-out one."""
     (tmp_path / "refused").mkdir()
     (tmp_path / "absent").mkdir()
-    python, rust = _both(_write(tmp_path / "refused", _gradient_run(refused)))
-    left_out, _ = _both(_write(tmp_path / "absent", _gradient_run(_ABSENT)))
-    for document in (python, rust):
-        assert ([(i["kind"], i.get("step")) for i in document["incidents"]]
-                == [(i["kind"], i.get("step")) for i in left_out["incidents"]])
-        assert document["kind_checks"] == left_out["kind_checks"]
-        assert document.get("gradient_trend") == left_out.get("gradient_trend")
+    python = _judged(_write(tmp_path / "refused", _gradient_run(refused)))
+    left_out = _judged(_write(tmp_path / "absent", _gradient_run(_ABSENT)))
+    assert ([(i["kind"], i.get("step")) for i in python["incidents"]]
+            == [(i["kind"], i.get("step")) for i in left_out["incidents"]])
+    assert python["kind_checks"] == left_out["kind_checks"]
+    assert python.get("gradient_trend") == left_out.get("gradient_trend")
 
 
 # --- AQ5-D6: identity.check bounded at the columns' types, never raising into training -----------
@@ -235,24 +216,18 @@ def test_d6_the_order_and_the_other_refusals_are_as_before():
 
 # The readers: each refuses the record as it refuses any malformed one.
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
 @pytest.mark.parametrize("field", FIELDS)
-def test_d6_build_evidence_refuses_the_file_with_either_engine(field, engine, tmp_path):
-    if engine == "rust":
-        needs_rust()
+def test_d6_build_evidence_refuses_the_file_with_either_engine(field, tmp_path):
     path = _one(tmp_path, field, PAST[field])
     with pytest.raises(MalformedRecordError) as raised:
-        tensorquill.build_evidence(path, detectors=engine, **({"server_binary": BINARY} if engine == "rust" else {}))
+        tensorquill.build_evidence(path)
     assert raised.value.field == field and raised.value.where == f"{path}, line 1"
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
 @pytest.mark.parametrize("field", FIELDS)
-def test_d6_both_engines_judge_the_largest_valid_value(field, engine, tmp_path):
-    if engine == "rust":
-        needs_rust()
+def test_d6_both_engines_judge_the_largest_valid_value(field, tmp_path):
     path = _one(tmp_path, field, EDGE[field])
-    found = tensorquill.build_evidence(path, detectors=engine, **({"server_binary": BINARY} if engine == "rust" else {}))
+    found = tensorquill.build_evidence(path)
     assert found["kind_checks"]["grad_spike"]["value"] == "checked"
 
 
@@ -260,18 +235,6 @@ def test_d6_both_engines_judge_the_largest_valid_value(field, engine, tmp_path):
 def test_d6_records_in_memory_are_refused_by_their_place(field):
     with pytest.raises(MalformedRecordError) as raised:
         tensorquill.load_records([_line(0), {**_line(1), field: PAST[field]}])
-    assert raised.value.field == field and raised.value.where == "record 1 of the records passed"
-
-
-@pytest.mark.parametrize("field", FIELDS)
-def test_d6_the_rust_route_refuses_before_arrow(field):
-    """`server_detect.records_stream` (and so `server_report` and `server_run_report`): a named
-    refusal, where a bare `OverflowError` or `ArrowInvalid` came from building the row."""
-    pytest.importorskip("pyarrow")
-    from tensorquill.server_detect import records_stream
-
-    with pytest.raises(MalformedRecordError) as raised:
-        records_stream([_line(0), {**_line(1), field: PAST[field]}])
     assert raised.value.field == field and raised.value.where == "record 1 of the records passed"
 
 
@@ -353,33 +316,6 @@ def test_d6_an_mcp_tool_answers_the_error_and_the_next_call(field, tmp_path):
     assert reply("list_incidents")["isError"] is False
 
 
-@pytest.mark.parametrize("field", FIELDS)
-def test_d6_offline_detect_cannot_be_given_such_a_value_and_refuses_its_wrapped_bits(field):
-    """`tensorquill-server detect` reads Arrow, whose Int64 and Int32 columns cannot hold the value: the
-    only route to it from a record is the SDK's, which refuses first (above). The same bits read as the
-    column's type are negative, which `detect` refuses with one line naming the field, so the two engines
-    refuse alike (a pin: Rust is unchanged)."""
-    needs_rust()
-    import io
-    import subprocess
-
-    import pyarrow as pa
-    from tensorquill import flight
-
-    row = flight.record_to_row(_line(0))
-    with pytest.raises((OverflowError, pa.ArrowInvalid)):
-        pa.RecordBatch.from_pylist([{**row, field: PAST[field]}], schema=flight.flight_schema())
-    wrapped = -PAST[field]  # 2**63 as Int64, 2**31 as Int32
-    batch = pa.RecordBatch.from_pylist([{**row, field: wrapped}], schema=flight.flight_schema())
-    out = io.BytesIO()
-    with pa.ipc.new_stream(out, batch.schema) as writer:
-        writer.write_batch(batch)
-    done = subprocess.run([BINARY, "detect"], input=out.getvalue(), capture_output=True, timeout=120)
-    lines = done.stderr.decode().strip().splitlines()
-    assert done.returncode == 1 and done.stdout == b"" and len(lines) == 1, lines
-    assert lines[0].startswith(f"tensorquill-server: row 1: {field} is {wrapped}"), lines
-
-
 # The sender and the training process: nothing raises, and the valid lines are sent.
 
 @pytest.mark.parametrize("field", FIELDS)
@@ -395,9 +331,11 @@ def test_d6_rows_to_send_leaves_the_line_out_and_names_it(field):
 
 
 def _server():
-    needs_rust()
-    from test_flight_e2e import Server
+    pytest.importorskip("pyarrow")
+    from test_flight_e2e import BINARY, Server
 
+    if BINARY is None:
+        pytest.skip("tensorquill-server is not built")
     return Server
 
 

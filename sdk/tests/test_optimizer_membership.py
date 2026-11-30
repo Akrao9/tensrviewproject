@@ -6,7 +6,6 @@ unfrozen after `init`, and parameters assigned after `init` or before `to_empty`
 from __future__ import annotations
 
 import json
-import os
 import threading
 import warnings
 from pathlib import Path
@@ -551,28 +550,6 @@ def test_c12_a_parameter_that_appears_mid_run_adds_no_incident_in_python(scale):
     assert FIRST <= set(records[120]["grad_norms"]) and not FIRST & set(records[119]["grad_norms"])
     now = tensorquill.build_evidence(records)
     before = tensorquill.build_evidence(_without(records, FIRST))
-    assert _kinds(now["incidents"]) == _kinds(before["incidents"])
-    assert not any(i["kind"] in {"grad_spike", "update_spike", "stalled_weights"} for i in now["incidents"])
-
-
-def _server_binary():
-    path = os.environ.get("TENSORQUILL_SERVER_BIN")
-    if path and Path(path).exists():
-        return path
-    built = Path(__file__).resolve().parents[2] / "server" / "target" / "debug" / "tensorquill-server"
-    return str(built) if built.exists() else None
-
-
-@pytest.mark.skipif(_server_binary() is None, reason="tensorquill-server is not built")
-@pytest.mark.parametrize("scale", [1.0, 30.0])
-def test_c12_a_parameter_that_appears_mid_run_adds_no_incident_in_rust(scale):
-    pytest.importorskip("pyarrow")
-    from tensorquill.server_detect import server_report
-
-    records = _unfreeze_run(scale)
-    assert FIRST <= set(records[120]["grad_norms"]) and not FIRST & set(records[119]["grad_norms"])
-    now = server_report(records, binary=_server_binary())
-    before = server_report(_without(records, FIRST), binary=_server_binary())
     assert _kinds(now["incidents"]) == _kinds(before["incidents"])
     assert not any(i["kind"] in {"grad_spike", "update_spike", "stalled_weights"} for i in now["incidents"])
 

@@ -2,7 +2,7 @@
 
 Lane 4H added this file on Nov 30, 2026, so that each rule below keeps a holder when the Rust detectors go.
 Until then these records were held only by comparing the engines (`test_engines_int64_router_and_probe.py`,
-lane AO-4; `test_lane_v7_server_detect.py`, lane V7; the "both engines" tests of
+lane AO-4; lane V7's engine tests; the "both engines" tests of
 `test_readers_integer_too_large_for_a_float.py`, wave AO). The values are what `build_evidence` gave on Nov
 30, 2026 at commit 9cf4507, where both engines agreed (the comparisons passed with the binary that day).
 

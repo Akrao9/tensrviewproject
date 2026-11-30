@@ -283,7 +283,7 @@ def describe_system(incident: Mapping[str, Any]) -> str | None:
     if kind == "memory_growth":
         rate, left = incident.get("bytes_per_step"), incident.get("steps_to_total")
         if not isinstance(rate, (int, float)) or isinstance(rate, bool):
-            # No rate: every reading at one repeated step (the Rust detectors write a null rate there).
+            # No rate: every reading at one repeated step (a report gives a null rate there).
             rate = left = None
         return (
             f"GPU memory kept growing up to step {step}: allocated rose at each of {incident['readings']} readings"

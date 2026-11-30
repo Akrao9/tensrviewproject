@@ -1,37 +1,18 @@
 """Lane Y2's tests (Nov 20, 2026), L13: `update_spike` compares only the parameters both of the
-records it compares name, in both engines (Python's `detect_update_spikes`, Rust's `Updates` in
-`server/src/detect.rs`), held to each other on the same records.
+records it compares name (Python's `detect_update_spikes`, through `build_evidence`).
 
-The Rust halves need `pyarrow` and the server binary (`TENSORQUILL_SERVER_BIN`, or one built
-in `server/target`); they are skipped without them.
+Until the Rust detectors were retired these were also run on them and held equal; the values asserted
+are unchanged. Nothing here needs the server binary or `pyarrow`.
 """
 
 from __future__ import annotations
 
-import json
 import math
 
 import pytest
 
 import tensorquill
 from tensorquill import evidence as ev
-
-try:
-    import pyarrow  # noqa: F401
-
-    from test_flight_e2e import BINARY
-except ImportError:  # pragma: no cover - the `flight` extra is not installed
-    BINARY = None
-
-needs_rust = pytest.mark.skipif(BINARY is None, reason="pyarrow or tensorquill-server is not here")
-
-
-@pytest.fixture
-def rust(monkeypatch):
-    from tensorquill.server_detect import BINARY_ENV
-
-    monkeypatch.setenv(BINARY_ENV, str(BINARY))
-
 
 # --- L13: update_spike over the parameters both records name ---------------------------------
 
@@ -49,11 +30,9 @@ def _spikes(evidence: dict) -> list[dict]:
     return [i for i in evidence["incidents"] if i["kind"] == "update_spike"]
 
 
-def _both_engines(records: list[dict], **options) -> list[tuple[str, list[dict]]]:
-    engines = [("python", tensorquill.build_evidence(records, **options))]
-    if BINARY is not None:
-        engines.append(("rust", tensorquill.build_evidence(records, detectors="rust", server_binary=BINARY, **options)))
-    return [(name, _spikes(found)) for name, found in engines]
+def _judged(records: list[dict], **options) -> list[tuple[str, list[dict]]]:
+    """The update spikes `build_evidence` gives, named by the engine that gave them: the Python detectors."""
+    return [("python", _spikes(tensorquill.build_evidence(records, **options)))]
 
 
 def _appears(window: int) -> list[dict]:
@@ -70,27 +49,20 @@ def test_l13_a_parameter_that_appears_raises_no_update_spike_in_python(window):
     assert _spikes(tensorquill.build_evidence(records, update_window=window)) == []
 
 
-@needs_rust
-@pytest.mark.parametrize("window", [4, 100])
-def test_l13_a_parameter_that_appears_raises_no_update_spike_in_rust(window, rust):
-    records = _appears(window)
-    assert _spikes(tensorquill.build_evidence(records, detectors="rust", update_window=window)) == []
-
-
 def test_l13_a_parameter_that_goes_away_raises_none_either():
     # The records before name a parameter with the largest update, moving 0.001 a step (so the
     # baseline is 0.001 over all of them); this one does not name it.
     records = [_row(at, {"big": 0.010 + 0.001 * (at % 2), "small": 0.002, "late": 0.300 + 0.001 * (at % 2)})
                for at in range(6)]
     records.append(_row(6, {"big": 0.010, "small": 0.002}, total=5.0))
-    for engine, found in _both_engines(records, update_window=4):
+    for engine, found in _judged(records, update_window=4):
         assert found == [], engine
 
 
 def test_l13_a_spike_on_a_parameter_both_records_name_still_fires():
     # The third parameter appears on the same step as a jump of `small`, which both records name.
     records = _quiet(6) + [_row(6, {"big": 0.010, "small": 0.300, "late": 0.900}, total=5.0)]
-    found = _both_engines(records, update_window=4)
+    found = _judged(records, update_window=4)
     for engine, spikes in found:
         assert len(spikes) == 1, (engine, spikes)
         hit = spikes[0]
@@ -99,8 +71,6 @@ def test_l13_a_spike_on_a_parameter_both_records_name_still_fires():
         assert (hit["update_rms"], hit["previous"]) == (0.3, 0.011), engine
         assert hit["change"] == pytest.approx(0.289) and hit["baseline"] == pytest.approx(0.001), engine
         assert [p["name"] for p in hit["parameters"]] == ["small", "big"], engine
-    if len(found) == 2:
-        assert json.dumps(found[0][1], sort_keys=True) == json.dumps(found[1][1], sort_keys=True)
 
 
 def test_l13_after_it_appears_the_new_parameter_is_compared_like_any_other():
@@ -109,7 +79,7 @@ def test_l13_after_it_appears_the_new_parameter_is_compared_like_any_other():
     records = _appears(4) + [_row(at, {"big": 0.010, "small": 0.002, "late": 0.300 + 0.001 * (at % 2)})
                              for at in range(7, 11)]
     records.append(_row(11, {"big": 0.010, "small": 0.002, "late": 0.900}, total=5.0))
-    for engine, spikes in _both_engines(records, update_window=4):
+    for engine, spikes in _judged(records, update_window=4):
         assert [(s["step"], s["update_rms"], s["previous"]) for s in spikes] == [(11, 0.9, 0.3)], engine
         assert spikes[0]["parameters"][0]["name"] == "late", engine
 
@@ -121,7 +91,7 @@ def test_l13_records_that_share_no_parameter_are_not_compared():
     records.append(_row(6, {"other": 5.0}, total=5.0))
     records.append(_row(7, {"other": 5.001}, total=1.0))  # a change of 0.001 joins the baseline
     records.append(_row(8, {"other": 5.3}, total=5.0))  # 0.299 past a baseline of 0.001: flagged
-    for engine, spikes in _both_engines(records, update_window=4):
+    for engine, spikes in _judged(records, update_window=4):
         assert [(s["step"], s["previous"]) for s in spikes] == [(8, 5.001)], engine
 
 
@@ -151,13 +121,13 @@ def test_l13_the_gradient_rise_is_taken_over_the_shared_parameters_too(clipped):
         grads = {name: v / whole for name, v in grads.items()}
     records.append(_grads_row(6, {"big": 0.010, "small": 0.002, "late": 0.010}, grads,
                               clip=10.0 * 500.001 if clipped else None))
-    for engine, spikes in _both_engines(records, update_window=4):
+    for engine, spikes in _judged(records, update_window=4):
         assert spikes == [], engine
     # The same jump in the whole total with the parameter set unchanged is still a rise.
     same = [quiet_row(at) for at in range(6)]
     same.append(_grads_row(6, {"big": 0.010, "small": 0.002}, {"big": 0.6, "small": 500.0},
                            clip=10.0 * 500.0 if clipped else None))
-    for engine, spikes in _both_engines(same, update_window=4):
+    for engine, spikes in _judged(same, update_window=4):
         assert [s["step"] for s in spikes] == [6], engine
 
 
@@ -167,26 +137,24 @@ def test_l13_a_spike_with_a_new_parameter_reports_the_shared_gradient_totals():
     # `small` jumps and its own gradient rises (0.8 -> 4.8): the shared total goes 1 -> sqrt(0.36 + 23.04).
     records.append(_grads_row(6, {"big": 0.010, "small": 0.300, "late": 0.010},
                               {"big": 0.6, "small": 4.8, "late": 100.0}))
-    found = _both_engines(records, update_window=4)
+    found = _judged(records, update_window=4)
     for engine, spikes in found:
         (hit,) = spikes
         assert hit["grad_norm"] == pytest.approx(math.sqrt(0.36 + 23.04), rel=1e-12), engine
         assert hit["grad_norm_before"] == pytest.approx(1.0, rel=1e-12), engine
         assert hit["grad_rise"] == pytest.approx(math.sqrt(0.36 + 23.04) - 1.0, rel=1e-12), engine
-    if len(found) == 2:
-        assert json.dumps(found[0][1], sort_keys=True) == json.dumps(found[1][1], sort_keys=True)
 
 
 def test_l13_without_per_parameter_gradients_the_whole_totals_are_compared():
     # A record with no `grad_norms` (or a norm that is not finite) cannot be split: the whole
     # totals are compared, as before the fix.
     records = _quiet(6) + [_row(6, {"big": 0.010, "small": 0.002, "late": 0.010}, total=500.0)]
-    for engine, spikes in _both_engines(records, update_window=4):
+    for engine, spikes in _judged(records, update_window=4):
         assert [s["step"] for s in spikes] == [6], engine
     with_nan = [_grads_row(at, {"big": 0.010 + 0.001 * (at % 2), "small": 0.002}, {"big": 0.6, "small": 0.8})
                 for at in range(6)]
     with_nan.append(_grads_row(6, {"big": 0.010, "small": 0.002, "late": 0.010},
                                {"big": 0.6, "small": 0.8, "late": 500.0}))
     with_nan[-1]["grad_norms"]["small"] = math.nan
-    for engine, spikes in _both_engines(with_nan, update_window=4):
+    for engine, spikes in _judged(with_nan, update_window=4):
         assert [s["step"] for s in spikes] == [6], engine

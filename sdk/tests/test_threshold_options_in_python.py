@@ -1,15 +1,15 @@
 """The six threshold options and `update_window` each change the Python detectors' verdict as documented, and the
-Python behaviours that `test_server_detect.py` pinned inside its engine comparisons.
+Python behaviours that the engine comparison tests (removed with the Rust detectors) pinned inside their comparisons.
 
 Lane 4H added this file on Nov 30, 2026, so that these keep a holder when the Rust detectors go.
-`test_server_detect.py` held every option (`OPTIONS`, `update_window`) only as "Rust gives Python's result",
+The engine comparisons held every option (`OPTIONS`, `update_window`) only as "Rust gives Python's result",
 with "some record set moves" as its one Python claim; the README says each value "changes at least one incident
 in Python". Here each value is held to what it changes, on a record set of its own: `everything`, `moe_edges` and
 `edges` (`_records.py`), or a top-1 router built below where those sets do not reach a value. The Gate 1
-fixtures, which `test_server_detect.py` also used, are left out (their module builds the held-out records). The
+fixtures, which those comparisons also used, are left out (their module builds the held-out records). The
 values are what `build_evidence` gave on Nov 30, 2026 at commit 9cf4507.
 
-Also held, from inside the comparison tests of `test_server_detect.py`: a step written twice in one attempt is
+Also held, from inside those comparison tests: a step written twice in one attempt is
 reported with its first writing's scalars; attempts are read in the order they first appear; two ranks without
 `rank=` are refused; the all-ranks view refuses a file. Needs neither pyarrow nor the server binary.
 """
@@ -165,7 +165,7 @@ def test_the_update_window_is_the_baseline_an_update_spike_needs(warmup):
     assert built["kind_checks"]["update_spike"]["records_needed"] == warmup + 2
 
 
-# --- Python behaviours that test_server_detect.py pinned inside its comparisons -------------------------------
+# --- Python behaviours the engine comparisons pinned inside their comparisons -----------------------------------
 
 
 def test_a_step_written_twice_in_one_attempt_is_reported_with_the_scalars_of_its_first_writing():

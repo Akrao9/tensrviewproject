@@ -6,7 +6,7 @@
    explicit step is not built.
 2. The joined paths no lane could test alone, with a real server of this tree: a real session that calls
    `session.log({...}, step=N)` between training steps, streamed; the store; `load_records`, `scalar_series`,
-   MCP `get_series` and `build_evidence` under both engines; a resend from byte 0.
+   MCP `get_series` and `build_evidence`; a resend from byte 0.
 
 Tests skip one by one without pyarrow, NumPy, Transformers or the server binary; none needs git history."""
 
@@ -128,7 +128,7 @@ def test_the_readers_section_names_what_the_readers_have():
                   "`load_records(..., scalars=True)` keeps the scalar-only records",
                   "`tensorquill.evidence.scalar_series(source)`", "the highest `seq`",
                   "a baseline logged with `step=0` and an evaluation after the first step",
-                  "The Rust detectors are never sent one", "MCP `get_series` (kind `scalar`)"):
+                  "`build_evidence` and the judge give exactly the evidence of the training records alone", "MCP `get_series` (kind `scalar`)"):
         assert words in readers, words
     assert inspect.signature(evidence.load_records).parameters["scalars"].default is False
     assert callable(evidence.scalar_series)
@@ -152,7 +152,7 @@ def test_the_malformed_layers_passage():
     text = flat(README)
     start = text.index("**Malformed `layers` and `moe_stats` (Nov 24, 2026).**")
     passage = text[start:start + 700]
-    for words in ("Neither engine raises on these", "are absent to every detector",
+    for words in ("The detectors do not raise on these", "are absent to every detector",
                   "a record whose only `layers` entries are not objects holds no layer",
                   "A protocol 4 row's `layers_json` is read entry by entry", "is taken from the expert counts"):
         assert words in passage, words
@@ -329,15 +329,13 @@ def _judged(document: dict) -> dict:
 
 
 @needs_server
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_build_evidence_on_the_store_gives_what_the_training_records_alone_give(streamed, engine):
+def test_build_evidence_on_the_store_gives_what_the_training_records_alone_give(streamed):
     path, run, _ = streamed
     mixed = evidence.load_records(run, scalars=True, all_attempts=True)
     training, scalar = evidence.set_apart_scalars(mixed)
     assert scalar
-    with_scalars = evidence.build_evidence(mixed, detectors=engine)
-    alone = evidence.build_evidence(training, detectors=engine)
-    assert with_scalars.get("detectors", engine) == engine
+    with_scalars = evidence.build_evidence(mixed)
+    alone = evidence.build_evidence(training)
     assert _judged(with_scalars) == _judged(alone)
     assert "repeated_steps" not in [i["kind"] for i in with_scalars["incidents"]]
 

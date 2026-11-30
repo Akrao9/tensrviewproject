@@ -82,7 +82,7 @@ jobs:
             /opt/python/cp312-cp312/bin/python -m venv /tmp/venv
             /tmp/venv/bin/pip install --no-index /dist/*.whl
             /tmp/venv/bin/tensorquill-server --help
-            /tmp/venv/bin/tensorquill-server detect --help
+            /tmp/venv/bin/tensorquill-server protocol
           '
       - uses: actions/upload-artifact@v7
         with:
@@ -174,7 +174,7 @@ jobs:
         if: matrix.platform != 'any'
         run: |
           "$bin/tensorquill-server" --help
-          "$bin/tensorquill-server" detect --help
+          "$bin/tensorquill-server" protocol
       - name: Alpine (musl) gets the fallback
         if: matrix.platform == 'manylinux_2_17_x86_64'
         run: |

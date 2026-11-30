@@ -1,18 +1,18 @@
 """The judge: the Python detectors over a server's store, and `python -m tensorquill serve`.
 
-From 0.1.0's one-engine work the detectors run in Python only. A server started with `--no-detect` and
-`TENSORQUILL_JUDGE_TOKEN` stores what it receives and judges nothing; the judge (`Judge`) reads the parts it
-stored, judges each rank with a `RankJudge`, and hands every rank's report and the run's cross-rank object
-back over the server's judge intake (`PUT /v1/judge/...`, server/README.md, "The judge's intake"). The
-server stays the store's one writer: the judge never writes into the store.
+From 0.1.0's one-engine work the detectors run in Python only. A server stores what it receives and judges
+nothing; with `TENSORQUILL_JUDGE_TOKEN` in its environment it takes reports over its judge intake. The judge
+(`Judge`) reads the parts it stored, judges each rank with a `RankJudge`, and hands every rank's report and
+the run's cross-rank object back over the server's judge intake (`PUT /v1/judge/...`, server/README.md, "The
+judge's intake"). The server stays the store's one writer: the judge never writes into the store.
 
 `python -m tensorquill serve <the server's own flags>` (`serve_main`) is the one command: it starts the
-server as a child with `--no-detect`, an HTTP listener and a fresh token in the child's environment only,
-passes the server's own lines through unchanged, and runs the judge beside it in this process.
+server as a child, once it reports protocol `PROTOCOL`, with an HTTP listener and a fresh token in the
+child's environment only, passes the server's own lines through unchanged, and runs the judge beside it in
+this process.
 
-What a report holds (`report_from_evidence`) is what the Rust detectors' report held (`fn report` in
-server/src/detect.rs), made from `RankJudge.evidence()`, with one key more, `"engine": "python"`. Read back
-through `read_server_report` and `_report_evidence` it gives the evidence `build_evidence` gives on the same
+What a report holds (`report_from_evidence`) is what the retired Rust detectors' report held, made from
+`RankJudge.evidence()`, with one key more, `"engine": "python"`. Read back through `read_server_report` and `_report_evidence` it gives the evidence `build_evidence` gives on the same
 records, but for the keys a report never carried (the per-step samples, the weight trends, the router names
 and sizes and `top_k`, `superseded_rows`, one rank's own `replica`, `memory` in one rank's view) and three
 values a report cannot carry as they are: a NaN or an infinity is `null` (as in the Rust report), a string
@@ -72,6 +72,107 @@ DEFAULT_INTERVAL = 2.0
 # contract: `--ui` turns on `--http-listen 127.0.0.1:50052`; this server has no `--ui` yet).
 DEFAULT_HTTP = "127.0.0.1:50052"
 FLIGHT_EXTRA = "pip install 'tensorquill[flight]'"
+
+# --- the server binary and its protocol ----------------------------------------------------------------
+
+BINARY_ENV = "TENSORQUILL_SERVER_BIN"
+BINARY_NAME = "tensorquill-server"
+INSTALL_HINT = "pip install tensorquill-server"
+# The number `tensorquill-server protocol` must print for `serve` to start the binary. It is `PROTOCOL` in
+# server/src/main.rs, and the two go up together whenever what one side reads, takes or prints changes in a way
+# the other would get wrong. Only the same number is taken: a larger one is a newer binary.
+# 3 (Nov 19, 2026): attempts ordered by first appearance, the capture-stopped state, lane W3's detector rules.
+# 4 (Nov 21, 2026): `detect --follow`, for `--watch` with the Rust detectors.
+# 5 (Nov 24, 2026): protocol 5's row layout (typed `layers` and `moe_stats` columns, the probe split in
+# three, row version 2), which `detect` read.
+# 6 (Nov 30, 2026, the one-engine work): the Rust detectors and `detect` are gone from the server; the
+# detectors run in Python only, and a server's reports come from the judge through its intake. Until then the
+# number lived in the SDK's server_detect.py, which went with the Rust detectors.
+PROTOCOL = 6
+_PROTOCOL_TIMEOUT = 10.0
+# What each binary answered, by path, modification time and size: one probe per binary and process.
+_protocols: dict[tuple[str, int, int], int | str] = {}
+
+
+def _beside_interpreter() -> str | None:
+    """The binary an installed `tensorquill-server` wheel put with this interpreter's scripts, whether or not
+    that folder is on `PATH` (a virtual environment that was never activated, `uvx`, `pip install --user`)."""
+    import sysconfig
+
+    name = BINARY_NAME + (".exe" if os.name == "nt" else "")
+    folders: list[str] = []
+    try:
+        folders.append(sysconfig.get_path("scripts"))
+    except (KeyError, OSError):  # an interpreter with no such scheme
+        pass
+    if sys.executable:
+        # Not resolved: a virtual environment's interpreter is a link to the one it was made from.
+        folders.append(os.path.dirname(os.path.abspath(sys.executable)))
+    try:
+        folders.append(sysconfig.get_path("scripts", sysconfig.get_preferred_scheme("user")))
+    except (KeyError, OSError, AttributeError, ValueError):
+        pass
+    for folder in folders:
+        if folder and os.path.isfile(os.path.join(folder, name)):
+            return os.path.join(folder, name)
+    return None
+
+
+def find_binary(binary: str | os.PathLike[str] | None = None) -> str | None:
+    """Where `tensorquill-server` is, or None: `binary`, else `TENSORQUILL_SERVER_BIN`, else the one beside
+    this interpreter (installed with `pip install tensorquill-server`), else the one on `PATH`. The first of
+    these that is named is the answer, whether or not a file is there: a wrong `TENSORQUILL_SERVER_BIN` is said,
+    not passed over."""
+    import shutil
+
+    chosen = binary or os.environ.get(BINARY_ENV) or _beside_interpreter() or shutil.which(BINARY_NAME)
+    return str(chosen) if chosen else None
+
+
+def binary_protocol(binary: str | os.PathLike[str]) -> int:
+    """The protocol number `binary` reports (`tensorquill-server protocol`), asked once per file (path,
+    modification time and size) and process. Raises `RuntimeError` when it reports none: a binary from before
+    the number, another program, or one that gives no answer within 10 s."""
+    path = str(binary)
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+    except OSError as error:
+        raise RuntimeError(f"{path} cannot be read: {error}") from error
+    if key not in _protocols:
+        try:
+            done = subprocess.run([path, "protocol"], stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=_PROTOCOL_TIMEOUT)
+            printed = done.stdout.decode("ascii", "replace").strip()
+            if done.returncode == 0 and printed.isdigit():
+                _protocols[key] = int(printed)
+            else:
+                _protocols[key] = f"exit status {done.returncode}" if done.returncode else f"it printed {printed[:40]!r}"
+        except subprocess.TimeoutExpired:
+            _protocols[key] = f"no answer in {_PROTOCOL_TIMEOUT:g} s"
+        except OSError as error:
+            _protocols[key] = f"it cannot be run: {error}"
+    answer = _protocols[key]
+    if isinstance(answer, str):
+        raise RuntimeError(
+            f"{path} does not report a protocol number (`tensorquill-server protocol`: {answer}), so it is older "
+            f"than this tensorquill, which needs protocol {PROTOCOL}: {INSTALL_HINT} --upgrade, or rebuild it"
+        )
+    return answer
+
+
+def protocol_problem(binary: str | os.PathLike[str]) -> str | None:
+    """Why `serve` will not start `binary`, or None: it reports no protocol number, or another one than
+    `PROTOCOL` (the line names both numbers)."""
+    try:
+        spoken = binary_protocol(binary)
+    except RuntimeError as error:
+        return str(error)
+    if spoken != PROTOCOL:
+        return (f"{binary} speaks protocol {spoken} and this tensorquill needs protocol {PROTOCOL}: install a "
+                "tensorquill and a tensorquill-server that match (pip install --upgrade tensorquill "
+                "tensorquill-server), or rebuild the binary from this source")
+    return None
 
 # Each part the judge reads, appended here when it is a list (tests read it), and one JSON line a part in
 # the file this variable names: how a test counts the reads of a `serve` command in another process.
@@ -1302,14 +1403,17 @@ def _quote(text: str) -> str:
 
 USAGE = """usage: python -m tensorquill serve [--judge-interval SECONDS] <tensorquill-server's own flags>
 
-Starts tensorquill-server as a child with --no-detect, an HTTP listener (--http-listen 127.0.0.1:50052
-unless you give --http-listen) and a fresh token for its judge intake, passes its lines through as
-they are, and judges the store it writes with the Python detectors in this process, handing every
-rank's report and each run's cross-rank object to it. The store must be on local disk. Stop it with
-Ctrl-C or SIGTERM: the server is stopped and its exit status is this command's. Needs pyarrow
-(""" + FLIGHT_EXTRA + """).
+Starts tensorquill-server as a child with an HTTP listener (--http-listen 127.0.0.1:50052 unless you
+give --http-listen) and a fresh token for its judge intake, passes its lines through as they are,
+and judges the store it writes with the Python detectors in this process, handing every rank's
+report and each run's cross-rank object to it. The store must be on local disk, and the binary must
+report protocol """ + str(PROTOCOL) + """ (tensorquill-server protocol). Stop it with Ctrl-C or SIGTERM: the
+server is stopped and its exit status is this command's. Needs pyarrow (""" + FLIGHT_EXTRA + """).
 
   --judge-interval SECONDS  how often the judge looks at the store (default 2)
+  --thresholds JSON         the detector thresholds the judge applies, one JSON object (keys
+                            overload_threshold, drift_tolerance, starve_window, starve_ratio,
+                            update_window, top_k); not passed to the server
 
 The server's own flags follow (tensorquill-server --help):
 """
@@ -1461,20 +1565,51 @@ def _exit_status(code: int | None) -> int:
     return 128 - code if code < 0 else code
 
 
+def _without_flag(args: list[str], name: str) -> list[str]:
+    """`args` without `name` and its value (`--name VALUE` or `--name=VALUE`)."""
+    out: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == name:
+            skip = True
+        elif not arg.startswith(name + "="):
+            out.append(arg)
+    return out
+
+
+def server_command(binary: str, args: list[str], parent: int) -> list[str]:
+    """The child's command line: `binary` with the server flags given, less `--thresholds`, which the judge
+    applies itself and the server no longer takes; `--exit-with-parent=<parent>` unless given; and an HTTP
+    listener on `DEFAULT_HTTP` unless `--http-listen` or `--ui` is given. `--no-detect` is not added (the server
+    has no detectors of its own since protocol 6) and one given is passed on: the server takes it and it changes
+    nothing there."""
+    command = [binary, *_without_flag(args, "--thresholds")]
+    if not any(arg == "--exit-with-parent" or arg.startswith("--exit-with-parent=") for arg in args):
+        # The server stops when this process ends, however it ends (a SIGKILL among them): never left running. With
+        # this process's pid, a server that starts after this process ended (a SIGKILL a moment after the start)
+        # sees it at once.
+        command.append(f"--exit-with-parent={parent}")
+    if not _flag_value(args, "--http-listen")[0] and "--ui" not in args:
+        command += ["--http-listen", DEFAULT_HTTP]
+    return command
+
+
 def serve_main(argv: list[str]) -> int:
     """`python -m tensorquill serve [--judge-interval S] <server flags>` (one-engine contract J1): the server as a
     child and the judge in this process. Returns the exit status.
 
-    Decisions, with why: a `--no-detect` given is taken (it is what this command gives); a
-    `TENSORQUILL_JUDGE_TOKEN` in the environment is not used, and said so: the child gets a fresh token, so no
-    other process holds the intake's token unless it reads this process's child's environment; `--thresholds` is
-    passed to the server and judged by here. A store that is not on local disk is refused before anything starts.
+    Decisions, with why: a `--no-detect` given is passed on (old command lines keep working; it changes nothing
+    in a server of protocol 6); a `TENSORQUILL_JUDGE_TOKEN` in the environment is not used, and said so: the child
+    gets a fresh token, so no other process holds the intake's token unless it reads this process's child's
+    environment; `--thresholds` is this command's own: the judge applies it and it is not passed to the server. A
+    binary that does not report protocol `PROTOCOL` is refused with a line naming both numbers, and a store that
+    is not on local disk is refused, before anything starts.
     The server's lines are passed through unchanged; this command's own lines start with
     `python -m tensorquill serve:` and the judge's with `tensorquill judge:`."""
     if any(arg in ("-h", "--help") for arg in argv):
         print(USAGE, flush=True)
-        from .server_detect import find_binary
-
         binary = find_binary()
         if binary and os.path.isfile(binary):
             return subprocess.call([binary, "--help"])
@@ -1503,28 +1638,21 @@ def serve_main(argv: list[str]) -> int:
             _say(f"the judge reads a store on local disk in this version, and {store_text} is not one (cloud stores are"
                  " judged from 0.2.0)")
             return 2
-    from .server_detect import find_binary
-
     binary = find_binary()
     if not binary or not os.path.isfile(binary):
         _say(f"tensorquill-server was not found ({binary or 'not on PATH, and TENSORQUILL_SERVER_BIN is not set'}):"
              " pip install tensorquill-server, or build it (cargo build in server/) and set TENSORQUILL_SERVER_BIN")
+        return 2
+    problem = protocol_problem(binary)
+    if problem is not None:
+        _say(problem)
         return 2
     try:
         import pyarrow.parquet  # noqa: F401  # the judge reads the server's Parquet parts
     except ImportError:
         _say(f"the judge reads the server's Parquet parts with pyarrow, which is not installed: {FLIGHT_EXTRA}")
         return 2
-    command = [binary, *args]
-    if "--no-detect" not in args:
-        command.append("--no-detect")
-    if not any(arg == "--exit-with-parent" or arg.startswith("--exit-with-parent=") for arg in args):
-        # The server stops when this process ends, however it ends (a SIGKILL among them): never left running. With
-        # this process's pid, a server that starts after this process ended (a SIGKILL a moment after the start)
-        # sees it at once.
-        command.append(f"--exit-with-parent={os.getpid()}")
-    if not _flag_value(args, "--http-listen")[0] and "--ui" not in args:
-        command += ["--http-listen", DEFAULT_HTTP]
+    command = server_command(binary, args, os.getpid())
     env = dict(os.environ)
     if env.get(TOKEN_ENV):
         _say(f"{TOKEN_ENV} is set in this environment and is not used: the server gets a fresh token of its own")

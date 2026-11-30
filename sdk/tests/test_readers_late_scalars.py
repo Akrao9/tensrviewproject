@@ -1,10 +1,10 @@
 """Lane AK-5: the readers given records with late scalars on them.
 
 A late value goes into a step's own record (the newest step still in memory): no record key is
-added and no step is written twice, so neither the Python evidence nor the Rust detectors should
-see anything new but the value itself. A gradient spike is made at one step and an evaluation is
-logged right after it, under `phase("eval")`: both readers find the spike on that step with the
-evaluation's value among its scalars, and neither reports `repeated_steps`.
+added and no step is written twice, so the evidence should see nothing new but the value itself. A
+gradient spike is made at one step and an evaluation is logged right after it, under `phase("eval")`:
+the evidence finds the spike on that step with the evaluation's value among its scalars, and reports
+no `repeated_steps`.
 """
 
 from __future__ import annotations
@@ -18,8 +18,6 @@ from torch import nn
 
 import tensorquill
 from tensorquill.sink import JsonlSink
-
-from conftest import built_server_binary
 
 SPIKE = 34
 
@@ -61,19 +59,3 @@ def test_the_python_evidence_reads_the_late_values_on_the_incidents_step(tmp_pat
     assert spike, evidence["incidents"]
     assert spike[0]["scalars"]["eval/loss"]["value"] == 0.5 + SPIKE
     assert f"eval/loss {0.5 + SPIKE:g}" in tensorquill.incident_summary(evidence)
-
-
-@pytest.mark.skipif(built_server_binary() is None, reason="tensorquill-server is not built in this worktree")
-def test_the_rust_report_reads_the_late_values_on_the_incidents_step(tmp_path):
-    pytest.importorskip("pyarrow.flight")  # the Rust detectors are given Arrow: the `flight` extra
-    binary = built_server_binary()
-    assert Path(__file__).resolve().parents[2] in binary.parents  # this worktree's own build
-    path = tmp_path / "run.jsonl"
-    _run(path, 5)
-    evidence = tensorquill.build_evidence(path, detectors="rust", server_binary=binary)
-    assert evidence.get("detectors") == "rust"  # judged by the Rust detectors, not the Python fallback
-    kinds = {i["kind"] for i in evidence["incidents"]}
-    assert "repeated_steps" not in kinds
-    spike = [i for i in evidence["incidents"] if i.get("step") == SPIKE and "eval/loss" in (i.get("scalars") or {})]
-    assert spike, evidence["incidents"]
-    assert spike[0]["scalars"]["eval/loss"]["value"] == 0.5 + SPIKE

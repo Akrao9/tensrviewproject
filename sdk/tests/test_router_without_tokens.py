@@ -4,8 +4,8 @@ A router the records name whose counts are 0 on every record was not read. When 
 router, `moe_imbalance` and `starved_experts` are `unavailable`, and one `not_checked` entry
 `{"check": "moe_routing", "kinds", "routers", "reason"}` names them sorted. When it is some
 routers, the kinds are judged on the others as on the base, and the entry names only those not
-read. A run where every router was read is unchanged. Under the Rust detectors the server's report
-decides, and the Python side shows what it says.
+read. A run where every router was read is unchanged. A store's reports, which the judge beside a server
+writes, carry the same entry to the all-ranks view and the MCP tools with the rank it came from.
 """
 
 from __future__ import annotations
@@ -102,77 +102,20 @@ def test_the_entry_comes_after_refused_routers_and_both_make_the_kinds_unavailab
     assert evidence["kind_checks"]["moe_imbalance"]["check"] == "router"
 
 
-# ---- Under the Rust detectors: the server's report decides ---------------------------------------
-
-
-def _rust_or_skip() -> None:
-    from tensorquill import server_detect
-
-    if server_detect.find_binary() is None:
-        pytest.skip("no tensorquill-server binary")
-    pytest.importorskip("pyarrow")
-
-
-def test_under_the_rust_detectors_the_python_rule_is_not_run(monkeypatch):
-    _rust_or_skip()
+def test_the_python_detectors_make_the_entry_once(monkeypatch):
+    """`build_evidence` makes the entry once, from the judge's state (`RankJudge`), through
+    `routers_not_read_entry`, which `routers_not_read_not_checked` also calls on records in hand."""
     calls = []
-    # The entry is made from the judge's state (`RankJudge`) by `routers_not_read_entry`, which
-    # `routers_not_read_not_checked` also calls on records in hand.
     real = ev.routers_not_read_entry
     monkeypatch.setattr(ev, "routers_not_read_entry", lambda read: calls.append(1) or real(read))
-    ev.build_evidence(CASES["every_router_recorded_with_no_tokens"]["given"]["records"], detectors="rust")
-    assert calls == []
     ev.build_evidence(CASES["every_router_recorded_with_no_tokens"]["given"]["records"], detectors="python")
     assert calls == [1]
 
 
-def test_under_the_rust_detectors_the_servers_entry_and_values_are_shown(monkeypatch):
-    """What the server's report says is what the evidence says (a report with the entry, as lane D's
-    server writes it, stood in for here)."""
-    _rust_or_skip()
-    from tensorquill import server_detect
-
-    real = server_detect.server_report
-    routers = ["blocks.0.router", "blocks.1.router"]
-    entry = {"check": "moe_routing", "kinds": KINDS, "routers": routers, "reason": reason(routers)}
-
-    def with_entry(*args, **kwargs):
-        report = real(*args, **kwargs)
-        report["not_checked"] = [*(report.get("not_checked") or ()), entry]
-        for kind in KINDS:
-            report["kind_checks"][kind] = {**report["kind_checks"][kind], "value": "unavailable",
-                                           "check": "moe_routing", "reason": entry["reason"]}
-        return report
-
-    monkeypatch.setattr(server_detect, "server_report", with_entry)
-    evidence = ev.build_evidence(CASES["every_router_recorded_with_no_tokens"]["given"]["records"], detectors="rust")
-    assert entry in evidence["not_checked"]
-    assert all(evidence["kind_checks"][kind]["value"] == "unavailable" for kind in KINDS)
-    assert evidence["run_state"]["state"] != "healthy"
-
-
 def _entries_text(evidence: dict) -> str:
-    """The `moe_routing` entries as text with sorted keys. The server writes every object's keys
-    sorted (`serde_json` without `preserve_order`: its refused routers' entry is `check, kinds,
-    reason, routers, step` where Python's is `check, kinds, routers, reason, step`), so the bytes
-    compared are each value's, the key order being each engine's for every entry."""
+    """The `moe_routing` entries as text with sorted keys: the bytes compared are each value's, whatever
+    the key order of the document they were read from."""
     return json.dumps([i for i in evidence.get("not_checked") or () if i.get("check") == "moe_routing"], sort_keys=True)
-
-
-@pytest.mark.parametrize("name", NAMES)
-def test_each_case_with_the_rust_detectors(name):
-    """The server's report (lane D, wave AG) gives each case's expected values, and its entry is the
-    Python one byte for byte, in the same place among the entries; the two kinds' values agree."""
-    _rust_or_skip()
-    case = CASES[name]
-    rust = ev.build_evidence(case["given"]["records"], detectors="rust")
-    python = ev.build_evidence(case["given"]["records"], detectors="python")
-    assert_expected(answer(rust), case["expected"])
-    assert _entries_text(rust) == _entries_text(python)
-    assert answer(rust)["not_checked_checks"] == answer(python)["not_checked_checks"]
-    for kind in KINDS:
-        assert {k: rust["kind_checks"][kind].get(k) for k in ("value", "check", "reason")} == \
-            {k: python["kind_checks"][kind].get(k) for k in ("value", "check", "reason")}, kind
 
 
 # ---- The all-ranks views and the MCP tools, by section 2's rule ----------------------------------
@@ -210,10 +153,11 @@ def test_mcp_list_incidents_on_a_capture_says_it(tmp_path):
 
 
 def test_the_all_ranks_view_of_a_store_and_the_mcp_tools_carry_the_servers_entry(tmp_path):
-    """A store's reports come from the server (lane D, wave AG): its entry, byte for byte the Python
-    one, reaches the all-ranks view and the MCP tools with the rank it came from."""
-    _rust_or_skip()
-    from test_flight_e2e import BINARY, Server
+    """A store's reports come from the judge beside a real server: the entry, byte for byte the one
+    `build_evidence` gives, reaches the all-ranks view and the MCP tools with the rank it came from."""
+    pytest.importorskip("pyarrow.flight")
+    from _judge_harness import JudgedServer, judged
+    from test_flight_e2e import BINARY
     from tensorquill.flight import send_file
 
     if BINARY is None:
@@ -221,16 +165,17 @@ def test_the_all_ranks_view_of_a_store_and_the_mcp_tools_carry_the_servers_entry
     read = CASES["routers_that_were_read"]["given"]["records"]
     unread = CASES["every_router_recorded_with_no_tokens"]["given"]["records"]
     store = tmp_path / "store"
-    server = Server(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2")
+    server = JudgedServer(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2")
     try:
         for rank, rows in ((0, read), (1, unread)):
             path = tmp_path / f"send.rank{rank}.jsonl"
             _write(path, [{**r, "run_id": "ag"} for r in rows], rank)
             assert send_file(path, server.endpoint, "ag", rank, timeout=30.0)
         folder = store / "runs" / "ag"
-        deadline = time.monotonic() + 20
-        while not all(ev.read_server_report(folder / f"rank={n}")["state"] == "current" for n in (0, 1)):
-            assert time.monotonic() < deadline, "the server did not report on both ranks"
+        last = {0: max(int(r["step"]) for r in read), 1: max(int(r["step"]) for r in unread)}
+        deadline = time.monotonic() + 60
+        while not judged(store, "ag", last):
+            assert time.monotonic() < deadline, "the judge did not report on both ranks"
             time.sleep(0.05)
     finally:
         server.terminate()

@@ -178,8 +178,7 @@ def test_the_command_line_wakes_the_command_with_no_human_step(tmp_path, hook):
     watcher = subprocess.Popen(
         [sys.executable, "-m", "tensorquill", str(source), "--watch", "--interval", "0.1", "--compact",
          "--on-incident", command(),
-         # Since Nov 17, 2026 `--watch` needs the Rust detectors unless this is typed. The test is of the
-         # trigger and runs without the binary; tests/test_watch_rust.py fires it through the Rust detectors.
+         # The default and only value, typed as a user may type it; the test runs without the server binary.
          "--detectors", "python"],
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(SRC)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True,
@@ -1024,8 +1023,7 @@ def test_the_webhook_posts_the_incident_as_json_once(tmp_path, receiver, capsys)
     written = json.loads(out.read_text())["incidents"][0]
     assert body["incident"]["gradients"] == written["gradients"] == ["<total>"]
     # NaN in the evidence, and in the body the string the capture and the evidence file write (lane U7,
-    # Nov 19, 2026; it was null). Run through the Rust detectors (test_watch_rust.py), the report
-    # already has null there, as the server writes a NaN.
+    # Nov 19, 2026; it was null). Null is still taken, as a report read from a store may hold it for a NaN.
     assert body["incident"]["scalars"]["loss"]["value"] in ("nan", None)
     delivery = trigger.deliveries[0]["webhook"]
     assert (delivery["status"], delivery["attempts"], delivery["http_status"]) == ("delivered", 1, 200)
@@ -1169,7 +1167,8 @@ def test_a_trigger_needs_a_target_and_the_command_line_refuses_what_it_would_ign
 
 
 def test_watchers_of_a_servers_store_fire_once_for_one_rank_and_once_for_all_ranks(tmp_path, hook):
-    """Needs `pyarrow` and the server binary, as `test_watch_all_ranks.py` does."""
+    """Needs `pyarrow` and the server binary, as `test_watch_all_ranks.py` does. The ranks' reports are the
+    judge's, written beside a server started through `python -m tensorquill serve`."""
     pytest.importorskip("pyarrow.flight")
     import test_watch_all_ranks as store
 
@@ -1214,8 +1213,7 @@ def test_watchers_of_a_servers_store_fire_once_for_one_rank_and_once_for_all_ran
     finally:
         for server in store.STARTED:
             if server.process.poll() is None:
-                server.process.kill()
-                server.process.wait(20)
+                server.kill()
             if not server.process.stdout.closed:
                 server.process.stdout.close()
         store.STARTED.clear()
@@ -1255,8 +1253,7 @@ def test_ranks_that_send_nothing_at_all_still_reach_critical_and_fire_once(tmp_p
             sender.close(0.0)
         for server in store.STARTED:
             if server.process.poll() is None:
-                server.process.kill()
-                server.process.wait(20)
+                server.kill()
             if not server.process.stdout.closed:
                 server.process.stdout.close()
         store.STARTED.clear()
@@ -1332,9 +1329,6 @@ def test_a_real_rank_that_stops_stepping_starts_the_command_once_when_the_server
     clean = {k: v for k, v in os.environ.items()
              if k not in ("TENSORQUILL_TOKEN", "TENSORQUILL_TLS_CA", "MLFLOW_RUN_ID", "TORCHELASTIC_RUN_ID")}
     clean["PYTHONPATH"] = str(SRC)
-    # Since Nov 17, 2026 `--watch` needs the Rust detectors' binary before its first look: it is told where
-    # the binary this test's server runs from is, as an installed tensorquill-server would be found.
-    clean.setdefault("TENSORQUILL_SERVER_BIN", str(e2e.BINARY))
     processes: list[subprocess.Popen] = []
     logs = []
 
@@ -1537,9 +1531,6 @@ class _RealJob:
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("TENSORQUILL_TOKEN", "TENSORQUILL_TLS_CA", "MLFLOW_RUN_ID", "TORCHELASTIC_RUN_ID")}
         self.env["PYTHONPATH"] = str(SRC)
-        # Since Nov 17, 2026 `--watch` needs the Rust detectors' binary before its first look: it is told where
-        # the binary this test's server runs from is, as an installed tensorquill-server would be found.
-        self.env.setdefault("TENSORQUILL_SERVER_BIN", str(e2e.BINARY))
         self.processes: list[subprocess.Popen] = []
         self.logs: list = []
         self.servers = [e2e.Server(self.store, 0, *flags)]

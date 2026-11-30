@@ -1,8 +1,10 @@
 """The attention rules over the probe's records: `attention_collapse`, `attention_uniform` and
-`attention_logit_growth`, in Python (`evidence.py`, the reference) and in the server's Rust
-detectors, which must give the same incidents after every stretch of a run.
+`attention_logit_growth`, in the Python detectors (`evidence.py`).
 
-The server half needs `pyarrow` and the server binary, like `test_server_detectors.py`.
+`parity_run` and `edge_run` are record sets of the golden files (`_cases.py`). Until the Rust
+detectors were retired this file also held the server's detectors equal to Python after every stretch
+of those runs and across a restart; that a judge fed a run in pieces gives what `build_evidence` gives is
+held by `test_rank_judge.py`.
 """
 
 from __future__ import annotations
@@ -143,7 +145,7 @@ def test_too_few_probes_are_checked_without_enough_history_and_not_listed_as_not
 
 
 def test_records_without_probes_change_nothing_in_existing_evidence():
-    from test_server_detectors import everything
+    from _records import everything
 
     records = everything(120)
     evidence = tensorquill.build_evidence(records)
@@ -201,18 +203,7 @@ def test_build_evidence_lists_attention_after_activations_with_what_was_logged()
     assert "Attention logit growth at step 59 in a" in summary
 
 
-# --- the same in the server --------------------------------------------------------------------
-
-
-def _server_tools():
-    pytest.importorskip("pyarrow.flight")
-    from test_flight_e2e import BINARY
-
-    if BINARY is None:
-        pytest.skip("tensorquill-server is not built")
-    import test_server_detectors as tsd
-
-    return tsd
+# --- the fixtures the golden files and the judge's tests are made from (`_cases.py`) ---------------
 
 
 def parity_run() -> list[dict]:
@@ -244,34 +235,6 @@ def test_the_parity_fixture_has_every_attention_kind():
     }
 
 
-def test_the_server_reports_the_same_attention_incidents_after_every_stretch(tmp_path):
-    tsd = _server_tools()
-    records = parity_run()
-    stream = tsd.Stream(tmp_path, *tsd.FAST, run="attn")
-    sent = 0
-    # Stretches that end on an onset probe (59, 89, 109) before its confirmation, and between.
-    for upto in (25, 60, 69, 75, 90, 100, 110, 125, 140):
-        document = stream.send(records[sent:upto])
-        sent = upto
-        expected = [i for i in tensorquill.build_evidence(records[:upto])["incidents"] if i["kind"] in ev.ATTN_KINDS]
-        assert tsd.differences(expected, document["incidents"]) == [], f"after {upto} steps"
-        # Too few probes is never an entry; the server's count of probes against the four the rules need is Python's.
-        assert not [n for n in document["not_checked"] if n["check"] == "attention"], f"after {upto} steps"
-        expected_checks = tensorquill.build_evidence(records[:upto])["kind_checks"]
-        assert {kind: document["kind_checks"][kind] for kind in ev.ATTN_KINDS} == {
-            kind: expected_checks[kind] for kind in ev.ATTN_KINDS
-        }, f"after {upto} steps"
-        assert document["kind_checks"]["attention_collapse"]["enough_history"] is (upto >= 40), f"after {upto} steps"
-    assert {i["kind"] for i in document["incidents"]} == set(ev.ATTN_KINDS)
-    assert all("scalars" in i for i in document["incidents"])
-    assert set(ev.ATTN_KINDS) <= set(document["checked"])
-    assert document["thresholds"]["attention_logit_factor"] == ev.ATTN_LOGIT_FACTOR
-    # The server's own Parquet gives Python the same answer: the probe keeps the model's order there.
-    from_store = tensorquill.build_evidence(stream.store / "runs" / "attn", rank=0)["incidents"]
-    assert tsd.differences([i for i in from_store if i["kind"] in ev.ATTN_KINDS], document["incidents"]) == []
-    assert stream.server.terminate() == 0
-
-
 def edge_run(run: str) -> list[dict]:
     """Two cases the long fixture does not hold: a failed probe that still carries attention
     (`f` would collapse there), and a module missing from the probe between two low ones (`g`)."""
@@ -288,35 +251,17 @@ def edge_run(run: str) -> list[dict]:
     }, 11, run=run, extra=extra)
 
 
-def test_failed_probes_and_broken_runs_are_read_the_same_in_the_server(tmp_path):
-    tsd = _server_tools()
+def test_failed_probes_and_broken_runs_are_read_as_the_rules_say():
     records = edge_run("edges")
     expected = [i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] in ev.ATTN_KINDS]
     # f collapses at probe 4 (the failed probe 3 is skipped); g's two low probes are not in a row.
     assert [(i["kind"], i["step"], [m["module"] for m in i["modules"]]) for i in expected] == [
         ("attention_collapse", 49, ["f"])]
     assert expected[0]["probes"] == 10
-    stream = tsd.Stream(tmp_path, *tsd.FAST, run="edges")
-    document = stream.send(records)
-    assert tsd.differences(expected, document["incidents"]) == []
-    assert stream.server.terminate() == 0
 
 
-def test_a_restart_between_onset_and_confirmation_changes_nothing(tmp_path):
-    tsd = _server_tools()
-    records = parity_run()
-    stream = tsd.Stream(tmp_path, *tsd.FAST, run="attn")
-    stream.send(records[:60])  # blk1's first uniform probe is stored, not yet confirmed
-    stream.restart()
-    document = stream.send(records[60:])
-    expected = [i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] in ev.ATTN_KINDS]
-    assert tsd.differences(expected, document["incidents"]) == [] and document["rebuilds"] == 1
-    assert stream.server.terminate() == 0
-
-
-def test_the_seeded_gpu_probes_give_the_same_incidents_in_the_server(tmp_path):
+def test_the_seeded_gpu_probes_give_one_uniform_attention_incident():
     """The probes of the recorded SmolLM2 run (block 8 seeded at step 250), if this machine has them."""
-    tsd = _server_tools()
     from pathlib import Path
 
     source = Path.home() / "Downloads" / "runs" / "dense-layer8" / "dense.jsonl"
@@ -329,10 +274,6 @@ def test_the_seeded_gpu_probes_give_the_same_incidents_in_the_server(tmp_path):
             records.append(record(r["step"], run="attn", grad_norm=1.0, probe=r["probe"]))
     expected = [i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] in ev.ATTN_KINDS]
     assert [(i["kind"], i["step"], i["affected"]) for i in expected] == [("attention_uniform", 299, 23)]
-    stream = tsd.Stream(tmp_path, *tsd.FAST, run="attn")
-    document = stream.send(records)
-    assert tsd.differences(expected, document["incidents"]) == []
-    assert stream.server.terminate() == 0
 
 
 def test_the_baseline_is_the_last_probes_so_a_slow_drift_is_not_a_collapse():

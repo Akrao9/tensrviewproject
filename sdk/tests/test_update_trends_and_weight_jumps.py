@@ -10,9 +10,7 @@ A10, `weight_jumps`: a change of attempt between two consecutive weight checks r
 The first check after a reload is the new baseline, and a real jump within the new attempt is still
 listed. `weight_norm_trends` is unchanged.
 
-Raw Rust must give the same blocks, and lane AJ-3 makes that change: `test_*_raw_rust_awaits_aj3`
-fail on lane AJ-2's branch alone and must pass on the joined tree. The SDK's Rust mode is not
-compared, since it makes these blocks in Python (A9).
+Until the Rust detectors were retired their raw report was held to the same blocks (lane AJ-3).
 """
 
 from __future__ import annotations
@@ -22,11 +20,6 @@ import copy
 import pytest
 
 from tensorquill import evidence
-from tensorquill.server_detect import server_report
-
-from test_flight_e2e import BINARY
-
-needs_server = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
 
 
 def rec(step: int, attempt: int = 1, **fields):
@@ -70,13 +63,6 @@ def test_only_skipped_updates_give_no_block():
     assert evidence.update_trends(records) is None
 
 
-@needs_server
-@pytest.mark.parametrize("case", sorted(A7_CASES))
-def test_update_trends_raw_rust_awaits_aj3(case):
-    records, expected = A7_CASES[case]
-    assert server_report(copy.deepcopy(records))["update_trends"] == expected
-
-
 # --- A10 ------------------------------------------------------------------------------------------
 
 RELOAD = ([rec(s, attempt=1, weight_norms={"w": 1.0}) for s in range(0, 60, 10)]
@@ -106,9 +92,3 @@ def test_weight_norm_trends_still_reads_across_the_reload():
     assert (trends["baseline_step"], trends["latest_step"]) == (0, 50)
     assert next(iter(trends["kinds"].values()))["highest"] == {"name": "w", "ratio": 150.0}
 
-
-@needs_server
-@pytest.mark.parametrize("records, expected", [(RELOAD, RELOAD_EXPECTED), (RELOAD_ONLY, RELOAD_ONLY_EXPECTED)],
-                         ids=["reload_then_jump", "reload_only"])
-def test_weight_jumps_raw_rust_awaits_aj3(records, expected):
-    assert server_report(copy.deepcopy(records))["weight_jumps"] == expected

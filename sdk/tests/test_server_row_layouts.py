@@ -3,10 +3,11 @@ protocol 5's layout beside protocol 4's, and keeps the `layers` map's entry orde
 
 - `layers_model_order` on a live server: the case's records in protocol 5's layout (typed `layers`,
   row version 2) under batch metadata 2 are stored with the model's entry order on the part; after a
-  restart the server takes the next steps, drops the ones already stored, rebuilds the rank from
-  every part, and every part still holds that order.
+  restart the server takes the next steps and drops the ones already stored, every part still holds
+  that order, and the Python reader of the store reads every step once.
 - A protocol 4 sender (metadata 1, JSON columns) on the same server, followed by protocol 5's rows:
-  each layout is stored as received in parts of its own, and a restart replays them all.
+  each layout is stored as received in parts of its own, and after a restart the Python reader reads
+  the parts of both layouts.
 
 Both layouts are built here from the contract's column definitions (sections 1.2 and 2.4), not from
 `flight.py`, whose layout lane AL-1 changes: a protocol 4 sender is what senders send today. No test
@@ -126,18 +127,27 @@ def layer_keys(path: Path) -> list[list[str]]:
     return [[name for name, _ in row] for row in table.column("layers").to_pylist()]
 
 
-def report_through(store: Path, run_id: str, last_step: int) -> dict:
-    path = store / "runs" / run_id / "rank=0" / "incidents.json"
+def stored_through(store: Path, run_id: str, last_step: int) -> dict:
+    """The rank's entry in `watchdog.json` once it says the rank's last stored step is `last_step`."""
+    path = store / "runs" / run_id / "watchdog.json"
     deadline = time.monotonic() + 20
+    entry = None
     while time.monotonic() < deadline:
         try:
-            report = json.loads(path.read_text())
-        except (OSError, ValueError):
-            report = None
-        if report and report.get("last_step") == last_step:
-            return report
+            entry = next(e for e in json.loads(path.read_text())["ranks"] if e["rank"] == 0)
+        except (OSError, ValueError, KeyError, StopIteration):
+            entry = None
+        if entry and entry.get("last_step") == last_step:
+            return entry
         time.sleep(0.05)
-    raise AssertionError(f"no report through step {last_step}: {path.read_text() if path.exists() else None}")
+    raise AssertionError(f"the status never said step {last_step} was stored: {entry}")
+
+
+def read_by_python(store: Path, run_id: str) -> list[int]:
+    """The steps Python's reader of a store (`evidence.load_records`) reads from every part."""
+    from tensorquill import evidence as ev
+
+    return [int(r["step"]) for r in ev.load_records(store / "runs" / run_id)]
 
 
 def test_layers_model_order_holds_on_the_part_and_across_a_restart(tmp_path):
@@ -149,7 +159,7 @@ def test_layers_model_order_holds_on_the_part_and_across_a_restart(tmp_path):
     server = Server(store)
     try:
         assert put(server, run_id, batch_v5(records[:25]), 2, 25)["end_byte_offset"] == 25
-        report_through(store, run_id, 24)
+        stored_through(store, run_id, 24)
     finally:
         server.close()
     stored = parts(store, run_id)
@@ -157,15 +167,14 @@ def test_layers_model_order_holds_on_the_part_and_across_a_restart(tmp_path):
     assert pq.read_schema(stored[0]).equals(schema_v5(), check_metadata=False)
     assert layer_keys(stored[0]) == [order] * 25
     # The restart: the next batch repeats steps 20 to 24, which are dropped (the watermark is read from
-    # the part's name and footer), and the rank's first part since the start rebuilds from every part.
+    # the part's name and footer), and the Python reader reads every part once.
     server = Server(store)
     try:
         assert put(server, run_id, batch_v5(records[20:]), 2, 40)["end_byte_offset"] == 40
-        report = report_through(store, run_id, 39)
+        stored_through(store, run_id, 39)
     finally:
         server.close()
-    assert report["rebuilds"] == 1, report
-    assert report["steps"] == 40, report
+    assert read_by_python(store, run_id) == list(range(40))
     stored = parts(store, run_id)
     assert len(stored) == 2
     assert pq.read_table(stored[1], partitioning=None).column("step").to_pylist() == list(range(25, 40))
@@ -182,7 +191,7 @@ def test_a_protocol_4_sender_and_protocol_5_rows_have_parts_of_their_own_and_a_r
         old = batch_v4(records[:10])
         assert put(server, run_id, old, 1, 10)["end_byte_offset"] == 10
         assert put(server, run_id, batch_v5(records[10:20]), 2, 20)["end_byte_offset"] == 20
-        report_through(store, run_id, 19)
+        stored_through(store, run_id, 19)
     finally:
         server.close()
     stored = parts(store, run_id)
@@ -194,10 +203,9 @@ def test_a_protocol_4_sender_and_protocol_5_rows_have_parts_of_their_own_and_a_r
     server = Server(store)
     try:
         assert put(server, run_id, batch_v5(records[15:30]), 2, 30)["end_byte_offset"] == 30
-        report = report_through(store, run_id, 29)
+        stored_through(store, run_id, 29)
     finally:
         server.close()
-    assert report["rebuilds"] == 1, report
-    assert report["steps"] == 30, report
+    assert read_by_python(store, run_id) == list(range(30))  # the parts of both layouts, each step once
     steps = [s for part in parts(store, run_id) for s in pq.read_table(part, partitioning=None).column("step").to_pylist()]
     assert steps == list(range(30))

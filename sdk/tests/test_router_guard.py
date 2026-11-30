@@ -343,24 +343,24 @@ def test_a_model_with_no_refused_router_writes_no_refusal(tmp_path):
     assert "not_checked" not in evidence and evidence["kind_checks"]["moe_imbalance"]["value"] == "checked"
 
 
-# --- Through the Rust server -------------------------------------------------------------------
+# --- Through a real server ----------------------------------------------------------------------
 
 
 def _binary():
+    pytest.importorskip("pyarrow.flight")
     from test_flight_e2e import BINARY
 
     if BINARY is None:
         pytest.skip("tensorquill-server is not built")
-    pytest.importorskip("pyarrow")
     return BINARY
 
 
 @pytest.mark.parametrize("both", [False, True], ids=["one-refused", "all-refused"])
 def test_the_server_stores_a_refused_router_as_no_entry_and_says_why(tmp_path, monkeypatch, both):
     """Streamed over Flight: records with a router missing from `moe`, or with no `moe` at all,
-    are accepted and stored as written. The server sees no zeros, raises no MoE incident, and
-    its report says the MoE kinds were not checked, as the Python evidence does."""
-    binary = _binary()
+    are accepted and stored as written. The stored rows hold no zeros, the evidence built from them
+    raises no MoE incident, and it says the MoE kinds were not checked, and why."""
+    _binary()
     from test_flight_e2e import Server, stored_records
 
     monkeypatch.chdir(tmp_path)
@@ -379,18 +379,11 @@ def test_the_server_stores_a_refused_router_as_no_entry_and_says_why(tmp_path, m
     else:
         assert _routed(stored, "counted") == [120 * TOP_K] * 8
     python = tensorquill.build_evidence(stored)
-    rust = tensorquill.build_evidence(stored, detectors="rust", server_binary=binary)
-    assert rust["detectors"] == "rust"
-    for evidence in (python, rust):
-        assert not _moe_incidents(evidence)
-        assert {s["router"] for s in evidence["samples"]} == (set() if both else {"counted"})
-        assert all(evidence["kind_checks"][kind]["value"] == "unavailable" for kind in MOE_KINDS)
-    assert [e for e in rust["not_checked"] if e["check"] == "router"] == [
-        e for e in python["not_checked"] if e["check"] == "router"
-    ]
-    assert rust["kind_checks"] == python["kind_checks"] and rust["samples"] == python["samples"]
-    # The server prints the capture's reason as written: the router, why, and both fixes.
-    [entry] = [e for e in rust["not_checked"] if e["check"] == "router"]
+    assert not _moe_incidents(python)
+    assert {s["router"] for s in python["samples"]} == (set() if both else {"counted"})
+    assert all(python["kind_checks"][kind]["value"] == "unavailable" for kind in MOE_KINDS)
+    # The evidence of the stored rows gives the capture's reason as written: the router, why, and both fixes.
+    [entry] = [e for e in python["not_checked"] if e["check"] == "router"]
     assert entry["reason"] == (
         "router refused is not counted: its output's first integer tensor has shape (8,), which is not expert "
         f"indices for the 120 tokens it was called on. {DEFAULT_FIX.replace(repr('router'), repr('refused'))}"
@@ -399,8 +392,9 @@ def test_the_server_stores_a_refused_router_as_no_entry_and_says_why(tmp_path, m
 
 def test_the_server_reads_an_indices_router_counted_and_then_refused_as_python_does(tmp_path, monkeypatch):
     """A state the shape guard never made: a router counted in the first block and refused from
-    the second, when its `indices=` function returned values outside the experts."""
-    binary = _binary()
+    the second, when its `indices=` function returned values outside the experts. The server stores the
+    rows as written, and the evidence of the stored rows says so from step 4."""
+    _binary()
     from test_flight_e2e import Server, stored_records
 
     monkeypatch.chdir(tmp_path)
@@ -420,13 +414,9 @@ def test_the_server_reads_an_indices_router_counted_and_then_refused_as_python_d
     assert stored == records and len(stored) == 8
     assert _routed(stored[:4]) == [120 * TOP_K] * 4 and _no_entry(stored[4:])
     python = tensorquill.build_evidence(stored)
-    rust = tensorquill.build_evidence(stored, detectors="rust", server_binary=binary)
-    assert rust["detectors"] == "rust"
-    [entry] = [e for e in rust["not_checked"] if e["check"] == "router"]
-    assert entry == next(e for e in python["not_checked"] if e["check"] == "router")
+    [entry] = [e for e in python["not_checked"] if e["check"] == "router"]
     assert entry["step"] == 4 and entry["reason"].endswith(INDICES_FIX)
-    assert rust["kind_checks"] == python["kind_checks"] and rust["samples"] == python["samples"]
-    assert all(rust["kind_checks"][kind]["value"] == "unavailable" for kind in MOE_KINDS)
+    assert all(python["kind_checks"][kind]["value"] == "unavailable" for kind in MOE_KINDS)
 
 
 # --- What the counting could not read: refused, never raised into training ---------------------
@@ -633,17 +623,13 @@ def test_what_was_counted_before_is_counted_as_before(tmp_path, make, spec, rout
     assert _routed(records) == [routed] * 4 and not any("moe_refused" in r for r in records)
 
 
-def test_the_server_reads_a_router_refused_for_its_device_as_python_does(tmp_path):
-    binary = _binary()
+def test_a_router_refused_for_its_device_is_one_entry_with_its_fix_in_the_evidence(tmp_path):
     with pytest.warns(RuntimeWarning, match="not counting the router 'router'"):
         records = _run(tmp_path, Emits(lambda logits: logits.to("meta")), {"router": Router(EXPERTS, TOP_K)})
     python = tensorquill.build_evidence(records)
-    rust = tensorquill.build_evidence(records, detectors="rust", server_binary=binary)
-    assert rust["detectors"] == "rust"
-    [entry] = [e for e in rust["not_checked"] if e["check"] == "router"]
-    assert entry == next(e for e in python["not_checked"] if e["check"] == "router")
+    [entry] = [e for e in python["not_checked"] if e["check"] == "router"]
     assert entry["reason"].endswith(DEVICE_FIX.replace("NAME", repr("router")))
-    assert rust["kind_checks"] == python["kind_checks"]
+    assert all(python["kind_checks"][kind]["value"] == "unavailable" for kind in MOE_KINDS)
 
 
 # --- A router whose output holds nothing the counting can read ----------------------------------

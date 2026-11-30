@@ -55,7 +55,8 @@ def test_the_cases_the_rule_had_are_kept():
 
 def test_the_all_ranks_view_judges_a_rank_whose_status_entry_is_from_before_its_first_batch(tmp_path):
     """The CI test's own scenario, with `watchdog.json` as the server left it when its 10 s tick
-    fell while rank 0 was sending: one entry, rank 0, attempt 0, no step."""
+    fell while rank 0 was sending: one entry, rank 0, attempt 0, no step. The ranks' reports are
+    the judge's (`test_watch_all_ranks.Run`)."""
     pytest.importorskip("pyarrow.flight")
     import test_watch_all_ranks as base
     from test_flight_e2e import BINARY
@@ -71,9 +72,8 @@ def test_the_all_ranks_view_judges_a_rank_whose_status_entry_is_from_before_its_
         while (status := _whole(status_file, ranks=4)) is None:
             assert time.monotonic() < deadline, "the server did not write a status of all four ranks"
             time.sleep(0.02)
-        # No server from here on, so the file stays as this test writes it.
-        run.server.process.kill()
-        run.server.process.wait(20)
+        # No server (and no judge) from here on, so the file stays as this test writes it.
+        run.server.kill()
         [first] = [entry for entry in status["ranks"] if entry["rank"] == 0]
         early = {**first, **BEFORE_FIRST_BATCH, "seconds_since_progress": 0.0}
         status_file.write_text(json.dumps({**status, "ranks": [early]}))
@@ -81,8 +81,7 @@ def test_the_all_ranks_view_judges_a_rank_whose_status_entry_is_from_before_its_
     finally:
         for server in base.STARTED:
             if server.process.poll() is None:
-                server.process.kill()
-                server.process.wait(20)
+                server.kill()
             if not server.process.stdout.closed:
                 server.process.stdout.close()
         base.STARTED.clear()

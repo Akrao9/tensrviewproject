@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -339,23 +338,6 @@ def _server_binary() -> Path | None:
 BINARY = _server_binary()
 
 
-class _Server:
-    def __init__(self, store_path: Path) -> None:
-        env = {k: v for k, v in os.environ.items() if k != "TENSORQUILL_TOKEN"}
-        self.process = subprocess.Popen(
-            [str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store_path), "--watchdog-seconds", "0.2",
-             "--flush-seconds", "0.3"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
-        line = self.process.stdout.readline()  # "tensorquill-server listening on 127.0.0.1:PORT"
-        self.endpoint = f"grpc://127.0.0.1:{int(line.rsplit(':', 1)[1])}"
-
-    def stop(self) -> int:
-        self.process.send_signal(signal.SIGTERM)
-        code = self.process.wait(20)
-        self.process.stdout.close()
-        return code
-
-
 def _put(endpoint: str, run: str, rank: int, schema: Any, rows: list[dict[str, Any]], end: int) -> Any:
     """One stream of one batch, with the metadata the sender writes: the ack's document, or the
     error the stream ended with."""
@@ -401,13 +383,15 @@ def _wait(until: Any, what: str, seconds: float = 30.0) -> Any:
 def test_compare_of_a_live_servers_store_shows_its_dropped_rows_and_refused_batches(tmp_path):
     """Fail before: the compare, listing and MCP answers had no `refused_batches`. The rest is a
     test of the path itself, which had none against a live server: the rows go to a real server
-    over Flight, the server writes the status and the reports, and the readers read that store."""
+    over Flight, the server writes the status, the judge beside it (`_judge_harness.JudgedServer`) writes
+    the reports, and the readers read that store."""
     pa = pytest.importorskip("pyarrow")
     pytest.importorskip("pyarrow.flight")
+    from _judge_harness import JudgedServer
     from tensorquill.flight import flight_schema
 
     root = tmp_path / "store"
-    server = _Server(root)
+    server = JudgedServer(root, 0, "--watchdog-seconds", "0.2", "--flush-seconds", "0.3")
     schema = flight_schema()
     try:
         for rank in (0, 1):
@@ -448,7 +432,7 @@ def test_compare_of_a_live_servers_store_shows_its_dropped_rows_and_refused_batc
 
                 _wait(judged, f"{run} rank {rank}'s report to be current at step {last}")
     finally:
-        assert server.stop() == 0
+        assert server.terminate() == 0
 
     # The keys the hand-written fixture above assumes are the ones the server writes.
     entries = {e["rank"]: e for e in status["ranks"]}
@@ -511,16 +495,10 @@ def test_compare_of_a_live_servers_store_shows_its_dropped_rows_and_refused_batc
     with pytest.raises(ValueError, match="no current report"):
         tensorquill.compare_runs("base", "after", source=root, rank=1, read_parts=False)
 
-    # `tensorquill-server detect --run` over the stored rows of the run: it reads no store and no
-    # status, so it judges only what was stored. None of the dropped or refused rows is there.
-    from tensorquill.server_detect import server_run_report
-
+    # The stored rows of the run, as Python's reader of the store reads them: none of the dropped or
+    # refused rows is there.
     records = ev.load_records(root / "runs" / "after", all_attempts=True)
     assert sorted({(r["rank"], r["step"]) for r in records}) == [(0, s) for s in range(14)] + [(1, s) for s in range(12)]
-    document = server_run_report(records, binary=str(BINARY))
-    assert [report["rank"] for report in document["reports"]] == [0, 1]
-    assert [report["last_step"] for report in document["reports"]] == [13, 11]
-    assert "dropped_rows" not in json.dumps(document) and "refused" not in json.dumps(document)
 
 
 # --------------------------------------------------------------------------------------------------

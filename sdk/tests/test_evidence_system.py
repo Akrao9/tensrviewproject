@@ -1,6 +1,6 @@
 """The GPU memory, NVML and data-wait detectors (`evidence_system.py`): each rule on and
 off, the attempt reset, what could not be checked, and the cross-rank memory imbalance.
-The fixtures here are also streamed through the server in `test_server_system_detectors.py`."""
+Other test files read the fixtures here (`system_run`, `edges`, `cuda`, `nvml`)."""
 
 from __future__ import annotations
 
@@ -314,14 +314,3 @@ def test_the_all_ranks_view_reports_memory_imbalance_from_each_ranks_report(tmp_
     assert [i["kind"] for i in out["run_incidents"]] == ["memory_imbalance"]
     assert out["run_incidents"][0]["ranks"] == [2]
     json.dumps(out)
-
-
-def test_constants_match_the_server():
-    from pathlib import Path
-
-    source = (Path(__file__).resolve().parents[2] / "server" / "src" / "detect" / "system.rs").read_text()
-    for name in ("MEMORY_GROWTH_READINGS", "MEMORY_GROWTH_FRACTION", "MEMORY_RESERVED_FRACTION", "INPUT_WINDOW",
-                 "INPUT_SHARE", "INPUT_RISE"):
-        assert f"pub const {name}: " in source and f"= {getattr(es, name)};" in source, name
-    assert "pub const MEMORY_GROWTH_BYTES: i64 = 64 * 1024 * 1024;" in source and es.MEMORY_GROWTH_BYTES == 64 * 1024 * 1024
-    assert all(f'"{reason}"' in source for reason in es.THROTTLE_REPORTED)

@@ -9,7 +9,7 @@ from one of two places:
 - `--mode server`: the object `replica` at the top level of the run's `watchdog.json` in a running
   server's store (start the server first; `--status-interval` is its `--watchdog-seconds`). Start it with
   `python -m tensorquill serve`, whose Python judge hands the server that object: a server started on its
-  own with `--no-detect` writes none. The judge looks every `--judge-interval` seconds, which adds to the
+  own writes none. The judge looks every `--judge-interval` seconds, which adds to the
   time a verdict takes; the run sheet gives 0.2.
 
 What it asserts, from that result object and never from one rank's record:

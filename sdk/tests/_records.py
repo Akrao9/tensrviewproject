@@ -1,8 +1,8 @@
 """The hand-written record sets and the comparison the detector tests share.
 
-Moved here from `test_server_detectors.py` by lane 4H on Nov 30, 2026, unchanged, so that they keep a
+Moved here from the server comparison tests by lane 4H on Nov 30, 2026, unchanged, so that they keep a
 home that needs neither `pyarrow` nor the server binary when the Rust detectors and their tests go.
-`test_server_detectors.py` imports every name back, so each `from test_server_detectors import ...`
+`test_streamed_record_sets.py` imports every name back, so each `from test_streamed_record_sets import ...`
 works as before; `experiments/rule-selection/allowlist.json` names this module for `everything` and
 `moe_edges`. Nothing here builds a Gate 1 record.
 

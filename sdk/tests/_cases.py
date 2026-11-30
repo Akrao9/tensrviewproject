@@ -1,10 +1,9 @@
 """`CASES`: the record sets the detector tests and the golden files are made from.
 
-Moved here from `test_server_detect.py` by lane 4H on Nov 30, 2026, unchanged (the same names in the same
-order, the same records), so that the golden files keep their record sets when the Rust detectors' tests go.
-`test_server_detect.py` imports `CASES` back, so `from test_server_detect import CASES` works as before.
+Moved here by lane 4H on Nov 30, 2026, unchanged (the same names in the same order, the same records), from
+the engine comparison tests that went with the Rust detectors, so that the golden files keep their record sets.
 
-Nothing here builds a Gate 1 record (`GATE_FIXTURES` stays in `test_server_detect.py`). The data cases
+Nothing here builds a Gate 1 record (`GATE_FIXTURES` is in `_gate_fixtures.py`). The data cases
 come from `_data_cases.py` (moved out of `test_data_server.py` on Nov 30, 2026), so this module needs no
 `pyarrow`.
 """

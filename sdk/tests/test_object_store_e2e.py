@@ -1,11 +1,12 @@
 """End to end: the real `tensorquill-server` against an S3-compatible store.
 
 The Python sender streams runs to `s3://<bucket>/<prefix>` and the tests read the objects back
-with boto3: Parquet parts, `incidents.json` and `watchdog.json`, across a SIGKILL and a restart
-of the server. What this covers: part writes, the footer-only (suffix range) watermark read,
-per-rank listings (rank 1 and rank 10 share a name prefix), `PUT` replacing a JSON document,
-the delimiter listing that finds runs after a restart, and the watchdog's state surviving a
-restart. What it does not: real AWS, TLS to S3, IAM, latency, or GCS (there is no GCS test).
+with boto3: Parquet parts and `watchdog.json`, across a SIGKILL and a restart of the server. What
+this covers: part writes, the footer-only (suffix range) watermark read, per-rank listings (rank 1
+and rank 10 share a name prefix), `PUT` replacing a JSON document, the delimiter listing that finds
+runs after a restart, and the watchdog's state surviving a restart. What it does not: real AWS, TLS
+to S3, IAM, latency, or GCS (there is no GCS test), and no rank's `incidents.json`: the server
+judges nothing itself, and the judge that writes those reports is not run on a cloud store.
 
 Needs the server binary (`cargo build --release --manifest-path server/Cargo.toml`, or
 `TENSORQUILL_SERVER_BIN`), `pyarrow` (the `flight` extra), `boto3`, and an S3 emulator:
@@ -191,7 +192,6 @@ def test_runs_stream_to_s3_and_a_killed_server_resumes_without_losing_or_repeati
         keys = bucket.keys(prefix + "/")
         for rank in (1, 2, 10):
             assert any(k.startswith(f"{prefix}/runs/{run}/rank={rank}/attempt=") and k.endswith(".parquet") for k in keys)
-            assert f"{prefix}/runs/{run}/rank={rank}/incidents.json" in keys
         sizes = {
             k: bucket.client.head_object(Bucket=bucket.name, Key=k)["ContentLength"]
             for k in keys
@@ -203,9 +203,6 @@ def test_runs_stream_to_s3_and_a_killed_server_resumes_without_losing_or_repeati
             stored = bucket.records(prefix, run, rank)
             assert [r["step"] for r in stored] == list(range(130))
             assert all(r["rank"] == rank for r in stored)
-            incidents = bucket.json(f"{prefix}/runs/{run}/rank={rank}/incidents.json")
-            assert incidents["last_step"] == 129 and incidents["rank"] == rank
-            assert any(i["kind"] == "grad_spike" and i["step"] == 100 for i in incidents["incidents"])
         status_key = f"{prefix}/runs/{run}/watchdog.json"
         status = wait_for(  # written by the watchdog's next look
             "the status of all three ranks",
@@ -221,7 +218,6 @@ def test_runs_stream_to_s3_and_a_killed_server_resumes_without_losing_or_repeati
         write_steps(files[1], run, 1, range(130, 150))
         assert FlightSender(files[1], server.grpc, run, 1).close(30) is True
         assert [r["step"] for r in bucket.records(prefix, run, 1)] == list(range(150))  # none lost, none twice
-        assert bucket.json(f"{prefix}/runs/{run}/rank=1/incidents.json")["last_step"] == 149
         # Rank 10 resends everything: all of it is already stored, so nothing is written again.
         before = bucket.keys(f"{prefix}/runs/{run}/rank=10/")
         offset_path(files[10]).unlink()

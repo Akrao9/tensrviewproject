@@ -1,22 +1,15 @@
-"""The Python detectors' outputs, frozen as files, and both detector paths held to them.
+"""The Python detectors' outputs, frozen as files, and the Python detectors held to them.
 
 `golden/` has one file per record set. It holds what `tensorquill.build_evidence(records)`,
 the Python detectors, gave for `incidents`, `not_checked`, `kind_checks` (what was checked),
-`run_state` and the per-step MoE `samples`. The Python detectors are to be deleted once the Rust ones do the same work, and
-from then on these files are the reference. Until then each file is checked twice:
+`run_state` and the per-step MoE `samples`. The Python detectors are the one engine: each file is
+the reference the detectors are held to, so a change to a rule shows here as a file that no longer
+matches. Until Nov 30, 2026 the files also held the Rust detectors to the same output; that check
+went with the Rust detectors.
 
-- the Python path still gives it, which keeps the files honest while the Python code exists;
-- the Rust path (`detectors="rust"`) gives the same, compared as the parity tests compare
-  (`differences`: numbers to 1e-12, a NaN in Python as `null` in Rust). Its `samples` are
-  made in Rust too (`tensorquill-server detect --samples`), and held to the files by the
-  same rule. test_server_detect.py compares them with the live Python samples with no
-  tolerance; a file may have been written on another platform, so here the last digits of
-  a number are allowed to differ.
-
-The record sets are `CASES` of test_server_detect.py and the seven Gate 1 fixtures, made here
+The record sets are `CASES` of `_cases.py` and the seven Gate 1 fixtures, made here
 by `experiments/moe-bakeoff/generate.py` and passed through the SDK's writer and reader as
-that script does it (its `artifacts/` folder is not in the repository). The two places where
-the paths differ on purpose, pinned at the end of test_server_detect.py, are not frozen.
+that script does it (its `artifacts/` folder is not in the repository).
 
 A file is strict JSON with sorted keys, one incident, check or sample to a line:
 
@@ -38,9 +31,7 @@ It rewrites the files that no longer hold what the Python detectors give, adds t
 ones, removes those of cases that are gone, and then runs the tests on the result. Read the
 diff before committing it.
 
-Needs `pyarrow` (the `flight` extra), because the record sets are built in modules that send
-to the server. The Rust half also needs the server binary
-(`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`).
+Needs neither pyarrow nor the server binary.
 """
 
 from __future__ import annotations
@@ -58,19 +49,15 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("pyarrow.flight")
+import tensorquill
 
-import tensorquill  # noqa: E402
-
-from test_flight_e2e import BINARY  # noqa: E402
-from test_server_detect import CASES  # noqa: E402
-from test_server_detectors import differences  # noqa: E402
+from _cases import CASES
 
 GOLDEN = Path(__file__).resolve().parent / "golden"
 GENERATE = Path(__file__).resolve().parents[2] / "experiments" / "moe-bakeoff" / "generate.py"
 FROZEN = ("incidents", "kind_checks", "not_checked", "run_state", "samples")
 TAG = "$float"
-TOLERANCE = 1e-12  # relative, as `differences` has it
+TOLERANCE = 1e-12  # relative
 HASH_DIGITS = 9
 REWRITE = "if the change is meant, rewrite the files with `pytest tests/test_golden.py --write-golden` and read the diff"
 
@@ -256,19 +243,10 @@ def test_the_python_detectors_still_give_the_golden_file(name):
     assert brief([d for key in FROZEN for d in changes(held[key], now[key], key)]) == [], REWRITE
 
 
-@pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
-@pytest.mark.parametrize("name", NAMES)
-def test_the_rust_detectors_give_the_golden_file(name):
-    held = untagged(golden(name))
-    rust = tensorquill.build_evidence(records(name), detectors="rust", server_binary=BINARY)
-    assert rust["detectors"] == "rust"
-    assert brief([d for key in FROZEN for d in differences(held[key], rust.get(key, []), key)]) == []
-
-
 # --- the rules the files are written and compared by ----------------------------------------
 
 
-def test_a_nan_and_an_infinity_are_tagged_in_a_file_and_floats_again_for_the_rust_comparison():
+def test_a_nan_and_an_infinity_are_tagged_in_a_file_and_read_back_as_floats():
     incident = {"value": float("nan"), "limits": (float("inf"), float("-inf")), "text": "nan", "none": None}
     written = text(tagged({"case": "x", "incidents": [incident], "not_checked": []}))
     assert written == (
@@ -278,8 +256,6 @@ def test_a_nan_and_an_infinity_are_tagged_in_a_file_and_floats_again_for_the_rus
     )
     back = untagged(parsed(written))["incidents"][0]
     assert math.isnan(back["value"]) and back["limits"] == [math.inf, -math.inf] and back["text"] == "nan"
-    # The server writes all three as `null`.
-    assert differences(back, {"value": None, "limits": [None, None], "text": None, "none": None}) == []
     with pytest.raises(ValueError, match="strict JSON"):
         parsed('{"value": NaN}')
 

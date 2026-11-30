@@ -1,7 +1,10 @@
 """Every incident kind's class (invariant, anomaly, observation), on every incident and in the
-run state: one table per language, kept identical, and observations never make a run worse.
+run state: one table per language (`evidence.INCIDENT_CLASSES` and the server's, in
+`server/src/watchdog.rs`, which classes its own status's incidents and its run state), kept
+identical, and observations never make a run worse.
 
-The server half needs `pyarrow` and the server binary.
+The server half needs `pyarrow` and the server binary; there each rank's report is the judge's
+(`test_watch_all_ranks.Run`), and the server's run state is judged from those reports.
 """
 
 from __future__ import annotations
@@ -80,7 +83,7 @@ def test_a_kind_this_version_does_not_know_has_no_class():
 
 def test_every_incident_carries_its_class_right_after_its_kind():
     sys.path.insert(0, str(Path(__file__).parent))
-    from test_server_detectors import everything
+    from _records import everything
 
     incidents = tensorquill.build_evidence(everything())["incidents"]
     assert len({i["kind"] for i in incidents}) == 10
@@ -243,7 +246,7 @@ def test_a_cross_rank_observation_only_python_sees_leaves_the_states_equal(tmp_p
     run = twa.Run(tmp_path, *twa.FAST, *QUICK_STATUS)
     senders = [run.keep_open(rank, throttled(twa, 0, peak_gib=peak)) for rank, peak in ((0, 3.0), (1, 6.0))]
     found = wait_for_state(run, "healthy")
-    assert found["reasons"] == []  # the server sees one rank at a time
+    assert found["reasons"] == []  # the server's run state has no comparison of memory across ranks
     evidence, _ = twa.look(run, tmp_path / "a")
     [imbalance] = evidence["run_incidents"]
     assert (imbalance["kind"], imbalance["class"]) == ("memory_imbalance", "observation")

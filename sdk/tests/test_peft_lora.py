@@ -22,10 +22,8 @@ collects everywhere and skips test by test where either is absent.
 
 from __future__ import annotations
 
-import os
 import time
 import warnings
-from pathlib import Path
 
 import pytest
 import torch
@@ -190,15 +188,9 @@ def test_a_healthy_lora_run_raises_nothing(monkeypatch):
 
 def test_both_engines_raise_nothing_on_a_healthy_lora_run(monkeypatch):
     transformers, peft = _libraries(monkeypatch)
-    pytest.importorskip("pyarrow")
-    binary = os.environ.get("TENSORQUILL_SERVER_BIN")
-    if not binary or not Path(binary).exists():
-        pytest.skip("no tensorquill-server binary named by TENSORQUILL_SERVER_BIN")
     records = _healthy(_lora_model(transformers, peft))
     python = ev.build_evidence(records, detectors="python")
-    rust = ev.build_evidence(records, detectors="rust", server_binary=binary)
-    assert rust["detectors"] == "rust"
-    assert python["incidents"] == [] and rust["incidents"] == []
+    assert python["incidents"] == []
 
 
 # ---- the probe's head --------------------------------------------------------------------------
