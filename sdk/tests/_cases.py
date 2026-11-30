@@ -4,15 +4,15 @@ Moved here from `test_server_detect.py` by lane 4H on Nov 30, 2026, unchanged (t
 order, the same records), so that the golden files keep their record sets when the Rust detectors' tests go.
 `test_server_detect.py` imports `CASES` back, so `from test_server_detect import CASES` works as before.
 
-Nothing here builds a Gate 1 record (`GATE_FIXTURES` stays in `test_server_detect.py`). Limit: the data
-cases come from `test_data_server.py`, which skips its whole module without `pyarrow.flight`, so a module
-that imports `CASES` is skipped without pyarrow until those generators move too.
+Nothing here builds a Gate 1 record (`GATE_FIXTURES` stays in `test_server_detect.py`). The data cases
+come from `_data_cases.py` (moved out of `test_data_server.py` on Nov 30, 2026), so this module needs no
+`pyarrow`.
 """
 
 from __future__ import annotations
 
 import test_attention
-import test_data_server
+import _data_cases
 import test_evidence_system
 from _records import edges, everything, moe_edges, one_parameter, record, wobble
 from test_update_size import UPDATE_CASES
@@ -51,12 +51,12 @@ def growing(stretches) -> list[list[dict]]:
 def cases() -> dict[str, list[dict]]:
     out = {"everything": everything(), "one parameter": one_parameter(), "moe edges": moe_edges()}
     out.update({f"edge {name}": records for name, records in edges().items()})
-    stretches = test_data_server.attempts()
+    stretches = _data_cases.attempts()
     out.update({
         f"data, up to {name}": records
         for (name, _), records in zip(stretches, growing(records for _, records in stretches))
     })
-    out.update({f"data edge {name}": records for name, records in test_data_server.edges().items()})
+    out.update({f"data edge {name}": records for name, records in _data_cases.edges().items()})
     out["attention"] = test_attention.parity_run()
     out.update({f"attention edge {run}": test_attention.edge_run(run) for run in ("a", "b")})
     out.update({f"resumes, {n + 1} attempts written": records for n, records in enumerate(growing(lr_resumes()))})
@@ -66,13 +66,13 @@ def cases() -> dict[str, list[dict]]:
     out.update({f"system edge {name}": records for name, records in test_evidence_system.edges().items()})
     # Too few probes (checked, without enough history), and resumes with nothing to compare.
     out["attention, the first probes"] = test_attention.parity_run()[:30]
-    row, tag = test_data_server.row, test_data_server.tag
+    row, tag = _data_cases.row, _data_cases.tag
     out["a resume after a rollback"] = (
         [row(s, 1, tag(s)) for s in range(30)] + [row(s, 2, f"b-{s}") for s in range(10, 15)]
         + [row(s, 3, tag(s)) for s in range(20, 25)]
     )
     unloadable = [row(s, 1, tag(s)) for s in range(10)]
-    unloadable[3]["checkpoint"] = {"save": {"components": test_data_server.FULL, "after_step": 30}}
+    unloadable[3]["checkpoint"] = {"save": {"components": _data_cases.FULL, "after_step": 30}}
     out["a resume from a checkpoint it cannot have loaded"] = unloadable + [row(s, 2, tag(s)) for s in range(5, 12)]
     out["no run id and no attempt"] = [{"step": s, "ts": float(s), "grad_norm": wobble(s)} for s in range(30)]
     # The size of the optimizer's update: each branch of its rule, and what could not be read.
