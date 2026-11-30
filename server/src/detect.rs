@@ -203,62 +203,8 @@ pub const PORTED: [&str; 26] = [
 /// The kinds only `python -m tensorquill` reports: their sources never reach the server.
 pub const NOT_PORTED: [&str; 3] = ["collective_hang", "collective_desync", "traincheck_violation"];
 
-/// What each incident kind claims, as `INCIDENT_CLASSES` in `evidence.py` (the reference, and
-/// `test_incident_classes.py` holds the two identical): `invariant` (should never happen, by a
-/// fixed rule), `anomaly` (judged against the run's own baseline) or `observation` (context that
-/// claims no failure). Every kind either language reports, the server's or not, is here.
-pub const INCIDENT_CLASSES: [(&str, &str); 33] = [
-    ("moe_imbalance", "anomaly"),
-    ("starved_experts", "anomaly"),
-    ("grad_spike", "anomaly"),
-    ("update_spike", "anomaly"),
-    ("stalled_weights", "invariant"),
-    ("repeated_steps", "invariant"),
-    ("loss_scale_trouble", "invariant"),
-    ("resume_lr_change", "observation"),
-    ("resume_data_mismatch", "observation"),
-    ("resume_incomplete", "observation"),
-    ("data_stalled", "invariant"),
-    ("epoch_order_repeated", "invariant"),
-    ("duplicate_batches", "invariant"),
-    ("activation_spike", "anomaly"),
-    ("activation_drift", "anomaly"),
-    ("dead_activations", "anomaly"),
-    ("attention_collapse", "anomaly"),
-    ("attention_uniform", "anomaly"),
-    ("attention_logit_growth", "anomaly"),
-    ("non_finite", "invariant"),
-    ("replica_drift", "invariant"),
-    ("memory_growth", "anomaly"),
-    ("memory_pressure", "observation"),
-    ("allocator_retries", "observation"),
-    ("hardware_errors", "invariant"),
-    ("gpu_throttled", "observation"),
-    ("input_starvation", "anomaly"),
-    ("memory_imbalance", "observation"),
-    ("job_stalled", "observation"),
-    ("rank_silent", "observation"),
-    ("collective_hang", "invariant"),
-    ("collective_desync", "invariant"),
-    ("traincheck_violation", "invariant"),
-];
-
-/// The class of an incident kind, or None for a kind this version does not know.
-pub fn incident_class(kind: &str) -> Option<&'static str> {
-    INCIDENT_CLASSES
-        .iter()
-        .find(|(known, _)| *known == kind)
-        .map(|(_, class)| *class)
-}
-
-/// Puts `class` on each incident of a known kind.
-pub fn with_classes(incidents: &mut [Value]) {
-    for incident in incidents {
-        if let Some(class) = incident["kind"].as_str().and_then(incident_class) {
-            incident["class"] = json!(class);
-        }
-    }
-}
+// The class table and its two functions live in `watchdog.rs` since Nov 30, 2026 (one-engine contract I9).
+pub use crate::watchdog::{incident_class, with_classes, INCIDENT_CLASSES};
 
 /// What each input count counts, as a report names it under `needs`: `INPUT_NEEDS` in
 /// `evidence.py`, which is the reference.

@@ -2554,6 +2554,65 @@ pub struct RankReport {
     pub behind: bool,
 }
 
+/// What each incident kind claims, as `INCIDENT_CLASSES` in `evidence.py` (the reference, and
+/// `test_incident_classes.py` holds the two identical; it reads this file as text): `invariant` (should never happen, by a
+/// fixed rule), `anomaly` (judged against the run's own baseline) or `observation` (context that
+/// claims no failure). Every kind either language reports, the server's or not, is here.
+/// Here since Nov 30, 2026 (one-engine contract I9): the run state and the status's incidents read it
+/// whichever engine judged the ranks, and `detect.rs` takes it from here until its rules go.
+pub const INCIDENT_CLASSES: [(&str, &str); 33] = [
+    ("moe_imbalance", "anomaly"),
+    ("starved_experts", "anomaly"),
+    ("grad_spike", "anomaly"),
+    ("update_spike", "anomaly"),
+    ("stalled_weights", "invariant"),
+    ("repeated_steps", "invariant"),
+    ("loss_scale_trouble", "invariant"),
+    ("resume_lr_change", "observation"),
+    ("resume_data_mismatch", "observation"),
+    ("resume_incomplete", "observation"),
+    ("data_stalled", "invariant"),
+    ("epoch_order_repeated", "invariant"),
+    ("duplicate_batches", "invariant"),
+    ("activation_spike", "anomaly"),
+    ("activation_drift", "anomaly"),
+    ("dead_activations", "anomaly"),
+    ("attention_collapse", "anomaly"),
+    ("attention_uniform", "anomaly"),
+    ("attention_logit_growth", "anomaly"),
+    ("non_finite", "invariant"),
+    ("replica_drift", "invariant"),
+    ("memory_growth", "anomaly"),
+    ("memory_pressure", "observation"),
+    ("allocator_retries", "observation"),
+    ("hardware_errors", "invariant"),
+    ("gpu_throttled", "observation"),
+    ("input_starvation", "anomaly"),
+    ("memory_imbalance", "observation"),
+    ("job_stalled", "observation"),
+    ("rank_silent", "observation"),
+    ("collective_hang", "invariant"),
+    ("collective_desync", "invariant"),
+    ("traincheck_violation", "invariant"),
+];
+
+/// The class of an incident kind, or None for a kind this version does not know.
+pub fn incident_class(kind: &str) -> Option<&'static str> {
+    INCIDENT_CLASSES
+        .iter()
+        .find(|(known, _)| *known == kind)
+        .map(|(_, class)| *class)
+}
+
+/// Puts `class` on each incident of a known kind.
+pub fn with_classes(incidents: &mut [Value]) {
+    for incident in incidents {
+        if let Some(class) = incident["kind"].as_str().and_then(incident_class) {
+            incident["class"] = json!(class);
+        }
+    }
+}
+
 const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 
 /// The run state of `run_state` in `evidence.py` (the reference), from this server's own view:
@@ -2568,7 +2627,7 @@ const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 /// other than `active` or `finished` (a stall among them: the stream cannot tell a hang from a
 /// pause). A reader of a `watchdog.json` that is no longer being rewritten must not trust it:
 /// Python calls such a status old, and the run state unknown. Each incident's class comes from
-/// its kind ([`crate::detect::incident_class`]): observations are listed under `observations`,
+/// its kind ([`incident_class`]): observations are listed under `observations`,
 /// a reason whose state is `healthy`, and every other kind, an unknown one among them, makes the
 /// run unhealthy.
 pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bool) -> Value {
@@ -2640,7 +2699,7 @@ pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bo
     );
     let (observed, counted): (Vec<String>, Vec<String>) = listed
         .into_iter()
-        .partition(|kind| crate::detect::incident_class(kind) == Some("observation"));
+        .partition(|kind| incident_class(kind) == Some("observation"));
     let distinct = |all: &[String]| {
         let mut seen = std::collections::HashSet::new();
         all.iter()
@@ -2841,7 +2900,7 @@ pub fn incidents(status: &Value) -> Vec<Value> {
         incident.extend(duplicates.clone());
         found.push(Value::Object(incident));
     }
-    crate::detect::with_classes(&mut found);
+    with_classes(&mut found);
     found
 }
 
