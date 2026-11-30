@@ -454,6 +454,31 @@ def test_a_change_of_drift_tolerance_with_a_stop_before_the_object_is_made_good_
         assert three.stop() == 0, three.said()
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFO on this system")
+def test_a_fifo_in_a_parts_place_with_the_real_command_is_waited_at_and_sigterm_stops_it(tmp_path):
+    """Round 4, item 2: a FIFO named as rank 0's next part, under the real command. The judge says one line and waits
+    at it while rank 1 goes on, and SIGTERM stops the command within its limits."""
+    records = tmp_path / "records"
+    records.mkdir()
+    for rank, own in _two_ranks(60).items():
+        _write(records, "two", rank, own)
+    served = Served(tmp_path, records, tmp_path / "store")
+    try:
+        served.wait_for(lambda: judged(served.store, "two", {0: 59, 1: 59}), "both ranks judged")
+        folder = served.store / "runs" / "two" / "rank=0"
+        attempt = next(folder.glob("attempt=*"))
+        os.mkfifo(attempt / "part-00000060-00000069.parquet")
+        served.wait_for(lambda: any("is not a regular file" in line for line in served.err), "the judge's line")
+        time.sleep(1)
+        assert len([line for line in served.err if "is not a regular file" in line]) == 1, served.said()
+        began = time.monotonic()
+        assert served.stop(timeout=90) == 0, served.said()
+        assert time.monotonic() - began < 70
+    finally:
+        if served.process.poll() is None:
+            served.kill()
+
+
 class _Writer:
     """Two ranks' files written at about 20 steps a second each, as a training job writes them."""
 

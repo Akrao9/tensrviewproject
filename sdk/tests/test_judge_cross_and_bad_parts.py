@@ -22,7 +22,7 @@ import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 
-from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, judged, serve_env
+from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, judged, serve_env, stored_rows
 from _records import differences
 from test_judge_worker import _expected_cross, _write
 
@@ -557,3 +557,167 @@ def test_reads_do_not_grow_with_the_looks_when_a_trailing_rank_sends_only_gather
     finally:
         jd.PART_READS = None
     assert max(reads) <= 3, reads  # rank 2's new part (rarely two), never every rank's
+
+
+def _resumed(first: int, resume_at: int, last: int, second_launch: str, every: int) -> dict[int, list[dict]]:
+    """Two ranks: attempt 1 under launch L1 at steps 0 .. `first` - 1, then attempt 2, under `second_launch`, from step
+    `resume_at` to `last` - 1; a replica observation every `every` steps (group [0, 1]), rank 1 off at step 6 of
+    attempt 2, and a batch hash of each rank's own."""
+    out = {}
+    for rank in (0, 1):
+        records = []
+        for attempt, launch, steps in ((1, "L1", range(first)), (2, second_launch, range(resume_at, last))):
+            for step in steps:
+                record = {"schema_version": 1, "run_id": RUN, "rank": rank, "attempt": attempt, "step": step,
+                          "ts": float(attempt * 10_000 + step), "loss": 1.0, "grad_norm": 1.0 + 0.01 * (step % 7),
+                          "data": {"batches": 1, "epoch": 0, "data_rank": rank, "batch_hash": f"v2:{rank}-{attempt}-{step}"}}
+                if step % every == 0:
+                    off = 0.5 if (rank, attempt, step) == (1, 2, resume_at + 6 - (resume_at + 6) % every) else 0.0
+                    record["replica"] = {"v": 1, "launch": launch, "group": [0, 1],
+                                         "params": {"w": {"fp": [1.0 + off, 2.0, 0.25]}}}
+                records.append(record)
+        out[rank] = records
+    return out
+
+
+@pytest.mark.parametrize("second_launch", ["L2", "L1"])
+@pytest.mark.parametrize("case", ["80 steps", "400 steps", "10 steps from 0"])
+def test_a_resume_with_a_rank_one_part_behind_makes_no_remake_and_sends_the_object_at_every_look(server, case,
+                                                                                                    second_launch):
+    """Round 4, item 1, the reviewer's three cases, under a new launch (L2) and under the same one (L1): attempt 1,
+    then attempt 2 back at an earlier step, written a part at a time with one rank a part behind the other. The
+    trailing rank's attempt-1 steps never make it past the new launch's steps: no remake, every look at which a
+    rank got rows sends the object, and the object is the Python functions' on the files at every look; a look
+    reads its new parts, and the whole rank twice when a resume makes it a start-over."""
+    first, resume_at, last, every, chunk, lead = {
+        "80 steps": (80, 40, 120, 10, 10, 0),
+        "400 steps": (400, 200, 440, 10, 40, 0),
+        "10 steps from 0": (10, 0, 10, 2, 2, 0),
+    }[case]
+    records = _resumed(first, resume_at, last, second_launch, every)
+    chunks = {rank: [own[i:i + chunk] for i in range(0, len(own), chunk)] for rank, own in records.items()}
+    looks = len(chunks[0]) + 1
+    for rank in (0, 1):
+        (server.records / f"{RUN}.rank{rank}.jsonl").write_text("", encoding="utf-8")
+    server.start()
+    judge = server.judge()
+    puts: list[str] = []
+    real = judge.put
+
+    def put(path, body):
+        if path.endswith("/cross-rank"):
+            puts.append(path)
+        return real(path, body)
+
+    judge.put = put
+    written = {0: 0, 1: 0}
+    jd.PART_READS = []
+    reads: list[tuple[int, int]] = []
+    try:
+        for look in range(looks):
+            for rank in (0, 1):
+                upto = look + 1 if rank == lead else look  # the other rank a part behind
+                for index in range(written[rank], min(upto, len(chunks[rank]))):
+                    _write(server.records, RUN, rank, chunks[rank][index], mode="a")
+                written[rank] = min(upto, len(chunks[rank]))
+            wanted = {rank: sum(len(c) for c in chunks[rank][:written[rank]]) for rank in (0, 1)}
+            _wait(lambda: all(_stored(server, rank) == wanted[rank] for rank in (0, 1)), "the written rows stored")
+            before_puts, before_reads = len(puts), len(jd.PART_READS)
+            rebuilds = sum(judge.ranks[(RUN, r)].rebuilds for r in (0, 1) if (RUN, r) in judge.ranks)
+            judge.look()
+            got_rows = bool(len(jd.PART_READS) - before_reads)
+            assert judge.runs.get(RUN) is None or judge.runs[RUN].remakes == 0, f"look {look}: a remake"
+            if got_rows:
+                assert len(puts) > before_puts, f"look {look}: rows came and no object was sent"
+                assert _object_right(server) or not _wait_right(server), f"look {look}: {_object_wrong(server)[:4]}"
+            rebuilt = sum(judge.ranks[(RUN, r)].rebuilds for r in (0, 1) if (RUN, r) in judge.ranks) - rebuilds
+            reads.append((len(jd.PART_READS) - before_reads, rebuilt))
+    finally:
+        jd.PART_READS = None
+    parts = max(len(ev._parquet_parts(server.folder(rank), rank)) for rank in (0, 1))
+    for count, rebuilt in reads:
+        assert count <= 2 + rebuilt * 2 * parts, reads  # its new parts, and a start-over's two readings of a rank
+    assert sum(1 for count, rebuilt in reads if rebuilt) <= 2, reads
+
+
+def _stored(server: Server, rank: int) -> int:
+    return len(stored_rows(server.store, RUN, rank)) if server.folder(rank).exists() else 0
+
+
+def _wait_right(server: Server, timeout: float = 10.0) -> bool:
+    """Whether the status, rewritten a moment after the PUT, comes to hold the right object: False when it does."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _object_right(server):
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_a_remake_that_waits_says_so_in_the_status_and_its_wait_falls_back(server, monkeypatch):
+    """Round 4, item 1: while a remake waits its turn, the last object taken whole is sent again with
+    `remake_pending: true` beside its honest `covers`; and the count of remakes in a row, which sets the wait, falls
+    back to one once 64 looks pass with none."""
+    _written(server, 60, of=120)
+    judge = server.judge()
+    _looks(judge, lambda: _object_right(server), "the first object", server=server)
+    held = judge.runs[RUN]
+    held.replica.spoiled = True
+    held.remakes, held.remake_look, held.last_remake = 6, judge.looks + 50, judge.looks
+    more = _plain(120)
+    _write(server.records, RUN, 0, more[0][60:], mode="a")
+    _wait(lambda: server.stored_through(0, 119), "rank 0's new steps stored")
+    judge.look()
+    _wait(lambda: (server.status().get("replica") or {}).get("remake_pending") is True, "the status saying a remake waits")
+    replica = server.status()["replica"]
+    assert replica["covers"] == {"0": [1, 59], "1": [1, 59]}  # honest: what the object covers
+    assert RUN in judge.dirty
+    judge.looks = held.remake_look + 70  # 64 looks and more with no remake since the last
+    judge.look()
+    assert judge.runs[RUN].remakes == 1 and judge.runs[RUN].remake_look == judge.looks  # one look after this one
+    _wait(lambda: "remake_pending" not in (server.status().get("replica") or {}) and _object_right(server),
+          "the object made again, without the mark")
+
+
+def _fifo_in_place(server: Server, rank: int, name: str) -> Path:
+    path = server.folder(rank) / "attempt=1" / name
+    os.mkfifo(path)
+    return path
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFO on this system")
+def test_a_fifo_in_a_parts_place_never_blocks_a_rebuild_or_a_rank_read_for_the_object(server):
+    """Round 4, item 2: a FIFO named as a part. A rebuild (its footer read) and the read of a rank left alone at the
+    start, for its run's object, each return at once with the one line, and the rank waits at it."""
+    import threading
+
+    _written(server, 60, of=120)
+    said: list[str] = []
+    judge = server.judge(said)
+    _looks(judge, lambda: judged(server.store, RUN, {0: 59, 1: 59}) and _object_right(server), "both judged",
+           server=server)
+    fifo = _fifo_in_place(server, 0, "part-00000060-00000069.parquet")
+    state = judge.ranks[(RUN, 0)]
+    done = threading.Event()
+    threading.Thread(target=lambda: (judge.rebuild(RUN, 0, server.folder(0), state), done.set()), daemon=True).start()
+    assert done.wait(10), "the rebuild blocked on the FIFO"
+    assert state.waits_at == "attempt=1/part-00000060-00000069.parquet"
+    assert len([line for line in said if "is not a regular file" in line]) == 1, said
+    # The skipped rank: a judge started afresh leaves rank 0 alone (its report is current: the FIFO's name is
+    # before its newest part's), and reads it for the object when rank 1 grows.
+    fifo.unlink()
+    early = _fifo_in_place(server, 0, "part-00000010-00000011.parquet")
+    time.sleep(0.6)
+    said2: list[str] = []
+    fresh = server.judge(said2)
+    fresh.look()
+    assert fresh.ranks[(RUN, 0)].skipped is not None
+    more = _plain(120)
+    _write(server.records, RUN, 1, more[1][60:], mode="a")
+    _wait(lambda: server.stored_through(1, 119), "rank 1's new steps stored")
+    finished = threading.Event()
+    threading.Thread(target=lambda: (fresh.look(), finished.set()), daemon=True).start()
+    assert finished.wait(20), "the look blocked on the FIFO"
+    assert fresh.ranks[(RUN, 0)].waits_at == "attempt=1/part-00000010-00000011.parquet"
+    assert len([line for line in said2 if "is not a regular file" in line]) == 1, said2
+    early.unlink()

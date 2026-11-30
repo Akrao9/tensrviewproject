@@ -399,8 +399,9 @@ def test_a_step_a_rank_never_gives_is_let_go_once_the_rank_is_past_it_or_ended(h
         for rank in (0, 1):
             kept.take(rank, [jd._replica_part(rows[rank])])
         given += rows
-        if how == "past":
-            kept.look_at({0: step, 1: step, 2: step + 5}, ())
+        if how == "past":  # rank 2's attempt, which named no launch, runs past the step
+            kept.look_at({0: [(0, step, frozenset({"l"}))], 1: [(0, step, frozenset({"l"}))],
+                          2: [(0, step + 5, frozenset())]}, ())
         assert differences(_expected(given), _result(kept), f"step {step}") == []
     held = [key for key, seen in kept.cells.items() if key not in kept.final]
     if how == "past":
@@ -414,6 +415,28 @@ def test_a_step_a_rank_never_gives_is_let_go_once_the_rank_is_past_it_or_ended(h
     # An observation for a step rank 2 was taken to be past spoils the comparison: it is made again from the records.
     kept.take(2, [jd._replica_part(_observed_row(2, 60, [0, 1, 2]))])
     assert kept.spoiled
+
+
+def test_past_is_judged_within_the_launch_never_from_another_attempts_steps():
+    """Round 4, item 1: a rank whose attempt 1 under launch L1 reached step 79 is not past step 50 of launch L2
+    (its attempt 2, under L2, has not come yet); it is past L1's step 50, and once its attempt 2 observed under L2 up
+    to step 60, past L2's 50 and not its 70. A rank whose newest attempt observed under a later launch is past
+    every step of an earlier one; one whose newest attempt named no launch is past what that attempt spans."""
+    kept = jd.RunReplica(ev.DRIFT_TOLERANCE)
+    kept.take(0, [jd._replica_part({**_observed_row(0, 0, [0, 1]), "replica": {**_observed_row(0, 0, [0, 1])["replica"],
+                                                                                "launch": "L1"}})])
+    kept.take(0, [jd._replica_part({**_observed_row(0, 40, [0, 1]), "attempt": 2,
+                                    "replica": {**_observed_row(0, 40, [0, 1])["replica"], "launch": "L2"}})])
+    kept.look_at({1: [(0, 79, frozenset({"L1"}))]}, ())
+    assert kept._past(1, "L1", 50) and not kept._past(1, "L2", 50)
+    kept.look_at({1: [(0, 79, frozenset({"L1"})), (40, 60, frozenset({"L2"}))]}, ())
+    assert kept._past(1, "L2", 50) and not kept._past(1, "L2", 70) and kept._past(1, "L1", 50)
+    kept.look_at({1: [(0, 79, frozenset({"L2"}))]}, ())
+    assert kept._past(1, "L1", 500)  # moved on to a later launch
+    kept.look_at({1: [(40, 90, frozenset())]}, ())
+    assert kept._past(1, "L2", 50) and not kept._past(1, "L2", 30) and not kept._past(1, "L2", 95)
+    kept.look_at({}, {1})
+    assert kept._past(1, "L2", 10**9)
 
 
 def test_a_late_gathered_spread_for_a_final_step_makes_its_share_again_without_spoiling():
