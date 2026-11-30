@@ -60,7 +60,7 @@ async fn what_is_held_is_read_while_the_rank_buffer_lock_is_held() {
         first_step: 0,
         last_step: 2,
     });
-    // The rank buffer locked, as a flush or a rebuild of the rank's detectors holds it.
+    // The rank buffer locked, as a flush holds it.
     let buffer = ingest.buffer(&(run.to_string(), 0));
     let guard = buffer.lock().await;
     let read = {

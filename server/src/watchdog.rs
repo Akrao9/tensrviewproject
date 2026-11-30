@@ -4952,7 +4952,7 @@ mod tests {
 
     #[test]
     fn a_report_of_an_earlier_attempt_does_not_make_the_rank_judged() {
-        // RS04. The rank's detectors reported on attempt 1; attempt 2 has been seen in the beats
+        // RS04. The rank's report is of attempt 1; attempt 2 has been seen in the beats
         // and has stored nothing. The cached report is not about what the status shows.
         let t0 = Instant::now();
         let dog = Watchdog::new(config(60));

@@ -32,7 +32,8 @@
 //! Nov 24, 2026): a value logged with an explicit step, which is the x of a series and not a training
 //! step. Such rows are taken out of their batch before the step watermark is looked at, so they never
 //! raise it (D8) and are never progress: not the rank's `last_step`, not the step the watchdog is
-//! given, and never a row the detectors read, live or in a replay (Q4 a). They are deduplicated by
+//! given, and never in a part (Q4 a; until Nov 30, 2026 also never a row the server's own detectors read,
+//! live or in a replay). They are deduplicated by
 //! `(run_id, rank, attempt, seq)` against the attempt's own `seq` watermark; a row at or below it is
 //! dropped and counted as `scalars_not_newer` on the rank's entry. They are stored as
 //! `attempt=<a>/scalars-<first_seq:08>-<last_seq:08>.parquet`, created only if no object has that
@@ -1252,8 +1253,7 @@ impl Ingest {
     /// What the rank's buffer holds and has not stored (`WAVE_AN_CONTRACT.md` section 4: the rows above
     /// `stored_through`), for the read API: none when it holds no step row, or this server holds nothing
     /// of the rank (a read-only server, another server's run, a run let go of). Read from the copy kept
-    /// beside the buffer, so it never waits for the rank buffer lock (a flush, a rebuild of the rank's
-    /// detectors): it takes two standard mutexes, each for one read, and may be a batch behind a flush
+    /// beside the buffer, so it never waits for the rank buffer lock (a flush): it takes two standard mutexes, each for one read, and may be a batch behind a flush
     /// in progress.
     pub fn held(&self, run_id: &str, rank: i32) -> Option<Held> {
         let held = locked(&self.held).get(&(run_id.to_string(), rank)).cloned()?;
@@ -1484,7 +1484,7 @@ impl Ingest {
             }
         }
         // The scalar-only rows never meet the step watermark and are never progress: not the rank's
-        // `last_step`, not the step given to the watchdog, never a step the detectors read.
+        // `last_step`, not the step given to the watchdog, never in a part.
         for (attempt, batch) in scalar_pieces {
             let (discarded, kept) = self.accept_scalars(key, attempt, batch, buffer).await?;
             taken.scalars_not_newer += discarded;
@@ -2688,8 +2688,8 @@ impl Ingest {
     }
 
     /// Lets go of every run that has been settled for `evict_after` (RS13). Until Nov 19, 2026 a
-    /// long-lived server kept every run it had seen: each rank's buffer and detectors, its
-    /// report, the batch hashes, the manifest, the watchdog's clocks, and rebuilt every run's status
+    /// long-lived server kept every run it had seen: each rank's buffer and detectors (the server's own, until
+    /// Nov 30, 2026), its report, the batch hashes, the manifest, the watchdog's clocks, and rebuilt every run's status
     /// at every pass. A run is let go of as a restart lets it go: a restarted server does not take
     /// up a finished or abandoned run either, and a rank of it that comes back is taken as after a
     /// restart (its watermark read from the store, its detectors rebuilt from the store, the
@@ -3325,10 +3325,9 @@ const KEY_COLUMNS: [(&str, DataType); 5] = [
 /// The row versions (`schema_version`) this server stores: 0 and 1, a protocol 4 sender's (0 is what `flight.py` wrote for a record
 /// that named none), and 2, a row of protocol 5's layout (`WAVE_AL_CONTRACT.md` section 3, D7, from
 /// Nov 24, 2026). Live, a row of any other version is dropped and counted under
-/// `unsupported_schema_version` (RS10, decided by the author on Nov 20, 2026); offline, it refuses
-/// the input. One list for both, so a row the server stores is always one `detect` reads. Live, a
-/// batch of metadata version 1 may hold only 0 and 1 of them (`ROW_VERSIONS`); the offline modes
-/// read Arrow streams that carry no batch metadata, so they take this whole list.
+/// `unsupported_schema_version` (RS10, decided by the author on Nov 20, 2026). A batch of metadata
+/// version 1 may hold only 0 and 1 of them (`ROW_VERSIONS`). (Until Nov 30, 2026 the offline modes of
+/// `detect` refused their input for any other version, from this same list.)
 pub const SUPPORTED_ROW_VERSIONS: [i32; 3] = [0, 1, 2];
 
 /// The key under which rows of a version this server does not read are counted.
@@ -3753,8 +3752,7 @@ pub struct DecodedBatch {
     /// The batch metadata's version.
     pub schema_version: i64,
     pub end_byte_offset: i64,
-    /// The step rows, cut where the attempt changes: what the rank's buffer, and then its detectors,
-    /// are given.
+    /// The step rows, cut where the attempt changes: what the rank's buffer is given.
     pub step_rows: Vec<(i64, RecordBatch)>,
     /// The scalar-only rows, cut the same way.
     pub scalar_rows: Vec<(i64, RecordBatch)>,

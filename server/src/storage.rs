@@ -772,7 +772,7 @@ impl Storage {
     /// of the rank's attempts in its order (BUG-08, wave AO; until then a folder holding only such
     /// objects was not, and a store read in numeric order left it out of the order the server then
     /// wrote, where Python's reader places it by number). The parts alone are still what
-    /// `rank_parts`, `max_step` and the replay read (D8).
+    /// `rank_parts` and `max_step` read (D8).
     pub async fn attempts_with_rows(&self, run_id: &str, rank: i32) -> Result<Vec<i64>, Error> {
         let dir = self.rank_dir(run_id, rank);
         let objects: Vec<_> = self.store.list(Some(&dir)).try_collect().await?;
@@ -1057,7 +1057,7 @@ impl Storage {
     /// the Parquet footers. Only the parts whose file name claims the highest last step are
     /// opened; a part whose name gives no step range is always opened.
     ///
-    /// The parts are those [`rank_parts`](Self::rank_parts) lists and replay reads (`part-*.parquet`),
+    /// The parts are those [`rank_parts`](Self::rank_parts) lists (`part-*.parquet`),
     /// and no other file: a row that only some other file holds would be below the watermark,
     /// dropped by ingest, and never read (RS09, lane V7, Nov 19, 2026). A part whose footer has
     /// no statistics for the step column is read for its step column.
