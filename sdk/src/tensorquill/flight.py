@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from .jsontext import loads as _json_loads
 from .identity import (
     BOUNDS, MAX_EXPECTED_RANKS, SCALAR_VERSION, SCHEMA_VERSIONS, MalformedRecordError, _shown, check, is_scalar_record,
 )
@@ -816,7 +817,7 @@ def _object_back(row: Mapping[str, Any], column: str, unread: dict[str, str]) ->
     """`row[column]` parsed as JSON when it is a JSON object, or `{}` with `unread[column]` saying why when it is
     text that does not parse or another JSON value."""
     try:
-        value = json.loads(row[column])
+        value = _json_loads(row[column])
     except (TypeError, ValueError) as error:
         unread[column] = f"{column} is not JSON text ({type(error).__name__}: {str(error)[:120]})"
         return {}
@@ -846,7 +847,7 @@ def _probe_back(row: Mapping[str, Any]) -> Any:
     """The probe from `probe_json`, with `histograms` put back first, as the capture writes it, and each
     module's `map` back on its entry (section 2.4). A row of protocol 4's layout has the whole probe in
     `probe_json`."""
-    probe = json.loads(row["probe_json"])
+    probe = _json_loads(row["probe_json"])
     if not isinstance(probe, dict):
         return probe
     histograms = row.get("probe_histograms")
@@ -939,7 +940,7 @@ def read_binding(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {"offset": 0}
     try:
-        document = json.loads(text) if text else 0
+        document = _json_loads(text) if text else 0
     except ValueError:
         return {"offset": 0}
     if isinstance(document, dict):
@@ -1063,7 +1064,7 @@ def parse_lines(
         if not line.strip():
             continue
         try:
-            record = json.loads(line)
+            record = _json_loads(line)
             ok = isinstance(record, dict) and record.get("run_id") == run_id
         except ValueError:
             ok = False
@@ -1987,7 +1988,7 @@ class FlightSender:
                         if buffer is None:
                             return
                         life["acks"] += 1
-                        document = json.loads(buffer.to_pybytes())
+                        document = _json_loads(buffer.to_pybytes())
                         offset, store_id = int(document["end_byte_offset"]), _store_of(document)
                         if probing and not answered.is_set():
                             named.append(store_id)

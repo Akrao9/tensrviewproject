@@ -88,6 +88,7 @@ from typing import Any, Mapping
 
 from . import manifest as _manifest
 from . import runs as _runs
+from .jsontext import loads as _json_loads
 from .identity import MalformedRecordError
 from .sink import is_records_path, read_records
 
@@ -552,7 +553,7 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
 
 def _open_evidence_file(path: Path, rank: int | None) -> dict[str, Any]:
     try:
-        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence = _json_loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise _runs.RunLookupError(f"{path} cannot be read as an evidence file ({error})") from None
     if isinstance(evidence, dict) and evidence.get("view") == "all_ranks" and isinstance(evidence.get("incident_groups"), list):
@@ -1289,7 +1290,7 @@ def _whole_lines(source: Path, rank: int) -> list[dict[str, Any]]:
         if not line.strip():
             continue
         try:
-            record = json.loads(line)
+            record = _json_loads(line)
         except ValueError:
             continue  # a line torn by a killed process
         if isinstance(record, dict):

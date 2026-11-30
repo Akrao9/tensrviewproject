@@ -21,6 +21,8 @@ This module imports nothing else of the package, so `capture`, `evidence`, `runs
 from __future__ import annotations
 
 import json
+
+from .jsontext import loads as _json_loads
 import math
 import os
 import re
@@ -632,7 +634,7 @@ def local_manifest_path(records_file: str | Path, run_id: str) -> Path:
 def read_manifest(path: str | Path) -> dict[str, Any] | None:
     """The manifest at `path`, or None when there is no file or it is not a JSON object."""
     try:
-        found = json.loads(Path(path).read_text(encoding="utf-8"))
+        found = _json_loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return found if isinstance(found, dict) else None

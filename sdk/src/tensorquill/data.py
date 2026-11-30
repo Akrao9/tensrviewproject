@@ -48,6 +48,8 @@ import collections
 import copyreg
 import hashlib
 import json
+
+from .jsontext import loads as _json_loads
 import numbers
 import os
 import re
@@ -1174,7 +1176,7 @@ def _json_object(raw: bytes, name: str) -> dict[str, Any]:
     except UnicodeDecodeError:
         raise _Refused("not_utf8", name) from None
     try:
-        found = json.loads(text)
+        found = _json_loads(text)
     except (ValueError, RecursionError):
         raise _Refused("not_json", name) from None
     if not isinstance(found, dict):

@@ -34,6 +34,7 @@ from typing import Any, Callable, Iterable, Mapping
 from . import manifest as _manifest
 # A record's identity fields (WAVE_AF_CONTRACT.md, section 1): checked where records are loaded,
 # before either engine is chosen, by lane F's one check (`identity.check`).
+from .jsontext import loads as _json_loads
 from .flight import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead
 from .identity import (
     MAX_EXPECTED_RANKS, MalformedRecordError, check as check_identity, in_file, in_list, in_part, is_scalar_record,
@@ -1831,7 +1832,7 @@ def read_watchdog(source: str | Path | Mapping[str, Any] | None) -> dict[str, An
         document: Any = dict(source)
     else:
         try:
-            document = json.loads(Path(source).read_text(encoding="utf-8"))
+            document = _json_loads(Path(source).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
     if not isinstance(document, dict) or document.get("schema_version") != 1 or "ranks" not in document:
@@ -3103,7 +3104,7 @@ def load_records(
             records = []
             for number, line in enumerate(read_records(path)[0].decode("utf-8").splitlines(), 1):
                 if line.strip():
-                    record = json.loads(line)
+                    record = _json_loads(line)
                     check_identity(record, in_file(path, number))
                     records.append(record)
     else:
@@ -3239,7 +3240,7 @@ def read_jsonl(path: str | Path) -> tuple[list[dict[str, Any]], int]:
         if not line.strip():
             continue
         try:
-            record = json.loads(line)
+            record = _json_loads(line)
         except ValueError:
             record = None
         if isinstance(record, dict):
@@ -3543,7 +3544,7 @@ def stored_attempt_order(rank_folder: Path) -> tuple[list[int] | None, str]:
     file lists attempts that were in the store before it, `by: "store"`) or `"numeric"` (no
     readable file: the attempts go by number, as stores written before the file existed do)."""
     try:
-        document = json.loads((rank_folder / ATTEMPT_ORDER_FILE).read_text(encoding="utf-8"))
+        document = _json_loads((rank_folder / ATTEMPT_ORDER_FILE).read_text(encoding="utf-8"))
         entries = document["attempts"]
         order = [entry["attempt"] for entry in entries]
     except (OSError, ValueError, KeyError, TypeError):
@@ -3978,7 +3979,7 @@ class _Tail:
         for number, line in enumerate(whole, self._lines + 1):
             if line.strip():
                 try:
-                    record = json.loads(line)
+                    record = _json_loads(line)
                 except ValueError:
                     record = None
                 if isinstance(record, dict):
@@ -4034,7 +4035,7 @@ class _Tail:
             for number, line in enumerate(whole, self._lines + 1):
                 if line.strip():
                     try:
-                        record = json.loads(line)
+                        record = _json_loads(line)
                     except ValueError:
                         record = None
                     if isinstance(record, dict):
@@ -5066,7 +5067,7 @@ def read_server_report(
         # where it raised out of every reader (a reviewer of lane 2P, Nov 30, 2026).
         return result("unreadable", "incidents.json is not UTF-8 text")
     try:
-        report = json.loads(text)
+        report = _json_loads(text)
     except ValueError:
         return result("unreadable", "incidents.json is not complete JSON")
     if (
