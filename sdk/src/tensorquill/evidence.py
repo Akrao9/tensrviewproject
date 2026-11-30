@@ -6956,8 +6956,8 @@ def _all_ranks_evidence(
         states.setdefault(looks[number]["state"], []).append(number)
     steps = [looks[n]["report"].get("last_step") for n in judged if isinstance(looks[n]["report"].get("last_step"), int)]
     run_ids = [str(r["run_id"]) for n in judged if (r := looks[n]["report"]).get("run_id") is not None]
-    # The thresholds each judged rank's server applied. One server judges a run, so they agree,
-    # unless it was restarted with others and some ranks have not been rebuilt since.
+    # The thresholds each judged rank's report applied. One judge judges a run, so they agree,
+    # unless it was restarted with others and some ranks have not been judged again since.
     by_thresholds = _thresholds_by_rank({number: applied_thresholds(looks[number]["report"]) for number in judged})
     evidence = {
         "view": ALL_RANKS_VIEW,
@@ -10809,8 +10809,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     differing = evidence.get("thresholds_by_rank") or ()
     if len(differing) > 1:
         usual = differing[0]["thresholds"]
-        lines.append("The judged ranks were not all judged by the same thresholds (a server restarted with others"
-                     " rebuilds a rank's report only when the rank sends again):")
+        lines.append("The judged ranks were not all judged by the same thresholds (a judge restarted with others"
+                     " judges a rank again only when the rank sends again):")
         for found in differing:
             changed = ", ".join(f"{name} {value!r}" for name, value in found["thresholds"].items()
                                 if found is differing[0] or not _same_threshold(value, usual.get(name)))
@@ -11415,8 +11415,9 @@ def _main() -> None:
         type=float,
         default=REPORT_GRACE_SECONDS,
         help="with --watch on a server's store: seconds the server's report may stay behind the stored parts "
-        "before it is called stale and the detectors run here (default: 30; a restarted server rebuilds a rank "
-        "from its whole store first, about 6 s for 64 ranks of 10,000 steps). With --rank all it is kept for each "
+        "before it is called stale and the detectors run here (default: 30; a judge started on a store it has not "
+        "judged reads each rank from its first part first: 10.7 s for one rank of 6,500 Granite records, measured on an "
+        "M1 Pro on Nov 30, 2026). With --rank all it is kept for each "
         "rank, and a stale rank is listed as unknown instead",
     )
     parser.add_argument(
