@@ -560,7 +560,7 @@ class ResumeState:
         save = checkpoint.get("save") if isinstance(checkpoint, Mapping) else None
         if isinstance(save, Mapping):
             after = _int(save.get("after_step"))
-            self.saves.append((step if after is None else after, save))
+            self.saves.append((step if after is None else after, copy.deepcopy(save)))  # not the caller's
 
     def _resumed(self, attempt: Any, resumed_at: int, first: Mapping[str, Any]) -> None:
         rank = self.rank
