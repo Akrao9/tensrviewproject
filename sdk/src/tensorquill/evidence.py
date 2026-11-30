@@ -37,6 +37,7 @@ from .identity import (
 )
 from .sink import (
     MEMBER_MOST_BYTES,
+    _inflate,
     beside_records,
     is_gzip_records,
     is_records_path,
@@ -3432,7 +3433,10 @@ class _Tail:
         smaller) are of exactly the bytes decoded, and a rewrite between two reads cannot be hashed in
         their place. Bytes after a chunk's last whole member are read again with the next chunk. A
         member of the sink's longer than the chunk is read whole once, to the length its header
-        declares, and decoded and hashed from that read. Any other chunk with no whole member (a cut
+        declares (at most `sink.MEMBER_MOST_BYTES` and a MiB), and decoded and hashed from that read: when
+        the chunk's own part of it inflates as good deflate data, once the file holds that length. If
+        that read does not decode and the file ends there, nothing complete is taken to follow the
+        offset (below), with no look ahead; with bytes past it, the look ahead below is made. Any other chunk with no whole member (a cut
         member before the next one, a member with no TQ field, one past `sink.MEMBER_MOST_BYTES`) is
         followed by a look ahead through the file, a block at a time (`read_members` to the end of the
         first complete member), and then that stretch alone is read once and decoded and hashed from
@@ -3441,10 +3445,14 @@ class _Tail:
         remembered with the file's device, inode, size, modification and change times, and later looks
         read nothing until one of them changes (a file put in its place, an append, a rewrite in place,
         which moves the change time even when the modification time is set back; also a `chmod` or a
-        `touch`, which cost one look and no restart). Each change costs one such look ahead, which
-        holds a block of 1 MiB of the tail's bytes and, for a member that completes, about twice its
-        text while its pieces are joined (`sink._inflate`), the text bounded by
-        `sink.MEMBER_MOST_BYTES`. The offset moves only past bytes hashed: a file cut short meanwhile
+        `touch`, which cost one look and no restart). Each change costs one such look, which reads the
+        tail a block of 1 MiB at a time and holds that block and, for a member that completes, about
+        twice its text while its pieces are joined (`sink._inflate`), the text bounded by
+        `sink.MEMBER_MOST_BYTES`; or, for a sink member longer than the chunk whose start inflates, its
+        declared length read whole (bounded as above). The limit: on a filesystem that reports inode 0
+        and a change time that does not move (and on Windows before Python 3.12, where `st_ctime` is
+        the creation time), a same-size, same-time replacement or rewrite of a tail not yet read is not
+        seen until the size or a time changes. The offset moves only past bytes hashed: a file cut short meanwhile
         is read as far as it holds."""
         new: list[dict[str, Any]] = []
         digest = self._digest.copy()
@@ -3465,12 +3473,21 @@ class _Tail:
                         # A member of the sink's longer than the chunk: its header gives its length, so it is
                         # read whole once and decoded from that read, with no look ahead.
                         length = _sink_member_length(chunk)
-                        if length is not None and at + length <= found.st_size:
+                        # Only for a member whose deflate data is good as far as the chunk holds it: zeros or junk
+                        # after a header (as a crash can leave) fail at once, and are not read whole.
+                        if (length is not None and at + length <= found.st_size
+                                and _inflate(io.BytesIO(chunk), 20, len(chunk), MEMBER_MOST_BYTES)[0] == "short"):
                             file.seek(at)
                             whole = file.read(length)
                             whole_got = read_members(io.BytesIO(whole), 0, len(whole))
                             if whole_got.end:
                                 chunk, got = whole, whole_got
+                            elif at + length >= found.st_size:
+                                # Not a member, and nothing past it: remembered as nothing complete, with no look
+                                # ahead over the same bytes; the next change of the file looks again. With bytes
+                                # past it (a new session's member after a cut one), the look ahead below finds them.
+                                stalled = key[:-1] + (at,)
+                                break
                     if got.end == 0:
                         ahead = 0
                         if at + len(chunk) < found.st_size:
