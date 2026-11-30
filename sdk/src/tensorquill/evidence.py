@@ -4308,14 +4308,16 @@ COLUMNS_NOT_READ_CHECK = "columns_not_read"
 
 class _ColumnsUnread:
     """For each JSON-text column a record's mark names (`flight.ColumnsNotRead`, set only by the store's reader),
-    how many records of those that count it was not read on, the first and last step, and the first reason; fed
-    the records that count in step order. A `columns_not_read` key of any other type (a `.jsonl` line written
-    with that key) is not read."""
+    how many records it was not read on, their lowest and highest step, and the reason on the lowest step (the
+    first of them in the order fed). A `RankJudge` keeps two: one fed every row of every attempt in the order
+    written, which is what the resume rules and the replica observations read (a row a later attempt rolled back
+    among them), and one fed the records that count; the rows that do not count are the difference. A
+    `columns_not_read` key of any other type (a `.jsonl` line written with that key) is not read."""
 
     __slots__ = ("columns",)
 
     def __init__(self) -> None:
-        self.columns: dict[str, list[Any]] = {}  # column -> [records, first step, last step, why]
+        self.columns: dict[str, list[Any]] = {}  # column -> [records, lowest step, highest step, why]
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ColumnsUnread":
         columns = self.columns
@@ -4328,27 +4330,43 @@ class _ColumnsUnread:
                 seen = columns.get(column)
                 if seen is None:
                     columns[column] = [1, step, step, str(why)]
-                else:
-                    seen[0] += 1
-                    seen[2] = step
+                    continue
+                seen[0] += 1
+                if step < seen[1]:
+                    seen[1], seen[3] = step, str(why)
+                seen[2] = max(seen[2], step)
         return self
 
-    def entries(self) -> list[dict[str, Any]]:
-        """The `columns_not_read` entries of `not_checked`, one a column, in `JSON_OBJECT_COLUMNS`' order."""
+    def entries(self, counted: "_ColumnsUnread | None" = None) -> list[dict[str, Any]]:
+        """The `columns_not_read` entries of `not_checked`, one a column, in `JSON_OBJECT_COLUMNS`' order, from
+        this one fed every row; `counted`, fed the records that count, gives how many were on the other rows
+        (`replaced_records`)."""
         out = []
         for column in sorted(self.columns, key=lambda c: (JSON_OBJECT_COLUMNS.index(c) if c in JSON_OBJECT_COLUMNS
                                                           else len(JSON_OBJECT_COLUMNS), c)):
             count, first, last, why = self.columns[column]
+            replaced = count - (counted.columns[column][0] if counted is not None and column in counted.columns else 0)
             kinds = list(COLUMN_KINDS.get(column, ()))
-            where = f"step {first}" if count == 1 else f"steps {first} to {last}"
+            where = f"step {first}" if first == last else f"steps {first} to {last}"
+            if replaced:
+                rows = "a row that does" if replaced == 1 else "rows that do"
+                where += (f"; {'' if replaced == count else f'{replaced} of them '}on {rows} not count (rolled back"
+                          " by a later attempt, or written again), which the resume rules and the replica comparison"
+                          " read")
             out.append({
                 "check": COLUMNS_NOT_READ_CHECK, "column": column, "kinds": kinds, "records": count,
-                "first_step": first, "last_step": last,
+                "replaced_records": replaced, "first_step": first, "last_step": last,
                 "reason": (f"{column} was stored but could not be read on {count} record{'s' if count != 1 else ''}"
                            f" ({where}; the first: {why}), so {', '.join(kinds) or 'no kind'} could not be judged"
                            f" on {'it' if count == 1 else 'them'}"),
             })
         return out
+
+
+class _RowsUnread(_ColumnsUnread):
+    """The `_ColumnsUnread` a `RankJudge` feeds every row of every attempt, in the order written."""
+
+    __slots__ = ()
 
 
 # The `not_checked` entries that leave the kinds they name `checked`: some of a kind's judgments
@@ -8868,10 +8886,11 @@ START_OVER = "start_over"
 
 
 def _arrival_mark(record: Mapping[str, Any]) -> int:
-    """Whether a record holds a replica observation (1) and a gathered spread the column holds (2):
-    the two values of a record that `feed_all`'s first reading judges for good (`_ReplicaObservations`),
-    besides its step, attempt, rank and run ID."""
-    return (_observation(record) is not None) | ((_held_spread_table(record) is not None) << 1)
+    """Whether a record holds a replica observation (1), a gathered spread the column holds (2) and the store's
+    mark of a column not read (4): the values of a record that `feed_all`'s first reading judges for good
+    (`_ReplicaObservations`, `_ColumnsUnread`), besides its step, attempt, rank and run ID."""
+    return ((_observation(record) is not None) | ((_held_spread_table(record) is not None) << 1)
+            | (isinstance(record.get(COLUMNS_NOT_READ), ColumnsNotRead) << 2))
 
 
 def _whole_run_fact(record: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -9213,6 +9232,7 @@ class RankJudge:
         self.observed = False  # whether a record of any attempt holds a replica observation
         self.resume_lr = _ResumeLr(rank)
         self.resume_state = ResumeState(rank)
+        self.unread_rows = _RowsUnread()  # every row of every attempt (`_ColumnsUnread`)
 
     def _rule_states(self) -> None:
         options = self.options
@@ -9459,6 +9479,7 @@ class RankJudge:
     def _feed_arrival(self, records: list[dict[str, Any]]) -> None:
         """Feeds the states that read every attempt the records in the order they were written."""
         self.superseded.feed(records)
+        self.unread_rows.feed(records)
         self.repeated.feed(records)
         self.replica.feed(records)
         if not self.observed:
@@ -9597,7 +9618,7 @@ class RankJudge:
             not_checked.append(layers_unread)
         # Stored columns that could not be read (`flight.ColumnsNotRead`): last, so that a kind another entry names
         # keeps that entry's reason.
-        not_checked.extend(self.unread_columns.entries())
+        not_checked.extend(self.unread_rows.entries(self.unread_columns))
         rank_checks = kind_checks(self.inputs.result(), not_checked, starve_window=options["starve_window"],
                                   update_window=options["update_window"])
         _name_starting_state(rank_checks, self.starts.starting())

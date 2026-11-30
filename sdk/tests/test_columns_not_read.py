@@ -273,6 +273,63 @@ def test_a_json_value_that_is_not_an_object_is_the_record_s_value(column, value)
     assert ev.build_evidence(stored) == ev.build_evidence(held)
 
 
+def _rolled_back(records: list[dict]) -> list[int]:
+    """The places of the rows that do not count: rolled back by a later attempt, or written again."""
+    counted = {id(r) for r in ev.resolve_attempts(records)}
+    return [i for i, r in enumerate(records) if id(r) not in counted]
+
+
+def test_a_column_not_read_on_a_row_a_later_attempt_rolled_back_is_a_check_not_made():
+    """The resume rules read the last row of each attempt's step, rolled back or not: data_json not read on attempt
+    1's step 50 of the golden set "data, up to the first row of a bad resume" turns its resume finding from the same
+    step's batch to a lookup, so the entry is there, counts the row as one that does not count, and the data kinds
+    read `unavailable`."""
+    from test_golden import records
+
+    given = records("data, up to the first row of a bad resume")
+    [at] = [i for i in _rolled_back(given) if given[i]["step"] == 50]
+    assert given[at]["attempt"] == 1 and "data" in given[at]
+    stored = unreadable(given, {at}, "data_json")
+    got, clean = ev.build_evidence(stored), ev.build_evidence(given)
+    def basis(evidence):
+        return [c["basis"] for i in evidence["incidents"] if i["kind"] == "resume_data_mismatch" for c in i["changes"]]
+
+    assert (basis(clean), basis(got)) == (["same_step"], ["lookup"])
+    entry = _entry(got, "data_json")
+    assert (entry["records"], entry["replaced_records"], entry["first_step"], entry["last_step"]) == (1, 1, 50, 50)
+    assert "on a row that does not count" in entry["reason"]
+    for kind in KINDS["data_json"]:
+        assert got["kind_checks"][kind]["value"] == "unavailable", kind
+
+
+@pytest.mark.parametrize("column", ["checkpoint_json", "data_json", "extra_json"])
+def test_each_column_not_read_on_rows_that_do_not_count_is_counted_in_every_golden_resume(column):
+    """On every golden record set with rows that do not count: the column stored unreadable on the last such row
+    alone gives the entry, on a row that does not count, and its kinds `unavailable`; on that row and on a later row
+    that counts at a step no higher (the resume's), both are counted, one of them on a row that does not count, with
+    the lowest and highest step of the two, whatever order they were written in."""
+    from test_golden import NAMES, records
+
+    seen = 0
+    for name in NAMES:
+        given = records(name)
+        rolled = _rolled_back(given)
+        if not rolled:
+            continue
+        seen += 1
+        after = next(i for i in range(rolled[-1] + 1, len(given))
+                     if i not in rolled and given[i]["step"] <= given[rolled[-1]]["step"])
+        for places, replaced in (({rolled[-1]}, 1), ({rolled[-1], after}, 1)):
+            got = ev.build_evidence(unreadable(given, places, column))
+            entry = _entry(got, column)
+            steps = [given[i]["step"] for i in places]
+            assert (entry["records"], entry["replaced_records"], entry["first_step"], entry["last_step"]) == \
+                (len(places), replaced, min(steps), max(steps)), (name, places)
+            for kind in KINDS[column]:
+                assert got["kind_checks"][kind]["value"] == "unavailable", (name, kind)
+    assert seen >= 15, seen
+
+
 def test_a_jsonl_record_with_a_columns_not_read_key_of_its_own_changes_nothing(tmp_path):
     """The key is the store's reader's mark (`flight.ColumnsNotRead`): a `.jsonl` line that carries a plain
     `columns_not_read` holds an unknown key like any other, read and written back as it is, which no rule reads, on a

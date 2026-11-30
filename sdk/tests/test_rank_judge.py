@@ -44,6 +44,7 @@ import pytest
 
 import tensorquill
 from tensorquill import evidence as ev
+from tensorquill import flight
 from test_lane_ad11_costs import _record, _text
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -143,15 +144,19 @@ def test_every_fixture_record_list_fed_in_pieces_gives_what_build_evidence_gives
 
 def _unread_lists() -> dict[str, list[dict]]:
     """Lists whose records carry stored columns that could not be read (`flight.ColumnsNotRead`, as the store's reader
-    marks them): at the start, in the middle, at the end, and on each side of a resume, in the checkpoint, data and
-    extra_json columns, on the data cases' five attempts."""
+    marks them): at the start, in the middle, at the end, on each side of a resume, and on rows a later attempt rolled
+    back (which only the resume rules and the replica comparison read), in the checkpoint, data and extra_json
+    columns, on the data cases' five attempts."""
     from _data_cases import attempts
     from test_columns_not_read import unreadable
 
     records = [record for _, stretch in attempts() for record in stretch]
     resumed = next(i for i in range(1, len(records)) if records[i].get("attempt") != records[i - 1].get("attempt"))
+    counted = {id(r) for r in ev.resolve_attempts(records)}
+    rolled_back = {i for i, r in enumerate(records) if id(r) not in counted}
+    assert len(rolled_back) > 3
     places = {"at the start": {0}, "in the middle": {len(records) // 2}, "at the end": {len(records) - 1},
-              "across a resume": {resumed - 1, resumed}}
+              "across a resume": {resumed - 1, resumed}, "on rolled-back rows": rolled_back}
     out = {}
     for where, at in places.items():
         for column in ("checkpoint_json", "data_json", "extra_json"):
@@ -167,7 +172,7 @@ def test_lists_with_stored_columns_that_could_not_be_read_hold_the_prefix_rule_a
         assert '"columns_not_read"' in _full(records), name
         for size in (1, 7, "attempt"):
             assert _feed_all(records, size)[0] == _one_feed(records), (name, size)
-    assert len(lists) == 12 and looks > 500, looks
+    assert len(lists) == 15 and looks > 500, looks
 
 
 def test_every_golden_record_set_fed_in_pieces_gives_what_build_evidence_gives():
@@ -1143,6 +1148,24 @@ def test_feed_all_refuses_a_second_reading_without_a_replica_observation_the_fir
         given = [dict(r) for r in records]
         if len(reads) > 1:
             given = [{k: v for k, v in r.items() if k != "replica"} for r in given]
+        return iter([given])
+
+    judge = ev.RankJudge(rank=0)
+    with pytest.raises(RuntimeError, match="other records"):
+        judge.feed_all(chunks)
+
+
+def test_feed_all_refuses_a_second_reading_without_a_column_mark_the_first_had():
+    """The first reading counts the stored columns not read on every row (`_arrival_mark`): a second reading whose
+    record lost its mark is refused, not judged half with each."""
+    records = _unread_lists()["data_json on rolled-back rows"]
+    reads = []
+
+    def chunks():
+        reads.append(1)
+        given = [dict(r) for r in records]
+        if len(reads) > 1:
+            given = [{k: v for k, v in r.items() if k != flight.COLUMNS_NOT_READ} for r in given]
         return iter([given])
 
     judge = ev.RankJudge(rank=0)
