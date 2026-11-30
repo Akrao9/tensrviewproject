@@ -15,6 +15,7 @@ import bisect
 import contextvars
 import copy
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -5784,7 +5785,12 @@ def watch(
     `trigger` (a `trigger.Trigger`) fires once for each new incident: it is told of every look
     and handed each evidence written, and never raises into the watcher.
     """
-    # Said before the first look, not at the first rebuild hours into a run.
+    # Said before the first look, not at the first rebuild hours into a run: an option `build_evidence` does not take
+    # (`server_binary`, which went with the Rust detectors, among them) as Python says it of a call, and then the
+    # thresholds the detectors refuse.
+    unknown = [name for name in build_options if name not in _BUILD_OPTIONS]
+    if unknown:
+        raise TypeError(f"watch() got an unexpected keyword argument {unknown[0]!r}")
     check_thresholds(**{name: build_options[name] for name in THRESHOLD_NAMES if name in build_options})
     if isinstance(rank, str):
         if rank != ALL_RANKS:
@@ -9593,6 +9599,10 @@ def build_evidence(
         detectors=detectors, run_manifest=run_manifest, update_window=update_window,
         records_file=records_file, attempt_order=attempt_order,
     )
+
+
+# The keyword options `watch` passes on to `build_evidence` (`rank` and `source` are `watch`'s own).
+_BUILD_OPTIONS = frozenset(inspect.signature(build_evidence).parameters) - {"source", "rank"}
 
 
 def _build_evidence(
