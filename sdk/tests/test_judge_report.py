@@ -244,6 +244,83 @@ def test_the_cross_rank_object_is_what_the_python_functions_give_on_the_records(
     assert differences(expected_replica, made["replica"], "replica") == []
 
 
+CHECKPOINT = json.loads((FIXTURES / "checkpoint" / "cases.json").read_text(encoding="utf-8"))["cases"]
+CHECKPOINT_RECORDS = sorted(name for name, body in CHECKPOINT.items() if body["group"] == "records")
+
+
+def _status_beside(folder: Path, report: dict) -> None:
+    status = {"schema_version": 1, "run_id": report["run_id"], "summary": "finished", "server_running": True,
+              "refresh_seconds": 30.0, "written_at_ms": int(time.time() * 1000), "world_size": 1, "missing_ranks": [],
+              "incidents": [], "ranks": [{"rank": report["rank"], "attempt": report["attempt"],
+                                          "last_step": report["last_step"], "state": "finished"}]}
+    (folder.parent / "watchdog.json").write_text(json.dumps(status), encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", CHECKPOINT_RECORDS)
+def test_a_reports_checkpoint_tensors_reach_the_all_ranks_view_as_build_evidence_gives_them(tmp_path, name):
+    """Round 2, item 6: the block reaches `checkpoint_tensors_by_rank` through the reports (a report that dropped
+    it survived before: no record list of the fixtures held one)."""
+    records = [{"schema_version": 1, "run_id": "ckpt", **r} for r in CHECKPOINT[name]["records"]]
+    want = tensorquill.build_evidence(records)
+    got, _, report = _read_back(tmp_path, records)
+    folder = tmp_path / "runs" / "ckpt" / f"rank={report['rank']}"
+    _status_beside(folder, report)
+    block = want.get("checkpoint_tensors")
+    assert report.get("checkpoint_tensors") == block and got.get("checkpoint_tensors") == block
+    view = ev.all_ranks_evidence(folder.parent)
+    assert view.get("checkpoint_tensors_by_rank") == ([{"rank": report["rank"], "checkpoint_tensors": block}]
+                                                      if block else None)
+
+
+def test_some_checkpoint_case_holds_a_block():
+    assert any(tensorquill.build_evidence([{"schema_version": 1, "run_id": "ckpt", **r}
+                                           for r in CHECKPOINT[name]["records"]]).get("checkpoint_tensors")
+               for name in CHECKPOINT_RECORDS)
+
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed (the golden record sets are made through it)")
+def test_a_reports_moe_flagged_is_what_the_samples_say_and_reaches_detection(tmp_path):
+    """Round 2, item 6: `moe_flagged` is the count of samples with an overloaded or dead expert and the last step
+    of one, as `compact` counts them from `build_evidence`'s samples, and `detection.moe_flagged` of the evidence
+    read back is it (a report with zero survived before)."""
+    from tensorquill.compact import _flagged
+
+    flagged_somewhere = False
+    for index, name in enumerate(_golden_names()):
+        records = _golden(name)
+        samples = tensorquill.build_evidence(records)["samples"]
+        flagged = [s for s in samples if _flagged(s)]
+        expected = {"samples": len(flagged), "last_step": max((int(s["step"]) for s in flagged), default=None)}
+        got, _, report = _read_back(tmp_path / str(index), records)
+        assert report["moe_flagged"] == expected, name
+        assert got["detection"]["moe_flagged"] == expected, name
+        flagged_somewhere |= bool(flagged)
+    assert flagged_somewhere
+
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed (the golden record sets are made through it)")
+def test_a_reports_memory_is_build_evidences_and_gives_the_all_ranks_imbalance(tmp_path):
+    """Round 2, item 6: `memory` is the evidence's latest reading, and the all-ranks view's `memory_imbalance`
+    (`detect_memory_imbalance` over each judged rank's report's `memory`) is what it is over `build_evidence`'s
+    (a report with null survived before)."""
+    sets = [name for name in _golden_names() if tensorquill.build_evidence(_golden(name)).get("memory")]
+    assert len(sets) >= 2, sets
+    reports, wanted = {}, {}
+    for index, name in enumerate(sets):
+        records = _golden(name)
+        want = tensorquill.build_evidence(records)
+        _, _, report = _read_back(tmp_path / str(index), records)
+        assert differences(want["memory"], report["memory"], name) == []
+        reports[index], wanted[index] = report["memory"], want["memory"]
+    found = 0
+    for a in range(len(sets)):
+        for b in range(a + 1, len(sets)):
+            expected = ev.detect_memory_imbalance({0: wanted[a], 1: wanted[b]})
+            assert ev.detect_memory_imbalance({0: reports[a], 1: reports[b]}) == expected
+            found += expected is not None
+    assert found, "no pair of the golden sets differs enough for an imbalance: the test would not bite"
+
+
 @pytest.mark.parametrize("where", _cross_lists())
 def test_the_comparison_kept_between_looks_is_the_python_functions_whatever_the_pieces(where):
     """Round 2, item 4: a run's comparison kept between looks (`RunReplica`), given each rank's records three at a

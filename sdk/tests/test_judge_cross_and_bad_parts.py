@@ -384,3 +384,28 @@ def test_an_error_while_the_evidence_is_built_is_said_once_and_tried_at_the_next
     judge.look()
     assert judged(server.store, RUN, {0: 59, 1: 59})
     assert [judge.ranks[(RUN, rank)].rebuilds for rank in (0, 1)] == [0, 0]
+
+
+def test_a_report_ahead_of_the_store_is_said_once_tried_at_the_next_look_and_never_rebuilds(server, monkeypatch):
+    """Round 2, item 6: a report made from a part list holding a part the server does not hold yet (the listing
+    raced the store) is `409 report_ahead_of_store`: one line, the report tried again at the next look, no rebuild."""
+    _written(server, 60)
+    said: list[str] = []
+    judge = server.judge(said)
+    real = jd._newest_of
+
+    def ahead(folder, names):
+        found = real(folder, names)
+        return (found[0], found[1] + 5) if found is not None and folder.name == "rank=0" else found
+
+    monkeypatch.setattr(jd, "_newest_of", ahead)
+    judge.look()
+    judge.look()
+    assert not judged(server.store, RUN, {0: 59}) and judged(server.store, RUN, {1: 59})
+    lines = [line for line in said if "report_ahead_of_store" in line]
+    assert len(lines) == 1, said
+    assert judge.ranks[(RUN, 0)].pending and judge.ranks[(RUN, 0)].rebuilds == 0
+    monkeypatch.setattr(jd, "_newest_of", real)
+    judge.look()
+    assert judged(server.store, RUN, {0: 59}) and judge.ranks[(RUN, 0)].rebuilds == 0
+    assert ("put", RUN, 0) not in judge._said
