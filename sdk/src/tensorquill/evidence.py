@@ -4920,6 +4920,10 @@ def read_server_report(
                       " older than its detectors)")
     except OSError as error:
         return result("unreadable", f"incidents.json cannot be read ({error})")
+    except UnicodeDecodeError:
+        # Not UTF-8 (a file cut or overwritten by something else): unreadable this time, as a cut file is,
+        # where it raised out of every reader (a reviewer of lane 2P, Nov 30, 2026).
+        return result("unreadable", "incidents.json is not UTF-8 text")
     try:
         report = json.loads(text)
     except ValueError:
@@ -8476,6 +8480,10 @@ class _MoeSamples:
         self.history: dict[str, list[tuple[list[int], int, float]]] = {name: [] for name in router_sizes}
         self.samples: list[dict[str, Any]] = []
         self.keep = True  # False: the samples are made, judged and handed back, and not kept
+        # The samples with an overloaded or dead expert on a step that routed tokens (`compact._flagged`), and
+        # the last step of one: a report's `moe_flagged`, kept also when the samples are not.
+        self.flagged = 0
+        self.last_flagged: int | None = None
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """Make the samples of `records`, keep them, and return them."""
@@ -8574,6 +8582,9 @@ class _MoeSamples:
                     sample["missing"] = True
                 else:
                     sample["overload_rule"] = rule
+                    if tokens > 0 and (overloaded or dead):
+                        self.flagged += 1
+                        self.last_flagged = step if self.last_flagged is None else max(self.last_flagged, step)
                 new.append(sample)
         if self.keep:
             self.samples.extend(new)
@@ -8984,6 +8995,13 @@ class RankJudge:
         if self._error is not None:
             raise self._error
         return _build_evidence([], None, judge=self, rank=self.rank, **self.options)
+
+    def moe_flagged(self) -> dict[str, Any]:
+        """How many MoE samples had an overloaded or dead expert, and the last step one did, as a server's
+        report gives them (`moe_flagged`): counted as the samples are made, kept or not (`samples=False`)."""
+        moe = getattr(self, "moe", None)
+        return {"samples": moe.flagged if moe is not None else 0,
+                "last_step": moe.last_flagged if moe is not None else None}
 
     def _ruled(self) -> dict[str, Any]:
         """What the rules found, as `_build_evidence` puts it into the evidence: the samples, the
@@ -11078,6 +11096,11 @@ def _main() -> None:
 
         _runs.main(sys.argv[1], sys.argv[2:])
         return
+    # `serve`: the server as a child and the Python detectors judging its store (one-engine work, lane 2P).
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        from .judge import serve_main
+
+        raise SystemExit(serve_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog="Two verbs take the place of the path: `python -m tensorquill runs <folder or store>` lists the "
