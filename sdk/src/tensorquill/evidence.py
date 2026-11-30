@@ -7501,38 +7501,51 @@ def detect_replica_drift(
 def _replica_drift(records: Iterable[Mapping[str, Any]], tolerance: float) -> dict[str, Any] | None:
     """`detect_replica_drift` over records in the order given: `build_evidence`'s, which are in
     order already."""
-    for record in records:
-        spreads = _spread_table(record)
-        if not spreads:
-            continue
-        diverged = {}
-        for name, vals in spreads.items():
-            values = _spread_values(vals)
-            if not values:  # refused, or `[]`: nothing to judge (Rust finds no drift in it either)
+    return _ReplicaDrift(tolerance).feed(records).result()
+
+
+class _ReplicaDrift:
+    """`_replica_drift`'s state, fed records in step order: the first drift found, after which
+    nothing more is read."""
+
+    __slots__ = ("tolerance", "found")
+
+    def __init__(self, tolerance: float) -> None:
+        self.tolerance = tolerance
+        self.found: dict[str, Any] | None = None
+
+    def result(self) -> dict[str, Any] | None:
+        return copy.deepcopy(self.found)
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ReplicaDrift":
+        tolerance = self.tolerance
+        for record in records:
+            if self.found is not None:
+                break
+            spreads = _spread_table(record)
+            if not spreads:
                 continue
-            detail = dict(zip(("norm_spread", "sum_spread", "projection_spread"), values))
-            if not all(math.isfinite(v) for v in values):
-                # A NaN or Inf weight on any replica makes the spread non-finite, which
-                # compares as no drift; report it instead.
-                diverged[name] = {**detail, "non_finite": True}
-            elif max(values) > tolerance:
-                diverged[name] = detail
-        if diverged:
-            return {
-                "kind": "replica_drift",
-                "step": record["step"],
-                "tolerance": tolerance,
-                "parameters": diverged,
-            }
-    return None
+            diverged = {}
+            for name, vals in spreads.items():
+                values = _spread_values(vals)
+                if not values:  # refused, or `[]`: nothing to judge (Rust finds no drift in it either)
+                    continue
+                detail = dict(zip(("norm_spread", "sum_spread", "projection_spread"), values))
+                if not all(math.isfinite(v) for v in values):
+                    # A NaN or Inf weight on any replica makes the spread non-finite, which
+                    # compares as no drift; report it instead.
+                    diverged[name] = {**detail, "non_finite": True}
+                elif max(values) > tolerance:
+                    diverged[name] = detail
+            if diverged:
+                self.found = {
+                    "kind": "replica_drift",
+                    "step": record["step"],
+                    "tolerance": tolerance,
+                    "parameters": diverged,
+                }
+        return self
 
-
-# --- Replica observations (SDK-22) ---------------------------------------------------------
-#
-# Each rank records its own observation under `replica` on a scheduled step, and a reader that
-# has every rank's record compares them (REPLICA_OBSERVATION_CONTRACT.md, sections 2 to 7). This
-# is the Python reader; the server is the other engine, and the two give the same object for
-# every case in `tests/fixtures/replica/`.
 _SPREAD_NAMES = ("norm_spread", "sum_spread", "projection_spread")  # as `detect_replica_drift` names them
 REPLICA_NOT_COMPARED_LISTED = 20  # steps a `kind_checks` coverage entry lists; the rest are counted
 
@@ -7783,81 +7796,110 @@ def _replica_judged(
     check_one_run(listed)
     if attempt_order:
         listed = in_attempt_order(listed, attempt_order)
-    legacy: list[dict[str, Any]] = []
-    # Every gathered spread, kept under what it says it covers and its step (contract 5).
-    covers: dict[tuple[Any, int], dict[str, set[str]]] = {}
-    # Observations by launch and step, each rank's; and the rows of a rank's later attempt.
-    cells: dict[tuple[Any, int], dict[int, Mapping[str, Any]]] = {}
-    keeps: dict[tuple[str, int], Any] = {}  # (launch, rank): the attempt that keeps the launch
-    aside: dict[tuple[str, tuple[int, ...], int], set[int]] = {}
-    for record in listed:
-        step, rank = int(record["step"]), int(record.get("rank", 0))
-        observation, table = _observation(record), _held_spread_table(record)
-        if table is not None:
-            over = _over_tolerance(record, tolerance)
-            held = covers.setdefault((_spread_scope(record), step), {"covered": set(), "over": set()})
-            # Only a held entry with values says anything of its parameter: a refused one, or `[]`,
-            # covers nothing, so it cannot set aside the drift the observations show (wave AJ, A4).
-            held["covered"].update(str(name) for name, values in table.items() if _spread_values(values))
-            held["over"].update(over)
-            if observation is None:  # an old capture: judged as before, on its own (contract 6)
-                legacy.append({"rank": rank, "step": step, "drift": bool(over), **({"parameters": over} if over else {})})
-        if observation is None:
-            continue
-        observation = _observation_read(observation)
-        launch = observation.get("launch")
-        if launch is not None:
-            attempt = record.get("attempt", 0)
-            if keeps.setdefault((launch, rank), attempt) != attempt:
-                # This rank's later attempt under one launch read the launch an earlier start left
-                # in the store (contract 2): set aside, never paired with that start's rows.
-                group = tuple(observation.get("group") or ())
-                aside.setdefault((launch, group, step), set()).add(rank)
+    return _ReplicaObservations(tolerance).feed(listed).result()
+
+
+class _ReplicaObservations:
+    """`_replica_judged`'s state, fed records in the order they were written: every gathered spread
+    under what it covers and its step, each observation by launch and step, and the rows set aside.
+    The comparison is made at `result` from what is kept, once after each change: one entry an
+    observed or gathered step, so it costs the observed steps, not the records."""
+
+    def __init__(self, tolerance: float) -> None:
+        self.tolerance = tolerance
+        self.legacy: list[dict[str, Any]] = []
+        # Every gathered spread, kept under what it says it covers and its step (contract 5).
+        self.covers: dict[tuple[Any, int], dict[str, set[str]]] = {}
+        # Observations by launch and step, each rank's; and the rows of a rank's later attempt.
+        self.cells: dict[tuple[Any, int], dict[int, Mapping[str, Any]]] = {}
+        self.keeps: dict[tuple[str, int], Any] = {}  # (launch, rank): the attempt that keeps the launch
+        self.aside: dict[tuple[str, tuple[int, ...], int], set[int]] = {}
+        self.made: tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ReplicaObservations":
+        tolerance, legacy, covers, cells, keeps, aside = (
+            self.tolerance, self.legacy, self.covers, self.cells, self.keeps, self.aside)
+        for record in records:
+            observation, table = _observation(record), _held_spread_table(record)
+            if observation is None and table is None:
                 continue
-        cells.setdefault((launch, step), {})[rank] = observation
-    steps: list[dict[str, Any]] = []
-    raised: list[dict[str, Any]] = []
-    attribution: list[dict[str, Any]] = []
-    details: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for (launch, step), seen in cells.items():
-        named = {tuple(o.get("group") or ()) for o in seen.values()}
-        if launch is None:
-            steps.append({"launch": None, "group": list(next(iter(named))) if len(named) == 1 else None, "step": step,
-                          "coverage": "not_established", "why": "launch"})
-            continue
-        unlike = sorted(named)
-        overlapping = any(set(a) & set(b) for at, a in enumerate(unlike) for b in unlike[at + 1:])
-        outside = any(rank not in (o.get("group") or ()) for rank, o in seen.items())
-        if overlapping or outside:
-            steps.append({"launch": launch, "group": None, "step": step, "coverage": "not_established", "why": "group"})
-            continue
-        for group in unlike:
-            members = {rank: o for rank, o in seen.items() if tuple(o.get("group") or ()) == group}
-            entry: dict[str, Any] = {"launch": launch, "group": list(group), "step": step}
-            missing = [rank for rank in group if rank not in members]
-            if missing:
-                steps.append({**entry, "coverage": "insufficient", "missing": missing})
+            self.made = None
+            step, rank = int(record["step"]), int(record.get("rank", 0))
+            observation, table = _observation(record), _held_spread_table(record)
+            if table is not None:
+                over = _over_tolerance(record, tolerance)
+                held = covers.setdefault((_spread_scope(record), step), {"covered": set(), "over": set()})
+                # Only a held entry with values says anything of its parameter: a refused one, or `[]`,
+                # covers nothing, so it cannot set aside the drift the observations show (wave AJ, A4).
+                held["covered"].update(str(name) for name, values in table.items() if _spread_values(values))
+                held["over"].update(over)
+                if observation is None:  # an old capture: judged as before, on its own (contract 6)
+                    legacy.append({"rank": rank, "step": step, "drift": bool(over), **({"parameters": over} if over else {})})
+            if observation is None:
                 continue
-            facts, drifted = _compare_one_group(members, tolerance)
-            decided = covers.get(((launch, group), step), {}).get("covered", set())
-            steps.append({**entry, "coverage": "complete", **({"gathered": sorted(decided)} if decided else {}), **facts})
-            attribution.extend(_attribution(members, facts, {"step": step, "launch": launch, "group": list(group)}, tolerance))
-            mine = [name for name in facts.get("drift_parameters", ()) if name not in decided]
-            if mine:  # a gathered spread of this launch, group and step decides the parameters it holds
-                raised.append({"step": step, "parameters": mine, "source": "replica", "launch": launch, "group": list(group)})
-                details[(step, launch, group)] = {name: drifted[name] for name in mine}
-    for (launch, group, step), ranks in aside.items():
-        steps.append({"launch": launch, "group": list(group), "step": step, "coverage": "not_established",
-                      "why": "attempt", "ranks": sorted(ranks)})
-    for (scope, step), held in covers.items():
-        if held["over"]:
-            raised.append({"step": step, "parameters": sorted(held["over"]), "source": "replica_spread",
-                           **({"launch": scope[0], "group": list(scope[1])} if scope else {})})
-    steps.sort(key=_replica_place)
-    raised.sort(key=lambda i: (i["step"], i["source"], i.get("launch") or "", list(i.get("group") or ())))
-    attribution.sort(key=lambda e: (e["step"], e["launch"], e["group"], e["parameter"], e["by"]))
-    return {"steps": steps, "replica_drift": raised, **({"legacy": legacy} if legacy else {}),
-            **({"attribution": attribution} if attribution else {})}, details
+            observation = _observation_read(observation)
+            launch = observation.get("launch")
+            if launch is not None:
+                attempt = record.get("attempt", 0)
+                if keeps.setdefault((launch, rank), attempt) != attempt:
+                    # This rank's later attempt under one launch read the launch an earlier start left
+                    # in the store (contract 2): set aside, never paired with that start's rows.
+                    group = tuple(observation.get("group") or ())
+                    aside.setdefault((launch, group, step), set()).add(rank)
+                    continue
+            cells.setdefault((launch, step), {})[rank] = observation
+        return self
+
+    def result(self) -> tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]]:
+        if self.made is None:
+            self.made = self._compare()
+        return copy.deepcopy(self.made)
+
+    def _compare(self) -> tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]]:
+        tolerance, legacy, covers, cells, aside = self.tolerance, self.legacy, self.covers, self.cells, self.aside
+        steps: list[dict[str, Any]] = []
+        raised: list[dict[str, Any]] = []
+        attribution: list[dict[str, Any]] = []
+        details: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for (launch, step), seen in cells.items():
+            named = {tuple(o.get("group") or ()) for o in seen.values()}
+            if launch is None:
+                steps.append({"launch": None, "group": list(next(iter(named))) if len(named) == 1 else None, "step": step,
+                              "coverage": "not_established", "why": "launch"})
+                continue
+            unlike = sorted(named)
+            overlapping = any(set(a) & set(b) for at, a in enumerate(unlike) for b in unlike[at + 1:])
+            outside = any(rank not in (o.get("group") or ()) for rank, o in seen.items())
+            if overlapping or outside:
+                steps.append({"launch": launch, "group": None, "step": step, "coverage": "not_established", "why": "group"})
+                continue
+            for group in unlike:
+                members = {rank: o for rank, o in seen.items() if tuple(o.get("group") or ()) == group}
+                entry: dict[str, Any] = {"launch": launch, "group": list(group), "step": step}
+                missing = [rank for rank in group if rank not in members]
+                if missing:
+                    steps.append({**entry, "coverage": "insufficient", "missing": missing})
+                    continue
+                facts, drifted = _compare_one_group(members, tolerance)
+                decided = covers.get(((launch, group), step), {}).get("covered", set())
+                steps.append({**entry, "coverage": "complete", **({"gathered": sorted(decided)} if decided else {}), **facts})
+                attribution.extend(_attribution(members, facts, {"step": step, "launch": launch, "group": list(group)}, tolerance))
+                mine = [name for name in facts.get("drift_parameters", ()) if name not in decided]
+                if mine:  # a gathered spread of this launch, group and step decides the parameters it holds
+                    raised.append({"step": step, "parameters": mine, "source": "replica", "launch": launch, "group": list(group)})
+                    details[(step, launch, group)] = {name: drifted[name] for name in mine}
+        for (launch, group, step), ranks in aside.items():
+            steps.append({"launch": launch, "group": list(group), "step": step, "coverage": "not_established",
+                          "why": "attempt", "ranks": sorted(ranks)})
+        for (scope, step), held in covers.items():
+            if held["over"]:
+                raised.append({"step": step, "parameters": sorted(held["over"]), "source": "replica_spread",
+                               **({"launch": scope[0], "group": list(scope[1])} if scope else {})})
+        steps.sort(key=_replica_place)
+        raised.sort(key=lambda i: (i["step"], i["source"], i.get("launch") or "", list(i.get("group") or ())))
+        attribution.sort(key=lambda e: (e["step"], e["launch"], e["group"], e["parameter"], e["by"]))
+        return {"steps": steps, "replica_drift": raised, **({"legacy": legacy} if legacy else {}),
+                **({"attribution": attribution} if attribution else {})}, details
 
 
 def compare_replicas(
@@ -8598,6 +8640,10 @@ class RankJudge:
         self.data_stalled = DataStalled()
         self.epoch_order = EpochOrder()
         self.system = SystemIncidents()
+        self.replica_drift = _ReplicaDrift(options["drift_tolerance"])
+        self.replica = _ReplicaObservations(options["drift_tolerance"])
+        self.observed = False  # whether a record of any attempt holds a replica observation
+        self.replica_records = 0  # records that count with an observation or a gathered spread
         self.repeated = _RepeatedSteps()
         rank = every[0].get("rank", 0) if every else 0
         self.resume_lr = _ResumeLr(rank)
@@ -8666,6 +8712,9 @@ class RankJudge:
         """Feeds the states that read every attempt the records in the order they were written."""
         self.superseded.feed(records)
         self.repeated.feed(records)
+        self.replica.feed(records)
+        if not self.observed:
+            self.observed = any(_observation(r) is not None for r in records)
 
     def _feed_rules(self, records: list[dict[str, Any]]) -> None:
         """Feeds the rules kept in states the records that count, in step order."""
@@ -8677,6 +8726,7 @@ class RankJudge:
             if not self.has_scalars and record.get("scalars"):
                 self.has_scalars = True
             self.step_attempts.setdefault(_whole_attempt(record.get("attempt", 0)) or 0)
+            self.replica_records += _observation(record) is not None or _held_spread_table(record) is not None
         self.inputs.feed(records)
         for said in self.said.values():
             said.feed(records)
@@ -8692,6 +8742,7 @@ class RankJudge:
         self.data_stalled.feed(records)
         self.epoch_order.feed(records)
         self.system.feed(records)
+        self.replica_drift.feed(records)
         made = self.moe.feed(records)
         self.starved.feed(made)
         self.starved_firsts.feed(made)
@@ -8799,17 +8850,14 @@ class RankJudge:
     def _parts(self) -> dict[str, Any]:
         """The rest of the evidence that is read from the records, as `_record_parts` reads it from
         records in hand."""
-        records, every_attempt = self._records, self._every
-        drift_tolerance = self.options["drift_tolerance"]
-        observed = any(_observation(r) is not None for r in every_attempt)
+        records = self._records
         last_step = self._last_step if self._whole_steps else max((int(r["step"]) for r in records), default=0)
         return {
             "last_step": last_step if last_step is not None else 0,
             "newest_ts": lambda: self.newest_ts,
-            "drift_hit": _replica_drift(records, drift_tolerance),
-            "replica": _replica_judged(every_attempt, drift_tolerance, None) if observed else None,
-            "replica_records": (sum(_observation(r) is not None or _held_spread_table(r) is not None for r in records)
-                                if observed else 0),
+            "drift_hit": self.replica_drift.result(),
+            "replica": self.replica.result() if self.observed else None,
+            "replica_records": self.replica_records if self.observed else 0,
             "has_scalars": self.has_scalars,
             "context": lambda step: scalar_context(records, step),
             "run_id": self.run_id,
