@@ -17,7 +17,7 @@ import tensorquill
 from tensorquill import evidence as ev
 from test_run_state import ACTIVE, comparable, state, wait_for_state
 
-DETECT_RS = Path(__file__).resolve().parents[2] / "server" / "src" / "detect.rs"
+WATCHDOG_RS = Path(__file__).resolve().parents[2] / "server" / "src" / "watchdog.rs"
 
 # Pinned here as well as in both tables, so a class changed in both still fails a test. The
 # reason for each is in the notes on the decision.
@@ -56,9 +56,9 @@ def test_the_table_has_every_kind_reported_and_no_other():
 
 
 def rust_table() -> list[tuple[str, str]]:
-    source = DETECT_RS.read_text(encoding="utf-8")
+    source = WATCHDOG_RS.read_text(encoding="utf-8")
     found = re.search(r"pub const INCIDENT_CLASSES: \[\(&str, &str\); (\d+)\] = \[(.*?)\];", source, re.S)
-    assert found, "INCIDENT_CLASSES is not in server/src/detect.rs in the shape this test reads"
+    assert found, "INCIDENT_CLASSES is not in server/src/watchdog.rs in the shape this test reads"
     pairs = re.findall(r'\(\s*"(\w+)",\s*"(\w+)",?\s*\)', found.group(2))
     assert len(pairs) == int(found.group(1))
     return pairs

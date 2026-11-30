@@ -319,14 +319,14 @@ machine, reach it over an SSH tunnel, whose command the server prints when it ru
 `127.0.0.1:0` takes a free port. Requests must name an allowed host (`localhost`, `127.0.0.1`,
 `[::1]`, and each `--allow-host NAME`, such as the name a proxy or a tunnel sends) and carry no
 foreign `Origin`; every answer refuses to be framed, and none carries a CORS header. Every path
-takes `GET` (and `HEAD`):
+takes `GET` (and `HEAD`), but the judge's intake (below):
 
 - `/healthz`, answered even past the connection cap: `503 store_unavailable` when the store does not
   answer, when its `store.json` is gone (moved, deleted or wiped), or, saying so, when the store has
   not been made yet (an ingest server makes it).
 - `/v1/status`: the server's version, its protocol, the read API's number, the store's ID, the
-  catalog's state and, on a server started with `--records`, the folder reader's progress
-  (`records`, "The first open" above).
+  catalog's state, whether the judge's intake is on (`judge_intake`, below) and, on a server
+  started with `--records`, the folder reader's progress (`records`, "The first open" above).
 - `/v1/runs` (`project`, `state`, `limit` from 1 to 1,000, 100 by default, `page_token`),
   `/v1/runs/{run_id}`, `/v1/runs/{run_id}/ranks` (`limit` from 1 to 10,000, 1,000 by default,
   `page_token`) and `/v1/runs/{run_id}/incidents`.
@@ -385,6 +385,57 @@ kept its 16 MiB page for the 150 s measured (release build, macOS, Nov 29, 2026)
 send a request's head within 10 s of starting it, and one idle for 5 s between requests is closed. A
 report's or a status's first read, which checks it, holds a read permit, so while large ones are
 checked other reads can be refused. Work for a request whose client has gone is not cancelled.
+
+## The judge's intake
+
+From 0.1.0's one-engine work the detectors run in Python, in a judge outside the server, and the
+store keeps one writer, this server. The judge reads the stored parts, judges them, and hands the
+server what it found over the read API's listener; the server stores and shows it exactly as it
+does its own detectors' report:
+
+- `PUT /v1/judge/runs/{run_id}/ranks/{rank}/report`: a rank's report, one JSON object in the shape
+  of `incidents.json` (`schema_version` 1, `source`, `run_id` and `rank` as in the path, `attempt`,
+  `last_step`, `incidents`, `not_checked`, `kind_checks`). It is stored as the rank's `incidents.json`
+  with `attempt_order` added, so the catalog, `GET .../report` and `/incidents` read it, and the run
+  state in `watchdog.json` judges the rank by it. A report behind the rank's newest part is taken and
+  reads behind, as the server's own does; one before the report held (an earlier attempt, or a lower
+  `last_step`) is `409`.
+- `PUT /v1/judge/runs/{run_id}/cross-rank`: `{"duplicate_batches", "ranks_compared", "replica"}`,
+  written into every status of the run.
+
+Each answers `204` when taken, `400` naming the key that is wrong, `404` for a run or rank with no
+stored part (or a run ID no run can have), `413` past 64 MiB and `503` when the store refuses the
+write (nothing is then held). A report is `400` unless the whole of it is JSON every reader of the
+server reads (serde_json's rules: valid UTF-8, no lone surrogate escape, no number a double does
+not hold, nesting no deeper than 127). Python's `json.dumps` writes a lone surrogate as `\udc80` for a
+string that holds one: such a report is refused, so the judge escapes or replaces lone surrogates
+before it sends. A report ahead of the store (its attempt has no stored part for the rank, or it
+stops after the last step stored for its attempt) is `409`, and nothing is held or written; one
+whose `last_step` is null judged no step, and is taken and reads behind. A request whose head
+and body have arrived is answered whatever the client then does with its sending side. A body whose
+client ends its side inside it is `400`; one of which nothing comes for 5 s, or that is not whole
+within 60 s, is `408`; one still being read when the server stops is `503` at once. One body is handled at a time: another call waits 2 s for it, then
+`503 busy`. The answer to each `PUT` closes its connection.
+At a start, and when a run comes back, the reports stored before that are current, and the status's
+cross-rank fields, are taken up again, so a run judged before a restart reads judged with no judge
+running. "Current" here looks only at the report's attempt and last step, which must be those of the
+rank's newest part.
+
+**What a report costs.** A 64 MiB report of about 2.2 million one-line incidents (debug build, M1
+Pro, Nov 30, 2026): the intake reads it as a stream and keeps the body and each incident's kind,
+182 MiB of RSS at the most; with the status file on, each status pass copies every held report's
+kinds (474 MiB at the most); and the catalog parses the stored report whole, as it does the
+server's own, so with the defaults the process peaked at 994 to 1,097 MiB during the PUT and 1,486
+to 2,451 MiB while the report was read back through `GET .../report` (five runs), and stayed at 1.0
+to 1.8 GB after (macOS keeps freed blocks).
+
+**Off by default.** The intake is on only when `TENSORQUILL_JUDGE_TOKEN` holds a token of at least
+32 printable characters at the start, and then the server must ingest with `--no-detect` and
+`--http-listen` (it stops at the start saying which is missing; a viewer is refused). Every call
+needs `Authorization: Bearer <token>` (`401` otherwise; compared in constant time, never logged)
+besides the read API's host and origin rules. Without the token a `PUT` on either path is `404`
+and nothing else changes: every other request, other paths under `/v1/judge` among them, is answered
+as before, and so it is with the token for every path but the two. The judge is not part of this server.
 
 ## The catalog
 
