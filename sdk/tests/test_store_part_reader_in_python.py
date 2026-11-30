@@ -1,5 +1,5 @@
-"""The store's part reader, as the Python judge will read a rank (contract J2): parts of both row layouts are read,
-and a `scalars-*` object is never judged as a training step.
+"""The store's part reader, as a Python judge reading a rank from a local store would use it: parts of both row
+layouts are read, and a `scalars-*` object is never judged as a training step.
 
 Lane 4H added this file on Nov 30, 2026. The server's Rust part reader held these rules for its detectors
 (`storage.rs`, `protocol5_layout.rs`, `scalar_rows.rs`); for Python they were held only in part, by tests that wait
@@ -10,7 +10,7 @@ reading Parquet needs pyarrow: without it every test here is skipped; with it no
 
 Not held: that the reader leaves `probe_maps` and `probe_histograms` undecoded, as the Rust reader did
 (`NOT_REPLAYED`). Python's reader decodes them back into `probe` at commit 9cf4507; whether the judge should skip
-them is the judge's lane's to decide (J2).
+them is for the judge's own lane to decide.
 """
 
 from __future__ import annotations

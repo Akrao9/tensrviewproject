@@ -6,8 +6,8 @@ records were held only by comparing the engines until then: `test_unreadable_map
 `test_layers_and_moe_fields.py::test_row_s5_reads_as_rust_reads_it` (row S5). The values are what
 `build_evidence(detectors="python")` gave on Nov 30, 2026 at commit 9cf4507, where both engines agreed.
 
-Also copied here, unchanged: three Python tests of `test_unreadable_map_entries.py` that the lane 4 test map named as
-the holders of risks it lists (the A9 weight checks, an unreadable spread entry that covers no drift, and a router
+Also copied here, unchanged: three Python tests of `test_unreadable_map_entries.py` that hold these rules in
+Python (the A9 weight checks, an unreadable spread entry that covers no drift, and a router
 entry out of range beside a valid router). That module imports `test_flight_e2e`, which skips the whole module
 without pyarrow, so CI's plain jobs never run them; with pyarrow they run there as well.
 
@@ -226,6 +226,18 @@ def test_an_unreadable_spread_entry_does_not_cover_drift_seen_by_the_observation
     assert result["steps"][0]["gathered"] == EXPECTED_UNCOVERED["gathered"]
     assert result["steps"][0]["drift_parameters"] == ["w"]
     assert result["replica_drift"] == EXPECTED_UNCOVERED["replica_drift"]
+
+
+@pytest.mark.parametrize("bad", ["invalid", []], ids=["text", "empty"])
+def test_an_unreadable_spread_entry_does_not_cover_drift_in_the_run_report(bad):
+    """`test_raw_report_against_python.py`'s line on the run report, which a server's cross-rank comparison wrote:
+    with each rank's gathered spread saying nothing readable of `w`, the observations' drift on `w` is raised
+    from `replica`. Here with `compare_replicas` at its own tolerance, as a run's report reads the records."""
+    records, _ = _scoped_case(bad)
+    replica = evidence.compare_replicas(records)
+    assert replica["steps"][0]["gathered"] == ["b"]
+    assert replica["replica_drift"] == [{"step": 99, "parameters": ["w"], "source": "replica",
+                                         "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47", "group": [0, 1]}]
 
 
 A9_RECORDS = [

@@ -8,7 +8,8 @@ points, so they stand when the Rust engine goes.
 
 Not held here: the forward-only property itself, that a judge fed stretch by stretch, or started again from its
 store, gives what one look over the whole prefix gives. At 9cf4507 only the Rust twin has such state; the Python
-`RankJudge` of the one-engine contract (R1, R2) does not exist yet, and its lane must hold it on these cut points.
+judge that keeps a rank's state between looks does not exist yet, and must be held on these cut points when it
+comes.
 (`test_lane_ad11_costs.py::test_every_golden_record_set_fed_look_by_look_gives_what_a_full_judgment_gives` holds
 the watcher's look-by-look path.) Needs neither pyarrow nor the server binary.
 """

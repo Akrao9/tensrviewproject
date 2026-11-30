@@ -23,6 +23,7 @@ from fractions import Fraction
 
 import pytest
 
+from tensorquill import evidence_system
 from tensorquill.evidence import build_evidence
 
 INT64_MIN = -(2**63)
@@ -110,7 +111,7 @@ def test_counts_within_int64_whose_sums_pass_two_to_the_53_give_the_exact_share(
     assert [s["routed_tokens"] for s in built["samples"]] == [sum(c) for c in steps]
 
 
-# --- memory growth past int64 (risk 4 of the lane 4 test map: held only by comparison until now) -------------
+# --- memory growth past int64 (held only by comparing the engines until now) ----------------------------------
 
 
 def _memory(readings: list[int], total: int) -> list[dict]:
@@ -159,7 +160,7 @@ def test_l7_memory_growth_at_one_repeated_step_has_no_rate():
         "steps_to_total": None}
 
 
-# --- an integer too large for a float (risk 13): the verdict itself, not only "as without it" ----------------
+# --- an integer too large for a float: the verdict itself, not only "as without it" ---------------------------
 
 
 def _plain_run(place: str) -> list[dict]:
@@ -200,25 +201,55 @@ def _timed_run(place: str, value) -> list[dict]:
     return rows
 
 
+# The kind whose input count each field is.
+READS = {"lr": "resume_lr_change", "data_wait": "input_starvation", "step_time": "input_starvation",
+         "grad_scale": "resume_incomplete"}
+
+
 @pytest.mark.parametrize("sign", [1, -1])
 @pytest.mark.parametrize("place", ["lr", "data_wait", "step_time", "grad_scale"])
 def test_such_an_integer_in_lr_data_wait_step_time_or_grad_scale_leaves_the_throttle_alone(place, sign):
+    """The record holding it is not counted among the inputs of the kind that reads the field: 39 of 40 records.
+    Read as a huge finite number (1e308) it would be counted, 40. A negative `data_wait` or `step_time` is not
+    read either way, so for those two the count is the same whether the integer is no value or a huge negative
+    float; there the count holds only that it is not read."""
     built = build_evidence(_timed_run(place, sign * BIG))
     assert [(i["kind"], i["step"]) for i in built["incidents"]] == [("gpu_throttled", 30)]
+    kind = READS[place]
+    assert built["kind_checks"][kind]["records"] == 39
+    assert build_evidence(_timed_run(place, None))["kind_checks"][kind]["records"] == 39
+    unread_either_way = sign < 0 and place in ("data_wait", "step_time")
+    assert build_evidence(_timed_run(place, sign * 1e308))["kind_checks"][kind]["records"] == (
+        39 if unread_either_way else 40)
     assert built["run_state"] == {"state": "healthy", "reasons": [{
         "state": "healthy", "code": "observations", "kinds": ["gpu_throttled"],
         "detail": "1 observation listed, not counted as failures: gpu_throttled"}]}
 
 
-@pytest.mark.parametrize("value", [BIG, -BIG, 2**64], ids=["big", "minus_big", "past_int64"])
-@pytest.mark.parametrize("place", ["total", "reserved", "allocated"])
-def test_a_memory_count_outside_int64_is_no_count(place, value):
+def _memory_run(place: str, value, steps: int) -> list[dict]:
     rows = []
-    for step in range(12):
+    for step in range(steps):
         cuda = {"allocated": 100 + step, "reserved": 200, "total": 10_000, "peak_allocated": 150, "alloc_retries": 0,
                 "ooms": 0}
         if step == 6:
             cuda[place] = value
         rows.append({"schema_version": 1, "run_id": "r", "rank": 0, "step": step, "grad_norm": 1.0, "system": {"cuda": cuda}})
-    built = build_evidence(rows)
+    return rows
+
+
+@pytest.mark.parametrize("value", [BIG, -BIG, 2**64], ids=["big", "minus_big", "past_int64"])
+@pytest.mark.parametrize("place", ["total", "reserved", "allocated"])
+def test_a_memory_count_outside_int64_is_no_count(place, value):
+    """A count is an integer within int64 (`evidence_system._count`): such an integer is no count, where 2**63 - 1 at
+    the same place is one. The latest reading of a run that ends at the record holding it shows the field as no
+    value (`total`, `reserved`), or leaves the whole reading out (`allocated`, without which a reading is none)."""
+    assert evidence_system._count(value) is None and evidence_system._count(INT64_MAX) == INT64_MAX
+    built = build_evidence(_memory_run(place, value, 12))
     assert built["run_state"] == {"state": "healthy", "reasons": []} and built["incidents"] == []
+    latest = build_evidence(_memory_run(place, value, 7))["memory"]
+    if place == "allocated":
+        assert latest == {"step": 5, "allocated": 105, "reserved": 200, "peak_allocated": 150, "total": 10_000}
+    else:
+        assert latest["step"] == 6 and latest[place] is None
+    held = build_evidence(_memory_run(place, INT64_MAX, 7))["memory"]
+    assert held["step"] == 6 and held[place] == INT64_MAX

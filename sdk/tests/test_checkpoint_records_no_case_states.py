@@ -1,8 +1,10 @@
 """Checkpoint load records that no case of the checkpoint case file states, through the Python detectors.
 
-Lane 4H added this file on Nov 30, 2026. Section 4 of the checkpoint tensor contract settles records no case
-states (lane AC2 settled them while building and lane AC1 was given them as rules); until now they ran only
-through `test_both_engines_on_checkpoint_cases.py`, which needs the Rust engine for every test. Here Python's
+Lane 4H added this file on Nov 30, 2026. Wave AC settled how records that no case states are read (lane AC2
+settled them while building and lane AC1 was given them as rules): a count is an integer from 1 within int64,
+names are the strings of a list, a state is "compared" or "unavailable", and keys the block does not carry are
+left out. Until now they ran only through `test_both_engines_on_checkpoint_cases.py`, which needs the Rust engine
+for every test. Here Python's
 reading of each is written out: the tensor findings of the resume (`resume_incomplete`) and the
 `checkpoint_tensors` block, as `build_evidence(detectors="python")` gave them on Nov 30, 2026 at commit 9cf4507,
 where both engines agreed. The case file's own records keep their Python holder in

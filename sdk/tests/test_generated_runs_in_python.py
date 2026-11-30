@@ -25,6 +25,7 @@ server binary. The 40 default seeds and the tests below took 2.2 s together (App
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from fractions import Fraction
@@ -198,6 +199,11 @@ def _float_shares(samples: list[dict[str, Any]], router: str, at: int, window: i
     return {str(expert): float(total) / tokens for expert, total in enumerate(sums, 1)}
 
 
+def _diversity(shares: list[float], experts: int) -> float:
+    """As `evidence._diversity_from_counts` makes it from the shares."""
+    return math.exp(-math.fsum(s * math.log(s) for s in shares if s > 0)) / experts
+
+
 def test_aq5_d5_a_count_above_2_to_the_53_gives_exact_shares(tmp_path):
     """`HELD`'s record set: 49 steps of counts near 65, then one count of 2**53 + 1. The engines' stated
     difference: Python divides the integers exactly, Rust divided their floats, so `starved_shares` and
@@ -215,7 +221,13 @@ def test_aq5_d5_a_count_above_2_to_the_53_gives_exact_shares(tmp_path):
     assert last["starved_shares"]["1"] == 3.774758283714665e-13
     # The comparison could not tell the two apart unless the float division differs somewhere: it does.
     assert any(_float_shares(built["samples"], "r1", 49)[e] != exact[e] for e in last["starved_shares"])
-    assert last["diversity"] == pytest.approx(0.12500000000020967, rel=1e-12)
+    # Diversity is exp(entropy) / experts over the step's shares. Made from the exact quotients it is Python's value
+    # to the last bit (the same log and exp on both sides of the comparison, so on any platform); made from the
+    # quotients of the counts' floats it is not.
+    counts = last["counts"]
+    total = sum(counts)
+    assert last["diversity"] == _diversity([float(Fraction(c, total)) for c in counts], len(counts))
+    assert last["diversity"] != _diversity([float(c) / float(total) for c in counts], len(counts))
     assert [(i["kind"], i["step"]) for i in built["incidents"]] == [("moe_imbalance", 49), ("starved_experts", 49)]
     shares = {str(e["expert"]): e["window_share"] for e in built["incidents"][1]["experts"]}
     assert shares == last["starved_shares"]

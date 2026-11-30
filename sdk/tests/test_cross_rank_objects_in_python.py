@@ -5,7 +5,7 @@ Lane 4H added this file on Nov 30, 2026. These objects reach `watchdog.json` tod
 comparison, and were held only against it: `test_data_server.py::test_ranks_drawing_the_same_batch_show_in_the_runs_status`
 and `test_raw_report_against_python.py::test_a_live_server_judges_a_replica_observation_beside_an_oversized_integer`,
 both skipped without pyarrow and the server binary. After the Rust detectors go, a judge computes them in Python
-(`detect_duplicate_batches`, `compare_replicas`) and puts them to the server (contract J6 and I6); here the
+(`detect_duplicate_batches`, `compare_replicas`) and hands them to the server to write into the status; here the
 content is held, with the values those two tests wrote out. That the judge's object reaches the status, and within
 what time, is not held here: it needs the report intake, which does not exist at commit 9cf4507.
 

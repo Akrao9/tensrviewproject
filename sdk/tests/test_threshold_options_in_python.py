@@ -17,6 +17,7 @@ reported with its first writing's scalars; attempts are read in the order they f
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -24,10 +25,19 @@ from pathlib import Path
 import pytest
 
 import tensorquill
+from tensorquill import evidence
 from _records import edges, everything, moe_edges, record, wobble
 from test_update_size import quiet, step as update_step
 
 SDK = Path(__file__).resolve().parents[1]
+SRC = SDK / "src"
+
+
+def child_env() -> dict[str, str]:
+    """The child imports this checkout's package, as pytest's `pythonpath` makes the tests do. The same body as
+    `test_mcp_server.child_env`, which is not imported: importing that module builds the Gate 1 fixtures."""
+    inherited = os.environ.get("PYTHONPATH")
+    return {**os.environ, "PYTHONPATH": os.pathsep.join([str(SRC), *([inherited] if inherited else [])])}
 
 
 def _router(share: float, start: int, steps: int = 30, experts: int = 8, top_k: int = 1) -> list[dict]:
@@ -172,9 +182,15 @@ def test_attempts_are_read_in_the_order_they_first_appear_whatever_their_numbers
              for s in range(120)]
     resumed = [record(s, 2, grad_norm=wobble(s), lr=[1e-3 * min(1.0, (s - 99) / 100)],
                       scalars={"train/loss": 2.02 - s / 1000}) for s in range(100, 150)]
-    assert [i["kind"] for i in tensorquill.build_evidence(first + resumed)["incidents"]] == ["resume_lr_change"]
-    # The other way round, attempt 1 is the later one: it starts the numbering again at step 0.
-    assert "repeated_steps" in [i["kind"] for i in tensorquill.build_evidence(resumed + first)["incidents"]]
+    assert [(i["kind"], i["step"]) for i in tensorquill.build_evidence(first + resumed)["incidents"]] == [
+        ("resume_lr_change", 100)]
+    assert evidence.resolve_attempts(first + resumed) == first[:100] + resumed
+    # The other way round, attempt 1 is the later one: it starts the numbering again at step 0, so it replaces
+    # every step of attempt 2, and no resume is left to compare. Read by number instead, attempt 2 would be the
+    # later one and the run would read as `first + resumed` does.
+    assert [(i["kind"], i["step"]) for i in tensorquill.build_evidence(resumed + first)["incidents"]] == [
+        ("repeated_steps", 100)]
+    assert evidence.resolve_attempts(resumed + first) == first
 
 
 def test_two_ranks_without_rank_are_refused():
@@ -187,6 +203,6 @@ def test_the_all_ranks_view_refuses_a_file(tmp_path):
     capture = tmp_path / "run.jsonl"
     capture.write_text("".join(json.dumps(r) + "\n" for r in moe_edges()), encoding="utf-8")
     done = subprocess.run([sys.executable, "-m", "tensorquill", str(capture), "--rank", "all"], capture_output=True,
-                          text=True, timeout=120, cwd=SDK)
+                          text=True, timeout=120, cwd=SDK, env=child_env())
     assert done.returncode == 2, done.stdout
     assert "needs a run folder" in done.stderr
