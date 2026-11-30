@@ -841,7 +841,8 @@ impl Storage {
 
     /// What a rank's parts say for the judge's intake (one-engine contract I3 to I5b, I8): the rank's order of
     /// attempts (`attempt_order`); each attempt with a part and the highest last step its parts' names give
-    /// (`i64::MAX` when none of them gives one, so no report reads current or ahead beside it); and the newest, the
+    /// (`i64::MAX` as soon as one of its parts has a name that gives no steps, so no report reads current or ahead
+    /// beside it); and the newest, the
     /// attempt that comes last in that order among them. None when the rank has no part. One listing of the rank's
     /// folder and one read of its `attempts.json`.
     pub async fn newest_part(&self, run_id: &str, rank: i32) -> Result<Option<StoredParts>, Error> {

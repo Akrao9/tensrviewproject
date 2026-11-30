@@ -361,6 +361,17 @@ CASES = [
                {"do": "start", "token": "ok"},
                watchdog(summary="active", state="unknown", unknown_ranks=[0, 1], reason_has=JUDGE_WORDS),
                put(report=report(last_step=5)), put(rank=1)]},
+    {"name": "a_stored_report_ahead_of_the_store_at_a_restart", "rules": ["I8", "I5b"],
+     "why": "A stored report that stops after the rank's newest part (written before I5b) is not taken up at a start,"
+            " so its rank reads unknown; and it is not what a new report is compared with, so the truthful report of"
+            " the newest part is taken, not 409.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": [put(), put(rank=1), watchdog(unknown_ranks=[]),
+               {"do": "stop"},
+               {"do": "edit_stored_report", "rank": 0, "set": {"last_step": 50}},
+               {"do": "start", "token": "ok"},
+               watchdog(summary="active", unknown_ranks=[0], reason_has=JUDGE_WORDS),
+               put(), watchdog(unknown_ranks=[])]},
     {"name": "a_finished_run_reads_judged_after_a_restart_with_no_judge", "rules": ["I8"],
      "why": "A finished run judged by the judge keeps its judged state after a restart of the bare binary with"
             " --no-detect and no token: its status is not rewritten.",
