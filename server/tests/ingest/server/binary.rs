@@ -41,8 +41,9 @@ async fn bad_requests_are_invalid_argument() {
 }
 
 /// The real binary: `SIGTERM` must write what is buffered before the process exits, and only
-/// then the last status, so the last `watchdog.json` and `incidents.json` both cover the last
-/// part stored. (Until Nov 18, 2026 the stopped status was written before the buffers were.)
+/// then the last status, so the last `watchdog.json` covers the last part stored. (Until Nov 18, 2026 the
+/// stopped status was written before the buffers were. Until Nov 30, 2026 the server's own detectors also
+/// judged that part before the last status, and this test asked for its `incidents.json`.)
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_flushes_buffered_rows_before_exit() {
@@ -106,18 +107,26 @@ async fn sigterm_flushes_buffered_rows_before_exit() {
         part_names(dir.path()),
         ["runs/run-a/rank=0/attempt=0/part-00000000-00000049.parquet"]
     );
-    // The detectors judged that part ...
-    let incidents = json_file(&dir.path().join("runs").join(RUN).join("rank=0").join("incidents.json"));
-    assert_eq!(incidents["last_step"], 49, "{incidents}");
-    // ... before the last status was written: it says the server stopped, and rank 0 judged.
+    // The last status was written after that part: it says the server stopped, with rank 0 at its last step.
+    // No judge reported (a bare server), so the rank is not judged, and the run state says why.
     let stopped = json_file(&status_path);
     assert_eq!(
         (stopped["summary"].as_str(), stopped["server_running"].as_bool()),
         (Some("server_stopped"), Some(false))
     );
-    let codes = run_state_codes(&stopped);
+    assert_eq!(stopped["ranks"][0]["last_step"], 49, "{stopped}");
+    let unknown = stopped["run_state"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reason| reason["code"] == "ranks_unknown")
+        .cloned()
+        .unwrap_or_else(|| panic!("no ranks_unknown: {stopped}"));
     assert!(
-        !codes.iter().any(|code| code == "no_steps" || code == "ranks_unknown"),
+        unknown["detail"]
+            .as_str()
+            .unwrap()
+            .contains("python -m tensorquill serve"),
         "{stopped}"
     );
 }

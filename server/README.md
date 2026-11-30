@@ -1,11 +1,11 @@
 # tensorquill-server
 
-The server and offline detector binary for TensorQuill (the `tensorquill` package),
-a debugger for PyTorch training runs. It takes a run's readings over Arrow Flight, or reads the
-SDK's records folder itself ("Following a records folder"), and writes partitioned Parquet to local
-disk, S3 or GCS; it judges each rank as its rows arrive, serves what it stored over a read-only HTTP
-API ("The read API"), and its `detect` subcommand reads a recorded run and reports what went wrong
-in it. The `tensorquill` Python package runs that subcommand for you.
+The ingest server for TensorQuill (the `tensorquill` package), a debugger for PyTorch training runs.
+It takes a run's readings over Arrow Flight, or reads the SDK's records folder itself ("Following a
+records folder"), and writes partitioned Parquet to local disk, S3 or GCS; it watches each rank's
+progress, takes each rank's report from the Python judge ("The judge's intake"), and serves what it
+stored over a read-only HTTP API ("The read API"). `python -m tensorquill serve` starts it with the
+judge beside it.
 
 ```
 pip install tensorquill-server
@@ -24,14 +24,15 @@ environment):
 
 On every other platform (Windows, Intel macOS, Alpine and other musl Linux) pip installs a
 fallback wheel that holds the license files and nothing else: the install succeeds and there is
-no `tensorquill-server` command. The `tensorquill` package then uses its Python detectors for
-one-shot reads. To get the program there, build it from the source with `cargo build --release`
-in the `server` directory.
+no `tensorquill-server` command. The `tensorquill` package still reads records files with its own
+detectors; `python -m tensorquill serve` needs the program. To get it there, build it from the
+source with `cargo build --release` in the `server` directory.
 
 The `tensorquill` package and this program must speak the same protocol number
-(`tensorquill-server protocol` prints it; 5 since Nov 24, 2026, when the stored row's layout
-changed; 4 from Nov 21, 2026, when `detect --follow` was added; 3 before). The package refuses a
-binary with another number for offline detection and says which to install.
+(`tensorquill-server protocol` prints it; 6 since Nov 30, 2026, when the server's own detectors, its
+`detect` subcommand and `--thresholds` were taken out; 5 from Nov 24, 2026, when the stored row's
+layout changed; 4 from Nov 21, 2026, when `detect --follow` was added; 3 before). `python -m
+tensorquill serve` refuses a binary with another number and says which to install.
 
 Streaming across protocols 4 and 5 works in one direction only. A sender older than protocol 5
 streams to a protocol 5 server as before, and its batches are stored as sent; but in a file that a
@@ -43,24 +44,20 @@ until the server is upgraded. A protocol 4 server started on a store that holds 
 reads them without their layers, MoE statistics and scalar-only records: once a store holds
 protocol 5 parts, keep the server and the package at protocol 5 or later.
 
-`detect` reads one rank's rows as an Arrow IPC stream on standard input and prints that rank's
-report; `--samples` adds the per-step MoE samples. `detect --samples --follow` is what
-`python -m tensorquill <file or store> --watch` runs with the Rust detectors: one process for the
-whole watch, which keeps the rank's detectors between looks as the server keeps them between
-flushes. Its input is frames, each an 8-byte little-endian length and one Arrow IPC stream: the
-first holds every row of the rank, and each later one only rows appended to its newest attempt,
-which are judged without judging the earlier rows again. It answers each frame with one line, and
-refuses a frame that is not such an append (another attempt, a step not above the last, a router
-not seen before or with more experts) and ends, and the package then starts it again with every
-row. The process holds the rank's detectors and samples in memory for the life of the watch, where
-`detect` holds them only while it runs: for 10,000 steps of 24 routers of 32 experts, about 386 MB
-at its peak during the first look and about 240 MB resident between looks. It ends when the
-watcher stops, and by itself when its input ends, so a watcher that is killed leaves none behind.
+**No detectors in the server.** Since Nov 30, 2026 (protocol 6) the detectors run in Python only, in
+the judge that `python -m tensorquill serve` runs beside this server: it reads the stored parts,
+judges each rank, and hands the server each rank's report and the run's cross-rank object over the
+judge's intake ("The judge's intake"). A server started without the judge's token stores, watches
+liveness and serves as before, and its run state reads every rank `unknown`, the reason saying that
+no judge has reported for it and naming `python -m tensorquill serve`. `--no-detect` is accepted and
+changes nothing; `detect` and `--thresholds` are gone (a usage error, exit 2). A store whose reports
+the server's own detectors wrote before is read and served as it is.
 
 Each attempt's folder holds its training steps as Parquet parts (`part-*.parquet`) and, since
-protocol 5, its scalar-only records as `scalars-*.parquet` objects of their own, which no detector
-reads. Beside them, each rank's folder in the store holds `incidents.json` (what the
-detectors found) and `attempts.json` (the order in which the job's attempts were first seen,
+protocol 5, its scalar-only records as `scalars-*.parquet` objects of their own, which are never read
+as training steps. Beside them, each rank's folder in the store holds `incidents.json` (the rank's
+report: the judge's, or, in a store written before Nov 30, 2026, the server's own detectors') and
+`attempts.json` (the order in which the job's attempts were first seen,
 which decides which attempt owns the rank after a restart). The run's `watchdog.json` says
 whether each rank is making progress ("Rank states", below).
 
@@ -156,8 +153,8 @@ Its limits:
   older attempt's folder beat brings a settled run back, its rank `starting`.
 - A Flight heartbeat that names no attempt, or an older attempt, brings a run let go of back as a
   resume.
-- A run that comes back reads `run_state` `unknown` from then on: its detectors' verdicts are not
-  taken up again.
+- A run that comes back reads `run_state` `unknown` until the judge reports on it again, unless the
+  judge's intake is on: then its current stored reports are taken up again ("The judge's intake").
 - Every teller of a run (a stream's opening, a heartbeat, a folder's look or rows) waits for the
   whole pass that lets runs go, which takes longer the more runs it lets go of at once.
 
@@ -175,8 +172,8 @@ A server given `--http-listen` without `--listen` or `--records` is a viewer: it
 from the store, binds no Flight port, takes no ingest lock and never writes to the store, not even
 its folder, and an ingest server started beside it, before or after, takes the store. A viewer
 refuses at start the flags only an ingest server reads (`--catalog PATH`, `--token`,
-`--allow-unauthenticated`, the TLS flags, and the quota, flush, watchdog, abandon and detector
-flags), and its catalog is off.
+`--allow-unauthenticated`, the TLS flags, the quota, flush, watchdog and abandon flags, and
+`--no-detect`), and its catalog is off.
 
 **One ingest server a store.** An ingest server takes an advisory lock on `ingest.lock` at a local
 store's root and holds it for its life; the lock goes with the process, so a server killed by
@@ -221,7 +218,7 @@ to standard error.
 **Standard output and standard error.** A line the server cannot write to standard output or
 standard error, such as one into a closed pipe (`tensorquill-server ... | head -1`), is dropped and
 the server goes on; a standard output that cannot be written is said once on standard error.
-`detect` into a closed pipe exits 0 quietly. A pipe that is open and that nobody reads is not that:
+A pipe that is open and that nobody reads is not that:
 once it is full, a write to it waits, and the server's work waits with it. Read both, or send them
 to a file.
 
@@ -399,15 +396,15 @@ checked other reads can be refused. Work for a request whose client has gone is 
 
 From 0.1.0's one-engine work the detectors run in Python, in a judge outside the server, and the
 store keeps one writer, this server. The judge reads the stored parts, judges them, and hands the
-server what it found over the read API's listener; the server stores and shows it exactly as it
-does its own detectors' report:
+server what it found over the read API's listener; the server stores and shows it as it did its own
+detectors' report until they were taken out (Nov 30, 2026):
 
 - `PUT /v1/judge/runs/{run_id}/ranks/{rank}/report`: a rank's report, one JSON object in the shape
   of `incidents.json` (`schema_version` 1, `source`, `run_id` and `rank` as in the path, `attempt`,
   `last_step`, `incidents`, `not_checked`, `kind_checks`). It is stored as the rank's `incidents.json`
   with `attempt_order` added, so the catalog, `GET .../report` and `/incidents` read it, and the run
   state in `watchdog.json` judges the rank by it. A report behind the rank's newest part is taken and
-  reads behind, as the server's own does; one before the report held (an earlier attempt, or a lower
+  reads behind; one before the report held (an earlier attempt, or a lower
   `last_step`) is `409`.
 - `PUT /v1/judge/runs/{run_id}/cross-rank`: `{"duplicate_batches", "ranks_compared", "replica"}`,
   written into every status of the run.
@@ -434,13 +431,14 @@ rank's newest part.
 Pro, Nov 30, 2026): the intake reads it as a stream and keeps the body and each incident's kind,
 182 MiB of RSS at the most; with the status file on, each status pass copies every held report's
 kinds (474 MiB at the most); and the catalog parses the stored report whole, as it does the
-server's own, so with the defaults the process peaked at 994 to 1,097 MiB during the PUT and 1,486
+server's own until Nov 30, 2026, so with the defaults the process peaked at 994 to 1,097 MiB during the PUT and 1,486
 to 2,451 MiB while the report was read back through `GET .../report` (five runs), and stayed at 1.0
 to 1.8 GB after (macOS keeps freed blocks).
 
 **Off by default.** The intake is on only when `TENSORQUILL_JUDGE_TOKEN` holds a token of at least
-32 printable characters at the start, and then the server must ingest with `--no-detect` and
-`--http-listen` (it stops at the start saying which is missing; a viewer is refused). Every call
+32 printable characters at the start, and then the server must ingest with `--http-listen` (it
+stops at the start saying so; a viewer is refused). Until Nov 30, 2026 it needed `--no-detect` too,
+which now changes nothing. Every call
 needs `Authorization: Bearer <token>` (`401` otherwise; compared in constant time, never logged)
 besides the read API's host and origin rules. Without the token a `PUT` on either path is `404`
 and nothing else changes: every other request, other paths under `/v1/judge` among them, is answered

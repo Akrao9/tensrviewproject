@@ -7,7 +7,6 @@ use std::time::Duration;
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use tensorquill_server::catalog::{self, Catalog, CatalogConfig, CatalogSetting, CatalogStart};
-use tensorquill_server::detect::Thresholds;
 use tensorquill_server::folder::offset::OffsetStore;
 use tensorquill_server::folder::store::{
     default_store, make as make_default_store, not_inside_records, records_inside_store, records_real_path,
@@ -26,11 +25,16 @@ use tensorquill_server::store_lock::{self, Chosen, Mode};
 use tensorquill_server::watchdog::check_silent_factor;
 use tokio::net::TcpListener;
 
-/// The one number the Python SDK checks before it runs this binary (`tensorquill-server protocol`).
-/// It goes up by one whenever what `detect` reads, takes or prints changes in a way an SDK built
-/// for the old number would get wrong: a kind added or removed, a threshold or option added, a
-/// report key renamed or dropped. `PROTOCOL` in `sdk/src/tensorquill/server_detect.py` is the
-/// same number, and a test in `sdk/tests/test_auto_detectors.py` holds the two together.
+/// The one number the Python SDK checks before it runs this binary (`tensorquill-server protocol`). It goes up
+/// by one whenever what the SDK relies on in this binary changes in a way an SDK built for the old number would
+/// get wrong. `PROTOCOL` in the SDK is the same number (`server_detect.py` until the one-engine work, then
+/// `judge.py`, where `python -m tensorquill serve` refuses a binary that prints another).
+///
+/// 6 (Nov 30, 2026, the one-engine work): the server's own detectors and its `detect` subcommand are gone (the
+/// detectors run in Python, in the judge that `serve` starts beside the server, which hands its reports over
+/// the judge's intake), and so is `--thresholds`. An SDK built for 5 runs `detect`, which a binary of 6 does
+/// not have. The numbers before are kept below as they were written, when they counted what `detect` read,
+/// took or printed.
 ///
 /// 3 (Nov 19, 2026, lanes W2 and W3, once for both): attempts are ordered by when each was first
 /// seen, not by number (contract 1: `attempts.json`, the report's `attempt_order`, rows grouped in
@@ -134,17 +138,11 @@ struct Args {
     /// changed, and every third look while the run is unfinished; 0 turns the file off.
     #[arg(long, default_value_t = 10.0, value_parser = seconds)]
     watchdog_seconds: f64,
-    /// Do not run the detectors over stored parts or write rank=<rank>/incidents.json.
+    /// Accepted and changes nothing, so command lines written before keep working: the server has no detectors of
+    /// its own since Nov 30, 2026 (a rank's report comes from the judge, through the judge's intake, which
+    /// TENSORQUILL_JUDGE_TOKEN turns on).
     #[arg(long)]
     no_detect: bool,
-    /// Detector thresholds as one JSON object, for the server's detectors and for `detect`. Keys:
-    /// overload_threshold (0.35), drift_tolerance (1e-6), starve_window (50), starve_ratio (0.1),
-    /// update_window (100) and top_k (null: what the run recorded; a number for every router, or an
-    /// object of router name to number). A key left out keeps the default shown. Refused: an unknown
-    /// key, a negative or non-finite number, a window or top_k below 1. Every report lists
-    /// the values applied.
-    #[arg(long, global = true, value_name = "JSON", value_parser = Thresholds::parse)]
-    thresholds: Option<Thresholds>,
     /// How long a failing request to S3 or GCS is retried before the stream is told the store is unavailable
     /// (the sender keeps its rows and tries again). Also bounds each wait for a failing store at SIGTERM:
     /// a write in progress, then the last parts, then the stopped status.
@@ -166,37 +164,6 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the detectors over one rank's rows and print the report the server would write as
-    /// that rank's incidents.json; with --run, over every rank of one run. No server is started
-    /// and no store is read.
-    Detect {
-        /// The rows as an Arrow IPC stream in the schema the SDK sends, grouped by attempt in
-        /// the order first seen (each attempt is read in step order); `-` or nothing reads
-        /// standard input. With
-        /// --run, any number of streams.
-        input: Vec<PathBuf>,
-        /// Add `samples` to the report: one entry for every step and MoE router, with its
-        /// counts and the experts the rules found overloaded, dead or starved there. The
-        /// server's own incidents.json never has them; for a long MoE run they are tens of MB.
-        /// One rank only: not with --run.
-        #[arg(long, conflicts_with = "run")]
-        samples: bool,
-        /// Read every rank of one run, not one rank: the rows are grouped by their rank
-        /// column, however the ranks are spread over the inputs, and each rank is judged as
-        /// `detect` judges one. Prints the run's document: each rank's report (`reports`), the
-        /// comparison of the ranks' batch hashes that the server makes for a run's status
-        /// (`duplicate_batches`, and `ranks_compared` for the ranks that had hashes), and the
-        /// ranks' replica comparison the server writes under `replica` (`v`, `tolerance`, `steps`,
-        /// `replica_drift`, and `legacy` when there is one), with no bound on the steps listed.
-        #[arg(long)]
-        run: bool,
-        /// Keep one rank's detectors between looks (the SDK's `--watch` with the Rust detectors):
-        /// the input is frames, each an 8-byte little-endian length and one Arrow IPC stream, the
-        /// first every row of the rank and each later one only rows appended to its newest attempt;
-        /// one line of output per frame. Standard input only; not with --run.
-        #[arg(long, conflicts_with = "run")]
-        follow: bool,
-    },
     /// Print the protocol number and exit: one whole number on a line of its own. The Python SDK
     /// runs a binary only when this is the number it was built for.
     Protocol,
@@ -242,70 +209,6 @@ fn duration(seconds: f64) -> Result<Duration, String> {
 /// this also covers what is derived from one (the refresh time, three intervals).
 fn flag(name: &str, seconds: f64) -> Result<Duration, String> {
     duration(seconds).map_err(|error| format!("{name}: {error}"))
-}
-
-/// `tensorquill-server detect`: the report goes to standard output as one line of JSON.
-fn detect(
-    inputs: Vec<PathBuf>,
-    samples: bool,
-    run: bool,
-    follow: bool,
-    thresholds: &Arc<Thresholds>,
-) -> Result<(), Error> {
-    use std::io::Write;
-    use tensorquill_server::detect::{detect_follow, detect_run, detect_stream, detect_stream_samples, read_batches};
-    if follow {
-        if !inputs.is_empty() && inputs.iter().any(|path| path.as_os_str() != "-") {
-            return Err("--follow reads its frames from standard input only".into());
-        }
-        let out = std::io::BufWriter::new(ClosedAware(std::io::stdout().lock()));
-        detect_follow(std::io::stdin().lock(), thresholds, samples, out)?;
-        return Ok(());
-    }
-    let named: Vec<&PathBuf> = inputs.iter().filter(|path| path.as_os_str() != "-").collect();
-    if named.len() != inputs.len() && inputs.len() > 1 {
-        return Err("standard input (-) cannot be read beside other inputs".into());
-    }
-    if run {
-        let mut batches = Vec::new();
-        if named.is_empty() {
-            batches = read_batches(std::io::stdin().lock())?;
-        }
-        for path in named {
-            let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            // A malformed record batch is said as it was when `offline` below made it the error (lane
-            // AR-7 of wave AR moved the guard into `read_batches`): the command's words stay the same.
-            batches.extend(read_batches(std::io::BufReader::new(file)).map_err(|error| {
-                if error.starts_with(tensorquill_server::decode_guard::MALFORMED_INPUT) {
-                    error
-                } else {
-                    format!("{}: {error}", path.display())
-                }
-            })?);
-        }
-        let report = detect_run(&batches, thresholds)?;
-        writeln!(ClosedAware(std::io::stdout().lock()), "{report}")?;
-        return Ok(());
-    }
-    let input: Box<dyn std::io::Read> = match named[..] {
-        [] => Box::new(std::io::stdin().lock()),
-        [path] => Box::new(std::io::BufReader::new(std::fs::File::open(path)?)),
-        _ => {
-            return Err(
-                "several inputs are the ranks of a run: give --run (without it, detect reads one rank's rows)".into(),
-            )
-        }
-    };
-    if samples {
-        let mut out = std::io::BufWriter::new(ClosedAware(std::io::stdout().lock()));
-        detect_stream_samples(input, thresholds, &mut out)?;
-        writeln!(out)?;
-        out.flush()?;
-    } else {
-        let report = detect_stream(input, thresholds)?;
-        writeln!(ClosedAware(std::io::stdout().lock()), "{report}")?;
-    }
-    Ok(())
 }
 
 /// The signals that stop the server, asked for when this is made and kept until the server ends.
@@ -459,8 +362,8 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         .into());
     }
     // The judge's intake (one-engine contract I1): on only with a token in the environment, and then only on an
-    // ingest server with --no-detect and --http-listen; refused at start, naming what is missing, before any port is
-    // bound. The token is never printed.
+    // ingest server with --http-listen; refused at start, naming what is missing, before any port is bound. The token
+    // is never printed. Until Nov 30, 2026 it needed --no-detect as well, which now changes nothing.
     let judge_token = JudgeToken::from_env(std::env::var_os(judge::TOKEN_ENV))?;
     if judge_token.is_some() {
         if args.records.is_none() && !listen_given && args.http_listen.is_some() {
@@ -471,19 +374,10 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
             )
             .into());
         }
-        let missing: Vec<&str> = [
-            (!args.no_detect).then_some("--no-detect"),
-            args.http_listen.is_none().then_some("--http-listen"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if !missing.is_empty() {
+        if args.http_listen.is_none() {
             return Err(format!(
-                "{} is set: the judge's intake needs {} (the judge's reports take the place of the server's \
-                 detectors, and it is served on the read API's listener)",
-                judge::TOKEN_ENV,
-                missing.join(" and ")
+                "{} is set: the judge's intake needs --http-listen (it is served on the read API's listener)",
+                judge::TOKEN_ENV
             )
             .into());
         }
@@ -573,9 +467,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         start_limit: flag("--start-seconds", args.start_seconds)?,
         watchdog_interval: flag("--watchdog-seconds", args.watchdog_seconds)?,
         status_refresh: flag("--watchdog-seconds (three times it)", args.watchdog_seconds * 3.0)?,
-        detect: !args.no_detect,
         judge_intake: judge_token.is_some(),
-        thresholds: Arc::new(args.thresholds.unwrap_or_default()),
         abandon_after: flag("--abandon-hours", args.abandon_hours * 3600.0)?,
         ..IngestConfig::default()
     };
@@ -1003,30 +895,6 @@ fn say_out(line: &str) {
     }
 }
 
-/// Standard output closed under a writer of `detect`: once set, the command's error is a quiet exit 0.
-static STDOUT_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// A writer that notes a closed pipe (`EPIPE`) in [`STDOUT_CLOSED`] and passes every error on.
-struct ClosedAware<W: std::io::Write>(W);
-
-impl<W: std::io::Write> std::io::Write for ClosedAware<W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        noted(self.0.write(bytes))
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        noted(self.0.flush())
-    }
-}
-
-fn noted<T>(result: std::io::Result<T>) -> std::io::Result<T> {
-    if let Err(error) = &result {
-        if error.kind() == std::io::ErrorKind::BrokenPipe {
-            STDOUT_CLOSED.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    result
-}
-
 /// The kind of the store's filesystem as the platform reports it; in a debug build, `TENSORQUILL_TEST_STORE_FS_KIND`
 /// (`network` or `unknown`) forces it, for the tests of a lock on such a filesystem. A release build reads no
 /// variable.
@@ -1264,9 +1132,10 @@ fn main() -> ExitCode {
 /// The flags an ingest server reads and a viewer never does (its own are --store, --http-listen, --allow-host,
 /// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token), the
 /// ingest's (--quota-mib, --flush-steps, --flush-seconds, --abandon-hours), the watchdog's (--silent-seconds,
-/// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds) and the detectors'
-/// (--no-detect, --thresholds). --listen and --records make a server no viewer at all.
-const INGEST_ONLY: [&str; 16] = [
+/// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds) and --no-detect, which
+/// changes nothing since Nov 30, 2026 and is still an ingest server's flag. --listen and --records make a server no
+/// viewer at all.
+const INGEST_ONLY: [&str; 15] = [
     "tls_cert",
     "tls_key",
     "allow_unauthenticated",
@@ -1282,7 +1151,6 @@ const INGEST_ONLY: [&str; 16] = [
     "start_seconds",
     "watchdog_seconds",
     "no_detect",
-    "thresholds",
 ];
 
 async fn start_main() -> ExitCode {
@@ -1320,23 +1188,6 @@ async fn start_main() -> ExitCode {
         hold_stop_signals(false);
     }
     let outcome = match args.command.take() {
-        Some(Command::Detect {
-            input,
-            samples,
-            run,
-            follow,
-        }) => {
-            let thresholds = Arc::new(args.thresholds.take().unwrap_or_default());
-            // A record batch that Arrow's reader panics on (AQ5-R1, AQ5-R2) ends `detect` with its
-            // ordinary error exit, 1, and one line naming the malformed batch, as an input it cannot
-            // read does; any other panic goes on as before (`decode_guard::offline`). Nothing the call
-            // held is used after it (`AssertUnwindSafe`): the process prints the error and exits.
-            // Since lane AR-7 the reads in `detect.rs` are guarded themselves
-            // (`decode_guard::collect_batches`), so this stands only behind them, as a backstop.
-            tensorquill_server::decode_guard::offline(std::panic::AssertUnwindSafe(|| {
-                detect(input, samples, run, follow, &thresholds)
-            }))
-        }
         // A closed standard output (`protocol | true`) is a quiet exit 0.
         Some(Command::Protocol) => match write_out(&PROTOCOL.to_string()) {
             Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -1346,8 +1197,6 @@ async fn start_main() -> ExitCode {
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
-        // `detect` into a closed pipe (`detect ... | head -c 1`): a quiet exit 0, nothing said.
-        Err(_) if STDOUT_CLOSED.load(std::sync::atomic::Ordering::SeqCst) => ExitCode::SUCCESS,
         Err(error) => {
             say_err!("tensorquill-server: {error}");
             ExitCode::FAILURE

@@ -35,9 +35,11 @@ getrandom = "0.3"
 object_store = "0.14.2"
 parquet = { version = "60.1.0", default-features = false, features = ["arrow", "async", "zstd"] }
 serde = { version = "1", features = ["derive"] }
-# `float_roundtrip`: a number read from a JSON column is the nearest double to its text, as Python
-# reads it. The default parser can be one unit in the last place off, and the detectors must
-# judge, and report, the value that was recorded.
+# `float_roundtrip`: a number read from JSON text is the nearest double to its text, as Python reads
+# it. The default parser can be one unit in the last place off, and what the server reads and gives
+# out again must be the value that was written: a series the read API reads from a part's JSON
+# columns (`read.rs`), the judge's cross-rank object written into every status, a status taken up at a
+# start. (Until Nov 30, 2026 the server's detectors read the JSON columns with it too.)
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }

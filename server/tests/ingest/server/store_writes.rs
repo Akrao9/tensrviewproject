@@ -292,7 +292,6 @@ async fn ranks_are_written_concurrently_so_a_slow_store_does_not_serialise_them(
     // No background flusher: the timed flush is driven by hand.
     let config = IngestConfig {
         flush_interval: Duration::from_millis(50),
-        detect: false,
         ..manual()
     };
     let ingest = Ingest::new(Storage::new(store.clone(), "".into()), config.clone());
@@ -312,13 +311,7 @@ async fn ranks_are_written_concurrently_so_a_slow_store_does_not_serialise_them(
     let store = TestStore::new();
     store.knobs.delay_ms.store(100, Ordering::SeqCst);
     store.knobs.fail_puts.store(10_000, Ordering::SeqCst);
-    let ingest = Ingest::new(
-        Storage::new(store.clone(), "".into()),
-        IngestConfig {
-            detect: false,
-            ..manual()
-        },
-    );
+    let ingest = Ingest::new(Storage::new(store.clone(), "".into()), IngestConfig { ..manual() });
     let server = serve_ingest(ingest, None).await;
     let puts = buffered_ranks(&server, 32).await;
     let started = std::time::Instant::now();
@@ -334,10 +327,7 @@ async fn ranks_are_written_concurrently_so_a_slow_store_does_not_serialise_them(
 async fn a_restart_costs_one_listing_and_one_footer_read_per_rank() {
     use std::sync::atomic::Ordering;
     let store = TestStore::new();
-    let config = IngestConfig {
-        detect: false,
-        ..every_50()
-    };
+    let config = IngestConfig { ..every_50() };
     {
         let server = start_on(store.clone(), config.clone(), None).await;
         for rank in 0..64 {
@@ -447,13 +437,14 @@ async fn simulated_latency_report() {
         );
 
         // 64 ranks, 20 parts of 500 steps each (10,000 steps), a restart: the first batch of each rank
-        // reads its watermark (1 listing + 1 suffix read), and with detectors on the rank is replayed:
-        // 1 listing + 20 whole-part reads, one after another per rank.
+        // reads its watermark (1 listing + 1 suffix read). (Until Nov 30, 2026 a second pass with the server's
+        // detectors on also replayed each rank: 1 listing + 20 whole-part reads, one after another per rank.)
         let config = IngestConfig {
             flush_steps: 500,
             ..manual()
         };
-        for (detect, label) in [(false, "watermark only"), (true, "watermark + detector replay")] {
+        {
+            let label = "watermark only";
             let store = TestStore::new();
             {
                 let server = start_on(store.clone(), config.clone(), None).await;
@@ -466,15 +457,7 @@ async fn simulated_latency_report() {
                 }
             }
             store.knobs.delay_ms.store(latency, Ordering::SeqCst);
-            let server = start_on(
-                store.clone(),
-                IngestConfig {
-                    detect,
-                    ..config.clone()
-                },
-                None,
-            )
-            .await;
+            let server = start_on(store.clone(), config.clone(), None).await;
             let started = std::time::Instant::now();
             let mut puts = Vec::new();
             for rank in 0..64 {
@@ -486,7 +469,6 @@ async fn simulated_latency_report() {
                 put.ack().await.unwrap();
             }
             let first = started.elapsed();
-            // The detectors replay after the first part is acknowledged, and the rank's next part waits for it.
             for (rank, put) in puts.iter_mut().enumerate() {
                 put.send(batch(rank as i32, 10_500..11_000), 3).await;
             }

@@ -4,8 +4,8 @@
 //! `arrow-ipc` 60.1.0 panics, through `arrow-buffer`, on some malformed record batch messages: a
 //! header that names buffers its body does not hold (AQ5-R1, `Buffer::slice`), or a buffer whose
 //! length is not a whole number of its values (AQ5-R2, `typed_data`). Both are reached by a client's
-//! `DoPut` and by `tensorquill-server detect`. Validating a message before Arrow reads it cannot be
-//! shown to cover everything Arrow's reader asserts, so the decode is caught instead: [`guard`] runs
+//! `DoPut` (and, until Nov 30, 2026, by `tensorquill-server detect`'s offline reads). Validating a message
+//! before Arrow reads it cannot be shown to cover everything Arrow's reader asserts, so the decode is caught instead: [`guard`] runs
 //! a call under `catch_unwind` and says whether a panic inside it was raised in an Arrow crate.
 //!
 //! The process-wide panic hook is chained once ([`guard`] installs it on first use): a panic raised in
@@ -86,49 +86,6 @@ pub fn guard<T>(call: impl FnOnce() -> T + UnwindSafe) -> Result<T, Caught> {
     })
 }
 
-/// The first words of the error `tensorquill-server detect` ends with when Arrow's reader panics on
-/// its input.
-pub const MALFORMED_INPUT: &str = "cannot read the Arrow IPC stream: a record batch in it is malformed";
-
-/// `tensorquill-server detect`, or any offline read of an Arrow IPC stream, guarded: a panic raised in
-/// Arrow becomes the error `MALFORMED_INPUT` with Arrow's message (no location: the hook printed
-/// nothing), which `main` prints and ends with exit code 1, as for any input it cannot read. Any other
-/// panic (a fault of the detectors) goes on unwinding, as before, with its trace and exit code 101.
-///
-/// Since lane AR-7 of wave AR the reads in `detect.rs` and `detect/data.rs` are guarded themselves
-/// ([`collect_batches`]), so the library functions return this error and do not panic; `main`'s call
-/// stays as a backstop. The call spans the detectors as well as the reader, so a panic in Arrow raised
-/// by the detectors' own use of an array would still be named a malformed input here (none is known).
-/// Sound to catch: the caller ends with the error and uses nothing the call held.
-pub fn offline<T, E: From<String>>(call: impl FnOnce() -> Result<T, E> + UnwindSafe) -> Result<T, E> {
-    match guard(call) {
-        Ok(result) => result,
-        Err(Caught::Arrow(text)) => Err(E::from(format!(
-            "{MALFORMED_INPUT}, and the Arrow reader stopped on it ({text})"
-        ))),
-        Err(Caught::Other(payload)) => panic::resume_unwind(payload),
-    }
-}
-
-/// The record batches an Arrow IPC stream reader gives, collected inside [`guard`]: what `detect.rs`'s
-/// readers (`read_batches`, `detect_rows_counted`, `follow_append`) call in place of
-/// `reader.collect()` (since lane AR-7), so a malformed batch is an error of the read itself and not a panic, and
-/// [`offline`] then only stands behind them. A panic in Arrow is the error [`MALFORMED_INPUT`] with
-/// Arrow's message; any other error is the reader's own error's text, as `collect` gave it (the caller adds its own words, as now). Any other panic goes on
-/// unwinding.
-pub fn collect_batches<R: std::io::Read>(
-    reader: arrow::ipc::reader::StreamReader<R>,
-) -> Result<Vec<arrow::record_batch::RecordBatch>, String> {
-    // Sound to catch: the reader is consumed by the call and nothing of it is used after a panic.
-    match guard(std::panic::AssertUnwindSafe(|| reader.collect::<Result<Vec<_>, _>>())) {
-        Ok(read) => read.map_err(|error| error.to_string()),
-        Err(Caught::Arrow(text)) => Err(format!(
-            "{MALFORMED_INPUT}, and the Arrow reader stopped on it ({text})"
-        )),
-        Err(Caught::Other(payload)) => panic::resume_unwind(payload),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,7 +96,7 @@ mod tests {
             "registry/src/index.crates.io-1949cf8c6b5b557f/arrow-buffer-60.1.0/src/buffer/immutable.rs"
         ));
         assert!(in_arrow("vendor\\arrow-ipc\\src\\reader.rs"));
-        assert!(!in_arrow("src/detect.rs"));
+        assert!(!in_arrow("src/ingest.rs"));
         assert!(!in_arrow("/rustc/abc/library/core/src/slice/index.rs"));
         assert!(!in_arrow("tests/arrow_like.rs"));
     }
@@ -162,43 +119,5 @@ mod tests {
             Ok(_) => panic!("a slice past the end panics"),
         }
         assert!(!GUARDED.with(Cell::get));
-    }
-
-    #[test]
-    fn offline_turns_a_panic_in_arrow_into_its_error_and_lets_any_other_go_on() {
-        let found: Result<(), String> = offline(|| {
-            let _ = arrow::buffer::Buffer::from(vec![0_u8; 8]).slice(64);
-            Ok(())
-        });
-        assert!(found.unwrap_err().starts_with(MALFORMED_INPUT));
-        let other = panic::catch_unwind(|| offline::<(), String>(|| panic!("a detector's fault")));
-        assert!(other.is_err());
-    }
-
-    #[test]
-    fn collect_batches_gives_the_batches_or_the_reader_s_error() {
-        use arrow::array::Int64Array;
-        use arrow::datatypes::{DataType, Field, Schema};
-        use std::sync::Arc;
-        let schema = Arc::new(Schema::new(vec![Field::new("step", DataType::Int64, false)]));
-        let batch = arrow::record_batch::RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3]))],
-        )
-        .unwrap();
-        let mut bytes = Vec::new();
-        let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut bytes, &schema).unwrap();
-        writer.write(&batch).unwrap();
-        writer.finish().unwrap();
-        drop(writer);
-        let read = |bytes: &[u8]| {
-            collect_batches(
-                arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes.to_vec()), None).unwrap(),
-            )
-        };
-        assert_eq!(read(&bytes).unwrap(), vec![batch]);
-        // Cut inside the batch's body: the reader's own error, not the malformed-batch one.
-        let error = read(&bytes[..bytes.len() - 12]).unwrap_err();
-        assert!(!error.starts_with(MALFORMED_INPUT), "{error}");
     }
 }

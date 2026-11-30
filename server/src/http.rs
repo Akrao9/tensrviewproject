@@ -100,8 +100,8 @@
 //! not converted to punycode). Every answer, refusals and errors included, refuses to be framed (D22,
 //! Q25); no answer carries a CORS header. Reads have no token in 0.1.0 (D15).
 //!
-//! **The judge's intake** (one-engine contract section 3, `judge.rs`). On a server given a judge's token (it ingests,
-//! with `--no-detect`), two paths take `PUT` with a JSON body: `/v1/judge/runs/{run_id}/ranks/{rank}/report` and
+//! **The judge's intake** (one-engine contract section 3, `judge.rs`). On a server given a judge's token (it ingests;
+//! `--no-detect`, needed until Nov 30, 2026, changes nothing since), two paths take `PUT` with a JSON body: `/v1/judge/runs/{run_id}/ranks/{rank}/report` and
 //! `/v1/judge/runs/{run_id}/cross-rank`, which the ingest stores and holds ([`Api::with_judge`]). Every request on
 //! those two paths passes the `Host` and `Origin` rules above, then needs `Authorization: Bearer <token>` (`401`
 //! without it; checked before any byte of the body is read), then `PUT` (`405`, `Allow: PUT`). Without a token a
@@ -129,8 +129,8 @@
 //! ([`crate::judge::read_report`]; until lane 2S's second round a tree of it was built, many times the text): the
 //! body, and each incident's kind as a string for the run state, 181 to 183 MiB at the most with the catalog and the
 //! status file off (four runs, two of them after the third round made the reader strict). Each status pass then copies the kinds of every report held (`Ingest::write_statuses`, the run state),
-//! 474 MiB at the most with the catalog off (one run); and the catalog parses the stored report whole, as it does the
-//! server's own: with both on, the default, 994 to 1,097 MiB at the most during the PUT and 1,486 to 2,451 MiB while
+//! 474 MiB at the most with the catalog off (one run); and the catalog parses the stored report whole, as it did the
+//! server's own detectors' report: with both on, the default, 994 to 1,097 MiB at the most during the PUT and 1,486 to 2,451 MiB while
 //! the report was then read back whole (`GET .../report`, five runs). This Mac's allocator keeps freed blocks: the
 //! process stayed at 1.0 to 1.8 GB after. The text alone (64 MiB) and the kinds are what the intake adds; the rest is
 //! what the status passes and the catalog spend on any report with that many incidents.
