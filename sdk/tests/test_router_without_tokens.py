@@ -116,8 +116,10 @@ def _rust_or_skip() -> None:
 def test_under_the_rust_detectors_the_python_rule_is_not_run(monkeypatch):
     _rust_or_skip()
     calls = []
-    real = ev.routers_not_read_not_checked
-    monkeypatch.setattr(ev, "routers_not_read_not_checked", lambda records: calls.append(1) or real(records))
+    # The entry is made from the judge's state (`RankJudge`) by `routers_not_read_entry`, which
+    # `routers_not_read_not_checked` also calls on records in hand.
+    real = ev.routers_not_read_entry
+    monkeypatch.setattr(ev, "routers_not_read_entry", lambda read: calls.append(1) or real(read))
     ev.build_evidence(CASES["every_router_recorded_with_no_tokens"]["given"]["records"], detectors="rust")
     assert calls == []
     ev.build_evidence(CASES["every_router_recorded_with_no_tokens"]["given"]["records"], detectors="python")

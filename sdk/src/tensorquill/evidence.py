@@ -49,6 +49,8 @@ from .sink import (
 from .data_checks import (
     CHANGES_LISTED,
     DATA_STALL_STEPS,
+    DataStalled,
+    EpochOrder,
     ResumeState,
     detect_data_stalled,
     detect_epoch_order_repeated,
@@ -63,6 +65,7 @@ from .evidence_system import (
     detect_memory_imbalance,
     detect_system_incidents,
     latest_memory,
+    SystemIncidents,
     _LatestMemory,
 )
 
@@ -2053,83 +2056,102 @@ def detect_stalled_weights(
     `weights_unchanged` (older files, or Apple MPS) are not checked: a float32 norm stays the
     same while bf16 weights change by a few elements.
     """
-    streak: dict[str, int] = {}
-    changed: set[str] = set()  # not shown unchanged at some weight check: changed, or not compared
-    reported: set[str] = set()
-    onsets: list[dict[str, Any]] = []
-    first: dict[str, Any] | None = None
-    stalled_steps = 0
-    onset_steps = 0
-    attempt_before: Any = None
-    for index, record in enumerate(sorted(records, key=lambda r: r["step"])):
-        attempt = record.get("attempt", 0)
-        if index and attempt != attempt_before:
-            # A new attempt: every streak starts again; what was seen changing and reported is kept.
-            for name in streak:
-                streak[name] = 0
-        attempt_before = attempt
-        unchanged = _unchanged_names(record)
-        if unchanged is None:
-            continue
-        # A step whose total gradient norm is not finite is no evidence of a stall (`non_finite` is
-        # its finding). A value the column refuses (a bool, other text, a list, an integer too large
-        # for a float) is absent, as Rust reads it, and so is evidence (AQ5-D3, the author: "a top-level
-        # grad_norm that is not a number is absent in Python too").
-        total = _wire_float(record.get("grad_norm"))
-        evidence = (total is None or total is _UNCARRIED or math.isfinite(total)) and skipped_by(record) is None
-        grads = _object(record, "grad_norms")
-        unchanged_set = set(unchanged)
-        for name in streak:
-            if name not in unchanged_set:
-                streak[name] = 0
-        for name, value in grads.items():
-            grad = _finite(value)
-            if grad is None or grad <= 0 or name not in unchanged_set:
-                streak[name] = 0
-            elif evidence:
-                streak[name] = streak.get(name, 0) + 1
-            else:
-                streak.setdefault(name, 0)
-        changed.update(name for name in streak if name not in unchanged_set)
-        if not evidence:
-            continue
-        stalled =[name for name, count in streak.items() if count >= steps]
-        if stalled:
-            stalled_steps += 1
-            new = [name for name in stalled if name not in reported]
-            if new:
-                reported.update(new)
-                onset_steps += 1
-                trained = [name for name in new if name in changed]
-                listed = trained + [name for name in new if name not in changed]
-                if len(onsets) < STALL_ONSETS:
-                    onsets.append({
-                        "step": int(record["step"]),
-                        "parameters": listed[:20],
-                        "stalled": len(new),
-                        "trained_before": len(trained),
-                        "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), new),
-                    })
-            if first is None:
-                first = {
-                    "kind": "stalled_weights",
-                    "step": int(record["step"]),
-                    "parameters": stalled[:20],
-                    "stalled": len(stalled),
-                    "with_gradients": sum(1 for v in grads.values() if (_finite(v) or 0) > 0),
-                    "consecutive": steps,
-                    "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), stalled),
-                }
-                dtypes = record.get("weight_dtypes")
-                if isinstance(dtypes, dict) and dtypes:
-                    first["weight_dtypes"] = dtypes
-    if first is not None:
-        first["stalled_steps"] = stalled_steps
-        first["stalled_total"] = len(reported)
-        first["onsets"] = onsets
-        first["onsets_omitted"] = onset_steps - len(onsets)
-    return first
+    return _StalledWeights(steps).feed(sorted(records, key=lambda r: r["step"])).result()
 
+
+class _StalledWeights:
+    """`detect_stalled_weights`'s state, fed records in step order: each parameter's streak, the
+    parameters seen changing and those reported, and the onsets so far (one entry a parameter)."""
+
+    def __init__(self, steps: int = STALL_STEPS) -> None:
+        self.steps = steps
+        self.streak: dict[str, int] = {}
+        self.changed: set[str] = set()  # not shown unchanged at some weight check: changed, or not compared
+        self.reported: set[str] = set()
+        self.onsets: list[dict[str, Any]] = []
+        self.first: dict[str, Any] | None = None
+        self.stalled_steps = 0
+        self.onset_steps = 0
+        self.attempt_before: Any = None
+        self.index = 0
+
+    def result(self) -> dict[str, Any] | None:
+        if self.first is None:
+            return None
+        return {**copy.deepcopy(self.first), "stalled_steps": self.stalled_steps, "stalled_total": len(self.reported),
+                "onsets": copy.deepcopy(self.onsets), "onsets_omitted": self.onset_steps - len(self.onsets)}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_StalledWeights":
+        steps, streak, changed, reported, onsets = self.steps, self.streak, self.changed, self.reported, self.onsets
+        first, stalled_steps, onset_steps, attempt_before = (
+            self.first, self.stalled_steps, self.onset_steps, self.attempt_before)
+        records = list(records)
+        for index, record in enumerate(records, self.index):
+            attempt = record.get("attempt", 0)
+            if index and attempt != attempt_before:
+                # A new attempt: every streak starts again; what was seen changing and reported is kept.
+                for name in streak:
+                    streak[name] = 0
+            attempt_before = attempt
+            unchanged = _unchanged_names(record)
+            if unchanged is None:
+                continue
+            # A step whose total gradient norm is not finite is no evidence of a stall (`non_finite` is
+            # its finding). A value the column refuses (a bool, other text, a list, an integer too large
+            # for a float) is absent, as Rust reads it, and so is evidence (AQ5-D3, the author: "a top-level
+            # grad_norm that is not a number is absent in Python too").
+            total = _wire_float(record.get("grad_norm"))
+            evidence = (total is None or total is _UNCARRIED or math.isfinite(total)) and skipped_by(record) is None
+            grads = _object(record, "grad_norms")
+            unchanged_set = set(unchanged)
+            for name in streak:
+                if name not in unchanged_set:
+                    streak[name] = 0
+            for name, value in grads.items():
+                grad = _finite(value)
+                if grad is None or grad <= 0 or name not in unchanged_set:
+                    streak[name] = 0
+                elif evidence:
+                    streak[name] = streak.get(name, 0) + 1
+                else:
+                    streak.setdefault(name, 0)
+            changed.update(name for name in streak if name not in unchanged_set)
+            if not evidence:
+                continue
+            stalled =[name for name, count in streak.items() if count >= steps]
+            if stalled:
+                stalled_steps += 1
+                new = [name for name in stalled if name not in reported]
+                if new:
+                    reported.update(new)
+                    onset_steps += 1
+                    trained = [name for name in new if name in changed]
+                    listed = trained + [name for name in new if name not in changed]
+                    if len(onsets) < STALL_ONSETS:
+                        onsets.append({
+                            "step": int(record["step"]),
+                            "parameters": listed[:20],
+                            "stalled": len(new),
+                            "trained_before": len(trained),
+                            "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), new),
+                        })
+                if first is None:
+                    first = {
+                        "kind": "stalled_weights",
+                        "step": int(record["step"]),
+                        "parameters": stalled[:20],
+                        "stalled": len(stalled),
+                        "with_gradients": sum(1 for v in grads.values() if (_finite(v) or 0) > 0),
+                        "consecutive": steps,
+                        "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), stalled),
+                    }
+                    dtypes = record.get("weight_dtypes")
+                    if isinstance(dtypes, dict) and dtypes:
+                        first["weight_dtypes"] = dtypes
+        self.index += len(records)
+        self.first, self.stalled_steps, self.onset_steps, self.attempt_before = (
+            first, stalled_steps, onset_steps, attempt_before)
+        return self
 
 def _first_in_forward_pass_leads(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The hits ordered largest ratio first, except that the first one in the capture's order leads.
@@ -2323,112 +2345,132 @@ def detect_attention_anomalies(
     a module to be judged and confirmed is not an entry: the kinds are then `checked` without
     enough history yet (`kind_checks`, `RECORDS_NEEDED`), and the run is not degraded for it.
     """
-    shares: dict[str, _AttentionSeries] = {}
-    logits: dict[str, _AttentionSeries] = {}
-    found: dict[str, dict[str, Any]] = {}
-    affected: dict[str, set[int]] = {}
-    probe_steps: list[int] = []
-    asked, failed, first_failure = 0, 0, None
-    off: tuple[int, Any] | None = None  # the capture's note that `probe=` was given and is not run
-    for record in sorted(records, key=lambda r: r["step"]):
-        probe = record.get("probe")
-        if isinstance(probe, dict) and "not_run" in probe:
-            # Not a probe that was asked for and failed: the capture turned the probe off and says
-            # why, once (a sharded model, where a probe's forward would be a collective).
-            if off is None:
-                off = (int(record["step"]), probe["not_run"])
-            continue
-        if isinstance(probe, dict):
-            asked += 1
-            if "error" in probe:
-                failed += 1
-                if first_failure is None:
-                    first_failure = (int(record["step"]), probe["error"])
-        attention = probe.get("attention") if isinstance(probe, dict) and "error" not in probe else None
-        if not isinstance(attention, dict) or not attention:
-            continue
-        index = len(probe_steps)
-        step = int(record["step"])
-        probe_steps.append(step)
-        confirmed: dict[str, list[dict[str, Any]]] = {}
-        for module, stats in attention.items():
-            share, logit, heads = _attention_values(stats)
-            for series_of, value, kinds in (
-                (shares, share, ("attention_collapse", "attention_uniform")),
-                (logits, logit, ("attention_logit_growth",)),
-            ):
-                series = series_of.setdefault(module, _AttentionSeries())
-                if value is None:
-                    series.runs.clear()
-                    continue
-                if len(series.baseline) < ATTN_MIN_HISTORY:
-                    series.baseline.append(value)
-                    continue
-                base = _median(list(series.baseline))
-                flagged = False
-                for kind in kinds:
-                    if not _attention_hit(kind, value, base):
-                        series.runs.pop(kind, None)
+    return _AttentionAnomalies().feed(sorted(records, key=lambda r: r["step"])).result(not_checked)
+
+
+class _AttentionAnomalies:
+    """`detect_attention_anomalies`'s state, fed records in step order: each module's series, the
+    incidents found, and the step of every probe that recorded attention (with each kind's probes
+    in a confirmed run)."""
+
+    def __init__(self) -> None:
+        self.shares: dict[str, _AttentionSeries] = {}
+        self.logits: dict[str, _AttentionSeries] = {}
+        self.found: dict[str, dict[str, Any]] = {}
+        self.affected: dict[str, set[int]] = {}
+        self.probe_steps: list[int] = []
+        self.asked, self.failed = 0, 0
+        self.first_failure: tuple[int, Any] | None = None
+        self.off: tuple[int, Any] | None = None  # the capture's note that `probe=` was given and is not run
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_AttentionAnomalies":
+        shares, logits, found, affected, probe_steps = (
+            self.shares, self.logits, self.found, self.affected, self.probe_steps)
+        asked, failed, first_failure, off = self.asked, self.failed, self.first_failure, self.off
+        for record in records:
+            probe = record.get("probe")
+            if isinstance(probe, dict) and "not_run" in probe:
+                # Not a probe that was asked for and failed: the capture turned the probe off and says
+                # why, once (a sharded model, where a probe's forward would be a collective).
+                if off is None:
+                    off = (int(record["step"]), probe["not_run"])
+                continue
+            if isinstance(probe, dict):
+                asked += 1
+                if "error" in probe:
+                    failed += 1
+                    if first_failure is None:
+                        first_failure = (int(record["step"]), probe["error"])
+            attention = probe.get("attention") if isinstance(probe, dict) and "error" not in probe else None
+            if not isinstance(attention, dict) or not attention:
+                continue
+            index = len(probe_steps)
+            step = int(record["step"])
+            probe_steps.append(step)
+            confirmed: dict[str, list[dict[str, Any]]] = {}
+            for module, stats in attention.items():
+                share, logit, heads = _attention_values(stats)
+                for series_of, value, kinds in (
+                    (shares, share, ("attention_collapse", "attention_uniform")),
+                    (logits, logit, ("attention_logit_growth",)),
+                ):
+                    series = series_of.setdefault(module, _AttentionSeries())
+                    if value is None:
+                        series.runs.clear()
                         continue
-                    flagged = True
-                    last, length, onset = series.runs.get(kind, (-2, 0, {}))
-                    if last != index - 1:
-                        length, onset = 0, {
-                            "step": step, "value": value, "baseline": base, "baseline_probes": len(series.baseline),
-                            "heads": heads, "earlier": list(series.baseline),
-                        }
-                    length += 1
-                    series.runs[kind] = (index, length, onset)
-                    if length >= ATTN_SUSTAIN:
-                        steps = affected.setdefault(kind, set())
-                        steps.update(probe_steps[index - length + 1 : index + 1])
-                    if length == ATTN_SUSTAIN:
-                        hit = {"module": module, "value": onset["value"], "baseline": onset["baseline"]}
-                        if kind == "attention_uniform":
-                            hit["rise"] = onset["value"] - onset["baseline"]
-                        else:
-                            hit["ratio"] = onset["value"] / onset["baseline"]
-                            # Over the earlier probes of the baseline: at most ATTN_WINDOW, so always
-                            # `short_history` (rules contract, part 1). Said so that no reader leaves it out.
-                            hit.update(robust_score(onset["value"], onset["earlier"]))
-                        hit.update(baseline_probes=onset["baseline_probes"], heads=onset["heads"])
-                        confirmed.setdefault(kind, []).append(hit)
-                if not flagged:
-                    series.baseline.append(value)
-                    if len(series.baseline) > ATTN_WINDOW:
-                        series.baseline.popleft()
-        for kind, hits in confirmed.items():
-            if kind not in found:
-                found[kind] = {
-                    "kind": kind,
-                    "step": probe_steps[index - ATTN_SUSTAIN + 1],
-                    "confirmed_step": step,
-                    "modules": hits[:ATTN_MODULES],
-                    "affected": len(hits),
-                }
-    for kind, incident in found.items():
-        incident["affected_probes"] = len(affected[kind])
-        incident["probes"] = len(probe_steps)
-    if not_checked is not None and first_failure is not None:
-        # A probe that failed leaves its step unjudged, and a rule that must hold on probes
-        # in a row may have missed a change there.
-        step, error = first_failure
-        not_checked.append({
-            "check": "probe",
-            "kinds": list(ATTN_KINDS),
-            "reason": f"{failed} of {asked} probe{'s' if asked != 1 else ''} failed, the first at step {step}:"
-                      f" {error if isinstance(error, str) else json.dumps(error, separators=(',', ':'))}",
-            "step": step,
-        })
-    elif not_checked is not None and off is not None:
-        step, why = off
-        not_checked.append({
-            "check": "probe",
-            "kinds": list(ATTN_KINDS),
-            "reason": f"the probe was not run: {why if isinstance(why, str) else json.dumps(why, separators=(',', ':'))}",
-            "step": step,
-        })
-    return [found[kind] for kind in ATTN_KINDS if kind in found]
+                    if len(series.baseline) < ATTN_MIN_HISTORY:
+                        series.baseline.append(value)
+                        continue
+                    base = _median(list(series.baseline))
+                    flagged = False
+                    for kind in kinds:
+                        if not _attention_hit(kind, value, base):
+                            series.runs.pop(kind, None)
+                            continue
+                        flagged = True
+                        last, length, onset = series.runs.get(kind, (-2, 0, {}))
+                        if last != index - 1:
+                            length, onset = 0, {
+                                "step": step, "value": value, "baseline": base, "baseline_probes": len(series.baseline),
+                                "heads": heads, "earlier": list(series.baseline),
+                            }
+                        length += 1
+                        series.runs[kind] = (index, length, onset)
+                        if length >= ATTN_SUSTAIN:
+                            steps = affected.setdefault(kind, set())
+                            steps.update(probe_steps[index - length + 1 : index + 1])
+                        if length == ATTN_SUSTAIN:
+                            hit = {"module": module, "value": onset["value"], "baseline": onset["baseline"]}
+                            if kind == "attention_uniform":
+                                hit["rise"] = onset["value"] - onset["baseline"]
+                            else:
+                                hit["ratio"] = onset["value"] / onset["baseline"]
+                                # Over the earlier probes of the baseline: at most ATTN_WINDOW, so always
+                                # `short_history` (rules contract, part 1). Said so that no reader leaves it out.
+                                hit.update(robust_score(onset["value"], onset["earlier"]))
+                            hit.update(baseline_probes=onset["baseline_probes"], heads=onset["heads"])
+                            confirmed.setdefault(kind, []).append(hit)
+                    if not flagged:
+                        series.baseline.append(value)
+                        if len(series.baseline) > ATTN_WINDOW:
+                            series.baseline.popleft()
+            for kind, hits in confirmed.items():
+                if kind not in found:
+                    found[kind] = {
+                        "kind": kind,
+                        "step": probe_steps[index - ATTN_SUSTAIN + 1],
+                        "confirmed_step": step,
+                        "modules": hits[:ATTN_MODULES],
+                        "affected": len(hits),
+                    }
+        self.asked, self.failed, self.first_failure, self.off = asked, failed, first_failure, off
+        return self
+
+    def result(self, not_checked: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        affected, probe_steps = self.affected, self.probe_steps
+        asked, failed, first_failure, off = self.asked, self.failed, self.first_failure, self.off
+        found = {kind: {**copy.deepcopy(incident), "affected_probes": len(affected[kind]), "probes": len(probe_steps)}
+                 for kind, incident in self.found.items()}
+        if not_checked is not None and first_failure is not None:
+            # A probe that failed leaves its step unjudged, and a rule that must hold on probes
+            # in a row may have missed a change there.
+            step, error = first_failure
+            not_checked.append({
+                "check": "probe",
+                "kinds": list(ATTN_KINDS),
+                "reason": f"{failed} of {asked} probe{'s' if asked != 1 else ''} failed, the first at step {step}:"
+                          f" {error if isinstance(error, str) else json.dumps(error, separators=(',', ':'))}",
+                "step": step,
+            })
+        elif not_checked is not None and off is not None:
+            step, why = off
+            not_checked.append({
+                "check": "probe",
+                "kinds": list(ATTN_KINDS),
+                "reason": f"the probe was not run: {why if isinstance(why, str) else json.dumps(why, separators=(',', ':'))}",
+                "step": step,
+            })
+        return [found[kind] for kind in ATTN_KINDS if kind in found]
 
 
 def detect_loss_scale_trouble(
@@ -8551,6 +8593,11 @@ class RankJudge:
         self.superseded = _Superseded()
         self.update = _UpdateSpikes(self._grad_key, options["update_window"])
         self.loss_scale = _LossScale()
+        self.stalled = _StalledWeights()
+        self.attention = _AttentionAnomalies()
+        self.data_stalled = DataStalled()
+        self.epoch_order = EpochOrder()
+        self.system = SystemIncidents()
         self.repeated = _RepeatedSteps()
         rank = every[0].get("rank", 0) if every else 0
         self.resume_lr = _ResumeLr(rank)
@@ -8640,6 +8687,11 @@ class RankJudge:
         self.top_k.feed(records)
         self.update.feed(records)
         self.loss_scale.feed(records)
+        self.stalled.feed(records)
+        self.attention.feed(records)
+        self.data_stalled.feed(records)
+        self.epoch_order.feed(records)
+        self.system.feed(records)
         made = self.moe.feed(records)
         self.starved.feed(made)
         self.starved_firsts.feed(made)
@@ -8691,7 +8743,7 @@ class RankJudge:
             incidents.append(starved_hit)
         update_judged = self.update.result()
         # `repeated_steps` alone looks at what a later attempt replaced.
-        for hit in (self.grad.result(), update_judged[0], detect_stalled_weights(records), self.repeated.result(),
+        for hit in (self.grad.result(), update_judged[0], self.stalled.result(), self.repeated.result(),
                     self.loss_scale.result()[0]):
             if hit is not None:
                 incidents.append(hit)
@@ -8702,16 +8754,15 @@ class RankJudge:
         incidents.extend(hit for hit in resume_state_result([self.resume_state], not_checked) if hit is not None)
         # each judged resume's `tensors` (`checkpoint_tensors`)
         tensor_entries = copy.deepcopy(self.resume_state.tensors)
-        for data_detector in (detect_data_stalled, detect_epoch_order_repeated):
-            data_hit = data_detector(records)
+        for data_hit in (self.data_stalled.result(), self.epoch_order.result()):
             if data_hit is not None:
                 incidents.append(data_hit)
         incidents.extend(self.activation.result())
-        incidents.extend(detect_attention_anomalies(records, not_checked=not_checked))
+        incidents.extend(self.attention.result(not_checked))
         non_finite_hit = self.non_finite.result()
         if non_finite_hit is not None:
             incidents.append(non_finite_hit)
-        incidents.extend(detect_system_incidents(records, not_checked))
+        incidents.extend(self.system.result(not_checked))
         refused = refused_routers_entry(self.said["moe_refused"])
         if refused is not None:
             not_checked.append(refused)

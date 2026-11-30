@@ -107,38 +107,58 @@ def detect_data_stalled(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     A record without `data` (capture not on yet, or a hand-made record) ends a stretch and
     tells nothing. `same_batch` needs the hashes; `no_batch` only the count.
     """
-    run, first, reason, previous = 0, 0, "", None
-    for record in _by_step(records):
-        data = _data(record)
-        if data is None:
-            run, previous = 0, None
-            continue
-        batches, digest = _int(data.get("batches")), _hash(data)
-        if digest is not None and previous is not None and hash_kind(digest) != hash_kind(previous):
-            digest = None  # two kinds: as a step without a hash (C16)
-        if batches == 0:
-            why = "no_batch"
-        elif batches is not None and batches > 0 and digest is not None and digest == previous:
-            why = "same_batch"
-        else:
-            why = None
-        if batches is not None and batches > 0:
-            previous = digest
-        if why is None:
-            run = 0
-            continue
-        if run == 0:
-            first, reason = int(record["step"]), why
-        run += 1
-        if run == DATA_STALL_STEPS:
-            incident: dict[str, Any] = {
-                "kind": "data_stalled", "step": first, "reason": reason, "through_step": int(record["step"]),
-            }
-            if reason == "same_batch":
-                incident["batch_hash"] = previous
-            return incident
-    return None
+    return DataStalled().feed(_by_step(records)).result()
 
+
+class DataStalled:
+    """`detect_data_stalled`'s state, fed records in step order: the stretch so far and the hash
+    before; the incident once found, after which nothing more is read."""
+
+    __slots__ = ("run", "first", "reason", "previous", "found")
+
+    def __init__(self) -> None:
+        self.run, self.first, self.reason, self.previous = 0, 0, "", None
+        self.found: dict[str, Any] | None = None
+
+    def result(self) -> dict[str, Any] | None:
+        return dict(self.found) if self.found is not None else None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "DataStalled":
+        if self.found is not None:
+            return self
+        run, first, reason, previous = self.run, self.first, self.reason, self.previous
+        for record in records:
+            data = _data(record)
+            if data is None:
+                run, previous = 0, None
+                continue
+            batches, digest = _int(data.get("batches")), _hash(data)
+            if digest is not None and previous is not None and hash_kind(digest) != hash_kind(previous):
+                digest = None  # two kinds: as a step without a hash (C16)
+            if batches == 0:
+                why = "no_batch"
+            elif batches is not None and batches > 0 and digest is not None and digest == previous:
+                why = "same_batch"
+            else:
+                why = None
+            if batches is not None and batches > 0:
+                previous = digest
+            if why is None:
+                run = 0
+                continue
+            if run == 0:
+                first, reason = int(record["step"]), why
+            run += 1
+            if run == DATA_STALL_STEPS:
+                incident: dict[str, Any] = {
+                    "kind": "data_stalled", "step": first, "reason": reason, "through_step": int(record["step"]),
+                }
+                if reason == "same_batch":
+                    incident["batch_hash"] = previous
+                self.found = incident
+                break
+        self.run, self.first, self.reason, self.previous = run, first, reason, previous
+        return self
 
 def detect_epoch_order_repeated(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The first pass whose first batches repeat the previous pass's order.
@@ -150,56 +170,77 @@ def detect_epoch_order_repeated(records: list[dict[str, Any]]) -> dict[str, Any]
     loader that draws one batch over and over is `data_stalled`). A pass recorded with
     `shuffle` False is meant to keep its order and is not compared.
     """
-    epoch: int | None = None
-    current: list[str | None] = []
-    count = first = 0
-    shuffle: bool | None = None
-    sampler_epoch: int | None = None
-    previous: list[str | None] | None = None
-    previous_count = 0
-    previous_epoch: int | None = None
-    previous_sampler: int | None = None
-    equal = True
-    for record in _by_step(records):
-        data = _data(record)
-        if data is None or not ((_int(data.get("batches")) or 0) > 0):
-            continue
-        number = _int(data.get("epoch"))
-        if number is None:
-            continue
-        digest = _hash(data)
-        if number != epoch:
-            if epoch is not None and number == epoch + 1:
-                previous, previous_count, previous_epoch, previous_sampler = current, count, epoch, sampler_epoch
-            else:
-                previous = None
-            epoch, current, count, first, equal = number, [], 0, int(record["step"]), True
-            shuffle, sampler_epoch = _bool(data.get("shuffle")), _int(data.get("sampler_epoch"))
-        position = count
-        count += 1
-        if position < ORDER_COMPARE:
-            current.append(digest)
-        if previous is None or not equal or shuffle is False or position >= ORDER_COMPARE:
-            continue
-        # A position of another kind ends the comparison, as one without a hash does (C16).
-        if digest is None or position >= len(previous) or previous[position] != digest:
-            equal = False
-            continue
-        needed = min(ORDER_MIN_BATCHES, previous_count)
-        if position + 1 >= needed and len(set(current)) > 1:
-            return {
-                "kind": "epoch_order_repeated",
-                "step": first,
-                "epoch": epoch,
-                "previous_epoch": previous_epoch,
-                "batches_compared": position + 1,
-                "shuffle": shuffle,
-                "sampler_epoch": sampler_epoch,
-                "previous_sampler_epoch": previous_sampler,
-                "through_step": int(record["step"]),
-            }
-    return None
+    return EpochOrder().feed(_by_step(records)).result()
 
+
+class EpochOrder:
+    """`detect_epoch_order_repeated`'s state, fed records in step order: the pass being read and
+    the one before it (at most `ORDER_COMPARE` batch hashes each); the incident once found, after
+    which nothing more is read."""
+
+    def __init__(self) -> None:
+        self.epoch: int | None = None
+        self.current: list[str | None] = []
+        self.count = self.first = 0
+        self.shuffle: bool | None = None
+        self.sampler_epoch: int | None = None
+        self.previous: list[str | None] | None = None
+        self.previous_count = 0
+        self.previous_epoch: int | None = None
+        self.previous_sampler: int | None = None
+        self.equal = True
+        self.found: dict[str, Any] | None = None
+
+    def result(self) -> dict[str, Any] | None:
+        return dict(self.found) if self.found is not None else None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "EpochOrder":
+        if self.found is not None:
+            return self
+        epoch, current, count, first, shuffle, sampler_epoch, previous, previous_count, previous_epoch, previous_sampler, equal = (
+            self.epoch, self.current, self.count, self.first, self.shuffle, self.sampler_epoch, self.previous, self.previous_count, self.previous_epoch, self.previous_sampler, self.equal)
+        for record in records:
+            data = _data(record)
+            if data is None or not ((_int(data.get("batches")) or 0) > 0):
+                continue
+            number = _int(data.get("epoch"))
+            if number is None:
+                continue
+            digest = _hash(data)
+            if number != epoch:
+                if epoch is not None and number == epoch + 1:
+                    previous, previous_count, previous_epoch, previous_sampler = current, count, epoch, sampler_epoch
+                else:
+                    previous = None
+                epoch, current, count, first, equal = number, [], 0, int(record["step"]), True
+                shuffle, sampler_epoch = _bool(data.get("shuffle")), _int(data.get("sampler_epoch"))
+            position = count
+            count += 1
+            if position < ORDER_COMPARE:
+                current.append(digest)
+            if previous is None or not equal or shuffle is False or position >= ORDER_COMPARE:
+                continue
+            # A position of another kind ends the comparison, as one without a hash does (C16).
+            if digest is None or position >= len(previous) or previous[position] != digest:
+                equal = False
+                continue
+            needed = min(ORDER_MIN_BATCHES, previous_count)
+            if position + 1 >= needed and len(set(current)) > 1:
+                self.found = {
+                    "kind": "epoch_order_repeated",
+                    "step": first,
+                    "epoch": epoch,
+                    "previous_epoch": previous_epoch,
+                    "batches_compared": position + 1,
+                    "shuffle": shuffle,
+                    "sampler_epoch": sampler_epoch,
+                    "previous_sampler_epoch": previous_sampler,
+                    "through_step": int(record["step"]),
+                }
+                break
+        (self.epoch, self.current, self.count, self.first, self.shuffle, self.sampler_epoch, self.previous, self.previous_count, self.previous_epoch, self.previous_sampler, self.equal) = (
+            epoch, current, count, first, shuffle, sampler_epoch, previous, previous_count, previous_epoch, previous_sampler, equal)
+        return self
 
 def _hashed_steps(records: list[dict[str, Any]]) -> dict[int, list[tuple[int, int, str]]]:
     """Each rank's steps that drew a hashed batch: `(step, data share, hash)`, in step order."""
