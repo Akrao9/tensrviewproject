@@ -572,7 +572,7 @@ def test_the_streaming_section_says_what_the_sender_leaves_out_and_returns():
                   "key cannot be stored, never sent as a step, and so is a line of schema version 2 with no "
                   '`"record": "scalars"` (Nov 26, 2026).',
                   "In `scalars`, an integer a float64 holds only rounded (past 2**53) is in the column as the nearest "
-                  "float, which the Rust detectors read, and travels exact in `extra_json` too; a Boolean, which the "
+                  "float, which the store's readers read, and travels exact in `extra_json` too; a Boolean, which the "
                   "column leaves out, travels in `extra_json`. Both come back from the store as the file has them, a "
                   "Boolean after the column's entries (Nov 26, 2026)."):
         assert words in text, words

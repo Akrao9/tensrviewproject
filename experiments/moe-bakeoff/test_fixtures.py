@@ -131,8 +131,8 @@ def test_the_command_line_gives_the_same_evidence_and_recording(fixture, exporte
     subprocess.run(
         [sys.executable, "-m", "tensorquill", str(directory / f"{fixture.name}.jsonl"),
          "-o", str(tmp_path / "evidence.json"), "--rerun", str(tmp_path / "run.rrd"),
-         # The exported evidence is the Python detectors'. Since Nov 17, 2026 one read uses the Rust ones
-         # when the server binary is installed (and then says `"detectors": "rust"`), so the engine is named.
+         # The exported evidence is the Python detectors'. From Nov 17 to Nov 30, 2026 one read could use the Rust
+         # ones, so the engine is named; since then it is the only value and changes nothing.
          "--detectors", "python"],
         check=True, capture_output=True, cwd=tmp_path,
     )

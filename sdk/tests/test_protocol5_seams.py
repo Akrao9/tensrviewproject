@@ -87,17 +87,15 @@ def test_this_trees_binary_prints_protocol_6():
     assert judge.binary_protocol(BINARY) == judge.PROTOCOL and judge.protocol_problem(BINARY) is None
 
 
-def test_the_pages_give_protocol_5_and_quote_a_binary_of_protocol_4():
+def test_the_pages_give_protocol_6_and_quote_a_binary_of_protocol_5():
     readme, guide = flat(README), flat(GUIDE)
-    assert "both speak protocol 5 since Nov 24, 2026 (4 before)" in readme
-    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 5)." in guide
-    for message in ("`--watch needs the Rust detectors: <binary> speaks protocol 4 and this tensorquill needs protocol 5:",
-                    "`tensorquill: warning: using the Python detectors, not the Rust ones: <binary> speaks protocol 4 "
-                    "and this tensorquill needs protocol 5: install"):
-        assert message in readme, message
+    assert "both speak protocol 6 since Nov 30, 2026 (5 before" in readme
+    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 6)." in guide
+    assert ("`python -m tensorquill serve: <binary> speaks protocol 5 and this tensorquill needs protocol 6: install"
+            in readme)
     for page in (readme, guide):
-        assert "needs protocol 4" not in page
-        assert "same version (protocol 4)" not in page  # history ("Since Nov 21, 2026 (protocol 4) ...") stays
+        assert "needs protocol 5" not in page and "needs protocol 4" not in page
+        assert "same version (protocol 5)" not in page  # history ("Since Nov 24, 2026 ... protocol 5") stays
 
 
 # --- 2. One row-version list -------------------------------------------------------------------
@@ -419,7 +417,7 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     assert list(table) == ["The protocol", "Batch metadata `schema_version`", "Row `schema_version`",
                            "Record `schema_version`"]
     protocol, metadata, row, record = table.values()
-    assert "`server_detect.PROTOCOL`" in protocol[0] and protocol[1].startswith(f"{judge.PROTOCOL} (4)")
+    assert "`judge.PROTOCOL`" in protocol[0] and protocol[1].startswith(f"{judge.PROTOCOL} (5; 4 before Nov 24)")
     assert "`flight.SCHEMA_VERSION`" in metadata[0] and metadata[1].startswith(f"{flight.SCHEMA_VERSION} (1)")
     assert "`flight.ROW_VERSION`" in row[0] and row[1].startswith(f"{flight.ROW_VERSION} (0 or 1: the record's own), with the record's own version in `record_version`")
     assert "`identity.SCHEMA_VERSIONS`" in record[0]
@@ -433,7 +431,7 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     assert "the server takes 1 and 2" in metadata[1]
     assert "this server reads versions 1 and 2" in ingest and "this server reads versions 1 and 2" in metadata[2]
     assert "the server stores 0, 1 and 2" in row[1]
-    assert "`unsupported_schema_version`" in row[2] and "`tensorquill-server detect` refuses the input" in row[2]
+    assert "`unsupported_schema_version`" in row[2] and "detect" not in row[2]
 
 
 def test_the_older_server_message_the_readme_quotes_is_the_senders():
@@ -473,11 +471,10 @@ def test_the_columns_bullet_gives_protocol_5_s_columns_and_the_probe_split():
     assert "`layers`, `moe_stats` and `probe` are JSON strings" not in columns
 
 
-def test_the_identity_rules_name_the_row_versions_detect_reads():
+def test_the_identity_rules_name_the_row_versions_the_readers_take():
     identity_section = flat(README[README.index("**A record's identity fields.**"):
                                    README.index("**Several refused batches in a row.**")])
     assert ("| `schema_version` | read as 0, the legacy version | the integer 0 or 1, or 2 for a scalar-only record: "
             '`"record": "scalars"` and a `seq` that is an integer of 0 or more that Int64 holds |') in identity_section
     assert "a row the server stores carries row version 2, with the record's own in `record_version`" in identity_section
-    assert "and a `schema_version` other than 0, 1 or 2." in identity_section
     assert "other than 0 or 1" not in identity_section

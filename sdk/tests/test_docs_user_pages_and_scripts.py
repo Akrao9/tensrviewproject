@@ -783,7 +783,7 @@ def test_the_trend_memo_is_stated_without_a_claim_of_speed():
 from tensorquill import compact as compact_module  # noqa: E402
 from tensorquill import judge  # noqa: E402
 
-WATCH_RUST = flat(README[README.index("**Watching through Rust.**"):README.index("**All ranks.** `--rank all --detectors rust`")])
+ONE_ENGINE = flat(section(README, "One engine"))
 WATCH_GUIDE = flat(GUIDE[GUIDE.index("**Watching while the job trains.**"):GUIDE.index("**All ranks at once.**")])
 COMPACT = flat(section(README, "Compact evidence and the trigger"))
 needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
@@ -792,9 +792,9 @@ needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
 
 def test_the_protocol_the_pages_give_is_the_sdks():
     assert judge.PROTOCOL == 6
-    assert ("both speak protocol 5 since Nov 24, 2026 (4 before), when protocol 5's row layout was added; "
-            "protocol 4 came on Nov 21, 2026 with `detect --follow`") in flat(README)
-    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 5)." in WATCH_GUIDE
+    assert ("both speak protocol 6 since Nov 30, 2026 (5 before, from Nov 24, 2026, when protocol 5's row layout was "
+            "added)") in ONE_ENGINE
+    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 6)." in WATCH_GUIDE
     assert "must be built again after you upgrade the SDK" in flat(README) and "must be built again after you upgrade the SDK" in WATCH_GUIDE
 
 
@@ -804,11 +804,15 @@ def test_this_trees_binary_prints_the_protocol_the_pages_give():
     assert (done.returncode, done.stdout) == (0, f"{judge.PROTOCOL}\n")
 
 
-def test_the_memory_the_pages_give_is_the_detector_child_s_not_the_watcher_s():
-    assert ("the detector child had about 237 MB resident after the first look and between looks, 239 MB after one "
-            "more part, and a peak of 386 MB during the first look. These are the detector child's figures, not the "
-            "watcher's") in WATCH_RUST
-    assert "about 240 MB resident between looks and 386 MB at its peak, the detector process's own memory" in WATCH_GUIDE
+def test_the_pages_say_the_rust_detectors_were_retired_and_serve_refuses_another_protocol():
+    """The pages say one engine: `rust` and `auto` refused with one line, and the line `serve` gives for a binary of
+    another protocol, which `test_serve_command.py` holds to the code."""
+    assert "`rust` and `auto` are refused with one line" in ONE_ENGINE
+    assert ("`python -m tensorquill serve: <binary> speaks protocol 5 and this tensorquill needs protocol 6: install a "
+            "tensorquill and a tensorquill-server that match") in ONE_ENGINE
+    assert "detect --follow" not in WATCH_GUIDE and "Rust detectors" not in WATCH_GUIDE.replace(
+        "since the Rust detectors were retired", "")
+    assert "`--detectors rust` and `--detectors auto` are refused with one line" in WATCH_GUIDE
 
 
 def one_rank_replica_run(steps: int) -> dict[str, Any]:
