@@ -329,3 +329,58 @@ def test_a_bad_part_keeps_its_rank_waiting_while_the_other_rank_and_the_object_g
     finally:
         jd.PART_READS = None
         ev._checked_part = real_checked
+
+
+def test_an_object_slower_than_the_interval_is_made_less_often_and_the_reports_go_meanwhile(server, monkeypatch):
+    """Round 2, item 4: when making the object took longer than the interval, it is made no more often than every
+    ten times that long, and the ranks' reports are not held back by it."""
+    _written(server, 60, of=120)
+    judge = server.judge()
+    made: list[float] = []
+    real = jd._object
+
+    def slow(ranks, replica, tolerance):
+        time.sleep(0.4)
+        made.append(time.monotonic())
+        return real(ranks, replica, tolerance)
+
+    monkeypatch.setattr(jd, "_object", slow)
+    judge.look()
+    assert len(made) == 1 and judge.runs[RUN].next_at > time.monotonic() + 3
+    more = _plain(120)
+    for rank in (0, 1):
+        _write(server.records, RUN, rank, more[rank][60:], mode="a")
+    _wait(lambda: server.stored_through(0, 119) and server.stored_through(1, 119), "the new steps stored")
+    judge.look()
+    assert judged(server.store, RUN, {0: 119, 1: 119})  # the reports went
+    assert len(made) == 1 and RUN in judge.dirty  # the object waits its turn
+    _wait(lambda: time.monotonic() >= judge.runs[RUN].next_at, "the object's turn", timeout=30)
+    judge.look()
+    assert len(made) == 2 and RUN not in judge.dirty
+    _wait(lambda: _object_right(server), "the object covering the new steps")
+
+
+def test_an_error_while_the_evidence_is_built_is_said_once_and_tried_at_the_next_look(server, monkeypatch):
+    """Round 2, item 5: an error while a report's evidence is built does not stop the judge (`RankJudge` raises it
+    at that call only): one line a rank, no rebuild, and the report goes at the first look that builds it."""
+    _written(server, 60)
+    said: list[str] = []
+    judge = server.judge(said)
+    real = ev.RankJudge.evidence
+    failing = [4]
+
+    def evidence(self):
+        if failing[0] > 0:
+            failing[0] -= 1
+            raise RuntimeError("made to fail by the test")
+        return real(self)
+
+    monkeypatch.setattr(ev.RankJudge, "evidence", evidence)
+    judge.look()
+    judge.look()
+    assert not judged(server.store, RUN, {0: 59})
+    lines = [line for line in said if "evidence could not be built" in line]
+    assert len(lines) == 2, said  # one a rank, though each failed twice
+    judge.look()
+    assert judged(server.store, RUN, {0: 59, 1: 59})
+    assert [judge.ranks[(RUN, rank)].rebuilds for rank in (0, 1)] == [0, 0]

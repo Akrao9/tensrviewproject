@@ -244,6 +244,56 @@ def test_the_cross_rank_object_is_what_the_python_functions_give_on_the_records(
     assert differences(expected_replica, made["replica"], "replica") == []
 
 
+@pytest.mark.parametrize("where", _cross_lists())
+def test_the_comparison_kept_between_looks_is_the_python_functions_whatever_the_pieces(where):
+    """Round 2, item 4: a run's comparison kept between looks (`RunReplica`), given each rank's records three at a
+    time with the ranks taking turns and the result looked at after each piece, then one rank forgotten and given
+    all its records again, gives what `compare_replicas` gives on all the records (`legacy` in step order), and
+    nothing is spoiled by giving a rank the same observations again."""
+    records = RECORD_LISTS[where]
+    try:
+        expected = ev.compare_replicas(records)
+    except (ValueError, MalformedRecordError, TypeError, KeyError):
+        pytest.skip("the Python functions refuse these records, by design of the fixture")
+    if "legacy" in expected:
+        expected["legacy"] = sorted(expected["legacy"], key=lambda e: (e["step"], e["rank"]))
+    by_rank = {rank: [jd._replica_part(r) for r in own if jd._observed(r)] for (_, rank), own in _by_rank(records).items()}
+    kept = jd.RunReplica(ev.DRIFT_TOLERANCE)
+    longest = max((len(own) for own in by_rank.values()), default=0)
+    for start in range(0, longest, 3):
+        for rank, own in sorted(by_rank.items()):
+            kept.take(rank, own[start:start + 3])
+        kept.current()
+
+    def result():
+        found = dict(kept.current())
+        if "legacy" in found:
+            found["legacy"] = sorted(found["legacy"], key=lambda e: (e["step"], e["rank"]))
+        return found
+
+    assert differences(expected, result(), "pieces") == []
+    first = min(by_rank)
+    kept.forget(first)
+    kept.take(first, by_rank[first])
+    kept.settle()
+    assert not kept.spoiled
+    assert differences(expected, result(), "forgotten and given again") == []
+
+
+def test_a_final_step_given_another_observation_spoils_the_comparison():
+    rows = [{"schema_version": 1, "run_id": "r", "rank": rank, "attempt": 1, "step": 0,
+             "replica": {"v": 1, "launch": "l", "group": [0, 1], "params": {"w": {"fp": [1.0, 2.0]}}}} for rank in (0, 1)]
+    kept = jd.RunReplica(ev.DRIFT_TOLERANCE)
+    kept.take(0, [rows[0]])
+    kept.take(1, [rows[1]])
+    kept.current()
+    assert ("l", 0) in kept.final and not kept.spoiled
+    kept.forget(1)
+    kept.take(1, [{**rows[1], "replica": {**rows[1]["replica"], "params": {"w": {"fp": [3.0, 2.0]}}}}])
+    kept.settle()
+    assert kept.spoiled
+
+
 def test_an_incidents_file_that_is_not_utf8_reads_unreadable(tmp_path):
     """A reviewer of lane 2P: `read_text` raised `UnicodeDecodeError` (a `ValueError`) out of every reader."""
     folder = tmp_path / "runs" / "r" / "rank=0"
