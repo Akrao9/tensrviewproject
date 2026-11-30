@@ -20,7 +20,8 @@ import pytest
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 
-from _judge_harness import BINARY, HAS_BINARY, HAS_PYARROW, SDK, Served, alive, judged, processes, process_table, serve_env
+from _judge_harness import (BINARY, DUMP_STACKS, HAS_BINARY, HAS_PYARROW, SDK, Served, alive, judged, process_table,
+                            processes, serve_env, stack_dump)
 
 
 def needs_server(test):
@@ -163,7 +164,7 @@ def test_the_servers_lines_pass_through_and_a_stop_signal_stops_it_with_its_stat
     assert not alive(server)  # the server is gone
 
 
-_HELD = '''
+_HELD = DUMP_STACKS + '''
 import os, signal, sys, threading, types
 from tensorquill import judge as jd
 
@@ -209,7 +210,7 @@ def test_a_stop_signal_that_lands_while_the_command_waits_on_its_stop_event_stop
         out, err = done.communicate(timeout=60)
     except subprocess.TimeoutExpired:
         server = [pid for pid, parent, _, command in processes() if parent == done.pid and "tensorquill-server" in command]
-        done.send_signal(signal.SIGABRT)  # each thread's stack to stderr (PYTHONFAULTHANDLER); its server follows
+        stack_dump(done)  # each thread's stack to stderr, then SIGKILL; its server follows
         out, err = done.communicate()
         raise AssertionError(f"the command did not end within 60 s of a SIGTERM (its server {server})\n{err}")
     assert "SIGTERM sent with the lock held" in err, err
