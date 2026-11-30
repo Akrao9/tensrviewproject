@@ -11103,9 +11103,11 @@ def _main() -> None:
         raise SystemExit(serve_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Two verbs take the place of the path: `python -m tensorquill runs <folder or store>` lists the "
-        "runs there by project, and `python -m tensorquill compare A B` compares runs given by ID or name "
-        "(each has its own --help). A file or folder named `runs` or `compare` is read as ./runs or ./compare.",
+        epilog="Three verbs take the place of the path: `python -m tensorquill runs <folder or store>` lists the "
+        "runs there by project, `python -m tensorquill compare A B` compares runs given by ID or name, and "
+        "`python -m tensorquill serve <server flags>` starts tensorquill-server with the Python detectors judging "
+        "its store (each has its own --help). A file or folder named `runs`, `compare` or `serve` is read as "
+        "./runs, ./compare or ./serve.",
     )
     parser.add_argument(
         "input",

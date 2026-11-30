@@ -694,6 +694,24 @@ tensorquill-server detect --thresholds '{"starve_window": 20}' < rows.arrow
 - **Checked** in `tests/test_server_detect.py`: 17 option values and one combination of all five, each on the eight record sets that hold MoE counts or a replica spread, give the same evidence on both paths, and each changes at least one incident in Python, so an ignored option would fail. A per-router `top_k` is tested on five record sets against the value recorded on every row. A live server started with thresholds matches Python across three appended stretches and a restart, and a watcher asking for the same values or for none takes its report while one asking for another value recomputes.
 - **Not re-timed:** the 64-rank detector benchmark has not been rerun with the options in place.
 
+### Serving a store with the detectors
+
+The one-engine work of 0.1.0 moves the detectors to Python; until it is finished, the server started on its own still runs the Rust detectors above. One command serves a store with the Python detectors:
+
+```sh
+python -m tensorquill serve --records tensorquill-out --store ./store       # a folder of rank files
+python -m tensorquill serve --listen 127.0.0.1:50051 --store ./store        # live streams (endpoint=)
+```
+
+`serve` takes `tensorquill-server`'s own flags and starts it as a child with `--no-detect`, `--http-listen 127.0.0.1:50052` unless you give an address, and a fresh token for its judge intake, in the child's environment only (server/README.md, "The judge's intake"). The server's lines pass through as they are. In the command's own process the judge looks at the store every `--judge-interval` seconds (2 by default): it reads each rank's parts it has not read, judges them with `RankJudge`, and hands the server each rank's `incidents.json` and each run's cross-rank object (`duplicate_batches`, `ranks_compared` and `replica` in `watchdog.json`). The server stays the store's only writer, and every reader (`--watch`, `--rank all`, `runs`, `compare`, the MCP server, the read API) reads these files as before; a report the judge made says `"engine": "python"`.
+
+- It needs pyarrow (`pip install 'tensorquill[flight]'`) and a store on local disk: an `s3://` or `gs://` store is refused at the start. `--thresholds` is judged by here and listed in each report.
+- A rank whose report was current when the judge started is not read again until a part is added; it is then judged from its first part, once. A part that cannot be judged forward (a resume over steps already judged, a late row, a router not seen before) means the rank is judged again from its first part, counted in the report's `rebuilds`. A failed hand-over is tried again at the next look.
+- Ctrl-C or SIGTERM stops the server, and the command exits with its status. If the server dies, the command exits non-zero with one line. If the command itself is killed (SIGKILL), a small watcher process it started stops the server within seconds.
+- The server started on its own with `--no-detect` judges nothing: each rank reads unknown, with a reason that says so (with the judge's intake on and no judge running, that the judge has given no current report for it).
+
+Measured on an Apple M1 Pro (16 GB, Python 3.12, a debug server build, load average 4 to 11 from other work), Nov 30, 2026, on `v1-gpu-ec089de/granite-collapse/granite-full.jsonl` (650 records of 24 routers, about 27 kB each) repeated with its steps renumbered: judging one rank from nothing took 10.7 s for 6,500 records (13 parts) and 112 s for 65,000 (130 parts), 1.6 to 1.7 ms a record, with the command's process at 500 MB at the most either way (270 MB of it before the first part: the package imports torch), since a part's records are not kept once fed. A rebuild still reads the whole rank in one feed: 11.0 s and 930 MB at 6,500 records. On two ranks writing 20 of those records a second each, with `--flush-seconds 1` and the default interval, a step's report came 1.2 s after the line was written (median of 65 reports; 2.0 s at the 90th percentile, 3.0 s at most) and 1.1 s after its part was stored, with the process at 334 MB. A report was 17 kB at 6,500 and at 65,000 records, against the intake's 64 MiB.
+
 ## Compact evidence and the trigger
 
 Built Nov 16, 2026 in `compact.py` and `trigger.py`, with small calls from `watch` and the command line.

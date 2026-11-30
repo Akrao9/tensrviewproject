@@ -286,7 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
                         " (default: runs/replica)")
     p.add_argument("--mode", choices=("files", "server"), default="files",
                    help="where the verdict comes from: the Python reader of the local rank files, or a server's"
-                        " watchdog.json (needs --endpoint, --store and --status-interval)")
+                        " watchdog.json (needs --endpoint, --store and --status-interval; start the server with"
+                        " python -m tensorquill serve, whose judge writes the replica object)")
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--replica-every", type=int, default=1)
     p.add_argument("--step-seconds", type=float, default=0.2,

@@ -33,8 +33,8 @@ import replica_proof as proof  # noqa: E402
 from tensorquill.distributed import fold64_finish, fold64_sum  # noqa: E402
 from tensorquill.evidence import compare_replicas  # noqa: E402
 from test_replica_driver import (  # noqa: E402
-    LAUNCH, SDK, _case, _free_port, _incidents, _mutate, _passing, _plan, _records, _server_binary,
-    _stand_in_compare_replicas,
+    LAUNCH, NEEDS_PYARROW, SDK, _case, _free_port, _incidents, _mutate, _passing, _plan, _records, _serve,
+    _server_binary, _stand_in_compare_replicas,
 )
 from test_replica_attribution_contract import attribution  # noqa: E402
 from test_replica_contract import name_v1_seed, name_v1_weight, reference  # noqa: E402
@@ -403,14 +403,11 @@ def test_a_reader_that_raises_on_a_bits_only_plant_or_misses_it_fails_the_run(tm
 
 
 @pytest.mark.skipif(_server_binary() is None, reason="tensorquill-server is not built")
+@NEEDS_PYARROW
 @pytest.mark.parametrize("world", [2, 3])
 def test_server_mode_sees_both_bits_only_plants_and_counts_the_healthy_steps(tmp_path, world):
     store = tmp_path / "store"
-    server = subprocess.Popen(
-        [str(_server_binary()), "--listen", "127.0.0.1:0", "--store", str(store), "--watchdog-seconds", "0.5",
-         "--flush-seconds", "0.3"], stdout=subprocess.PIPE, text=True,
-        env={k: v for k, v in os.environ.items() if k != "TENSORQUILL_TOKEN"},
-    )
+    server = _serve(store)
     try:
         port = int(server.stdout.readline().rsplit(":", 1)[1])
         done, verdict = _run(world, "--out", str(tmp_path / "out"), "--mode", "server", "--endpoint",

@@ -256,8 +256,9 @@ run replica-8-bits      $T --nproc-per-node=8 examples/replica_check.py --out $O
 run replica-8-late      $T --nproc-per-node=8 examples/replica_check.py --out $OUT/replica-8-late --hold-rank 7 --release after-verdict
 run replica-8-missing   $T --nproc-per-node=8 examples/replica_check.py --out $OUT/replica-8-missing --hold-rank 7 --release never
 
-# a live server, in its own shell, stopped after the two runs
-$TENSORQUILL_SERVER_BIN --listen 127.0.0.1:50051 --store $OUT/store --watchdog-seconds 0.5 --flush-seconds 0.3
+# a live server and its Python judge, in its own shell, stopped (Ctrl-C) after the two runs; serve finds the
+# binary through TENSORQUILL_SERVER_BIN and adds --no-detect and --http-listen 127.0.0.1:50052
+python -m tensorquill serve --listen 127.0.0.1:50051 --store $OUT/store --watchdog-seconds 0.5 --flush-seconds 0.3 --judge-interval 0.2
 run replica-8-server    $T --nproc-per-node=8 examples/replica_check.py --mode server --endpoint grpc://127.0.0.1:50051 --store $OUT/store --status-interval 0.5 --out $OUT/replica-8-server --steps 24 --step-seconds 0.3
 run replica-8-server-learning $T --nproc-per-node=8 examples/replica_check.py --mode server --endpoint grpc://127.0.0.1:50051 --store $OUT/store --status-interval 0.5 --out $OUT/replica-8-server-learning --arm learning --steps 24 --step-seconds 0.3
 ```
