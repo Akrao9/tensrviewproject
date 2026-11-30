@@ -257,13 +257,21 @@ def guard_pattern(guard: str) -> str:
     return re.search(r"grep -E '([^']+)'", guard).group(1)
 
 
-def test_xc10_every_job_but_the_server_one_and_the_triggers_are_as_they_were():
+def test_xc10_the_triggers_and_every_job_of_the_workflow_are_as_written_here():
+    """XC10 changed the server job only, and this held the triggers and the other jobs to what they were. Since
+    Nov 29, 2026 the server job is split: `server-binary` builds the binary once, `server` runs the suite against it
+    in shards, `server-rust` runs the Rust tests and lints, and `shards-check` checks that the shards of `extras`
+    and `server` together ran every test once. The list is every job of the workflow, in order, hyphenated names
+    included, and each has a name of its own: a job added, removed or renamed fails this until the list is changed
+    with it."""
     if not WORKFLOW.exists():
         pytest.skip("no workflow in this checkout")
     text = WORKFLOW.read_text(encoding="utf-8")
     assert text.split("\njobs:\n", 1)[0].startswith("name: CI\n\non:\n  push:\n    branches: [main]\n  pull_request:\n")
-    assert [m.group(1) for m in re.finditer(r"^  (\w+):\n    (?:#.*\n    )*name:", text, re.M)] == [
-        "cpu", "extras", "server", "package", "gpu"]
+    jobs = text.split("\njobs:\n", 1)[1]
+    expected = ["cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package", "gpu"]
+    assert re.findall(r"^  ([\w-]+):", jobs, re.M) == expected
+    assert [m.group(1) for m in re.finditer(r"^  ([\w-]+):\n    (?:#.*\n    )*name:", jobs, re.M)] == expected
 
 
 # --------------------------------------------------------------------------------------------------
