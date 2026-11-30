@@ -141,6 +141,35 @@ def test_every_fixture_record_list_fed_in_pieces_gives_what_build_evidence_gives
     assert len(sets) > 400 and looks > 5_000, (len(sets), looks)
 
 
+def _unread_lists() -> dict[str, list[dict]]:
+    """Lists whose records carry stored columns that could not be read (`flight.ColumnsNotRead`, as the store's reader
+    marks them): at the start, in the middle, at the end, and on each side of a resume, in the checkpoint, data and
+    extra_json columns, on the data cases' five attempts."""
+    from _data_cases import attempts
+    from test_columns_not_read import unreadable
+
+    records = [record for _, stretch in attempts() for record in stretch]
+    resumed = next(i for i in range(1, len(records)) if records[i].get("attempt") != records[i - 1].get("attempt"))
+    places = {"at the start": {0}, "in the middle": {len(records) // 2}, "at the end": {len(records) - 1},
+              "across a resume": {resumed - 1, resumed}}
+    out = {}
+    for where, at in places.items():
+        for column in ("checkpoint_json", "data_json", "extra_json"):
+            out[f"{column} {where}"] = unreadable(records, at, column)
+    return out
+
+
+def test_lists_with_stored_columns_that_could_not_be_read_hold_the_prefix_rule_and_feed_all():
+    lists = _unread_lists()
+    looks = 0
+    for name, records in lists.items():
+        looks += _hold_the_prefix_rule(name, records, sizes=(1, 7, "all"), every=5)
+        assert '"columns_not_read"' in _full(records), name
+        for size in (1, 7, "attempt"):
+            assert _feed_all(records, size)[0] == _one_feed(records), (name, size)
+    assert len(lists) == 12 and looks > 500, looks
+
+
 def test_every_golden_record_set_fed_in_pieces_gives_what_build_evidence_gives():
     kinds: set[str] = set()
     not_checked: set[str] = set()

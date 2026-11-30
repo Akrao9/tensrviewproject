@@ -504,3 +504,78 @@ async fn r2_a_rank_whose_files_do_not_change_is_quiet() {
     ingest.stop([flusher]).await.unwrap();
     assert_eq!(before, after, "calls made while nothing changed");
 }
+
+/// An end marker that appears after the rank's rows were all read, while the follower is parked and within its poll
+/// interval of its last look beside the file (here a poll of 4 s, and the marker 0.3 s after catching up), is
+/// read at once: the listing's change wakes the follower, and a wake by a change makes it look beside the file
+/// whatever its poll says. Before, such a wake found no look due, the follower parked again with its old look, and
+/// with nothing else changing the rank never read as ended (a records file is unchanged once its session closed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_marker_that_appears_while_the_follower_is_parked_is_read_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("fr-end.rank0.jsonl");
+    std::fs::write(&path, (0..5).map(|s| line_of("fr-end", 0, 1, s)).collect::<String>()).unwrap();
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let mut config = quick_config(&records);
+    config.poll_interval = Duration::from_secs(4);
+    let reader = start_reader(config, &ingest, &store);
+    wait_for("caught up", Duration::from_secs(30), || reader.caught_up(1)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // the look made on catching up has returned
+    end_marker(&path, "closed", size(&path));
+    wait_for("ended", Duration::from_secs(3), || {
+        reader
+            .progress
+            .snapshot()
+            .ranks
+            .first()
+            .is_some_and(|r| r.ended.is_some())
+    })
+    .await;
+    assert!(reader.stop(Duration::from_secs(10)).await.is_some());
+    ingest.stop([flusher]).await.unwrap();
+}
+
+/// End markers that appear for many ranks at once, while every follower is parked: one listing wakes them all, more
+/// than the reader's I/O permits allow to look at once (one permit here), and a follower whose look could not start
+/// comes back for it on the clock instead of parking again, so every rank reads as ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_markers_that_appear_for_many_parked_ranks_at_once_are_all_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    let ranks = 40;
+    let paths: Vec<PathBuf> = (0..ranks)
+        .map(|rank| {
+            let path = records.join(format!("fr-end.rank{rank}.jsonl"));
+            std::fs::write(&path, (0..3).map(|s| line_of("fr-end", rank, 1, s)).collect::<String>()).unwrap();
+            path
+        })
+        .collect();
+    let ingest = ingest_live(&store);
+    let flusher = ingest.spawn_flusher();
+    let mut config = quick_config(&records);
+    config.poll_interval = Duration::from_millis(500);
+    config.io_threads = 1;
+    let reader = start_reader(config, &ingest, &store);
+    wait_for("caught up", Duration::from_secs(60), || {
+        reader.caught_up(ranks as usize)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (rank, path) in paths.iter().enumerate() {
+        let document = json!({"marker": "tensorquill_run_end", "version": 1, "run_id": "fr-end", "rank": rank,
+            "attempt": 1, "closed_at": 1.0, "records_bytes": size(path), "outcome": "closed"});
+        let name = records_name(path.file_name().unwrap().to_str().unwrap()).unwrap();
+        write_beside(&path.with_file_name(beside(&name, END_SUFFIX)), &document.to_string());
+    }
+    wait_for("every rank ended", Duration::from_secs(20), || {
+        let snapshot = reader.progress.snapshot();
+        snapshot.ranks.len() == ranks as usize && snapshot.ranks.iter().all(|r| r.ended.is_some())
+    })
+    .await;
+    assert!(reader.stop(Duration::from_secs(10)).await.is_some());
+    ingest.stop([flusher]).await.unwrap();
+}

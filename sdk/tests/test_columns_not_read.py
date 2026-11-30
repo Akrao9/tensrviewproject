@@ -1,18 +1,27 @@
-"""A row whose JSON-text column holds text that is not JSON (a sender other than this SDK's can write one, as the
-server stores any string there): the store's readers read it as the server's Rust detectors did, with that field
-absent from the record (no checkpoint on that record, say), and the record carries `columns_not_read` naming the
-field and why. Before, `flight.row_to_record` raised: the judge waited at that part for ever and wrote no report,
-and a one-read of the store ended in a traceback.
+"""A stored row whose JSON-text column (`flight.JSON_OBJECT_COLUMNS`) cannot be read as a JSON object: text that does
+not parse, or another JSON value (a list, a number, a string, null), which a sender other than this SDK's can write
+(this SDK sends any value that is not an object in `extra_json` instead). The store's readers read the row with
+that column's fields absent, and the record carries `columns_not_read` (a `flight.ColumnsNotRead`), the column to
+why. The detectors do not pass such a record over as one that had nothing: for each kind whose input travels in
+that column (`evidence.COLUMN_KINDS`) the check reads `unavailable`, with a `columns_not_read` entry in
+`not_checked` naming the column, how many records and their first and last step, and the run reads `degraded`,
+with the reason `not_checked`, which tells "stored but unreadable" from an input never captured (`not_configured`).
+An incident found on the records that could be read stands.
 
-Held through `row_to_record`, through the one-read command line on a store, and through the judge beside a real
-server (`_judge_harness.JudgedServer`), with 60 rows sent over DoPut, row 30's `checkpoint_json` "{bad json" and a
-gradient spike at step 20. What is not done: the resume rules do not list such a record as not checked; the
-mark is on the record, for a reader of the records, and the field reads as absent to every rule.
+Held through `row_to_record`; through `build_evidence` (the smallest case where an unreadable checkpoint column hid a
+resume finding; `extra_json` unreadable on one row of 1,000 and on every row; each column with each wrong JSON
+value); through the report the judge makes and `read_server_report` reads back; through the judge beside a real
+server given rows over DoPut, the one-read command line, the all-ranks view, `runs`, `compare`, the compact file
+and the MCP server; and a `.jsonl` record that carries a `columns_not_read` key of its own, which changes nothing.
+`test_rank_judge.py` holds the prefix rule on lists that carry such records. Before Nov 30, 2026 the reader raised
+at such a row, and then (one commit) read it with the field absent and no check named.
 """
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import subprocess
 import sys
 import time
@@ -25,6 +34,19 @@ from tensorquill import flight
 
 RUN = "bad-text"
 SDK = Path(__file__).resolve().parents[1]
+# The kinds each column's input feeds, written out here (not read from `evidence.COLUMN_KINDS`, which they hold).
+KINDS = {
+    "extra_json": ["moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
+                   "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift"],
+    "layers_json": ["activation_spike", "activation_drift", "dead_activations", "non_finite"],
+    "moe_stats_json": ["moe_imbalance"],
+    "probe_json": ["attention_collapse", "attention_uniform", "attention_logit_growth"],
+    "data_json": ["resume_data_mismatch", "data_stalled", "epoch_order_repeated"],
+    "checkpoint_json": ["resume_incomplete"],
+    "system_json": ["memory_growth", "memory_pressure", "allocator_retries", "hardware_errors", "gpu_throttled"],
+}
+WRONG = {"text that does not parse": "{bad json", "a list": "[1, 2]", "a number": "5", "a string": '"x"',
+         "null": "null"}
 
 
 def _record(step: int) -> dict:
@@ -41,23 +63,219 @@ def _row(step: int) -> dict:
     return row
 
 
-def test_row_to_record_leaves_out_a_field_whose_text_is_not_json_and_says_so():
+def unreadable(records: list[dict], places, column: str, text: str = "{bad json") -> list[dict]:
+    """`records` with each record at `places` read back from a stored row whose `column` holds `text`, as a
+    sender other than this SDK's could have stored it; the others as they are."""
+    out = []
+    for at, record in enumerate(records):
+        if at in places:
+            row = flight.record_to_row(record)
+            row[column] = text
+            out.append(flight.row_to_record(row))
+        else:
+            out.append(copy.deepcopy(record))
+    return out
+
+
+def _entry(evidence: dict, column: str) -> dict:
+    [found] = [i for i in evidence.get("not_checked", ()) if i.get("check") == "columns_not_read" and
+               i.get("column") == column]
+    return found
+
+
+# --- the row --------------------------------------------------------------------------------------------------
+
+
+def test_every_json_text_column_has_its_kinds():
+    assert list(flight.JSON_OBJECT_COLUMNS) == list(KINDS) and {c: list(k) for c, k in ev.COLUMN_KINDS.items()} == KINDS
+
+
+def test_row_to_record_leaves_out_a_column_that_is_not_a_json_object_and_says_so():
     record = flight.row_to_record(_row(30))
     assert "checkpoint" not in record and record["grad_norm"] == 1.0 and record["step"] == 30
-    assert list(record[flight.COLUMNS_NOT_READ]) == ["checkpoint"]
-    assert record[flight.COLUMNS_NOT_READ]["checkpoint"].startswith("checkpoint_json is not JSON text (")
-    # Every JSON-text column alike: the probe, a data block, and extra_json itself.
+    assert isinstance(record[flight.COLUMNS_NOT_READ], flight.ColumnsNotRead)
+    assert list(record[flight.COLUMNS_NOT_READ]) == ["checkpoint_json"]
+    assert record[flight.COLUMNS_NOT_READ]["checkpoint_json"].startswith("checkpoint_json is not JSON text (")
+    # Every JSON-text column alike, extra_json itself among them; another JSON value is read as text that does not
+    # parse is.
     row = flight.record_to_row({"schema_version": 1, "run_id": RUN, "rank": 0, "step": 3, "grad_norm": 1.0,
                                 "probe": {"a": 1}, "data": {"x": 1}, "unknown": 5})
-    row.update(probe_json="{", data_json="[1,", extra_json="nope")
+    row.update(probe_json="{", data_json="[1, 2]", extra_json="null", system_json="5")
     record = flight.row_to_record(row)
-    assert {"probe", "data", "unknown"}.isdisjoint(record) and record["grad_norm"] == 1.0
-    assert sorted(record[flight.COLUMNS_NOT_READ]) == ["data", "extra_json", "probe"]
-    # A row whose text is JSON is read as before, with no mark.
+    assert {"probe", "data", "unknown", "system"}.isdisjoint(record) and record["grad_norm"] == 1.0
+    assert record[flight.COLUMNS_NOT_READ] == {
+        "extra_json": "extra_json holds null, not a JSON object", "probe_json": record[flight.COLUMNS_NOT_READ]["probe_json"],
+        "data_json": "data_json holds a list, not a JSON object", "system_json": "system_json holds a number, not a JSON object"}
+    # A row whose text is a JSON object is read as before, with no mark.
     assert flight.COLUMNS_NOT_READ not in flight.row_to_record(_row(29))
 
 
-def test_the_judge_and_a_one_read_take_a_stored_row_whose_checkpoint_text_is_not_json(tmp_path):
+def test_this_sdk_never_writes_anything_but_an_object_in_those_columns():
+    """A record whose `checkpoint`, `data`, `system` or `probe` is not an object travels in `extra_json` and comes
+    back as it was: so a column holding anything else is never this SDK's own."""
+    record = {"schema_version": 1, "run_id": RUN, "rank": 0, "step": 3, "grad_norm": 1.0, "checkpoint": [1],
+              "data": 5, "system": "x", "probe": [None]}
+    row = flight.record_to_row(record)
+    assert all(row[column] is None for column in ("checkpoint_json", "data_json", "system_json", "probe_json"))
+    back = flight.row_to_record(row)
+    assert {key: back[key] for key in ("checkpoint", "data", "system", "probe")} == \
+        {"checkpoint": [1], "data": 5, "system": "x", "probe": [None]}
+    assert flight.COLUMNS_NOT_READ not in back
+
+
+# --- the detectors --------------------------------------------------------------------------------------------
+
+FULL = {"model": {"tensors": 4}, "optimizer": {"entries": 2, "step": 5}, "scheduler": {"last_epoch": 5}, "rng": {},
+        "data": {}}
+
+
+def _resumed() -> list[dict]:
+    """The smallest resume with a finding: a save after step 5 of every component, and a resume at 6 whose load
+    holds the model and the optimizer only."""
+    def rec(step, attempt, **more):
+        return {"schema_version": 1, "run_id": RUN, "rank": 0, "attempt": attempt, "step": step, "grad_norm": 1.0,
+                **more}
+
+    first = [rec(s, 1) for s in range(8)]
+    first[5]["checkpoint"] = {"save": {"components": FULL, "after_step": 5}}
+    second = [rec(s, 2) for s in range(6, 10)]
+    second[0]["checkpoint"] = {"load": {"components": {"model": {}, "optimizer": {"entries": 2}}}}
+    return first + second
+
+
+def test_an_unreadable_checkpoint_column_that_hid_a_resume_finding_reads_not_checked():
+    records = _resumed()
+    found = ev.build_evidence(records)
+    assert [(i["kind"], i["step"], i["changes"][0]["source"]) for i in found["incidents"]] == [
+        ("resume_incomplete", 6, "load")]
+    assert found["kind_checks"]["resume_incomplete"]["value"] == "checked"
+    # The resume's load stored in a checkpoint_json that cannot be read: the resume is not judged, and says so.
+    stored = unreadable(records, {8}, "checkpoint_json")
+    got = ev.build_evidence(stored)
+    assert got["incidents"] == []
+    entry = _entry(got, "checkpoint_json")
+    assert (entry["kinds"], entry["records"], entry["first_step"], entry["last_step"]) == (["resume_incomplete"], 1, 6, 6)
+    assert entry["reason"].startswith("checkpoint_json was stored but could not be read on 1 record (step 6; the first:")
+    check = got["kind_checks"]["resume_incomplete"]
+    assert (check["value"], check["check"], check["reason"]) == ("unavailable", "columns_not_read", entry["reason"])
+    assert got["run_state"]["state"] == "degraded"
+    assert any(r["code"] == "not_checked" and "columns_not_read" in r["checks"] for r in got["run_state"]["reasons"])
+    # A load never captured is not this: no entry, and the kind reads as it did before.
+    never = copy.deepcopy(records)
+    del never[8]["checkpoint"]
+    other = ev.build_evidence(never)
+    assert not [i for i in other.get("not_checked", ()) if i.get("check") == "columns_not_read"]
+    assert other["kind_checks"]["resume_incomplete"].get("check") != "columns_not_read"
+
+
+def _spiky(count: int) -> list[dict]:
+    return [{"schema_version": 1, "run_id": RUN, "rank": 0, "attempt": 1, "step": s, "ts": float(s),
+             "grad_norm": 50.0 if s == 500 else 1.0 + 0.01 * (s % 7), "step_skipped_by": "caller"
+             if s == 3 else None} for s in range(count)]
+
+
+@pytest.mark.parametrize("places", ["one row of 1,000", "every row"])
+def test_an_unreadable_extra_json_names_every_kind_it_holds_and_the_spike_found_stands(places):
+    records = [{k: v for k, v in r.items() if v is not None} for r in _spiky(1000)]
+    at = {700} if places == "one row of 1,000" else set(range(1000))
+    got = ev.build_evidence(unreadable(records, at, "extra_json"))
+    entry = _entry(got, "extra_json")
+    assert entry["kinds"] == KINDS["extra_json"]
+    assert (entry["records"], entry["first_step"], entry["last_step"]) == (
+        (1, 700, 700) if places == "one row of 1,000" else (1000, 0, 999))
+    for kind in KINDS["extra_json"]:
+        assert got["kind_checks"][kind]["value"] == "unavailable", kind
+    # grad_norm has a column of its own: the spike on the records read stands, beside its kind read unavailable.
+    assert [(i["kind"], i["step"]) for i in got["incidents"]] == [("grad_spike", 500)]
+    assert got["kind_checks"]["grad_spike"]["check"] == "columns_not_read"
+    # A kind whose input has a column of its own and no part in extra_json is judged as before.
+    assert got["kind_checks"]["non_finite"]["value"] == "checked"
+    # Unhealthy for the spike, and the reason that the run is also degraded, naming the entry.
+    assert got["run_state"]["state"] == "unhealthy"
+    assert any(r["code"] == "not_checked" and "columns_not_read" in r["checks"] for r in got["run_state"]["reasons"])
+
+
+def _with_every_column(count: int = 12) -> list[dict]:
+    """Records with an input in each JSON-text column of the row."""
+    out = []
+    for s in range(count):
+        out.append({"schema_version": 1, "run_id": RUN, "rank": 0, "attempt": 1, "step": s, "grad_norm": 1.0,
+                    "layers": {"blocks.0": {"abs_max": 1.0, "mean": 0.0, "std": 0.5, "zero_frac": 0.0}},
+                    "moe": {"r": [5, 4, 6, 5]}, "moe_stats": {"r": {"routed_tokens": 20, "diversity": 0.9}},
+                    "probe": {"attention": {"a.0": {"entropy_share": [0.6], "max_logit": [2.0]}}},
+                    "data": {"batches": 1, "batch_hash": f"h{s}"}, "checkpoint": {"save": {"after_step": s}},
+                    "system": {"cuda": {"allocated": 100, "total": 1000}, "nvml": {"throttle": []}},
+                    "replica": None})
+    return [{k: v for k, v in r.items() if v is not None} for r in out]
+
+
+@pytest.mark.parametrize("column", flight.JSON_OBJECT_COLUMNS)
+@pytest.mark.parametrize("wrong", list(WRONG))
+def test_each_column_with_text_that_is_not_a_json_object_is_read_the_same_way(column, wrong):
+    records = _with_every_column()
+    if column in ("layers_json", "moe_stats_json"):
+        # Protocol 4's columns: a row of that layout holds the statistics as JSON text, not as a typed map.
+        stored = []
+        for at, record in enumerate(records):
+            row = flight.record_to_row(record)
+            key = column[:-len("_json")]
+            row[column], row[key] = json.dumps(record[key]), None
+            if at == 4:
+                row[column] = WRONG[wrong]
+            stored.append(flight.row_to_record(row))
+    else:
+        stored = unreadable(records, {4}, column, WRONG[wrong])
+    got = ev.build_evidence(stored)
+    entry = _entry(got, column)
+    assert (entry["kinds"], entry["records"], entry["first_step"], entry["last_step"]) == (KINDS[column], 1, 4, 4)
+    for kind in KINDS[column]:
+        assert (got["kind_checks"][kind]["value"], got["kind_checks"][kind]["check"]) == ("unavailable", "columns_not_read")
+    assert any(r["code"] == "not_checked" and "columns_not_read" in r["checks"] for r in got["run_state"]["reasons"])
+    # The kinds no column of this record holds are judged as before.
+    clean = ev.build_evidence(records)
+    for kind, check in clean["kind_checks"].items():
+        if kind not in KINDS[column] and not (check.get("check") or "").startswith("columns"):
+            assert got["kind_checks"][kind]["value"] == check["value"], (column, kind)
+
+
+def test_a_jsonl_record_with_a_columns_not_read_key_of_its_own_changes_nothing(tmp_path):
+    """The key is the store's reader's mark (`flight.ColumnsNotRead`): a `.jsonl` line that carries a plain
+    `columns_not_read` holds an unknown key like any other, read and written back as it is, which no rule reads, on a
+    file and through a store's row alike."""
+    records = _resumed()
+    forged = copy.deepcopy(records)
+    forged[8]["columns_not_read"] = {"checkpoint_json": "said by hand"}
+    path = tmp_path / f"{RUN}.rank0.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in forged), encoding="utf-8")
+    want = ev.build_evidence(records)
+    for got in (ev.build_evidence(forged), ev.build_evidence(path),
+                ev.build_evidence([flight.row_to_record(flight.record_to_row(r)) for r in forged])):
+        assert got["incidents"] == want["incidents"] and got["kind_checks"] == want["kind_checks"]
+        assert got.get("not_checked") == want.get("not_checked")
+    back = flight.row_to_record(flight.record_to_row(forged[8]))
+    assert back["columns_not_read"] == {"checkpoint_json": "said by hand"}
+    assert not isinstance(back["columns_not_read"], flight.ColumnsNotRead)
+
+
+def test_the_judge_s_report_carries_the_entry_and_reads_back_equal(tmp_path):
+    pytest.importorskip("test_judge_report")
+    from test_judge_report import _j5, _read_back
+
+    for name, records in (("resume", unreadable(_resumed(), {8}, "checkpoint_json")),
+                          ("extra", unreadable([{k: v for k, v in r.items() if v is not None} for r in _spiky(300)],
+                                               {100, 200}, "extra_json"))):
+        assert _j5(tmp_path / name, records) == [], name
+        got, want, report = _read_back(tmp_path / f"{name}-again", records)
+        assert [i for i in report["not_checked"] if i["check"] == "columns_not_read"] == \
+            [i for i in want["not_checked"] if i["check"] == "columns_not_read"]
+        assert got["run_state"] == want["run_state"]
+        assert any(r["code"] == "not_checked" and "columns_not_read" in r["checks"] for r in got["run_state"]["reasons"])
+
+
+# --- a real server, its judge and every reader -----------------------------------------------------------------
+
+
+def test_the_judge_and_every_reader_take_a_stored_row_whose_checkpoint_text_is_not_json(tmp_path):
     pa = pytest.importorskip("pyarrow")
     fl = pytest.importorskip("pyarrow.flight")
     from _judge_harness import HAS_BINARY, JudgedServer, judged
@@ -87,19 +305,54 @@ def test_the_judge_and_a_one_read_take_a_stored_row_whose_checkpoint_text_is_not
             time.sleep(0.1)
     finally:
         assert server.terminate() == 0
-    report = json.loads((store / "runs" / RUN / "rank=0" / "incidents.json").read_text(encoding="utf-8"))
+    folder = store / "runs" / RUN
+    report = json.loads((folder / "rank=0" / "incidents.json").read_text(encoding="utf-8"))
     assert [(i["kind"], i["step"]) for i in report["incidents"]] == [("grad_spike", 20)], report["incidents"]
     assert report["last_step"] == 59
-    # What the judge judged is the records with no checkpoint on row 30.
-    plain = [{key: value for key, value in _record(step).items() if value is not None and key != "checkpoint"}
-             for step in range(60)]
-    folder = store / "runs" / RUN
+    [entry] = [i for i in report["not_checked"] if i["check"] == "columns_not_read"]
+    assert (entry["column"], entry["records"], entry["first_step"], entry["kinds"]) == (
+        "checkpoint_json", 1, 30, ["resume_incomplete"])
+    assert report["kind_checks"]["resume_incomplete"]["value"] == "unavailable"
+    # The store read back: the records with no checkpoint on row 30, and the entry, from the parts.
     stored = ev.load_records(folder / "rank=0", all_attempts=True)
-    assert [sorted(r.get(flight.COLUMNS_NOT_READ, {})) for r in stored if r["step"] == 30] == [["checkpoint"]]
-    assert ev.build_evidence(folder / "rank=0")["incidents"] == ev.build_evidence(plain)["incidents"]
-    # The one-read command line on the store: no traceback, the spike in its summary.
-    done = subprocess.run([sys.executable, "-m", "tensorquill", str(folder), "--rank", "0", "-o",
-                           str(tmp_path / "one.json")], capture_output=True, text=True, timeout=300, cwd=tmp_path,
-                          env={**__import__("os").environ, "PYTHONPATH": str(SDK / "src")})
-    assert done.returncode == 0 and "Traceback" not in done.stderr, done.stdout + done.stderr
-    assert "grad_spike" in done.stdout or "Gradient spike" in done.stdout, done.stdout
+    assert [sorted(r.get(flight.COLUMNS_NOT_READ, {})) for r in stored if r["step"] == 30] == [["checkpoint_json"]]
+    from_parts = ev.build_evidence(folder / "rank=0")
+    assert _entry(from_parts, "checkpoint_json") == entry
+    env = {**os.environ, "PYTHONPATH": str(SDK / "src")}
+
+    def run(*argv) -> subprocess.CompletedProcess:
+        done = subprocess.run([sys.executable, "-m", "tensorquill", *argv], capture_output=True, text=True,
+                              timeout=300, cwd=tmp_path, env=env)
+        assert done.returncode == 0 and "Traceback" not in done.stderr, done.stdout + done.stderr
+        return done
+
+    # One read of the store (judged here), the all-ranks view (from the report), runs and compare: each says it.
+    one = run(str(folder), "--rank", "0", "-o", str(tmp_path / "one.json"))
+    assert "columns_not_read" in one.stdout and "Gradient spike" in one.stdout, one.stdout
+    run(str(folder), "--rank", "all", "-o", str(tmp_path / "all.json"))
+    every = json.loads((tmp_path / "all.json").read_text(encoding="utf-8"))
+    assert every["kind_checks"]["resume_incomplete"]["value"] == "unavailable"
+    assert "columns_not_read" in json.dumps(every)
+    listed = run("runs", str(store), "--json")
+    assert RUN in listed.stdout
+    plain = tmp_path / "plain" / f"{RUN}-plain.rank0.jsonl"
+    plain.parent.mkdir()
+    plain.write_text("".join(json.dumps({**{k: v for k, v in _record(s).items() if v is not None},
+                                         "run_id": f"{RUN}-plain"}) + "\n" for s in range(60)), encoding="utf-8")
+    compared = run("compare", str(folder), str(plain))
+    assert "resume_incomplete: unavailable in A; checked (1 records) in B" in compared.stdout, compared.stdout
+    from tensorquill.compact import compact_evidence
+
+    compact = compact_evidence(json.loads((tmp_path / "one.json").read_text(encoding="utf-8")))
+    assert _entry(compact, "checkpoint_json")["column"] == "checkpoint_json"
+    # The MCP server over the run's folder: the entry among what was not checked.
+    from test_mcp_server import Client
+
+    client = Client(folder, cwd=tmp_path, log=tmp_path / "mcp.log")
+    try:
+        client.initialize()
+        listed = client.call("list_incidents")
+        assert "columns_not_read" in json.dumps(listed)
+        client.call("get_all_ranks_status")
+    finally:
+        client.kill()

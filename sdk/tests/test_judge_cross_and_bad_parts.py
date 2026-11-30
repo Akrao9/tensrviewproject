@@ -791,10 +791,12 @@ def test_a_rank_that_never_named_a_launch_is_not_past_it_too_early(server, shape
     _run_part_by_part(server, _two_attempts(10, 0, 10, launches), chunk=2, lead=0)
 
 
-def test_a_run_whose_ranks_all_ended_holds_no_step_after_the_look_that_follows(server):
-    """Rank 1 observes nothing, so every step of ranks 0 and 1's group [0, 1] waits for it while the run goes on. Once
-    the status says both ranks finished, the next look makes the object once more and lets the run's comparison go:
-    no step is held."""
+@pytest.mark.parametrize("wait", [0.0, 10.0])
+def test_a_run_whose_ranks_all_ended_holds_no_step_after_the_look_that_follows(server, wait):
+    """Rank 1 observes nothing, so every step of ranks 0 and 1's group [0, 1] waits for it while the run goes on. The
+    end markers come as a session's close writes them: by a rename beside the records files, which do not change,
+    right after the judge's look or `wait` seconds after it, the server idle. Once the status says both ranks
+    finished, the next look makes the object once more and lets the run's comparison go: no step is held."""
     records = _two_attempts(40, 40, 40, {(0, 1): "L1", (1, 1): "silent", (0, 2): "L1", (1, 2): "silent"})
     paths = {rank: _write(server.records, RUN, rank, own) for rank, own in records.items()}
     server.start()
@@ -803,14 +805,16 @@ def test_a_run_whose_ranks_all_ended_holds_no_step_after_the_look_that_follows(s
     _looks(judge, lambda: _object_right(server), "the object", server=server)
     held = [key for key in judge.runs[RUN].replica.cells if key not in judge.runs[RUN].replica.final]
     assert held, "rank 1's steps were not waited for: the test would not bite"
+    time.sleep(wait)
     for rank, path in paths.items():
         marker = {"marker": "tensorquill_run_end", "version": 1, "run_id": RUN, "rank": rank, "attempt": 1,
                   "closed_at": 0.0, "records_bytes": path.stat().st_size, "outcome": "closed"}
-        (server.records / f"{RUN}.rank{rank}.end.json").write_text(json.dumps(marker), encoding="utf-8")
-        later = path.stat().st_mtime + 5
-        os.utime(path, (later, later))  # the folder reader looks again at a file whose time changed
+        scratch = server.records / f".{RUN}.rank{rank}.end.json.tmp"
+        scratch.write_text(json.dumps(marker), encoding="utf-8")
+        os.replace(scratch, server.records / f"{RUN}.rank{rank}.end.json")
     _wait(lambda: {e.get("state") for e in server.status().get("ranks", ())} == {"finished"},
-          lambda: f"both ranks finished ({[(e.get('rank'), e.get('state')) for e in server.status().get('ranks', ())]})")
+          lambda: f"both ranks finished ({[(e.get('rank'), e.get('state')) for e in server.status().get('ranks', ())]})",
+          timeout=15.0)
     judge.look()
     assert RUN not in judge.runs  # let go: no step held
     assert _object_right(server)
