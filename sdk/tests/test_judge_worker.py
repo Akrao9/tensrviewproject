@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -338,6 +339,48 @@ def test_a_stop_once_the_reports_are_current_never_loses_the_cross_rank_object(t
         assert any(i.get("step") == 60 for i in status["replica"]["replica_drift"])
     finally:
         assert again.stop() == 0, again.said()
+
+
+def test_a_finished_run_judged_after_it_settled_is_read_once_and_not_again(tmp_path):
+    """The covers rule on a run the server holds as finished (its ranks' end markers read): stored and settled with
+    no judge running, then served three times. The first start judges it and hands over the object, which lands in
+    the settled run's status with its covers; the next two starts read no part."""
+    import secrets
+
+    from _judge_harness import BINARY, serve_env
+
+    records = tmp_path / "records"
+    records.mkdir()
+    files = []
+    for rank, own in _two_ranks(100).items():
+        path = _write(records, "two", rank, own)
+        files.append(path)
+        marker = {"marker": "tensorquill_run_end", "version": 1, "run_id": "two", "rank": rank, "attempt": 1,
+                  "closed_at": 0.0, "records_bytes": path.stat().st_size, "outcome": "closed"}
+        (records / f"two.rank{rank}.end.json").write_text(json.dumps(marker), encoding="utf-8")
+    store = tmp_path / "store"
+    bare = subprocess.Popen([str(BINARY), "--records", str(records), "--store", str(store), "--no-detect",
+                             "--http-listen", "127.0.0.1:0", "--watchdog-seconds", "0.3", "--flush-seconds", "0.2"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=serve_env(tmp_path, TENSORQUILL_JUDGE_TOKEN=secrets.token_urlsafe(32)))
+    status_file = store / "runs" / "two" / "watchdog.json"
+    deadline = time.monotonic() + 60
+    while not (status_file.exists() and json.loads(status_file.read_text()).get("summary") == "finished"):
+        assert time.monotonic() < deadline, "the run did not settle"
+        time.sleep(0.1)
+    bare.send_signal(signal.SIGTERM)
+    assert bare.wait(60) == 0
+    assert json.loads(status_file.read_text()).get("replica") is None
+    for start in range(3):
+        served = Served(tmp_path, records, store)
+        try:
+            served.wait_for(lambda: judged(store, "two", {0: 99, 1: 99}) and _cross_differences(served, "two", files) == [],
+                            "the run judged and its object in its status")
+            time.sleep(1)  # three looks
+            reads = served.part_reads()
+            assert (len(reads) > 0) == (start == 0), (start, reads)
+        finally:
+            assert served.stop() == 0, served.said()
 
 
 class _Writer:

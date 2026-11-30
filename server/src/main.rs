@@ -158,9 +158,10 @@ struct Args {
     /// Stop as SIGTERM stops the server (its last flush stored, the store left whole and its lock freed) within
     /// about a second of the process that started it ending, seen as this process's parent changing. For a
     /// supervisor that runs the server as its child (python -m tensorquill serve), so that killing the supervisor
-    /// never leaves the server running. Unix only.
-    #[arg(long)]
-    exit_with_parent: bool,
+    /// never leaves the server running. With =PID, the supervisor's own pid: a server whose parent is not that
+    /// process when it starts (the supervisor ended before) stops at once. Unix only.
+    #[arg(long, value_name = "PID", num_args = 0..=1, require_equals = true, default_missing_value = "0")]
+    exit_with_parent: Option<u32>,
 }
 
 #[derive(Subcommand)]
@@ -315,10 +316,11 @@ fn detect(
 /// and killed the process with nothing written, or was dropped while the handler was being
 /// registered and the server went on running.
 ///
-/// With `--exit-with-parent` the parent this process had when the signals were asked for is noted, and its change
-/// (the parent ended and this process was given to another, init or a subreaper) is a stop as well. The parent is
-/// read again every 250 ms by `getppid`, never looked for by its number, which another process can be given.
-/// A parent that ended before this process asked (a few milliseconds after its start) is not seen.
+/// With `--exit-with-parent` the parent this process had when the signals were asked for is noted (or, with
+/// `--exit-with-parent=PID`, the parent it is to have), and a change (the parent ended and this process was given to
+/// another, init or a subreaper) is a stop as well. The parent is read by `getppid` at once and again every 250 ms;
+/// no process is looked for by its number, which another process can be given. Without a PID, a parent that ended
+/// before this process asked (a few milliseconds after its start) is not seen; with one, it is.
 struct StopSignals {
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
@@ -329,15 +331,18 @@ struct StopSignals {
 }
 
 impl StopSignals {
-    fn register(exit_with_parent: bool) -> std::io::Result<Self> {
+    fn register(exit_with_parent: Option<u32>) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
             Ok(Self {
                 terminate: signal(SignalKind::terminate())?,
                 interrupt: signal(SignalKind::interrupt())?,
-                // SAFETY: `getppid` takes no argument, cannot fail and touches no memory of this process.
-                parent: exit_with_parent.then(|| unsafe { libc::getppid() }),
+                parent: exit_with_parent.map(|given| match libc::pid_t::try_from(given) {
+                    Ok(pid) if pid > 0 => pid,
+                    // SAFETY: `getppid` takes no argument, cannot fail and touches no memory of this process.
+                    _ => unsafe { libc::getppid() },
+                }),
             })
         }
         #[cfg(not(unix))]
@@ -406,7 +411,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     hold_stop_signals(false);
     let mut stop = stop?;
     #[cfg(not(unix))]
-    if args.exit_with_parent {
+    if args.exit_with_parent.is_some() {
         return Err("--exit-with-parent watches the parent process on Unix only".into());
     }
     // --records (folder route section 1.3, Q3 a): no Flight listener, and --listen with it refused in 0.1.0.

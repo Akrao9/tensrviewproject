@@ -67,7 +67,7 @@ fn a_server_whose_parent_ends_stops_as_at_sigterm_with_its_last_flush_stored() {
     // --flush-seconds 600: no part is written before the stop, so what is stored is the stop's last flush.
     let shell = Command::new("sh")
         .arg("-c")
-        .arg(r#""$0" "$@" >"$SERVER_LOG" 2>&1 & echo $!; sleep 3"#)
+        .arg(r#""$0" "$@" --exit-with-parent=$$ >"$SERVER_LOG" 2>&1 & echo $!; sleep 3"#)
         .arg(env!("CARGO_BIN_EXE_tensorquill-server"))
         .args(["--records"])
         .arg(&folder)
@@ -80,7 +80,6 @@ fn a_server_whose_parent_ends_stops_as_at_sigterm_with_its_last_flush_stored() {
             "0.5",
             "--catalog",
             "off",
-            "--exit-with-parent",
         ])
         .env("SERVER_LOG", &log)
         .env("XDG_STATE_HOME", dir.path().join("state"))
@@ -141,6 +140,34 @@ fn a_server_whose_parent_ends_stops_as_at_sigterm_with_its_last_flush_stored() {
     assert!(line.starts_with("tensorquill-server listening on "), "{line:?}");
     next.kill().unwrap();
     next.wait().unwrap();
+}
+
+/// A server told a parent that is not its own (the supervisor ended before the server started watching) stops at
+/// once, as at SIGTERM, and exits 0.
+#[test]
+fn a_server_whose_named_parent_is_not_its_parent_stops_at_once() {
+    let dir = tempfile::Builder::new()
+        .prefix("ewp-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let folder = dir.path().join("records");
+    records(&folder);
+    let began = Instant::now();
+    let done = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+        .arg("--records")
+        .arg(&folder)
+        .arg("--store")
+        .arg(dir.path().join("store"))
+        .args(["--catalog", "off", "--exit-with-parent=1"])
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .env("XDG_CACHE_HOME", dir.path().join("cache"))
+        .env("TMPDIR", dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{:?} {said}", done.status);
+    assert!(said.contains("(--exit-with-parent): stopping"), "{said}");
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
 }
 
 #[test]

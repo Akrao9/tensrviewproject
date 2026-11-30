@@ -166,40 +166,64 @@ def _servers_on(store: Path) -> list[str]:
 
 @needs_server
 def test_a_sigkill_of_the_command_at_any_moment_leaves_no_server_and_a_free_store(tmp_path):
-    """Round 2, item 3: the server is started with --exit-with-parent, so a SIGKILL of the command (which it cannot
-    catch) at ten moments from its start to its serving leaves no server 3 s later, and the next server takes the
-    store at once (its lock is free)."""
+    """Round 2, item 3: the server is started with --exit-with-parent=<the command's pid>, so a SIGKILL of the command
+    (which it cannot catch) at ten moments leaves no server 3 s later, and the next server takes the store at once
+    (its lock is free). Five moments are from the command's start, before or while it starts the server; five are
+    after the server's start line, while it serves, so that the test bites on a slow machine too."""
     import random
+    import threading
 
     chosen = random.Random(20261130)
     records = _records(tmp_path / "records", steps=200)
     store = tmp_path / "store"
-    delays = sorted(round(chosen.uniform(0.0, 4.0), 2) for _ in range(10))
-    for delay in delays:
-        command = subprocess.Popen([sys.executable, "-m", "tensorquill", "serve", "--records", str(records), "--store",
-                                    str(store), "--http-listen", "127.0.0.1:0", "--flush-seconds", "0.2"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=serve_env(tmp_path),
-                                   cwd=SDK)
-        time.sleep(delay)
-        command.send_signal(signal.SIGKILL)
-        command.wait(30)
-        deadline = time.monotonic() + 3.0
-        while _servers_on(store) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert _servers_on(store) == [], f"a server outlived its command killed {delay} s after its start"
-        if not (store / "store.json").exists():
-            continue  # killed before the server made the store
-        server = subprocess.Popen([os.environ.get("TENSORQUILL_SERVER_BIN") or str(BINARY), "--listen", "127.0.0.1:0",
-                                   "--store", str(store), "--catalog", "off"], stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True, env=serve_env(tmp_path))
-        try:
-            began = time.monotonic()
-            line = server.stdout.readline()
-            assert line.startswith("tensorquill-server listening on "), (delay, line)
-            assert time.monotonic() - began < 5, f"the store's lock was held after a kill {delay} s in"
-        finally:
-            server.terminate()
-            server.wait(30)
+    plan = [("start", round(chosen.uniform(0.0, 2.0), 2)) for _ in range(5)] + \
+        [("serving", round(chosen.uniform(0.0, 1.0), 2)) for _ in range(5)]
+    serving = 0
+    try:
+        for when, delay in plan:
+            command = subprocess.Popen(
+                [sys.executable, "-m", "tensorquill", "serve", "--records", str(records), "--store", str(store),
+                 "--http-listen", "127.0.0.1:0", "--flush-seconds", "0.2"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=serve_env(tmp_path), cwd=SDK)
+            started = threading.Event()
+
+            def watch(stream=command.stdout, started=started):
+                for line in iter(stream.readline, ""):
+                    if line.startswith("tensorquill-server http on "):
+                        started.set()
+
+            threading.Thread(target=watch, daemon=True).start()
+            if when == "serving":
+                assert started.wait(60), "the command did not start its server"
+            time.sleep(delay)
+            if started.is_set():
+                serving += 1
+            command.send_signal(signal.SIGKILL)
+            command.wait(30)
+            command.stdout.close()
+            deadline = time.monotonic() + 3.0
+            while _servers_on(store) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert _servers_on(store) == [], f"a server outlived its command killed at {when} + {delay} s"
+            if not (store / "store.json").exists():
+                continue  # killed before the server made the store
+            server = subprocess.Popen([os.environ.get("TENSORQUILL_SERVER_BIN") or str(BINARY), "--listen",
+                                       "127.0.0.1:0", "--store", str(store), "--catalog", "off"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                      env=serve_env(tmp_path))
+            try:
+                began = time.monotonic()
+                line = server.stdout.readline()
+                assert line.startswith("tensorquill-server listening on "), (when, delay, line)
+                assert time.monotonic() - began < 5, f"the store's lock was held after a kill at {when} + {delay} s"
+            finally:
+                server.terminate()
+                server.wait(30)
+                server.stdout.close()
+        assert serving >= 5, serving
+    finally:
+        for line in _servers_on(store):  # none is expected: a server left by a failure is not left running
+            os.kill(int(line.split()[0]), signal.SIGKILL)
 
 
 def test_help_says_what_serve_adds_then_the_servers_own_flags(tmp_path):

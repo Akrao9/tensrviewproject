@@ -228,9 +228,11 @@ to a file.
 **Stopping with its parent.** `--exit-with-parent` (Unix) makes the server stop as at SIGTERM (its last flush
 stored, every status saying it stopped, the store's lock freed) within about a second of the process that
 started it ending: the server reads its parent's pid at start and again every 250 ms, and a change (it was
-handed to init or a subreaper) is the stop. `python -m tensorquill serve` gives it, so a supervisor killed with
-SIGKILL leaves no server running. A parent that ends within the few milliseconds before the server starts
-watching is not seen. Elsewhere the flag is refused at the start.
+handed to init or a subreaper) is the stop. `--exit-with-parent=PID` names the parent it is to have: a server
+whose parent is already another process when it starts (the supervisor ended in the moment before) stops at
+once. `python -m tensorquill serve` gives it with its own pid, so a supervisor killed with SIGKILL at any moment
+leaves no server running. No process is looked for by its pid. Elsewhere than on Unix the flag is refused at the
+start.
 
 ## Following a records folder
 

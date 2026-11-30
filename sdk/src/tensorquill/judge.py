@@ -613,6 +613,7 @@ class Judge:
         log: Any = None,
         timeout: float = 120.0,
         interval: float = DEFAULT_INTERVAL,
+        statuses: bool = True,
     ) -> None:
         given = _checked_thresholds(thresholds or {})
         self.store = Path(store)
@@ -623,6 +624,7 @@ class Judge:
         self.options = {**_ev.THRESHOLD_DEFAULTS, **self.given}
         self.timeout = timeout
         self.interval = interval
+        self.statuses = statuses  # False: the server writes no status (--watchdog-seconds 0), so none holds an object
         self.log = log if log is not None else (lambda line: print(f"tensorquill judge: {line}", file=sys.stderr, flush=True))
         self.ranks: dict[tuple[str, int], _Rank] = {}
         self.runs: dict[str, _Run] = {}
@@ -901,8 +903,8 @@ class Judge:
         nothing to cover."""
         expected = {str(rank): list(state.skipped_at) for (named, rank), state in self.ranks.items()
                     if named == run and state.skipped is not None and state.skipped_at is not None}
-        if not expected:
-            return True
+        if not expected or not self.statuses:
+            return True  # nothing to cover, or no status to hold the object (made again only as ranks change)
         status = _ev.read_watchdog(run_folder / "watchdog.json")
         replica = (status or {}).get("replica")
         covers = replica.get("covers") if isinstance(replica, Mapping) else None
@@ -1309,9 +1311,11 @@ def serve_main(argv: list[str]) -> int:
     command = [binary, *args]
     if "--no-detect" not in args:
         command.append("--no-detect")
-    if "--exit-with-parent" not in args:
-        # The server stops when this process ends, however it ends (a SIGKILL among them): never left running.
-        command.append("--exit-with-parent")
+    if not any(arg == "--exit-with-parent" or arg.startswith("--exit-with-parent=") for arg in args):
+        # The server stops when this process ends, however it ends (a SIGKILL among them): never left running. With
+        # this process's pid, a server that starts after this process ended (a SIGKILL a moment after the start)
+        # sees it at once.
+        command.append(f"--exit-with-parent={os.getpid()}")
     if not _flag_value(args, "--http-listen")[0] and "--ui" not in args:
         command += ["--http-listen", DEFAULT_HTTP]
     env = dict(os.environ)
@@ -1374,7 +1378,12 @@ def serve_main(argv: list[str]) -> int:
                      " disk: stopping it")
                 child.stop()
                 return 2
-        judge = Judge(store, child.address, token, thresholds=thresholds, interval=interval)
+        watchdog = _flag_value(args, "--watchdog-seconds")[1]
+        try:
+            statuses = watchdog is None or float(watchdog) != 0
+        except ValueError:
+            statuses = True
+        judge = Judge(store, child.address, token, thresholds=thresholds, interval=interval, statuses=statuses)
         threading.Thread(target=lambda: (child.ended.wait(), stop.set()), daemon=True).start()
         failed = ""
         while not stop.is_set():
