@@ -85,13 +85,17 @@ def _shares_apart(evidence: dict) -> tuple[dict, list[float]]:
 
 
 def test_counts_within_i64_are_judged_as_before() -> None:
-    # Large counts whose every sum fits: one starved expert, its window share the exact quotient of the
-    # integers (Python divides the exact sums), and each step's tokens the exact sum.
+    # Large counts whose every sum fits: one starved expert, found at step 49 when the starved window (50 records,
+    # `starve_window`) is first full, its window share the quotient of the exact integer sums over that window's
+    # records, steps 0 to 49, correctly rounded (Python divides the exact sums), and each step's tokens the exact sum.
     steps = [[2**55 + 3 * s, 2**55 - s, 2**54, 7] for s in range(60)]
     python = build_evidence(_moe(steps, 1))
     verdict, shares = _shares_apart(python)
     assert len(shares) == 1
-    assert math.isclose(shares[0], 7 * 60 / sum(map(sum, steps)), rel_tol=1e-15)
+    [starved] = [i for i in python["incidents"] if i["kind"] == "starved_experts"]
+    assert starved["step"] == 49 and python["starve_window"] == 50
+    window = steps[:50]
+    assert shares[0] == 7 * 50 / sum(map(sum, window))  # int / int: the exact quotient, rounded once
     assert [s["routed_tokens"] for s in python["samples"]] == [sum(c) for c in steps]
 
 

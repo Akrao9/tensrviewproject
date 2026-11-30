@@ -117,15 +117,36 @@ NO_DETECT_STATE = {"state": "unknown", "reasons": [
      "detail": "2 ranks without a current report from this server (this server runs with --no-detect): nothing is"
                " said about incidents on them"},
 ]}
-NO_JUDGE = "no judge has given this server the ranks' comparison: python -m tensorquill serve runs the judge"
+NO_JUDGE = ("no judge has given this server the ranks' comparison yet (python -m tensorquill serve runs the judge"
+            " beside the server)")
 NO_JUDGE_OR_OLDER = "no judge has given this server the ranks' comparison, or the server is an older tensorquill-server"
 
 
-@pytest.mark.parametrize("detail", [
-    NO_DETECT_STATE["reasons"][1]["detail"],  # a server of protocol 5 or before, started with --no-detect
-    "2 ranks without a current report from this server (no judge has reported on them: python -m tensorquill serve"
-    " runs the judge beside the server): nothing is said about incidents on them",  # one that names the judge
-])
+def _server_sentence(name: str) -> str:
+    """One of the server's own sentences for unknown ranks (`pub const <name>` in server/src/watchdog.rs), as it
+    writes it: what the reader must know whatever its words become."""
+    import re
+
+    source = (Path(__file__).resolve().parents[2] / "server" / "src" / "watchdog.rs").read_text(encoding="utf-8")
+    found = re.search(rf'pub const {name}: &str = "((?:[^"\\]|\\\n)*)";', source)
+    assert found, name
+    return re.sub(r"\\\n\s*", "", found.group(1))
+
+
+SENTENCES = {
+    "protocol 5 or before, --no-detect": NO_DETECT_STATE["reasons"][1]["detail"],
+    "protocol 5, the judge's intake on": " (its reports come from the judge, which has given none current for them)",
+    "protocol 6, no judge attached": _server_sentence("NO_JUDGE"),
+    "protocol 6, a judge attached": _server_sentence("JUDGE_PENDING"),
+}
+
+
+def test_the_server_s_own_sentences_are_the_ones_read():
+    assert "python -m tensorquill serve" in SENTENCES["protocol 6, no judge attached"]
+    assert "has not yet reported" in SENTENCES["protocol 6, a judge attached"]
+
+
+@pytest.mark.parametrize("detail", list(SENTENCES.values()), ids=list(SENTENCES))
 def test_a_status_that_says_no_detect_is_not_called_an_older_server(tmp_path, no_part_is_opened, detail):
     run_state = json.loads(json.dumps(NO_DETECT_STATE))
     run_state["reasons"][1]["detail"] = detail

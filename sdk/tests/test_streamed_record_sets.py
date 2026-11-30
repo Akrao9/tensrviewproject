@@ -320,3 +320,26 @@ def test_the_system_edges_give_these_incidents():
         "large": [("hardware_errors", 70)],
     }
     assert system_incidents(runs["large"])[0]["xid"] == [79, 48]
+
+
+def test_twelve_stretches_of_nine_attempts_streamed_to_a_judged_server_give_python_s_answer(tmp_path):
+    """The resumes and restarts of `test_stretches_and_resumes_in_python.py` (nine attempts in twelve stretches)
+    sent to a server with the judge beside it, a stretch at a time: after each stretch the judge's report holds
+    the incidents `build_evidence` gives on the records sent so far, and at the end the server's own Parquet, read
+    back, gives Python the same answer (the holder of the deleted server test's last read of the store)."""
+    needs_server()
+    from test_stretches_and_resumes_in_python import _resume_stretches
+
+    stream = Stream(tmp_path, *FAST)
+    try:
+        for name, records in _resume_stretches():
+            document = stream.send(records)
+            want = tensorquill.build_evidence(stream.sent)
+            assert [(i["kind"], i["step"]) for i in document["incidents"]] == \
+                [(i["kind"], i["step"]) for i in want["incidents"]], name
+    finally:
+        assert stream.server.terminate() == 0
+    from_store = tensorquill.build_evidence(stream.store / "runs" / RUN, rank=0)
+    want = tensorquill.build_evidence(stream.sent)
+    assert differences(want["incidents"], from_store["incidents"]) == []
+    assert {i["kind"] for i in want["incidents"]} >= ATTEMPT_KINDS

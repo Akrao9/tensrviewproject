@@ -273,6 +273,12 @@ SCALAR_LIVE = [c for c in SCALAR if "live_server" in c["paths"]
                and c["name"] in ("scalar_record_keys", "scalar_not_a_training_step")]
 
 
+# The kinds a rank's report does not carry: read from other files (Flight Recorder dumps, TrainCheck), across
+# ranks, or from the server's status.
+NOT_IN_A_REPORT = {"collective_desync", "collective_hang", "duplicate_batches", "job_stalled", "memory_imbalance",
+                   "rank_silent", "traincheck_violation"}
+
+
 @pytest.mark.parametrize("case", SCALAR_LIVE, ids=[c["name"] for c in SCALAR_LIVE])
 def test_a_scalar_record_on_a_live_server_is_stored_apart_and_never_judged(case, tmp_path):
     """The case's `live_server` path: the records as one rank's `.jsonl`, sent by `flight.send_file` to a
@@ -313,9 +319,12 @@ def test_a_scalar_record_on_a_live_server_is_stored_apart_and_never_judged(case,
     assert last == case["expect"].get("last_training_step", last)
     want = evidence.build_evidence(copy.deepcopy(training))
     assert [_brief(i) for i in report["incidents"]] == [_brief(i) for i in want["incidents"]]
-    assert report["kind_checks"]
-    assert {k: v.get("value") for k, v in report["kind_checks"].items()} == \
-        {k: (want["kind_checks"].get(k) or {}).get("value") for k in report["kind_checks"]}
+    # Both ways: a report carries the 26 kinds read from step records (`SERVER_KINDS`), each entry whole as
+    # `build_evidence` gives it, and not the seven read from elsewhere or across ranks, which it cannot carry.
+    assert set(report["kind_checks"]) == set(evidence.SERVER_KINDS)
+    assert set(want["kind_checks"]) - set(report["kind_checks"]) == NOT_IN_A_REPORT
+    assert {k: report["kind_checks"][k] for k in evidence.SERVER_KINDS} == \
+        {k: want["kind_checks"][k] for k in evidence.SERVER_KINDS}
     parts = sorted((store / "runs" / run_id).rglob("part-*.parquet"))
     stored_steps = sorted(s for p in parts for s in pq.read_table(p, columns=["step"]).column(0).to_pylist())
     assert stored_steps == sorted(r["step"] for r in training)

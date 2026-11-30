@@ -8201,10 +8201,12 @@ def _replica_object(result: Mapping[str, Any], tolerance: float) -> dict[str, An
 
 
 # What a server's `ranks_unknown` reason holds when its reports come from a judge, or would: "--no-detect" (a
-# server of protocol 5 or before, started without its own detectors), "the judge" (protocol 5 with the judge's
-# intake on: "its reports come from the judge, which has given none current for them") and "python -m tensorquill
-# serve" (protocol 6, whose reason names the command that runs the judge).
-_NO_JUDGE_WORDS = ("--no-detect", "the judge", "python -m tensorquill serve")
+# server of protocol 5 or before started without its own detectors: "this server runs with --no-detect"), and "its
+# reports come from the judge", which each later sentence starts with (protocol 5 with the judge's intake on:
+# "... which has given none current for them"; protocol 6 with no judge attached: "..., and no judge has reported a
+# current one for them: python -m tensorquill serve starts this server with its judge"; protocol 6 with one
+# attached: "..., which has not yet reported a current one for them").
+_NO_JUDGE_WORDS = ("--no-detect", "its reports come from the judge")
 
 
 def _status_says_no_judge(status: Mapping[str, Any]) -> bool:
@@ -8233,8 +8235,8 @@ def _replica_from_status(status: Mapping[str, Any] | None) -> tuple[dict[str, An
         return None, None
     found = status.get("replica")
     if found is None:
-        why = ("no judge has given this server the ranks' comparison: python -m tensorquill serve runs the judge"
-               " beside the server" if _status_says_no_judge(status)
+        why = ("no judge has given this server the ranks' comparison yet (python -m tensorquill serve runs the judge"
+               " beside the server)" if _status_says_no_judge(status)
                else "no judge has given this server the ranks' comparison, or the server is an older"
                     " tensorquill-server")
         return None, {"code": "status_without_replica",
