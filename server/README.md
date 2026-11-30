@@ -413,7 +413,7 @@ before it sends. A report ahead of the store (its attempt has no stored part for
 stops after the last step stored for its attempt) is `409`, and nothing is held or written; one
 whose `last_step` is null judged no step, and is taken and reads behind. A request whose head
 and body have arrived is answered whatever the client then does with its sending side. A body whose
-client ends its side inside it is `400`; one of which nothing comes for 5 s, or that is not whole
+client ends its side inside it is `400` about 250 ms after that end (0.252 to 0.256 s measured); one of which nothing comes for 5 s, or that is not whole
 within 60 s, is `408`; one still being read when the server stops is `503` at once. One body is handled at a time: another call waits 2 s for it, then
 `503 busy`. The answer to each `PUT` closes its connection.
 At a start, and when a run comes back, the reports stored before that are current, and the status's

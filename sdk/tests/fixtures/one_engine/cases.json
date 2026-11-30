@@ -1443,6 +1443,77 @@
    ]
   },
   {
+   "name": "a_stored_report_ahead_of_the_store_at_a_restart",
+   "rules": [
+    "I8",
+    "I5b"
+   ],
+   "why": "A stored report that stops after the rank's newest part (written before I5b) is not taken up at a start, so its rank reads unknown; and it is not what a new report is compared with, so the truthful report of the newest part is taken, not 409.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 1,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "unknown_ranks": []
+     }
+    },
+    {
+     "do": "stop"
+    },
+    {
+     "do": "edit_stored_report",
+     "rank": 0,
+     "set": {
+      "last_step": 50
+     }
+    },
+    {
+     "do": "start",
+     "token": "ok"
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "summary": "active",
+      "unknown_ranks": [
+       0
+      ],
+      "reason_has": "its reports come from the judge"
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "unknown_ranks": []
+     }
+    }
+   ]
+  },
+  {
    "name": "a_finished_run_reads_judged_after_a_restart_with_no_judge",
    "rules": [
     "I8"
