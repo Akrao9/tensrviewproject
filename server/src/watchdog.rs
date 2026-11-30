@@ -2554,6 +2554,113 @@ pub struct RankReport {
     pub behind: bool,
 }
 
+impl RankReport {
+    /// What the run state keeps of a report document (`incidents.json`, the server's detectors' or the judge's):
+    /// its incidents' kinds and its `not_checked` checks, `flight_recorder` and `traincheck` left out (sources
+    /// the server never has), at `attempt` and `last_step`. Not behind; the caller says when it is.
+    pub fn of_document(document: &Value, attempt: i64, last_step: Option<i64>) -> Self {
+        let names = |list: &Value, key: &str| -> Vec<String> {
+            list.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item[key].as_str())
+                .map(str::to_string)
+                .collect()
+        };
+        Self::of_names(
+            attempt,
+            last_step,
+            names(&document["incidents"], "kind"),
+            names(&document["not_checked"], "check"),
+        )
+    }
+
+    /// [`RankReport::of_document`] from the names already read: the incidents' kinds and the `not_checked` checks.
+    pub fn of_names(attempt: i64, last_step: Option<i64>, kinds: Vec<String>, checks: Vec<String>) -> Self {
+        RankReport {
+            attempt,
+            last_step,
+            behind: false,
+            kinds,
+            not_checked: checks
+                .into_iter()
+                .filter(|check| !matches!(check.as_str(), "flight_recorder" | "traincheck"))
+                .collect(),
+        }
+    }
+}
+
+/// Where a server's reports come from, for the run state's words about the ranks without one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judging {
+    /// Its own detectors (the default).
+    Detectors,
+    /// None: `--no-detect` without the judge's intake. No rank is judged.
+    Off,
+    /// The judge's intake (`--no-detect` with `TENSORQUILL_JUDGE_TOKEN`, one-engine contract I1): the reports the
+    /// judge gave, and those stored before that a start took up (I8).
+    Judge,
+}
+
+/// What each incident kind claims, as `INCIDENT_CLASSES` in `evidence.py` (the reference, and
+/// `test_incident_classes.py` holds the two identical; it reads this file as text): `invariant` (should never happen, by a
+/// fixed rule), `anomaly` (judged against the run's own baseline) or `observation` (context that
+/// claims no failure). Every kind either language reports, the server's or not, is here.
+/// Here since Nov 30, 2026 (one-engine contract I9): the run state and the status's incidents read it
+/// whichever engine judged the ranks, and `detect.rs` takes it from here until its rules go.
+pub const INCIDENT_CLASSES: [(&str, &str); 33] = [
+    ("moe_imbalance", "anomaly"),
+    ("starved_experts", "anomaly"),
+    ("grad_spike", "anomaly"),
+    ("update_spike", "anomaly"),
+    ("stalled_weights", "invariant"),
+    ("repeated_steps", "invariant"),
+    ("loss_scale_trouble", "invariant"),
+    ("resume_lr_change", "observation"),
+    ("resume_data_mismatch", "observation"),
+    ("resume_incomplete", "observation"),
+    ("data_stalled", "invariant"),
+    ("epoch_order_repeated", "invariant"),
+    ("duplicate_batches", "invariant"),
+    ("activation_spike", "anomaly"),
+    ("activation_drift", "anomaly"),
+    ("dead_activations", "anomaly"),
+    ("attention_collapse", "anomaly"),
+    ("attention_uniform", "anomaly"),
+    ("attention_logit_growth", "anomaly"),
+    ("non_finite", "invariant"),
+    ("replica_drift", "invariant"),
+    ("memory_growth", "anomaly"),
+    ("memory_pressure", "observation"),
+    ("allocator_retries", "observation"),
+    ("hardware_errors", "invariant"),
+    ("gpu_throttled", "observation"),
+    ("input_starvation", "anomaly"),
+    ("memory_imbalance", "observation"),
+    ("job_stalled", "observation"),
+    ("rank_silent", "observation"),
+    ("collective_hang", "invariant"),
+    ("collective_desync", "invariant"),
+    ("traincheck_violation", "invariant"),
+];
+
+/// The class of an incident kind, or None for a kind this version does not know.
+pub fn incident_class(kind: &str) -> Option<&'static str> {
+    INCIDENT_CLASSES
+        .iter()
+        .find(|(known, _)| *known == kind)
+        .map(|(_, class)| *class)
+}
+
+/// Puts `class` on each incident of a known kind.
+pub fn with_classes(incidents: &mut [Value]) {
+    for incident in incidents {
+        if let Some(class) = incident["kind"].as_str().and_then(incident_class) {
+            incident["class"] = json!(class);
+        }
+    }
+}
+
 const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 
 /// The run state of `run_state` in `evidence.py` (the reference), from this server's own view:
@@ -2568,10 +2675,18 @@ const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 /// other than `active` or `finished` (a stall among them: the stream cannot tell a hang from a
 /// pause). A reader of a `watchdog.json` that is no longer being rewritten must not trust it:
 /// Python calls such a status old, and the run state unknown. Each incident's class comes from
-/// its kind ([`crate::detect::incident_class`]): observations are listed under `observations`,
+/// its kind ([`incident_class`]): observations are listed under `observations`,
 /// a reason whose state is `healthy`, and every other kind, an unknown one among them, makes the
 /// run unhealthy.
 pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bool) -> Value {
+    run_state_judged_by(status, reports, if detect { Judging::Detectors } else { Judging::Off })
+}
+
+/// [`run_state`] for a server whose reports come from `judging`: with [`Judging::Off`] no rank is judged
+/// and the ranks without a report are said to be so because of `--no-detect`, as before; with
+/// [`Judging::Judge`] a current report judges its rank as the server's own does, and the ranks without one
+/// are said to have none from the judge (the reason's code and its first words unchanged).
+pub fn run_state_judged_by(status: &Value, reports: &BTreeMap<i32, RankReport>, judging: Judging) -> Value {
     let mut reasons: Vec<Value> = Vec::new();
     let ranks: Vec<i32> = status["ranks"]
         .as_array()
@@ -2640,7 +2755,7 @@ pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bo
     );
     let (observed, counted): (Vec<String>, Vec<String>) = listed
         .into_iter()
-        .partition(|kind| crate::detect::incident_class(kind) == Some("observation"));
+        .partition(|kind| incident_class(kind) == Some("observation"));
     let distinct = |all: &[String]| {
         let mut seen = std::collections::HashSet::new();
         all.iter()
@@ -2655,7 +2770,11 @@ pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bo
             "detail": format!("{count} incident{} listed: {}", if count == 1 { "" } else { "s" }, kinds.join(", ")),
         }));
     }
-    let judged: Vec<i32> = ranks.iter().copied().filter(|rank| detect && current(rank)).collect();
+    let judged: Vec<i32> = ranks
+        .iter()
+        .copied()
+        .filter(|rank| judging != Judging::Off && current(rank))
+        .collect();
     if judged.is_empty() {
         reasons.push(json!({"state": "unknown", "code": "no_steps", "detail": "no step has been judged yet"}));
     }
@@ -2695,10 +2814,10 @@ pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bo
     unknown.sort_unstable();
     unknown.dedup();
     if !unknown.is_empty() {
-        let why = if detect {
-            ""
-        } else {
-            " (this server runs with --no-detect)"
+        let why = match judging {
+            Judging::Detectors => "",
+            Judging::Off => " (this server runs with --no-detect)",
+            Judging::Judge => " (its reports come from the judge, which has given none current for them)",
         };
         // The lowest `LISTED_RANKS` listed, the others counted, and the detail gives them all.
         let count = unknown.len();
@@ -2841,7 +2960,7 @@ pub fn incidents(status: &Value) -> Vec<Value> {
         incident.extend(duplicates.clone());
         found.push(Value::Object(incident));
     }
-    crate::detect::with_classes(&mut found);
+    with_classes(&mut found);
     found
 }
 

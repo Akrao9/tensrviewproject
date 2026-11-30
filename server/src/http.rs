@@ -16,14 +16,15 @@
 //! by shutting its socket, whoever is polling it, since axum 0.8.9's `serve` sets none of hyper's timers
 //! and hyper is not a dependency of this crate.
 //!
-//! **Pipelined requests and a half-close.** Every request of this API is a `GET` with no body, so its head
-//! ends at its blank line. The connection counts the heads it has read and the requests its handler has
+//! **Pipelined requests and a half-close.** Every request of this API but the judge's intake (below) is a `GET`
+//! with no body, so its head ends at its blank line. The connection counts the heads it has read and the requests its handler has
 //! begun, and a request ends when its body has been taken whole and the connection then flushed: a
 //! client's end of input is passed on to hyper only when no request is in progress and every head read
 //! has begun, so requests sent in one write and then a half-close are each answered whole before hyper
 //! sees the end (on it hyper drops an answer still owed and the bytes it has not written). A request with
-//! a body, which this API never takes, leaves its body's bytes read as a head begun: after its answer the
-//! connection is closed at the header timeout rather than at the client's end.
+//! a body leaves its body's bytes read as a head begun: after its answer the connection would be closed at the
+//! header timeout rather than at the client's end, so the judge's intake, which takes bodies, closes the
+//! connection with each answer, and any other path never reads one.
 //!
 //! **Bounded memory.** Every read but a summary takes from the bodies' budget (`body_budget`), in one acquisition
 //! before it decodes anything, an estimate of what it will hold: under a read permit it reads what sizes it (the
@@ -99,6 +100,41 @@
 //! not converted to punycode). Every answer, refusals and errors included, refuses to be framed (D22,
 //! Q25); no answer carries a CORS header. Reads have no token in 0.1.0 (D15).
 //!
+//! **The judge's intake** (one-engine contract section 3, `judge.rs`). On a server given a judge's token (it ingests,
+//! with `--no-detect`), two paths take `PUT` with a JSON body: `/v1/judge/runs/{run_id}/ranks/{rank}/report` and
+//! `/v1/judge/runs/{run_id}/cross-rank`, which the ingest stores and holds ([`Api::with_judge`]). Every request on
+//! those two paths passes the `Host` and `Origin` rules above, then needs `Authorization: Bearer <token>` (`401`
+//! without it; checked before any byte of the body is read), then `PUT` (`405`, `Allow: PUT`). Without a token a
+//! `PUT` on either path is `404`, and nothing else changes: every other request, other paths under `/v1/judge` and
+//! the two paths' other methods among them, is answered as before (`405` before the host is looked at, for a method
+//! not `GET` or `HEAD`). With a token, every path but the two is answered as before too.
+//!
+//! A body is read whole before it is judged: past [`crate::judge::BODY_CAP`] (64 MiB), declared or sent, it is
+//! `413`. The client's end of input is held back from hyper while a request is in progress, as for every request
+//! ("Pipelined requests" above), so a request whose head and body have arrived is answered whole and acted on
+//! whatever the client then does with its sending side (lane 2S's third round: letting the end through while a body
+//! was read made hyper drop the answer it owed). The body's read watches for that end itself (`Shared::ended`): a
+//! body not whole within 250 ms of it (`JUDGE_BODY_AFTER_END`) was cut by the client (closed, half-closed or killed
+//! inside it) and is `400`; one of which nothing comes for [`JUDGE_BODY_IDLE`] (5 s), or that is not whole within
+//! [`JUDGE_BODY_WHOLE`] (60 s), is `408`; and one still being read when the read API stops is `503 stopping` at
+//! once, so a stop is not held up by it. One body is read and handled at a time; a second call waits for it at most
+//! `busy_after` (2 s), then `503 busy`, so while a body stalls the others are refused until its 5 s run out. The
+//! answer to every `PUT` on the two paths closes its connection (`Connection: close`): a body's bytes are not request
+//! heads, and the connection's count of heads would otherwise take them for one. A refused `PUT` whose body was not
+//! read and is at most [`SMALL_BODY`] is read (for at most a second) before the answer, so that its client reads the
+//! answer rather than a reset.
+//!
+//! What a report costs, measured with a 64 MiB report of 2,164,789 one-line incidents (debug build, Apple M1 Pro,
+//! macOS, Nov 30, 2026, the process's RSS): the intake itself reads the text as a stream and keeps no tree of it
+//! ([`crate::judge::read_report`]; until lane 2S's second round a tree of it was built, many times the text): the
+//! body, and each incident's kind as a string for the run state, 181 to 183 MiB at the most with the catalog and the
+//! status file off (four runs, two of them after the third round made the reader strict). Each status pass then copies the kinds of every report held (`Ingest::write_statuses`, the run state),
+//! 474 MiB at the most with the catalog off (one run); and the catalog parses the stored report whole, as it does the
+//! server's own: with both on, the default, 994 to 1,097 MiB at the most during the PUT and 1,486 to 2,451 MiB while
+//! the report was then read back whole (`GET .../report`, five runs). This Mac's allocator keeps freed blocks: the
+//! process stayed at 1.0 to 1.8 GB after. The text alone (64 MiB) and the kinds are what the intake adds; the rest is
+//! what the status passes and the catalog spend on any report with that many incidents.
+//!
 //! The stack is axum 0.8.9 with `http1` and `tokio` only (D9): one fallback handler routes every request
 //! by its path, the query string is read with `url::form_urlencoded` and JSON is written by `read::Json`.
 //! A request hyper cannot parse at all is answered by hyper itself, without the JSON error or the framing
@@ -125,6 +161,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::judge::{JudgeIntake, JudgeToken, BODY_CAP};
 use crate::read::{
     parse_rank, possible_run_id, ranks_token, text_off_the_workers, DocumentStream, Held, HeldRows, Index, Json,
     NoIndex, Pieces, Query, ReadError, RowsQuery, RunsQuery, SeriesQuery, StoreReader, READ_API, STREAM_COST,
@@ -340,6 +377,18 @@ pub struct Api {
     budget: Arc<Budget>,
     health: std::sync::Mutex<HealthSeen>,
     records: Option<crate::folder::Progress>,
+    judge: Option<Judge>,
+    /// Set as the read API stops ([`HttpServer::stop`]): a judge's body still being read is given up at once.
+    closing: tokio::sync::watch::Sender<bool>,
+}
+
+/// The judge's intake as the API serves it: where what is given goes, the token, and the one body at a time.
+struct Judge {
+    intake: Arc<dyn JudgeIntake>,
+    token: JudgeToken,
+    bodies: Arc<Semaphore>,
+    /// Whether the line that the intake refuses calls while the server stops has been written.
+    said_stopping: std::sync::atomic::AtomicBool,
 }
 
 /// What the bodies' budget holds at one moment (`Api::budget_seen`): the shared lane's bytes and the
@@ -407,7 +456,21 @@ impl Api {
             config,
             health: std::sync::Mutex::default(),
             records: None,
+            judge: None,
+            closing: tokio::sync::watch::Sender::new(false),
         }
+    }
+
+    /// The judge's intake (one-engine contract I1 to I7): `PUT /v1/judge/...` with `token` goes to `intake`, and
+    /// `/v1/status` says `judge_intake: true`. Without it those paths are `404`.
+    pub fn with_judge(mut self, intake: Arc<dyn JudgeIntake>, token: JudgeToken) -> Self {
+        self.judge = Some(Judge {
+            intake,
+            token,
+            bodies: Arc::new(Semaphore::new(1)),
+            said_stopping: std::sync::atomic::AtomicBool::new(false),
+        });
+        self
     }
 
     /// The index that serves the runs listing and the other reads it can: the catalog at the seam.
@@ -772,6 +835,7 @@ const BLOCKING_THREADS_SPARE: usize = 16;
 
 /// The read API running on its own runtime.
 pub struct HttpServer {
+    api: Arc<Api>,
     runtime: Option<tokio::runtime::Runtime>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     served: Option<tokio::task::JoinHandle<()>>,
@@ -805,6 +869,7 @@ pub fn start(listener: std::net::TcpListener, api: Arc<Api>) -> std::io::Result<
         seen.made = true;
         seen.said.get_or_insert_with(|| "the store answers".to_string());
     }
+    let held = Arc::clone(&api);
     let served = runtime.spawn(async move {
         let listener = match TcpListener::from_std(listener) {
             Ok(listener) => listener,
@@ -822,6 +887,7 @@ pub fn start(listener: std::net::TcpListener, api: Arc<Api>) -> std::io::Result<
         }
     });
     Ok(HttpServer {
+        api: held,
         runtime: Some(runtime),
         stop: Some(stop),
         served: Some(served),
@@ -834,6 +900,8 @@ impl HttpServer {
     /// (`HttpConfig::shutdown_grace`), then drops every connection that is left and the runtime. True when
     /// every connection ended within the grace.
     pub async fn stop(mut self) -> bool {
+        // A judge's body still being read is given up now, not at the grace's end.
+        self.api.closing.send_replace(true);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -1087,6 +1155,9 @@ struct Shared {
     timeouts: Timeouts,
     state: std::sync::Mutex<ConnState>,
     changed: tokio::sync::Notify,
+    /// The client has ended its side (its end of input was read), whether or not it was passed on to hyper: a
+    /// judge's body read sees it ([`read_judge_body`]) while hyper does not.
+    ended: tokio::sync::watch::Sender<bool>,
     #[cfg(unix)]
     fd: std::os::fd::RawFd,
 }
@@ -1447,6 +1518,7 @@ impl TimedIo {
                 read_waker: None,
             }),
             changed: tokio::sync::Notify::new(),
+            ended: tokio::sync::watch::Sender::new(false),
         });
         tokio::spawn(watch(Arc::clone(&shared)));
         Self {
@@ -1496,6 +1568,7 @@ impl AsyncRead for TimedIo {
                     // The client closed its side. With a request in progress, or a head read that the
                     // service has not begun (pipelined, or in hyper's buffer), hyper is told once every
                     // answer owed is written (hyper's own rule would drop the answer).
+                    this.shared.ended.send_replace(true);
                     if state.in_flight > 0 || state.head_owed() {
                         state.eof_held = true;
                         state.read_waker = Some(cx.waker().clone());
@@ -1733,8 +1806,21 @@ async fn handle(
     request: Request,
 ) -> Response {
     let in_flight = InFlight::begin(&connection);
-    // The body is never read (every path is GET), and is not `Sync`: only the head is kept.
-    let (request, _) = request.into_parts();
+    // The body is read on the judge's paths alone (every other path is GET), and is not `Sync`: elsewhere only the
+    // head is kept.
+    let (request, body) = request.into_parts();
+    // The intake's two paths: with the intake on, every request on them; without it, a PUT on them (`404`, I1).
+    // Everything else, other paths under `/v1/judge` among them, is answered as without the intake.
+    if let Some(target) = intake_path(request.uri.path()) {
+        if api.judge.is_some() || request.method == Method::PUT {
+            let mut response = judge_request(&api, &request, body, target, &connection.0, in_flight).await;
+            let headers = response.headers_mut();
+            for (name, value) in FRAME_HEADERS {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            return response;
+        }
+    }
     let mut response = match answer(&api, &request).await {
         Ok(answer) => answer.response(Some(in_flight)),
         Err(error) => {
@@ -1773,6 +1859,289 @@ fn error_response(error: &ReadError, request: Option<InFlight>) -> Response {
             .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
     }
     response
+}
+
+/// How long the intake waits for the next piece of a body before it gives up on it (`408`, the connection closed).
+pub const JUDGE_BODY_IDLE: Duration = Duration::from_secs(5);
+
+/// The longest the intake reads one body (`408` past it): 64 MiB comes over loopback in well under a second.
+pub const JUDGE_BODY_WHOLE: Duration = Duration::from_secs(60);
+
+/// What a judge's request is for: one of the intake's two paths, with the run ID and the rank as the path gives them.
+enum JudgeTarget {
+    Report(String, String),
+    CrossRank(String),
+}
+
+/// The intake path a request's path names, decoded as [`answer`] decodes paths; none for any other path, which the
+/// read API answers as it does without the intake.
+fn intake_path(path: &str) -> Option<JudgeTarget> {
+    let segments: Vec<String> = path
+        .strip_prefix('/')?
+        .split('/')
+        .map(decode_segment)
+        .collect::<Option<_>>()?;
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match segments.as_slice() {
+        ["v1", "judge", "runs", run_id, "ranks", rank, "report"] => {
+            Some(JudgeTarget::Report(run_id.to_string(), rank.to_string()))
+        }
+        ["v1", "judge", "runs", run_id, "cross-rank"] => Some(JudgeTarget::CrossRank(run_id.to_string())),
+        _ => None,
+    }
+}
+
+/// Whether the request carries the judge's token: one `Authorization` header whose scheme is `Bearer` (in any
+/// case) and whose credentials are the token, compared in constant time.
+fn authorized(headers: &HeaderMap, token: &JudgeToken) -> bool {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let bytes = value.as_bytes();
+    let Some(space) = bytes.iter().position(|byte| *byte == b' ') else {
+        return false;
+    };
+    let (scheme, rest) = bytes.split_at(space);
+    if !scheme.eq_ignore_ascii_case(b"bearer") {
+        return false;
+    }
+    let start = rest.iter().position(|byte| *byte != b' ').unwrap_or(rest.len());
+    token.matches(&rest[start..])
+}
+
+/// A request on one of the intake's paths answered (one-engine contract I1 to I7): `204` with no body once the intake
+/// took it, or the error. Every answer to a `PUT` closes its connection (the module's "The judge's intake"); a body
+/// that was not read and is at most [`SMALL_BODY`] is read first, for at most a second.
+async fn judge_request(
+    api: &Api,
+    request: &Parts,
+    body: Body,
+    target: JudgeTarget,
+    shared: &Arc<Shared>,
+    in_flight: InFlight,
+) -> Response {
+    let put = request.method == Method::PUT;
+    let mut body = Some(body);
+    let outcome = judge_answer(api, request, &mut body, target, shared).await;
+    if let Some(rest) = body.take() {
+        let declared = request
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
+        if declared.is_some_and(|length| length <= SMALL_BODY) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_judge_body(api, rest, declared.map(|length| length as u64), SMALL_BODY, shared),
+            )
+            .await;
+        }
+    }
+    let mut response = match outcome {
+        Ok(()) => Response::builder()
+            .status(204)
+            .body(Body::from_stream(HeldBody {
+                chunks: VecDeque::new(),
+                _budget: None,
+                _request: Some(in_flight),
+            }))
+            .unwrap_or_else(|_| Response::new(Body::empty())),
+        Err(error) => {
+            if error.code == "stopping" {
+                // One line a stop, however many calls it refuses.
+                if let Some(judge) = &api.judge {
+                    if !judge.said_stopping.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        crate::say_err!(
+                            "tensorquill-server: the judge's intake refuses calls from now: the server is stopping"
+                        );
+                    }
+                }
+            } else if error.status >= 500 && error.code != "busy" {
+                crate::say_err!("tensorquill-server: judge intake {}: {error}", request.uri.path());
+            }
+            let mut response = error_response(&error, Some(in_flight));
+            let headers = response.headers_mut();
+            if error.status == 401 {
+                headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            }
+            if error.code == "method_not_allowed" {
+                headers.insert(header::ALLOW, HeaderValue::from_static("PUT"));
+            }
+            response
+        }
+    };
+    if put {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+fn body_cut() -> ReadError {
+    ReadError::new(400, "bad_request", "the connection ended inside the body")
+}
+
+/// How long the rest of a body may take to come through hyper once the client has ended its side: what was sent
+/// before the end is already read, so a body still not whole after this was cut by the client's end.
+const JUDGE_BODY_AFTER_END: Duration = Duration::from_millis(250);
+
+/// A judge's body read whole: `413` past `cap`; `400` when the client ends its side inside it (the body not
+/// whole within [`JUDGE_BODY_AFTER_END`] of its end); `408` when no piece of it comes for [`JUDGE_BODY_IDLE`] or it is
+/// not whole within [`JUDGE_BODY_WHOLE`]; `503 stopping` when the read API stops meanwhile. Room for a declared length
+/// is taken at once, so the buffer is never grown by doubling.
+///
+/// The client's end of input is never passed to hyper here: as for every request, it reaches hyper only once the
+/// answer is written (the module's "Pipelined requests"), so a body sent whole and then followed by a half-close is
+/// answered whole. The read watches for the end itself (`Shared::ended`) and gives up the body only if the body is
+/// then not whole.
+async fn read_judge_body(
+    api: &Api,
+    body: Body,
+    declared: Option<u64>,
+    cap: usize,
+    shared: &Arc<Shared>,
+) -> Result<Vec<u8>, ReadError> {
+    use futures::StreamExt;
+    let mut closing = api.closing.subscribe();
+    let stopped = async move {
+        let _ = closing.wait_for(|closing| *closing).await;
+    };
+    tokio::pin!(stopped);
+    let mut ended = shared.ended.subscribe();
+    let mut ended_at: Option<Instant> = None;
+    let whole = Instant::now() + JUDGE_BODY_WHOLE;
+    let mut stream = body.into_data_stream();
+    let mut out = Vec::with_capacity(declared.map_or(0, |length| length.min(cap as u64) as usize));
+    loop {
+        let mut until = (Instant::now() + JUDGE_BODY_IDLE).min(whole);
+        if let Some(at) = ended_at {
+            until = until.min(at + JUDGE_BODY_AFTER_END);
+        }
+        let next = tokio::select! {
+            biased;
+            () = &mut stopped => return Err(stopping()),
+            next = tokio::time::timeout_at(until, stream.next()) => next,
+            _ = ended.wait_for(|ended| *ended), if ended_at.is_none() => {
+                ended_at = Some(Instant::now());
+                continue;
+            }
+        };
+        match next {
+            Err(_) if ended_at.is_some() => return Err(body_cut()),
+            Err(_) => {
+                let why = if Instant::now() >= whole {
+                    format!("the body was not whole within {} s", JUDGE_BODY_WHOLE.as_secs())
+                } else {
+                    format!("nothing of the body came for {} s", JUDGE_BODY_IDLE.as_secs())
+                };
+                return Err(ReadError::new(408, "request_timeout", why));
+            }
+            Ok(None) => return Ok(out),
+            Ok(Some(Err(_))) => return Err(body_cut()),
+            Ok(Some(Ok(piece))) => {
+                if out.len() + piece.len() > cap {
+                    return Err(too_large());
+                }
+                out.extend_from_slice(&piece);
+            }
+        }
+    }
+}
+
+fn stopping() -> ReadError {
+    let mut error = ReadError::new(503, "stopping", "the server is stopping");
+    error.retry_after = Some(1);
+    error
+}
+
+fn too_large() -> ReadError {
+    ReadError::new(
+        413,
+        "too_large",
+        format!(
+            "the body is larger than the judge's intake takes ({} MiB)",
+            BODY_CAP >> 20
+        ),
+    )
+}
+
+fn refused(refusal: crate::judge::Refusal) -> ReadError {
+    ReadError::new(refusal.status, refusal.code, refusal.message)
+}
+
+async fn judge_answer(
+    api: &Api,
+    request: &Parts,
+    body: &mut Option<Body>,
+    target: JudgeTarget,
+    shared: &Arc<Shared>,
+) -> Result<(), ReadError> {
+    // Without a token the two paths are not there (I1): a PUT is `404` whatever else it carries.
+    let Some(judge) = &api.judge else {
+        return Err(ReadError::not_found("the read API has no such path"));
+    };
+    check_host(request, &api.names)?;
+    check_origin(&request.headers, &api.names)?;
+    if !authorized(&request.headers, &judge.token) {
+        return Err(ReadError::new(
+            401,
+            "unauthorized",
+            "the judge's paths need the judge's token: Authorization: Bearer <token>",
+        ));
+    }
+    if request.method != Method::PUT {
+        return Err(ReadError::new(
+            405,
+            "method_not_allowed",
+            format!("{} is not served: the judge's paths take PUT", request.method),
+        ));
+    }
+    let rank = match &target {
+        JudgeTarget::Report(_, rank) => Some(parse_rank(rank)?),
+        JudgeTarget::CrossRank(_) => None,
+    };
+    Query::parse(request.uri.query()).only(&[])?;
+    let declared = request
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > BODY_CAP as u64) {
+        return Err(too_large());
+    }
+    let waited = api.config.busy_after;
+    let mut closing = api.closing.subscribe();
+    let permit = tokio::select! {
+        biased;
+        _ = closing.wait_for(|closing| *closing) => return Err(stopping()),
+        permit = tokio::time::timeout(waited, Arc::clone(&judge.bodies).acquire_owned()) => permit,
+    };
+    let _one = permit
+        .map_err(|_| {
+            let mut error = ReadError::new(
+                503,
+                "busy",
+                format!(
+                    "another of the judge's calls held the intake for the {:.1} s waited; try again",
+                    waited.as_secs_f64()
+                ),
+            );
+            error.retry_after = Some(1);
+            error
+        })?
+        .map_err(ReadError::internal)?;
+    let text = read_judge_body(api, body.take().unwrap_or_default(), declared, BODY_CAP, shared).await?;
+    match (target, rank) {
+        (JudgeTarget::Report(run_id, _), Some(rank)) => judge.intake.put_report(&run_id, rank, text).await,
+        (target, _) => {
+            let value: serde_json::Value = serde_json::from_slice(&text)
+                .map_err(|error| ReadError::new(400, "bad_request", format!("the body is not JSON: {error}")))?;
+            drop(text);
+            let (JudgeTarget::CrossRank(run_id) | JudgeTarget::Report(run_id, _)) = target;
+            judge.intake.put_cross_rank(&run_id, value).await
+        }
+    }
+    .map_err(refused)
 }
 
 /// The request's host, allowed (D23, Q23): the target's authority when the target is in absolute form
@@ -1978,7 +2347,8 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
                 .with("protocol", api.config.protocol)
                 .with("read_api", READ_API)
                 .with("store_id", api.config.store_id.clone())
-                .with("catalog", api.index.catalog());
+                .with("catalog", api.index.catalog())
+                .with("judge_intake", api.judge.is_some());
             // Only a server with a folder reader has the key: every other's body is as before.
             if let Some(progress) = &api.records {
                 status = status.with("records", records_json(progress));

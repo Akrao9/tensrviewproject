@@ -9,6 +9,7 @@ pub mod detect;
 pub mod folder;
 pub mod http;
 pub mod ingest;
+pub mod judge;
 mod lock;
 pub mod read;
 pub mod server;

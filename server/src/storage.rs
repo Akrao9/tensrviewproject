@@ -68,6 +68,16 @@ pub struct StoredPart {
     pub location: Path,
 }
 
+/// A rank's parts as the judge's intake reads them ([`Storage::newest_part`]).
+#[derive(Clone, Debug)]
+pub struct StoredParts {
+    /// `(attempt, last step)` of the newest part: the attempt last in `order` among those with a part.
+    pub newest: (i64, i64),
+    pub order: AttemptOrder,
+    /// Each attempt with a part, and the highest last step its parts' names give.
+    pub last_steps: std::collections::BTreeMap<i64, i64>,
+}
+
 /// Which family a stored object of a rank is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectFamily {
@@ -691,6 +701,29 @@ impl Storage {
         self.root.clone().join("runs").join(run_id).join("run.json")
     }
 
+    /// The rank's `incidents.json` as the text stored, or none if it was never written. For the judge's intake,
+    /// which reads a report without building a tree of it (`judge::read_report`).
+    pub async fn read_incidents_text(&self, run_id: &str, rank: i32) -> Result<Option<Bytes>, Error> {
+        match self.store.get(&self.rank_dir(run_id, rank).join(INCIDENTS_FILE)).await {
+            Ok(response) => Ok(Some(response.bytes().await?)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Replaces `runs/<run_id>/rank=<rank>/incidents.json` with `text` as it is (a judge's report, one JSON object
+    /// checked by the intake), one `PUT` as [`Storage::write_incidents`], and offers it to the catalog.
+    pub async fn write_incidents_text(&self, run_id: &str, rank: i32, text: Bytes) -> Result<(), Error> {
+        let path = self.rank_dir(run_id, rank).join(INCIDENTS_FILE);
+        self.store.put(&path, PutPayload::from(text.clone())).await?;
+        self.offer(|| CatalogEvent::Report {
+            run_id: run_id.to_string(),
+            rank,
+            document: text,
+        });
+        Ok(())
+    }
+
     /// Replaces `runs/<run_id>/rank=<rank>/incidents.json`, what the server's detectors found.
     pub async fn write_incidents(&self, run_id: &str, rank: i32, document: &serde_json::Value) -> Result<(), Error> {
         let path = self.rank_dir(run_id, rank).join(INCIDENTS_FILE);
@@ -804,6 +837,38 @@ impl Storage {
     pub async fn attempt_order(&self, run_id: &str, rank: i32) -> Result<AttemptOrder, Error> {
         let stored = self.attempts_with_rows(run_id, rank).await?;
         self.order_of(run_id, rank, stored).await
+    }
+
+    /// What a rank's parts say for the judge's intake (one-engine contract I3 to I5b, I8): the rank's order of
+    /// attempts (`attempt_order`); each attempt with a part and the highest last step its parts' names give
+    /// (`i64::MAX` as soon as one of its parts has a name that gives no steps, so no report reads current or ahead
+    /// beside it); and the newest, the
+    /// attempt that comes last in that order among them. None when the rank has no part. One listing of the rank's
+    /// folder and one read of its `attempts.json`.
+    pub async fn newest_part(&self, run_id: &str, rank: i32) -> Result<Option<StoredParts>, Error> {
+        let parts = self.list_parts(run_id, rank).await?;
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let order = self.order_of(run_id, rank, distinct_attempts(&parts)).await?;
+        let mut last_steps: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+        for part in &parts {
+            let last = name_steps(&part.location).map_or(i64::MAX, |(_, last)| last);
+            let entry = last_steps.entry(part.attempt).or_insert(last);
+            *entry = (*entry).max(last);
+        }
+        let place = |attempt: i64| order.position(attempt).unwrap_or(usize::MAX);
+        let Some((&attempt, &last)) = last_steps
+            .iter()
+            .max_by_key(|(attempt, _)| (place(**attempt), **attempt))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(StoredParts {
+            newest: (attempt, last),
+            order,
+            last_steps,
+        }))
     }
 
     /// `attempt_order` for attempts already listed.
