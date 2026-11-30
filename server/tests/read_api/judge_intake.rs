@@ -1,0 +1,682 @@
+//! The judge's intake (one-engine contract section 3, rules I1 to I8; lane 2S): a judge hands the server a rank's
+//! report and a run's cross-rank object over the read API's listener, and the server stores and shows them as its
+//! own detectors' (`src/judge.rs`, `src/ingest/judge_intake.rs`). The cases are
+//! `sdk/tests/fixtures/one_engine/cases.json`'s (its `make_cases.py` writes it; `sdk/tests/test_judge_intake.py`
+//! runs the same cases from pytest): each starts the binary on a records folder of its own and drives it with a
+//! plain HTTP/1.1 client over a socket. Beside them, what the connections do after a judge's PUT: each answer
+//! closes its connection, so a judge's many PUTs never fill the connections' cap, and a body holding blank lines is
+//! not taken for request heads.
+
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn document() -> Value {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures/one_engine/cases.json"),
+    )
+    .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The template with each `"{name}"` string replaced by its number.
+fn fill(template: &Value, numbers: &[(&str, i64)]) -> Value {
+    match template {
+        Value::Object(members) => Value::Object(
+            members
+                .iter()
+                .map(|(key, value)| (key.clone(), fill(value, numbers)))
+                .collect(),
+        ),
+        Value::String(text) if text.starts_with('{') && text.ends_with('}') => {
+            let name = &text[1..text.len() - 1];
+            json!(numbers.iter().find(|(known, _)| *known == name).unwrap().1)
+        }
+        other => other.clone(),
+    }
+}
+
+/// One answer: its status, its headers (names lowercased) and its body.
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|error| panic!("{error}: {:?}", self.body))
+    }
+}
+
+/// Sends one request on a connection of its own (`Connection: close`) and reads the answer to the connection's end.
+fn send(
+    address: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    declared: Option<u64>,
+) -> Answer {
+    send_on(address, method, path, headers, body, declared, true)
+}
+
+/// [`send`], with `Connection: close` sent only when `close`: without it the read ends only when the server closes
+/// the connection (within 5 s, or the read fails).
+fn send_on(
+    address: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    declared: Option<u64>,
+    close: bool,
+) -> Answer {
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(if close { 30 } else { 5 })))
+        .unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    if close {
+        head.push_str("Connection: close\r\n");
+    }
+    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+        head.push_str(&format!("Host: {address}\r\n"));
+    }
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    match (declared, body) {
+        (Some(length), _) => head.push_str(&format!("Content-Length: {length}\r\n")),
+        (None, Some(body)) => head.push_str(&format!(
+            "Content-Length: {}\r\nContent-Type: application/json\r\n",
+            body.len()
+        )),
+        (None, None) => {}
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    if let (None, Some(body)) = (declared, body) {
+        stream.write_all(body).unwrap();
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    parse_answer(&raw)
+}
+
+fn parse_answer(raw: &[u8]) -> Answer {
+    let end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no head in {:?}", String::from_utf8_lossy(raw)));
+    let head = std::str::from_utf8(&raw[..end]).unwrap();
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    let mut body = raw[end + 4..].to_vec();
+    if headers
+        .iter()
+        .any(|(name, value)| name == "transfer-encoding" && value == "chunked")
+    {
+        let mut plain = Vec::new();
+        let mut rest = &body[..];
+        loop {
+            let at = rest.windows(2).position(|window| window == b"\r\n").unwrap();
+            let size = usize::from_str_radix(std::str::from_utf8(&rest[..at]).unwrap().trim(), 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            plain.extend_from_slice(&rest[at + 2..at + 2 + size]);
+            rest = &rest[at + 2 + size + 2..];
+        }
+        body = plain;
+    }
+    Answer { status, headers, body }
+}
+
+/// One case's records folder, store and server.
+struct Harness {
+    document: Value,
+    case: Value,
+    base: tempfile::TempDir,
+    run: String,
+    child: Option<Child>,
+    address: String,
+}
+
+impl Harness {
+    fn new(document: &Value, case: &Value) -> Harness {
+        let base = tempfile::Builder::new()
+            .prefix("judge-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let run = document["run"].as_str().unwrap().to_string();
+        let records = base.path().join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        for rank in 0..2 {
+            let path = records.join(format!("{run}.rank{rank}.jsonl"));
+            let mut text = String::new();
+            for step in 0..document["steps"].as_i64().unwrap() {
+                text.push_str(&fill(&document["record"], &[("rank", rank), ("step", step)]).to_string());
+                text.push('\n');
+            }
+            std::fs::write(&path, &text).unwrap();
+            if case["server"]["finished"] == true {
+                let marker = fill(
+                    &document["end_marker"],
+                    &[("rank", rank), ("records_bytes", text.len() as i64)],
+                );
+                std::fs::write(records.join(format!("{run}.rank{rank}.end.json")), marker.to_string()).unwrap();
+            }
+        }
+        Harness {
+            document: document.clone(),
+            case: case.clone(),
+            base,
+            run,
+            child: None,
+            address: String::new(),
+        }
+    }
+
+    fn store(&self) -> PathBuf {
+        self.base.path().join("store")
+    }
+
+    fn rank_folder(&self, rank: i64) -> PathBuf {
+        self.store().join("runs").join(&self.run).join(format!("rank={rank}"))
+    }
+
+    fn command(&self, token: &Value) -> Command {
+        let server = &self.case["server"];
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"));
+        for (key, _) in std::env::vars() {
+            if key.starts_with("TENSORQUILL") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("XDG_STATE_HOME", self.base.path().join("state"))
+            .env("XDG_CACHE_HOME", self.base.path().join("cache"))
+            .env("TMPDIR", self.base.path());
+        let full = self.document["token"].as_str().unwrap();
+        match token.as_str() {
+            Some("ok") => {
+                command.env("TENSORQUILL_JUDGE_TOKEN", full);
+            }
+            Some("short") => {
+                command.env("TENSORQUILL_JUDGE_TOKEN", &full[..31]);
+            }
+            _ => {}
+        }
+        if server["viewer"] == true {
+            command
+                .arg("--store")
+                .arg(self.store())
+                .args(["--http-listen", "127.0.0.1:0"]);
+        } else {
+            command
+                .arg("--records")
+                .arg(self.base.path().join("records"))
+                .arg("--store")
+                .arg(self.store())
+                .args(["--watchdog-seconds", "0.3", "--flush-seconds", "0.2"]);
+            if server["http"] != false {
+                command.args(["--http-listen", "127.0.0.1:0"]);
+            }
+        }
+        if server["no_detect"] == true {
+            command.arg("--no-detect");
+        }
+        command
+    }
+
+    fn start(&mut self, token: &Value) {
+        let mut child = self
+            .command(token)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = Arc::new(Mutex::new(String::new()));
+        // Both outputs are read to their ends: the server stops when a line it writes finds its pipe closed.
+        for out in [
+            Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
+            Box::new(child.stderr.take().unwrap()),
+        ] {
+            let said = said.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                    said.lock().unwrap().push_str(&(line + "\n"));
+                }
+            });
+        }
+        let began = Instant::now();
+        self.address = loop {
+            let text = said.lock().unwrap().clone();
+            if let Some(address) = text
+                .lines()
+                .find_map(|line| line.strip_prefix("tensorquill-server http on "))
+            {
+                break address.trim().to_string();
+            }
+            assert!(began.elapsed() < WAIT, "the server did not start: {text}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        self.child = Some(child);
+        self.wait_stored();
+    }
+
+    fn refused(&self) -> String {
+        let output = self.command(&self.case["server"]["token"]).output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("http on"));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // SAFETY: a signal sent to the child this test started.
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+            assert_eq!(child.wait().unwrap().code(), Some(0));
+        }
+    }
+
+    fn wait_stored(&self) {
+        let last = format!("-{:08}.parquet", self.document["steps"].as_i64().unwrap() - 1);
+        let began = Instant::now();
+        let stored = |rank: i64| {
+            std::fs::read_dir(self.rank_folder(rank))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|attempt| attempt.file_name().to_string_lossy().starts_with("attempt="))
+                .flat_map(|attempt| std::fs::read_dir(attempt.path()).into_iter().flatten().flatten())
+                .any(|part| part.file_name().to_string_lossy().ends_with(&last))
+        };
+        while !(stored(0) && stored(1)) {
+            assert!(began.elapsed() < WAIT, "the server did not store the records");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn auth(&self, auth: &str) -> Option<String> {
+        let token = self.document["token"].as_str().unwrap();
+        match auth {
+            "token" => Some(format!("Bearer {token}")),
+            "wrong" => Some(format!("Bearer {}", self.document["wrong_token"].as_str().unwrap())),
+            "basic" => Some(format!("Basic {token}")),
+            "lower_bearer" => Some(format!("bearer {token}")),
+            _ => None,
+        }
+    }
+
+    fn request(&self, method: &str, path: &str, step: &Value, body: Option<&[u8]>, declared: Option<u64>) -> Answer {
+        let mut headers = Vec::new();
+        if let Some(value) = self.auth(step["auth"].as_str().unwrap_or("token")) {
+            headers.push(("Authorization", value));
+        }
+        if let Some(host) = step["host"].as_str() {
+            headers.push(("Host", host.to_string()));
+        }
+        if let Some(origin) = step["origin"].as_str() {
+            headers.push(("Origin", origin.to_string()));
+        }
+        send(&self.address, method, path, &headers, body, declared)
+    }
+
+    fn get(&self, path: &str) -> Answer {
+        send(&self.address, "GET", path, &[], None, None)
+    }
+
+    fn report_body(&self, step: &Value) -> Vec<u8> {
+        if let Some(raw) = step["raw"].as_str() {
+            return raw.as_bytes().to_vec();
+        }
+        let mut body = json!({
+            "schema_version": 1, "source": "tensorquill-server", "engine": "python", "run_id": self.run,
+            "rank": step["rank"], "attempt": 1, "last_step": self.document["steps"].as_i64().unwrap() - 1,
+            "incidents": [], "not_checked": [], "kind_checks": {},
+        });
+        for (key, value) in step["report"].as_object().into_iter().flatten() {
+            if value == "$drop" {
+                body.as_object_mut().unwrap().remove(key);
+            } else {
+                body[key] = value.clone();
+            }
+        }
+        body.to_string().into_bytes()
+    }
+
+    fn check(&self, answer: &Answer, expect: &Value, what: &str) {
+        let body = String::from_utf8_lossy(&answer.body);
+        assert_eq!(
+            i64::from(answer.status),
+            expect["status"].as_i64().unwrap(),
+            "{what}: {body}"
+        );
+        if answer.status == 204 {
+            assert!(
+                answer.body.is_empty() && answer.header("content-length").is_none(),
+                "{what}"
+            );
+            assert!(answer.header("transfer-encoding").is_none(), "{what}");
+        }
+        if let Some(code) = expect["code"].as_str() {
+            assert_eq!(answer.json()["error"]["code"], code, "{what}: {body}");
+        }
+        if let Some(names) = expect["names"].as_str() {
+            let message = answer.json()["error"]["message"].as_str().unwrap().to_string();
+            assert!(message.contains(names), "{what}: {message}");
+        }
+        if what.starts_with("PUT /v1/judge") {
+            assert_eq!(answer.header("connection"), Some("close"), "{what}");
+        }
+        if answer.status == 401 {
+            assert_eq!(answer.header("www-authenticate"), Some("Bearer"));
+            assert!(!body.contains(self.document["token"].as_str().unwrap()));
+        }
+    }
+
+    fn step(&mut self, step: &Value) {
+        let what = format!("{step}");
+        match step["do"].as_str().unwrap() {
+            "put_report" => {
+                let run = step["path_run"].as_str().unwrap_or(&self.run).to_string();
+                let rank = step["path_rank"]
+                    .as_str()
+                    .map_or_else(|| step["rank"].to_string(), str::to_string);
+                let path = format!("/v1/judge/runs/{run}/ranks/{rank}/report");
+                let answer = self.request("PUT", &path, step, Some(&self.report_body(step)), None);
+                self.check(&answer, &step["expect"], &format!("PUT {path} {what}"));
+            }
+            "put_cross_rank" => {
+                let run = step["path_run"].as_str().unwrap_or(&self.run).to_string();
+                let path = format!("/v1/judge/runs/{run}/cross-rank");
+                let answer = self.request("PUT", &path, step, Some(step["object"].to_string().as_bytes()), None);
+                self.check(&answer, &step["expect"], &format!("PUT {path} {what}"));
+            }
+            "request" => {
+                let path = step["path"].as_str().unwrap().replace("{run}", &self.run);
+                let method = step["method"].as_str().unwrap();
+                let answer = self.request(method, &path, step, None, None);
+                self.check(&answer, &step["expect"], &format!("{method} {path}"));
+            }
+            "declared_length" => {
+                let path = step["path"].as_str().unwrap().replace("{run}", &self.run);
+                let answer = self.request("PUT", &path, step, None, step["length"].as_u64());
+                self.check(&answer, &step["expect"], &format!("PUT {path} (declared)"));
+            }
+            "v1_status" => {
+                let answer = self.get("/v1/status");
+                assert_eq!(answer.status, 200);
+                assert_eq!(answer.json()["judge_intake"], step["expect"]["judge_intake"]);
+            }
+            "report" => {
+                let answer = self.get(&format!("/v1/runs/{}/ranks/{}/report", self.run, step["rank"]));
+                let expect = &step["expect"];
+                assert_eq!(i64::from(answer.status), expect["status"].as_i64().unwrap(), "{what}");
+                if answer.status == 200 {
+                    let found = answer.json();
+                    for key in ["last_step", "engine", "attempt_order"] {
+                        if expect.get(key).is_some() {
+                            assert_eq!(found[key], expect[key], "{key}: {found}");
+                        }
+                    }
+                    if let Some(behind) = expect.get("behind") {
+                        assert_eq!(found.get("behind").cloned().unwrap_or(json!(false)), *behind, "{found}");
+                    }
+                }
+            }
+            "incidents" => {
+                let began = Instant::now();
+                loop {
+                    let answer = self.get(&format!("/v1/runs/{}/incidents", self.run));
+                    let found = (answer.status == 200).then(|| {
+                        let mut pairs: Vec<Value> = answer.json()["incidents"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|incident| json!([incident["rank"], incident["kind"]]))
+                            .collect();
+                        pairs.sort_by_key(|pair| pair.to_string());
+                        Value::Array(pairs)
+                    });
+                    if found.as_ref() == Some(&step["expect"]["kinds"]) {
+                        break;
+                    }
+                    assert!(began.elapsed() < WAIT, "{what}: {found:?}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            "watchdog" => self.wait_watchdog(&step["expect"]),
+            "restart" => {
+                self.stop();
+                self.start(&step["token"]);
+            }
+            "stop" => self.stop(),
+            "start" => self.start(&step["token"]),
+            "block_report" => {
+                std::fs::create_dir(self.rank_folder(step["rank"].as_i64().unwrap()).join("incidents.json")).unwrap()
+            }
+            "unblock_report" => {
+                std::fs::remove_dir(self.rank_folder(step["rank"].as_i64().unwrap()).join("incidents.json")).unwrap()
+            }
+            "edit_stored_report" => {
+                let path = self.rank_folder(step["rank"].as_i64().unwrap()).join("incidents.json");
+                let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                for (key, value) in step["set"].as_object().unwrap() {
+                    stored[key] = value.clone();
+                }
+                std::fs::write(&path, stored.to_string()).unwrap();
+            }
+            other => panic!("no step {other:?}"),
+        }
+    }
+
+    fn wait_watchdog(&self, expect: &Value) {
+        let path = self.store().join("runs").join(&self.run).join("watchdog.json");
+        let began = Instant::now();
+        loop {
+            let seen = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .map(|status| watchdog_view(&status, expect));
+            if let Some(seen) = &seen {
+                if expect
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .all(|(key, value)| seen[key] == *value)
+                {
+                    return;
+                }
+            }
+            assert!(
+                began.elapsed() < WAIT,
+                "watchdog.json: {seen:?} where {expect} was expected"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// What a `watchdog` step compares, read from the status.
+fn watchdog_view(status: &Value, expect: &Value) -> Value {
+    let reasons = status["run_state"]["reasons"].as_array().cloned().unwrap_or_default();
+    let unknown = reasons.iter().find(|reason| reason["code"] == "ranks_unknown");
+    let wanted = expect["reason_has"].as_str().unwrap_or_default();
+    json!({
+        "summary": status["summary"],
+        "state": status["run_state"]["state"],
+        "unknown_ranks": unknown.map_or(json!([]), |reason| reason["ranks"].clone()),
+        "reason_has": unknown
+            .filter(|reason| reason["detail"].as_str().unwrap_or_default().contains(wanted))
+            .map_or(Value::Null, |_| json!(wanted)),
+        "ranks_compared": status["ranks_compared"],
+        "replica": status.get("replica").is_some(),
+        "duplicate_batches": status.get("duplicate_batches").is_some(),
+        "incident_kinds": status["incidents"].as_array().into_iter().flatten()
+            .map(|incident| json!([incident["kind"], incident["class"]]))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn run_case(document: &Value, case: &Value) {
+    let mut harness = Harness::new(document, case);
+    if let Some(refused) = case["refused"].as_str() {
+        let said = harness.refused();
+        assert!(said.contains(refused), "{}: {said}", case["name"]);
+        assert!(!said.contains(&document["token"].as_str().unwrap()[..31]), "{said}");
+        return;
+    }
+    harness.start(&case["server"]["token"]);
+    for step in case["steps"].as_array().unwrap() {
+        harness.step(step);
+    }
+    harness.stop();
+}
+
+/// Every shared case, each on a server of its own, a few at once.
+#[test]
+fn the_shared_cases_hold() {
+    let document = document();
+    let cases = document["cases"].as_array().unwrap().clone();
+    let failures = Arc::new(Mutex::new(Vec::new()));
+    for chunk in cases.chunks(6) {
+        std::thread::scope(|scope| {
+            for case in chunk {
+                let (document, failures) = (&document, failures.clone());
+                scope.spawn(move || {
+                    let name = case["name"].as_str().unwrap().to_string();
+                    if let Err(panic) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(document, case)))
+                    {
+                        let message = panic
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+                            .unwrap_or_default();
+                        failures.lock().unwrap().push(format!("{name}: {message}"));
+                    }
+                });
+            }
+        });
+    }
+    let failures = failures.lock().unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases failed:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+/// Every answer code of I1 to I7 is in a case: 204, 400, 401, 403, 404, 405, 409, 413 and 503.
+#[test]
+fn every_answer_code_is_in_a_case() {
+    let mut codes: Vec<i64> = document()["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|case| case["steps"].as_array().cloned().unwrap_or_default())
+        .filter(|step| {
+            matches!(
+                step["do"].as_str(),
+                Some("put_report" | "put_cross_rank" | "request" | "declared_length")
+            )
+        })
+        .map(|step| step["expect"]["status"].as_i64().unwrap())
+        .collect();
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes, [204, 400, 401, 403, 404, 405, 409, 413, 503]);
+}
+
+/// Each answer of the intake closes its connection, also for a client that asks to keep it (no `Connection: close`;
+/// each read below ends only when the server closes): 300 PUTs in a row, each on a fresh connection (more than the
+/// 128 connections the read API holds at once), leave a read answered at once, and a body holding blank lines
+/// (pretty JSON with CRLF CRLF between its members) is taken and its connection closed at the answer, not held to
+/// the header timeout as an unfinished request head would be.
+#[test]
+fn judge_puts_leave_no_connection_behind() {
+    let document = document();
+    let case = json!({"name": "connections", "server": {"token": "ok", "no_detect": true}});
+    let mut harness = Harness::new(&document, &case);
+    harness.start(&json!("ok"));
+    let auth = vec![(
+        "Authorization",
+        format!("Bearer {}", document["token"].as_str().unwrap()),
+    )];
+    let report = json!({
+        "schema_version": 1, "source": "tensorquill-server", "run_id": harness.run, "rank": 0, "attempt": 1,
+        "last_step": 9, "incidents": [], "not_checked": [], "kind_checks": {},
+    });
+    let path = format!("/v1/judge/runs/{}/ranks/0/report", harness.run);
+    let began = Instant::now();
+    for _ in 0..300 {
+        let answer = send_on(
+            &harness.address,
+            "PUT",
+            &path,
+            &auth,
+            Some(report.to_string().as_bytes()),
+            None,
+            false,
+        );
+        assert_eq!(answer.status, 204);
+    }
+    let took = began.elapsed();
+    let status = harness.get("/v1/status");
+    assert_eq!(status.status, 200, "{}", String::from_utf8_lossy(&status.body));
+    // Blank lines inside the body: the connection still ends with the answer.
+    let pretty = serde_json::to_string_pretty(&report)
+        .unwrap()
+        .replace(",\n", ",\r\n\r\n");
+    let asked = Instant::now();
+    let answer = send_on(
+        &harness.address,
+        "PUT",
+        &path,
+        &auth,
+        Some(pretty.as_bytes()),
+        None,
+        false,
+    );
+    assert_eq!(answer.status, 204);
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the connection was held {:?}",
+        asked.elapsed()
+    );
+    harness.stop();
+    // 300 PUTs of a small report, each a new connection, a listing of the rank, a read of its attempts.json and a
+    // write: 0.24 to 0.25 s in three runs of a debug build (Apple M1 Pro, 16 GB, Nov 30, 2026); bounded loosely here.
+    assert!(took < Duration::from_secs(60), "{took:?}");
+}

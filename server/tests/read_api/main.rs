@@ -9,6 +9,7 @@ mod busy_beside_wide_pages;
 mod catalog;
 mod catalog_and_store;
 mod catalog_type_list;
+mod judge_intake;
 mod records_progress;
 mod serving;
 mod shared_cases;
