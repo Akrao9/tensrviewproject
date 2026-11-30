@@ -1,44 +1,32 @@
-"""Lane AR-1 (wave AR, Nov 26, 2026): an incident's scalar context in both engines, AQ5-D4 and AQ5-D7.
+"""Lane AR-1 (wave AR, Nov 26, 2026): an incident's scalar context, AQ5-D4 and AQ5-D7.
 
-- **D4.** The author: "Rust brought to Python: "before" leaves out the same step's earlier writing". An
-  incident on a later writing of a step shows what Python's `scalar_context` shows: the scalars of the
+- **D4.** An incident on a later writing of a step shows what `scalar_context` shows: the scalars of the
   step's first writing, with the median of the records before that writing.
-- **D7.** The author: "A refused entry of `scalars` is absent and its siblings are kept, in both engines".
-  `WAVE_AJ_CONTRACT.md` section 3 changed with it: lane W3's whole-map rule is gone. The sender keeps the
-  entries the column holds in the column and puts the refused ones aside in `extra_json` under
-  `scalars`, as wave AJ's maps do; Python's scalar context leaves a refused entry out; Rust reads a row
-  stored before the change (its column null, the whole map in `extra_json`) as Python reads it back.
+- **D7.** A refused entry of `scalars` is absent and its siblings are kept. The sender keeps the entries the
+  column holds in the column and puts the refused ones aside in `extra_json` under `scalars`, as wave AJ's
+  maps do; the scalar context leaves a refused entry out.
 
-Each route a record takes: the Python engine on a file, the raw Rust report (`server_report`, built by
-the sender's own `_row`), the sender's rows and what a live server stores and reports, a row stored
-before the change, and (with `TENSORQUILL_AR1_OLDER_SERVER` set to a server built before this
-change) the new rows read by an old server. The two AQ5-D4 and two AQ5-D7 cases held as expected failures
-in `test_generated_engines.py` pass here."""
+Each route a record takes: `build_evidence` on the records, the sender's rows and their read-back, and a live
+server with the judge beside it (`_judge_harness.start_server`), whose stored rows read back as sent and whose
+rank report, the judge's, gives what `build_evidence` gives. Until Nov 30, 2026 the Rust detectors were held to
+the same context on each route; those comparisons went with them, and `test_incident_scalar_context_in_python.py`
+holds the Python side of every case the comparisons held. The sender's batch and the live server need pyarrow;
+the live server also needs the server binary. The rest needs neither.
+"""
 
 from __future__ import annotations
 
-import io
 import json
-import os
-import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-pa = pytest.importorskip("pyarrow")
+import tensorquill
+from tensorquill import evidence
+from tensorquill.flight import _plain, flight_schema, record_to_row, row_to_record, rows_to_send
 
-import tensorquill  # noqa: E402
-from tensorquill import evidence  # noqa: E402
-from tensorquill.flight import _plain, flight_schema, record_to_row, row_to_record, rows_to_send  # noqa: E402
-from tensorquill.server_detect import records_stream, server_report  # noqa: E402
-
-from test_generated_engines import BINARY, records_differences  # noqa: E402
-
-pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
-# Not named TENSORQUILL_SERVER_BIN_...: CI's server job fails on a skip whose reason names that variable,
-# which is right for the binary the job builds and wrong for an older build that no job has.
-BEFORE_ENV = "TENSORQUILL_AR1_OLDER_SERVER"
 HUGE = 10**400
 
 
@@ -62,11 +50,11 @@ IMBALANCED = {"r0": [1, 1, 10_000, 1]}
 # --- AQ5-D4 -------------------------------------------------------------------------------------------
 
 D4_CASES = {
-    # The two held in `test_generated_engines.py` (seeds 1863 and 41).
+    # Two found by the generated runs (seeds 1863 and 41).
     "AQ5-D4 a MoE incident at a step written twice": [
         _record(26, scalars={"loss": 2.4}), _record(26, scalars={"loss": 2.4}, moe=IMBALANCED)],
     "AQ5-D4 a MoE incident at a step written twice, starved_experts": _starved_twice(),
-    # The same with other values, each of which today's Rust read from the incident's own row.
+    # The same with other values.
     "the two writings log different values": [
         _record(24, scalars={"loss": 1.0}), _record(25, scalars={"loss": 2.0}),
         _record(26, scalars={"loss": 2.4}), _record(26, scalars={"loss": 3.0}, moe=IMBALANCED)],
@@ -86,37 +74,30 @@ D4_CASES = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(D4_CASES))
-def test_d4_both_engines_give_an_incident_on_a_later_writing_the_same_context(name, tmp_path):
-    assert records_differences(D4_CASES[name], tmp_path) == []
-
-
 def test_d4_the_context_is_the_first_writings_value_and_the_median_before_it():
     records = D4_CASES["the two writings log different values"]
     want = {"loss": {"value": 2.4, "median_before": 1.5}}
     python = evidence.build_evidence(records)
-    rust = server_report(records)
-    for incidents in (python["incidents"], rust["incidents"]):
-        moe = next(i for i in incidents if i["kind"] == "moe_imbalance")
-        assert moe["scalars"] == want, moe
+    moe = next(i for i in python["incidents"] if i["kind"] == "moe_imbalance")
+    assert moe["scalars"] == want, moe
 
 
-# --- AQ5-D7: the engines ------------------------------------------------------------------------------
+# --- AQ5-D7: the detectors ------------------------------------------------------------------------------
 
 D7_CASES = {
-    # The two held in `test_generated_engines.py` (seed 4082): the refused entry alone.
+    # Two found by the generated runs (seed 4082): the refused entry alone.
     "AQ5-D7 a scalars entry the column refuses, in an incident's context": [
         _record(115, scalars={"train/loss": -HUGE}), _record(115)],
     "AQ5-D7 a scalars entry the column refuses, a text": [_record(115, scalars={"train/loss": "text"}), _record(115)],
-    # With siblings, which both engines keep.
+    # With siblings, which are kept.
     "a text beside a number": [_record(115, scalars={"train/loss": "text", "acc": 0.5}), _record(115)],
     "a number too large for a float beside a number": [
         _record(115, scalars={"train/loss": -HUGE, "acc": 0.5}), _record(115)],
     "a text and a bool beside a number": [
         _record(115, scalars={"flag": True, "train/loss": "text", "acc": 0.5}), _record(115)],
     "a text beside the sink's nan": [_record(115, scalars={"train/loss": "text", "acc": "nan"}), _record(115)],
-    # Seed 3569, which AQ-5 filed under D7: a null, which the column holds as null and Rust's context
-    # skips. Python leaves it out too (lane AR-1's choice: a null is no value, as in its median).
+    # Seed 3569, which AQ-5 filed under D7: a null, which the column holds as null. The context leaves it
+    # out (lane AR-1's choice: a null is no value, as in its median).
     "a null beside a number": [_record(115, scalars={"train/loss": None, "acc": 0.5}), _record(115)],
     "the records before the step hold a text too": (
         [_record(s, scalars={"acc": float(s), "train/loss": "text"}) for s in range(5)]
@@ -124,15 +105,9 @@ D7_CASES = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(D7_CASES))
-def test_d7_both_engines_leave_a_refused_entry_out_and_keep_its_siblings(name, tmp_path):
-    assert records_differences(D7_CASES[name], tmp_path) == []
-
-
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_d7_the_context_holds_the_sibling_and_not_the_refused_entry(engine):
+def test_d7_the_context_holds_the_sibling_and_not_the_refused_entry():
     def context(records: list[dict[str, Any]]) -> Any:
-        doc = evidence.build_evidence(records) if engine == "python" else server_report(records)
+        doc = evidence.build_evidence(records)
         return next(i for i in doc["incidents"] if i["kind"] == "repeated_steps").get("scalars")
 
     sibling = {"acc": {"value": 0.5, "median_before": None}}
@@ -171,6 +146,7 @@ def test_d7_a_refused_entry_travels_aside_and_its_siblings_stay_in_the_column():
 
 
 def test_d7_an_overflow_and_a_name_arrow_refuses_are_counted_in_moved_and_a_text_is_not():
+    pytest.importorskip("pyarrow")
     records = [_record(1, scalars={"loss": HUGE, "acc": 0.5}), _record(2, scalars={"l\ud800": 1.0, "acc": 0.5}),
                _record(3, scalars={"loss": "text", "acc": 0.5})]
     moved: list = []
@@ -213,84 +189,60 @@ def test_d7_a_map_with_nothing_refused_but_a_bool_makes_the_row_it_made_before(s
     assert (json.loads(row["extra_json"]) if row["extra_json"] else {}) == ({"scalars": aside} if aside else {})
 
 
-# --- AQ5-D7: a row stored before this change, read by both engines -------------------------------------
-
-
-def _old_row(record: dict[str, Any]) -> dict[str, Any]:
-    """The row a sender built before this change: lane W3's whole-map rule (any refusal but a bool's
-    moves the whole map to `extra_json`, the column null)."""
-    row = record_to_row(record)
-    extra = json.loads(row["extra_json"]) if row["extra_json"] else {}
-    extra["scalars"] = record["scalars"]
-    return {**row, "scalars": None, "extra_json": json.dumps(extra, sort_keys=True, separators=(",", ":"))}
-
-
-def _stream(rows: list[dict[str, Any]]) -> bytes:
-    schema = flight_schema()
-    out = io.BytesIO()
-    with pa.ipc.new_stream(out, schema) as writer:
-        writer.write_batch(pa.RecordBatch.from_pylist(rows, schema=schema))
-    return out.getvalue()
-
-
-def _detect(binary: Any, stream: bytes) -> dict[str, Any]:
-    done = subprocess.run([str(binary), "detect"], input=stream, capture_output=True, timeout=120)
-    assert done.returncode == 0, done.stderr
-    return json.loads(done.stdout)
-
-
-OLD_SHAPED = (
-    [_record(s, scalars={"acc": float(s), "train/loss": "text"}) for s in range(4)]
-    + [_record(4, scalars={"acc": 9.0, "train/loss": "text", "flag": True}), _record(4)]
-)
-
-
-def test_d7_a_row_stored_before_the_change_reads_the_same_in_both_engines():
-    """Python reads the old row back whole (`row_to_record`) and leaves the text out; Rust, whose column
-    is null, reads the held entries from `extra_json`. Both show the sibling, with its median before."""
-    rows = [_old_row(r) if "scalars" in r else record_to_row(r) for r in OLD_SHAPED]
-    assert all(r["scalars"] is None for r in rows)
-    assert [row_to_record(r) for r in rows] == [_back(r) for r in OLD_SHAPED]
-    want = {"acc": {"value": 9.0, "median_before": 1.5}}
-    python = evidence.build_evidence([row_to_record(r) for r in rows])
-    rust = _detect(BINARY, _stream(rows))
-    for incidents in (python["incidents"], rust["incidents"]):
-        assert next(i for i in incidents if i["kind"] == "repeated_steps")["scalars"] == want, incidents
-
-
-def test_d7_an_old_row_with_an_oversized_integer_reads_the_same_in_both_engines():
-    """`extra_json` holding `10**400` parses in Rust with the number read as unreadable
-    (`detect/extra_json.rs`), so the sibling is kept there too."""
-    records = [_record(4, scalars={"acc": 0.5, "train/loss": -HUGE}), _record(4)]
-    rows = [_old_row(records[0]), record_to_row(records[1])]
-    want = {"acc": {"value": 0.5, "median_before": None}}
-    python = evidence.build_evidence([row_to_record(r) for r in rows])
-    rust = _detect(BINARY, _stream(rows))
-    for incidents in (python["incidents"], rust["incidents"]):
-        assert next(i for i in incidents if i["kind"] == "repeated_steps")["scalars"] == want, incidents
-
-
-@pytest.mark.skipif(not os.environ.get(BEFORE_ENV), reason=f"{BEFORE_ENV} names no server built before this change")
-def test_d7_the_new_senders_rows_read_by_a_server_built_before_the_change():
-    """A server built before this change reads the `scalars` column alone, so it sees the siblings the new
-    sender keeps there and never the refused entry: what the new engines report. Before, it saw no scalars."""
-    binary = Path(os.environ[BEFORE_ENV])
-    records = D7_CASES["the records before the step hold a text too"]
-    old = _detect(binary, records_stream(records))
-    assert next(i for i in old["incidents"] if i["kind"] == "repeated_steps")["scalars"] == {
-        "acc": {"value": 9.0, "median_before": 2.0}}
-
-
 # --- AQ5-D7: the live server ---------------------------------------------------------------------------
 
 SPIKE = ([_record(s, grad_norm=1.0, scalars={"acc": 0.4, "train/loss": "text"}) for s in range(30)]
          + [_record(30, grad_norm=100.0, scalars={"acc": 0.5, "train/loss": "text"})])
 
 
+LIVE_TIMEOUT = 30.0
+
+
+class _Live:
+    """A server with the judge beside it (`_judge_harness.start_server`), and a rank's records sent to it."""
+
+    def __init__(self, store: Path) -> None:
+        from _judge_harness import start_server
+
+        self.store = store
+        self.server = start_server(store, "--watchdog-seconds", "0.5", "--flush-seconds", "0.3")
+        self.endpoint = self.server.endpoint
+
+    def report(self, records: list[dict], run_id: str, directory: Path) -> dict:
+        """The rank's `incidents.json` once it covers every record sent: its run and rank are this
+        run's, its `last_step` is the last step sent and its `steps` the number of records. A read
+        that is only unchanged is not enough (a stale report can be read twice)."""
+        from tensorquill.flight import send_file
+
+        records = [{**r, "run_id": run_id} for r in records]
+        path = directory / f"{run_id}.rank0.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        assert send_file(path, self.endpoint, run_id, 0, timeout=LIVE_TIMEOUT) is True
+        last = max(r["step"] for r in records)
+        deadline, doc = time.monotonic() + LIVE_TIMEOUT, None
+        while time.monotonic() < deadline:
+            for found in (self.store / "runs" / run_id).rglob("incidents.json"):
+                try:
+                    doc = json.loads(found.read_text())
+                except ValueError:
+                    continue
+                if (doc.get("run_id") == run_id and doc.get("rank") == 0 and doc.get("last_step") == last
+                        and doc.get("steps") == len(records)):
+                    return doc
+            time.sleep(0.1)
+        raise AssertionError(f"no incidents.json of {run_id} covering step {last} within {LIVE_TIMEOUT} s: {doc}")
+
+    def close(self) -> None:
+        self.server.terminate()
+
+
 @pytest.fixture(scope="module")
 def live(tmp_path_factory):
-    from test_lane_aj1_rust_paths import _Live
+    pytest.importorskip("pyarrow.flight")
+    from _judge_harness import HAS_BINARY
 
+    if not HAS_BINARY:
+        pytest.skip("the live server needs tensorquill-server (cargo build --manifest-path server/Cargo.toml)")
     server = _Live(tmp_path_factory.mktemp("ar1-store"))
     yield server
     server.close()

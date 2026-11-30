@@ -129,7 +129,7 @@ fn every_folder_end_state_case_reads_as_the_case_says() {
                     "{name}: {got}"
                 );
                 // The stall kinds cannot be judged: the run is degraded, and says why.
-                let state = tensorquill_server::watchdog::run_state(&status, &BTreeMap::new(), true);
+                let state = tensorquill_server::watchdog::run_state(&status, &BTreeMap::new());
                 let reason = state["reasons"]
                     .as_array()
                     .unwrap()

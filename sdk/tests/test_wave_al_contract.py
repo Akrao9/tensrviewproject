@@ -9,21 +9,19 @@ What runs here, on the base and on every lane's tree:
   functions, frozen beside it in `flight_v4.py` (`flight.py` at `5c286ed`), as it was measured.
 - `flight` itself (lane AL-1, merged at `92e471a`): each case's `row` and round trip, and the
   prototype's row on every record of every section 1 and 2 case, `clean_records` included.
-- The `rust_sdk` path (`build_evidence(detectors="rust")`) of every case that names it, against the
-  case's `rust_raw` expectation: ordinary tests since the joined tree (92e471a).
-- The `rust_raw_v4` path (the owner, Nov 24): `detect` given protocol 4's rows, as an older SDK sends
-  them, reads them as the base did. `layers_entry_not_object`'s was lane AL-3′'s target (step 2, landed
-  at 0826958); `layers_name_arrow_cannot_encode`'s is a known difference, pinned at today's report.
-- Pins: where the base already reports on `records` what the contract asks (`expect`), the engine
-  paths are ordinary tests, so no lane can move them.
+- The `python` path: `build_evidence` on each case's `records` reports what its `expect` says. The
+  cases' Rust paths (`rust_raw`, `rust_raw_v4`, `rust_sdk`) went with the Rust detectors; their
+  expectations stay in the case file, read by no test.
+- Pins: where the base already reports on `records` what the contract asks (`expect`), the python
+  path is an ordinary test, so no lane can move it.
 - Targets: where the base does not (a refused entry today, the scalar-only record; the row layout
   until lane AL-1 landed), the test is a strict expected failure (`xfail(strict=True)`, as the repository marks work a lane
   has not landed). The lane named in its reason turns it into an ordinary test by removing the mark
   when its change makes it pass; a target that passes before that fails the run (strict).
-- Section 4 (step 2, merged at 0826958): the readers take a file with scalar-only records, which are
-  never a training step, on both Rust paths (the Python path is test_scalar_record_readers.py's), and a live server fed by `send_file`
-  (the cases that name it but no lane's server test reads: `scalar_record_keys`,
-  `scalar_not_a_training_step`).
+- Section 4 (step 2, merged at 0826958): scalar-only records are never a training step (the Python
+  path is test_scalar_record_readers.py's), and a live server fed by `send_file`, with the judge
+  beside it, stores them apart and judges the training records alone (the cases that name it but no
+  lane's server test reads: `scalar_record_keys`, `scalar_not_a_training_step`).
 - Section 4.8, on `tensorquill.init` and `Session.log` themselves (a value logged late inside a compiled
   function before the flush for a newly trainable parameter, and its eager twin): held by
   `test_scalar_log_late.py`, which runs the same scenario and asserts more.
@@ -36,8 +34,8 @@ changes were joined: `test_step_none_is_the_same_as_leaving_step_out`,
 `test_a_batch_s_min_and_max_step_count_its_training_rows_only`. They are ordinary tests since the
 join, and no test in this file is an expected failure.
 
-The Rust paths need the server binary (`TENSORQUILL_SERVER_BIN`, or one beside the interpreter) and
-are skipped without it; anything that needs pyarrow is skipped without it (CI's plain jobs have none).
+The live server needs the server binary (`TENSORQUILL_SERVER_BIN`, or one built under `server/target`)
+and is skipped without it; anything that needs pyarrow is skipped without it (CI's plain jobs have none).
 The other live-server cases, `runs` and MCP paths are the lanes' own tests (contract section 9).
 """
 
@@ -60,21 +58,15 @@ CASES = DOCUMENT["cases"]
 EXPERIMENTS = ROOT / "experiments" / "protocol-v5"
 ROWS = [c for c in CASES if c["section"] in (1, 2)]
 SCALAR = [c for c in CASES if c["section"] == 4]
-LANE_RUST = "lanes AL-1 and AL-3 joined (flight.py's layout, detect.rs' reader): contract sections 1 and 2"
 LANE_PY = "lane AL-4' (evidence.py, step 2): an entry the column cannot hold is absent to every detector, contract section 1.5"
 LANE_PY_NO_LAYER = ("lane AL-4' (evidence.py, step 2): an entry that is not an object is absent, and a row whose only "
                     "layers are such entries holds no layer (the owner's approved change, Nov 24), contract sections 1.5 and 7")
-LANE_RUST_V4 = ("lane AL-3' (detect.rs, step 2): protocol 4's layers_json read entry by entry, so an entry that is not "
-                "an object is absent and the rest are read (the owner, Nov 24), contract sections 1.5 and 9")
 # Targets whose lanes have landed: they pass on the joined tree and are ordinary tests now. A case's
 # `today` stays the base's (f71d8e0), so the mark is decided here, not by `today == expect`.
 LANDED = {
-    ("layers_entry_not_object", "rust_raw"),  # lanes AL-1 and AL-3, merged at 92e471a
-    ("layers_name_arrow_cannot_encode", "rust_raw"),  # lanes AL-1 and AL-3, merged at 92e471a
     ("layers_entry_not_object", "python"),  # lane AL-4', merged at 0826958 (step 2)
     ("layers_value_not_object", "python"),  # lane AL-4', merged at 0826958 (step 2)
     ("layers_only_entries_not_object", "python"),  # lane AL-4', merged at 0826958 (step 2; row S5)
-    ("layers_entry_not_object", "rust_raw_v4"),  # lane AL-3', merged at 0826958 (step 2; row S4)
 }
 
 
@@ -217,166 +209,62 @@ def _brief(incident: dict) -> dict:
     return out
 
 
-def _protocol_4_report(records: list[dict]) -> dict:
-    """`server_report` on protocol 4's rows (`flight_v4.py`, frozen at 5c286ed), as an older SDK sends them:
-    its stream takes `_row`, `flight_schema` and `rows_batch` from `tensorquill.flight` when called."""
-    from tensorquill import flight
-    from tensorquill.server_detect import server_report
-
-    v4 = _prototype().v4
-    saved = {name: getattr(flight, name) for name in ("_row", "flight_schema", "rows_batch")}
-    try:
-        for name in saved:
-            setattr(flight, name, getattr(v4, name))
-        # The stream must really be protocol 4's, or a target here would pass for a wrong reason.
-        import pyarrow as pa
-        from tensorquill.server_detect import records_stream
-
-        assert "layers_json" in pa.ipc.open_stream(records_stream(records)).schema.names
-        return server_report(records)
-    finally:
-        for name, value in saved.items():
-            setattr(flight, name, value)
-
-
 def _engine(path: str, records: list[dict], kinds: list[str]) -> dict:
-    if path == "python":
-        built = evidence.build_evidence(copy.deepcopy(records), detectors="python")
-        return {"incidents": [_brief(i) for i in built["incidents"]],
-                "kind_checks": {k: (built["kind_checks"].get(k) or {}).get("value") for k in kinds},
-                "run_state": (built.get("run_state") or {}).get("state")}
-    from tensorquill.server_detect import server_report
-
-    report = _protocol_4_report(copy.deepcopy(records)) if path == "rust_raw_v4" else server_report(copy.deepcopy(records))
-    return {"incidents": [_brief(i) for i in report["incidents"]],
-            "kind_checks": {k: (report["kind_checks"].get(k) or {}).get("value") for k in kinds}}
+    built = evidence.build_evidence(copy.deepcopy(records), detectors="python")
+    return {"incidents": [_brief(i) for i in built["incidents"]],
+            "kind_checks": {k: (built["kind_checks"].get(k) or {}).get("value") for k in kinds},
+            "run_state": (built.get("run_state") or {}).get("state")}
 
 
-# Engine paths another test runs on the same records with the same comparison, and so not run here:
-# `rust_raw` on every case, by test_detect_typed_rows.py (`detect` on `records_stream`, one case
-# more); `python` on the three cases of section 1.5's layers, by test_layers_and_moe_fields.py.
-HELD_ELSEWHERE = {"rust_raw"}
+# The cases whose `python` path another test runs on the same records with the same comparison, and so not
+# run here: section 1.5's layers, by test_layers_and_moe_fields.py.
 PYTHON_HELD_ELSEWHERE = {"layers_entry_not_object", "layers_value_not_object", "layers_only_entries_not_object"}
 
 
 def _engine_params():
     out = []
     for case in ROWS:
-        for path in ("python", "rust_raw", "rust_raw_v4"):
-            if path not in case["paths"] or path not in case["expect"]:
-                continue
-            if path in HELD_ELSEWHERE or (path == "python" and case["name"] in PYTHON_HELD_ELSEWHERE):
-                continue
-            pinned = case["today"].get(path) == case["expect"][path]
-            landed = (case["name"], path) in LANDED
-            marks = []
-            if path in ("rust_raw", "rust_raw_v4"):
-                from tensorquill.server_detect import find_binary
-
-                marks.append(pytest.mark.skipif(find_binary() is None or importlib.util.find_spec("pyarrow") is None,
-                                                reason="tensorquill-server is not built, or pyarrow is not installed"))
-            if not pinned and not landed:
-                reason = {"python": LANE_PY_NO_LAYER if case["name"] == "layers_only_entries_not_object" else LANE_PY,
-                          "rust_raw": LANE_RUST, "rust_raw_v4": LANE_RUST_V4}[path]
-                marks.append(pytest.mark.xfail(strict=True, reason=reason))
-            kind = "pin" if pinned else "landed" if landed else "target"
-            out.append(pytest.param(case, path, marks=marks, id=f"{case['name']}-{path}-{kind}"))
+        path = "python"
+        if path not in case["paths"] or path not in case["expect"] or case["name"] in PYTHON_HELD_ELSEWHERE:
+            continue
+        pinned = case["today"].get(path) == case["expect"][path]
+        landed = (case["name"], path) in LANDED
+        marks = []
+        if not pinned and not landed:
+            reason = LANE_PY_NO_LAYER if case["name"] == "layers_only_entries_not_object" else LANE_PY
+            marks.append(pytest.mark.xfail(strict=True, reason=reason))
+        kind = "pin" if pinned else "landed" if landed else "target"
+        out.append(pytest.param(case, path, marks=marks, id=f"{case['name']}-{path}-{kind}"))
     return out
-
-
-RUST_SDK = [c for c in ROWS if "rust_sdk" in c["paths"] and "rust_raw" in c["expect"]]
-
-
-@pytest.mark.parametrize("case", RUST_SDK, ids=[c["name"] for c in RUST_SDK])
-def test_the_sdk_s_rust_path_reports_the_rust_expectation(case):
-    """The case's `rust_sdk` path, `build_evidence(detectors="rust")` (lane AL-3's reader fed by lane
-    AL-1's rows), reports on `records` what `expect["rust_raw"]` says. The cases record no `today` for
-    this path; it holds on the joined tree (92e471a), so it is an ordinary test."""
-    pytest.importorskip("pyarrow")
-    from tensorquill.server_detect import find_binary
-
-    if find_binary() is None:
-        pytest.skip("tensorquill-server is not built")
-    want = case["expect"]["rust_raw"]
-    built = evidence.build_evidence(copy.deepcopy(case["records"]), detectors="rust")
-    assert built["detectors"] == "rust"
-    assert [_brief(i) for i in built["incidents"]] == want["incidents"]
-    assert {k: (built["kind_checks"].get(k) or {}).get("value") for k in sorted(want["kind_checks"])} == want["kind_checks"]
 
 
 @pytest.mark.parametrize(("case", "path"), _engine_params())
 def test_each_engine_reports_what_the_clean_records_give(case, path):
-    """On `records` each engine must report what today's engines report on `clean_records` (section
-    1 and 2's invariant: the evidence does not change shape). A pin holds on the base already."""
+    """On `records` the Python detectors must report what they report on `clean_records` (section 1 and
+    2's invariant: the evidence does not change shape). A pin holds on the base already."""
     want = case["expect"][path]
     if "raises" in want:
         pytest.fail(f"the clean records raise: {want['raises']}")
     got = _engine(path, case["records"], sorted(want.get("kind_checks", {})))
     assert got["incidents"] == want["incidents"]
     assert got["kind_checks"] == want["kind_checks"]
-    if path == "python":
-        assert got["run_state"] == want["run_state"]
+    assert got["run_state"] == want["run_state"]
 
 
 LEFT_OUT = "left out the scalar"
-# --- Section 4 on the Rust paths and a live server (step 2, merged at 0826958) -------------------------
+# --- Section 4 on a live server (step 2, merged at 0826958) ------------------------------------------
 
 
-def _needs_rust():
+def _needs_server() -> None:
     pytest.importorskip("pyarrow")
-    from tensorquill.server_detect import find_binary
+    from _judge_harness import HAS_BINARY
 
-    binary = find_binary()
-    if binary is None:
+    if not HAS_BINARY:
         pytest.skip("tensorquill-server is not built")
-    return binary
 
 
 def _training(records: list[dict]) -> list[dict]:
     return [r for r in records if r.get("record") != "scalars"]
-
-
-SCALAR_RUST = [(c, p) for c in SCALAR for p in ("rust_raw", "rust_sdk") if p in c["paths"]]
-
-
-@pytest.mark.parametrize(("case", "path"), SCALAR_RUST, ids=[f"{c['name']}-{p}" for c, p in SCALAR_RUST])
-def test_a_scalar_record_is_never_a_training_step_to_the_rust_detectors(case, path):
-    """The case's Rust paths: `server_report` (lane AL-1' sets scalar-only records apart before the
-    stream) and `build_evidence(detectors="rust")` report on `records` what they report on the training
-    records alone, with no `repeated_steps`."""
-    _needs_rust()
-    records = copy.deepcopy(case["records"])
-    if path == "rust_raw":
-        from tensorquill.server_detect import server_report
-
-        got, want = server_report(copy.deepcopy(records)), server_report(_training(records))
-        assert got["last_step"] == want["last_step"] == case["expect"].get("last_training_step", want["last_step"])
-    else:
-        got = evidence.build_evidence(copy.deepcopy(records), detectors="rust")
-        want = evidence.build_evidence(_training(records), detectors="rust")
-        assert got["detectors"] == "rust"
-    assert [_brief(i) for i in got["incidents"]] == [_brief(i) for i in want["incidents"]]
-    assert got["kind_checks"] == want["kind_checks"]
-    assert "repeated_steps" not in [i["kind"] for i in got["incidents"]]
-
-
-class _Server:
-    def __init__(self, binary, store: Path) -> None:
-        import subprocess
-
-        self.process = subprocess.Popen(
-            [str(binary), "--listen", "127.0.0.1:0", "--store", str(store), "--watchdog-seconds", "0.5",
-             "--flush-seconds", "0.3"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        line = self.process.stdout.readline()
-        self.endpoint = f"grpc://127.0.0.1:{int(line.rsplit(':', 1)[1])}"
-
-    def close(self) -> None:
-        import signal
-
-        self.process.send_signal(signal.SIGTERM)
-        self.process.wait(30)
-        self.process.stdout.close()
-        self.process.stderr.close()
 
 
 # The cases that name the live server and that no lane's server test reads (AL-2' reads the three of
@@ -388,16 +276,16 @@ SCALAR_LIVE = [c for c in SCALAR if "live_server" in c["paths"]
 @pytest.mark.parametrize("case", SCALAR_LIVE, ids=[c["name"] for c in SCALAR_LIVE])
 def test_a_scalar_record_on_a_live_server_is_stored_apart_and_never_judged(case, tmp_path):
     """The case's `live_server` path: the records as one rank's `.jsonl`, sent by `flight.send_file` to a
-    protocol 5 release server. Every line is acknowledged; the training rows are in `part-*` files and
-    the scalar-only rows only in `scalars-*` objects, read back as the records; `incidents.json` is
-    the report of the training records alone, through their last step."""
+    server with the judge beside it. Every line is acknowledged; the training rows are in `part-*` files
+    and the scalar-only rows only in `scalars-*` objects, read back as the records; the judge's
+    `incidents.json` is the report of the training records alone, through their last step."""
     import time
 
-    binary = _needs_rust()  # before any pyarrow import: CI's plain jobs have none, and skip here
+    _needs_server()  # before any pyarrow import: CI's plain jobs have none, and skip here
     import pyarrow.parquet as pq
 
+    from _judge_harness import start_server
     from tensorquill import flight
-    from tensorquill.server_detect import server_report
 
     records = copy.deepcopy(case["records"])
     training, scalars = _training(records), [r for r in records if r.get("record") == "scalars"]
@@ -405,7 +293,7 @@ def test_a_scalar_record_on_a_live_server_is_stored_apart_and_never_judged(case,
     path = tmp_path / f"{run_id}.rank0.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in records))
     store = tmp_path / "store"
-    server = _Server(binary, store)
+    server = start_server(store, "--watchdog-seconds", "0.5", "--flush-seconds", "0.3")
     try:
         assert flight.send_file(path, server.endpoint, run_id, 0, timeout=30) is True
         last = max(r["step"] for r in training)
@@ -420,13 +308,14 @@ def test_a_scalar_record_on_a_live_server_is_stored_apart_and_never_judged(case,
                 break
             time.sleep(0.05)
     finally:
-        server.close()
+        server.terminate()
     assert report is not None and report["last_step"] == last
     assert last == case["expect"].get("last_training_step", last)
-    want = server_report(training)
+    want = evidence.build_evidence(copy.deepcopy(training))
     assert [_brief(i) for i in report["incidents"]] == [_brief(i) for i in want["incidents"]]
+    assert report["kind_checks"]
     assert {k: v.get("value") for k, v in report["kind_checks"].items()} == \
-        {k: v.get("value") for k, v in want["kind_checks"].items()}
+        {k: (want["kind_checks"].get(k) or {}).get("value") for k in report["kind_checks"]}
     parts = sorted((store / "runs" / run_id).rglob("part-*.parquet"))
     stored_steps = sorted(s for p in parts for s in pq.read_table(p, columns=["step"]).column(0).to_pylist())
     assert stored_steps == sorted(r["step"] for r in training)

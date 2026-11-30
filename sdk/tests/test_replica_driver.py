@@ -17,6 +17,7 @@ reader in `tensorquill.evidence`) and are skipped until it resolves.
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import math
 import os
@@ -963,6 +964,25 @@ def _server_binary() -> Path | None:
     return max(built, key=lambda p: p.stat().st_mtime) if built else None
 
 
+def _serve(store: Path) -> subprocess.Popen:
+    """The server for server mode, started through `python -m tensorquill serve` (the one-engine work, lane 2P): the
+    binary as its child with --no-detect (`serve` passes on the flag given, and a server with detectors of its own
+    takes the judge's reports only with it), and the Python judge, which hands the server the run's `replica` object
+    that `watchdog.json` carries. Its first line on standard output is the server's own Flight address."""
+    env = {k: v for k, v in os.environ.items() if k not in ("TENSORQUILL_TOKEN", "TENSORQUILL_JUDGE_TOKEN")}
+    env["TENSORQUILL_SERVER_BIN"] = str(_server_binary())
+    env["PYTHONPATH"] = str(SDK / "src")
+    return subprocess.Popen(
+        [sys.executable, "-m", "tensorquill", "serve", "--listen", "127.0.0.1:0", "--store", str(store),
+         "--watchdog-seconds", "0.5", "--flush-seconds", "0.3", "--http-listen", "127.0.0.1:0", "--judge-interval", "0.2"],
+        stdout=subprocess.PIPE, text=True, env=env, cwd=SDK,
+    )
+
+
+NEEDS_PYARROW = pytest.mark.skipif(importlib.util.find_spec("pyarrow") is None,
+                                   reason="pyarrow is not installed (the judge reads the server's parts)")
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -1037,15 +1057,12 @@ def test_trial_merge_files_mode(tmp_path, world, hold):
 
 @needs_trial_merge
 @pytest.mark.skipif(_server_binary() is None, reason="tensorquill-server is not built")
+@NEEDS_PYARROW
 @pytest.mark.parametrize("world", [2, 3])
 @pytest.mark.parametrize("hold", ["none", "after-verdict", "never"])
 def test_trial_merge_server_mode(tmp_path, world, hold):
     store = tmp_path / "store"
-    server = subprocess.Popen(
-        [str(_server_binary()), "--listen", "127.0.0.1:0", "--store", str(store), "--watchdog-seconds", "0.5",
-         "--flush-seconds", "0.3"], stdout=subprocess.PIPE, text=True,
-        env={k: v for k, v in os.environ.items() if k != "TENSORQUILL_TOKEN"},
-    )
+    server = _serve(store)
     try:
         port = int(server.stdout.readline().rsplit(":", 1)[1])
         argv = ["--out", str(tmp_path / "out"), "--mode", "server", "--endpoint", f"grpc://127.0.0.1:{port}",

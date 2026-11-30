@@ -32,10 +32,3 @@ path = "fuzz_targets/decode_put.rs"
 test = false
 doc = false
 bench = false
-
-[[bin]]
-name = "detect_stream"
-path = "fuzz_targets/detect_stream.rs"
-test = false
-doc = false
-bench = false

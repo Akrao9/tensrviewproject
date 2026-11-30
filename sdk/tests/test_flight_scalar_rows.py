@@ -172,9 +172,7 @@ def test_a_version_1_record_marked_scalars_is_a_step_record_whose_record_key_tra
     """One rule for what a scalar-only record is: `identity.is_scalar_record` (`schema_version` the integer 2
     and `"record": "scalars"`), which `identity.check`, every reader and `flight` ask. A version 1 record that
     carries the mark is an ordinary step record: its `record` (and any `seq`) travel in `extra_json`, its
-    `seq` column is null, and the Rust paths are sent it as a training record."""
-    from tensorquill import server_detect
-
+    `seq` column is null."""
     step = next(r for r in KEYS["records"] if not _is_scalar(r))
     record = {**copy.deepcopy(step), "record": "scalars", **extra}
     assert not identity.is_scalar_record(record)
@@ -182,7 +180,6 @@ def test_a_version_1_record_marked_scalars_is_a_step_record_whose_record_key_tra
     assert row["seq"] is None and (row["schema_version"], row["record_version"]) == (2, 1)
     assert json.loads(row["extra_json"]) == {"record": "scalars", **extra}
     assert flight.row_to_record(row) == record
-    assert server_detect.stream_order([record]) == [record]
     assert not hasattr(flight, "scalar_only")  # the rule is identity's, asked by name
 
 

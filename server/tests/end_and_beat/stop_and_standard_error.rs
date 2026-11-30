@@ -11,14 +11,7 @@ use super::*;
 async fn the_last_write_before_a_stop_holds_while_new_runs_beat() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir().unwrap();
-    let server = start(
-        dir.path(),
-        IngestConfig {
-            detect: false,
-            ..config()
-        },
-    )
-    .await;
+    let server = start(dir.path(), IngestConfig { ..config() }).await;
     let runs = 3000;
     for i in 0..runs {
         server

@@ -1,11 +1,13 @@
-"""`watch` reading the report `tensorquill-server` keeps for a rank, through the real binary.
+"""`watch` reading the report a store keeps for a rank, through the real binary and the judge beside it.
 
 A watcher takes its incidents from `runs/<run_id>/rank=<rank>/incidents.json` and from the
 status file, and reads no part, while that report is current: it covers exactly the newest
-stored part. An empty list in a report that is missing, behind the store, from another
-server or about other thresholds is not "no incidents", and then the watcher reads the
-parts and runs the detectors itself. Each case here is produced by a real server: a healthy
-run, `--no-detect`, a restart with detection turned off, a kill, a clean stop, and a resume.
+stored part. The report is the judge's (`python -m tensorquill serve`, through
+`_judge_harness.start_server`), which the server writes into the store. An empty list in a
+report that is missing, behind the store, from another server or about other thresholds is not
+"no incidents", and then the watcher reads the parts and runs the detectors itself. Each case
+here is produced by a real server: a healthy run, a server with no judge beside it
+(`--no-detect`), a restart with no judge, a kill, a clean stop, and a resume.
 
 Needs `pyarrow` (the `flight` extra) and the server binary
 (`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`).
@@ -26,8 +28,9 @@ from tensorquill import evidence as ev  # noqa: E402
 from tensorquill.evidence import incident_summary, read_server_report, watch  # noqa: E402
 from tensorquill.flight import FlightSender, send_file  # noqa: E402
 
-from test_flight_e2e import BINARY, Server  # noqa: E402
-from test_server_detectors import DATA_KINDS, FAST, PORTED, RUN, Stream, differences, everything, record, reference, wobble  # noqa: E402
+from _judge_harness import start_server  # noqa: E402
+from test_flight_e2e import BINARY  # noqa: E402
+from test_streamed_record_sets import DATA_KINDS, FAST, PORTED, RUN, Stream, differences, everything, record, reference, wobble  # noqa: E402
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
 
@@ -43,7 +46,7 @@ def healthy(steps, attempt: int = 1) -> list[dict]:
 
 
 def push(stream: Stream, records: list[dict]) -> None:
-    """Send records and return once they are stored, whether or not the server reports on them."""
+    """Send records and return once they are stored, whether or not a report covers them."""
     with stream.file.open("a", encoding="utf-8") as out:
         for item in records:
             out.write(json.dumps(item) + "\n")
@@ -83,7 +86,7 @@ def test_a_current_report_with_no_incidents_is_said_to_be_current(tmp_path, monk
     assert (detection["report_attempt"], detection["report_last_step"], detection["report_steps"]) == (1, 119, 120)
     assert (detection["stored_attempt"], detection["stored_last_step"]) == (1, 119)
     lines = summary.splitlines()
-    # What was checked is counted from the server's report, in a line of its own.
+    # What was checked is counted from the rank's report, in a line of its own.
     assert [line for line in lines if "kinds checked" not in line] == [
         "No incidents detected.",
         "Incidents are from tensorquill-server's report for rank 0: the server's report is current through"
@@ -196,7 +199,8 @@ def test_a_store_written_with_no_detect_is_worked_out_here(tmp_path):
     assert (evidence["detection"]["source"], evidence["detection"]["state"]) == ("python", "missing")
     assert differences(reference(records), [i for i in evidence["incidents"] if i["kind"] in PORTED]) == []
     assert evidence["samples"]  # the parts were read
-    assert "worked out here from the stored parts, because the server wrote no incidents.json" in summary
+    assert ("worked out here from the stored parts, because the server holds no incidents.json for this rank: no judge"
+            " has reported on it") in summary
     assert stream.server.terminate() == 0
 
 
@@ -235,11 +239,11 @@ def test_a_report_left_behind_by_a_restart_without_detection_goes_stale(tmp_path
     def on_update(evidence, path):
         seen.append((evidence["detection"]["source"], evidence["detection"]["state"]))
         if len(seen) == 1:
-            # The server is restarted with its detectors off; the job goes on, and the
+            # The server is restarted with no judge beside it; the job goes on, and the
             # steps in which most of the run's incidents happen are stored unjudged.
             assert evidence["incidents"] and differences(reference(records[:100]), evidence["incidents"]) == []
             assert stream.server.terminate() == 0
-            stream.server = Server(stream.store, 0, *FAST, "--no-detect")
+            stream.server = start_server(stream.store, *FAST, "--no-detect")
             push(stream, records[100:])
 
     # Within the grace the watcher waits for the report to catch up and writes nothing new.
@@ -318,7 +322,7 @@ def test_after_a_kill_the_report_stands_and_the_status_is_called_old(tmp_path, m
         # (the watchdog's state survives a restart): it rewrites the status at once, so the reader is
         # no longer told that nothing is watching, and the old report is still current for what is stored.
         dead = _written_at(status_file)
-        stream.server = Server(stream.store, 0, *FAST, *QUICK_STATUS)
+        stream.server = start_server(stream.store, *FAST, *QUICK_STATUS)
         _rewritten(status_file, dead)
         evidence, summary = look(stream, tmp_path)
         assert evidence["detection"]["state"] == "current" and "The server's status was last written" not in summary
@@ -326,9 +330,8 @@ def test_after_a_kill_the_report_stands_and_the_status_is_called_old(tmp_path, m
     finally:
         sender.close(0.0)
 
-    # The rank reconnects: the server rebuilds its state from the store and reports on.
-    document = stream.send(records[200:])
-    assert document["rebuilds"] == 1
+    # The rank reconnects: the judge judges the rank from the store and reports on.
+    stream.send(records[200:])
     deadline = time.monotonic() + 10
     while json.loads(status_file.read_text())["summary"] != "finished":  # the new server's first status
         assert time.monotonic() < deadline
@@ -353,8 +356,8 @@ def test_a_kill_between_a_part_and_its_report_leaves_a_report_that_is_behind(tmp
     assert (evidence["detection"]["source"], evidence["detection"]["state"]) == ("python", "behind")
     assert as_text(evidence["incidents"]) == from_store(stream) and len(evidence["incidents"]) > len(reference(records[:100]))
 
-    # The next server judges everything stored once the rank sends again.
-    stream.server = Server(stream.store, 0, *FAST)
+    # The next server's judge judges everything stored once the rank sends again.
+    stream.server = start_server(stream.store, *FAST)
     more = [record(step, grad_norm_total=1.0, lr=[1e-3]) for step in range(300, 320)]
     stream.send(more)
     evidence, _ = look(stream, tmp_path)

@@ -29,7 +29,9 @@ from tensorquill.flight import FlightSender, offset_path, read_binding  # noqa: 
 from test_flight import append, record, wait_for  # noqa: E402
 from test_flight_e2e import BINARY, Server, stored_records  # noqa: E402
 from test_rs10_sender import A, B, C, REFUSED, Refusing  # noqa: E402
-from test_server_detectors import FAST  # noqa: E402
+
+# The flush settings the server tests share: a part at every 50 steps, or after 0.2 s.
+FAST = ("--flush-steps", "50", "--flush-seconds", "0.2")
 
 
 def _saved(path) -> int | None:

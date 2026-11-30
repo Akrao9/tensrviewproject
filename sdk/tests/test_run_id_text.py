@@ -425,7 +425,7 @@ def test_a_tracker_run_id_that_is_not_a_string_is_recorded_under_its_text(tmp_pa
 # ---- streamed: a Path run ID reaches the store under its text -----------------------------------
 
 def _server_binary() -> str | None:
-    from tensorquill.server_detect import find_binary
+    from tensorquill.judge import find_binary
     found = find_binary()
     return found if found and os.path.isfile(found) else None
 

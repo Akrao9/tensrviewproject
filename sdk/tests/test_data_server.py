@@ -1,32 +1,29 @@
-"""The data and checkpoint kinds in `tensorquill-server` (`server/src/detect/data.rs`) give what
-Python's `data_checks.py` gives, through the real binary: after every stretch of a run that
-streams in pieces, across a server restart, over resumes, and across ranks in `watchdog.json`.
+"""The data and checkpoint kinds of `data_checks.py` on the runs of `_data_cases.py`, and across ranks: ranks
+that draw the same batch, as the run's `watchdog.json` shows them when the judge beside a real server has
+compared the ranks (`_judge_harness.JudgedServer`).
 
-Needs the built server (`cargo build --manifest-path server/Cargo.toml`, or
-`TENSORQUILL_SERVER_BIN`)."""
+Until the Rust detectors were retired this file also held the server's own data detectors equal to
+Python after every stretch of a run, across a restart and over resumes. That a judge fed a run in
+pieces, or started again on a store, gives what `build_evidence` gives on the same records is held by
+`test_rank_judge.py` (the fed-in-pieces tests over the golden record sets, which hold these runs).
+"""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 
 import pytest
 
-pytest.importorskip("pyarrow.flight")
-
-import tensorquill  # noqa: E402
-from tensorquill.data_checks import detect_duplicate_batches  # noqa: E402
-from tensorquill.evidence import detect_watchdog_incidents, resolve_attempts  # noqa: E402
-from tensorquill.flight import send_file  # noqa: E402
-from test_flight_e2e import BINARY, Server  # noqa: E402
-from test_server_detectors import FAST, PORTED, Stream, differences, record  # noqa: E402
-from _data_cases import FULL, ORDERS, attempts, edges, hx, row, tag  # noqa: E402,F401
-
-pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
+import tensorquill
+from tensorquill.data_checks import detect_duplicate_batches
+from tensorquill.evidence import detect_watchdog_incidents, resolve_attempts
+from _records import PORTED, differences
+from _data_cases import FULL, ORDERS, attempts, edges, hx, row, tag  # noqa: F401
 
 DATA_KINDS = {"resume_data_mismatch", "resume_incomplete", "data_stalled", "epoch_order_repeated"}
 CHECKS = ("resume_data", "resume_state")
+FAST = ("--flush-steps", "50", "--flush-seconds", "0.2")
 
 
 def reference(records):
@@ -57,39 +54,13 @@ def test_the_fixture_has_every_data_kind_where_it_was_planted():
     assert [(n["check"], n["step"]) for n in not_checked(evidence)] == [("resume_data", 100)]
 
 
-def test_the_server_reports_what_python_reports_after_every_stretch_and_a_restart(tmp_path):
-    stream = Stream(tmp_path, *FAST)
-    rebuilds = []
-    for name, stretch in attempts():
-        if name == "a good resume":
-            stream.restart()
-        document = stream.send(stretch)
-        assert differences(reference(stream.sent), document["incidents"]) == [], name
-        python = not_checked(tensorquill.build_evidence(stream.sent))
-        assert differences(python, not_checked(document)) == [], name
-        rebuilds.append(document["rebuilds"])
-    assert rebuilds == [1, 1, 1, 1, 2, 2, 1, 2, 3]  # each new attempt and the restart rebuild
-    assert {"resume_data_mismatch", "data_stalled"} <= set(document["checked"])
-    assert document["thresholds"]["data_stall_steps"] == 3 and document["thresholds"]["duplicate_window"] == 4096
-    # The server's own Parquet gives Python the same answer.
-    from_store = tensorquill.build_evidence(stream.store / "runs" / stream.run, rank=0)
-    assert differences([i for i in from_store["incidents"] if i["kind"] in PORTED], document["incidents"]) == []
-    assert stream.server.terminate() == 0
-
-
-def test_edges_match(tmp_path):
-    runs = edges()
-    found = {name: reference(records) for name, records in runs.items()}
+def test_edges_match():
+    found = {name: reference(records) for name, records in edges().items()}
     assert {name: [(i["kind"], i["step"]) for i in incidents] for name, incidents in found.items()} == {
         "same-batch": [("data_stalled", 2)], "two-only": [], "kept-order": [], "short-epochs": [("epoch_order_repeated", 4)],
         "one-batch-epochs": [], "starts-alike": [], "unknown-shuffle": [("epoch_order_repeated", 3)],
         "skipped-epoch": [],
     }
-    server = Server(tmp_path / "store", 0, *FAST)
-    for name, records in runs.items():
-        document = Stream(tmp_path, run=name, server=server).send(records)
-        assert differences(found[name], document["incidents"]) == [], name
-    assert server.terminate() == 0
 
 
 def test_ranks_drawing_the_same_batch_show_in_the_runs_status(tmp_path):
@@ -111,8 +82,15 @@ def test_ranks_drawing_the_same_batch_show_in_the_runs_status(tmp_path):
         # number stands in, so the two are different shares and that is a duplicate too.
         3: ranked(3, 1, range(40), lambda s: f"r1-{s}" if 30 <= s < 35 else f"r3-{s}"),
     }
+    pytest.importorskip("pyarrow.flight")
+    from _judge_harness import JudgedServer
+    from test_flight_e2e import BINARY
+    from tensorquill.flight import send_file
+
+    if BINARY is None:
+        pytest.skip("tensorquill-server is not built")
     store = tmp_path / "store"
-    server = Server(store, 0, *FAST, "--watchdog-seconds", "0.2")
+    server = JudgedServer(store, 0, *FAST, "--watchdog-seconds", "0.2")
     for rank, records in ranks.items():
         path = tmp_path / f"{run_id}.rank{rank}.jsonl"
         path.write_text("".join(json.dumps(r) + "\n" for r in records))
@@ -120,7 +98,7 @@ def test_ranks_drawing_the_same_batch_show_in_the_runs_status(tmp_path):
     expected = detect_duplicate_batches(resolve_attempts([r for records in ranks.values() for r in records]))
     assert expected == {"kind": "duplicate_batches", "step": 10, "ranks": [0, 1, 2], "duplicated_steps": 10,
                         "ranks_compared": [0, 1, 2, 3]}
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 60
     while True:
         try:
             status = json.loads((store / "runs" / run_id / "watchdog.json").read_text())
@@ -144,27 +122,18 @@ def test_ranks_drawing_the_same_batch_show_in_the_runs_status(tmp_path):
     assert server.terminate() == 0
 
 
-def test_a_resume_is_judged_against_the_history_after_every_rollback(tmp_path):
-    stream = Stream(tmp_path, *FAST)
-    stream.send([row(s, 1, tag(s)) for s in range(30)])
-    stream.send([row(s, 2, f"b-{s}") for s in range(10, 15)])
-    document = stream.send([row(s, 3, tag(s)) for s in range(20, 25)])
-    python = not_checked(tensorquill.build_evidence(stream.sent))
+def test_a_resume_is_judged_against_the_history_after_every_rollback():
+    sent = [row(s, 1, tag(s)) for s in range(30)] + [row(s, 2, f"b-{s}") for s in range(10, 15)] \
+        + [row(s, 3, tag(s)) for s in range(20, 25)]
+    python = not_checked(tensorquill.build_evidence(sent))
     assert [(n["check"], n["step"]) for n in python] == [("resume_data", 20)]
-    assert differences(python, not_checked(document)) == []
-    assert differences(reference(stream.sent), document["incidents"]) == []
-    assert stream.server.terminate() == 0
 
 
-def test_a_resume_with_nothing_to_judge_is_listed_the_same_way(tmp_path):
+def test_a_resume_with_nothing_to_judge_is_listed_the_same_way():
+    """A resume whose checkpoint the run cannot have loaded: `resume_state` is listed as not checked at the
+    resume's first step."""
     first = [row(s, 1, tag(s)) for s in range(10)]
     first[3]["checkpoint"] = {"save": {"components": FULL, "after_step": 30}}  # one the resume cannot have loaded
     second = [row(s, 2, tag(s)) for s in range(5, 12)]
-    stream = Stream(tmp_path, *FAST)
-    stream.send(first)
-    document = stream.send(second)
-    python = not_checked(tensorquill.build_evidence(stream.sent))
+    python = not_checked(tensorquill.build_evidence(first + second))
     assert [(n["check"], n["step"]) for n in python] == [("resume_state", 5)]
-    assert differences(python, not_checked(document)) == []
-    assert differences(reference(stream.sent), document["incidents"]) == []
-    assert stream.server.terminate() == 0

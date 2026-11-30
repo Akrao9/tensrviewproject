@@ -123,7 +123,7 @@ async fn settle_streams(server: &Server, run: &str, n: i32) {
 
 /// Round 5, item 1: ranks of a run let go of come back at once on their streams, the store slow and
 /// uneven, a status pass and a timed flush running beside: the run's status always names every rank it
-/// named, and no rank reads an open stream with none open. 2, 3 and 5 ranks, detectors on and off, 40
+/// named, and no rank reads an open stream with none open. 2, 3 and 5 ranks (with the server's detectors on and off until Nov 30, 2026, when they were taken out), 40
 /// loops each by default, so that the file stays a few minutes in a debug build; FR4_RACE_LOOPS=200 for the
 /// review's 200 (22 minutes in a debug build on the lane's machine, Nov 28, 2026: each loop leaves its run
 /// held, so every pass grows).
@@ -135,19 +135,12 @@ async fn ranks_of_a_run_let_go_of_that_come_back_at_once_bring_every_rank_back()
         .unwrap_or(40);
     let _alone = HEAVY.lock().await;
     let mut wrong = Vec::new();
-    for detect in [true, false] {
+    {
         let throttled = Arc::new(ThrottledStore::new(
             object_store::memory::InMemory::new(),
             ThrottleConfig::default(),
         ));
-        let server = start_on_store(
-            throttled.clone(),
-            IngestConfig {
-                detect,
-                ..let_go_config()
-            },
-        )
-        .await;
+        let server = start_on_store(throttled.clone(), let_go_config()).await;
         let channel = Channel::from_shared(server.address.clone())
             .unwrap()
             .connect()
@@ -155,7 +148,7 @@ async fn ranks_of_a_run_let_go_of_that_come_back_at_once_bring_every_rank_back()
             .unwrap();
         for coming in [2, 3, 5] {
             for i in 0..loops {
-                let run = format!("fr4-race-{detect}-{coming}-{i}");
+                let run = format!("fr4-race-{coming}-{i}");
                 throttled.config_mut(|c| c.wait_get_per_call = Duration::ZERO);
                 for rank in 0..5 {
                     let end = json!({"state": "closed", "outcome": "closed"});
@@ -211,11 +204,11 @@ async fn ranks_of_a_run_let_go_of_that_come_back_at_once_bring_every_rank_back()
                 server.ingest.write_watchdog().await;
                 let named = ranks_named(&server.ingest.watchdog_statuses()[&run].to_string());
                 if named != [0, 1, 2, 3, 4] {
-                    wrong.push((detect, coming, i, named));
+                    wrong.push((coming, i, named));
                 }
                 drop(streams);
                 if !server.ingest.open_with_no_stream().is_empty() {
-                    wrong.push((detect, coming, i, vec![-1]));
+                    wrong.push((coming, i, vec![-1]));
                 }
             }
         }
@@ -409,13 +402,7 @@ async fn letting_go_of_many_runs_in_one_pass_is_linear() {
     for _ in 0..3 {
         for (at, n) in [4000usize, 8000].into_iter().enumerate() {
             let store = Arc::new(object_store::memory::InMemory::new());
-            let ingest = Ingest::new(
-                Storage::new(store, "".into()),
-                IngestConfig {
-                    detect: false,
-                    ..let_go_config()
-                },
-            );
+            let ingest = Ingest::new(Storage::new(store, "".into()), IngestConfig { ..let_go_config() });
             for i in 0..n {
                 let run = format!("fr4-many-{n}-{i}");
                 let mut rows = ingest.folder_rows(&run, 0).unwrap();
@@ -497,7 +484,6 @@ async fn past_the_cap_replays_of_more_runs_than_it_at_once_rewrite_none() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = || IngestConfig {
         let_go_runs: cap,
-        detect: false,
         ..let_go_config()
     };
     let names: Vec<String> = (0..runs).map(|r| format!("fr4-thrash-{r:03}")).collect();
@@ -573,14 +559,7 @@ async fn news_told_while_a_pass_writes_is_written_before_its_run_is_let_go() {
         object_store::memory::InMemory::new(),
         ThrottleConfig::default(),
     ));
-    let server = start_on_store(
-        throttled.clone(),
-        IngestConfig {
-            detect: false,
-            ..let_go_config()
-        },
-    )
-    .await;
+    let server = start_on_store(throttled.clone(), IngestConfig { ..let_go_config() }).await;
     let channel = Channel::from_shared(server.address.clone())
         .unwrap()
         .connect()
@@ -661,14 +640,7 @@ async fn news_that_waits_on_the_store_while_its_run_is_let_go_brings_every_rank_
             object_store::memory::InMemory::new(),
             ThrottleConfig::default(),
         ));
-        let server = start_on_store(
-            throttled.clone(),
-            IngestConfig {
-                detect: false,
-                ..let_go_config()
-            },
-        )
-        .await;
+        let server = start_on_store(throttled.clone(), IngestConfig { ..let_go_config() }).await;
         let channel = Channel::from_shared(server.address.clone())
             .unwrap()
             .connect()

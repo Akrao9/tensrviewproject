@@ -7,7 +7,10 @@ from one of two places:
 
 - `--mode files`: the local rank files, read by the Python reader every `--look-seconds`;
 - `--mode server`: the object `replica` at the top level of the run's `watchdog.json` in a running
-  server's store (start the server first; `--status-interval` is its `--watchdog-seconds`).
+  server's store (start the server first; `--status-interval` is its `--watchdog-seconds`). Start it with
+  `python -m tensorquill serve`, whose Python judge hands the server that object: a server started on its
+  own writes none. The judge looks every `--judge-interval` seconds, which adds to the
+  time a verdict takes; the run sheet gives 0.2.
 
 What it asserts, from that result object and never from one rank's record:
 
@@ -73,6 +76,14 @@ by a scratch file and a rename.
         examples/replica_check.py --cpu --out runs/replica
     python -m torch.distributed.run --nproc-per-node=3 --master-addr 127.0.0.1 --master-port 29532 \\
         examples/replica_check.py --cpu --out runs/replica --arm learning --steps 40
+
+Server mode, with the server and its judge in another shell:
+
+    python -m tensorquill serve --listen 127.0.0.1:50051 --store runs/store --watchdog-seconds 0.5 \\
+        --flush-seconds 0.3 --judge-interval 0.2
+    python -m torch.distributed.run --nproc-per-node=3 --master-addr 127.0.0.1 --master-port 29533 \\
+        examples/replica_check.py --cpu --out runs/replica --mode server --endpoint grpc://127.0.0.1:50051 \\
+        --store runs/store --status-interval 0.5 --steps 24 --step-seconds 0.3
 """
 
 from __future__ import annotations

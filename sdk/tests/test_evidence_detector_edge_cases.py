@@ -5,7 +5,6 @@ one repeated step.
 
 from __future__ import annotations
 
-import os
 import pickle
 import time
 from pathlib import Path
@@ -138,16 +137,9 @@ def test_c22_the_count_survives_a_stored_part(tmp_path):
 # and `trigger.py` where the audit of the code found no report, a wrong report, or a report an
 # agent cannot parse. Each test failed on `main` at 1767a4a and passes with the lane's fix.
 #
-# Only the tests marked with `RUST` need the server binary (`TENSORQUILL_SERVER_BIN`); the
-# others run without it. Nothing here sends to a webhook or starts any command but a shell
+# None needs the server binary. Nothing here sends to a webhook or starts any command but a shell
 # `printf` into a file in the test's own temporary folder.
 # --------------------------------------------------------------------------------------------------
-
-
-_BINARY = os.environ.get("TENSORQUILL_SERVER_BIN")
-RUST = pytest.mark.skipif(
-    not (_BINARY and Path(_BINARY).is_file()), reason="needs the server binary: set TENSORQUILL_SERVER_BIN"
-)
 
 
 # --- 1. A duplicate-batch incident beside a stuck collective ------------------------------------
@@ -212,18 +204,26 @@ def test_growing_memory_at_one_repeated_step_reports_the_repeat_and_no_rate():
     kinds = {i["kind"]: i for i in evidence["incidents"]}
     assert {"repeated_steps", "memory_growth"} <= set(kinds)
     assert kinds["memory_growth"]["bytes_per_step"] is None and kinds["memory_growth"]["steps_to_total"] is None
-    assert "every reading at step 5, so no rate per step" in tensorquill.incident_summary(evidence)
+    text = tensorquill.incident_summary(evidence)
+    assert "every reading at step 5, so no rate per step" in text and "full in about" not in text
     # Across steps the rate is as before.
     across = [{**row, "step": i} for i, row in enumerate(_growing_at_one_step())]
     growth = [i for i in tensorquill.build_evidence(across)["incidents"] if i["kind"] == "memory_growth"][0]
     assert growth["bytes_per_step"] == 32 * 2**20 and growth["steps_to_total"] == (2**34 - 2**30 - 5 * 32 * 2**20) / (32 * 2**20)
 
 
-@RUST
-def test_the_rust_detectors_on_the_same_rows_and_the_summary_of_their_answer():
-    evidence = tensorquill.build_evidence(_growing_at_one_step(), detectors="rust", server_binary=_BINARY)
-    kinds = {i["kind"]: i for i in evidence["incidents"]}
-    assert {"repeated_steps", "memory_growth"} <= set(kinds)
-    assert kinds["memory_growth"]["bytes_per_step"] is None  # Rust's infinite rate, written null
-    text = tensorquill.incident_summary(evidence)
-    assert "no rate per step" in text and "full in about" not in text
+
+# --- RS16 (lane V7): the largest step a record can hold is judged ----------------------------------
+
+
+def test_rs16_the_largest_step_is_judged():
+    """A step of 2**63 - 1, the largest int64, is a step like any other: both records are judged, in one look
+    and by the judge fed them, as the Rust detectors (since retired) judged them."""
+    rows = [{"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1, "step": step, "ts": float(index),
+             "grad_norm": 1.0} for index, step in enumerate((0, 2**63 - 1))]
+    judge = ev.RankJudge()
+    assert judge.feed(rows) == "ok"
+    for evidence in (tensorquill.build_evidence(rows), judge.evidence()):
+        assert evidence["kind_checks"]["repeated_steps"]["records"] == 2
+        assert evidence["kind_checks"]["grad_spike"]["records"] == 2
+        assert evidence["run_state"]["state"] == "healthy" and evidence["incidents"] == []

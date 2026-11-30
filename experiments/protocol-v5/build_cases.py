@@ -1,5 +1,10 @@
 """Writes sdk/tests/fixtures/wave_al/cases.json, the shared cases of WAVE_AL_CONTRACT.md.
 
+A record of how the file was made on Nov 24, 2026. It no longer runs: it reads the Rust detectors through
+`tensorquill.server_detect`, which went with them when they were retired (Nov 30, 2026). The file it wrote is
+kept as it is; its `rust_raw`, `rust_raw_v4`, `rust_sdk` and `live_server` expectations were the Rust
+detectors' and no Python test reads them.
+
     PYTHONPATH=<worktree>/sdk/src TENSORQUILL_SERVER_BIN=<worktree>/server/target/release/tensorquill-server \
         .venv/bin/python experiments/protocol-v5/build_cases.py
 

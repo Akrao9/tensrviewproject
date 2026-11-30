@@ -1,41 +1,22 @@
-"""`duplicate_batches` across ranks from the Rust rule, without a server: `detect --run`.
+"""`duplicate_batches` across ranks: what `detect_duplicate_batches(resolve_attempts(records))` gives, the ranks
+it compares, and that scalar-only records among the ranks change nothing found.
 
-`tensorquill-server detect` judges one rank. With `--run` it takes the rows of every rank of
-one run, grouped by their `rank` column, judges each rank as before and compares the ranks'
-batch hashes as the server compares them for a run's status. Python's
-`detect_duplicate_batches(resolve_attempts(records))` is the reference: on the same records
-the Rust rule must give the same incident, or none where Python gives none.
-
-Needs `pyarrow` (the `flight` extra) and the server binary
-(`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`).
+The runs here are several ranks of one run: the cases of `test_data_progress.py`, a run of four ranks with a
+resume, runs past the window a rank keeps, and every record set of `CASES` (`_cases.py`) as two ranks that share
+every third step's batch. Until Nov 30, 2026 the Rust rule (`tensorquill-server detect --run`) was held to give
+the same incident on each; that comparison went with the Rust detectors. Needs neither pyarrow nor the server
+binary.
 """
 
 from __future__ import annotations
 
-import json
-import subprocess
-
 import pytest
 
-pytest.importorskip("pyarrow")
+from tensorquill.data_checks import DUPLICATE_WINDOW, _hashed_steps, _ranks_compared, detect_duplicate_batches
+from tensorquill.evidence import resolve_attempts, set_apart_scalars
 
-from tensorquill.data_checks import DUPLICATE_WINDOW, detect_duplicate_batches  # noqa: E402
-from tensorquill.evidence import resolve_attempts  # noqa: E402
-from tensorquill.server_detect import (  # noqa: E402
-    BINARY_ENV, records_stream, run_stream, server_duplicate_batches, server_report, server_run_report,
-)
-
-from test_data_progress import drew, hx, rec  # noqa: E402
-from test_flight_e2e import BINARY  # noqa: E402
-from test_server_detect import CASES  # noqa: E402
-from test_server_detectors import everything  # noqa: E402
-
-pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
-
-
-@pytest.fixture(autouse=True)
-def binary(monkeypatch):
-    monkeypatch.setenv(BINARY_ENV, str(BINARY))
+from _cases import CASES
+from test_data_progress import drew, hx, rec
 
 
 def python(records) -> dict | None:
@@ -127,6 +108,32 @@ def second_rank(records: list[dict], shared) -> list[dict]:
 PARITY = {name: second_rank(records, lambda step: step % 3 == 0) for name, records in CASES.items()}
 
 
+# The PARITY sets that hold a duplicate, with its count of duplicated steps, as `build_evidence` gave them on
+# Nov 30, 2026 (until then they were held only as equal to the Rust rule's). Each is found at step 0 between ranks 0
+# and 1; every other set holds none.
+PARITY_DUPLICATED = {
+    "data, up to before the repeat": 4,
+    "data, up to the repeated epoch": 8,
+    "data, up to into the stall": 10,
+    "data, up to the rest of attempt 1": 19,
+    "data, up to the first row of a bad resume": 16,
+    "data, up to the bad resume goes on": 26,
+    "data, up to a good resume": 29,
+    "data, up to a resume past the end": 31,
+    "data, up to a resume with new batches": 34,
+    "data edge same-batch": 2,
+    "data edge two-only": 2,
+    "data edge kept-order": 3,
+    "data edge short-epochs": 2,
+    "data edge one-batch-epochs": 1,
+    "data edge starts-alike": 3,
+    "data edge unknown-shuffle": 2,
+    "data edge skipped-epoch": 2,
+    "a resume after a rollback": 7,
+    "a resume from a checkpoint it cannot have loaded": 4,
+}
+
+
 def test_the_reference_finds_duplicates_in_these_runs_and_none_where_none_are():
     found = {name: python(records) for name, records in RUNS.items()}
     assert found["three ranks, one a tensor-parallel peer"] == {
@@ -146,14 +153,14 @@ def test_the_reference_finds_duplicates_in_these_runs_and_none_where_none_are():
     assert sum(python(records) is not None for records in PARITY.values()) >= 10
 
 
-@pytest.mark.parametrize("name", RUNS)
-def test_the_rust_rule_gives_pythons_duplicate_batches(name):
-    assert server_duplicate_batches(RUNS[name]) == python(RUNS[name])
-
-
 @pytest.mark.parametrize("name", PARITY)
-def test_the_parity_record_sets_as_two_ranks_give_pythons_duplicate_batches(name):
-    assert server_duplicate_batches(PARITY[name]) == python(PARITY[name])
+def test_the_parity_record_sets_as_two_ranks_give_the_duplicates_they_hold(name):
+    found = python(PARITY[name])
+    if name not in PARITY_DUPLICATED:
+        assert found is None
+        return
+    assert found == {"kind": "duplicate_batches", "class": "invariant", "step": 0, "ranks": [0, 1],
+                     "duplicated_steps": PARITY_DUPLICATED[name], "ranks_compared": [0, 1]}
 
 
 def test_the_order_the_ranks_arrive_in_does_not_matter():
@@ -161,85 +168,34 @@ def test_the_order_the_ranks_arrive_in_does_not_matter():
     expected = python(records)
     by_step = sorted(records, key=lambda r: (r["attempt"], r["step"], r["rank"]))  # the ranks row by row
     backwards = sorted(records, key=lambda r: (-r["rank"], r["attempt"]))
-    assert server_duplicate_batches(by_step) == server_duplicate_batches(backwards) == expected
-    # Attempts out of order are put oldest first, as `records_stream` does for one rank.
-    assert server_duplicate_batches(list(reversed(records))) is not None
+    assert python(by_step) == python(backwards) == expected and expected is not None
 
 
-def test_the_runs_document_holds_each_ranks_report_and_says_what_was_compared():
-    ranks = {0: everything(120), 1: [{**r, "rank": 1} for r in everything(200)], 5: [{**r, "rank": 5} for r in everything(60)]}
-    document = server_run_report([r for records in ranks.values() for r in records])
-    assert document["source"] == "tensorquill-server" and document["schema_version"] == 1
-    assert document["run_id"] == ranks[0][0]["run_id"] and document["ranks"] == [0, 1, 5]
-    # Each rank's report is the one `detect` gives for that rank alone, key for key.
-    assert document["reports"] == [server_report(records) for records in ranks.values()]
-    assert [r["steps"] for r in document["reports"]] == [120, 200, 60]
-    # These records hold no batch hashes: nothing was found, and nothing could be compared.
-    assert document["duplicate_batches"] is None and document["incidents"] == [] and document["ranks_compared"] == []
-
-    document = server_run_report(four_ranks())
-    assert document["ranks"] == document["ranks_compared"] == [0, 1, 2, 3]
-    assert document["incidents"] == [python(four_ranks())]
-    assert document["duplicate_batches"] == {k: v for k, v in python(four_ranks()).items() if k not in ("kind", "class")}
-    clean = server_run_report(RUNS["different batches"])
-    assert clean["duplicate_batches"] is None and clean["ranks_compared"] == [0, 1]  # compared, and clean
-    alone = server_run_report(RUNS["one rank"])
-    # Nothing to compare with: one rank observed, zero peers compared, so no rank is listed
-    # (STEP_AND_EVIDENCE_CONTRACT.md, section 2; rewritten by lane AB2, which made it so).
-    assert alone["duplicate_batches"] is None and alone["ranks_compared"] == []
-
-    # The thresholds go to every rank's detectors, as for one rank.
-    options = {"overload_threshold": 0.5, "top_k": 2}
-    document = server_run_report([r for records in ranks.values() for r in records], thresholds=options)
-    assert document["reports"] == [server_report(records, thresholds=options) for records in ranks.values()]
-    assert document["reports"][0]["thresholds"]["top_k"] == 2
-
-
-def test_the_binary_takes_a_stream_a_rank_and_only_with_run(tmp_path):
-    records = four_ranks()
-    files = []
-    for rank in range(4):
-        path = tmp_path / f"rank{rank}.arrow"
-        path.write_bytes(records_stream([r for r in records if r["rank"] == rank]))
-        files.append(str(path))
-    done = subprocess.run([str(BINARY), "detect", "--run", *files], capture_output=True, timeout=60)
-    assert done.returncode == 0, done.stderr
-    document = json.loads(done.stdout)
-    assert document == server_run_report(records) and document["incidents"] == [python(records)]
-    # One stream holding every rank, on standard input, is the same.
-    piped = subprocess.run([str(BINARY), "detect", "--run"], input=run_stream(records), capture_output=True, timeout=60)
-    assert json.loads(piped.stdout) == document
-    # Without --run `detect` reads one rank, as before: several inputs and two ranks are refused.
-    several = subprocess.run([str(BINARY), "detect", *files], capture_output=True, timeout=60)
-    assert several.returncode == 1 and b"give --run" in several.stderr and several.stdout == b""
-    two = subprocess.run([str(BINARY), "detect"], input=run_stream(records), capture_output=True, timeout=60)
-    assert two.returncode == 1 and b"send one rank of one run" in two.stderr
-    one = subprocess.run([str(BINARY), "detect", files[1]], capture_output=True, timeout=60)
-    assert json.loads(one.stdout) == server_report([r for r in records if r["rank"] == 1]) == document["reports"][1]
-    # The per-step MoE samples are one rank's: --samples is refused beside --run, not ignored.
-    both = subprocess.run([str(BINARY), "detect", "--run", "--samples", *files], capture_output=True, timeout=60)
-    assert both.returncode == 2 and b"--samples" in both.stderr and b"--run" in both.stderr and both.stdout == b""
-    sampled = subprocess.run([str(BINARY), "detect", "--samples", files[1]], capture_output=True, timeout=60)
-    assert sampled.returncode == 0 and {**json.loads(sampled.stdout), "samples": None} == {**document["reports"][1], "samples": None}
-
-
-def test_what_cannot_be_judged_is_refused_with_the_reason():
-    with pytest.raises(RuntimeError, match="send the ranks of one run"):
-        server_run_report([*ranked(0, 1, range(5), str), *ranked(1, 1, range(5), str, run="other")])
-    with pytest.raises(ValueError, match="no records"):
-        server_run_report([])
-    assert server_duplicate_batches([]) is None
-    with pytest.raises(ValueError, match="unknown field `bogus`"):
-        server_run_report(four_ranks(), thresholds={"bogus": 1})
-
-
-def test_a_step_written_twice_in_one_attempt_is_compared_by_its_last_writing():
-    # The one place the two differ, as for the scalars of such a step: Python compares both
-    # writings of the step with the other ranks, Rust the last one. A server's store never
-    # holds a step twice within an attempt.
+def test_a_step_written_twice_in_one_attempt_is_compared_by_both_writings():
+    # Both writings of the step are compared with the other ranks, whichever of them drew rank 0's batch.
+    # A server's store never holds a step twice within an attempt.
     zero = ranked(0, 1, range(6), lambda s: f"r0-{s}")
     twice = [*ranked(1, 1, range(6), lambda s: "r0-3" if s == 3 else f"r1-{s}"), *ranked(1, 1, [3], lambda s: "r1-3")]
     assert python([*zero, *twice])["step"] == 3
-    assert server_duplicate_batches([*zero, *twice]) is None
     again = [*ranked(1, 1, range(6), lambda s: f"r1-{s}"), *ranked(1, 1, [3], lambda s: "r0-3")]
-    assert python([*zero, *again])["step"] == 3 and server_duplicate_batches([*zero, *again]) == python([*zero, *again])
+    assert python([*zero, *again])["step"] == 3
+
+
+def test_the_ranks_compared_are_the_ranks_that_hashed_a_batch():
+    # A run's status lists them whether or not a duplicate was found: a clean run of two ranks is compared, and one
+    # rank alone, or ranks that hashed nothing, compare nothing.
+    def compared(records):
+        return _ranks_compared(_hashed_steps(resolve_attempts(list(records))))
+
+    assert compared(RUNS["different batches"]) == [0, 1] and python(RUNS["different batches"]) is None
+    assert compared(RUNS["one rank"]) == [] and compared(RUNS["nothing hashed"]) == []
+    assert compared(four_ranks()) == [0, 1, 2, 3] == python(four_ranks())["ranks_compared"]
+
+
+def test_scalar_only_records_among_the_ranks_change_nothing_found():
+    records = four_ranks()
+    scalars = [{"schema_version": 2, "run_id": "dup", "rank": rank, "attempt": 1, "step": step, "record": "scalars",
+                "seq": step, "scalars": {"eval/loss": 1.0}} for rank in range(4) for step in (3, 12, 33)]
+    kept, apart = set_apart_scalars([*records, *scalars])
+    assert len(apart) == len(scalars) and python(kept) == python(records)
+    assert python([*records, *scalars]) == python(records)

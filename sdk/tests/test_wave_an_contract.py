@@ -65,7 +65,7 @@ LANE_LISTEN = "lane AN-2 (http.rs) with main.rs's owner at the seam, in 0.1.0: t
 LANE_ALLOW = "lane AN-2 (http.rs), in 0.1.0: the Host and Origin allowlist and framing of contract section 6.2.1"
 LANE_SCALARS = "lane AN-2 (read.rs), in 0.1.0: the scalar series of contract section 5"
 LANE_RETIRED = "0.2.0, lanes AN-4 and AN-2 (manifest.rs, http.rs): the retired listing of contract section 9"
-LANE_SNAPSHOT = "0.2.0, lanes AN-3 and AN-5 (detect.rs, snapshot.rs, ingest.rs): the restart of contract section 7.4"
+LANE_SNAPSHOT = "0.2.0, lanes AN-3 and AN-5 (snapshot.rs, ingest.rs): the restart of contract section 7.4"
 LANE_FILES = "0.2.0, lanes AN-4 and AN-2 (storage.rs, manifest.rs, http.rs): the manifest-first listing of contract sections 2.2 and 8.4"
 LANE_READER = "0.2.0, lane AN-6 (evidence.py): load_records manifest-first, contract section 8.8"
 RUN = "an-run"
@@ -1282,7 +1282,9 @@ def _report_reaches(rank: Path, last_step: int, deadline: float = 60.0) -> bytes
 def test_target_snapshot_restart_equals_replay(tmp_path, server_factory):
     """Section 7.4's requirement: a report after a restart from a snapshot equals the report after a full
     replay of the same parts, byte for byte. `--snapshot-every-parts` is the test setting section 13.3
-    names; 0 turns snapshots off."""
+    names; 0 turns snapshots off. The server has no detectors of its own (they were retired): the rank's
+    `incidents.json` waited for here is written only by a judge, so when this target lands its servers need
+    the judge beside them. Today it fails at the start, on a server that refuses `--snapshot-every-parts`."""
     _pyarrow()
     from tensorquill import flight
 

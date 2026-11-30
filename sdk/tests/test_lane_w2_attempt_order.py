@@ -8,8 +8,11 @@ know: the server (which saw B's heartbeat, and keeps the order in `attempts.json
 and a reader of the local JSONL file alone (which never saw that heartbeat).
 
 The server tests drive the real `tensorquill-server` with raw Flight calls, so every step is
-deterministic. They need the binary (`TENSORQUILL_SERVER_BIN`, or `server/target`) and pyarrow,
-and are skipped without them. Waits are on a condition in the status file, bounded, never a sleep.
+deterministic. Where a test reads the rank's report (`incidents.json`), the server runs with the judge
+beside it (`_judge_harness.JudgedServer`), which writes that report; the status, `attempts.json` and
+the run state are the server's own. They need the binary (`TENSORQUILL_SERVER_BIN`, or
+`server/target`) and pyarrow, and are skipped without them. Waits are on a condition in the status or
+report file, bounded, never a sleep.
 """
 
 from __future__ import annotations
@@ -58,11 +61,21 @@ def steps_of(records: list[dict[str, Any]]) -> list[tuple[int, int]]:
 
 
 class Server:
+    """The binary alone, or with `judge=True` the binary with the judge beside it (`python -m tensorquill
+    serve`, through `_judge_harness.JudgedServer`), which writes each rank's report."""
+
     FLAGS = ("--silent-seconds", "600", "--watchdog-seconds", "0.1", "--flush-seconds", "0.1")
 
-    def __init__(self, store: Path, *flags: str) -> None:
+    def __init__(self, store: Path, *flags: str, judge: bool = False) -> None:
         env = {k: v for k, v in os.environ.items() if k != "TENSORQUILL_TOKEN"}
         self.started_ms = time.time() * 1000
+        self.judged = None
+        if judge:
+            from _judge_harness import JudgedServer
+
+            self.judged = JudgedServer(store, 0, *(flags or self.FLAGS))
+            self.process, self.endpoint = self.judged.process, self.judged.endpoint
+            return
         self.process = subprocess.Popen(
             [str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store), *(flags or self.FLAGS)],
             stdout=subprocess.PIPE, text=True, env=env,
@@ -72,11 +85,18 @@ class Server:
 
     def kill(self) -> None:
         """SIGKILL: what was only in the server's memory is gone, and nothing more is written."""
+        if self.judged is not None:
+            self.judged.kill()
+            return
         self.process.kill()
         self.process.wait(20)
         self.process.stdout.close()
 
     def stop(self) -> None:
+        if self.judged is not None:
+            if self.process.poll() is None:
+                self.judged.terminate()
+            return
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGTERM)
             try:
@@ -201,8 +221,8 @@ def attempt_order(store: Path) -> list[int] | None:
 def servers(tmp_path):
     started: list[Server] = []
 
-    def start(*flags: str) -> Server:
-        server = Server(tmp_path / "store", *flags)
+    def start(*flags: str, judge: bool = False) -> Server:
+        server = Server(tmp_path / "store", *flags, judge=judge)
         started.append(server)
         return server
 
@@ -220,7 +240,7 @@ def servers(tmp_path):
 def test_rs05_fixture_the_server_keeps_the_claimed_owner_over_a_restart_and_a_late_step(tmp_path, servers):
     pytest.importorskip("pyarrow.flight")
     store = tmp_path / "store"
-    server = servers()
+    server = servers(judge=True)
 
     # 1. A reaches step 100.
     beat(server.endpoint, A)
@@ -236,7 +256,7 @@ def test_rs05_fixture_the_server_keeps_the_claimed_owner_over_a_restart_and_a_la
     server.kill()
     a_stream.close()
     (run_dir(store) / "watchdog.json").write_bytes(before_b)
-    server = servers()
+    server = servers(judge=True)
     status = wait_status(store, lambda s: s["written_at_ms"] >= server.started_ms)
     entry = rank0(status)
     assert (entry["attempt"], entry["last_step"], entry.get("attempt_without_steps")) == (B, None, True), entry
@@ -278,7 +298,7 @@ def test_rs05_a_backlog_of_a_never_seen_attempt_sent_by_the_new_process_is_older
     rows from the rank's file, then its own. A is history, not the owner."""
     pytest.importorskip("pyarrow.flight")
     store = tmp_path / "store"
-    server = servers()
+    server = servers(judge=True)
     beat(server.endpoint, B)
     stream = Stream(server.endpoint, B)
     stream.send([rec(A, s) for s in range(0, 51)])
@@ -347,16 +367,6 @@ def test_rs05_fixture_a_local_file_orders_attempts_by_first_appearance():
 def test_rs05_backlog_in_a_local_file_is_older_than_the_attempt_after_it():
     records = [rec(A, s) for s in range(0, 51)] + [rec(B, s) for s in range(30, 41)]
     assert steps_of(resolve_attempts(records)) == [(A, s) for s in range(0, 30)] + [(B, s) for s in range(30, 41)]
-
-
-@needs_server
-def test_rs05_fixture_the_offline_detectors_read_a_local_file_in_its_own_order():
-    pytest.importorskip("pyarrow")
-    from tensorquill.server_detect import server_report
-
-    *_, stage4 = _local_file_at_each_stage()
-    report = server_report(stage4, binary=BINARY)
-    assert (report["attempt"], report["last_step"], report["steps"]) == (B, 30, 31), report
 
 
 # ---------------------------------------------------------------------------------------------

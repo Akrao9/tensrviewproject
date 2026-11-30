@@ -6,7 +6,7 @@
     "anything experiments/moe-bakeoff/generate.py builds for unseen-1 to unseen-6",
     "experiments/moe-bakeoff/artifacts/",
     "any output of experiments/gate1/harness.py build",
-    "sdk/tests/test_server_detect.py and sdk/tests/test_golden.py as imports: both build the held-out records when imported"
+    "sdk/tests/_gate_fixtures.py, sdk/tests/test_record_sets_reach_every_kind.py and sdk/tests/test_golden.py as imports: each builds the held-out records when imported"
   ],
   "refused_words": [
     "unseen",

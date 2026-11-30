@@ -4,19 +4,22 @@
    one call in `capture.py`, lane AD3's file, is made here.
 2. `divergence.py` (lane AD5) reads `evidence.run_of`, the public name lane AD1 added.
 3. `runs._judged_to_step` (lane AD5) reads the step from the keys lane AD1's watchers write.
-4. `moe_source` from an actual server report: lane AD8 writes it in the report and lane AD7's reader
-   did not pass it on.
-5. Rows of distinct steps sent out of order inside one part: the live report's four measurement
-   blocks against offline Rust and Python on the records the server holds (the author's
-   requirement for the trial).
+4. `moe_source` from an actual report in a store: the judge beside a real server writes it in the rank's
+   `incidents.json`, and the reader of that report passes it on (lane AD7's reader did not).
+5. Rows of distinct steps sent out of order inside one part: the four measurement blocks of the judge's
+   report against Python's on the records the server holds (the author's requirement for the trial).
+6. The four measurement blocks of a run with a resumed attempt: those of the page's reference functions
+   on the records `build_evidence` judges.
 
-4 and 5 need the built server.
+4 and 5 need the built server and pyarrow; 6 needs neither.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -27,9 +30,10 @@ from torch import nn
 import tensorquill
 from tensorquill import divergence, evidence as ev, runs
 
-from test_flight_e2e import BINARY, Server, stored_records
+from _judge_harness import HAS_BINARY
 
-needs_server = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
+# pyarrow is asked for inside `_live` and `_send`, so the tests that need neither run without it.
+needs_server = pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
 BLOCKS = ev.MEASUREMENT_BLOCKS
 
 
@@ -117,14 +121,25 @@ def _send(endpoint: str, records: list[dict]) -> None:
 
 
 def _live(tmp_path: Path, records: list[dict]) -> tuple[dict, list[dict], Path]:
-    """The live server's report for rank 0 after it was sent `records` as one part and stopped, the
-    records it stored, and the rank's folder."""
+    """Rank 0's report after `records` were sent as one part to a server with the judge beside it
+    (`_judge_harness.start_server`), judged through the newest step stored, and the server stopped; the
+    records it stored, and the rank's folder. The newest step sent is always stored: a row is dropped only
+    when its step is not above one the attempt already holds."""
+    pytest.importorskip("pyarrow.flight")
+    from _judge_harness import judged, start_server
+    from test_flight_e2e import stored_records
+
     store = tmp_path / "store"
-    server = Server(store)
+    last = max(int(r["step"]) for r in records)
+    server = start_server(store)
     try:
         _send(server.endpoint, records)
+        deadline = time.monotonic() + 60
+        while not judged(store, RUN, {0: last}):
+            assert time.monotonic() < deadline, f"no report of the judge through step {last}"
+            time.sleep(0.05)
     finally:
-        server.terminate()  # writes what it holds, and the report
+        server.terminate()  # writes what it holds, and the last status
     folder = store / "runs" / RUN / "rank=0"
     return json.loads((folder / "incidents.json").read_text()), stored_records(store, RUN), folder
 
@@ -135,11 +150,11 @@ def _row(step: int, **more) -> dict:
 
 @needs_server
 def test_moe_source_reaches_a_reader_of_an_actual_server_report(tmp_path):
-    """Fail before the seam: the server's report held `moe_source` and the evidence built from it did not."""
+    """Fail before the seam: the report held `moe_source` and the evidence built from it did not."""
     source = {"r": {"form": "indices", "point": "unknown"}}
     records = [_row(i, moe={"r": [32] * 8}, moe_top_k={"r": 1}, **({"moe_source": source} if i == 0 else {})) for i in range(12)]
     report, stored, folder = _live(tmp_path, records)
-    assert len(stored) == 12 and report.get("moe_source") == source  # the server's own document
+    assert len(stored) == 12 and report.get("moe_source") == source  # the report as written in the store
     evidence = ev._report_evidence(folder, ev.read_server_report(folder), ev.read_watchdog(folder.parent / "watchdog.json"))
     assert evidence.get("moe_source") == source
     assert ev.moe_source_words(evidence) == ev.moe_source_words({"moe_source": source}) != {}
@@ -188,15 +203,13 @@ def _same(a: Any, b: Any) -> bool:
 
 @needs_server
 def test_steps_sent_out_of_order_in_one_part_give_the_live_report_the_offline_blocks(tmp_path):
-    """The author's requirement for the trial. The server takes the part, and its live report's
-    four measurement blocks are those of offline Rust and of Python on the records it holds.
+    """The author's requirement for the trial. The server takes the part, and the four measurement
+    blocks of the judge's report on it are those of Python on the records the server holds.
 
     What the server does with such a part, pinned here because the comparison rests on it: a row
     whose step is not above the last step it kept for the attempt is not stored (the rule that
     drops a replayed row). So the rows that arrive late are left out, and what it holds is in
     step order."""
-    from tensorquill.server_detect import server_report
-
     sent = _out_of_order()
     arrival = [row["step"] for row in sent]
     assert sorted(arrival) == list(range(60)) and arrival != sorted(arrival)       # distinct steps, out of order
@@ -205,15 +218,73 @@ def test_steps_sent_out_of_order_in_one_part_give_the_live_report_the_offline_bl
     kept = [int(r["step"]) for r in stored]
     assert kept == [step for step in range(60) if step not in LATE], kept            # the late rows were not stored
     live = _blocks(report)
-    offline = _blocks(server_report(stored))            # `tensorquill-server detect` on what the server holds
     python = _blocks(ev.build_evidence(stored, detectors="python"))
     assert all(python[name] is not None for name in BLOCKS), python                 # every block is exercised
-    assert _same(offline, python), {"offline": offline, "python": python}
-    assert _same(live, offline), {"live": live, "offline": offline}
+    assert _same(live, python), {"live": live, "python": python}
     # And the choice of values does bite: the blocks of every row sent, in step order or as they
-    # arrived, are other ones, so a live path that had read a late row would not have agreed.
+    # arrived, are other ones, so a judge that had read a late row would not have agreed.
     everything = _blocks(ev.build_evidence(sorted(sent, key=lambda r: r["step"]), detectors="python"))
     as_sent = _blocks(ev.build_evidence([dict(row, step=at) for at, row in enumerate(sent)], detectors="python"))
     for name in BLOCKS:
         assert not _same(everything[name], python[name]), name
         assert not _same(as_sent[name], python[name]), name
+
+
+# --- 6 ------------------------------------------------------------------------------------------
+# The case of lane AD10 that the server's report once held across a restart and a resume, held here on
+# the Python detectors alone. That a judge fed a run in pieces, or started again on a store, gives what
+# `build_evidence` gives on the same records is held by `test_rank_judge.py` (the fed-in-pieces tests).
+
+
+def _reference():
+    """The page's reference functions, `fixtures/rules/make_cases.py`."""
+    spec = importlib.util.spec_from_file_location("make_cases", Path(__file__).parent / "fixtures" / "rules" / "make_cases.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _workload(run: str, attempt: int, steps: range, scale: float) -> list[dict]:
+    """A run that holds every block: a total norm on every step, update sizes, and a weight check
+    and a probe of two attention modules every ten steps. `scale` changes every value."""
+    out = []
+    for step in steps:
+        wobble = 1.0 + (step * 37 % 21) / 100
+        record = {"schema_version": 1, "run_id": run, "rank": 0, "attempt": attempt, "step": step, "ts": float(step),
+                  "grad_norm": scale * (1.0 + step / 50) * wobble,
+                  "update_rms": {"w": scale * 1e-3 * wobble, "v": scale * 1e-3 / (1.0 + step / 40)}}
+        if step % 10 == 0:
+            record["weight_norms"] = {"w": scale * (5.0 + step / 10), "v": 3.0 + step % 30}
+            record["probe"] = {"attention": {"a.0": {"entropy_share": [0.5], "max_logit": [scale * (2.0 + step / 20)]},
+                                             "a.1": {"entropy_share": [0.5], "max_logit": [scale * 3.0 * wobble]}}}
+        out.append(record)
+    return out
+
+
+def _exact_kind(a: Any, b: Any) -> bool:
+    """`_same`, and an integer is an integer in both."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_exact_kind(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_exact_kind(x, y) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return isinstance(a, int) == isinstance(b, int) and _same(a, b)
+    return a == b
+
+
+def test_the_blocks_of_a_resumed_run_are_the_reference_functions_on_the_records_judged():
+    """A run to step 119, then a second attempt from step 80 with other values: the four blocks are
+    those of the page's reference functions on the resolved run (the first attempt's steps 0 to 79,
+    then the second's), numbers to one part in 1e12, and the trend is not the first attempt's."""
+    run = "ad10-resume"
+    first = _workload(run, 1, range(0, 120), 1.0)
+    sent = first + _workload(run, 2, range(80, 150), 1.5)
+    evidence = ev.build_evidence(sent)
+    judged = sorted(ev.resolve_attempts(sent), key=lambda r: int(r["step"]))
+    assert [(r["attempt"], r["step"]) for r in judged] == [(1, s) for s in range(80)] + [(2, s) for s in range(80, 150)]
+    reference = _reference()
+    for block in BLOCKS:
+        assert block in evidence, block
+        assert _exact_kind(evidence[block], getattr(reference, block)(judged)), block
+    assert evidence["gradient_trend"]["points"] == 150 and evidence["gradient_trend"]["last_step"] == 149
+    assert evidence["gradient_trend"] != ev.build_evidence(first)["gradient_trend"]

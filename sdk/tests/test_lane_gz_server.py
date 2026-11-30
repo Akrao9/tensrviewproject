@@ -4,10 +4,11 @@
   and is a member's start; a sender started again resumes at it (nothing sent again from byte 0).
 - The folder route (`tensorquill-server --records`): each conversion case of `fixtures/folder_route/cases.json`,
   written in both forms in two folders, is stored as the same row.
-- Both detector engines judge a gzip file as its plain twin (`build_evidence(..., detectors="rust")`).
+- The detectors judge a gzip file as its plain twin (`build_evidence` gives the same evidence).
 - The stop's reason `disk_reserve` (part 2 of the lane) passes through the server unchanged, by the folder route.
 
-These need the flight extra and the server built under `server/target`, and skip without them.
+The tests through the server need the flight extra and the server built under `server/target`, and skip without
+them; the gzip twin's evidence needs neither.
 """
 
 from __future__ import annotations
@@ -23,9 +24,6 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
-import pyarrow.parquet as pq  # noqa: E402
-
 import conftest  # noqa: E402
 import tensorquill  # noqa: E402
 from tensorquill import evidence, flight, sink  # noqa: E402
@@ -36,8 +34,18 @@ import record_generator  # noqa: E402
 
 _named = os.environ.get(conftest.SERVER_BIN_ENV)
 BINARY = Path(_named) if _named else conftest.built_server_binary()
-pytestmark = pytest.mark.skipif(BINARY is None or not BINARY.is_file(),
-                                reason="tensorquill-server is not built")
+_no_server = pytest.mark.skipif(BINARY is None or not BINARY.is_file(), reason="tensorquill-server is not built")
+
+
+@pytest.fixture
+def _flight_extra():
+    pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
+
+
+def needs_server(test):
+    """The server built under `server/target` and the flight extra; the test skips without either."""
+    return _no_server(pytest.mark.usefixtures("_flight_extra")(test))
+
 FOLDER_CASES = json.loads((HERE / "fixtures" / "folder_route" / "cases.json").read_text())["cases"]
 
 
@@ -87,6 +95,8 @@ class _Folder:
 
 def _rows(store: Path, run_id: str) -> list[str]:
     """Every stored row of the run (step parts and scalars objects), each as sorted JSON text, sorted."""
+    import pyarrow.parquet as pq
+
     rows = []
     for part in sorted((store / "runs" / run_id).rglob("*.parquet")):
         rows.extend(json.dumps(row, sort_keys=True, default=str) for row in pq.read_table(part, partitioning=None)
@@ -115,6 +125,7 @@ def _gzip_copy(text: bytes, path: Path, seed: int, most: int = 13) -> None:
     path.write_bytes(b"".join(members))
 
 
+@needs_server
 def test_the_sender_stores_the_rows_of_the_plain_twin_and_resumes_at_a_member(tmp_path, toy_moe, monkeypatch):
     import torch
 
@@ -153,6 +164,7 @@ def test_the_sender_stores_the_rows_of_the_plain_twin_and_resumes_at_a_member(tm
     assert len(plain_rows) == len(lines) and plain_rows == gz_rows
 
 
+@needs_server
 def test_the_folder_route_stores_each_conversion_case_alike_from_either_form(tmp_path):
     cases = [c for c in FOLDER_CASES if c["kind"] == "conversion"]
     folders = {"plain": tmp_path / "plain", "gz": tmp_path / "gz"}
@@ -183,15 +195,15 @@ def test_both_engines_judge_a_gzip_file_as_its_plain_twin(tmp_path, seed):
     gz.parent.mkdir()
     plain.write_bytes(text)
     _gzip_copy(text, gz, seed)
-    for engine in ("python", "rust"):
-        one = evidence.build_evidence(plain, detectors=engine, server_binary=BINARY)
-        two = evidence.build_evidence(gz, detectors=engine, server_binary=BINARY)
-        for found in (one, two):
-            found.pop("run", None)
-            found.pop("source", None)
-        assert json.dumps(one, sort_keys=True, default=str) == json.dumps(two, sort_keys=True, default=str), engine
+    one = evidence.build_evidence(plain)
+    two = evidence.build_evidence(gz)
+    for found in (one, two):
+        found.pop("run", None)
+        found.pop("source", None)
+    assert json.dumps(one, sort_keys=True, default=str) == json.dumps(two, sort_keys=True, default=str)
 
 
+@needs_server
 def test_the_disk_reserve_reason_passes_through_the_folder_route(tmp_path):
     records, store = tmp_path / "records", tmp_path / "store"
     records.mkdir()
@@ -231,7 +243,10 @@ def _train(model, session, steps: int) -> None:
         optimizer.step()
 
 
+@needs_server
 def test_a_live_gzip_session_streams_every_record_to_the_server(tmp_path, toy_moe, monkeypatch):
+    import pyarrow.parquet as pq
+
     monkeypatch.chdir(tmp_path)
     store = tmp_path / "store"
     server = _Listening(tmp_path, store)
@@ -252,6 +267,7 @@ def test_a_live_gzip_session_streams_every_record_to_the_server(tmp_path, toy_mo
         server.stop()
 
 
+@needs_server
 def test_a_disk_reserve_stop_reaches_the_server_by_the_stream(tmp_path, toy_moe, monkeypatch):
     from tensorquill import capture
 

@@ -1,8 +1,8 @@
 //! Lane AR-4 of wave AR: a record batch that Arrow's IPC reader cannot decode (AQ5-R1, AQ5-R2).
 //!
 //! Lane AQ-5 found that a record batch message whose header names buffers its body does not hold
-//! panics inside `arrow-ipc` 60.1.0 (through `arrow-buffer`), on the live `DoPut` decode and in
-//! `tensorquill-server detect`. Its look at what a client then sees was one probe, run once and
+//! panics inside `arrow-ipc` 60.1.0 (through `arrow-buffer`), on the live `DoPut` decode and (until
+//! Nov 30, 2026, when it went with the server's detectors) in `tensorquill-server detect`. Its look at what a client then sees was one probe, run once and
 //! deleted. These tests are that probe kept, on a live server and a real Flight client, and they hold
 //! the rule the author set: the stream ends with an error the client sees (`INVALID_ARGUMENT`, naming
 //! a malformed batch), and the stream's clean-up runs as for any stream that ends in an error.
@@ -463,45 +463,6 @@ async fn the_binary_refuses_a_batch_cut_short_without_a_panic_in_its_log() {
     assert_eq!(parts(dir.path(), run), vec![(0, 2), (3, 5)]);
 }
 
-// --- `tensorquill-server detect` -------------------------------------------------------------------
-
-/// `tensorquill-server detect` with `args`, given `input` on standard input.
-fn detect(args: &[&str], input: &[u8]) -> std::process::Output {
-    use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
-        .arg("detect")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let input = input.to_vec();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let output = child.wait_with_output().unwrap();
-    writer.join().unwrap();
-    output
-}
-
-/// `detect`'s ordinary error exit: code 1 and one line `tensorquill-server: <why>` naming a
-/// malformed record batch, with no panic. On `ce9da4a` every mode exited with 101 and the panic hook's
-/// lines, which name arrow-buffer's source file in the local cargo registry.
-fn assert_detect_refused(output: &std::process::Output, mode: &str) {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let seen = format!("{mode}: exit {:?}, standard error:\n{stderr}", output.status.code());
-    assert_eq!(output.status.code(), Some(1), "{seen}");
-    assert!(!stderr.contains("panicked"), "{seen}");
-    assert!(!stderr.contains(".rs:"), "{seen}");
-    assert!(
-        stderr.starts_with("tensorquill-server: cannot read the Arrow IPC stream: a record batch in it is malformed"),
-        "{seen}"
-    );
-    assert_eq!(stderr.trim_end().lines().count(), 1, "{seen}");
-}
-
 #[test]
 fn the_cut_short_stream_panics_arrow_s_own_reader() {
     // What the tests below rest on: the input is AQ5-R1 for arrow 60.1.0's stream reader itself, and
@@ -522,59 +483,5 @@ fn the_cut_short_stream_panics_arrow_s_own_reader() {
     assert!(
         text.contains("the offset of the new Buffer cannot exceed the existing length"),
         "{text}"
-    );
-}
-
-#[test]
-fn detect_on_a_cut_short_stream_ends_with_its_error_exit_in_every_mode() {
-    let rows = steps("ar4_detect", 0..4);
-    let bad = ipc_cut_short(&rows);
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("cut.arrow");
-    std::fs::write(&file, &bad).unwrap();
-    let file = file.to_str().unwrap();
-    assert_detect_refused(&detect(&[], &bad), "detect (standard input)");
-    assert_detect_refused(&detect(&[file], b""), "detect <file>");
-    assert_detect_refused(&detect(&["--samples"], &bad), "detect --samples");
-    assert_detect_refused(&detect(&["--run", file], b""), "detect --run <file>");
-    assert_detect_refused(&detect(&["--run"], &bad), "detect --run (standard input)");
-    // The whole stream is judged as before.
-    let good = detect(&[], &ipc(&rows));
-    assert!(good.status.success(), "{}", String::from_utf8_lossy(&good.stderr));
-}
-
-#[test]
-fn detect_follow_answers_its_good_frame_then_ends_with_its_error_exit_at_the_cut_one() {
-    let frame = |bytes: Vec<u8>| {
-        let mut out = (bytes.len() as u64).to_le_bytes().to_vec();
-        out.extend(bytes);
-        out
-    };
-    let mut input = frame(ipc(&steps("ar4_detect", 0..4)));
-    input.extend(frame(ipc_cut_short(&steps("ar4_detect", 4..8))));
-    let output = detect(&["--follow"], &input);
-    assert_detect_refused(&output, "detect --follow");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 1, "one answer, for the good frame: {stdout}");
-    let answer: Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(answer["follow"]["mode"], "full", "{answer}");
-}
-
-#[test]
-fn collect_batches_names_the_cut_short_stream_malformed_and_reads_the_whole_one() {
-    // `decode_guard::collect_batches`, which `detect.rs`'s readers can call in place of `collect`
-    // (proposed to the lanes that own them): the same error as the command's, from the read itself.
-    let rows = steps("ar4_detect", 0..4);
-    let read = |bytes: Vec<u8>| {
-        tensorquill_server::decode_guard::collect_batches(
-            arrow::ipc::reader::StreamReader::try_new(Cursor::new(bytes), None).unwrap(),
-        )
-    };
-    assert_eq!(read(ipc(&rows)).unwrap().len(), 1);
-    let error = read(ipc_cut_short(&rows)).unwrap_err();
-    assert!(
-        error.starts_with(tensorquill_server::decode_guard::MALFORMED_INPUT),
-        "{error}"
     );
 }

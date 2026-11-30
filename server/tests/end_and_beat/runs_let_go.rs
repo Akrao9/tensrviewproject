@@ -662,15 +662,42 @@ async fn a_restart_s_rows_read_again_before_any_look_change_nothing() {
 /// reads what the server has judged since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_sequence_of_replays_with_nothing_new_changes_a_settled_run() {
+    use tensorquill_server::judge::JudgeIntake;
     let dir = tempfile::tempdir().unwrap();
     let runs = ["fr4-shapes-a", "fr4-shapes-b"];
     let streamed = "fr4-shapes-streamed";
-    let mut server = start(dir.path(), let_go_config()).await;
+    // With the judge's intake on, so that each rank is judged by a report (since Nov 30, 2026 the server has no
+    // detectors of its own; until then they judged each rank as its rows were stored).
+    let config = || IngestConfig {
+        judge_intake: true,
+        ..let_go_config()
+    };
+    let mut server = start(dir.path(), config()).await;
     for run in runs {
         settle_folder(&server.ingest, run, 2).await;
     }
     finish_rank(&server, streamed, 0, ATTEMPT).await;
     finish_rank(&server, streamed, 1, ATTEMPT).await;
+    // Each rank's report, as a judge gives it, at the rank's attempt and last step as its status says them.
+    server.ingest.write_watchdog().await;
+    for run in [runs[0], runs[1], streamed] {
+        let status: Value = serde_json::from_str(&status_text(dir.path(), run)).unwrap();
+        for entry in status["ranks"].as_array().unwrap() {
+            let report = json!({
+                "schema_version": 1, "source": "tensorquill-server", "engine": "python", "run_id": run,
+                "rank": entry["rank"], "attempt": entry["attempt"], "last_step": entry["last_step"],
+                "incidents": [], "not_checked": [], "kind_checks": {},
+            });
+            let rank = entry["rank"].as_i64().unwrap() as i32;
+            if let Err(refusal) = server
+                .ingest
+                .put_report(run, rank, report.to_string().into_bytes())
+                .await
+            {
+                panic!("{run} rank {rank}: {refusal:?}");
+            }
+        }
+    }
     server.ingest.write_watchdog().await;
     server.ingest.write_watchdog().await;
     let all = [runs[0], runs[1], streamed];
@@ -701,7 +728,7 @@ async fn no_sequence_of_replays_with_nothing_new_changes_a_settled_run() {
             match next(6) {
                 0 => {
                     drop(server);
-                    server = start(dir.path(), let_go_config()).await;
+                    server = start(dir.path(), config()).await;
                     server.ingest.restore_watchdog().await.unwrap();
                 }
                 1 => {

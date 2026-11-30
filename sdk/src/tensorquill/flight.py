@@ -372,7 +372,7 @@ def _row(
         item = _SPLIT.get(key)
         if item is not None and isinstance(value, dict):
             # Wave AJ (A3, WAVE_AJ_CONTRACT.md section 1): an entry the column cannot hold leaves it
-            # alone; the rest of the map stays in the column, where the Rust detectors read it.
+            # alone; the rest of the map stays in the column, where the store's readers read it.
             held, refused, counted = _split(value, item, None if schema is None else schema.field(spec[0]).type,
                                             key in _NULL_REFUSED)
             if held:
@@ -415,18 +415,18 @@ def _scalars(value: Mapping[str, Any], map_type: Any) -> tuple[Any, dict[str, An
     given), not by a type.
 
     - A logged bool is not a number in either engine (lane W3, DET-16): that one value is left out of
-      the column, and the rest of the map stays there for the Rust detectors. It travels in
+      the column, and the rest of the map stays there for the store's readers. It travels in
       `extra_json` (wave AO, BUG-24 b; before, it was dropped from the row), so a record read back
       from the store holds it as the file does, after the column's entries.
     - An integer a float64 holds only rounded (`_past_float`; capture keeps a logged Python integer
       as it is, and the `.jsonl` holds it exactly; wave AO, BUG-24 a) stays in the column as the
-      nearest float, which the Rust detectors judge, and travels exactly in `extra_json` too, so
+      nearest float, which the Rust detectors judged, and travels exactly in `extra_json` too, so
       `row_to_record` gives the record back as the file holds it, in its order.
     - Any other entry the column refuses (a text other than the sink's "nan", "inf" and "-inf", an
       integer too large for a float, a list, a name Arrow cannot encode) is left out of the column
       alone and travels in `extra_json`, as a bool does; the rest of the map stays in the column
       (AQ5-D7, the author, Nov 26, 2026; `WAVE_AJ_CONTRACT.md` section 3). Before, one such entry
-      moved the whole map to `extra_json` (lane W3), and the Rust detectors lost its siblings.
+      moved the whole map to `extra_json` (lane W3), and the store's readers lost its siblings.
     - A map in which such an entry is refused and no entry is held travels whole in `extra_json`,
       its bools with it, and the column is null, as before. A map held whole (bools and integers past
       2**53 aside) is converted as before, so its row is unchanged."""

@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 use super::{behind, folder_key, locked, reported, Comeback, Ingest, Key, Stored, RESTORE_CONCURRENCY};
 use crate::judge::{check_cross_rank, read_report, with_attempt_order, JudgeIntake, Refusal};
 use crate::storage::StoredParts;
-use crate::watchdog::{Judging, RankReport};
+use crate::watchdog::RankReport;
 
 /// What the intake holds of a run the watchdog holds: the last cross-rank object, by its version (a count
 /// of the objects taken, so a new one rewrites the status), and the ranks whose stored report was looked
@@ -98,17 +98,6 @@ fn store_refusal(error: impl std::fmt::Display) -> Refusal {
 }
 
 impl Ingest {
-    /// Where this server's reports come from, for the run state's words.
-    pub(super) fn judging(&self) -> Judging {
-        if self.config.detect {
-            Judging::Detectors
-        } else if self.config.judge_intake {
-            Judging::Judge
-        } else {
-            Judging::Off
-        }
-    }
-
     fn intake_refusal(&self) -> Option<Refusal> {
         if !self.config.judge_intake {
             return Some(Refusal::not_found("this server takes no reports from a judge"));
@@ -395,7 +384,7 @@ impl Ingest {
 
     /// The run's cross-rank object from the judge, written into `status` in the shapes a status carries them:
     /// `ranks_compared` always, `replica` and `duplicate_batches` when they are objects (omitted when null, as
-    /// a status of a server with `--no-detect` omits them), and the status's `incidents` again when
+    /// a status with no cross-rank object omits them), and the status's `incidents` again when
     /// `duplicate_batches` is one; `replica_version` is the object's version, for the status's signature. False
     /// when the intake holds none for the run.
     pub(super) fn cross_rank_into(&self, run_id: &str, status: &mut Value) -> bool {

@@ -431,31 +431,7 @@ def test_load_records_reads_a_store_s_scalar_objects_only_when_asked(tmp_path):
     assert evidence.scalar_series(run)["eval/final"] == [[5, 1.0]]
 
 
-# ---- The Rust path, the watcher's tail and a file still being written --------------------------
-
-
-def _binary():
-    import importlib.util
-
-    if importlib.util.find_spec("pyarrow") is None:
-        return None
-    from tensorquill.server_detect import find_binary
-
-    return find_binary()
-
-
-@pytest.mark.parametrize("name", PYTHON)
-def test_build_evidence_with_the_rust_detectors_judges_the_training_records_alone(name):
-    """The `rust_sdk` path: `build_evidence(detectors="rust")` never sends a scalar-only record to the
-    binary, so the evidence is the training records' under the Rust detectors too."""
-    binary = _binary()
-    if binary is None:
-        pytest.skip("tensorquill-server is not built (TENSORQUILL_SERVER_BIN), or pyarrow is not installed")
-    case = _case(name)
-    built = evidence.build_evidence(copy.deepcopy(case["records"]), detectors="rust", server_binary=binary)
-    alone = evidence.build_evidence(copy.deepcopy(_training(case["records"])), detectors="rust", server_binary=binary)
-    assert built["detectors"] == "rust"
-    assert json.dumps(built, sort_keys=True) == json.dumps(alone, sort_keys=True)
+# ---- The watcher's tail and a file still being written ----------------------------------------
 
 
 def test_the_watcher_s_tail_sets_scalar_records_apart(tmp_path):

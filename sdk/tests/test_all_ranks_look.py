@@ -4,7 +4,8 @@ It is the look the all-ranks watcher makes first (`watch(run_folder, rank="all",
 built from the same pieces, so the two cannot drift: every case here holds them equal. The
 MCP server calls it, where it used to put the view together from five private helpers.
 
-Needs `pyarrow` (the `flight` extra) and the server binary
+The stores are made by a real server with the judge beside it (`test_watch_all_ranks.Run`), whose
+reports the look reads. Needs `pyarrow` (the `flight` extra) and the server binary
 (`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`).
 """
 
@@ -20,11 +21,10 @@ pytest.importorskip("pyarrow.flight")
 from tensorquill import evidence as ev  # noqa: E402
 from tensorquill import mcp_server  # noqa: E402
 from tensorquill.evidence import all_ranks_evidence, watch  # noqa: E402
-from tensorquill.server_detect import BINARY_ENV  # noqa: E402
 
 import test_watch_all_ranks  # noqa: E402
 from test_flight_e2e import BINARY  # noqa: E402
-from test_server_detectors import FAST  # noqa: E402
+from test_streamed_record_sets import FAST  # noqa: E402
 from test_server_reports import no_part_is_read  # noqa: E402
 from test_traincheck import _summary, _violation  # noqa: E402
 from test_watch_all_ranks import Run, steady  # noqa: E402
@@ -33,10 +33,9 @@ pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is no
 
 
 @pytest.fixture(autouse=True)
-def nothing_but_the_reports_is_used(monkeypatch, tmp_path):
-    """No part is opened, and neither the server binary nor any detector is called for."""
+def nothing_but_the_reports_is_used(monkeypatch):
+    """No part is opened, and no detector is run."""
     no_part_is_read(monkeypatch)
-    monkeypatch.setenv(BINARY_ENV, str(tmp_path / "no-such-binary"))
 
     def refuse(*args, **kwargs):
         raise AssertionError("the all-ranks look ran the detectors")
@@ -45,8 +44,7 @@ def nothing_but_the_reports_is_used(monkeypatch, tmp_path):
     yield
     for server in test_watch_all_ranks.STARTED:
         if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait(20)
+            server.kill()  # the server and, for a judged one, the command beside it
         if not server.process.stdout.closed:
             server.process.stdout.close()
     test_watch_all_ranks.STARTED.clear()

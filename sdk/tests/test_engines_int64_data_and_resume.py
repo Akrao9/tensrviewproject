@@ -1,41 +1,26 @@
-"""Lane AP-1 (wave AP, AO-01): the data and resume detectors judge integers near the ends of int64 alike.
+"""Lane AP-1 (wave AP, AO-01): the data and resume detectors judge integers near the ends of int64.
 
 Python's integers do not overflow. Three sums in the Rust detectors (`server/src/detect/data.rs`) did
-in `i64`: a debug build panicked, and a release build wrapped to another answer.
+in `i64`, and these records were written to show it:
 
-- An epoch of `2**63 - 1` followed by `-(2**63)`: `epoch + 1` wrapped, so the two read as one epoch
-  after the other and the order as repeated.
-- A resume at step `2**63 - 1`: the steps after it were looked up from `resumed_at + 1`, which wrapped,
-  so step 0 was taken for the nearest step that drew the batch.
-- A scheduler `last_epoch` more than `2**63 - 1` from the resume step: the distance overflowed, so the
-  position finding was lost.
+- An epoch of `2**63 - 1` followed by `-(2**63)` is not one epoch after the other: no repeated order is
+  found (a sum that wrapped would read it as one).
+- A resume at step `2**63 - 1`: the steps after it are looked up from `resumed_at + 1`; the nearest step that
+  drew the batch is step 10.
+- A scheduler `last_epoch` more than `2**63 - 1` from the resume step: the position finding stands.
 
-Each record is judged by both engines through `build_evidence` (`detectors="python"` and `"rust"`), and
-Python's answer is also asserted outright, so two engines wrong together fail. The binary is
-`TENSORQUILL_SERVER_BIN` (or one beside the interpreter), built from this tree; without it, or without
-pyarrow, the engine comparisons are skipped. The Rust side's own tests are the `wave_ap_` tests in
-`server/src/detect/data.rs`, which also cover the negative steps only a store written before wave AG
-holds.
+Each record is judged by `build_evidence` and its answer asserted outright. Until Nov 30, 2026 the Rust
+detectors were also held to the same verdict here; that comparison went with them. `CASES` is read by
+`test_judge_worker.py`. Needs neither pyarrow nor the server binary.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import os
 
 import pytest
 
-from tensorquill import server_detect
 from tensorquill.evidence import build_evidence
-
-BINARY = server_detect.find_binary()
-
-needs_rust = [
-    pytest.mark.skipif(importlib.util.find_spec("pyarrow") is None, reason="pyarrow is not installed"),
-    pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
-                       reason="tensorquill-server is not built (TENSORQUILL_SERVER_BIN)"),
-]
 
 INT64_MIN = -(2**63)
 INT64_MAX = 2**63 - 1
@@ -91,14 +76,6 @@ def _python(name: str) -> dict:
 
 def _of_kind(verdict: dict, kind: str) -> list[dict]:
     return [incident for incident in verdict["incidents"] if incident["kind"] == kind]
-
-
-@needs_rust[0]
-@needs_rust[1]
-@pytest.mark.parametrize("name", sorted(CASES))
-def test_both_engines_judge_alike(name: str) -> None:
-    rust = _verdict(build_evidence(CASES[name], detectors="rust", server_binary=BINARY))
-    assert rust == _python(name)
 
 
 def test_python_finds_no_epoch_after_int64_max() -> None:

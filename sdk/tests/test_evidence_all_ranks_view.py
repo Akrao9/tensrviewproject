@@ -1,9 +1,11 @@
 """Lane AA2 of wave AA: the evidence (`evidence.py`).
 
-1. Decision 4 of Nov 20, 2026 (L26): the words for a server status with no `replica` key. A
-   server with detection on writes the key in every status (contract 8), so a status without it
-   is from a server started with `--no-detect` or from one older than the comparison. The words
-   name both, or `--no-detect` alone where the status's `run_state` says the server runs so.
+1. Decision 4 of Nov 20, 2026 (L26): the words for a server status with no `replica` key. The
+   key comes from the judge (`python -m tensorquill serve`), which hands the ranks' comparison to
+   the server to write into every status, so a status without it is from a server no judge has
+   given one or from one older than the comparison. The words name both, or the missing judge
+   alone where the status's `run_state` says the server's reports come from a judge (a server of
+   protocol 5 or before says `--no-detect` there).
 2. Decision 8 (L26): two sources drifting on one step stay two entries in the stored result,
    each with its scope, and the incident shown names both sources. Already so on the base: the
    tests here pin it on one rank's evidence, the local all-ranks view and the store's view.
@@ -83,8 +85,7 @@ def servers_are_stopped():
     started = getattr(sys.modules.get("test_watch_all_ranks"), "STARTED", None)
     for server in started or ():
         if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait(20)
+            server.kill()  # the server and, for a judged one, the command beside it
         if not server.process.stdout.closed:
             server.process.stdout.close()
     if started is not None:
@@ -116,16 +117,25 @@ NO_DETECT_STATE = {"state": "unknown", "reasons": [
      "detail": "2 ranks without a current report from this server (this server runs with --no-detect): nothing is"
                " said about incidents on them"},
 ]}
+NO_JUDGE = "no judge has given this server the ranks' comparison: python -m tensorquill serve runs the judge"
+NO_JUDGE_OR_OLDER = "no judge has given this server the ranks' comparison, or the server is an older tensorquill-server"
 
 
-def test_a_status_that_says_no_detect_is_not_called_an_older_server(tmp_path, no_part_is_opened):
-    evidence = ev.all_ranks_evidence(_store(tmp_path, [0, 1], _status([0, 1], run_state=NO_DETECT_STATE)))
+@pytest.mark.parametrize("detail", [
+    NO_DETECT_STATE["reasons"][1]["detail"],  # a server of protocol 5 or before, started with --no-detect
+    "2 ranks without a current report from this server (no judge has reported on them: python -m tensorquill serve"
+    " runs the judge beside the server): nothing is said about incidents on them",  # one that names the judge
+])
+def test_a_status_that_says_no_detect_is_not_called_an_older_server(tmp_path, no_part_is_opened, detail):
+    run_state = json.loads(json.dumps(NO_DETECT_STATE))
+    run_state["reasons"][1]["detail"] = detail
+    evidence = ev.all_ranks_evidence(_store(tmp_path, [0, 1], _status([0, 1], run_state=run_state)))
     said = evidence["replica_not_stated"]
     assert said["code"] == "status_without_replica"
-    assert "runs with --no-detect" in said["detail"] and "older" not in said["detail"]
+    assert NO_JUDGE in said["detail"] and "older" not in said["detail"]
     assert "replica" not in evidence and ev.replica_line(evidence) is None
     # The same words through `combine_rank_evidence`, which `compare` uses for such a store.
-    combined = ev.combine_rank_evidence({}, status=_status([0, 1], run_state=NO_DETECT_STATE), status_expected=True)
+    combined = ev.combine_rank_evidence({}, status=_status([0, 1], run_state=run_state), status_expected=True)
     assert combined["replica_not_stated"] == said
 
 
@@ -141,12 +151,13 @@ def test_a_status_that_does_not_say_names_both(tmp_path, no_part_is_opened, run_
     status = _status([0, 1], **({"run_state": run_state} if run_state is not None else {}))
     said = ev.all_ranks_evidence(_store(tmp_path, [0, 1], status))["replica_not_stated"]
     assert said["code"] == "status_without_replica"
-    assert "a server started with --no-detect, or an older tensorquill-server" in said["detail"]
+    assert NO_JUDGE_OR_OLDER in said["detail"]
 
 
 def test_the_words_are_true_for_a_real_server_started_with_no_detect(tmp_path):
-    """Through the real server: its status has no `replica` and says `--no-detect` in its
-    `run_state`, and the view says so. Fail before: the detail called it an older server."""
+    """Through the real server with no judge beside it: its status has no `replica`, its `run_state`
+    says its reports come from a judge, and the view names the missing judge. Fail before: the detail
+    called it an older server."""
     twa, quick = _server()
     from tensorquill.flight import send_file
 
@@ -154,16 +165,16 @@ def test_the_words_are_true_for_a_real_server_started_with_no_detect(tmp_path):
     run.file(0).write_text("".join(json.dumps({**r, "rank": 0}) + "\n" for r in twa.steady(20)))
     assert send_file(run.file(0), run.server.endpoint, twa.RUN, 0, timeout=30.0)
     status = _wait_for_status(run, lambda s: (s.get("run_state") or {}).get("state") == "unknown")
-    assert "replica" not in status
+    assert "replica" not in status and ev._status_says_no_judge(status)
     said = ev.all_ranks_evidence(run.folder)["replica_not_stated"]
-    assert "runs with --no-detect" in said["detail"] and "older" not in said["detail"]
+    assert NO_JUDGE in said["detail"] and "older" not in said["detail"]
     assert run.server.terminate() == 0
 
 
 def test_control_a_real_server_with_detection_on_writes_the_key(tmp_path):
-    """What the words rest on: with detection on, the server writes `replica` in its status, an
-    empty result for a run without observations, so the view states no reason. A control: it
-    passes on the base too."""
+    """What the words rest on: with the judge beside it, the server writes the judge's `replica` in
+    its status, an empty result for a run without observations, so the view states no reason. A
+    control: it passes on the base too."""
     twa, quick = _server()
     run = twa.Run(tmp_path, *twa.FAST, *quick)
     run.send(0, twa.steady(20))
@@ -353,8 +364,8 @@ def test_the_local_all_ranks_view_carries_each_ranks_head_trends():
 
 
 def test_the_store_view_of_a_real_server_carries_the_head_trends(tmp_path):
-    """Through the real server: its report's trends of rank 0, as the Python detectors make them
-    from rank 0's records, and none for rank 1, which probed nothing."""
+    """Through the real server and the judge beside it: the stored report's trends of rank 0, as the
+    Python detectors make them from rank 0's records, and none for rank 1, which probed nothing."""
     twa, _ = _server()
     run = twa.Run(tmp_path, *twa.FAST)
     records = {0: [{**r, "run_id": twa.RUN} for r in _probed(0, True)],

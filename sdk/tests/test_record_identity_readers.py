@@ -1,8 +1,8 @@
 """Lane C of wave AF: the readers refuse a record whose identity field is not valid
 (WAVE_AF_CONTRACT.md, section 1, the rows owned by lane C).
 
-The check is lane F's `identity.check`; the readers call it where records are loaded, before
-either engine is chosen, so the two engines cannot disagree. A refusal is one named error,
+The check is lane F's `identity.check`; the readers call it where records are loaded, before any
+detector runs. A refusal is one named error,
 `MalformedRecordError`, that says the field, the value and where. No evidence file is written or
 replaced. The command line exits with status 2 and one line, `tensorquill: error: ...`. The MCP
 tools that read records answer a `ToolError` with the error's text, and the server answers the
@@ -27,14 +27,6 @@ from tensorquill.identity import MalformedRecordError
 DOCUMENT = json.loads((Path(__file__).parent / "fixtures" / "wave_af" / "cases.json").read_text())
 SECTION_1 = [(name, body) for name, body in DOCUMENT["cases"].items() if body["section"] == 1]
 SRC = Path(__file__).parents[1] / "src"
-
-
-def _rust_or_skip() -> None:
-    from tensorquill import server_detect
-
-    if server_detect.find_binary() is None:
-        pytest.skip("no tensorquill-server binary")
-    pytest.importorskip("pyarrow")
 
 
 def good(step: int, run: str = "r", **extra) -> dict:
@@ -62,32 +54,26 @@ def cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
 # ---- The section 1 cases at each of lane C's four boundaries --------------------------------
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
 @pytest.mark.parametrize("name,body", SECTION_1, ids=[name for name, _ in SECTION_1])
-def test_each_case_with_build_evidence(name, body, engine, tmp_path):
-    if engine == "rust":
-        _rust_or_skip()
-    expected = body["expected"][engine]
+def test_each_case_with_build_evidence(name, body, tmp_path):
+    expected = body["expected"]["python"]
     path = one_case(tmp_path, body)
     if expected.get("reads"):
-        assert isinstance(ev.build_evidence(path, detectors=engine), dict)
+        assert isinstance(ev.build_evidence(path), dict)
         return
     with pytest.raises(MalformedRecordError) as raised:
-        ev.build_evidence(path, detectors=engine)
+        ev.build_evidence(path)
     assert raised.value.field == expected["field"]
     assert raised.value.where == f"{path}, line 1"
     assert expected["field"] in str(raised.value) and f"{path}, line 1" in str(raised.value)
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
 @pytest.mark.parametrize("name,body", SECTION_1, ids=[name for name, _ in SECTION_1])
-def test_each_case_on_the_command_line(name, body, engine, tmp_path):
-    if engine == "rust":
-        _rust_or_skip()
-    expected = body["expected"][f"cli_{engine}"]
+def test_each_case_on_the_command_line(name, body, tmp_path):
+    expected = body["expected"]["cli_python"]
     path = one_case(tmp_path, body)
     out = tmp_path / "out.json"
-    done = cli(str(path), "--detectors", engine, "-o", str(out), cwd=tmp_path)
+    done = cli(str(path), "--detectors", "python", "-o", str(out), cwd=tmp_path)
     if expected.get("reads"):
         assert done.returncode == 0, done.stderr
         assert out.exists()
@@ -141,15 +127,12 @@ def test_a_store_part_is_named_with_its_row(tmp_path, monkeypatch):
 # ---- The watcher: nothing written or replaced ----------------------------------------------
 
 
-@pytest.mark.parametrize("engine", ["python", "rust"])
-def test_the_watcher_refuses_and_writes_nothing(tmp_path, engine):
-    if engine == "rust":
-        _rust_or_skip()
+def test_the_watcher_refuses_and_writes_nothing(tmp_path):
     path = tmp_path / "r.jsonl"
     path.write_text(lines([good(0), {**good(1), "attempt": None}]))
     out = tmp_path / "out.json"
     with pytest.raises(MalformedRecordError) as raised:
-        ev.watch(path, out, interval=0.0, polls=1, detectors=engine)
+        ev.watch(path, out, interval=0.0, polls=1)
     assert raised.value.where == f"{path}, line 2"
     assert not out.exists()
 

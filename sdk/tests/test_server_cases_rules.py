@@ -1,22 +1,11 @@
-"""Lane AD8 of wave AD (Nov 21, 2026): the server's side of `DETECTOR_RULES_CONTRACT.md`, parts 1 to
-5 and 7, through the real `tensorquill-server`, with records sent as the SDK sends them
-(`flight.record_to_row`).
+"""The three `capture_stopped_*` cases of `fixtures/rules/cases.json` (part 7, the wire keys) through the
+real `tensorquill-server`: each case's heartbeat is sent to a running server, and the rank's `capture_stopped`
+in `watchdog.json` is held to the case, before and after a restart. The status is the server's own (its
+watchdog), not a detector's.
 
-Each case of `fixtures/rules/cases.json` over records is one rank's records, given to
-`tensorquill-server detect` through `server_detect.server_report`; the server's own report is held to
-the case's `expected`. It is the server's document that is read, not `build_evidence`: the Python
-reader of the report (`evidence.py`) is lane AD7's and does not read these keys in this tree.
-Numbers agree to one part in 1e12, everything else exactly.
-
-What a case states that is a reader's is left out by name: the `moe_source` `words`, and the
-all-ranks union of `parameters_not_judged`; for that case each rank's own list is checked. The eight
-cases of the score's arithmetic have no records and are held in the Rust tests
-(the `score` module of `server/src/detect/detector_rules_tests.rs`). The three `capture_stopped_*` cases are the live
-status: each case's heartbeat is sent to a running server, and the rank's `capture_stopped` in
-`watchdog.json` is held to the case, before and after a restart.
-
-The Rust tests (`server/src/detect/detector_rules_tests.rs`, `server/src/watchdog/capture_stopped_tests.rs`) run
-the same cases on stored batches; this file checks that the SDK's own encoding reaches the same rules.
+The cases over records of the same file are held in Python by `test_detector_rules_cases.py` and
+`test_detector_rules_contract.py`; `server/src/watchdog/capture_stopped_tests.rs` holds the same three
+cases in Rust.
 """
 
 from __future__ import annotations
@@ -28,19 +17,8 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("pyarrow")
-
-from tensorquill.server_detect import find_binary, server_report  # noqa: E402
-
-pytestmark = pytest.mark.skipif(find_binary() is None, reason="tensorquill-server is not built")
-
 CASES = json.loads((Path(__file__).parent / "fixtures" / "rules" / "cases.json").read_text())["cases"]
 LIVE = ("capture_stopped_at_step_0", "capture_stopped_before_any_step", "capture_stopped_from_an_older_sender")
-STANDING = ("flight_recorder", "traincheck")  # the files every server report says it never receives
-
-
-def of(*parts: str) -> list[tuple[str, dict[str, Any]]]:
-    return [(name, body) for name, body in CASES.items() if body["part"] in parts and name not in LIVE]
 
 
 def differs(at: str, got: Any, expected: Any, out: list[str]) -> None:
@@ -63,81 +41,6 @@ def differs(at: str, got: Any, expected: Any, out: list[str]) -> None:
             differs(f"{at}[{index}]", a, b, out)
     elif got != expected:
         out.append(f"{at}: {got} expected {expected}")
-
-
-def judged(name: str, records: list[dict[str, Any]]) -> dict[str, Any]:
-    run = name.replace("_", "-")
-    return server_report([{"schema_version": 1, "run_id": run, **r} for r in records])
-
-
-def incident(report: dict[str, Any], kind: str) -> dict[str, Any] | None:
-    """The report's incident of `kind` without `class`, which every incident of a report has, and
-    `scalars`, what was logged on its step, which a report adds (as `build_evidence` does) and no
-    case states: the cases' incidents are the detector functions' with the contract's keys added."""
-    found = next((i for i in report["incidents"] if i["kind"] == kind), None)
-    if found is None:
-        return None
-    assert "class" in found, found
-    return {k: v for k, v in found.items() if k not in ("class", "scalars")}
-
-
-def entry_differs(at: str, got: dict[str, Any], expected: dict[str, Any], absent: str, out: list[str]) -> None:
-    for key, value in expected.items():
-        differs(f"{at}.{key}", got.get(key), value, out)
-    if absent not in expected and absent in got:
-        out.append(f"{at}.{absent}: {got[absent]} not expected")
-
-
-def case_differs(name: str, body: dict[str, Any]) -> list[str]:
-    expected, part, wrong = body["expected"], body["part"], []
-    if "records_by_rank" in body:
-        # The union is the Python reader's (`combine_rank_evidence`); each rank names its own.
-        by_rank = expected["kind_checks"]["stalled_weights"]["parameters_not_judged_by_rank"]
-        for rank, records in body["records_by_rank"].items():
-            report = judged(name, [{**r, "rank": int(rank)} for r in records])
-            differs(f"rank {rank} parameters_not_judged",
-                    report["kind_checks"]["stalled_weights"].get("parameters_not_judged"), by_rank[rank], wrong)
-        return wrong
-    report = judged(name, body["records"])
-    checks = report["kind_checks"]
-    if part == "score_records":
-        differs("incident", incident(report, expected["incident"]["kind"]), expected["incident"], wrong)
-    elif part == "activation_drift":
-        differs("incident", incident(report, "activation_drift"), expected["incident"], wrong)
-        differs("records_needed", checks["activation_drift"]["records_needed"], expected["records_needed"], wrong)
-        differs("enough_history", checks["activation_drift"]["enough_history"], expected["enough_history"], wrong)
-    elif part == "moe_imbalance":
-        check = checks["moe_imbalance"]
-        differs("incident", incident(report, "moe_imbalance"), expected["incident"], wrong)
-        differs("starting_state", check.get("starting_state", []), expected["starting_state"], wrong)
-        if check.get("starting_state") == []:
-            wrong.append("starting_state is written only when a router is in it")
-        if check.get("starting_state") and check["enough_history"] is not False:
-            wrong.append(f"a router in its starting state, and enough_history {check['enough_history']}")
-    elif part == "evidence":
-        if "incident" in expected:
-            differs("incident", incident(report, "update_spike"), expected["incident"], wrong)
-        for kind, want in expected.get("kind_checks", {}).items():
-            entry_differs(f"kind_checks.{kind}", checks[kind], want, "parameters_not_judged", wrong)
-    elif name.startswith("moe_source"):
-        differs("moe_source", report.get("moe_source"), expected["moe_source"], wrong)  # `words` is a reader's
-    else:
-        standing = [i for i in report["not_checked"] if i["check"] in STANDING]
-        assert len(standing) == 2, report["not_checked"]
-        differs("not_checked", [i for i in report["not_checked"] if i["check"] not in STANDING],
-                expected["not_checked"], wrong)
-        for kind, want in expected["kind_checks"].items():
-            entry_differs(f"kind_checks.{kind}", checks[kind], want, "modules_not_judged", wrong)
-    return wrong
-
-
-@pytest.mark.parametrize("part,count", [("score_records", 4), ("activation_drift", 9), ("moe_imbalance", 11),
-                                        ("evidence", 4), ("wire", 7)])
-def test_every_case_over_records_holds_on_the_real_server(part, count):
-    cases = of(part)
-    assert len(cases) == count
-    wrong = {name: why for name, body in cases if (why := case_differs(name, body))}
-    assert wrong == {}, json.dumps(wrong, indent=1)
 
 
 # --- the live status: the step capture stopped at ------------------------------------------------

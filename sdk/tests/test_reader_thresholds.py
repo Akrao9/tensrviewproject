@@ -1,5 +1,9 @@
 """A reader of a server's report and the server's thresholds.
 
+The reports here are the judge's: records streamed to a server started through
+`python -m tensorquill serve`, whose judge writes each rank's `incidents.json` and applies the
+`--thresholds` given to `serve`. "The server's thresholds" below are those.
+
 The rule (Nov 16, 2026, open to change): a reader takes the thresholds the server applied,
 and a report is refused (`other_thresholds`) only for a threshold the reader gave itself that
 differs from the applied one. Three cases, each through `read_server_report`, the one-rank
@@ -12,14 +16,13 @@ watcher, the all-ranks view and the command line:
 
 Also here: the command line has a flag for each of the six, and `--rank all` takes `--top-k`.
 
-Needs `pyarrow` (the `flight` extra) and the server binary
-(`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`).
+Needs `pyarrow` (the `flight` extra); the tests that start a server need the server binary
+(`cargo build --manifest-path server/Cargo.toml`, or `TENSORQUILL_SERVER_BIN`) too.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -36,11 +39,14 @@ from tensorquill.evidence import (  # noqa: E402
 )
 
 import test_watch_all_ranks  # noqa: E402
+from _judge_harness import start_server  # noqa: E402
 from test_flight_e2e import BINARY, Server  # noqa: E402
-from test_server_detectors import FAST, RUN, Stream, differences, everything  # noqa: E402
+from test_mcp_server import child_env  # noqa: E402
+from test_streamed_record_sets import FAST, RUN, Stream, everything  # noqa: E402
 from test_watch_all_ranks import Run  # noqa: E402
 
-pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
+# The tests that start a server; the others need only the package and pyarrow.
+needs_server = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
 
 # Every one differs from its default, and together they change what `everything()` reports.
 APPLIED = {"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2,
@@ -59,8 +65,7 @@ def servers_are_stopped():
     yield
     for server in [*STARTED, *test_watch_all_ranks.STARTED]:
         if server.process.poll() is None:
-            server.process.kill()
-            server.process.wait(20)
+            server.kill()
         if not server.process.stdout.closed:
             server.process.stdout.close()
     STARTED.clear()
@@ -68,10 +73,10 @@ def servers_are_stopped():
 
 
 def judged_by(tmp_path: Path, thresholds: dict | None = APPLIED) -> Stream:
-    """One rank of `everything()`, stored and reported on by a server started with `thresholds`,
-    which has stopped."""
+    """One rank of `everything()`, stored and reported on by a server whose judge was started with
+    `thresholds`, which has stopped."""
     arguments = [*FAST, *(("--thresholds", json.dumps(thresholds)) if thresholds is not None else ())]
-    server = Server(tmp_path / "store", 0, *arguments)
+    server = start_server(tmp_path / "store", *arguments)
     STARTED.append(server)
     stream = Stream(tmp_path, *arguments, server=server)
     stream.send(everything())
@@ -95,10 +100,8 @@ def one_look(folder: Path, out: Path, **options) -> dict:
 
 
 def cli(*args: str, cwd: Path) -> subprocess.CompletedProcess:
-    env = {k: v for k, v in os.environ.items() if k != "TENSORQUILL_TOKEN"}
-    # `--detectors rust` looks for the binary in the environment or on PATH; a local run that names
-    # neither still has the one this file was collected with.
-    env.setdefault("TENSORQUILL_SERVER_BIN", str(BINARY))
+    # This tree's package, not whichever one the interpreter would find installed.
+    env = {k: v for k, v in child_env().items() if k != "TENSORQUILL_TOKEN"}
     return subprocess.run([sys.executable, "-m", "tensorquill", *args], cwd=cwd, env=env, capture_output=True,
                           text=True, timeout=120)
 
@@ -116,6 +119,7 @@ def test_the_thresholds_change_what_this_run_reports():
 # --- the report ----------------------------------------------------------------------------
 
 
+@needs_server
 def test_a_reader_that_gives_no_threshold_takes_the_servers(tmp_path):
     folder = judged_by(tmp_path).incidents_file.parent
     look = read_server_report(folder)
@@ -125,6 +129,7 @@ def test_a_reader_that_gives_no_threshold_takes_the_servers(tmp_path):
     assert read_server_report(folder, top_k=None, overload_threshold=None)["state"] == "current"
 
 
+@needs_server
 @pytest.mark.parametrize("given", [APPLIED, *({name: APPLIED[name]} for name in THRESHOLD_NAMES)],
                          ids=["all six", *THRESHOLD_NAMES])
 def test_a_reader_that_gives_the_applied_thresholds_is_current(tmp_path, given):
@@ -132,6 +137,7 @@ def test_a_reader_that_gives_the_applied_thresholds_is_current(tmp_path, given):
     assert read_server_report(folder, **given)["state"] == "current"
 
 
+@needs_server
 @pytest.mark.parametrize("name", THRESHOLD_NAMES)
 def test_a_reader_is_refused_only_for_a_threshold_it_gave_that_differs(tmp_path, name):
     folder = judged_by(tmp_path).incidents_file.parent
@@ -143,6 +149,7 @@ def test_a_reader_is_refused_only_for_a_threshold_it_gave_that_differs(tmp_path,
     assert read_server_report(folder, **{**APPLIED, name: OTHER[name]})["state"] == "other_thresholds"
 
 
+@needs_server
 def test_a_server_at_the_defaults_is_refused_for_a_threshold_given_and_taken_without(tmp_path):
     folder = judged_by(tmp_path, None).incidents_file.parent
     look = read_server_report(folder)
@@ -168,6 +175,7 @@ def test_applied_thresholds_reads_what_a_report_lists_and_the_default_for_what_i
 # --- the one-rank watcher ------------------------------------------------------------------
 
 
+@needs_server
 def test_the_watcher_adopts_matches_and_recomputes_with_its_own(tmp_path):
     stream = judged_by(tmp_path)
     folder = stream.incidents_file.parent
@@ -192,6 +200,7 @@ def test_the_watcher_adopts_matches_and_recomputes_with_its_own(tmp_path):
     assert set(refused["top_k"].values()) == {2}
 
 
+@needs_server
 def test_a_watcher_that_adopted_keeps_the_servers_thresholds_when_it_has_to_judge_here(tmp_path):
     stream = judged_by(tmp_path)
     folder = stream.incidents_file.parent
@@ -223,6 +232,7 @@ def all_ranks(run: Run, out: Path, **options) -> tuple[dict, str]:
     return evidence, incident_summary(evidence)
 
 
+@needs_server
 def test_the_all_ranks_view_adopts_matches_and_lists_a_refused_rank_as_unknown(tmp_path):
     run = Run(tmp_path, *FAST, "--thresholds", json.dumps(APPLIED))
     for rank in range(2):
@@ -246,15 +256,22 @@ def test_the_all_ranks_view_adopts_matches_and_lists_a_refused_rank_as_unknown(t
         assert f"(other_thresholds): the server applied {name} {APPLIED[name]!r} where {OTHER[name]!r} was asked for" in summary
 
 
+@needs_server
 def test_ranks_judged_by_different_thresholds_are_both_taken_and_the_evidence_says_which(tmp_path):
     run = Run(tmp_path, *FAST, "--thresholds", json.dumps(APPLIED))
     records = everything()
     for rank in range(3):
         run.send(rank, records[:200])
-    # The server comes back with its defaults, and only rank 2 sends again: its report is rebuilt.
+    # The server comes back with its defaults, and only rank 2 sends again: its report is rebuilt. A judge
+    # that starts judges again every rank whose report lists other thresholds, so ranks 0 and 1 are judged
+    # with the defaults too; their reports from the first judge are put back, as a judge stopped before it
+    # reached them leaves them (their stored rows did not change, so those reports are current).
+    first = {rank: run.report_file(rank).read_bytes() for rank in (0, 1)}
     run.restart(*FAST)
     run.send(2, records[200:])
     assert run.server.terminate() == 0
+    for rank, report in first.items():
+        run.report_file(rank).write_bytes(report)
 
     evidence, summary = all_ranks(run, tmp_path / "all.json")
     assert evidence["judged_ranks"] == [0, 1, 2]
@@ -277,6 +294,7 @@ def test_ranks_judged_by_different_thresholds_are_both_taken_and_the_evidence_sa
 # --- the command line ----------------------------------------------------------------------
 
 
+@needs_server
 def test_the_command_line_gives_only_the_thresholds_typed(tmp_path):
     run = Run(tmp_path, *FAST, "--thresholds", json.dumps(APPLIED))
     for rank in range(2):
@@ -311,6 +329,7 @@ def test_the_command_line_gives_only_the_thresholds_typed(tmp_path):
     (tuple(flags(APPLIED)), "server", "current"),
     (("--starve-window", "50"), "python", "other_thresholds"),
 ], ids=["adopt", "match", "refuse"])
+@needs_server
 def test_the_command_lines_watcher_of_one_rank(tmp_path, typed, source, state):
     folder = judged_by(tmp_path).incidents_file.parent
     out = tmp_path / "w.json"
@@ -318,9 +337,7 @@ def test_the_command_lines_watcher_of_one_rank(tmp_path, typed, source, state):
     process = subprocess.Popen(
         [sys.executable, "-m", "tensorquill", str(folder), "--watch", "--interval", "0.2", "-o", str(out), *typed],
         cwd=tmp_path, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
-        # Since Nov 17, 2026 `--watch` needs the Rust detectors' binary before its first look: it is told where
-        # the binary this test's server runs from is, as an installed tensorquill-server would be found.
-        env={"TENSORQUILL_SERVER_BIN": str(BINARY), **os.environ},
+        env=child_env(),
     )
     try:
         deadline = time.monotonic() + 60
@@ -349,9 +366,8 @@ def test_each_of_the_six_flags_reaches_the_detectors_on_a_local_file(tmp_path):
     def local(**options):
         return tensorquill.build_evidence(everything(), records_file=capture, **options)
 
-    # `--detectors python` is typed for the first half: it holds each flag to what `build_evidence` gives
-    # with the same option, and that is the Python detectors'. Until Nov 17, 2026 they were the command
-    # line's default for one read; now it is `auto`, which is Rust wherever this file can run.
+    # `--detectors python` (the default and only value) is typed: it holds each flag to what `build_evidence`
+    # gives with the same option, and that is the Python detectors'.
     python = ("--detectors", "python")
     done = cli(str(capture), "-o", str(tmp_path / "five.json"), *python, *flags(APPLIED), cwd=tmp_path)
     assert done.returncode == 0, done.stderr
@@ -367,17 +383,9 @@ def test_each_of_the_six_flags_reaches_the_detectors_on_a_local_file(tmp_path):
     done = cli(str(capture), "-o", str(tmp_path / "none.json"), *python, cwd=tmp_path)
     written = json.loads((tmp_path / "none.json").read_text(encoding="utf-8"))
     assert text(written) == text(local())
-    # With no `--detectors` the read is `auto`: the Rust detectors here, saying so and warning of nothing.
-    auto = cli(str(capture), "-o", str(tmp_path / "auto.json"), *flags(APPLIED), cwd=tmp_path)
+    # With no `--detectors` the read is the Python detectors' all the same, warning of nothing.
+    untyped = cli(str(capture), "-o", str(tmp_path / "untyped.json"), *flags(APPLIED), cwd=tmp_path)
     # Not `stderr == ""`: another library may warn there (PyTorch does when NumPy is not installed).
-    assert auto.returncode == 0 and "Python detectors" not in auto.stderr and "tensorquill" not in auto.stderr, auto.stderr
-    typed = cli(str(capture), "-o", str(tmp_path / "typed.json"), "--detectors", "rust", *flags(APPLIED), cwd=tmp_path)
-    assert typed.returncode == 0, typed.stderr
-    assert text(json.loads((tmp_path / "auto.json").read_text(encoding="utf-8"))) == text(
-        json.loads((tmp_path / "typed.json").read_text(encoding="utf-8")))
-    # The same six through the Rust detectors.
-    rust = cli(str(capture), "-o", str(tmp_path / "rust.json"), "--detectors", "rust", *flags(APPLIED), cwd=tmp_path)
-    assert rust.returncode == 0, rust.stderr
-    written = json.loads((tmp_path / "rust.json").read_text(encoding="utf-8"))
-    assert written.pop("detectors") == "rust"
-    assert differences(local(**APPLIED), written, "evidence") == []
+    assert untyped.returncode == 0 and "tensorquill" not in untyped.stderr, untyped.stderr
+    written = json.loads((tmp_path / "untyped.json").read_text(encoding="utf-8"))
+    assert "detectors" not in written and text(written) == text(local(**APPLIED))

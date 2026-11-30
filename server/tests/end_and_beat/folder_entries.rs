@@ -39,7 +39,7 @@ fn the_lines_skipped_and_left_out_are_in_the_rank_s_entry_only_when_not_zero() {
     );
     // A run state over a status with counts is as before: the counts are a count only.
     let reports: BTreeMap<i32, RankReport> = BTreeMap::new();
-    let state = tensorquill_server::watchdog::run_state(&status, &reports, true);
+    let state = tensorquill_server::watchdog::run_state(&status, &reports);
     assert!(state["reasons"]
         .as_array()
         .unwrap()

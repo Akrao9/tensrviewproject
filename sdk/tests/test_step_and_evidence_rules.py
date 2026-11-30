@@ -390,21 +390,17 @@ def test_the_store_view_keeps_each_ranks_skipped_updates_from_its_report(tmp_pat
     assert evidence["skipped_updates_by_rank"] == [{"rank": 0, "skipped_updates": {"caller": 1, "scaler": 0, "both": 0}}]
 
 
-def test_the_rust_path_says_what_the_python_path_says_of_skips_and_unread_gradients():
-    from tensorquill.server_detect import rust_ready
-
-    try:
-        rust_ready()
-    except RuntimeError as error:
-        pytest.skip(str(error))
+def test_skips_and_unread_gradients_in_one_run():
+    """A caller's skip with a non-finite total gradient, beside a gradient never read: the skips are
+    counted, the unread parameter is not judged for stalled weights, and grad_spike is unavailable. The
+    Rust detectors gave the same until they were retired."""
     rows = _rows([{"step": s, "grad_norm": 1.0, "grad_norms": {"blk.weight": 1.0},
                    **({"step_skipped": True, "step_skipped_by": "caller", "grad_norm": "nan"} if s == 3 else {})}
                   for s in range(6)])
     rows[0]["grads_not_read"] = {"emb.weight": "a sparse gradient"}
-    python, rust = ev.build_evidence(rows), ev.build_evidence(rows, detectors="rust")
-    assert rust["skipped_updates"] == python["skipped_updates"] == {
+    found = ev.build_evidence(rows)
+    assert found["skipped_updates"] == {
         "caller": 1, "scaler": 0, "both": 0,
         "non_finite_gradients": {"steps": 1, "first_step": 3, "gradients": ["<total>"]}}
-    for found in (python, rust):
-        assert found["kind_checks"]["stalled_weights"].get("parameters_not_judged") == ["emb.weight"]
-        assert found["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert found["kind_checks"]["stalled_weights"].get("parameters_not_judged") == ["emb.weight"]
+    assert found["kind_checks"]["grad_spike"]["value"] == "unavailable"

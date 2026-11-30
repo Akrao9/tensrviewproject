@@ -4,14 +4,14 @@
 //! **What it is for.** From 0.1.0's one-engine work the detectors run in Python (`RankJudge`), outside the
 //! server, and the store keeps one writer, the server (D3). The judge reads the store's parts, judges them,
 //! and gives the server two things: a rank's report (`PUT /v1/judge/runs/{run_id}/ranks/{rank}/report`),
-//! which the server stores as the rank's `incidents.json` and judges the run state by, as it does its own
-//! detectors' report; and a run's cross-rank object (`PUT /v1/judge/runs/{run_id}/cross-rank`), which it
+//! which the server stores as the rank's `incidents.json` and judges the run state by (as it did its own
+//! detectors' report until they were taken out, Nov 30, 2026); and a run's cross-rank object (`PUT /v1/judge/runs/{run_id}/cross-rank`), which it
 //! writes into every status of the run.
 //!
 //! **Off unless asked.** The intake is on only when `TENSORQUILL_JUDGE_TOKEN` holds a token at the start
 //! (at least [`TOKEN_MIN`] characters, each printable ASCII other than a space), and then only on a server
-//! started with `--no-detect` and `--http-listen` that holds the store's ingest role; otherwise the start
-//! stops with a line saying what is missing. Without the token a `PUT` on either path answers `404` and nothing
+//! started with `--http-listen` that holds the store's ingest role; otherwise the start stops with a line saying
+//! what is missing. (Until Nov 30, 2026 it also needed `--no-detect`, which changes nothing since.) Without the token a `PUT` on either path answers `404` and nothing
 //! else changes (every other request is answered as by a server without the intake). `/v1/status` says which
 //! (`judge_intake`).
 //!
@@ -130,7 +130,7 @@ pub trait JudgeIntake: Send + Sync {
 
 /// What the intake keeps of a report's text once it passes [`read_report`]: where it stops, and what the run
 /// state reads of it (its incidents' kinds, and its `not_checked` entries' `check`, as
-/// [`crate::watchdog::RankReport::of_document`] takes them).
+/// [`crate::watchdog::RankReport::of_names`] takes them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportFacts {
     pub attempt: i64,

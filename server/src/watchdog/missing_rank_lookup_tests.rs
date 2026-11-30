@@ -146,7 +146,7 @@ fn documents((world, _, seen, declared, judged_at): &Case) -> (String, String) {
     let dog = fleet(*world, seen, *declared, t0);
     let now = at(t0, *judged_at);
     let mut status = status_of(&dog, now);
-    let state = run_state(&status, &reports_for(seen), true);
+    let state = run_state(&status, &reports_for(seen));
     // Round 7 of lane FR-4 carries a rank's last refused batch (`last_refused`, in `restart`): the bytes are
     // taken without it, every other byte as it was.
     for carry in status["restart"].as_array_mut().into_iter().flatten() {
@@ -209,7 +209,7 @@ fn lock_hold_timings() {
             let status = status_of(&dog, now);
             let reports = reports_for(&seen);
             let state = median_ms(runs, || {
-                std::hint::black_box(run_state(&status, &reports, true));
+                std::hint::black_box(run_state(&status, &reports));
             });
             println!(
                 "world {world:>5}, {:>11}: {:>5} seen; lock held {held:.3} ms; statuses() {pass:.3} ms; run_state {state:.3} ms",
@@ -242,11 +242,16 @@ fn held_for_status(dog: &Watchdog, now: Instant) -> usize {
 /// others in `ranks_omitted`. Checked when they were retaken: each of the seven cuts a list of more
 /// than 1,000 ranks (2,584 or 2,582 missing ranks counted, 1,448 to 2,830 unknown ones), and none of
 /// the other 27, every case of world 512 or less among them, cuts any.
+///
+/// Sixteen run states were taken again on Nov 30, 2026 (lane 4R, the server's detectors taken out): the
+/// `ranks_unknown` reason's detail ends with `watchdog::NO_JUDGE` now, where it ended with nothing for a server
+/// with detectors. Checked when they were retaken: each grew by that text's 147 bytes and no more, the
+/// seventeenth (a world of 1 with no rank seen) has no such reason and is unchanged, and no status changed.
 const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
-    (1, true, 1, true, 400, "1223:e003d7fce7c72736", "371:a1d2652f4b8bc9c9"),
+    (1, true, 1, true, 400, "1223:e003d7fce7c72736", "518:66648ae466f72eb6"),
     (1, false, 0, true, 400, "331:15179483c82d6405", "108:3f785a961528264b"),
-    (8, true, 7, true, 400, "5085:82608f7e9bb17c6b", "779:2fc696b7d1f3c5d1"),
-    (8, false, 1, true, 400, "1347:b7233eb92b17e04b", "529:6f211b74fe7ecc7c"),
+    (8, true, 7, true, 400, "5085:82608f7e9bb17c6b", "926:6bca31acfea4d17a"),
+    (8, false, 1, true, 400, "1347:b7233eb92b17e04b", "676:39d32c32491a424d"),
     (
         64,
         true,
@@ -254,9 +259,9 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "34349:30b96943cd940a9a",
-        "891:d05fb849631b5937",
+        "1038:3ef61c6028a5daca",
     ),
-    (64, false, 8, true, 400, "5831:bead73de2da542c8", "607:a130b11d64279cfe"),
+    (64, false, 8, true, 400, "5831:bead73de2da542c8", "754:0a9685a4d2ab79c3"),
     (
         512,
         true,
@@ -264,7 +269,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "269766:956dfbd746d7ec46",
-        "1983:b82bc65798191ef2",
+        "2130:ff74a0e47740bc6d",
     ),
     (
         512,
@@ -273,7 +278,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "42416:ad27fe6f54849a6f",
-        "2491:ce7f8b9c5118b2ed",
+        "2638:8af1f9455f93fc0e",
     ),
     (
         4096,
@@ -282,7 +287,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "2164038:1bbe9d6b7460e2e0",
-        "5699:bc7a326935e704e1",
+        "5846:6f6f6a64c68198fc",
     ),
     (
         4096,
@@ -291,7 +296,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "317288:355b8e288a420fab",
-        "4737:0c9803a3efbd4099",
+        "4884:8f2bc0212229ad1c",
     ),
     (
         64,
@@ -300,7 +305,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "35045:b91077196cdc8d8c",
-        "912:5d2f6ae67ae83253",
+        "1059:5642568524b59490",
     ),
     (
         64,
@@ -309,9 +314,9 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         false,
         400,
         "5823:013e4c395045e596",
-        "601:6606fb7934b885f4",
+        "748:a1163231818f1143",
     ),
-    (64, false, 8, true, 200, "4627:e1eed769876e8391", "357:3b54ae8eab89d65e"),
+    (64, false, 8, true, 200, "4627:e1eed769876e8391", "504:dfd0c0096d550bd7"),
     (
         64,
         true,
@@ -319,7 +324,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         200,
         "30153:65f4a90c5e0c07bf",
-        "755:fc577581c2452f5f",
+        "902:0c0393f754d897ee",
     ),
     (
         4096,
@@ -328,7 +333,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         false,
         400,
         "317288:9f2846b3511a0607",
-        "4737:784261886b830bcb",
+        "4884:009c80b44c050588",
     ),
     (
         4096,
@@ -337,7 +342,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         200,
         "303791:02a67843428ed4d9",
-        "4737:0c9803a3efbd4099",
+        "4884:8f2bc0212229ad1c",
     ),
     (
         4096,
@@ -346,7 +351,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         200,
         "2123513:2742447490cf087d",
-        "5699:bc7a326935e704e1",
+        "5846:6f6f6a64c68198fc",
     ),
 ];
 

@@ -1802,7 +1802,8 @@ impl RankView {
     }
 }
 
-/// The cutoffs of `resolve` (`detect.rs`) over a rank's whole order, each attempt with its first
+/// The cutoffs of `resolve_attempts` (`evidence.py`; the server's `detect.rs` had a `resolve` that gave the same until
+/// Nov 30, 2026) over a rank's whole order, each attempt with its first
 /// training step or none: an attempt with no training row (only scalar-only rows) cuts nothing and
 /// still takes the cutoff of the attempts after it, as `resolve_attempts` in `evidence.py` gives it.
 fn cutoffs(order: &[(i64, Option<i64>)]) -> HashMap<i64, Option<i64>> {
@@ -5318,8 +5319,10 @@ mod tests {
     fn the_cutoffs_are_resolves_and_an_attempt_of_scalar_rows_only_cuts_nothing() {
         let cut = cutoffs(&[(1, Some(0)), (2, None), (3, Some(6))]);
         assert_eq!((cut[&1], cut[&2], cut[&3]), (Some(6), Some(6), None));
-        let resolved = crate::detect::resolve(&[(1, 0), (3, 6)]);
-        assert_eq!((resolved[&1], resolved[&3]), (cut[&1], cut[&3]));
+        // As `resolve_attempts` in `evidence.py` gives them, and as `detect.rs`'s `resolve` gave them while the server
+        // had detectors (compared here until Nov 30, 2026): each attempt is cut at the first step of the next.
+        let both = cutoffs(&[(1, Some(0)), (3, Some(6))]);
+        assert_eq!((both[&1], both[&3]), (Some(6), None));
     }
 
     #[test]

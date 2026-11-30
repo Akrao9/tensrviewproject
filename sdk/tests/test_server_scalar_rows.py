@@ -362,15 +362,16 @@ def run_scenario(tmp_path: Path, run_id: str, batches: list[list[dict]]) -> None
     try:
         acked = send(server, run_id, batches)
         assert acked[-1] == 31, f"acknowledged to the end of the file: {acked}"
-        report = wait_for(store / "runs" / run_id / "rank=0" / "incidents.json",
-                          lambda report: report.get("last_step") == 29, "incidents.json")
         status = wait_for(store / "runs" / run_id / "watchdog.json",
                           lambda status: status["ranks"] and status["ranks"][0].get("last_step") == 29,
                           "watchdog.json")
     finally:
         err = server.close()
     assert stored_steps(store, run_id) == list(range(30)), "every training step and nothing at 500"
-    assert report["steps"] == 30, report
+    # What Python's reader of the store (`evidence.load_records`) reads: steps 0 to 29, each once.
+    from tensorquill import evidence as ev
+
+    assert [int(r["step"]) for r in ev.load_records(store / "runs" / run_id)] == list(range(30))
     entry = status["ranks"][0]
     assert entry["dropped_rows"] == 1, entry
     assert entry["dropped_row_keys"] == {"unsupported_schema_version": 1}, entry

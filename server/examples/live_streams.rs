@@ -25,10 +25,12 @@
 //! (`Storage::read_part`).
 //!
 //! Timed per batch: from sending it to its acknowledgement (the server stores the part first;
-//! a rank's first batch is shown apart, since later ones can wait behind the detectors),
-//! and, with `--store`, from the acknowledgement until the rank's `incidents.json` covers the
-//! batch. Start the server with `--flush-steps` equal to the source's rows per part, so each
-//! message is one flush. The client decodes Parquet and encodes Flight on the same machine,
+//! a rank's first batch is shown apart, since it reads the rank's watermark from the store), and,
+//! with `--store`, from the acknowledgement until the rank's `incidents.json` covers the batch. Since
+//! Nov 30, 2026 the server has no detectors of its own and that file is the judge's: start the server
+//! with `python -m tensorquill serve` for that timing (a bare server writes none, and every batch is
+//! counted as not reported on). Start the server with `--flush-steps` equal to the source's rows per
+//! part, so each message is one flush. The client decodes Parquet and encodes Flight on the same machine,
 //! so it takes cores from the server it is timing; when paced, it prepares a batch in the
 //! second before the batch is due, which is after the server has dealt with the one before.
 //!
@@ -62,7 +64,7 @@ struct Args {
     run_id: String,
     /// The server, as http://host:port.
     endpoint: String,
-    /// The server's store, to time how long after an acknowledgement incidents.json covers the batch.
+    /// The server's store, to time how long after an acknowledgement the judge's incidents.json covers the batch.
     #[arg(long)]
     store: Option<PathBuf>,
     /// Send this many ranks, numbered from 0 (default: the source's ranks under their own
@@ -444,8 +446,8 @@ async fn main() -> Result<(), Error> {
         steps as f64 / seconds,
         steps / ranks.len().max(1)
     );
-    // A rank's first batch finds no part of its own being judged; a later one waits for
-    // the detectors to finish with the part before it, which after a restart is a rebuild.
+    // A rank's first batch reads the rank's watermark from the store; a later one does not. (Until
+    // Nov 30, 2026 a later one also waited for the server's detectors to finish with the part before it.)
     let budget = args.budget_ms;
     let first_ack = spread(
         "a rank's first batch, sent to acknowledged (stored)",
