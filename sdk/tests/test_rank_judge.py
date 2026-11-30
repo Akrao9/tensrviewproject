@@ -29,6 +29,7 @@ comparison with the server's detectors needs it and the binary.
 
 from __future__ import annotations
 
+import copy
 import functools
 import gc
 import importlib.util
@@ -396,33 +397,46 @@ def test_a_trend_kept_as_points_come_is_the_whole_series_trend_at_every_length_a
                 series.add(step, value)
                 steps.append(step)
                 values.append(value)
+            if case % 3 == 0 and rng.random() < 0.3:
+                series.made = None  # as a call cut short leaves it: the thirds are sorted again
             assert series.trend() == ev.robust_trend(steps, values), (case, len(values))
 
 
 def test_the_work_of_a_feed_and_its_look_does_not_grow_with_the_records_fed_before(monkeypatch):
-    """Counted: the records each state is handed, the values a trend sorts in (`bisect.insort`) and
-    the comparisons of replica observations made, for 100 new records after 100 and after 2,000."""
+    """Counted: the records each state is handed, and the points the trends take in, one at a time
+    (`bisect.insort`) and by sorting (every item `sorted` sorts in the evidence module), for 100 new
+    records after 1,000 and after 3,000."""
 
     def work(history: int) -> tuple[int, int]:
         judge = ev.RankJudge()
         for start in range(0, history, 500):
             judge.feed([_probed(s) for s in range(start, min(history, start + 500))])
         judge.evidence()
-        counted = {"records": 0, "sorted_in": 0}
+        counted = {"records": 0, "sorted_in": 0, "sorted": 0}
         real = ev.bisect.insort
         monkeypatch.setattr(ev.bisect, "insort", lambda *a, **k: counted.__setitem__(
             "sorted_in", counted["sorted_in"] + 1) or real(*a, **k))
+
+        def sorting(items, **k):
+            items = list(items)
+            counted["sorted"] += len(items)
+            return sorted(items, **k)
+
+        monkeypatch.setattr(ev, "sorted", sorting, raising=False)
         fed: dict[str, int] = {}
         _count_feeds(monkeypatch, judge, fed)
         judge.feed([_probed(s) for s in range(history, history + 100)])
         judge.evidence()
         monkeypatch.undo()
-        return sum(fed.values()), counted["sorted_in"]
+        return sum(fed.values()), counted["sorted_in"], counted["sorted"]
 
-    small, large = work(100), work(2_000)
+    # 100 new points are fewer than an eighth of either series, so each is taken in point by point.
+    small, large = work(1_000), work(3_000)
     assert small[0] == large[0]
-    # The thirds of a trend move by about a third of the new points each: not by the history.
+    # The thirds of a trend move by about a third of the new points each: not by the history; and no
+    # trend is sorted again (what else the look sorts does not grow with the history either).
     assert large[1] <= small[1] + 10, (small, large)
+    assert large[2] <= small[2] + 10, (small, large)
 
 
 def _reachable(root) -> list[object]:
@@ -614,14 +628,14 @@ def test_an_error_while_the_evidence_is_built_does_not_stop_the_judge(monkeypatc
     assert memo.path == ("incremental", 60)
 
 
-def test_a_trend_cut_short_by_an_error_goes_on_from_where_it_was(monkeypatch):
+def test_a_trend_cut_short_by_an_error_is_sorted_again_at_the_next_look(monkeypatch):
     """A trend's sorted thirds hold their points at every statement: an error inside `trend` (here
     from `bisect.insort` on its fifth call) leaves them whole, and the next look gives the trend of
     the whole series."""
     judge = ev.RankJudge()
-    judge.feed([_probed(s) for s in range(60)])
+    judge.feed([_probed(s) for s in range(120)])
     judge.evidence()
-    judge.feed([_probed(s) for s in range(60, 120)])
+    judge.feed([_probed(s) for s in range(120, 130)])  # fewer than an eighth: taken in point by point
     real, calls = ev.bisect.insort, []
 
     def failing(*args, **kwargs):
@@ -634,7 +648,7 @@ def test_a_trend_cut_short_by_an_error_goes_on_from_where_it_was(monkeypatch):
     with pytest.raises(MemoryError):
         judge.evidence()
     assert judge._error is None
-    assert _text(judge.evidence()) == _full([_probed(s) for s in range(120)])
+    assert _text(judge.evidence()) == _full([_probed(s) for s in range(130)])
 
 
 # --- feed_all ----------------------------------------------------------------------------------
@@ -679,8 +693,10 @@ INTERLEAVED = {
                                         *(_record(s, 1) for s in range(90, 100))],
     "late rows a later attempt replaced": [*(_record(s, 1) for s in range(40)), *(_record(s, 2) for s in range(30, 60)),
                                            *(_record(s, 1) for s in range(40, 45))],
-    "a step written twice and steps that go back": [*(_record(s) for s in range(30)), _record(12), _record(29),
-                                                     *(_record(s) for s in range(25, 50))],
+    # The rows written again are other rows (another seed), so the order they are judged in shows.
+    "a step written twice and steps that go back": [*(_record(s) for s in range(30)), _record(12, seed=1),
+                                                     _record(29, seed=1), *(_record(s, seed=1) for s in range(25, 30)),
+                                                     *(_record(s) for s in range(30, 50))],
     "a restart of the numbering": [*(_record(s, 1) for s in range(50)), *(_record(s, 2) for s in range(0, 30))],
     "the smallest case": [_record(0), _record(1), _record(0)],
 }
@@ -798,8 +814,8 @@ EXPECTED_FROM_THE_BASE = {
         "incidents": [["starved_experts", 42], ["repeated_steps", 12]], "not_checked": [], "state": "unhealthy",
         "samples": 114,
         "gradient_trend": {"series": "clip_grad_norm", "points": 57, "first_step": 0, "last_step": 49,
-                           "first": 1.1600083856754064, "last": 1.1567841457596155, "growth": 0.9972205029242839,
-                           "per_100_steps": -0.008966119599084079}},
+                           "first": 1.163070930447879, "last": 1.1567841457596155, "growth": 0.9945946678541415,
+                           "per_100_steps": -0.01743655530922101}},
     "the smallest case": {"incidents": [["repeated_steps", 0]], "not_checked": [], "state": "unhealthy", "samples": 6},
 }
 
@@ -942,3 +958,286 @@ def test_feed_all_holds_one_chunk_of_records_at_a_time():
     one = ev.RankJudge(samples=False)
     one.feed(plain)
     assert _text(judge.evidence()) == _text(one.evidence())
+
+
+# --- a look cut short -------------------------------------------------------------------------
+
+
+class _Interrupt(BaseException):
+    """Raised from a trace function, as a KeyboardInterrupt or a signal handler's error can land."""
+
+
+def _cut_at(code, line: int, hit: int):
+    """A trace function that raises `_Interrupt` at the `hit`-th line event of `line` in `code`."""
+    seen = [0]
+
+    def local(frame, event, arg):
+        if event == "line" and frame.f_lineno == line:
+            seen[0] += 1
+            if seen[0] == hit:
+                raise _Interrupt(f"line {line}, hit {hit}")
+        return local
+
+    return lambda frame, event, arg: local if frame.f_code is code else None, seen
+
+
+def _lines(function) -> list[int]:
+    code = function.__code__
+    return sorted({line for _, _, line in code.co_lines() if line is not None and line > code.co_firstlineno})
+
+
+def _generated_seed() -> list[dict]:
+    import record_generator
+
+    case = record_generator.generate(9)  # a healthy run with a planted attention logit growth: probes, trends
+    return [json.loads(line) for line in case.files()[case.ranks[0]].splitlines() if line.strip()]
+
+
+def _replica_rank_0() -> list[dict]:
+    return [r for r in dict(_fixture_sets())["replica/attribution_cases.json/cases/three_ranks_two_to_one/records"]
+            if r.get("rank", 0) == 0]
+
+
+BUILDERS = {
+    # the function, and the lists (with the records judged before the look cut short) it is cut on
+    "_TrendSeries.trend": (ev._TrendSeries.trend, ("probed", "everything", "generated seed")),
+    "_ReplicaObservations.result": (ev._ReplicaObservations.result, ("replica",)),
+    "_ReplicaObservations._compare": (ev._ReplicaObservations._compare, ("replica",)),
+    "_RepeatedSteps.result": (ev._RepeatedSteps.result, ("resumes",)),
+    "_RepeatedSteps._work_out": (ev._RepeatedSteps._work_out, ("resumes",)),
+}
+
+
+def _cut_lists() -> dict[str, tuple[list[dict], int, int]]:
+    """Each list, with where its first look is (0: none) and where the look cut short is."""
+    probed = [_probed(s) for s in range(150)]
+    resumes = _golden_sets()["resumes, 9 attempts written"]
+    return {"probed": (probed, 60, 120), "everything": (_golden_sets()["everything"], 100, 200),
+            "generated seed": (_generated_seed(), 60, 120), "replica": (_replica_rank_0(), 0, 1),
+            "resumes": (resumes, 0, len(resumes))}
+
+
+@pytest.mark.parametrize("builder", list(BUILDERS))
+def test_a_look_cut_short_anywhere_in_a_builder_leaves_the_next_look_right(builder):
+    """A builder that keeps state between looks (a trend's sorted thirds, the replica comparison,
+    the repeated steps) cut short at each of its lines in turn, at the 1st, 2nd and 6th time the line
+    runs, by an exception raised there (a `BaseException`, as a `KeyboardInterrupt` is): the judge is
+    not stopped, and the next look, through `evidence` and through a watcher's `_build_evidence`,
+    gives what `build_evidence` gives; so does a look after the rest of the records."""
+    function, lists = BUILDERS[builder]
+    cut = 0
+    for name in lists:
+        records, first, look = _cut_lists()[name]
+        judge, memo = ev.RankJudge(), ev._Incremental()
+        if first:
+            judge.feed(records[:first])
+            judge.evidence()
+            ev._build_evidence(records[:first], memo)
+        if judge.feed(records[first:look]) != "ok":  # a whole-run fact changed: judged again in one feed
+            judge = ev.RankJudge()
+            judge.feed(records[:look])
+        want, last = _full(records[:look]), _full(records)
+        for line in _lines(function):
+            for hit in (1, 2, 6):
+                tracer, seen = _cut_at(function.__code__, line, hit)
+                cut_judge, cut_memo = copy.deepcopy(judge), copy.deepcopy(memo)
+                ran = 0
+                for look_at in (cut_judge.evidence, lambda: ev._build_evidence(records[:look], cut_memo)):
+                    sys.settrace(tracer)
+                    try:
+                        look_at()
+                    except _Interrupt:
+                        cut += 1
+                    finally:
+                        sys.settrace(None)
+                    ran, seen[0] = max(ran, seen[0]), 0
+                assert cut_judge._error is None
+                assert _text(cut_judge.evidence()) == want, (builder, name, line, hit)
+                assert _text(ev._build_evidence(records[:look], cut_memo)) == want, (builder, name, line, hit)
+                if look < len(records) and cut_judge.feed(records[look:]) == "ok":
+                    assert _text(cut_judge.evidence()) == last, (builder, name, line, hit)
+                if ran < hit:
+                    break  # the line runs fewer times than this: no later hit either
+    assert cut >= 3, cut
+
+
+# --- a caller that reuses or changes its record maps ------------------------------------------------
+
+
+def _reusing(chunks):
+    """Chunks made in the same dict objects each time: each map cleared and filled again."""
+    pool = [{} for _ in range(max(len(c) for c in chunks))]
+
+    def given():
+        for chunk in chunks:
+            for slot, record in zip(pool, chunk):
+                slot.clear()
+                slot.update(json.loads(json.dumps(record, default=str)))
+            yield pool[:len(chunk)]
+
+    return given
+
+
+def _wrecking(chunks):
+    """Fresh chunks, each one's every nested map and list changed in place before the next is given."""
+    def given():
+        before = None
+        for chunk in chunks:
+            if before is not None:
+                for record in before:
+                    for value in record.values():
+                        _wreck(value)
+            before = json.loads(json.dumps(chunk, default=str))
+            yield before
+
+    return given
+
+
+@pytest.mark.parametrize("caller", [_reusing, _wrecking], ids=["reuses its maps", "changes the chunk before"])
+@pytest.mark.parametrize("size", [1, 7])
+def test_feed_all_holds_its_own_copy_of_what_it_keeps_across_a_chunk(caller, size):
+    """What `feed_all` holds across a chunk boundary (the pending row of the resume rules, an attempt
+    held whole) is its own copy: a caller that reuses its record maps for the next chunk, or changes
+    the chunk before in place, gets what `build_evidence` gives on clean copies. Every golden set,
+    fixture list and interleaved list, by rank where one holds several."""
+    compared = 0
+    for name, records in _every_list().items():
+        clean = json.loads(json.dumps(records, default=str))
+        for options in _variants(clean):
+            want = _full(clean, **options)
+            if want.startswith(("ValueError", "MalformedRecordError")):
+                continue
+            chunks = [clean[i:i + size] for i in range(0, len(clean), size)]
+            judge = ev.RankJudge(**options)
+            judge.feed_all(caller(chunks))
+            assert _text(judge.evidence()) == want, (name, options)
+            compared += 1
+    assert compared > 500
+
+
+def test_feed_all_holds_no_record_of_the_caller_s_across_a_chunk():
+    """Counted with weak references: when the caller makes a chunk, none of the records it gave
+    before is alive (the caller holding none), as the docstring says."""
+    refs: list[weakref.ref] = []
+    most = 0
+
+    def chunks():
+        nonlocal most
+        for start in range(0, 3_000, 100):
+            most = max(most, sum(ref() is not None for ref in refs))
+            made = _Chunk(_Row({**_record(s), "padding": [0.0] * 8}) for s in range(start, start + 100))
+            refs.extend(weakref.ref(r) for r in made)
+            yield made
+            del made
+
+    ev.RankJudge(samples=False).feed_all(chunks)
+    assert most == 0, most
+
+
+def test_feed_all_refuses_a_second_reading_without_a_replica_observation_the_first_had():
+    """The first reading judges the replica observations and gathered spreads (`_arrival_mark`):
+    a second reading that drops one is refused, not judged half with each."""
+    records = dict(_fixture_sets())["replica/attribution_cases.json/cases/two_ranks_differ/records"]
+    reads = []
+
+    def chunks():
+        reads.append(1)
+        given = [dict(r) for r in records]
+        if len(reads) > 1:
+            given = [{k: v for k, v in r.items() if k != "replica"} for r in given]
+        return iter([given])
+
+    judge = ev.RankJudge(rank=0)
+    with pytest.raises(RuntimeError, match="other records"):
+        judge.feed_all(chunks)
+
+
+# --- a trend's new points: one at a time, or sorted again --------------------------------------
+
+
+def _taken_in(monkeypatch, series) -> tuple[int, int]:
+    """The points `series.trend()` takes in one at a time (`bisect.insort`) and by sorting."""
+    counted = [0, 0]
+    real = ev.bisect.insort
+    monkeypatch.setattr(ev.bisect, "insort", lambda *a, **k: counted.__setitem__(0, counted[0] + 1) or real(*a, **k))
+
+    def sorting(items, **k):
+        items = list(items)
+        counted[1] += len(items)
+        return sorted(items, **k)
+
+    monkeypatch.setattr(ev, "sorted", sorting, raising=False)
+    try:
+        series.trend()
+    finally:
+        monkeypatch.undo()
+    return counted[0], counted[1]
+
+
+def _series(points: int, start: int = 0):
+    rng = random.Random(points)
+    series = ev._TrendSeries()
+    for step in range(start, start + points):
+        series.add(step, rng.random())
+    return series
+
+
+def test_a_few_new_points_are_taken_in_one_at_a_time_whatever_the_series_holds(monkeypatch):
+    """100 new points on a series of 10,000 and of 30,000: about 133 taken in one at a time (100 into
+    the last third, a third of them into the first), none sorted; the same work on either."""
+    work = []
+    for size in (10_000, 30_000):
+        series = _series(size)
+        series.trend()
+        for step in range(size, size + 100):
+            series.add(step, 0.5)
+        work.append(_taken_in(monkeypatch, series))
+        assert series.trend() == ev.robust_trend(series.steps, series.values)
+    assert work[0] == work[1] and work[0][1] == 0 and 100 <= work[0][0] <= 140, work
+
+
+@pytest.mark.parametrize("size,new", [(1_000, 200), (10_000, 500)], ids=["more than an eighth", "more than 400"])
+def test_many_new_points_sort_the_thirds_again(monkeypatch, size, new):
+    """More than an eighth of the series new, or more than 400: the two thirds are sorted again, and
+    no point is taken in one at a time."""
+    series = _series(size)
+    series.trend()
+    for step in range(size, size + new):
+        series.add(step, 0.5)
+    one_at_a_time, sorted_again = _taken_in(monkeypatch, series)
+    total = size + new
+    assert one_at_a_time == 0 and sorted_again == 2 * (total // 3), (one_at_a_time, sorted_again)
+    assert series.trend() == ev.robust_trend(series.steps, series.values)
+
+
+def test_a_look_cut_short_while_it_takes_in_a_few_points_one_at_a_time_is_sorted_again():
+    """120 points (130 - i), a look, 10 more: fewer than an eighth, taken in one at a time; a look cut
+    at each line of those loops, at the 1st, 2nd and 6th time it runs, leaves the next look giving
+    `robust_trend` of the whole series (`last` 22.0; were the cut thirds kept, 21.0)."""
+    import inspect
+
+    lines, first = inspect.getsourcelines(ev._TrendSeries.trend)
+    loops = [first + at for at, text in enumerate(lines)
+             if "bisect.insort" in text or "self.end += 1" in text or "self.start += 1" in text or "del high" in text]
+    assert len(loops) >= 5, loops
+    cut = 0
+    for line in loops:
+        for hit in (1, 2, 6):
+            series = ev._TrendSeries()
+            for i in range(120):
+                series.add(i, 130.0 - i)
+            series.trend()
+            for i in range(120, 130):
+                series.add(i, 130.0 - i)
+            tracer, seen = _cut_at(ev._TrendSeries.trend.__code__, line, hit)
+            sys.settrace(tracer)
+            try:
+                series.trend()
+            except _Interrupt:
+                cut += 1
+            finally:
+                sys.settrace(None)
+            assert series.trend() == ev.robust_trend(series.steps, series.values), (line, hit)
+    expected = ev.robust_trend(list(range(130)), [130.0 - i for i in range(130)])
+    assert expected is not None and expected["last"] == 22.0
+    assert cut >= 6, cut

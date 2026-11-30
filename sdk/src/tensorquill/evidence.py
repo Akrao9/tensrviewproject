@@ -1499,10 +1499,11 @@ def measurement_blocks(records: list[dict[str, Any]]) -> dict[str, dict[str, Any
 
 class _TrendSeries:
     """One series of `robust_trend` fed point by point in step order, with its two thirds kept
-    sorted as the points come (`bisect`), so that the trend is found again only when the series got
-    a point since the last time, and then without sorting the series (lane 1 of the one-engine work;
-    as the server's `trend_computations` counts it). Keeps one step and one value a point.
-    `computations` counts the trends found."""
+    sorted (lane 1 of the one-engine work; as the server's `trend_computations` counts it): the trend
+    is found again only when the series got a point since the last time, the new points taken into
+    the sorted thirds one at a time (`bisect`) when they are few, and the two thirds sorted again
+    when they are many or a call before was cut short (`trend`). Keeps one step and one value a
+    point. `computations` counts the trends found."""
 
     __slots__ = ("steps", "values", "low", "high", "start", "end", "made", "computations")
 
@@ -1512,7 +1513,7 @@ class _TrendSeries:
         self.low: list[float] = []  # values[:len(low)], sorted: the first third
         self.high: list[float] = []  # values[start:end], sorted: the last third
         self.start = self.end = 0
-        self.made: tuple[int, dict[str, Any] | None] = (0, None)
+        self.made: tuple[int, dict[str, Any] | None] | None = (0, None)  # None: a call was cut short
         self.computations = 0
 
     def add(self, step: int, value: float) -> None:
@@ -1523,8 +1524,21 @@ class _TrendSeries:
         """`robust_trend(steps, values)`, the steps being in order."""
         values, steps = self.values, self.steps
         n = len(values)
-        if self.made[0] == n:
-            return copy.copy(self.made[1])
+        made = self.made
+        if made is not None and made[0] == n:
+            return copy.copy(made[1])
+        # Nothing below is kept unless this call ends: an error (`KeyboardInterrupt` too) anywhere after
+        # this line leaves `made` None, and the next call sorts the thirds in again from the points.
+        self.made = None
+        # A call before was cut short, or more than 400 points, or more than an eighth of the series,
+        # came since the last call: the thirds are sorted again, one sort each. Measured on an M1 Pro,
+        # Nov 30, 2026, random values: taking new points in one at a time costs as much as sorting
+        # again at about 300 new points of 6,500 (0.32 ms), 480 of 65,000 (4.0 ms) and 650 of 650,000
+        # (52 ms); one at a time, 8,125 new points of 65,000 took 81 ms against 4.6 ms sorted again.
+        if made is None or n - made[0] > 400 or 8 * (n - made[0]) > n:
+            k = max(1, n // 3)
+            self.low, self.high, self.start, self.end = (
+                (sorted(values[:k]), sorted(values[n - k:]), n - k, n) if n >= TREND_MIN_POINTS else ([], [], 0, 0))
         self.computations += 1
         found = None
         if n >= TREND_MIN_POINTS:
@@ -8761,6 +8775,13 @@ class _Incremental:
 START_OVER = "start_over"
 
 
+def _arrival_mark(record: Mapping[str, Any]) -> int:
+    """Whether a record holds a replica observation (1) and a gathered spread the column holds (2):
+    the two values of a record that `feed_all`'s first reading judges for good (`_ReplicaObservations`),
+    besides its step, attempt, rank and run ID."""
+    return (_observation(record) is not None) | ((_held_spread_table(record) is not None) << 1)
+
+
 def _whole_run_fact(record: Mapping[str, Any]) -> tuple[Any, ...]:
     """What a record says of the whole-run facts (`_router_sizes`, `_gradient_key`): its routers
     with their sizes, in its order, and whether its `clip_grad_norm` holds a value."""
@@ -8845,9 +8866,11 @@ class RankJudge:
     about 0.6 kB a record); the samples took 18, 200 and 2,013 MB.
 
     A look costs what was fed since the last look: each trend takes its new points into its sorted
-    thirds when it is next asked for (`_TrendSeries.trend`), so 64,350 records fed with no look
-    between made the next look take 643 ms (the lane's reviewer, Nov 30, 2026), as against about 7 ms
-    after 650.
+    thirds when it is next asked for (`_TrendSeries.trend`), one at a time while they are at most 400
+    and at most an eighth of the series, else by sorting the two thirds again, near where the two
+    cost the same (the comment there has the figures). 64,350 points taken in one at a time made a
+    look take 643 ms (the lane's reviewer, Nov 30, 2026); sorted again, a series of 65,000 random
+    points takes 4.4 ms (M1 Pro, Nov 30, 2026).
 
     **`feed_all`** judges a rank read twice chunk by chunk, as one feed of every record would, and
     holds one chunk of records at a time: for the judge worker, after "start_over" or at its start.
@@ -8864,12 +8887,15 @@ class RankJudge:
     ranks or runs, a rule that raised, chunks that changed between their readings) stops the judge
     for good: the rules' states may hold part of that feed, so every later `feed`, `feed_all` and
     `evidence` raises that first error, and the caller makes a new judge. An error while the evidence
-    is built (`evidence`, or `build_evidence` and the watcher on a judge they hold) changes no rule
-    state and does not stop the judge: it is raised at that look and the next look builds again, with
-    no rebuild of the rank. The builders that keep anything between looks keep it whole across an
-    error: a trend's sorted thirds hold their points at every statement (`_TrendSeries.trend` goes
-    on from where an error cut it), the replica comparison and the repeated steps are stored only
-    once made. The samples `evidence` hands out are the judge's own list (`_MoeSamples`): a
+    is built (`evidence`, or `build_evidence` and the watcher on a judge they hold; any
+    `BaseException`, a `KeyboardInterrupt` too, wherever it lands) changes no rule state and does not
+    stop the judge: it is raised at that look and the next look builds again, with no rebuild of the
+    rank. What the builders keep between looks is dropped when such an error cuts them short, and
+    worked out again at the next look from the numbers the judge keeps per step: a trend's sorted
+    thirds (marked unfinished before they are touched, sorted again from the series' points at the
+    next call, about 4 ms at 65,000 points), the replica comparison and the repeated steps (each
+    stored in one statement once made, else made again from what is kept: the cost of a look that
+    makes them). The rest of a look's work is made again at every look anyway. The samples `evidence` hands out are the judge's own list (`_MoeSamples`): a
     reader must not change them in place.
     """
 
@@ -8944,18 +8970,31 @@ class RankJudge:
         attempts calls then (10 on the reviewer's mutation lists). An attempt whose own steps go back
         is held whole while it is judged. A store's parts, read attempt by attempt, give neither case.
 
-        Held at any time: the 24 bytes a record, the last row of the step being read (for the resume
-        rules), and lists of references to the records of the chunk being read. Neither reading copies
-        a record: what a rule keeps of one it copies itself, and no rule changes a record. So at a
-        chunk boundary the record maps alive are the caller's: the chunk it is making, and the one
-        before when the caller still holds it.
+        Held at any time: the 24 bytes a record (and a byte, `_arrival_mark`), and references to the
+        records of the chunk being read. Neither reading copies the records it judges and lets go: what
+        a rule keeps of one it copies itself, and no rule changes a record. What is held across a chunk
+        boundary is `feed_all`'s own deep copy: the last row of the step being read (the resume rules
+        read a step's last row once the next step shows), and, on the rare reading of an attempt whose
+        own steps go back, every record of that attempt (a deep copy each). So when the caller makes a
+        chunk, none of the records it gave before is held (counted with weak references,
+        `test_feed_all_holds_no_record_of_the_caller_s_across_a_chunk`): one record of `feed_all`'s
+        own is, and the caller may clear, refill or change its maps for the next chunk. That copy costs:
+        chunks of 1 took about 25% longer than chunks of 650 at 6,500 Granite records (10.1 s against
+        8.1 s, the lane's reviewer, Nov 30, 2026), one deep copy a chunk. Not protected: records inside
+        one chunk that share a nested object the caller overwrites while it is still giving that chunk;
+        only reuse across chunks is.
 
         The second reading is compared with the first, place by place: the number of records of the
         rank, each one's step, attempt, rank and run ID, its routers with their sizes and whether it
-        clips (the whole-run facts), and each record's identity check (`check_identity`) again. Any
-        difference raises `RuntimeError` (an identity error raises `MalformedRecordError`) and stops
-        the judge. Other values are not compared: a second reading that keeps those and changes another
-        value is judged with the values it gives."""
+        clips (the whole-run facts), whether it holds a replica observation and a gathered spread, and
+        each record's identity check (`check_identity`) again. Any difference raises `RuntimeError`
+        (an identity error raises `MalformedRecordError`) and stops the judge. The first reading has
+        judged for good what the states of every attempt read: each record's step, attempt, rank and
+        run ID (superseded rows, repeated steps) and the contents of its replica observation and
+        gathered spread (the replica comparison). Every other value, and the gathered spreads again
+        for `replica_drift`, is judged from the second reading: a second reading that keeps what is
+        compared and changes the contents of an observation or a spread is not refused: it is judged with
+        the first reading's for the replica comparison and the second's for the rest."""
         self._refuse()
         if self._given or self._started or self.state != "ok":
             raise RuntimeError("feed_all judges a rank from its first record: this RankJudge was fed before")
@@ -8979,7 +9018,7 @@ class RankJudge:
                 self._given += 1
                 given.append(item)
             training = self._own(given, held, ranks, runs)
-            given = chunk = None  # type: ignore[assignment]  # let the chunk go before the next is read
+            given = chunk = item = None  # type: ignore[assignment]  # let the chunk go before the next is read
             if training:
                 yield training
             training = None  # type: ignore[assignment]
@@ -8997,7 +9036,7 @@ class RankJudge:
                 index += 1
                 given.append(item)
             training, _ = set_apart_scalars(given)
-            given = chunk = None  # type: ignore[assignment]
+            given = chunk = item = None  # type: ignore[assignment]
             if self.rank is not None:
                 training = [r for r in training if r.get("rank", 0) == self.rank]
             if training:
@@ -9135,6 +9174,7 @@ class RankJudge:
         attempt's records that count are all before the next attempt's first step. An attempt whose
         own steps go back is held whole and put in order (a capture never writes one)."""
         steps, attempts, facts = array("q"), array("q"), array("q")
+        marks = bytearray()  # what of each record the first reading judged for good (`_arrival_mark`)
         attempt_of: dict[Any, int] = {}  # each attempt, numbered in the order it first appears
         lowest: list[list[Any]] = []  # each attempt's lowest step, its first place, and that record's run ID
         ordered: list[bool] = []  # each attempt's steps never go back
@@ -9179,8 +9219,9 @@ class RankJudge:
                 steps.append(step)
                 attempts.append(number)
                 facts.append(number_of_fact)
+                marks.append(_arrival_mark(record))
                 index += 1
-            chunk = None  # type: ignore[assignment]  # let the chunk go before the next is read
+            chunk = record = None  # type: ignore[assignment]  # let the chunk go before the next is read
         if not started:
             return
         self._started = True
@@ -9219,7 +9260,7 @@ class RankJudge:
         counted = [number for number in range(len(lowest)) if lowest[number][0] < cutoff[number]]
         self.run_id: Any = lowest[counted[0]][2] if counted else None
         self._rule_states()
-        same = (attempt_of, facts, fact_of) if verify else None
+        same = (attempt_of, facts, fact_of, marks) if verify else None
         if together and all(ordered):
             self._second(again(), steps, attempts, cutoff, ordered, None, index, same)
         else:
@@ -9241,6 +9282,7 @@ class RankJudge:
                 if place >= total or int(record["step"]) != steps[place] or (same is not None and (
                         same[0].get(record.get("attempt", 0)) != attempts[place]
                         or same[2].get(_whole_run_fact(record)) != same[1][place]
+                        or _arrival_mark(record) != same[3][place]
                         or int(record.get("rank", 0)) != rank or _run_of(record) not in self._runs)):
                     raise RuntimeError("feed_all's chunks gave other records the second time they were read")
                 number = attempts[place]
@@ -9248,12 +9290,17 @@ class RankJudge:
                 if only is not None and number != only:
                     continue
                 if not ordered[number]:
-                    held.append((steps[place - 1], place, record))  # one attempt a pass (`_passes`)
+                    # One attempt a pass (`_passes`), held whole across the chunks: `feed_all`'s own copy.
+                    held.append((steps[place - 1], place, copy.deepcopy(record) if same is not None else record))
                     continue
                 self._second_row(number, steps[place - 1], record, cutoff, pending, counted)
             if counted:
                 self._feed_rules(counted)
-            chunk = counted = None  # type: ignore[assignment]  # let the chunk go before the next is read
+            if pending and same is not None:
+                # The row the resume rules read once its step's last row is known, held across the
+                # chunk boundary: `feed_all`'s own copy, since the caller may reuse or change its maps.
+                pending[2] = copy.deepcopy(pending[2])
+            chunk = counted = record = None  # type: ignore[assignment]  # let the chunk go before the next is read
         if place != total:
             raise RuntimeError("feed_all's chunks gave other records the second time they were read")
         if held:
