@@ -1,0 +1,159 @@
+"""`python -m tensorquill serve` as a command (one-engine contract J1, lane 2P): the server's lines passed through as
+they are, its exit status on SIGTERM and SIGINT, what it refuses before it starts anything (a store that is not on
+local disk, thresholds the detectors refuse, no binary, no pyarrow), the flags it adds or takes as given, and the
+thresholds it judges by. The tests that start a server are skipped without the binary or pyarrow; the refusals
+need neither.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tensorquill import evidence as ev
+from tensorquill import judge as jd
+
+from _judge_harness import HAS_BINARY, HAS_PYARROW, SDK, Served, judged, serve_env
+
+def needs_server(test):
+    """Skipped, one by one, without pyarrow or the binary."""
+    test = pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow is not installed")(test)
+    return pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")(test)
+
+
+def _records(folder: Path, steps: int = 30, run: str = "cmd") -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / f"{run}.rank0.jsonl").open("w", encoding="utf-8") as out:
+        for step in range(steps):
+            out.write(json.dumps({"schema_version": 1, "run_id": run, "rank": 0, "attempt": 1, "step": step,
+                                  "ts": float(step), "grad_norm": 1.0 + 0.01 * (step % 5), "loss": 1.0}) + "\n")
+    return folder
+
+
+def _serve(tmp_path: Path, *argv: str, **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "tensorquill", "serve", *argv], capture_output=True, text=True,
+                          timeout=120, env=serve_env(tmp_path, **env), cwd=SDK)
+
+
+def test_a_store_that_is_not_on_local_disk_is_refused_before_anything_starts(tmp_path):
+    done = _serve(tmp_path, "--store", "s3://bucket/prefix", "--listen", "127.0.0.1:0")
+    assert done.returncode == 2
+    assert done.stdout == ""
+    assert done.stderr.strip().splitlines() == [
+        "python -m tensorquill serve: the judge reads a store on local disk in this version, and s3://bucket/prefix"
+        " is not one (cloud stores are judged from 0.2.0)"]
+
+
+def test_thresholds_the_detectors_refuse_are_refused_before_anything_starts(tmp_path):
+    done = _serve(tmp_path, "--store", str(tmp_path / "store"), "--thresholds", '{"starve_window": 0}')
+    assert done.returncode == 2 and done.stdout == ""
+    assert "--thresholds: the detectors refuse these thresholds: starve_window must be at least 1" in done.stderr
+    done = _serve(tmp_path, "--store", str(tmp_path / "store"), "--thresholds", '{"spike": 3}')
+    assert done.returncode == 2 and "--thresholds: unknown thresholds: spike" in done.stderr
+    done = _serve(tmp_path, "--store", str(tmp_path / "store"), "--judge-interval", "0")
+    assert done.returncode == 2 and "--judge-interval must be a number of seconds above 0" in done.stderr
+
+
+def test_without_the_binary_it_says_so_and_starts_nothing(tmp_path):
+    done = _serve(tmp_path, "--store", str(tmp_path / "store"), TENSORQUILL_SERVER_BIN=str(tmp_path / "nowhere"))
+    assert done.returncode == 2 and done.stdout == ""
+    assert done.stderr.startswith("python -m tensorquill serve: tensorquill-server was not found (")
+
+
+def test_without_pyarrow_it_names_the_extra_and_starts_nothing(tmp_path):
+    """pyarrow hidden from the command by a `sitecustomize` ahead of everything on its path; the binary named is any
+    file, since nothing is started."""
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    (hidden / "sitecustomize.py").write_text(
+        "import sys\nfor name in ('pyarrow', 'pyarrow.parquet', 'pyarrow.flight'):\n    sys.modules[name] = None\n")
+    env = serve_env(tmp_path, TENSORQUILL_SERVER_BIN=sys.executable)
+    env["PYTHONPATH"] = os.pathsep.join([str(hidden), env["PYTHONPATH"]])
+    done = subprocess.run([sys.executable, "-m", "tensorquill", "serve", "--store", str(tmp_path / "store")],
+                          capture_output=True, text=True, timeout=60, env=env, cwd=SDK)
+    assert done.returncode == 2 and done.stdout == ""
+    assert done.stderr.strip().splitlines() == [
+        "python -m tensorquill serve: the judge reads the server's Parquet parts with pyarrow, which is not installed:"
+        " pip install 'tensorquill[flight]'"]
+
+
+def test_the_store_is_read_from_a_url_or_a_path():
+    assert jd.local_store("file:///var/lib/tq%20store") == Path("/var/lib/tq store")
+    assert jd.local_store("relative/store") == Path("relative/store")
+    assert jd.local_store("gs://bucket/x") is None and jd.local_store("S3://bucket") is None
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+@needs_server
+def test_the_servers_lines_pass_through_and_a_stop_signal_stops_it_with_its_status(tmp_path, sig):
+    served = Served(tmp_path, _records(tmp_path / "records"), tmp_path / "store")
+    served.wait_for(lambda: judged(served.store, "cmd", {0: 29}), "the rank judged")
+    server = served.server_pid
+    code = served.stop(sig)
+    assert code == 0, served.said()
+    assert served.out[0] == f"tensorquill-server http on {served.address}"
+    assert served.out[1] == f"http://{served.address}"
+    assert len(served.out) == 2, served.said()
+    assert served.err[0] == f"tensorquill-server: records {tmp_path / 'records'}, store {tmp_path / 'store'}"
+    assert "tensorquill-server: the judge's intake is on (PUT /v1/judge/...; TENSORQUILL_JUDGE_TOKEN given)" in served.err
+    assert not any(line.startswith(("python -m tensorquill serve:", "tensorquill judge:")) for line in served.err), \
+        served.said()
+    assert subprocess.run(["ps", "-p", str(server)], capture_output=True).returncode != 0  # the server is gone
+
+
+@pytest.mark.parametrize("given", ["no-detect", "token"])
+@needs_server
+def test_a_no_detect_or_a_token_given_by_the_user_is_taken_or_replaced(tmp_path, given):
+    """`--no-detect` given is what the command gives, and is not given twice (the server refuses a flag given twice);
+    a `TENSORQUILL_JUDGE_TOKEN` of the caller's is not used, and said so: the server gets a fresh one."""
+    extra = ("--no-detect",) if given == "no-detect" else ()
+    env = {"TENSORQUILL_JUDGE_TOKEN": "x" * 40} if given == "token" else {}
+    served = Served(tmp_path, _records(tmp_path / "records"), tmp_path / "store", *extra, env=env)
+    try:
+        served.wait_for(lambda: judged(served.store, "cmd", {0: 29}), "the rank judged")
+        said = [line for line in served.err if line.startswith("python -m tensorquill serve:")]
+        if given == "token":
+            assert said == ["python -m tensorquill serve: TENSORQUILL_JUDGE_TOKEN is set in this environment and is"
+                            " not used: the server gets a fresh token of its own"]
+        else:
+            assert said == []
+    finally:
+        assert served.stop() == 0, served.said()
+
+
+@needs_server
+def test_thresholds_given_are_judged_by_and_listed_in_the_report(tmp_path):
+    served = Served(tmp_path, _records(tmp_path / "records"), tmp_path / "store", "--thresholds",
+                    '{"starve_window": 7, "update_window": 9}')
+    try:
+        served.wait_for(lambda: ev.read_server_report(served.store / "runs" / "cmd" / "rank=0",
+                                                      starve_window=7, update_window=9)["state"] == "current",
+                        "the rank judged with the thresholds given")
+        report = json.loads((served.store / "runs" / "cmd" / "rank=0" / "incidents.json").read_text())
+        assert (report["thresholds"]["starve_window"], report["thresholds"]["update_window"]) == (7, 9)
+        assert report["kind_checks"]["update_spike"]["records_needed"] == \
+            ev.build_evidence(tmp_path / "records" / "cmd.rank0.jsonl", update_window=9)["kind_checks"]["update_spike"]["records_needed"]
+    finally:
+        assert served.stop() == 0, served.said()
+
+
+@needs_server
+def test_a_server_that_refuses_its_flags_ends_the_command_with_its_status_and_its_line(tmp_path):
+    done = _serve(tmp_path, "--records", str(_records(tmp_path / "records")), "--no-such-flag")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "unexpected argument '--no-such-flag'" in done.stderr
+    assert done.stderr.strip().splitlines()[-1] == "python -m tensorquill serve: tensorquill-server stopped at its start (exit status 2)"
+
+
+def test_help_says_what_serve_adds_then_the_servers_own_flags(tmp_path):
+    done = _serve(tmp_path, "--help")
+    assert done.returncode == 0
+    assert done.stdout.startswith("usage: python -m tensorquill serve [--judge-interval SECONDS]")
+    if HAS_BINARY:
+        assert "--http-listen" in done.stdout and "--no-detect" in done.stdout

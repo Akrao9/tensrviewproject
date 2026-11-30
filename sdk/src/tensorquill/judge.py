@@ -784,11 +784,6 @@ def serve_main(argv: list[str]) -> int:
     except ValueError as error:
         _say(str(error))
         return 2
-    try:
-        import pyarrow.parquet  # noqa: F401  # the judge reads the server's Parquet parts
-    except ImportError:
-        _say(f"the judge reads the server's Parquet parts with pyarrow, which is not installed: {FLIGHT_EXTRA}")
-        return 2
     thresholds: dict[str, Any] = {}
     given, text = _flag_value(args, "--thresholds")
     if given:
@@ -814,6 +809,11 @@ def serve_main(argv: list[str]) -> int:
     if not binary or not os.path.isfile(binary):
         _say(f"tensorquill-server was not found ({binary or 'not on PATH, and TENSORQUILL_SERVER_BIN is not set'}):"
              " pip install tensorquill-server, or build it (cargo build in server/) and set TENSORQUILL_SERVER_BIN")
+        return 2
+    try:
+        import pyarrow.parquet  # noqa: F401  # the judge reads the server's Parquet parts
+    except ImportError:
+        _say(f"the judge reads the server's Parquet parts with pyarrow, which is not installed: {FLIGHT_EXTRA}")
         return 2
     command = [binary, *args]
     if "--no-detect" not in args:
