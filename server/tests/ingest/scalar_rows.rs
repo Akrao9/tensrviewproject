@@ -11,7 +11,8 @@
 //!   then the scalars object, then the acknowledgement. A create that meets an existing object is
 //!   read for its `seq` range: the same range is stored, another keeps the rows and acknowledges
 //!   nothing.
-//! - The detectors never read a scalar row, live or in a replay.
+//! - (Until Nov 30, 2026: the server's detectors never read a scalar row, live or in a replay. They were taken
+//!   out; the Python judge reads `part-*` objects alone.)
 //! - A batch without a `seq` column (step 1's sender, a protocol 4 sender) is handled as before.
 //!
 //! The rows are the cases' records (`sdk/tests/fixtures/wave_al/cases.json`) laid out as section 4.4
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::support::{rank_entry, schema, storage};
-use arrow::array::{Array, Float64Array, Int64Array};
+use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -38,7 +39,7 @@ use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use lane_aa3_support::{json_file, start};
+use lane_aa3_support::start;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as StorePath;
 use object_store::{
@@ -296,24 +297,6 @@ fn seqs_in_parts(root: &Path, run: &str) -> Vec<i64> {
         }
     }
     out
-}
-
-/// The rank's `incidents.json` once it covers `last_step`.
-async fn report_through(root: &Path, run: &str, last_step: i64) -> Value {
-    let path = root.join("runs").join(run).join("rank=0").join("incidents.json");
-    for _ in 0..400 {
-        if path.exists() {
-            let report = json_file(&path);
-            if report["last_step"] == last_step {
-                return report;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!(
-        "no report through step {last_step}: {:?}",
-        std::fs::read_to_string(&path).ok()
-    );
 }
 
 /// Writes `batch` as a Parquet file at `path`, as some other writer might have.
@@ -586,89 +569,6 @@ async fn a_batch_whose_seq_is_all_null_is_step_rows_stored_as_received() {
     let stored = read_file(&attempt_dir(root, run).join("part-00000000-00000002.parquet"));
     assert_eq!(stored, [sent]);
     assert!(files(root, run, "scalars-").is_empty());
-    server.ingest.shutdown().await.unwrap();
-}
-
-/// Q4 (a): the detectors never read a scalar row, live or in a replay. A scalar row of step 1000
-/// whose `grad_norm` is not finite sits among training steps 0 to 4: the report reads five steps
-/// through step 4 with no incident; after a restart, the rebuild from the store reads the same. The
-/// same row with no `seq` (a training row) is reported, so the row would be seen if it were read.
-#[tokio::test]
-async fn the_detectors_never_read_a_scalar_row_live_or_in_a_replay() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    // `grad_norm` not finite on the row of step 1000; `seq` 0 on it, or null for the control.
-    let rows = |run: &str, seq: Option<i64>| -> RecordBatch {
-        let mut records: Vec<Value> = (0..5).map(|step| step_record(run, step)).collect();
-        let mut odd = step_record(run, 1000);
-        if let Some(seq) = seq {
-            odd = scalar_record(run, 1000, seq);
-        }
-        records.insert(3, odd);
-        if seq.is_none() {
-            // A training row of step 1000 among 0 to 4 would drop the rows after it; the control
-            // puts it last instead.
-            let odd = records.remove(3);
-            records.push(odd);
-        }
-        let batch = batch(&records);
-        let index = batch.schema().index_of("grad_norm").unwrap();
-        let steps = batch
-            .column_by_name("step")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .clone();
-        let norms: Float64Array = steps
-            .iter()
-            .map(|step| Some(if step == Some(1000) { f64::NAN } else { 1.0 }))
-            .collect();
-        let mut columns = batch.columns().to_vec();
-        columns[index] = Arc::new(norms);
-        RecordBatch::try_new(batch.schema(), columns).unwrap()
-    };
-    // The control: the row read as a training row is reported.
-    {
-        let control = "al2b_detect_control";
-        let server = start(root).await;
-        assert_eq!(
-            send_one(&server.address, control, rows(control, None), 6)
-                .await
-                .unwrap(),
-            6
-        );
-        let report = report_through(root, control, 1000).await;
-        let kinds: Vec<&str> = report["incidents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|incident| incident["kind"].as_str())
-            .collect();
-        assert!(kinds.contains(&"non_finite"), "{report}");
-        server.ingest.shutdown().await.unwrap();
-    }
-    let run = "al2b_detect";
-    {
-        let server = start(root).await;
-        assert_eq!(send_one(&server.address, run, rows(run, Some(0)), 6).await.unwrap(), 6);
-        let report = report_through(root, run, 4).await;
-        assert_eq!(report["steps"], 5, "{report}");
-        assert_eq!(report["incidents"], json!([]), "{report}");
-        server.ingest.shutdown().await.unwrap();
-    }
-    // The restart: the rank's first part since the start rebuilds from every stored part.
-    let server = start(root).await;
-    assert_eq!(
-        send_one(&server.address, run, batch(&[step_record(run, 5)]), 7)
-            .await
-            .unwrap(),
-        7
-    );
-    let report = report_through(root, run, 5).await;
-    assert_eq!(report["rebuilds"], 1, "{report}");
-    assert_eq!(report["steps"], 6, "{report}");
-    assert_eq!(report["incidents"], json!([]), "{report}");
     server.ingest.shutdown().await.unwrap();
 }
 
@@ -1079,33 +979,4 @@ async fn the_timed_flush_tries_a_failed_scalars_write_again() {
     assert_eq!(files(root, run, "scalars-"), ["scalars-00000000-00000000.parquet"]);
     assert_eq!(server.ingest.buffered_bytes(), 0, "nothing is held once it is stored");
     server.ingest.shutdown().await.unwrap();
-}
-
-/// Q4 (a), the replay side, read directly: `detect::replay`, the read a restart and a rebuild make,
-/// over a store that holds a part of training steps 0 to 2 and a `scalars-*` object whose row is of
-/// step 1000 with a `grad_norm` that is not finite. The report reads the part alone: three steps,
-/// through step 2, no incident. The object is the server's own, as the live path writes it.
-#[tokio::test]
-async fn the_replay_reads_the_parts_alone_and_never_a_scalars_object() {
-    let run = "al2b_replay_read";
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let store = storage(root);
-    let training = batch(&(0..3).map(|step| step_record(run, step)).collect::<Vec<_>>());
-    store.write_part(run, 0, 1, &[training], 0, 2).await.unwrap();
-    let scalar = batch(&[scalar_record(run, 1000, 0)]);
-    let index = scalar.schema().index_of("grad_norm").unwrap();
-    let mut columns = scalar.columns().to_vec();
-    columns[index] = Arc::new(Float64Array::from(vec![f64::NAN]));
-    let scalar = RecordBatch::try_new(scalar.schema(), columns).unwrap();
-    store.write_scalars(run, 0, 1, &[scalar], 0, 0).await.unwrap();
-    assert_eq!(files(root, run, "scalars-"), ["scalars-00000000-00000000.parquet"]);
-    let thresholds = Arc::new(tensorquill_server::detect::Thresholds::default());
-    let detectors = tensorquill_server::detect::replay(&store, run, 0, &thresholds)
-        .await
-        .unwrap();
-    let report = tensorquill_server::detect::report(run, 0, &detectors, 1);
-    assert_eq!(report["steps"], 3, "{report}");
-    assert_eq!(report["last_step"], 2, "{report}");
-    assert_eq!(report["incidents"], json!([]), "{report}");
 }

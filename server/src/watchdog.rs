@@ -2537,12 +2537,11 @@ pub fn run_status(
     status
 }
 
-/// What this server's detectors last reported for one rank: the incident kinds in order and
-/// the checks it could not make (Flight Recorder and TrainCheck left out: they are never
-/// expected here), and the attempt and last step they had read, the report's own `attempt` and
-/// `last_step`. Present only while the rank's detectors are on. [`run_state`] lists its incidents
-/// whatever rows it read, and judges the rank by it only while it is current: of the attempt the
-/// status shows for the rank, and not `behind`.
+/// What the judge last reported for one rank (`ingest/judge_intake.rs`), or a report stored before that a start
+/// took up: the incident kinds in order and the checks it could not make (Flight Recorder and TrainCheck left
+/// out: they are never expected here), and the attempt and last step it had read, the report's own `attempt`
+/// and `last_step`. [`run_state`] lists its incidents whatever rows it read, and judges the rank by it only
+/// while it is current: of the attempt the status shows for the rank, and not `behind`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RankReport {
     pub kinds: Vec<String>,
@@ -2555,7 +2554,7 @@ pub struct RankReport {
 }
 
 impl RankReport {
-    /// What the run state keeps of a report document (`incidents.json`, the server's detectors' or the judge's):
+    /// What the run state keeps of a report document (`incidents.json`, the judge's or one stored before):
     /// its incidents' kinds and its `not_checked` checks, `flight_recorder` and `traincheck` left out (sources
     /// the server never has), at `attempt` and `last_step`. Not behind; the caller says when it is.
     pub fn of_document(document: &Value, attempt: i64, last_step: Option<i64>) -> Self {
@@ -2590,24 +2589,12 @@ impl RankReport {
     }
 }
 
-/// Where a server's reports come from, for the run state's words about the ranks without one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Judging {
-    /// Its own detectors (the default).
-    Detectors,
-    /// None: `--no-detect` without the judge's intake. No rank is judged.
-    Off,
-    /// The judge's intake (`--no-detect` with `TENSORQUILL_JUDGE_TOKEN`, one-engine contract I1): the reports the
-    /// judge gave, and those stored before that a start took up (I8).
-    Judge,
-}
-
 /// What each incident kind claims, as `INCIDENT_CLASSES` in `evidence.py` (the reference, and
 /// `test_incident_classes.py` holds the two identical; it reads this file as text): `invariant` (should never happen, by a
 /// fixed rule), `anomaly` (judged against the run's own baseline) or `observation` (context that
 /// claims no failure). Every kind either language reports, the server's or not, is here.
-/// Here since Nov 30, 2026 (one-engine contract I9): the run state and the status's incidents read it
-/// whichever engine judged the ranks, and `detect.rs` takes it from here until its rules go.
+/// Here since Nov 30, 2026 (one-engine contract I9): the run state and the status's incidents read it, and the
+/// Python judge's reports are classed by it; until then it was in `detect.rs`, with the server's own detectors.
 pub const INCIDENT_CLASSES: [(&str, &str); 33] = [
     ("moe_imbalance", "anomaly"),
     ("starved_experts", "anomaly"),
@@ -2663,11 +2650,20 @@ pub fn with_classes(incidents: &mut [Value]) {
 
 const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 
+/// Why a rank has no current report, in the detail of the run state's `ranks_unknown` reason (the coordinator's
+/// decision of Nov 30, 2026, when the server's own detectors were taken out): the detectors run in the Python
+/// judge, which `python -m tensorquill serve` starts beside this server, and a rank is judged only by the
+/// report the judge gives for it. The same words with the judge's intake on or off. They hold no `--no-detect`,
+/// which Python's `_status_says_no_detect` looks for (and which changes nothing since that date).
+pub const NO_JUDGE: &str = " (its reports come from the judge, and no judge has reported a current one for them: \
+python -m tensorquill serve starts this server with its judge)";
+
 /// The run state of `run_state` in `evidence.py` (the reference), from this server's own view:
-/// the status, and the reports its detectors keep per rank. `{"state", "reasons"}`, where each
-/// reason has `state`, `code`, `detail` and, by code, `kinds`, `ranks`, `summary` or `checks`.
-/// A rank this server has not judged since it started (it has not sent a part, its detectors
-/// failed, or `--no-detect`) is unknown; so is a rank whose report is of another attempt than
+/// the status, and the reports it holds per rank (the judge's, through the intake, or ones stored before that a
+/// start took up). `{"state", "reasons"}`, where each reason has `state`, `code`, `detail` and, by code,
+/// `kinds`, `ranks`, `summary` or `checks`.
+/// A rank this server holds no current report for (no judge has reported for it, or the server has no judge's
+/// intake) is unknown; so is a rank whose report is of another attempt than
 /// the status shows for it, or that the status marks `attempt_without_steps` (the job was started
 /// again and the new attempt has stored nothing), or that is `behind` the store (decided Nov 19,
 /// 2026; until then any report the rank had judged it). Such a report's incidents are still
@@ -2678,15 +2674,11 @@ const RUN_STATES: [&str; 4] = ["healthy", "degraded", "unknown", "unhealthy"];
 /// its kind ([`incident_class`]): observations are listed under `observations`,
 /// a reason whose state is `healthy`, and every other kind, an unknown one among them, makes the
 /// run unhealthy.
-pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>, detect: bool) -> Value {
-    run_state_judged_by(status, reports, if detect { Judging::Detectors } else { Judging::Off })
-}
-
-/// [`run_state`] for a server whose reports come from `judging`: with [`Judging::Off`] no rank is judged
-/// and the ranks without a report are said to be so because of `--no-detect`, as before; with
-/// [`Judging::Judge`] a current report judges its rank as the server's own does, and the ranks without one
-/// are said to have none from the judge (the reason's code and its first words unchanged).
-pub fn run_state_judged_by(status: &Value, reports: &BTreeMap<i32, RankReport>, judging: Judging) -> Value {
+///
+/// The ranks without a current report are named in one reason, `ranks_unknown`, whose detail ends with
+/// [`NO_JUDGE`]. Until Nov 30, 2026 the server ran detectors of its own, and the words said whether it did,
+/// whether it ran with `--no-detect` or whether its reports came from the judge.
+pub fn run_state(status: &Value, reports: &BTreeMap<i32, RankReport>) -> Value {
     let mut reasons: Vec<Value> = Vec::new();
     let ranks: Vec<i32> = status["ranks"]
         .as_array()
@@ -2770,11 +2762,7 @@ pub fn run_state_judged_by(status: &Value, reports: &BTreeMap<i32, RankReport>, 
             "detail": format!("{count} incident{} listed: {}", if count == 1 { "" } else { "s" }, kinds.join(", ")),
         }));
     }
-    let judged: Vec<i32> = ranks
-        .iter()
-        .copied()
-        .filter(|rank| judging != Judging::Off && current(rank))
-        .collect();
+    let judged: Vec<i32> = ranks.iter().copied().filter(|rank| current(rank)).collect();
     if judged.is_empty() {
         reasons.push(json!({"state": "unknown", "code": "no_steps", "detail": "no step has been judged yet"}));
     }
@@ -2814,17 +2802,12 @@ pub fn run_state_judged_by(status: &Value, reports: &BTreeMap<i32, RankReport>, 
     unknown.sort_unstable();
     unknown.dedup();
     if !unknown.is_empty() {
-        let why = match judging {
-            Judging::Detectors => "",
-            Judging::Off => " (this server runs with --no-detect)",
-            Judging::Judge => " (its reports come from the judge, which has given none current for them)",
-        };
         // The lowest `LISTED_RANKS` listed, the others counted, and the detail gives them all.
         let count = unknown.len();
         unknown.truncate(LISTED_RANKS);
         let mut reason = json!({
             "state": "unknown", "code": "ranks_unknown", "ranks": unknown,
-            "detail": format!("{count} rank{} without a current report from this server{why}: nothing is said about incidents on them",
+            "detail": format!("{count} rank{} without a current report from this server{NO_JUDGE}: nothing is said about incidents on them",
                 if count == 1 { "" } else { "s" }),
         });
         if count > LISTED_RANKS {
@@ -2950,7 +2933,7 @@ fn stuck_at(rank: &Value) -> Option<Value> {
 }
 
 /// The incidents a run's status shows: `job_stalled` or `rank_silent` from its summary, and
-/// `duplicate_batches` when the ranks' batch hashes say so (see `detect::duplicate_batches`),
+/// `duplicate_batches` when the judge's cross-rank object holds one (`ingest/judge_intake.rs`),
 /// whatever the summary. The same as Python's `detect_watchdog_incidents`.
 pub fn incidents(status: &Value) -> Vec<Value> {
     let mut found = progress_incidents(status);
@@ -4655,7 +4638,7 @@ mod tests {
         );
     }
 
-    fn state_of(status: &Value, reports: &[(i32, &[&str], &[&str])], detect: bool) -> (String, Vec<String>) {
+    fn state_of(status: &Value, reports: &[(i32, &[&str], &[&str])]) -> (String, Vec<String>) {
         let reports: BTreeMap<i32, RankReport> = reports
             .iter()
             .map(|(rank, kinds, checks)| {
@@ -4669,7 +4652,7 @@ mod tests {
                 )
             })
             .collect();
-        let found = run_state(status, &reports, detect);
+        let found = run_state(status, &reports);
         let codes = found["reasons"]
             .as_array()
             .unwrap()
@@ -4687,24 +4670,38 @@ mod tests {
     fn the_run_state_is_healthy_only_when_every_rank_is_judged_and_clean() {
         let none: &[&str] = &[];
         let clean = [(0, none, none), (1, none, none)];
-        assert_eq!(state_of(&two_ranks("active"), &clean, true), ("healthy".into(), vec![]));
+        assert_eq!(state_of(&two_ranks("active"), &clean), ("healthy".into(), vec![]));
+        assert_eq!(state_of(&two_ranks("finished"), &clean), ("healthy".into(), vec![]));
+        // Rank 1 not judged: no current report from the judge for it.
         assert_eq!(
-            state_of(&two_ranks("finished"), &clean, true),
-            ("healthy".into(), vec![])
-        );
-        // Rank 1 not judged by this server (no part yet, detectors off or failed).
-        assert_eq!(
-            state_of(&two_ranks("active"), &clean[..1], true),
+            state_of(&two_ranks("active"), &clean[..1]),
             ("unknown".into(), vec!["ranks_unknown".into()])
         );
+        // No report at all (a bare server, or no judge has reported yet): no rank is judged, and the reason says
+        // why in one sentence that names the judge's command and no `--no-detect` (the coordinator's decision of
+        // Nov 30, 2026; until then a server with `--no-detect` said so here).
         assert_eq!(
-            state_of(&two_ranks("active"), &clean, false),
+            state_of(&two_ranks("active"), &[]),
             ("unknown".into(), vec!["no_steps".into(), "ranks_unknown".into()])
+        );
+        let detail = run_state(&two_ranks("active"), &BTreeMap::new())["reasons"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            detail,
+            format!(
+                "2 ranks without a current report from this server{NO_JUDGE}: nothing is said about incidents on them"
+            )
+        );
+        assert!(
+            detail.contains("python -m tensorquill serve") && !detail.contains("--no-detect"),
+            "{detail}"
         );
         // A rank below world_size that never connected, before the status calls it missing.
         let mut early = two_ranks("active");
         early["world_size"] = json!(3);
-        assert_eq!(state_of(&early, &clean, true).1, vec!["ranks_unknown".to_string()]);
+        assert_eq!(state_of(&early, &clean).1, vec!["ranks_unknown".to_string()]);
         // A rank the status calls missing, with no world_size to expect it by.
         let mut missing = two_ranks("active");
         missing["world_size"] = Value::Null;
@@ -4715,24 +4712,23 @@ mod tests {
                 .iter()
                 .map(|(rank, _, _)| (*rank, RankReport::default()))
                 .collect(),
-            true,
         );
         assert_eq!(
             (found["state"].as_str(), &found["reasons"][0]["ranks"]),
             (Some("unknown"), &json!([5]))
         );
         assert_eq!(
-            state_of(&two_ranks("server_stopped"), &clean, true),
+            state_of(&two_ranks("server_stopped"), &clean),
             ("unknown".into(), vec!["server_stopped".into()])
         );
-        assert_eq!(state_of(&two_ranks("whatever comes next"), &clean, true).0, "unknown");
+        assert_eq!(state_of(&two_ranks("whatever comes next"), &clean).0, "unknown");
         assert_eq!(
-            state_of(&two_ranks("stalled"), &clean, true),
+            state_of(&two_ranks("stalled"), &clean),
             ("unknown".into(), vec!["status_summary".into()])
         );
         let checks: &[&str] = &["resume_lr"];
         assert_eq!(
-            state_of(&two_ranks("active"), &[(0, none, checks), (1, none, none)], true),
+            state_of(&two_ranks("active"), &[(0, none, checks), (1, none, none)]),
             ("degraded".into(), vec!["not_checked".into()])
         );
     }
@@ -4741,25 +4737,22 @@ mod tests {
     fn an_incident_on_a_rank_or_in_the_stream_is_unhealthy() {
         let none: &[&str] = &[];
         let spike: &[&str] = &["grad_spike"];
-        let (state, codes) = state_of(&two_ranks("active"), &[(0, none, none), (1, spike, none)], true);
+        let (state, codes) = state_of(&two_ranks("active"), &[(0, none, none), (1, spike, none)]);
         assert_eq!((state.as_str(), codes), ("unhealthy", vec!["incidents".to_string()]));
         // A stall is an observation of the stream (a hang, a long pause and a dead sender look
         // the same), so the stalled summary decides: unknown, never healthy.
         let mut stalled = two_ranks("stalled");
         stalled["incidents"] = json!([{"kind": "job_stalled", "step": 4}]);
         assert_eq!(
-            state_of(&stalled, &[(0, none, none), (1, none, none)], true),
+            state_of(&stalled, &[(0, none, none), (1, none, none)]),
             ("unknown".into(), vec!["status_summary".into(), "observations".into()])
         );
         let mut silent = two_ranks("degraded");
         silent["incidents"] = json!([{"kind": "rank_silent", "step": 4}]);
-        assert_eq!(
-            state_of(&silent, &[(0, none, none), (1, none, none)], true).0,
-            "unknown"
-        );
+        assert_eq!(state_of(&silent, &[(0, none, none), (1, none, none)]).0, "unknown");
         // Unhealthy wins over unknown, which wins over degraded; every reason is kept.
         let checks: &[&str] = &["probe"];
-        let (state, codes) = state_of(&two_ranks("server_stopped"), &[(0, spike, checks)], true);
+        let (state, codes) = state_of(&two_ranks("server_stopped"), &[(0, spike, checks)]);
         assert_eq!(state, "unhealthy");
         assert_eq!(codes, ["incidents", "ranks_unknown", "server_stopped", "not_checked"]);
     }
@@ -4770,7 +4763,7 @@ mod tests {
         let observed: &[&str] = &["gpu_throttled", "resume_lr_change", "gpu_throttled"];
         let reports: &[(i32, &[&str], &[&str])] = &[(0, observed, none), (1, none, none)];
         assert_eq!(
-            state_of(&two_ranks("active"), reports, true),
+            state_of(&two_ranks("active"), reports),
             ("healthy".into(), vec!["observations".into()])
         );
         let found = run_state(
@@ -4785,7 +4778,6 @@ mod tests {
             .into_iter()
             .chain([(1, RankReport::default())])
             .collect(),
-            true,
         );
         assert_eq!(found["reasons"][0]["state"], "healthy");
         assert_eq!(
@@ -4799,18 +4791,18 @@ mod tests {
         // Beside an anomaly: unhealthy, and the observations are still listed after the rest.
         let both: &[&str] = &["gpu_throttled", "grad_spike"];
         assert_eq!(
-            state_of(&two_ranks("active"), &[(0, both, none), (1, none, none)], true),
+            state_of(&two_ranks("active"), &[(0, both, none), (1, none, none)]),
             ("unhealthy".into(), vec!["incidents".into(), "observations".into()])
         );
         // Nor lifted: a rank without a report is still unknown.
         assert_eq!(
-            state_of(&two_ranks("active"), &[(0, observed, none)], true),
+            state_of(&two_ranks("active"), &[(0, observed, none)]),
             ("unknown".into(), vec!["ranks_unknown".into(), "observations".into()])
         );
         // A kind this version does not know is not assumed harmless.
         let new: &[&str] = &["something_new"];
         assert_eq!(
-            state_of(&two_ranks("active"), &[(0, new, none), (1, none, none)], true),
+            state_of(&two_ranks("active"), &[(0, new, none), (1, none, none)]),
             ("unhealthy".into(), vec!["incidents".into()])
         );
     }
@@ -4973,16 +4965,16 @@ mod tests {
         // names attempt 1, so the report is current only once it names attempt 1 too.
         let mut current = status.clone();
         current["ranks"][0]["attempt"] = json!(0);
-        assert_eq!(run_state(&current, &ours, true)["state"], "healthy");
+        assert_eq!(run_state(&current, &ours)["state"], "healthy");
         assert!(dog.attempt_seen(&key(0), 2, at(t0, 3)));
         let status = dog.statuses(at(t0, 4), true)["run"].clone();
         assert_eq!(status["ranks"][0]["attempt_without_steps"], true);
         let mut stale = status.clone();
         stale["ranks"][0]["attempt"] = json!(0); // the report's attempt, and still without steps
-        let found = run_state(&stale, &ours, true);
+        let found = run_state(&stale, &ours);
         assert_eq!(found["state"], "unknown", "{found}");
         assert_eq!(found["reasons"][1]["ranks"], json!([0]), "{found}");
-        let found = run_state(&status, &ours, true);
+        let found = run_state(&status, &ours);
         assert_eq!(found["state"], "unknown", "{found}");
         // The incidents it found are still listed: they were found in stored rows.
         let found_one = BTreeMap::from([(
@@ -4993,7 +4985,7 @@ mod tests {
                 ..Default::default()
             },
         )]);
-        let found = run_state(&status, &found_one, true);
+        let found = run_state(&status, &found_one);
         assert_eq!(found["state"], "unhealthy", "{found}");
         let codes: Vec<&str> = found["reasons"]
             .as_array()
@@ -5011,11 +5003,8 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("attempt_without_steps");
-        assert_eq!(
-            run_state(&same, &found_one, true)["reasons"].as_array().unwrap().len(),
-            1
-        );
-        let found = run_state(&same, &behind, true);
+        assert_eq!(run_state(&same, &found_one)["reasons"].as_array().unwrap().len(), 1);
+        let found = run_state(&same, &behind);
         assert_eq!(
             (&found["state"], &found["reasons"][2]["ranks"]),
             (&json!("unhealthy"), &json!([0])),
@@ -5319,7 +5308,7 @@ mod tests {
         assert!(entry.get("stack").is_none());
         assert_eq!(status["summary"], "capture_stopped");
         assert!(status["incidents"].as_array().unwrap().is_empty(), "{status}");
-        let state = run_state(status, &BTreeMap::new(), true);
+        let state = run_state(status, &BTreeMap::new());
         assert_eq!(state["state"], "unknown");
         assert!(state["reasons"]
             .as_array()

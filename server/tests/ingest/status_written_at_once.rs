@@ -88,7 +88,6 @@ async fn start(root: &Path, flush_steps: usize, flush_interval: Duration, flushe
     let config = IngestConfig {
         flush_steps,
         flush_interval,
-        detect: false,
         watchdog_interval: Duration::from_millis(50),
         status_refresh: REFRESH,
         silent_floor: Duration::from_secs(3600),

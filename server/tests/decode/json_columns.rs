@@ -4,23 +4,22 @@
 //!
 //! - The stored part holds each column's text as it was sent, the integer's digits included: the
 //!   server stores the batch as received and does not parse the JSON columns.
-//! - The live detectors read each row with its valid siblings, and the oversized value is
-//!   unreadable where a number is wanted (`detect/extra_json.rs`), both when the rank's first batch
-//!   builds them from the store and when a later batch continues the rows held in memory.
-//! - After a restart, the detectors rebuilt from the stored parts read the same.
+//! - After a restart the server takes the rank's next rows and stores them as sent too.
+//!
+//! Until Nov 30, 2026 the server's own detectors also read each row with its valid siblings, live and after a
+//! restart, the oversized value unreadable where a number is wanted (`detect/extra_json.rs`). They were taken
+//! out; Python's reading of such a row is the judge's (`sdk/tests/test_engines_oversized_integers.py`).
 
 use crate::lane_aa3_support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use arrow::array::{Array, ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use lane_aa3_support::{json_file, open, start};
+use lane_aa3_support::{open, start};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use serde_json::{json, Value};
 
 const RUN: &str = "ar3";
 const ATTEMPT: i64 = 1_732_600_000_000;
@@ -80,24 +79,6 @@ fn batch(steps: std::ops::Range<i64>) -> RecordBatch {
     RecordBatch::try_new(schema(), columns).unwrap()
 }
 
-/// The rank's `incidents.json` once it covers `last_step`.
-async fn report_through(root: &Path, last_step: i64) -> Value {
-    let path = root.join("runs").join(RUN).join("rank=0").join("incidents.json");
-    for _ in 0..400 {
-        if path.exists() {
-            let report = json_file(&path);
-            if report["last_step"] == last_step {
-                return report;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!(
-        "no report through step {last_step}: {:?}",
-        std::fs::read_to_string(&path).ok()
-    );
-}
-
 fn parts(root: &Path) -> Vec<PathBuf> {
     let dir = root
         .join("runs")
@@ -127,56 +108,8 @@ fn stored(root: &Path, column: &str) -> Vec<Option<String>> {
     out
 }
 
-/// What the report must hold, live or rebuilt: every row's columns read, with their siblings.
-fn assert_read(report: &Value, rows: u64) {
-    let checks = &report["kind_checks"];
-    for kind in [
-        "memory_growth",
-        "memory_pressure",
-        "allocator_retries",
-        "data_stalled",
-        "epoch_order_repeated",
-        "attention_collapse",
-        "attention_uniform",
-        "attention_logit_growth",
-    ] {
-        assert_eq!(
-            (&checks[kind]["value"], &checks[kind]["records"]),
-            (&json!("checked"), &json!(rows)),
-            "{kind}: {report}"
-        );
-    }
-    assert_eq!(checks["resume_incomplete"]["records"], json!(1), "{report}");
-    let incident = |kind: &str| {
-        report["incidents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|incident| incident["kind"] == kind)
-            .cloned()
-            .unwrap_or_else(|| panic!("no {kind}: {report}"))
-    };
-    let retries = incident("allocator_retries");
-    assert_eq!(
-        (&retries["step"], &retries["alloc_retries"], &retries["ooms"]),
-        (&json!(0), &json!(3), &Value::Null)
-    );
-    let stalled = incident("data_stalled");
-    assert_eq!(
-        (&stalled["step"], &stalled["batch_hash"]),
-        (&json!(1), &json!("v2:aa")),
-        "{stalled}"
-    );
-    let trend = &report["attention_trends"]["listed"][0];
-    assert_eq!(
-        (&trend["module"], &trend["first"]),
-        (&json!("blk1"), &json!(3.96)),
-        "{report}"
-    );
-}
-
 #[tokio::test]
-async fn d2_oversized_integers_in_the_json_columns_are_stored_as_sent_and_read_live_and_after_a_restart() {
+async fn d2_oversized_integers_in_the_json_columns_are_stored_as_sent_also_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     {
@@ -184,16 +117,8 @@ async fn d2_oversized_integers_in_the_json_columns_are_stored_as_sent_and_read_l
         let mut put = open(&server.address, RUN, 0, schema()).await;
         put.send(batch(0..6), 100).await;
         assert_eq!(put.ack().await, 100);
-        // A rank's first batch builds its detectors from the store (a rebuild of what is stored).
-        let first = report_through(root, 5).await;
-        assert_read(&first, 6);
-        // The live route: a batch that continues the rows read so far is read by the detectors
-        // held in memory (`RankDetectors::append`), with no rebuild.
         put.send(batch(6..8), 200).await;
         assert_eq!(put.ack().await, 200);
-        let live = report_through(root, 7).await;
-        assert_eq!(live["rebuilds"], first["rebuilds"], "no rebuild: {live}");
-        assert_read(&live, 8);
         put.finish().await;
         server.ingest.shutdown().await.unwrap();
     }
@@ -204,13 +129,15 @@ async fn d2_oversized_integers_in_the_json_columns_are_stored_as_sent_and_read_l
     }
     assert!(stored(root, "system_json")[0].as_deref().unwrap().contains(&big()));
 
-    // A restart: the detectors are rebuilt from the stored parts, then read the new rows.
+    // A restart: the next rows are taken and stored as sent as well.
     let server = start(root).await;
     let mut put = open(&server.address, RUN, 0, schema()).await;
     put.send(batch(8..10), 300).await;
     assert_eq!(put.ack().await, 300);
     put.finish().await;
-    let report = report_through(root, 9).await;
-    assert_eq!(report["rebuilds"], 1, "{report}");
-    assert_read(&report, 10);
+    server.ingest.shutdown().await.unwrap();
+    for (at, column) in COLUMNS.iter().enumerate() {
+        let expected: Vec<Option<String>> = (0..10).map(|step| texts(step)[at].clone()).collect();
+        assert_eq!(stored(root, column), expected, "{column}");
+    }
 }

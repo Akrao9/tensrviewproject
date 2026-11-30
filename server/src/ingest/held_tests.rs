@@ -124,7 +124,6 @@ async fn a_rank_taken_while_the_last_write_is_made_never_panics_it() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
     let config = IngestConfig {
-        detect: false,
         flush_interval: Duration::from_secs(3600),
         ..IngestConfig::default()
     };

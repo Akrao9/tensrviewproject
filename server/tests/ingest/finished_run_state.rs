@@ -1,16 +1,17 @@
 //! Lane AP-2 of wave AP: a run that finished cleanly must not be left with a `watchdog.json` that
-//! says its state is `unknown`.
+//! says its rank has no steps.
 //!
 //! - AO-02: a batch taken in part. `Ingest::accept` takes a batch's rows piece by piece; when a later
 //!   piece cannot be taken (the quota, a write that failed, a read of the store) the error returned
 //!   before the watchdog was told of the pieces already taken. The sender sends the batch again,
 //!   every row taken is then not newer, and the rank's `last_step` never moves: `last_step` null,
-//!   `attempt_without_steps` true and the run `unknown`, though its rows are stored and judged.
-//! - AO-03: a retry pending at the stop. A report whose write failed (`report_after`) or a rebuild of
-//!   the detectors that failed (`replay_after`) waits for its backoff; the stop flushed and wrote the
-//!   status without trying it, so a store healthy again by then was left with no `incidents.json`
-//!   and the run `unknown`. A restarted server does not take a finished run up, so nothing judges it
-//!   later. A run whose rank waits for such a retry was also let go of by `evict_run`.
+//!   `attempt_without_steps` true and the run `unknown`, though its rows are stored.
+//!
+//! Until Nov 30, 2026 the tests here also read the server's own report of the rank (its detectors judged each
+//! part as it was stored), and held AO-03: a report or a rebuild of the detectors pending at the stop was tried
+//! once before the last status, and a run waiting for one was not let go of. The detectors went, and with them
+//! AO-03 (a report now comes from the judge through the intake, which answers `503` and holds nothing when its
+//! write fails, I7); what stays here is the rank's progress as the status shows it, and the part stored.
 //!
 //! Every wait here is for a condition, with a deadline; no test synchronises by sleeping.
 
@@ -45,9 +46,6 @@ use tonic::transport::Channel;
 
 /// The longest any condition here is waited for.
 const BOUND: Duration = Duration::from_secs(20);
-/// How long a stop over a store that still fails may take (it tries each pending retry once, with
-/// no backoff): far less than any backoff the tests set.
-const STOP_BOUND: Duration = Duration::from_secs(10);
 /// Bytes of padding on a "16 kB" row.
 const PAD: usize = 16_000;
 
@@ -227,7 +225,7 @@ impl ObjectStore for FaultStore {
 struct Server {
     address: String,
     ingest: Arc<Ingest>,
-    flusher: Option<tokio::task::JoinHandle<()>>,
+    _flusher: Option<tokio::task::JoinHandle<()>>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -250,7 +248,7 @@ async fn start(store: Arc<dyn ObjectStore>, config: IngestConfig, flusher: bool)
     Server {
         address,
         ingest,
-        flusher,
+        _flusher: flusher,
         _stop: stop,
     }
 }
@@ -266,13 +264,11 @@ fn quota_config() -> IngestConfig {
     }
 }
 
-/// A server whose buffers are written at each batch, and whose retries after a failed report or
-/// rebuild wait an hour: nothing but the stop (or a test) tries them again.
+/// A server whose buffers are written at each batch, and whose timed flush waits an hour.
 fn retry_config() -> IngestConfig {
     IngestConfig {
         flush_steps: 1,
         flush_interval: Duration::from_secs(3600),
-        replay_backoff: Duration::from_secs(3600),
         ..IngestConfig::default()
     }
 }
@@ -397,9 +393,36 @@ fn json_file(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))).unwrap()
 }
 
-fn report(root: &Path, run: &str, rank: i32) -> Option<Value> {
-    let path = rank_dir(root, run, rank).join("incidents.json");
-    path.is_file().then(|| json_file(&path))
+/// The rank's stored parts as `(attempt, last step)`, from their names (`attempt=<a>/part-<first>-<last>.parquet`),
+/// in order: what the store holds, which the judge reads.
+fn stored_parts(root: &Path, run: &str, rank: i32) -> Vec<(i64, i64)> {
+    let mut found = Vec::new();
+    for folder in std::fs::read_dir(rank_dir(root, run, rank))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = folder.file_name().to_string_lossy().into_owned();
+        let Some(attempt) = name
+            .strip_prefix("attempt=")
+            .and_then(|attempt| attempt.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        for part in std::fs::read_dir(folder.path()).into_iter().flatten().flatten() {
+            let name = part.file_name().to_string_lossy().into_owned();
+            if let Some(last) = name
+                .strip_prefix("part-")
+                .and_then(|rest| rest.strip_suffix(".parquet"))
+                .and_then(|rest| rest.split('-').nth(1))
+                .and_then(|last| last.parse::<i64>().ok())
+            {
+                found.push((attempt, last));
+            }
+        }
+    }
+    found.sort_unstable();
+    found
 }
 
 /// The run's `watchdog.json` as written last.
@@ -432,10 +455,23 @@ fn codes(status: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Every rank of the run is judged: no reason of the run state says a rank is not.
-fn judged(status: &Value) -> bool {
-    let codes = codes(status);
-    !codes.iter().any(|code| code == "ranks_unknown" || code == "no_steps")
+/// The run state reads rank 0 as a rank with steps: its only reasons are that no judge has reported (the server
+/// has no detectors of its own since Nov 30, 2026) and, on a records folder, liveness; nothing says the rank's
+/// attempt has no steps. (Until then this asked that every rank be judged by the server's own report.)
+fn only_unjudged(status: &Value) -> bool {
+    let unknown = status["run_state"]["reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|reason| reason["code"] == "ranks_unknown");
+    unknown.is_some_and(|reason| {
+        reason["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no judge has reported")
+    }) && codes(status)
+        .iter()
+        .all(|code| matches!(code.as_str(), "ranks_unknown" | "no_steps"))
 }
 
 /// What the status says of rank 0's progress: its attempt, `last_step` and `attempt_without_steps`.
@@ -470,9 +506,9 @@ async fn quota_held_by_rank_1(server: &Server, run: &str) -> Put {
 }
 
 /// AO-02, the scalar path, as reproduced: rank 0's batch of steps 5 to 9 and ten scalar-only rows of
-/// 16 kB meets the quota at its scalar rows, after its step rows were taken (and stored and judged by
-/// the flush that tried to make room). Once the batch sent again is accepted, rank 0's `last_step`
-/// is 9 and its attempt has steps, as if the batch had been taken at once, and the run is judged. A
+/// 16 kB meets the quota at its scalar rows, after its step rows were taken (and stored by the flush that
+/// tried to make room). Once the batch sent again is accepted, rank 0's `last_step`
+/// is 9 and its attempt has steps, as if the batch had been taken at once. A
 /// later batch moves `last_step` on. On `8c77d06` the status said `last_step` null,
 /// `attempt_without_steps` true and `ranks_unknown: [0]`.
 #[tokio::test]
@@ -488,12 +524,8 @@ async fn ao02_a_batch_cut_at_its_scalar_rows_leaves_the_rank_at_its_last_step() 
     put.send(&cut, 25).await;
     let refused = put.reply().await.expect_err("the scalar rows do not fit");
     assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused:?}");
-    // The step rows were taken: stored and judged by the flush that tried to make room.
-    let judged_at = report(root, run, 0).expect("rank 0 judged");
-    assert_eq!(
-        (&judged_at["attempt"], &judged_at["last_step"]),
-        (&json!(200), &json!(9))
-    );
+    // The step rows were taken: stored by the flush that tried to make room.
+    assert_eq!(stored_parts(root, run, 0).last(), Some(&(200, 9)));
     // The watchdog was told of them when they were taken, not only when the whole batch is.
     let now = status(&server, root, run).await;
     assert_eq!(progress(&now), (json!(200), json!(9), false), "{now}");
@@ -504,7 +536,7 @@ async fn ao02_a_batch_cut_at_its_scalar_rows_leaves_the_rank_at_its_last_step() 
     assert_eq!(put.reply().await.expect("the batch sent again is accepted"), 25);
     let now = status(&server, root, run).await;
     assert_eq!(progress(&now), (json!(200), json!(9), false), "{now}");
-    assert!(judged(&now), "{}", now["run_state"]);
+    assert!(only_unjudged(&now), "{}", now["run_state"]);
     // L30's count is unchanged in meaning: the five step rows sent again were not newer.
     assert_eq!(entry(&now, 0)["rows_not_newer"], 5, "{now}");
     // A later batch, after the cut one.
@@ -513,12 +545,8 @@ async fn ao02_a_batch_cut_at_its_scalar_rows_leaves_the_rank_at_its_last_step() 
     let now = status(&server, root, run).await;
     assert_eq!(progress(&now), (json!(200), json!(12), false), "{now}");
     assert_eq!(now["summary"], "finished", "{now}");
-    assert!(judged(&now), "{}", now["run_state"]);
-    let judged_at = report(root, run, 0).unwrap();
-    assert_eq!(
-        (&judged_at["attempt"], &judged_at["last_step"]),
-        (&json!(200), &json!(12))
-    );
+    assert!(only_unjudged(&now), "{}", now["run_state"]);
+    assert_eq!(stored_parts(root, run, 0).last(), Some(&(200, 12)));
     server.ingest.shutdown().await.unwrap();
 }
 
@@ -549,16 +577,16 @@ async fn ao02_a_batch_cut_at_its_second_attempt_leaves_the_rank_at_its_last_step
     assert_eq!(progress(&now), (json!(200), json!(9), false), "{now}");
     assert_eq!(entry(&now, 0)["superseded_rows"], 10, "{now}");
     assert_eq!(entry(&now, 0)["rows_not_newer"], 5, "{now}");
-    assert!(judged(&now), "{}", now["run_state"]);
+    assert!(only_unjudged(&now), "{}", now["run_state"]);
     server.ingest.shutdown().await.unwrap();
 }
 
 /// AO-02 with a write that failed rather than the quota. A batch of one scalar-only row is refused
 /// because its object cannot be written, which seals the rank's scalar rows; the next batch, steps
 /// 0 to 2 and another scalar-only row, has its step rows taken, and its scalar rows must first
-/// store the sealed ones: that flush stores and judges the step part and fails again at the scalars
-/// object. Once the store writes again and the sender's batches sent again are accepted,
-/// `last_step` is 2 and the run is judged; on `8c77d06` `last_step` stayed null.
+/// store the sealed ones: that flush stores the step part and fails again at the scalars object. Once the
+/// store writes again and the sender's batches sent again are accepted, `last_step` is 2 and the attempt has
+/// steps; on `8c77d06` `last_step` stayed null.
 #[tokio::test]
 async fn ao02_a_batch_cut_by_a_failed_scalars_write_leaves_the_rank_at_its_last_step() {
     let run = "ap2_write_cut";
@@ -581,8 +609,11 @@ async fn ao02_a_batch_cut_by_a_failed_scalars_write_leaves_the_rank_at_its_last_
         .await
         .expect_err("the sealed scalars object is still not stored");
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
-    let judged_at = report(root, run, 0).expect("the step part was stored and judged");
-    assert_eq!(judged_at["last_step"], 2);
+    assert_eq!(
+        stored_parts(root, run, 0).last(),
+        Some(&(1, 2)),
+        "the step part was stored"
+    );
     let now = status(&server, root, run).await;
     assert_eq!(progress(&now), (json!(1), json!(2), false), "{now}");
     store.fail_scalar_puts.store(false, Ordering::SeqCst);
@@ -595,212 +626,8 @@ async fn ao02_a_batch_cut_by_a_failed_scalars_write_leaves_the_rank_at_its_last_
     put.finish().await;
     let now = status(&server, root, run).await;
     assert_eq!(progress(&now), (json!(1), json!(2), false), "{now}");
-    assert!(judged(&now), "{}", now["run_state"]);
+    assert!(only_unjudged(&now), "{}", now["run_state"]);
     server.ingest.shutdown().await.unwrap();
-}
-
-// --- AO-03 -----------------------------------------------------------------------------------------
-
-/// A three-step capture of rank 0, closed cleanly, whose report could not be written: in the store
-/// `runs/<run>/rank=0/incidents.json` is a directory. Returns that directory.
-async fn three_steps_with_the_report_refused(server: &Server, root: &Path, run: &str) -> PathBuf {
-    let blocked = rank_dir(root, run, 0).join("incidents.json");
-    std::fs::create_dir_all(blocked.join("in_the_way")).unwrap();
-    let mut put = open(&server.address, run, 0).await;
-    put.send(&steps(run, 0, 1, 0..3, 0), 3).await;
-    assert_eq!(put.reply().await.unwrap(), 3);
-    put.finish().await;
-    assert!(report(root, run, 0).is_none());
-    blocked
-}
-
-/// AO-03 as reproduced: the store is healthy again by the stop, and the report waits for its
-/// backoff (an hour). The stop tries it once at once, before the status: the report is written and
-/// the run is judged. On `8c77d06` there was no `incidents.json`, `summary` `finished` and the run
-/// `unknown`.
-#[tokio::test]
-async fn ao03_a_report_pending_at_the_stop_is_written_before_the_status() {
-    let run = "ap2_report_at_stop";
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let mut server = start(FaultStore::new(root), retry_config(), true).await;
-    let blocked = three_steps_with_the_report_refused(&server, root, run).await;
-    std::fs::remove_dir_all(&blocked).unwrap();
-    let tasks: Vec<_> = server.flusher.take().into_iter().collect();
-    server.ingest.stop(tasks).await.unwrap();
-    let judged_at = report(root, run, 0).expect("the report is written at the stop");
-    assert_eq!((&judged_at["attempt"], &judged_at["last_step"]), (&json!(1), &json!(2)));
-    let last = written(root, run);
-    assert_eq!(last["summary"], "finished", "{last}");
-    assert_eq!(progress(&last), (json!(1), json!(2), false), "{last}");
-    assert!(judged(&last), "{}", last["run_state"]);
-}
-
-/// AO-03 with a store that still fails at the stop: the stop tries the report once, returns within
-/// `STOP_BOUND`, and the status says truthfully that rank 0 is not judged. Then the audit's claim
-/// that was not verified: a server started again on that store, the store healthy, does not take
-/// the finished run up (`restore_watchdog` takes up 0 runs), and its timed flush and status writes
-/// never judge the rank. So the stop is the last chance, and a rank not judged there stays so.
-#[tokio::test]
-async fn ao03_a_store_still_failing_at_the_stop_ends_promptly_and_a_restart_does_not_take_the_run_up() {
-    let run = "ap2_still_failing";
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let mut server = start(FaultStore::new(root), retry_config(), true).await;
-    let blocked = three_steps_with_the_report_refused(&server, root, run).await;
-    let tasks: Vec<_> = server.flusher.take().into_iter().collect();
-    let began = std::time::Instant::now();
-    tokio::time::timeout(STOP_BOUND, server.ingest.stop(tasks))
-        .await
-        .expect("the stop ends promptly")
-        .unwrap();
-    eprintln!("the stop over a store still failing took {:?}", began.elapsed());
-    assert!(report(root, run, 0).is_none());
-    let last = written(root, run);
-    assert_eq!(last["summary"], "finished", "{last}");
-    assert!(
-        codes(&last).contains(&"ranks_unknown".to_string()),
-        "{}",
-        last["run_state"]
-    );
-    // A restart over the healthy store.
-    std::fs::remove_dir_all(&blocked).unwrap();
-    let again = start(FaultStore::new(root), retry_config(), false).await;
-    assert_eq!(
-        again.ingest.restore_watchdog().await.unwrap(),
-        0,
-        "a finished run is not taken up"
-    );
-    again.ingest.flush_due().await;
-    again.ingest.write_watchdog().await;
-    assert!(
-        report(root, run, 0).is_none(),
-        "nothing judges the rank after a restart"
-    );
-    assert_eq!(written(root, run), last, "the status is the stop's");
-}
-
-/// AO-03 for a rebuild: the rank's first part is stored while its parts cannot be read, so the
-/// rebuild of its detectors fails and waits for its backoff (an hour). The store reads again by the
-/// stop, which tries the rebuild once at once: the report is written and the run is judged.
-#[tokio::test]
-async fn ao03_a_rebuild_pending_at_the_stop_is_tried_before_the_status() {
-    let run = "ap2_rebuild_at_stop";
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let store = FaultStore::new(root);
-    let mut server = start(store.clone(), retry_config(), true).await;
-    store.fail_part_gets.store(true, Ordering::SeqCst);
-    let mut put = open(&server.address, run, 0).await;
-    put.send(&steps(run, 0, 1, 0..3, 0), 3).await;
-    assert_eq!(put.reply().await.unwrap(), 3);
-    put.finish().await;
-    assert!(report(root, run, 0).is_none(), "the rebuild failed");
-    store.fail_part_gets.store(false, Ordering::SeqCst);
-    let tasks: Vec<_> = server.flusher.take().into_iter().collect();
-    server.ingest.stop(tasks).await.unwrap();
-    let judged_at = report(root, run, 0).expect("the rebuild is tried at the stop");
-    assert_eq!((&judged_at["attempt"], &judged_at["last_step"]), (&json!(1), &json!(2)));
-    let last = written(root, run);
-    assert_eq!(last["summary"], "finished", "{last}");
-    assert!(judged(&last), "{}", last["run_state"]);
-}
-
-/// A finished run let go of at once (`evict_after` zero), whose report retries wait 1 ms and double.
-fn evict_config() -> IngestConfig {
-    IngestConfig {
-        flush_steps: 1,
-        flush_interval: Duration::from_secs(3600),
-        replay_backoff: Duration::from_millis(1),
-        evict_after: Duration::ZERO,
-        ..IngestConfig::default()
-    }
-}
-
-/// AO-03's eviction: a finished run whose rank waits to write its report again is kept (on
-/// `8c77d06` it was let go of with its detectors at the next status pass); once the report is
-/// written, it is let go of.
-#[tokio::test]
-async fn ao03_a_run_whose_report_is_pending_is_not_let_go_of_until_it_is_written() {
-    let run = "ap2_evict_pending";
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let store = FaultStore::new(root);
-    let server = start(store.clone(), evict_config(), false).await;
-    store.fail_incident_puts.store(true, Ordering::SeqCst);
-    let mut put = open(&server.address, run, 0).await;
-    put.send(&steps(run, 0, 1, 0..3, 0), 3).await;
-    assert_eq!(put.reply().await.unwrap(), 3);
-    put.finish().await;
-    // Settled at the first pass, let go of at the next.
-    server.ingest.write_watchdog().await;
-    server.ingest.write_watchdog().await;
-    assert_eq!(written(root, run)["summary"], "finished");
-    assert_eq!(server.ingest.runs_held(), 1, "kept while its report is pending");
-    store.fail_incident_puts.store(false, Ordering::SeqCst);
-    let deadline = tokio::time::Instant::now() + BOUND;
-    while report(root, run, 0).is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the report was never written again"
-        );
-        server.ingest.flush_due().await;
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    server.ingest.write_watchdog().await;
-    server.ingest.write_watchdog().await;
-    assert!(judged(&written(root, run)), "{}", written(root, run)["run_state"]);
-    assert_eq!(server.ingest.runs_held(), 0, "let go of once the report is written");
-}
-
-/// What bounds that hold: a store that never heals keeps the run only until the report has failed
-/// `REPLAY_BACKOFF_MAX_DOUBLINGS + 1` times in a row (its wait no longer grows); then the run is let
-/// go of, its status saying truthfully that the rank is not judged.
-#[tokio::test]
-async fn ao03_a_store_that_never_heals_keeps_the_run_only_for_a_bounded_number_of_retries() {
-    let run = "ap2_evict_bound";
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let store = FaultStore::new(root);
-    let server = start(store.clone(), evict_config(), false).await;
-    store.fail_incident_puts.store(true, Ordering::SeqCst);
-    let mut put = open(&server.address, run, 0).await;
-    put.send(&steps(run, 0, 1, 0..3, 0), 3).await;
-    assert_eq!(put.reply().await.unwrap(), 3);
-    put.finish().await;
-    server.ingest.write_watchdog().await;
-    server.ingest.write_watchdog().await;
-    assert_eq!(server.ingest.runs_held(), 1, "kept while its report is pending");
-    // The waits after the first six failures are 1, 2, 4, ... 32 ms: about 63 ms before the 7th. Each pass of the status
-    // writer comes after the retries the timed flush tried: the run is kept after every pass that
-    // saw fewer than 7 failures, the bound, and let go of at the pass that sees the 7th.
-    let failed = || store.incident_puts_failed.load(Ordering::SeqCst);
-    let deadline = tokio::time::Instant::now() + BOUND;
-    let mut kept_at = Vec::new();
-    while server.ingest.runs_held() > 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "a run that never heals is kept for ever"
-        );
-        server.ingest.flush_due().await;
-        let seen = failed();
-        server.ingest.write_watchdog().await;
-        if server.ingest.runs_held() > 0 {
-            assert!(seen < 7, "kept after {seen} failures in a row");
-            if kept_at.last() != Some(&seen) {
-                kept_at.push(seen);
-            }
-        } else {
-            assert_eq!(seen, 7, "let go of at the 7th failure in a row");
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    assert_eq!(kept_at.last(), Some(&6), "kept at 6 failures: {kept_at:?}");
-    // Let go of: nothing tries the report again.
-    server.ingest.flush_due().await;
-    assert_eq!(failed(), 7);
-    assert!(report(root, run, 0).is_none());
-    assert!(codes(&written(root, run)).contains(&"ranks_unknown".to_string()));
 }
 
 /// Rank 0's batch of three pieces, its owner attempt 200's steps 5 to 9, a backlog of attempt 100's
@@ -958,6 +785,6 @@ async fn ao02_a_failed_scalars_write_at_the_batchs_last_flush_left_the_status_ri
     put.finish().await;
     let now = status(&server, root, run).await;
     assert_eq!(progress(&now), (json!(1), json!(2), false), "{now}");
-    assert!(judged(&now), "{}", now["run_state"]);
+    assert!(only_unjudged(&now), "{}", now["run_state"]);
     server.ingest.shutdown().await.unwrap();
 }

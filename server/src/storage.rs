@@ -2,8 +2,8 @@
 //!
 //! Beside the parts, the same folder holds the attempt's scalar-only rows (`WAVE_AL_CONTRACT.md`
 //! section 4.5): `scalars-<first_seq:08>-<last_seq:08>.parquet`, each created once and never replaced.
-//! They are their own family: `is_part`, `rank_parts`, `max_step` and the replay never list them, so a
-//! scalar row never raises the step watermark (D8) and the detectors never read one.
+//! They are their own family: `is_part`, `rank_parts` and `max_step` never list them, so a scalar row never
+//! raises the step watermark (D8).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -33,11 +33,6 @@ use crate::catalog::events::{layout_of, CatalogEvent, CatalogEvents};
 const FOOTER_PREFETCH_BYTES: usize = 64 * 1024;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-
-/// The columns of protocol 5's layout that the detectors never read: an attention module's map and
-/// a probe's histograms (`WAVE_AL_CONTRACT.md` section 2.4, D11). `read_part_for_detect` leaves them
-/// out; `read_part` keeps them.
-pub const NOT_REPLAYED: [&str; 2] = ["probe_maps", "probe_histograms"];
 
 /// Why a store with no `store.json` whose backend cannot create one atomically gets none, and the
 /// two ways out.
@@ -118,7 +113,8 @@ pub const STORE_FILE: &str = "store.json";
 /// 2026): `runs/<run_id>/rank=<rank>/attempts.json`.
 pub const ATTEMPTS_FILE: &str = "attempts.json";
 
-/// The rank's report, what the server's detectors found: `runs/<run_id>/rank=<rank>/incidents.json`.
+/// The rank's report: `runs/<run_id>/rank=<rank>/incidents.json`, what the judge found (through the judge's
+/// intake), or, in a store written before Nov 30, 2026, what the server's own detectors found.
 pub const INCIDENTS_FILE: &str = "incidents.json";
 
 /// How an attempt got its place in a rank's order.
@@ -372,7 +368,7 @@ pub struct Storage {
     store: Arc<dyn ObjectStore>,
     root: Path,
     /// The catalog's events (`WAVE_AN_CONTRACT.md` section 1.4): one offered after each put has
-    /// returned. None for a storage made without them, which sends nothing (every test, `detect`).
+    /// returned. None for a storage made without them, which sends nothing (every test).
     events: Option<CatalogEvents>,
 }
 
@@ -724,7 +720,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Replaces `runs/<run_id>/rank=<rank>/incidents.json`, what the server's detectors found.
+    /// Replaces `runs/<run_id>/rank=<rank>/incidents.json` with `document`, written as pretty JSON. The judge's
+    /// reports are written as their text (`write_incidents_text`); this one is for tests and tools.
     pub async fn write_incidents(&self, run_id: &str, rank: i32, document: &serde_json::Value) -> Result<(), Error> {
         let path = self.rank_dir(run_id, rank).join(INCIDENTS_FILE);
         let bytes = Bytes::from(serde_json::to_vec_pretty(document)?);
@@ -902,40 +899,13 @@ impl Storage {
     }
 
     /// The rows of one part, in order, with every column: what was sent, probe arrays included.
-    /// Every reader but the detectors' takes this one, so a read loses nothing by default (the
-    /// owner's choice, Nov 24, 2026, for Phase 4's read API); `examples/live_streams.rs` sends parts
-    /// read this way again.
+    /// Every reader takes this one, so a read loses nothing (the owner's choice, Nov 24, 2026, for Phase 4's
+    /// read API; the server's detectors, which left the probe's heavy arrays out, were taken out on Nov 30,
+    /// 2026).
     pub async fn read_part(&self, location: &Path) -> Result<Vec<RecordBatch>, Error> {
         let bytes = self.store.get(location).await?.bytes().await?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?.build()?;
         Ok(reader.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    /// The rows of one part, in order, as the detectors read them: every column but the probe's
-    /// heavy arrays (`NOT_REPLAYED`), which are never decoded. This is the read `detect::replay`
-    /// makes after a restart and on a rebuild, and what `examples/detect_store.rs` times. A part
-    /// without those columns (protocol 4's layout) is read whole. The live path is unchanged: a
-    /// batch is already decoded from Flight there.
-    ///
-    /// `ProjectionMask::roots` (arrow-rs `parquet/src/arrow/mod.rs`) selects the part's top-level
-    /// columns by position, here looked up by name in the part's own Arrow schema, so the columns
-    /// kept stay in the part's order, each with every leaf under it (WAVE_AL_CONTRACT.md section 2.4).
-    pub async fn read_part_for_detect(&self, location: &Path) -> Result<Vec<RecordBatch>, Error> {
-        let bytes = self.store.get(location).await?.bytes().await?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
-        let fields = builder.schema().fields();
-        let builder = if fields.iter().any(|field| NOT_REPLAYED.contains(&field.name().as_str())) {
-            let kept = fields
-                .iter()
-                .enumerate()
-                .filter(|(_, field)| !NOT_REPLAYED.contains(&field.name().as_str()))
-                .map(|(index, _)| index);
-            let mask = ProjectionMask::roots(builder.parquet_schema(), kept);
-            builder.with_projection(mask)
-        } else {
-            builder
-        };
-        Ok(builder.build()?.collect::<Result<Vec<_>, _>>()?)
     }
 
     fn attempt_dir(&self, run_id: &str, rank: i32, attempt: i64) -> Path {

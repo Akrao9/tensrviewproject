@@ -7,7 +7,8 @@
 //!   came back.
 //! - BUG-08: an attempt stored but not listed in `attempts.json` goes just before the newest, by
 //!   number among such, as Python's `evidence._attempt_place` reads it; and a folder holding only
-//!   `scalars-*` objects is one of the rank's attempts.
+//!   `scalars-*` objects is one of the rank's attempts. (Until Nov 30, 2026 a test here also held the server's
+//!   detectors' replay to that place; the rule is the Python judge's alone since.)
 //! - BUG-02, the server side: a row whose `record_version` is 2 and whose `seq` is null (a version 2
 //!   record that is not a scalar-only record) is dropped and counted, never stored as a training
 //!   step in a part that every Python reader then refuses.
@@ -31,7 +32,6 @@ use futures::{StreamExt, TryStreamExt};
 use lane_aa3_support::{json_file, start, TestServer};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{json, Value};
-use tensorquill_server::detect::{replay, Thresholds};
 use tensorquill_server::storage::Storage;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -482,30 +482,6 @@ async fn bug08_an_unlisted_attempt_goes_just_before_the_newest_as_python_reads_i
         let attempts: Vec<i64> = parts.iter().map(|part| part.attempt).collect();
         assert_eq!(attempts, expected, "{case}: the parts in that order");
     }
-}
-
-/// The audit's case through the detectors: claimed attempt 200 has a finite `grad_norm` at step 0,
-/// and an attempt the file does not list, 300 (a higher number: a clock ahead), a NaN at step 0.
-/// Python places 300 before 200, so 200's step 0 rolls it back and `non_finite` is not raised; the
-/// Rust replay must read the same. Fails on `453f1e2`, where it fires `non_finite`.
-#[tokio::test]
-async fn bug08_the_replay_rolls_back_an_unlisted_attempt_as_python_does() {
-    let run = "ao3_bug08_replay";
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let storage = storage(root);
-    put_part(&storage, run, 200, 1.0).await;
-    put_part(&storage, run, 300, f64::NAN).await;
-    write_attempts(root, run, &[(200, "claim")]);
-    let detectors = replay(&storage, run, 0, &Arc::new(Thresholds::default()))
-        .await
-        .unwrap();
-    let kinds: Vec<String> = detectors
-        .incidents()
-        .iter()
-        .map(|incident| incident["kind"].as_str().unwrap_or_default().to_string())
-        .collect();
-    assert!(!kinds.iter().any(|kind| kind == "non_finite"), "{kinds:?}");
 }
 
 /// A folder holding only `scalars-*` objects is one of the rank's attempts: with no readable

@@ -807,6 +807,16 @@ fn watchdog_view(status: &Value, expect: &Value) -> Value {
     })
 }
 
+/// A case whose `refused` names `--no-detect`: the start rule the coordinator retired on Nov 30, 2026 with the
+/// server's detectors (lane 4R), when `--no-detect` became a flag that changes nothing and the intake needs only the
+/// token and `--http-listen`. Such a case is passed over here, with a line, until `make_cases.py` (the SDK's side)
+/// writes it again; [`the_intake_needs_only_the_token_and_the_http_listener`] holds the rule that replaced it.
+fn retired_with_the_detectors(case: &Value) -> bool {
+    case["refused"]
+        .as_str()
+        .is_some_and(|refused| refused.contains("--no-detect"))
+}
+
 fn run_case(document: &Value, case: &Value) {
     let mut harness = Harness::new(document, case);
     if let Some(refused) = case["refused"].as_str() {
@@ -828,7 +838,18 @@ fn run_case(document: &Value, case: &Value) {
 #[test]
 fn the_shared_cases_hold() {
     let document = document();
-    let cases = document["cases"].as_array().unwrap().clone();
+    let (retired, cases): (Vec<Value>, Vec<Value>) = document["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition(retired_with_the_detectors);
+    for case in &retired {
+        eprintln!(
+            "passed over: {} (it expects the start refused for want of --no-detect, a rule retired on Nov 30, 2026)",
+            case["name"]
+        );
+    }
     let failures = Arc::new(Mutex::new(Vec::new()));
     for chunk in cases.chunks(3) {
         std::thread::scope(|scope| {
@@ -952,4 +973,106 @@ fn judge_puts_leave_no_connection_behind() {
     // 300 PUTs of a small report, each a new connection, a listing of the rank, a read of its attempts.json and a
     // write: 0.24 to 0.25 s in three runs of a debug build (Apple M1 Pro, 16 GB, Nov 30, 2026); bounded loosely here.
     assert!(took < Duration::from_secs(60), "{took:?}");
+}
+
+// --- Lane 4R (Nov 30, 2026): the server with no detectors of its own --------------------------------------------
+
+/// A case of this file's own, in the shared cases' shape (`server` and `steps`), run as they are.
+fn own_case(server: Value, steps: Value) {
+    run_case(&document(), &json!({"name": "own", "server": server, "steps": steps}));
+}
+
+/// The one reason a rank with no current report reads unknown, as `watchdog.rs`'s `NO_JUDGE` says it.
+const NO_JUDGE: &str = "no judge has reported a current one for them: python -m tensorquill serve starts this server";
+
+/// The coordinator's decision of Nov 30, 2026 (lane 4R): `--no-detect` changes nothing, and the intake needs only the
+/// token and `--http-listen`. A server given the token without `--no-detect` starts with the intake on and takes a
+/// report; one without `--http-listen` is refused naming that flag alone.
+#[test]
+fn the_intake_needs_only_the_token_and_the_http_listener() {
+    own_case(
+        json!({"token": "ok", "no_detect": false}),
+        json!([
+            {"do": "v1_status", "expect": {"judge_intake": true}},
+            {"do": "put_report", "rank": 0, "expect": {"status": 204}},
+            {"do": "watchdog", "expect": {"unknown_ranks": [1], "reason_has": NO_JUDGE}},
+            {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "engine": "python"}},
+        ]),
+    );
+    let document = document();
+    let case = json!({"name": "own", "server": {"token": "ok", "no_detect": false, "http": false}});
+    let said = Harness::new(&document, &case).refused();
+    assert!(said.contains("needs --http-listen"), "{said}");
+    assert!(!said.contains("--no-detect"), "{said}");
+}
+
+/// What a bare server shows (no token: no intake, no judge), with `--no-detect` as old command lines give it or
+/// without: every rank reads unknown, the reason naming the judge's command and no `--no-detect`, also after a
+/// restart; the status carries an empty `ranks_compared` and no `replica` or `duplicate_batches`, as a server with
+/// `--no-detect` wrote it before; a rank has no report to serve.
+#[test]
+fn a_bare_server_reads_every_rank_unknown_naming_the_judge_also_after_a_restart() {
+    let bare = json!({"unknown_ranks": [0, 1], "reason_has": NO_JUDGE, "ranks_compared": [], "replica": false,
+        "duplicate_batches": false});
+    for no_detect in [false, true] {
+        own_case(
+            json!({"token": null, "no_detect": no_detect}),
+            json!([
+                {"do": "v1_status", "expect": {"judge_intake": false}},
+                {"do": "watchdog", "expect": bare},
+                {"do": "report", "rank": 0, "expect": {"status": 404}},
+                {"do": "restart", "token": null},
+                {"do": "watchdog", "expect": bare},
+                {"do": "report", "rank": 1, "expect": {"status": 404}},
+            ]),
+        );
+    }
+}
+
+/// A store whose reports the server's own detectors wrote (before Nov 30, 2026) is read and served: each rank's
+/// `incidents.json` of that engine, at the newest part, is served by the read API as stored (no `engine` key), and
+/// with the intake on a start takes it up (I8) and judges its rank by it; a bare server serves it and reads the
+/// ranks unknown, as it takes nothing up.
+#[test]
+fn a_store_whose_reports_the_old_engine_wrote_is_read_and_served() {
+    let document = document();
+    let case = json!({"name": "old-engine", "server": {"token": "ok", "no_detect": false}});
+    let mut harness = Harness::new(&document, &case);
+    harness.start(&json!("ok"));
+    harness.stop();
+    for rank in 0..2 {
+        let report = crate::old_engine_report::for_rank(&harness.run, rank);
+        assert_eq!(
+            (report["attempt"].as_i64(), report["last_step"].as_i64()),
+            (Some(1), Some(9))
+        );
+        std::fs::write(
+            harness.rank_folder(rank).join("incidents.json"),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
+    }
+    harness.start(&json!("ok"));
+    for step in [
+        json!({"do": "watchdog", "expect": {"unknown_ranks": []}}),
+        json!({"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "engine": null, "behind": false}}),
+    ] {
+        harness.step(&step);
+    }
+    let served = harness.get(&format!("/v1/runs/{}/ranks/1/report", harness.run)).json();
+    assert_eq!(
+        (&served["source"], &served["rebuilds"], &served["rank"]),
+        (&json!("tensorquill-server"), &json!(1), &json!(1)),
+        "{served}"
+    );
+    harness.stop();
+    harness.start(&Value::Null);
+    for step in [
+        json!({"do": "v1_status", "expect": {"judge_intake": false}}),
+        json!({"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "engine": null}}),
+        json!({"do": "watchdog", "expect": {"unknown_ranks": [0, 1], "reason_has": NO_JUDGE}}),
+    ] {
+        harness.step(&step);
+    }
+    harness.stop();
 }

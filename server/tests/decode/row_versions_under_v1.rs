@@ -30,7 +30,7 @@ use arrow_flight::error::FlightError;
 use arrow_flight::{FlightClient, FlightData, FlightDescriptor, PutResult};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use lane_aa3_support::{json_file, start, TestServer};
+use lane_aa3_support::{start, TestServer};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{json, Value};
 use tensorquill_server::ingest::Ingest;
@@ -281,26 +281,9 @@ fn rank_entry(ingest: &Ingest, run: &str) -> Value {
         .unwrap()
 }
 
-async fn report_through(root: &Path, run: &str, last_step: i64) -> Value {
-    let path = root.join("runs").join(run).join("rank=0").join("incidents.json");
-    for _ in 0..400 {
-        if path.exists() {
-            let report = json_file(&path);
-            if report["last_step"] == last_step {
-                return report;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!(
-        "no report through step {last_step}: {:?}",
-        std::fs::read_to_string(&path).ok()
-    );
-}
-
 /// What the owner's scenario must leave, however its rows were split into batches: every training
-/// step stored and none at 500, `last_step` 29, one row counted under `unsupported_schema_version`,
-/// and the detectors judging steps 0 to 29.
+/// step stored and none at 500, `last_step` 29, and one row counted under `unsupported_schema_version`.
+/// (Until Nov 30, 2026 also the server's own detectors judging steps 0 to 29; they were taken out.)
 async fn assert_the_scenario_kept(server: &TestServer, root: &Path, run: &str) {
     assert_eq!(
         stored_steps(root, run),
@@ -322,8 +305,6 @@ async fn assert_the_scenario_kept(server: &TestServer, root: &Path, run: &str) {
         "{:?}",
         server.ingest.dropped_rows()
     );
-    let report = report_through(root, run, 29).await;
-    assert_eq!(report["steps"], 30, "the detectors judge steps 0 to 29: {report}");
 }
 
 // --- (a) the owner's scenario, one batch ----------------------------------------------------------------

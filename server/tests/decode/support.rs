@@ -1,6 +1,5 @@
 //! Helpers that several of this program's modules share, kept once: protocol 5's row layout, rows of steps
-//! and their batch, the Arrow IPC stream `detect` reads and lane AR-4's AQ5-R1 stream cut short, the map type,
-//! and the default thresholds.
+//! and their batch, an Arrow IPC stream of them and lane AR-4's AQ5-R1 stream cut short, and the map type.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -8,7 +7,6 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use arrow::record_batch::RecordBatch;
 use serde_json::{json, Value};
-use tensorquill_server::detect::Thresholds;
 
 pub(crate) fn schema() -> Arc<Schema> {
     let scalars = DataType::Map(
@@ -112,8 +110,4 @@ pub(crate) fn map_of(value: DataType) -> DataType {
         )),
         false,
     )
-}
-
-pub(crate) fn thresholds() -> Arc<Thresholds> {
-    Arc::new(Thresholds::default())
 }

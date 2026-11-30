@@ -100,8 +100,8 @@
 //! not converted to punycode). Every answer, refusals and errors included, refuses to be framed (D22,
 //! Q25); no answer carries a CORS header. Reads have no token in 0.1.0 (D15).
 //!
-//! **The judge's intake** (one-engine contract section 3, `judge.rs`). On a server given a judge's token (it ingests,
-//! with `--no-detect`), two paths take `PUT` with a JSON body: `/v1/judge/runs/{run_id}/ranks/{rank}/report` and
+//! **The judge's intake** (one-engine contract section 3, `judge.rs`). On a server given a judge's token (it ingests;
+//! `--no-detect`, needed until Nov 30, 2026, changes nothing since), two paths take `PUT` with a JSON body: `/v1/judge/runs/{run_id}/ranks/{rank}/report` and
 //! `/v1/judge/runs/{run_id}/cross-rank`, which the ingest stores and holds ([`Api::with_judge`]). Every request on
 //! those two paths passes the `Host` and `Origin` rules above, then needs `Authorization: Bearer <token>` (`401`
 //! without it; checked before any byte of the body is read), then `PUT` (`405`, `Allow: PUT`). Without a token a

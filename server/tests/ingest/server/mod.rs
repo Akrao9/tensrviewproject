@@ -417,13 +417,14 @@ mod store {
         pub range_gets: AtomicUsize,
         pub in_flight: AtomicUsize,
         pub max_in_flight: AtomicUsize,
-        /// While set, a write of an `incidents.json` waits (the detectors' report is held back).
+        /// While set, a write of an `incidents.json` waits (a report is held back; the server's own detectors' until
+        /// Nov 30, 2026, a judge's since).
         pub hold_incidents: AtomicBool,
         /// How many writes of an `incidents.json` have waited on `hold_incidents`.
         pub held_incidents: AtomicUsize,
         /// While set, every read of an object fails.
         pub fail_gets: AtomicBool,
-        /// Whole-object reads (a part read by a rebuild) in progress, and the most at once.
+        /// Whole-object reads in progress, and the most at once.
         pub gets_in_flight: AtomicUsize,
         pub max_gets_in_flight: AtomicUsize,
         /// Reads and writes of a rank's `attempts.json` (contract 1), kept apart from the counts and
@@ -432,7 +433,7 @@ mod store {
         pub order_gets: AtomicUsize,
         pub order_puts: AtomicUsize,
         /// Reads of a run's `watchdog.json`, also counted in `gets`: a server reads it once per run to
-        /// take up the replica result it carries (lane Z3, Nov 20, 2026).
+        /// take up the cross-rank fields it carries (lane Z3, Nov 20, 2026; with the judge's intake since Nov 30).
         pub status_gets: AtomicUsize,
         /// The next this-many writes of an `attempts.json` fail (and are not stored).
         pub fail_order_puts: AtomicUsize,
@@ -689,7 +690,7 @@ fn read_status(root: &Path) -> serde_json::Value {
 }
 
 mod binary;
-mod rebuilds;
+mod reports;
 mod store_writes;
 mod streams;
 mod watchdog;

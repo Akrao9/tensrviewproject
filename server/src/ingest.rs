@@ -111,11 +111,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::detect::RankDetectors;
 use crate::lock::locked;
-
-/// A rank's last batch hashes: step -> (data rank, hash).
-type DataWindow = BTreeMap<i64, (Option<i64>, String)>;
 use crate::storage::{AttemptOrder, Storage};
 use crate::watchdog::{
     FolderBeat, RankEnd, RankReport, StreamClose, Watchdog, WatchdogConfig, DEFAULT_WATCHDOG_INTERVAL,
@@ -155,8 +151,6 @@ pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a rank's report may stay behind the parts stored for it and still judge the rank:
 /// Python's `REPORT_GRACE_SECONDS` (see `IngestConfig::report_grace`).
 pub const DEFAULT_REPORT_GRACE: Duration = Duration::from_secs(30);
-/// The first wait after a failed rebuild of a rank's detectors (see `IngestConfig::replay_backoff`).
-pub const DEFAULT_REPLAY_BACKOFF: Duration = Duration::from_secs(10);
 /// How long a finished or abandoned run is kept after its status was written so (see
 /// `IngestConfig::evict_after`).
 pub const DEFAULT_EVICT_AFTER: Duration = Duration::from_secs(3600);
@@ -170,26 +164,8 @@ pub const DEFAULT_LET_GO_BYTES: usize = 64 * 1024 * 1024;
 const FLUSH_CONCURRENCY: usize = 16;
 /// Runs whose status is read at startup at once (see `restore_watchdog`).
 const RESTORE_CONCURRENCY: usize = 32;
-/// Ranks whose detectors are rebuilt from the store at once, from any path (see `detect`).
-const REPLAY_CONCURRENCY: usize = 16;
-/// The wait after failed rebuilds stops doubling at this many times `replay_backoff`.
-const REPLAY_BACKOFF_MAX_DOUBLINGS: u32 = 6;
-/// A finished run whose rank waits to try a rebuild or a report again is kept in memory until that
-/// retry has failed this many times in a row, the wait having stopped doubling (wave AP, AO-03):
-/// the 7th failure comes after the waits that follow the first six, 10 + 20 + ... + 320 s, about
-/// 10.5 minutes at the default `replay_backoff` of 10 s, well inside the default `evict_after` of an
-/// hour. Then it is let go of as any
-/// settled run, its status saying the rank is not judged. A store that never heals so keeps a run
-/// only for a bounded time.
-const RETRY_HOLD_FAILURES: u32 = REPLAY_BACKOFF_MAX_DOUBLINGS + 1;
 /// A stream error is written to stderr at most this often; the ones between are counted in the next line.
 const STREAM_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(10);
-
-/// The wait after `failures` failed rebuilds in a row: `base`, doubled for each failure after the
-/// first, at most 64 times `base`.
-fn replay_wait(base: Duration, failures: u32) -> Duration {
-    base.saturating_mul(1 << failures.saturating_sub(1).min(REPLAY_BACKOFF_MAX_DOUBLINGS))
-}
 
 /// Holds the stream-error lines on stderr to one per `STREAM_ERROR_LOG_INTERVAL` (RUST-18).
 #[derive(Default)]
@@ -237,15 +213,11 @@ pub struct IngestConfig {
     /// changed, so a reader can tell a server that is watching a stalled run from one that
     /// is gone. The status carries it as `refresh_seconds`.
     pub status_refresh: Duration,
-    /// Whether the detectors run over each stored part and `incidents.json` is written (see `detect`).
-    pub detect: bool,
-    /// Whether the judge's intake is on (one-engine contract I1: `TENSORQUILL_JUDGE_TOKEN` given, with
-    /// `detect` off): the reports and cross-rank objects a judge gives are stored and held as the
-    /// detectors' are (`ingest/judge_intake.rs`), the run state judges a rank by a current one, and at a
+    /// Whether the judge's intake is on (one-engine contract I1: `TENSORQUILL_JUDGE_TOKEN` given): the reports
+    /// and cross-rank objects a judge gives are stored and held (`ingest/judge_intake.rs`), the run state judges a
+    /// rank by a current one, and at a
     /// start or when a run comes back the ones stored before are taken up. Off by default.
     pub judge_intake: bool,
-    /// The options those detectors apply (`--thresholds`), echoed in every report.
-    pub thresholds: Arc<crate::detect::Thresholds>,
     /// A run whose ranks have all been disconnected or finished for this long is abandoned: its
     /// status stops being refreshed and a restarted server does not take it up again. Zero never
     /// gives a run up.
@@ -255,16 +227,9 @@ pub struct IngestConfig {
     /// rank in the run state; after it, the rank is unknown until the report catches up. As
     /// Python's watchers wait `report_grace` (decided Nov 19, 2026).
     pub report_grace: Duration,
-    /// After a rebuild of a rank's detectors from the store fails, the wait before it is tried
-    /// again, at the rank's next part or by the timed flush, whichever comes first; it doubles with
-    /// each failure in a row (see `Ingest::detect`). The same wait, doubled the same way, is kept
-    /// after a failed write of a rank's `incidents.json`, which the timed flush then tries again.
-    pub replay_backoff: Duration,
     /// A run whose status has read finished or abandoned, and been written so, for this long is
     /// let go of: nothing of it is held in memory (see `Ingest::evict_settled`).
     pub evict_after: Duration,
-    /// What the cross-rank comparison of replica observations holds per run (`detect::replica`).
-    pub replica_bounds: crate::detect::replica::Bounds,
     /// The most settled runs let go of whose digest is held in memory (`Ingest::let_go`), the least
     /// recently asked forgotten first. A folder's look at a run not remembered reads the store's status;
     /// a folder's rows and a stream of it are taken as news, as before the memory.
@@ -288,14 +253,10 @@ impl Default for IngestConfig {
             start_limit: crate::watchdog::DEFAULT_START_LIMIT,
             watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
             status_refresh: DEFAULT_WATCHDOG_INTERVAL * 3,
-            detect: true,
             judge_intake: false,
-            thresholds: Arc::default(),
             abandon_after: crate::watchdog::DEFAULT_ABANDON,
             report_grace: DEFAULT_REPORT_GRACE,
-            replay_backoff: DEFAULT_REPLAY_BACKOFF,
             evict_after: DEFAULT_EVICT_AFTER,
-            replica_bounds: crate::detect::replica::Bounds::default(),
             let_go_runs: DEFAULT_LET_GO_RUNS,
             let_go_bytes: DEFAULT_LET_GO_BYTES,
         }
@@ -663,9 +624,9 @@ impl AckSender {
 /// Why: the panic may have left the buffer half changed (a step watermark moved past rows it does not
 /// hold, a count or a bound not updated), and rows sent again would then be refused as not newer and
 /// never stored, though acknowledged, or stored in a part named for steps it does not hold. A restart
-/// is the state the server is known to be sound from. The rank's detectors are rebuilt from the store
-/// at its next part, as after a restart. Kept: the counts that pace rebuilds and whether the detectors
-/// are off for the rank, which a restart clears but which hold nothing of the rows.
+/// is the state the server is known to be sound from. Kept: the count of such faults, and the rank's `Held`
+/// (now holding nothing). (Until Nov 30, 2026 the rank's detectors were rebuilt from the store at its next part,
+/// and the counts that paced those rebuilds were kept too.)
 struct HeldBuffer<'a> {
     guard: tokio::sync::MutexGuard<'a, RankBuffer>,
     used: &'a AtomicUsize,
@@ -699,10 +660,6 @@ impl Drop for HeldBuffer<'_> {
         });
         *buffer = RankBuffer {
             faults: buffer.faults + 1,
-            rebuilds: buffer.rebuilds,
-            detect_off: buffer.detect_off,
-            replay_failures: buffer.replay_failures,
-            replay_after: buffer.replay_after,
             held: buffer.held.clone(),
             ..RankBuffer::default()
         };
@@ -728,22 +685,6 @@ struct RankBuffer {
     pending_offset: Option<i64>,
     /// The open stream to acknowledge on.
     ack: Option<AckSender>,
-    /// The detectors' state over this rank's stored rows; none until the first part is
-    /// stored after a start, and again whenever it has to be rebuilt from the store.
-    detectors: Option<RankDetectors>,
-    /// How many times this server rebuilt that state from the store.
-    rebuilds: u64,
-    /// Set when a rebuild panicked: the same rows would panic again at every part, each
-    /// time after reading the whole rank, so this rank is left alone until a restart.
-    detect_off: bool,
-    /// Rebuilds that failed in a row, and the time before which none is tried again (RUST-16).
-    replay_failures: u32,
-    replay_after: Option<Instant>,
-    /// Writes of the rank's `incidents.json` that failed in a row, and the time before which none
-    /// is tried again (L17): the timed flush writes the report again from the detectors held,
-    /// with no new part and no rebuild.
-    report_failures: u32,
-    report_after: Option<Instant>,
     /// Set when writing the buffer as a part failed. A `PUT` that reports failure may have
     /// stored the object (a timeout after the store committed it), so the buffer takes no more
     /// rows until a write of it succeeds: the retry is then the same part under the same name,
@@ -824,50 +765,6 @@ impl RankBuffer {
     }
 }
 
-impl RankBuffer {
-    /// A rebuild of the rank's detectors failed and its wait has passed: the next try is due.
-    fn rebuild_due(&self, now: Instant) -> bool {
-        self.detectors.is_none()
-            && self.replay_failures > 0
-            && !self.detect_off
-            && self.replay_after.is_none_or(|after| now >= after)
-    }
-
-    /// Writing the rank's report failed, the detectors that judged it are held, and the wait has
-    /// passed: the report is due again.
-    fn report_due(&self, now: Instant) -> bool {
-        self.detectors.is_some()
-            && self.report_failures > 0
-            && !self.detect_off
-            && self.report_after.is_none_or(|after| now >= after)
-    }
-
-    /// A rebuild of the rank's detectors or a write of its report failed and waits to be tried again,
-    /// whether or not its wait has passed.
-    fn retry_pending(&self) -> bool {
-        !self.detect_off
-            && match self.detectors {
-                Some(_) => self.report_failures > 0,
-                None => self.replay_failures > 0,
-            }
-    }
-
-    /// A retry is pending and has failed fewer than `RETRY_HOLD_FAILURES` times in a row: the rank's
-    /// run is not let go of (`Ingest::evict_run`), which would drop the retry with the detectors.
-    fn retry_holds_run(&self) -> bool {
-        self.retry_pending()
-            && match self.detectors {
-                Some(_) => self.report_failures < RETRY_HOLD_FAILURES,
-                None => self.replay_failures < RETRY_HOLD_FAILURES,
-            }
-    }
-
-    /// What the rank's retries have done so far: a change says one was tried.
-    fn retries_tried(&self) -> (u32, u32, u64) {
-        (self.report_failures, self.replay_failures, self.rebuilds)
-    }
-}
-
 /// What a rank's buffer holds and has not stored (`WAVE_AN_CONTRACT.md` section 4): its step rows, and
 /// the first and last of their steps. Scalar-only rows are not counted: they are not steps. The rows are
 /// of the buffered attempt (one part holds one attempt), which is the owner's except while rows of
@@ -936,12 +833,6 @@ fn behind(at: (i64, i64), newest: (i64, i64)) -> bool {
     at.0 != newest.0 || at.1 < newest.1
 }
 
-/// One run's replica comparison and the `replica` object last built from it, with its version.
-struct ReplicaRun {
-    comparison: crate::detect::replica::Comparison,
-    built: Option<(u64, serde_json::Value)>,
-}
-
 pub struct Ingest {
     storage: Storage,
     config: IngestConfig,
@@ -957,15 +848,8 @@ pub struct Ingest {
     /// What was last written per run and when, so an unchanged status is not written again
     /// until `status_refresh` has passed.
     written: Mutex<HashMap<String, (String, Instant)>>,
-    /// Each rank's last batch hashes, from its detectors, by run and rank: compared across the
-    /// ranks of a run into the status's `duplicate_batches` and `ranks_compared`.
-    data_windows: Mutex<HashMap<String, BTreeMap<i32, DataWindow>>>,
-    /// Each run's comparison of its ranks' replica observations (contract sections 2 to 7), and the
-    /// `replica` object last built from it, by the comparison's version. A run is here once its
-    /// result written before (if any) has been taken up (`replica_loaded`).
-    replicas: Mutex<HashMap<String, ReplicaRun>>,
-    /// What each rank's detectors last reported, for the run state in `watchdog.json`. Kept
-    /// apart from the rank buffers so the watchdog never waits for a flush or a rebuild.
+    /// What the judge last reported for each rank (`ingest/judge_intake.rs`), for the run state in `watchdog.json`.
+    /// Kept apart from the rank buffers so the watchdog never waits for a flush.
     reports: Mutex<HashMap<Key, RankReport>>,
     /// Per rank, what this server stored, set as soon as a part is written and before it is
     /// judged: a report that stops before it is behind the store (as `read_server_report` in
@@ -973,8 +857,6 @@ pub struct Ingest {
     stored: Mutex<HashMap<Key, Stored>>,
     /// The manifest last written per run, as JSON text, so the same one is written once.
     manifests: Mutex<HashMap<String, String>>,
-    /// Rebuilds of a rank's detectors from the store in progress (see `detect`).
-    replays: tokio::sync::Semaphore,
     /// Streams that ended in an error, and the lines written about them (RUST-18).
     stream_errors: std::sync::atomic::AtomicU64,
     error_log: Mutex<ErrorLog>,
@@ -1040,12 +922,9 @@ impl Ingest {
             config,
             watchdog,
             written: Mutex::new(HashMap::new()),
-            data_windows: Mutex::new(HashMap::new()),
-            replicas: Mutex::new(HashMap::new()),
             reports: Mutex::new(HashMap::new()),
             stored: Mutex::new(HashMap::new()),
             manifests: Mutex::new(HashMap::new()),
-            replays: tokio::sync::Semaphore::new(REPLAY_CONCURRENCY),
             stream_errors: std::sync::atomic::AtomicU64::new(0),
             error_log: Mutex::new(ErrorLog::default()),
             end_log: Mutex::new(HashMap::new()),
@@ -1332,8 +1211,6 @@ impl Ingest {
         runs.extend(locked(&self.buffers).keys().map(|key| key.0.clone()));
         runs.extend(locked(&self.reports).keys().map(|key| key.0.clone()));
         runs.extend(locked(&self.stored).keys().map(|key| key.0.clone()));
-        runs.extend(locked(&self.data_windows).keys().cloned());
-        runs.extend(locked(&self.replicas).keys().cloned());
         runs.extend(locked(&self.manifests).keys().cloned());
         runs.extend(locked(&self.written).keys().cloned());
         runs.extend(locked(&self.dropped_log).keys().map(|key| key.0.clone()));
@@ -1353,20 +1230,6 @@ impl Ingest {
     /// counted in `runs_held`: what is kept of each is a small digest a rank.
     pub fn runs_remembered(&self) -> usize {
         locked(&self.let_go).len()
-    }
-
-    /// How many times the reports of a rank's detectors found a series' trend
-    /// (`RankDetectors::trend_computations`), or None while the rank holds no detectors. Counted
-    /// per detectors: a rebuild from the store starts again from 0. For tests and diagnosis; it
-    /// waits for the rank's buffer, so a flush of the rank in progress finishes first.
-    pub async fn trend_computations(&self, run_id: &str, rank: i32) -> Option<u64> {
-        let key = (run_id.to_string(), rank);
-        let buffer = locked(&self.buffers).get(&key).cloned()?;
-        let buffer = buffer.lock().await;
-        buffer
-            .detectors
-            .as_ref()
-            .map(crate::detect::RankDetectors::trend_computations)
     }
 
     /// Arrow bytes waiting in memory across all ranks.
@@ -1799,7 +1662,6 @@ impl Ingest {
     /// Stores what the buffer holds as one part, then acknowledges the offset it covers.
     /// On a store error the rows stay buffered and a later flush tries again.
     async fn flush(&self, key: &Key, buffer: &mut RankBuffer) -> Result<(), Status> {
-        let mut stored = Vec::new();
         if !buffer.batches.is_empty() {
             let written = self
                 .storage
@@ -1841,7 +1703,7 @@ impl Ingest {
             let late = std::mem::take(&mut buffer.late_steps).len() as u64;
             self.watchdog.late_confirmed(key, late, Instant::now());
             self.used.fetch_sub(buffer.bytes, Ordering::SeqCst);
-            stored = std::mem::take(&mut buffer.batches);
+            buffer.batches = Vec::new();
             buffer.rows = 0;
             buffer.bytes = 0;
             buffer.since = None;
@@ -1849,16 +1711,8 @@ impl Ingest {
         }
         // Then the scalar-only rows, in an object of their own (`WAVE_AL_CONTRACT.md` section 4.5),
         // and only then the acknowledgement: an offset is acknowledged once every row before it is
-        // stored, of both kinds. A part stored before a scalars write that failed is still judged
-        // below; the offset waits for the next flush that stores the scalar rows.
-        let scalars_stored = self.flush_scalars(key, buffer).await;
-        if scalars_stored.is_err() {
-            if self.config.detect && !stored.is_empty() {
-                self.take_replicas(key, &stored).await;
-                self.detect(key, buffer, &stored).await;
-            }
-            return scalars_stored;
-        }
+        // stored, of both kinds; it waits for the next flush that stores the scalar rows.
+        self.flush_scalars(key, buffer).await?;
         if let (Some(offset), Some(ack)) = (buffer.pending_offset.take(), &buffer.ack) {
             // `{"end_byte_offset": N, "store_id": "..."}` (L3). The ID is known: `accept` read it
             // before it took the rows the offset covers.
@@ -1881,236 +1735,7 @@ impl Ingest {
         {
             buffer.ack = None;
         }
-        if self.config.detect && !stored.is_empty() {
-            self.take_replicas(key, &stored).await;
-            self.detect(key, buffer, &stored).await;
-        }
         Ok(())
-    }
-
-    /// Gives the run's replica comparison the observations and gathered spreads of a part that has
-    /// just been stored and acknowledged: the clock of contract 7 starts at that acknowledgement, the
-    /// step is judged here, and the next status written carries the verdict. Every attempt's rows
-    /// are taken, as stored; the first attempt by the rank's order (contract 1) keeps a launch.
-    /// Nothing here can fail a flush: a panic is written to stderr and the run's comparison is taken
-    /// up again from its last status at the next part.
-    async fn take_replicas(&self, key: &Key, stored: &[RecordBatch]) {
-        let tolerance = self.config.thresholds.drift_tolerance;
-        let records: Vec<_> = stored
-            .iter()
-            .flat_map(|batch| crate::detect::replica::records_from_batch(batch, i64::from(key.1), tolerance))
-            .collect();
-        if records.is_empty() {
-            return;
-        }
-        self.replica_loaded(&key.0).await;
-        let order = self.watchdog.order(key);
-        let place = |_rank: i64, attempt: i64| order.position(attempt);
-        let mut runs = locked(&self.replicas);
-        let Some(run) = runs.get_mut(&key.0) else {
-            return;
-        };
-        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            for record in records {
-                run.comparison.insert(record, &place);
-            }
-        }));
-        if taken.is_err() {
-            crate::say_err!(
-                "tensorquill-server: the replica comparison of {} panicked on rank {}'s rows; taken up again from its last status",
-                key.0, key.1
-            );
-            runs.remove(&key.0);
-        }
-    }
-
-    /// Makes sure the run's replica comparison is held, taking up the result its last
-    /// `watchdog.json` carries (a restart, or a run let go of and come back) before anything is
-    /// added to it or written over it. One small read per run. False when the status could not be
-    /// read: nothing is started then, and `write_statuses` writes no status for the run until it is
-    /// taken up, so what was written before is not lost; the next part or status tries again. The
-    /// observations of a part stored meanwhile are not compared (a gap the report names).
-    async fn replica_loaded(&self, run_id: &str) -> bool {
-        if locked(&self.replicas).contains_key(run_id) {
-            return true;
-        }
-        let written = match self.storage.read_status(run_id).await {
-            Ok(status) => status.and_then(|status| status.get("replica").cloned()),
-            Err(error) => {
-                crate::say_err!(
-                    "tensorquill-server: cannot read the status of {run_id} to take up its replica result: {error}"
-                );
-                return false;
-            }
-        };
-        self.take_up_replica(run_id, written.as_ref());
-        true
-    }
-
-    /// Holds a comparison for the run, from the `replica` object written before when there is one.
-    fn take_up_replica(&self, run_id: &str, written: Option<&serde_json::Value>) {
-        let mut runs = locked(&self.replicas);
-        runs.entry(run_id.to_string()).or_insert_with(|| {
-            let mut comparison = crate::detect::replica::Comparison::new(
-                self.config.thresholds.drift_tolerance,
-                self.config.replica_bounds,
-            );
-            if let Some(written) = written {
-                comparison.restore(written);
-            }
-            ReplicaRun {
-                comparison,
-                built: None,
-            }
-        });
-    }
-
-    /// Runs the detectors over a part that has just been stored and acknowledged, and
-    /// rewrites the rank's `incidents.json`. Only stored rows are ever judged, so what the
-    /// file says can always be rebuilt from the store. Nothing here can fail a flush: an
-    /// error is logged and the state is rebuilt from the store at the next part; a panic during
-    /// a rebuild turns this rank's detectors off.
-    async fn detect(&self, key: &Key, buffer: &mut RankBuffer, stored: &[RecordBatch]) {
-        if buffer.detect_off {
-            self.forget_report(key);
-            return;
-        }
-        let (attempt, first_step) = (buffer.attempt, buffer.min_step);
-        let appended = match buffer.detectors.as_mut() {
-            Some(detectors) if detectors.continues(attempt, first_step) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    for batch in stored {
-                        detectors.append(attempt, batch);
-                    }
-                }))
-                .is_ok()
-            }
-            _ => false,
-        };
-        if !appended {
-            // A rebuild that failed is not tried again at every part, each a read of the whole
-            // rank, but after a wait that doubles with each failure in a row (RUST-16; until
-            // Nov 19, 2026 every part tried). Meanwhile the rank has no report. Once the wait has
-            // passed, the timed flush tries it with no new part (`flush_due`, `stored` empty).
-            if buffer.replay_after.is_some_and(|after| Instant::now() < after) {
-                self.forget_report(key);
-                return;
-            }
-            // The first part since this server started, or rows that are not a plain
-            // continuation (a new attempt, an older attempt's rows sent late): rebuild
-            // from everything stored, which includes this part. At most `REPLAY_CONCURRENCY`
-            // ranks at once, whichever path flushed them (RUST-17): after a restart every
-            // rank's first part rebuilds, and the streams' own flushes had no bound.
-            let replayed = {
-                let _permit = self.replays.acquire().await;
-                std::panic::AssertUnwindSafe(crate::detect::replay(
-                    &self.storage,
-                    &key.0,
-                    key.1,
-                    &self.config.thresholds,
-                ))
-                .catch_unwind()
-                .await
-            };
-            buffer.rebuilds += 1;
-            if matches!(replayed, Ok(Ok(_))) {
-                buffer.replay_failures = 0;
-                buffer.replay_after = None;
-            }
-            buffer.detectors = match replayed {
-                Ok(Ok(detectors)) => Some(detectors),
-                Ok(Err(error)) => {
-                    buffer.replay_failures = buffer.replay_failures.saturating_add(1);
-                    let wait = replay_wait(self.config.replay_backoff, buffer.replay_failures);
-                    buffer.replay_after = Instant::now().checked_add(wait);
-                    crate::say_err!(
-                        "tensorquill-server: detectors for {} rank {}: {error} (tried again in {:.0} s)",
-                        key.0,
-                        key.1,
-                        wait.as_secs_f64()
-                    );
-                    None
-                }
-                Err(_) => {
-                    crate::say_err!(
-                        "tensorquill-server: detectors for {} rank {} panicked and are off until a restart",
-                        key.0,
-                        key.1
-                    );
-                    buffer.detect_off = true;
-                    None
-                }
-            };
-        }
-        if buffer.detectors.is_none() {
-            self.forget_report(key);
-            return;
-        }
-        self.write_report(key, buffer).await;
-    }
-
-    /// Writes the rank's `incidents.json` from the detectors it holds, and keeps what it says for
-    /// the run state once it is stored. When the write fails, the report is dropped from the run
-    /// state and written again by the timed flush after a wait that doubles with each failure in a
-    /// row (L17; until Nov 20, 2026 only the rank's next part wrote it, so a rank that sent nothing
-    /// more stayed without a report).
-    async fn write_report(&self, key: &Key, buffer: &mut RankBuffer) {
-        let Some(detectors) = &buffer.detectors else {
-            return;
-        };
-        {
-            let window = detectors.data_window();
-            let mut windows = locked(&self.data_windows);
-            let run = windows.entry(key.0.clone()).or_default();
-            if window.is_empty() {
-                run.remove(&key.1);
-            } else {
-                run.insert(key.1, window.clone());
-            }
-        }
-        let mut document = crate::detect::report(&key.0, key.1, detectors, buffer.rebuilds);
-        // How the rank's attempts were ordered (contract 1): from the store's `attempts.json`
-        // since its first attempt, numerically for a store without one, or numerically and then
-        // as first seen for a store that had attempts before its file.
-        document["attempt_order"] = serde_json::json!(self.watchdog.order(key).kind());
-        let report = RankReport::of_document(&document, detectors.attempt(), detectors.last_step());
-        match self.storage.write_incidents(&key.0, key.1, &document).await {
-            Ok(()) => {
-                buffer.report_failures = 0;
-                buffer.report_after = None;
-                let at = reported(&report);
-                locked(&self.reports).insert(key.clone(), report);
-                if let Some(stored) = locked(&self.stored).get_mut(key) {
-                    if !behind(at, stored.newest) {
-                        stored.behind_since = None;
-                    }
-                }
-            }
-            Err(error) => {
-                // What the store holds is now behind what was judged: a reader finds the report
-                // behind, and the run state does not call the rank judged either.
-                locked(&self.reports).remove(key);
-                buffer.report_failures = buffer.report_failures.saturating_add(1);
-                let wait = replay_wait(self.config.replay_backoff, buffer.report_failures);
-                buffer.report_after = Instant::now().checked_add(wait);
-                crate::say_err!(
-                    "tensorquill-server: cannot write incidents.json for {} rank {}: {error} (tried again in {:.0} s)",
-                    key.0,
-                    key.1,
-                    wait.as_secs_f64()
-                );
-            }
-        }
-    }
-
-    /// The rank has no detectors (a rebuild failed or panicked): its report and its batch hashes
-    /// are dropped, since both came from rows before the ones just stored. (Until Nov 19, 2026 the
-    /// hashes stayed, and the status still said the rank's batches were compared.)
-    fn forget_report(&self, key: &Key) {
-        locked(&self.reports).remove(key);
-        if let Some(run) = locked(&self.data_windows).get_mut(&key.0) {
-            run.remove(&key.1);
-        }
     }
 
     async fn flush_key(&self, key: &Key) -> Result<(), Status> {
@@ -2177,16 +1802,6 @@ impl Ingest {
                         crate::say_err!("tensorquill-server: {}", status.message());
                     }
                 }
-                // A rank whose rebuild failed is tried again once its wait has passed, whether or
-                // not it sends another part (RUST-16's open part; until Nov 19, 2026 only a later part
-                // tried, and a rank that sent nothing more stayed without a report for good).
-                if self.config.detect && buffer.rebuild_due(Instant::now()) {
-                    self.detect(&key, &mut buffer, &[]).await;
-                }
-                // A report whose write failed is written again from the detectors held (L17).
-                if self.config.detect && buffer.report_due(Instant::now()) {
-                    self.write_report(&key, &mut buffer).await;
-                }
             })
             .await;
     }
@@ -2213,31 +1828,12 @@ impl Ingest {
     /// Refuses new batches and writes everything buffered. Called on `SIGTERM`, by `stop`. Ranks are
     /// written concurrently, so the time taken does not grow with the number of ranks; with
     /// a failing store it is bounded by the store's retry time, not multiplied by the ranks.
-    ///
-    /// A rank whose rebuild or report waits to be tried again (`replay_after`, `report_after`) has it
-    /// tried once more here, at once and without its wait, after its buffer is stored and before
-    /// `stop` writes the status (wave AP, AO-03; until then it was dropped, and a run whose store had
-    /// healed by the stop was left without the rank's `incidents.json` and unknown, for good: a
-    /// restarted server does not take a finished run up). One try, in the same round as the rank's
-    /// flush, and none for a rank whose flush failed or that was tried by its flush just now: the stop
-    /// waits for at most one more store round per rank, no backoff. When it fails again the rank stays
-    /// without a report, and the status says it is not judged.
     pub async fn shutdown(&self) -> Result<(), Status> {
         self.closed.store(true, Ordering::SeqCst);
         let results: Vec<Result<(), Status>> = futures::stream::iter(self.all_buffers())
             .map(|(key, buffer)| async move {
                 let mut buffer = self.hold(&buffer).await;
-                let tried = buffer.retries_tried();
-                let flushed = self.flush(&key, &mut buffer).await;
-                if flushed.is_ok() && self.config.detect && buffer.retry_pending() && buffer.retries_tried() == tried {
-                    if buffer.detectors.is_none() {
-                        buffer.replay_after = None;
-                        self.detect(&key, &mut buffer, &[]).await;
-                    } else {
-                        self.write_report(&key, &mut buffer).await;
-                    }
-                }
-                flushed
+                self.flush(&key, &mut buffer).await
             })
             .buffer_unordered(FLUSH_CONCURRENCY)
             .collect()
@@ -2246,14 +1842,12 @@ impl Ingest {
     }
 
     /// The end of serving, on `SIGTERM`, in the order that leaves the store consistent. No batch
-    /// is taken from here on. The timed flush and the status writer (`tasks`, from
-    /// `spawn_flusher` and `spawn_watchdog`) finish the round they are in and end: a flush is
-    /// never cut between storing a part and judging it, which would leave that rank's
-    /// `incidents.json` behind its parts. Then every buffer is written and judged, and a rebuild or
-    /// report waiting to be tried again is tried once, at once (`shutdown`), and only then is each run's status written to say the server stopped, so the last
-    /// `watchdog.json` comes after the last part and its `incidents.json`. The status is written
-    /// even when a buffer could not be, and that error is returned after it; with the file off
-    /// (`watchdog_interval` zero) none is written.
+    /// is taken from here on. A judge's call in progress ends first, and those after it are refused.
+    /// The timed flush and the status writer (`tasks`, from `spawn_flusher` and `spawn_watchdog`)
+    /// finish the round they are in and end. Then every buffer is written (`shutdown`), and only then
+    /// is each run's status written to say the server stopped, so the last `watchdog.json` comes after
+    /// the last part. The status is written even when a buffer could not be, and that error is returned
+    /// after it; with the file off (`watchdog_interval` zero) none is written.
     pub async fn stop(&self, tasks: impl IntoIterator<Item = tokio::task::JoinHandle<()>>) -> Result<(), Status> {
         self.closed.store(true, Ordering::SeqCst);
         self.stopping.send_replace(true);
@@ -2942,36 +2536,14 @@ impl Ingest {
         statuses
     }
 
-    /// Adds each run's cross-rank data comparison to its status: always `ranks_compared`, the
-    /// ranks whose batch hashes were compared (an empty list when none were), and the finding as
-    /// `duplicate_batches`, also among the status's incidents, when there is one. Only ranks
-    /// whose detectors have read their store since this server started, and that drew a hashed
-    /// batch, are compared; the others are not known to be clean, and `ranks_compared` lets a
-    /// reader tell "compared, none found" from "not compared", after a restart too.
+    /// Adds each run's cross-rank data to its status: the judge's cross-rank object when the intake holds one
+    /// (`cross_rank_into`), and otherwise `ranks_compared` as an empty list (no rank's batch hashes were
+    /// compared) and no `replica` or `duplicate_batches`, as a server with `--no-detect` wrote them before the
+    /// server's own detectors were taken out (Nov 30, 2026).
     fn with_data(&self, mut statuses: BTreeMap<String, serde_json::Value>) -> BTreeMap<String, serde_json::Value> {
-        let windows = locked(&self.data_windows);
-        let mut replicas = locked(&self.replicas);
         for (run_id, status) in statuses.iter_mut() {
-            // With the judge's intake, its cross-rank object for the run, when it gave one or one was taken up.
-            if self.cross_rank_into(run_id, status) {
-                continue;
-            }
-            // The run's replica result (contract 8), once a result written before has been taken up:
-            // a run whose last status could not be read has none in this status.
-            if let Some(run) = replicas.get_mut(run_id).filter(|_| self.config.detect) {
-                let version = run.comparison.version();
-                if run.built.as_ref().is_none_or(|(built, _)| *built != version) {
-                    run.built = Some((version, run.comparison.status_object()));
-                }
-                status["replica"] = run.built.as_ref().expect("just built").1.clone();
-                // For `write_statuses`' signature only: the version this object was built from.
-                status["replica_version"] = serde_json::json!(version);
-            }
-            let run = windows.get(run_id);
-            status["ranks_compared"] = serde_json::json!(run.map(crate::detect::ranks_compared).unwrap_or_default());
-            if let Some(found) = run.and_then(crate::detect::duplicate_batches) {
-                status["duplicate_batches"] = found;
-                status["incidents"] = serde_json::json!(crate::watchdog::incidents(status));
+            if !self.cross_rank_into(run_id, status) {
+                status["ranks_compared"] = serde_json::json!([]);
             }
         }
         statuses
@@ -3005,9 +2577,6 @@ impl Ingest {
             match status {
                 Ok(Some(status)) => match self.watchdog.restore(&run_id, &status, now) {
                     Ok(true) => {
-                        if self.config.detect {
-                            self.take_up_replica(&run_id, status.get("replica"));
-                        }
                         restored += 1;
                         taken_up.extend(self.watchdog.rank_keys(&run_id));
                     }
@@ -3071,11 +2640,6 @@ impl Ingest {
     /// written again once `status_refresh` has passed, unless the run finished: a reader has
     /// only this file to tell that the server is still watching a run in which nothing moves.
     pub async fn write_watchdog(&self) {
-        if self.config.detect {
-            for run_id in self.watchdog.run_ids() {
-                self.replica_loaded(&run_id).await;
-            }
-        }
         if self.config.judge_intake {
             for run_id in self.watchdog.run_ids() {
                 self.intake_loaded(&run_id).await;
@@ -3241,11 +2805,8 @@ impl Ingest {
         locked(&self.dropped_log).retain(|key, _| !gone(&key.0));
         locked(&self.end_log).retain(|(key, _), _| !gone(&key.0));
         {
-            let (mut data_windows, mut replicas) = (locked(&self.data_windows), locked(&self.replicas));
             let (mut manifests, mut written) = (locked(&self.manifests), locked(&self.written));
             for run_id in evicted.keys() {
-                data_windows.remove(run_id);
-                replicas.remove(run_id);
                 manifests.remove(run_id);
                 locked(&self.intake).remove(run_id);
                 written.remove(run_id);
@@ -3289,12 +2850,8 @@ impl Ingest {
         let all_reports = locked(&self.reports).clone();
         let stored = locked(&self.stored).clone();
         for (run_id, mut status) in statuses {
-            // A run whose replica result written before has not been taken up (its status could not
-            // be read) is not written: the file would lose that result (lane Z3).
-            if self.config.detect && !locked(&self.replicas).contains_key(&run_id) {
-                continue;
-            }
-            // Nor, with the judge's intake, one whose cross-rank object written before has not been taken up.
+            // With the judge's intake, a run whose cross-rank object written before has not been taken up (its status
+            // could not be read) is not written: the file would lose that object (lane Z3's rule, kept for the judge's).
             if self.config.judge_intake && !locked(&self.intake).contains_key(&run_id) {
                 continue;
             }
@@ -3327,7 +2884,7 @@ impl Ingest {
                     )
                 })
                 .collect();
-            status["run_state"] = crate::watchdog::run_state_judged_by(&status, &reports, self.judging());
+            status["run_state"] = crate::watchdog::run_state(&status, &reports);
             let watched = crate::watchdog::status_key(&status);
             let signature = serde_json::json!({
                 "watched": watched,
@@ -3403,9 +2960,7 @@ impl Ingest {
 
 /// Whether a rank buffer keeps its run from being let go of: another handle to it is held (a stream's, a
 /// folder's rows), it is locked, or it holds rows (step rows or scalar-only rows, section 4.5), an offset not
-/// yet acknowledged, an acknowledgement channel, a sealed part, or a rebuild or report waiting to be tried
-/// again, which the detectors held go with (wave AP, AO-03), for at most `RETRY_HOLD_FAILURES` failures in a
-/// row. Asked under the buffers map's lock.
+/// yet acknowledged, an acknowledgement channel or a sealed part. Asked under the buffers map's lock.
 fn buffer_busy(buffer: &Arc<tokio::sync::Mutex<RankBuffer>>) -> bool {
     if Arc::strong_count(buffer) > 1 {
         return true;
@@ -3418,7 +2973,6 @@ fn buffer_busy(buffer: &Arc<tokio::sync::Mutex<RankBuffer>>) -> bool {
         || held.pending_offset.is_some()
         || held.ack.is_some()
         || held.sealed
-        || held.retry_holds_run()
 }
 
 /// A run pinned in what is remembered of the runs let go of ([`Ingest::pinned`]), until dropped.
@@ -3768,8 +3322,7 @@ const KEY_COLUMNS: [(&str, DataType); 5] = [
     ("schema_version", DataType::Int32),
 ];
 
-/// The row versions (`schema_version`) this server stores and its offline modes read
-/// (`detect::check_keys`): 0 and 1, a protocol 4 sender's (0 is what `flight.py` wrote for a record
+/// The row versions (`schema_version`) this server stores: 0 and 1, a protocol 4 sender's (0 is what `flight.py` wrote for a record
 /// that named none), and 2, a row of protocol 5's layout (`WAVE_AL_CONTRACT.md` section 3, D7, from
 /// Nov 24, 2026). Live, a row of any other version is dropped and counted under
 /// `unsupported_schema_version` (RS10, decided by the author on Nov 20, 2026); offline, it refuses
@@ -3821,8 +3374,7 @@ pub const ROWS_REFUSED_COLUMN_KEY: &str = "tensorquill-refused-column";
 /// it is placed or kept, as MLflow's file store validates a batch before its write loops.
 ///
 /// A key column that is missing or of another type refuses the batch, naming the column: no row of
-/// it can be read then. The same keys as the offline modes check (`detect::check_keys`, lane V7),
-/// which refuse their whole input instead, since nothing sends it again.
+/// it can be read then.
 fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordBatch, Dropped), Refused> {
     let mut keep = vec![true; batch.num_rows()];
     let mut dropped = Vec::new();
@@ -4659,18 +4211,6 @@ mod tests {
         assert_eq!(log.due(t0 + Duration::from_secs(9)), None);
         assert_eq!(log.due(t0 + STREAM_ERROR_LOG_INTERVAL), Some(2));
         assert_eq!(log.due(t0 + STREAM_ERROR_LOG_INTERVAL * 3), Some(0));
-    }
-
-    /// RUST-16. The wait after failed rebuilds doubles, up to 64 times the first.
-    #[test]
-    fn the_wait_after_failed_rebuilds_doubles_and_is_bounded() {
-        let base = Duration::from_secs(10);
-        let waits: Vec<u64> = [1, 2, 3, 7, 8, 1000]
-            .iter()
-            .map(|n| replay_wait(base, *n).as_secs())
-            .collect();
-        assert_eq!(waits, [10, 20, 40, 640, 640, 640]);
-        assert_eq!(replay_wait(Duration::MAX, 5), Duration::MAX);
     }
 
     /// The owner's decision of Nov 25, 2026: one table says which row versions go with which batch
