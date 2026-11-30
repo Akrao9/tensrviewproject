@@ -651,19 +651,59 @@ def scalar_context(
     `WAVE_AJ_CONTRACT.md` section 3). Before, such an entry was shown with its raw value. A null is
     no value, as in the median before it, and is left out too, as Rust's context skips the column's
     null (seed 3569, filed under AQ5-D7; before, it was shown as a value of None)."""
-    index = next((i for i, record in enumerate(records) if record.get("step") == step), None)
-    if index is None:
-        return {}
-    context = {}
-    for name, value in _object(records[index], "scalars").items():
-        if value is None or _wire_float(value) is _UNCARRIED or not _encodable(name):
-            continue
-        before = [
-            v for v in (_finite(_object(r, "scalars").get(name)) for r in records[max(0, index - window) : index])
-            if v is not None
-        ]
-        context[name] = {"value": value, "median_before": _median(before) if before else None}
-    return context
+    return _ScalarContext(window).feed(records).context(step)
+
+
+class _ScalarContext:
+    """`scalar_context`'s state, fed the records that count in step order: each record's
+    `scalars` (the values logged with `session.log`, a reference to the record's own map, None
+    when it has none) and its step, so that an incident dated at any step, as some rules date one
+    at the first step of what they found, gets the context `scalar_context` gives it. One entry a
+    record: the record itself is not kept."""
+
+    __slots__ = ("window", "steps", "rows", "ordered")
+
+    def __init__(self, window: int = SPIKE_WINDOW) -> None:
+        self.window = window
+        self.steps: list[Any] = []
+        self.rows: list[Mapping[str, Any] | None] = []
+        self.ordered = True  # every step an int, none below the one before: found by bisection
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ScalarContext":
+        steps = self.steps
+        for record in records:
+            scalars = record.get("scalars")
+            step = record.get("step")
+            if self.ordered and (type(step) is not int or (steps and step < steps[-1])):
+                self.ordered = False
+            steps.append(step)
+            self.rows.append(scalars if isinstance(scalars, Mapping) and scalars else None)
+        return self
+
+    def _index(self, step: Any) -> int | None:
+        """The place of the first record at `step`, as `scalar_context` finds it."""
+        steps = self.steps
+        if self.ordered and type(step) is int:
+            at = bisect.bisect_left(steps, step)
+            return at if at < len(steps) and steps[at] == step else None
+        return next((i for i, kept in enumerate(steps) if kept == step), None)
+
+    def context(self, step: Any) -> dict[str, dict[str, Any]]:
+        index = self._index(step)
+        if index is None:
+            return {}
+        rows, window = self.rows, self.window
+        context = {}
+        for name, value in (rows[index] or {}).items():
+            if value is None or _wire_float(value) is _UNCARRIED or not _encodable(name):
+                continue
+            before = [
+                v for v in (_finite((row or {}).get(name)) for row in rows[max(0, index - window) : index])
+                if v is not None
+            ]
+            context[name] = {"value": value, "median_before": _median(before) if before else None}
+        return context
+
 
 
 def _encodable(name: Any) -> bool:
@@ -1312,36 +1352,10 @@ def weight_norm_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """
     # A weight check as `weight_jumps` counts one (`_weight_check`): a `weight_norms` that is not an
     # object, or holds no norm the column carries, is none, so the last check is the last that holds one.
-    checked = [r for r in sorted(records, key=lambda r: r["step"]) if _weight_check(r)]
-    if len(checked) < 2:
-        return None
-    first, last = checked[0], checked[-1]
-    kinds: dict[str, list[tuple[str, float]]] = {}
-    for name, norm in last["weight_norms"].items():
-        base, now = _finite(first["weight_norms"].get(name)), _finite(norm)
-        if base is None or now is None or base <= 0:
-            continue
-        kinds.setdefault(_weight_kind(name), []).append((name, now / base))
-    if not kinds:
-        return None
-    summary: dict[str, Any] = {}
-    for kind, ratios in sorted(kinds.items()):
-        values = sorted(v for _, v in ratios)
-        lowest = min(ratios, key=lambda item: item[1])
-        highest = max(ratios, key=lambda item: item[1])
-        summary[kind] = {
-            "parameters": len(ratios),
-            # The middle value, or the mean of the two middle ones (lane U7, Nov 19, 2026: the upper one).
-            "median_ratio": statistics.median(values),
-            "lowest": {"name": lowest[0], "ratio": lowest[1]},
-            "highest": {"name": highest[0], "ratio": highest[1]},
-        }
-    return {"baseline_step": int(first["step"]), "latest_step": int(last["step"]), "kinds": summary}
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).weight_trends()
 
 
-# Four measurements with no incident and no threshold (DETECTOR_RULES_CONTRACT.md, part 6). Each is
-# a block of numbers in one rank's evidence, as `weight_trends` is: present when the records hold
-# what it reads, read by no rule, changing no run state. Nothing is judged from them in this wave.
 TREND_MIN_POINTS = 6  # points a trend needs
 MEASUREMENTS_LISTED = 10  # entries a measurement lists
 MEASUREMENT_BLOCKS = ("gradient_trend", "attention_trends", "update_trends", "weight_jumps")
@@ -1376,35 +1390,15 @@ def gradient_trend(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     run clips, `grad_norm` otherwise, as `grad_spike` reads it; a skipped step and a value that
     is not finite are left out. `series` names the norm read. None under TREND_MIN_POINTS."""
     rows = sorted(records, key=lambda r: r["step"])
-    key = _gradient_key(rows)
-    pairs = [(int(r["step"]), value) for r in rows if not r.get("step_skipped")
-             and (value := _finite(r.get(key))) is not None]
-    found = robust_trend([step for step, _ in pairs], [value for _, value in pairs])
-    return {"series": key, **found} if found is not None else None
+    return _Measurements(_gradient_key(rows)).feed(rows).gradient_trend()
 
 
 def attention_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The trend of each attention module's largest logit, probe by probe (gap Q1): `modules`
     with a trend, and `listed`, the MEASUREMENTS_LISTED with the largest `growth`, each with its
     `module`. None when no module has TREND_MIN_POINTS probes."""
-    series: dict[str, tuple[list[int], list[float]]] = {}
-    for record in sorted(records, key=lambda r: r["step"]):
-        probe = record.get("probe")
-        attention = probe.get("attention") if isinstance(probe, Mapping) else None
-        if not isinstance(attention, Mapping):
-            continue
-        for module, stats in attention.items():
-            _, logit, _ = _attention_values(stats)
-            if logit is not None:
-                steps, values = series.setdefault(str(module), ([], []))
-                steps.append(int(record["step"]))
-                values.append(logit)
-    found = [{"module": module, **trend} for module, (steps, values) in series.items()
-             if (trend := robust_trend(steps, values)) is not None]
-    if not found:
-        return None
-    found.sort(key=lambda t: (-(t["growth"] if t["growth"] is not None else -math.inf), t["module"]))
-    return {"statistic": "max_logit", "modules": len(found), "listed": found[:MEASUREMENTS_LISTED]}
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).attention_trends()
 
 
 def update_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1419,32 +1413,8 @@ def update_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     is left out whole: the record counts the optimizers the scaler skipped and names none, so no
     parameter's update can be told applied there, and an ambiguous parameter is not judged on that
     step, as `update_spike` reads it (WAVE_AE_CONTRACT.md, section 4)."""
-    # Each parameter's last ACT_WINDOW values, which is all the rule reads (lane AD11: the whole run
-    # was kept), and never fewer than SCORE_MIN_HISTORY, so that its length still counts them.
-    past: dict[str, deque[float]] = {}
-    lowest: dict[str, dict[str, Any]] = {}
-    for record in sorted(records, key=lambda r: r["step"]):
-        sizes = record.get("update_rms")
-        if not isinstance(sizes, Mapping) or record.get("step_skipped"):
-            continue
-        for name, value in sizes.items():
-            now = _finite(value)
-            if now is None:
-                continue
-            name = str(name)
-            earlier = past.get(name)
-            if earlier is None:
-                earlier = past[name] = deque(maxlen=max(ACT_WINDOW, SCORE_MIN_HISTORY))
-            if len(earlier) >= SCORE_MIN_HISTORY:
-                base = _median(list(earlier)[-ACT_WINDOW:])
-                if base > 0 and (name not in lowest or now / base < lowest[name]["ratio"]):
-                    lowest[name] = {"name": name, "ratio": now / base, "step": int(record["step"]),
-                                    "baseline": base, "update_rms": now}
-            earlier.append(now)
-    if not past:
-        return None
-    return {"parameters": len(past), "judged": len(lowest),
-            "lowest": sorted(lowest.values(), key=lambda p: (p["ratio"], p["name"]))[:MEASUREMENTS_LISTED]}
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).update_trends()
 
 
 def weight_jumps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1460,33 +1430,284 @@ def weight_jumps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     Two checks are compared only within one attempt: the first check after a reload is the new
     baseline, and the change across the reload is no jump (wave AJ, A10, the author's decision of
     Nov 22). `checks` still counts every check. `weight_norm_trends` reads across reloads as before."""
-    checks = [r for r in sorted(records, key=lambda r: r["step"]) if _weight_check(r)]
-    if len(checks) < 2:
-        return None
-    best: dict[str, dict[str, Any]] = {}
-    for before, after in zip(checks, checks[1:]):
-        if before.get("attempt") != after.get("attempt"):
-            continue
-        for name, value in after["weight_norms"].items():
-            a, b = _finite(before["weight_norms"].get(name)), _finite(value)
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).weight_jumps()
+
+
+def measurement_blocks(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The four measurements of one rank's records, each only where the records hold what it reads."""
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).blocks()
+
+
+class _TrendSeries:
+    """One series of `robust_trend` fed point by point in step order, with its two thirds kept
+    sorted as the points come (`bisect`), so that the trend is found again only when the series got
+    a point since the last time, and then without sorting the series (lane 1 of the one-engine work;
+    as the server's `trend_computations` counts it). Keeps one step and one value a point.
+    `computations` counts the trends found."""
+
+    __slots__ = ("steps", "values", "low", "high", "start", "end", "made", "computations")
+
+    def __init__(self) -> None:
+        self.steps: list[int] = []
+        self.values: list[float] = []
+        self.low: list[float] = []  # values[:len(low)], sorted: the first third
+        self.high: list[float] = []  # values[start:end], sorted: the last third
+        self.start = self.end = 0
+        self.made: tuple[int, dict[str, Any] | None] = (0, None)
+        self.computations = 0
+
+    def add(self, step: int, value: float) -> None:
+        self.steps.append(step)
+        self.values.append(value)
+
+    def trend(self) -> dict[str, Any] | None:
+        """`robust_trend(steps, values)`, the steps being in order."""
+        values, steps = self.values, self.steps
+        n = len(values)
+        if self.made[0] == n:
+            return copy.copy(self.made[1])
+        self.computations += 1
+        found = None
+        if n >= TREND_MIN_POINTS:
+            k = max(1, n // 3)
+            low, high = self.low, self.high
+            while len(low) < k:
+                bisect.insort(low, values[len(low)])
+            while self.end < n:
+                bisect.insort(high, values[self.end])
+                self.end += 1
+            while self.start < n - k:
+                del high[bisect.bisect_left(high, values[self.start])]
+                self.start += 1
+            while self.start > n - k:
+                self.start -= 1
+                bisect.insort(high, values[self.start])
+            try:  # a step is any integer of 0 or more; one past a float's range has no place on a line
+                left_step, right_step = _sorted_median(steps, 0, k, float), _sorted_median(steps, n - k, n, float)
+            except OverflowError:
+                left_step = right_step = 0.0
+            left, right = _sorted_median(low, 0, k), _sorted_median(high, 0, k)
+            if right_step - left_step > 0:
+                slope = (right - left) / (right_step - left_step)
+                found = {"points": n, "first_step": steps[0], "last_step": steps[-1], "first": left, "last": right,
+                         "growth": right / left if left > 0 else None,
+                         "per_100_steps": 100 * slope / left if left > 0 else None}
+        self.made = (n, found)
+        return copy.copy(found)
+
+
+def _sorted_median(ordered: list[Any], start: int, end: int, as_number: Any = None) -> float:
+    """`_median(ordered[start:end])` of a slice already in order, read without sorting it."""
+    size = end - start
+    mid = start + size // 2
+    pick = as_number or (lambda value: value)
+    return pick(ordered[mid]) if size % 2 else (pick(ordered[mid - 1]) + pick(ordered[mid])) / 2
+
+
+class _Measurements:
+    """The four measurements of `measurement_blocks` and the two trends of `weight_norm_trends` and
+    `head_logit_trends`, fed records in step order with the run's gradient key (`_gradient_key`).
+
+    Kept: the total gradient norm of each step that has one and each attention module's largest
+    logit at each probe (the points of `robust_trend`), each parameter's last update sizes
+    (`ACT_WINDOW`) and lowest ratio, each tensor's largest jump, the first and the last weight check's
+    norms, and the head numbers' first, latest, lowest and highest."""
+
+    def __init__(self, grad_key: str) -> None:
+        self.grad_key = grad_key
+        self.gradient = _TrendSeries()
+        self.attention: dict[str, _TrendSeries] = {}
+        self.past: dict[str, deque[float]] = {}
+        self.lowest: dict[str, dict[str, Any]] = {}
+        self.checks = 0
+        self.first_check: tuple[int, Mapping[str, Any]] | None = None
+        self.last_check: tuple[int, Any, Mapping[str, Any]] | None = None  # step, attempt, norms
+        self.best: dict[str, dict[str, Any]] = {}
+        self.head_probes = 0
+        self.head_read = 0
+        self.head_module: Any = None
+        self.head_first_step = self.head_latest_step = 0
+        self.head_numbers: dict[str, list[Any]] = {}  # name -> [first, latest, lowest, highest, probes]
+        self.head_skipped: list[Any] = [0, 0, None]  # probes, first step, first reason
+        self.head_overflow: list[int] = [0, 0, 0, 0, 0]  # probes, positions, most, first step, latest step
+
+    def computations(self) -> int:
+        """How many trends were found so far (`_TrendSeries.computations`)."""
+        return self.gradient.computations + sum(series.computations for series in self.attention.values())
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Measurements":
+        key = self.grad_key
+        for record in records:
+            step = int(record["step"])
+            skipped = record.get("step_skipped")
+            if not skipped and (value := _finite(record.get(key))) is not None:
+                self.gradient.add(step, value)
+            probe = record.get("probe")
+            attention = probe.get("attention") if isinstance(probe, Mapping) else None
+            if isinstance(attention, Mapping):
+                for module, stats in attention.items():
+                    _, logit, _ = _attention_values(stats)
+                    if logit is not None:
+                        self.attention.setdefault(str(module), _TrendSeries()).add(step, logit)
+            sizes = record.get("update_rms")
+            if isinstance(sizes, Mapping) and not skipped:
+                self._update_sizes(step, sizes)
+            if _weight_check(record):
+                self._weight_check(step, record)
+            if isinstance(probe, dict) and "error" not in probe and isinstance(probe.get("head"), dict):
+                self._head(step, probe["head"])
+        return self
+
+    def _update_sizes(self, step: int, sizes: Mapping[str, Any]) -> None:
+        past, lowest = self.past, self.lowest
+        for name, value in sizes.items():
+            now = _finite(value)
+            if now is None:
+                continue
+            name = str(name)
+            earlier = past.get(name)
+            if earlier is None:
+                earlier = past[name] = deque(maxlen=max(ACT_WINDOW, SCORE_MIN_HISTORY))
+            if len(earlier) >= SCORE_MIN_HISTORY:
+                base = _median(list(earlier)[-ACT_WINDOW:])
+                if base > 0 and (name not in lowest or now / base < lowest[name]["ratio"]):
+                    lowest[name] = {"name": name, "ratio": now / base, "step": step, "baseline": base, "update_rms": now}
+            earlier.append(now)
+
+    def _weight_check(self, step: int, record: Mapping[str, Any]) -> None:
+        norms = record["weight_norms"]
+        self.checks += 1
+        if self.first_check is None:
+            self.first_check = (step, norms)
+        before = self.last_check
+        self.last_check = (step, record.get("attempt"), norms)
+        if before is None or before[1] != record.get("attempt"):
+            return
+        best = self.best
+        for name, value in norms.items():
+            a, b = _finite(before[2].get(name)), _finite(value)
             if a is None or b is None or a <= 0 or b <= 0:
                 continue
             ratio = max(b / a, a / b)
             name = str(name)
             if name not in best or ratio > best[name]["ratio"]:
-                best[name] = {"name": name, "ratio": ratio, "step": int(after["step"]),
-                              "previous_step": int(before["step"]), "before": a, "after": b}
-    if not best:
-        return None
-    return {"checks": len(checks), "parameters": len(best),
-            "largest": sorted(best.values(), key=lambda p: (-p["ratio"], p["name"]))[:MEASUREMENTS_LISTED]}
+                best[name] = {"name": name, "ratio": ratio, "step": step, "previous_step": before[0], "before": a,
+                              "after": b}
 
+    def _head(self, step: int, head: Mapping[str, Any]) -> None:
+        self.head_probes += 1
+        if "not_read" in head:
+            skipped = self.head_skipped
+            if not skipped[0]:
+                skipped[1], skipped[2] = step, str(head["not_read"])
+            skipped[0] += 1
+        else:
+            if not self.head_read:
+                self.head_first_step = step
+            self.head_read += 1
+            self.head_module, self.head_latest_step = head.get("module"), step
+            for name in HEAD_NUMBERS:
+                value = _finite(head.get(name))
+                if value is None:
+                    continue
+                kept = self.head_numbers.get(name)
+                if kept is None:
+                    self.head_numbers[name] = [value, value, value, value, 1]
+                else:
+                    kept[1], kept[2], kept[3], kept[4] = value, min(kept[2], value), max(kept[3], value), kept[4] + 1
+        count = head.get("overflow_positions")
+        if isinstance(count, int) and not isinstance(count, bool) and 0 < count < 2**63:
+            overflow = self.head_overflow
+            if not overflow[0]:
+                overflow[3] = step
+            overflow[0] += 1
+            overflow[1] += count
+            overflow[2] = max(overflow[2], count)
+            overflow[4] = step
 
-def measurement_blocks(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """The four measurements of one rank's records, each only where the records hold what it reads."""
-    found = {"gradient_trend": gradient_trend(records), "attention_trends": attention_trends(records),
-             "update_trends": update_trends(records), "weight_jumps": weight_jumps(records)}
-    return {name: block for name, block in found.items() if block is not None}
+    def blocks(self) -> dict[str, dict[str, Any]]:
+        """`measurement_blocks`."""
+        found = {"gradient_trend": self.gradient_trend(), "attention_trends": self.attention_trends(),
+                 "update_trends": self.update_trends(), "weight_jumps": self.weight_jumps()}
+        return {name: block for name, block in found.items() if block is not None}
+
+    def gradient_trend(self) -> dict[str, Any] | None:
+        found = self.gradient.trend()
+        return {"series": self.grad_key, **found} if found is not None else None
+
+    def attention_trends(self) -> dict[str, Any] | None:
+        found = [{"module": module, **trend} for module, series in self.attention.items()
+                 if (trend := series.trend()) is not None]
+        if not found:
+            return None
+        found.sort(key=lambda t: (-(t["growth"] if t["growth"] is not None else -math.inf), t["module"]))
+        return {"statistic": "max_logit", "modules": len(found), "listed": found[:MEASUREMENTS_LISTED]}
+
+    def update_trends(self) -> dict[str, Any] | None:
+        if not self.past:
+            return None
+        return {"parameters": len(self.past), "judged": len(self.lowest),
+                "lowest": [dict(p) for p in sorted(self.lowest.values(), key=lambda p: (p["ratio"], p["name"]))[
+                    :MEASUREMENTS_LISTED]]}
+
+    def weight_jumps(self) -> dict[str, Any] | None:
+        if self.checks < 2 or not self.best:
+            return None
+        return {"checks": self.checks, "parameters": len(self.best),
+                "largest": [dict(p) for p in sorted(self.best.values(), key=lambda p: (-p["ratio"], p["name"]))[
+                    :MEASUREMENTS_LISTED]]}
+
+    def weight_trends(self) -> dict[str, Any] | None:
+        """`weight_norm_trends`."""
+        if self.checks < 2 or self.first_check is None or self.last_check is None:
+            return None
+        (first_step, first), (last_step, _, last) = self.first_check, self.last_check
+        kinds: dict[str, list[tuple[str, float]]] = {}
+        for name, norm in last.items():
+            base, now = _finite(first.get(name)), _finite(norm)
+            if base is None or now is None or base <= 0:
+                continue
+            kinds.setdefault(_weight_kind(name), []).append((name, now / base))
+        if not kinds:
+            return None
+        summary: dict[str, Any] = {}
+        for kind, ratios in sorted(kinds.items()):
+            values = sorted(v for _, v in ratios)
+            lowest = min(ratios, key=lambda item: item[1])
+            highest = max(ratios, key=lambda item: item[1])
+            summary[kind] = {
+                "parameters": len(ratios),
+                # The middle value, or the mean of the two middle ones (lane U7, Nov 19, 2026: the upper one).
+                "median_ratio": statistics.median(values),
+                "lowest": {"name": lowest[0], "ratio": lowest[1]},
+                "highest": {"name": highest[0], "ratio": highest[1]},
+            }
+        return {"baseline_step": first_step, "latest_step": last_step, "kinds": summary}
+
+    def head_trends(self) -> dict[str, Any] | None:
+        """`head_logit_trends`."""
+        if not self.head_probes:
+            return None
+        trends: dict[str, Any] = {"probes": self.head_probes, "read": self.head_read}
+        if self.head_read:
+            trends.update(module=copy.deepcopy(self.head_module), first_step=self.head_first_step,
+                          latest_step=self.head_latest_step)
+            trends["numbers"] = {
+                name: {"first": kept[0], "latest": kept[1], "lowest": kept[2], "highest": kept[3], "probes": kept[4]}
+                for name in HEAD_NUMBERS if (kept := self.head_numbers.get(name)) is not None}
+        skipped = self.head_skipped
+        if skipped[0]:
+            trends["not_read"] = {"probes": skipped[0], "first_step": skipped[1], "reason": skipped[2]}
+        overflow = self.head_overflow
+        if overflow[0]:
+            trends["overflow_positions"] = {
+                "probes": overflow[0], "positions": overflow[1], "most": overflow[2],
+                "first_step": overflow[3], "latest_step": overflow[4],
+            }
+        return trends
+
 
 
 HEAD_NUMBERS = ("norm", "mean", "log_z", "gap", "gap_relative")
@@ -1511,39 +1732,8 @@ def head_logit_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     only, so a number taken over fewer positions than the probe saw did not say so). A count is an
     integer above 0 that is an `i64`, as `data_checks._int` reads one (the author, Nov 27, 2026).
     """
-    seen: list[tuple[int, dict[str, Any]]] = []
-    for record in sorted(records, key=lambda r: r["step"]):
-        probe = record.get("probe")
-        if isinstance(probe, dict) and "error" not in probe and isinstance(probe.get("head"), dict):
-            seen.append((int(record["step"]), probe["head"]))
-    if not seen:
-        return None
-    read = [(step, head) for step, head in seen if "not_read" not in head]
-    trends: dict[str, Any] = {"probes": len(seen), "read": len(read)}
-    if read:
-        trends.update(module=read[-1][1].get("module"), first_step=read[0][0], latest_step=read[-1][0])
-        numbers: dict[str, Any] = {}
-        for name in HEAD_NUMBERS:
-            series = [(step, value) for step, head in read if (value := _finite(head.get(name))) is not None]
-            if series:
-                values = [value for _, value in series]
-                numbers[name] = {"first": series[0][1], "latest": series[-1][1], "lowest": min(values),
-                                 "highest": max(values), "probes": len(series)}
-        trends["numbers"] = numbers
-    skipped = [(step, head) for step, head in seen if "not_read" in head]
-    if skipped:
-        trends["not_read"] = {"probes": len(skipped), "first_step": skipped[0][0],
-                              "reason": str(skipped[0][1]["not_read"])}
-    overflowed = [(step, count) for step, head in seen
-                  if isinstance(count := head.get("overflow_positions"), int) and not isinstance(count, bool)
-                  and 0 < count < 2**63]
-    if overflowed:
-        trends["overflow_positions"] = {
-            "probes": len(overflowed), "positions": sum(count for _, count in overflowed),
-            "most": max(count for _, count in overflowed),
-            "first_step": overflowed[0][0], "latest_step": overflowed[-1][0],
-        }
-    return trends
+    rows = sorted(records, key=lambda r: r["step"])
+    return _Measurements(_gradient_key(rows)).feed(rows).head_trends()
 
 
 def _watchdog_beside(source: Any) -> Path | None:
@@ -8542,9 +8732,6 @@ class RankJudge:
         self._runs: set[Any] = set()  # the runs of the training records judged
         self._scalar_runs: dict[Any, set[Any]] = {}  # the runs of the scalar-only records, by rank
         self._started = False
-        # TEMPORARY (lane 1, step by step): the records the rules not yet kept in states read.
-        self._every: list[dict[str, Any]] = []
-        self._records: list[dict[str, Any]] = []
 
     # --- feeding ---------------------------------------------------------------------------
 
@@ -8608,8 +8795,6 @@ class RankJudge:
 
     def _first(self, every: list[dict[str, Any]]) -> None:
         records = sorted(resolve_attempts(every), key=lambda r: int(r["step"]))
-        self._every = list(every)
-        self._records = records
         self._attempts = dict.fromkeys(r.get("attempt", 0) for r in every)
         self._whole_steps = all(type(r["step"]) is int for r in every)
         self._last_step = max((r["step"] for r in records), default=None) if self._whole_steps else None
@@ -8644,11 +8829,14 @@ class RankJudge:
         self.replica = _ReplicaObservations(options["drift_tolerance"])
         self.observed = False  # whether a record of any attempt holds a replica observation
         self.replica_records = 0  # records that count with an observation or a gathered spread
+        self.measurements = _Measurements(self._grad_key)
+        self.scalars = _ScalarContext()
         self.repeated = _RepeatedSteps()
         rank = every[0].get("rank", 0) if every else 0
         self.resume_lr = _ResumeLr(rank)
         self.resume_state = ResumeState(rank)
         self.count = 0  # the records that count
+        self.max_step = 0  # the largest of their steps, as a whole number
         self.run_id: Any = records[0].get("run_id") if records else None
         self.newest_ts: float | None = None
         self.has_scalars = False
@@ -8701,8 +8889,6 @@ class RankJudge:
         for record in records:
             self._attempts.setdefault(record.get("attempt", 0))
         self._last_step = records[-1]["step"]
-        self._every.extend(records)
-        self._records.extend(records)
         self._feed_arrival(records)
         for record in records:
             self._resume_row(record.get("attempt", 0), int(record["step"]), record)
@@ -8720,6 +8906,7 @@ class RankJudge:
         """Feeds the rules kept in states the records that count, in step order."""
         self.count += len(records)
         for record in records:
+            self.max_step = max(self.max_step, int(record["step"]))
             stamp = _finite(record.get("ts"))
             if stamp is not None and (self.newest_ts is None or stamp > self.newest_ts):
                 self.newest_ts = stamp
@@ -8743,6 +8930,8 @@ class RankJudge:
         self.epoch_order.feed(records)
         self.system.feed(records)
         self.replica_drift.feed(records)
+        self.measurements.feed(records)
+        self.scalars.feed(records)
         made = self.moe.feed(records)
         self.starved.feed(made)
         self.starved_firsts.feed(made)
@@ -8766,7 +8955,6 @@ class RankJudge:
         if not self._started:
             self._first([])
         options = self.options
-        records, every_attempt = self._records, self._every
         router_sizes = self._router_sizes
         routers = list(router_sizes)
         router_top_k = _top_k_at_end(self.top_k.found, routers, options["top_k"])
@@ -8850,24 +9038,22 @@ class RankJudge:
     def _parts(self) -> dict[str, Any]:
         """The rest of the evidence that is read from the records, as `_record_parts` reads it from
         records in hand."""
-        records = self._records
-        last_step = self._last_step if self._whole_steps else max((int(r["step"]) for r in records), default=0)
         return {
-            "last_step": last_step if last_step is not None else 0,
+            "last_step": self.max_step,
             "newest_ts": lambda: self.newest_ts,
             "drift_hit": self.replica_drift.result(),
             "replica": self.replica.result() if self.observed else None,
             "replica_records": self.replica_records if self.observed else 0,
             "has_scalars": self.has_scalars,
-            "context": lambda step: scalar_context(records, step),
+            "context": self.scalars.context,
             "run_id": self.run_id,
-            "trends": weight_norm_trends(records),
-            "head_trends": head_logit_trends(records),
+            "trends": self.measurements.weight_trends(),
+            "head_trends": self.measurements.head_trends(),
             "memory": self.memory.result(),
             "moe_source": self.moe_source.result(),
             "skipped_updates": self.skipped.result(),
             "superseded": self.superseded.late,
-            "measurements": measurement_blocks(records),
+            "measurements": self.measurements.blocks(),
             "steps_judged": bool(self.count),
             "attempt": next(reversed(self.step_attempts), None),
         }
