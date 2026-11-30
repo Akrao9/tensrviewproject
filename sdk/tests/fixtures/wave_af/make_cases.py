@@ -1,5 +1,10 @@
 """Writes `cases.json`, the shared cases of `WAVE_AF_CONTRACT.md`, section 1 and the one case of section 2.
 
+Frozen: `cases.json` is kept as this script wrote it, as it stands at commit 334f3c9, and is not to be written again.
+The script no longer runs since the Rust detectors were retired (Nov 30, 2026): it asks for `detectors="rust"` and
+the binary's offline `detect`, both gone. The cases' `rust`, `cli_rust` and `detect` expectations are a record of
+those boundaries and no test reads them; the `python` and `cli_python` ones are read as before.
+
     TENSORQUILL_SERVER_BIN=server/target/release/tensorquill-server \
         PYTHONPATH=sdk/src python sdk/tests/fixtures/wave_af/make_cases.py
 
