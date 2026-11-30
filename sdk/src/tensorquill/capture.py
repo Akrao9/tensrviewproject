@@ -1343,6 +1343,15 @@ class _WriterQueue(queue.Queue):
 # How long the training thread waits for the writer queue's lock before it takes the lock as lost (`_WriterQueue`).
 QUEUE_LOCK_SECONDS = 1.0
 
+# The longest the writer sleeps on an empty queue before it looks again. `offer` puts, then notifies; an exception
+# raised into the training thread between the two (a handler's, in a close() cut short and made again) leaves an item
+# queued and the writer asleep, and with no timeout it slept for good: the steps were never written and the file read
+# as not closed. Now it finds the item at its next look, within this bound; a process that exits sooner still loses
+# what was queued, and the file reads as not closed. Nothing on the training thread waits for it. The cost while
+# idle: one wake-up a second, a timed wait that returns and re-checks the queue's length, measured at about 80 to 90
+# microseconds of the writer thread's CPU time a wake-up (an Apple-silicon Mac, Nov 30, 2026).
+WRITER_WAKE_SECONDS = 1.0
+
 
 # The ring's lists, one entry per step in the ring, each as long as `_steps` once a step's commit has
 # returned (`_commit`); with the step kept back and the scalar-only records not yet queued, all a hand-over
@@ -3493,7 +3502,6 @@ class Session:
         far the writer thread had got when `close()` took the value as pending."""
         if self._late_said:
             return
-        self._late_said = True
         names = sorted(values)
         shown = ", ".join(repr(n) for n in names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
         if self._steps_committed == 0:
@@ -3518,10 +3526,13 @@ class Session:
             f"session.log({{{names[0]!r}: value}}, step={self._suggested_step()}), {which}.{mirror} Said once per "
             "session."
         )
+        # Marked said only once held or given: a close() cut short before that point says it when made again.
         if self._close_said is not None:
             self._close_said.append(message)  # said by `close()` once the writer has ended, if nothing stopped
+            self._late_said = True
             return
         _warn(message, stacklevel=4)
+        self._late_said = True
 
     def data(
         self,
@@ -5510,12 +5521,18 @@ class Session:
         # whose handler raises while a handler's close() runs) undoes this close: it stays closed to every other
         # call (no step, `log`, `data` or `flush()` is taken), and owes its end (`_close_owed`), so a later
         # close(), the job's or the atexit one, runs it again: it flushes what is left (a cut hand-over is set back,
-        # `_hand_over`; a value pending stays pending, `_attach_pending`; a warning it held, as for a value left out,
-        # is given by it, `_close_said`) and closes. The session is marked closed inside the undo, so no line between
-        # that mark and the undo can be cut without it. Not undone: a cut in the call
-        # that tells the writer to end (`offer`) or after it, while close() waits for the writer up to its bound, where
-        # a second Ctrl-C most likely lands: the steps already handed over are written as far as the writer gets
-        # before the process exits, and the file reads as not closed.
+        # `_hand_over`; a value pending stays pending, `_attach_pending`; a warning held for a value left out is given
+        # by it, `_close_said`, or held by it when the cut came before it was held, `_no_step_for`) and closes. The
+        # session is marked closed inside the undo, so no line between that mark and the undo can be cut without it.
+        # Limits, each needing a further signal at an exact point: one at the `_open_sessions.add` of the undo below
+        # (`WeakSet.add` is Python code) leaves the session owed but unknown to the exit close, so nothing more is
+        # written unless the job calls close() again; one on entering the undo's except clause (Python 3.10 runs a
+        # pending handler at a handler block's first instruction, by its ceval) leaves it closed and owing nothing,
+        # and the steps not yet flushed are lost. Not undone: a cut in the call that tells the writer to end (`offer`)
+        # or after it, while close() waits for the writer up to its bound, where a second Ctrl-C most likely lands:
+        # the steps already handed over are written as far as the writer gets before the process exits (a writer left
+        # asleep by a cut between a put and its notify looks again within `WRITER_WAKE_SECONDS`, so a process that
+        # exits sooner loses them), and the file reads as not closed.
         try:
             self._closed, self._close_owed = True, False
             _open_sessions.discard(self)  # closed now: the `atexit` close passes it by
@@ -5702,7 +5719,12 @@ class Session:
         try:
             self._reserve_short()
             while True:
-                item = self._queue.get()
+                try:
+                    item = self._queue.get(timeout=WRITER_WAKE_SECONDS)
+                except queue.Empty:  # idle: woken to look again (`WRITER_WAKE_SECONDS`)
+                    if self._stopped and self._queue.empty():
+                        return
+                    continue
                 if item is None:
                     return
                 blocks = [item]
