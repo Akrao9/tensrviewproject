@@ -559,7 +559,7 @@ Limits: the watcher judges freshness by the newest attempt only, so a part of an
 
 ### One engine
 
-Since Nov 30, 2026 (protocol 6) the detectors run in Python only. `--detectors` on the command line and `detectors=` on `build_evidence`, `watch` and `all_ranks_evidence` take `python`, the default and only value, so old command lines keep working; `rust` and `auto` are refused with one line, `tensorquill: detectors='rust': the Rust detectors were retired in this version: ...` (exit status 2 on the command line, `ValueError` in Python), and nothing is read or written. `tensorquill-server detect` is gone with them.
+Since Nov 30, 2026 (protocol 6) the detectors run in Python only. `--detectors` on the command line and `detectors=` on `build_evidence` and `watch` (one rank, or `rank="all"`) take `python`, the default and only value, so old command lines keep working; `rust` and `auto` are refused with one line, `tensorquill: detectors='rust': the Rust detectors were retired in this version: ...` (exit status 2 on the command line, `ValueError` in Python), and nothing is read or written. `tensorquill-server detect` is gone with them.
 
 - **A local file** is judged in the reading process: one read with `build_evidence`, and `--watch` (or `watch()`) with a `RankJudge` kept between looks, fed only the new records as long as they can be judged forward, and fed every record again otherwise (late rows of an attempt a later one replaced, a file cut short or replaced, other thresholds).
 - **A server's store** is judged by the judge `python -m tensorquill serve` runs (see [Serving a store with the detectors](#serving-a-store-with-the-detectors)); a reader takes each rank's report, and `--recompute` judges the parts here.

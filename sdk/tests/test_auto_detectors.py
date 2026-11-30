@@ -100,6 +100,18 @@ def store(tmp_path: Path) -> Path:
 RETIRED = ["rust", "auto"]
 
 
+def test_a_detectors_value_that_names_no_engine_is_refused_naming_the_one_value():
+    """Not "rust" or "auto" but a name no engine ever had ("server", "", None): refused before anything is read,
+    with the one value allowed, by build_evidence, watch and the all-ranks watcher alike."""
+    for asked in ("server", "", None):
+        with pytest.raises(ValueError, match=re.escape(f"detectors must be 'python', not {asked!r}")):
+            ev.build_evidence([], detectors=asked)
+        with pytest.raises(ValueError, match=re.escape(f"detectors must be 'python', not {asked!r}")):
+            ev.watch("nowhere.jsonl", polls=1, detectors=asked)
+        with pytest.raises(ValueError, match=re.escape(f"detectors must be 'python', not {asked!r}")):
+            ev.watch("nowhere", polls=1, rank="all", detectors=asked)
+
+
 @pytest.mark.parametrize("asked", RETIRED)
 def test_build_evidence_refuses_the_retired_detectors_and_reads_nothing(tmp_path, asked):
     missing = tmp_path / "not-read.jsonl"  # never opened: the refusal comes first
