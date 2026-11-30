@@ -8474,6 +8474,7 @@ class _MoeSamples:
         self.router_top_k = {**router_top_k, **self.fixed_top_k}  # in force: changed by the records fed
         self.history: dict[str, list[tuple[list[int], int, float]]] = {name: [] for name in router_sizes}
         self.samples: list[dict[str, Any]] = []
+        self.keep = True  # False: the samples are made, judged and handed back, and not kept
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         """Make the samples of `records`, keep them, and return them."""
@@ -8573,7 +8574,8 @@ class _MoeSamples:
                 else:
                     sample["overload_rule"] = rule
                 new.append(sample)
-        self.samples.extend(new)
+        if self.keep:
+            self.samples.extend(new)
         return new
 
 
@@ -8700,6 +8702,34 @@ class RankJudge:
     of several ranks (no `rank`) or of several runs raise the `ValueError` `build_evidence` raises,
     and so does every later call; a record whose identity is not valid raises `MalformedRecordError`,
     named by its place among every record fed.
+
+    **What is kept.** No record. Each rule keeps its running state, as its whole-run function feeds
+    it (each such function is its state fed every record): the windows the rules read
+    (`SPIKE_WINDOW`, `update_window`, `STARVE_WINDOW`, `ACT_WINDOW`, `ATTN_WINDOW`, `INPUT_WINDOW`,
+    `MEMORY_GROWTH_READINGS`, `ORDER_COMPARE`), a few numbers a parameter, module, router or expert,
+    and per step only what a rule reads at every point:
+
+    - each record's `scalars` map and step (`_ScalarContext`), for the context of an incident dated
+      at any step;
+    - the total gradient norm of each step, and each attention module's largest logit at each probe
+      (`_TrendSeries`, the points of `robust_trend`), with the two thirds of each kept sorted;
+    - for each attempt, its steps and how often each was written (`_RepeatedSteps`);
+    - the run's history as the resume rules read it: each step's learning rate, batch hash and loss
+      scale, and the checkpoint saves (`_ResumeLr`, `data_checks.ResumeState`);
+    - each attention probe's step (`_AttentionAnomalies`), and each replica observation or gathered
+      spread (`_ReplicaObservations`), on the steps that have one;
+    - the MoE samples, one a router and step (`_MoeSamples`): the evidence's `samples`. With
+      `samples=False` they are made and judged and not kept, and the evidence's `samples` is empty:
+      the one way its evidence differs from `build_evidence`'s, for a judge that writes a server's
+      report, which carries none (the server's detectors keep none either).
+
+    Measured on an Apple M1 Pro (16 GB, Python 3.12.3, load average 4 to 7 from other work), Nov 30,
+    2026, on `v1-gpu-ec089de/granite-collapse/granite-full.jsonl` (650 records of 24 routers, about
+    27 kB each) repeated with its steps renumbered and fed 650 at a time: feeding 650 more records
+    took 1.28, 1.14 and 1.14 ms a record after 650, 6,500 and 65,000 (the whole-run Python judgment
+    was about 1.1 ms a record), and `evidence()` after it 1.5, 4.4 and 27 ms, nearly all of it the
+    copy of the samples list it hands out. The judge held 3.6, 7.7 and 44.6 MB besides its samples
+    (`tracemalloc`), about 0.6 kB a record; the samples took 18, 200 and 2,013 MB.
     """
 
     def __init__(
@@ -8712,11 +8742,13 @@ class RankJudge:
         starve_ratio: float = STARVE_RATIO,
         top_k: int | Mapping[str, int] | None = None,
         update_window: int = UPDATE_WINDOW,
+        samples: bool = True,
     ) -> None:
         check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                          starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
                          update_window=update_window, none_given=True)
         self.rank = rank
+        self.keep_samples = samples
         self.options: dict[str, Any] = {
             "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
             "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
@@ -8803,6 +8835,7 @@ class RankJudge:
         options = self.options
         self.moe = _MoeSamples(dict(self._router_sizes), {}, options["overload_threshold"],
                                _fixed_top_k(self._router_sizes, options["top_k"]))
+        self.moe.keep = self.keep_samples
         self.starved = _StarvedMarks(options["starve_window"], options["starve_ratio"])
         self.starved_firsts = _StarvedFirsts()
         self.starts = _RouterStarts()
