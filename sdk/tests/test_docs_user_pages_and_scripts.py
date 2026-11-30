@@ -400,14 +400,26 @@ def test_the_guide_and_the_readme_say_several_agents_are_not_supported_in_v1():
 
 def test_the_numbers_the_pages_give_of_torch_are_the_installed_torchs():
     """Read from PyTorch's own code, not from TensorQuill's: torchrun's agent stops workers with SIGTERM
-    and a SIGKILL 30 s later (a close can wait 60 s), and the process group's default timeouts."""
+    and a SIGKILL 30 s later (a close can wait 60 s), and the process group's default timeouts.
+
+    Where the 30 s is written differs by version, read from PyTorch's source at each tag CI installs: up to 2.10,
+    `LocalElasticAgent._shutdown(death_sig=SIGTERM, ...)` calls `self._pcontext.close(death_sig)`, so the delay is
+    `PContext.close`'s default `timeout` of 30; from 2.14, `_shutdown` takes `timeout=30` itself and passes it on
+    (`self._pcontext.close(death_sig, timeout)`). Either way it is 30 s."""
     import inspect
 
     import torch.distributed as dist
     from torch.distributed.elastic.agent.server.local_elastic_agent import LocalElasticAgent
+    from torch.distributed.elastic.multiprocessing.api import PContext
 
     shutdown = inspect.signature(LocalElasticAgent._shutdown).parameters
-    assert shutdown["death_sig"].default.name == "SIGTERM" and shutdown["timeout"].default == 30
+    source = inspect.getsource(LocalElasticAgent._shutdown)
+    assert shutdown["death_sig"].default.name == "SIGTERM"
+    assert inspect.signature(PContext.close).parameters["timeout"].default == 30
+    if "timeout" in shutdown:  # PyTorch 2.14 and later
+        assert shutdown["timeout"].default == 30 and "self._pcontext.close(death_sig, timeout)" in source
+    else:  # PyTorch 2.6 to 2.10: the signal alone is passed, and close's own default applies
+        assert "self._pcontext.close(death_sig)" in source
     assert "Default value is 10 minutes for NCCL and 30 minutes for other backends" in flat(
         dist.init_process_group.__doc__)
     from tensorquill import capture
