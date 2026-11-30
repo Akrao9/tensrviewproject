@@ -61,6 +61,7 @@ from .evidence_system import (
     detect_memory_imbalance,
     detect_system_incidents,
     latest_memory,
+    _LatestMemory,
 )
 
 OVERLOAD_THRESHOLD = 0.35
@@ -474,10 +475,29 @@ def _router_top_k(
     An entry the `moe_top_k` column cannot carry (anything but an integer that is not a bool and fits
     int32, WAVE_AJ_CONTRACT.md, section 1) is absent on its record, as Rust never sees it (wave AJ:
     before, `int(k)` raised on text and read 2.0 as 2)."""
-    found: dict[str, int] = {}
-    for record in records:
-        for name, k in _top_k_entries(record):
-            found[name] = k
+    return _top_k_at_end(_LastTopK().feed(records).found, routers, override)
+
+
+class _LastTopK:
+    """`_router_top_k`'s state: the last `moe_top_k` recorded for each router, fed records in step order."""
+
+    __slots__ = ("found",)
+
+    def __init__(self) -> None:
+        self.found: dict[str, int] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LastTopK":
+        found = self.found
+        for record in records:
+            for name, k in _top_k_entries(record):
+                found[name] = k
+        return self
+
+
+def _top_k_at_end(found: Mapping[str, int], routers: list[str],
+                  override: int | Mapping[str, int] | None) -> dict[str, int]:
+    """`_router_top_k` from its state's `found`."""
+    found = dict(found)
     if isinstance(override, int):
         found = {name: override for name in routers}
     elif override is not None:
@@ -1056,13 +1076,12 @@ def update_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     run would read "no update spike", which is not "update size checked". The server writes
     the same entry (detect.rs).
     """
-    first: dict[str, tuple[int, str]] = {}
-    for record in records:
-        said = record.get("update_not_read")
-        if not isinstance(said, Mapping):
-            continue
-        for name, why in said.items():
-            first.setdefault(str(name), (int(record["step"]), str(why)))
+    return update_not_read_entry(_Said("update_not_read").feed(records))
+
+
+def update_not_read_entry(said: "_Said") -> dict[str, Any] | None:
+    """`update_not_read_not_checked`'s entry from its state."""
+    first = said.first
     if not first:
         return None
     names = sorted(first)
@@ -1098,13 +1117,12 @@ def grads_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[str
     detectors' rule; under the Rust ones the server's report gives the same entry, and
     `build_evidence` takes it as the server wrote it (wave AF: no second pass adds this one).
     """
-    first: dict[str, tuple[int, str]] = {}
-    for record in records:
-        said = record.get("grads_not_read")
-        if not isinstance(said, Mapping):
-            continue
-        for name, why in said.items():
-            first.setdefault(str(name), (int(record["step"]), str(why)))
+    return grads_not_read_entry(_Said("grads_not_read").feed(records))
+
+
+def grads_not_read_entry(said: "_Said") -> dict[str, Any] | None:
+    """`grads_not_read_not_checked`'s entry from its state."""
+    first = said.first
     if not first:
         return None
     names = sorted(first)
@@ -1140,17 +1158,12 @@ def layers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     """The `layers` entry of `not_checked`: the modules the capture said it could not read, under
     `layers_not_read` (module to why), with `coverage` "partial" when some record carried layer
     statistics and "none" when none did, and then the activation kinds under `kinds`."""
-    first: dict[str, tuple[int, str]] = {}
-    read = False
-    for record in records:
-        # A record holds a layer only through an entry that is an object (row S5, the owner's
-        # approved change, Nov 24): one whose only entries are not objects read no layer, as Rust reads it.
-        read = read or bool(layer_entries(record))
-        said = record.get("layers_not_read")
-        if not isinstance(said, Mapping):
-            continue
-        for name, why in said.items():
-            first.setdefault(str(name), (int(record["step"]), str(why)))
+    return layers_not_read_entry(_Said("layers_not_read").feed(records))
+
+
+def layers_not_read_entry(said: "_Said") -> dict[str, Any] | None:
+    """`layers_not_read_not_checked`'s entry from its state."""
+    first, read = said.first, said.read
     if not first:
         return None
     names = sorted(first)
@@ -1188,15 +1201,30 @@ MOE_SOURCE_WORDS = {
 def moe_source(records: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]] | None:
     """Each router's `moe_source` as the capture said it, once (the first record that names the
     router), or None when no record carries the key (a capture from before it)."""
-    found: dict[str, dict[str, Any]] = {}
-    for record in records:
-        said = record.get("moe_source")
-        if not isinstance(said, Mapping):
-            continue
-        for router, source in said.items():
-            if isinstance(source, Mapping) and str(router) not in found:
-                found[str(router)] = {key: source[key] for key in ("form", "point") if key in source}
-    return found or None
+    return _MoeSource().feed(records).result()
+
+
+class _MoeSource:
+    """`moe_source`'s state, fed records in step order."""
+
+    __slots__ = ("found",)
+
+    def __init__(self) -> None:
+        self.found: dict[str, dict[str, Any]] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_MoeSource":
+        found = self.found
+        for record in records:
+            said = record.get("moe_source")
+            if not isinstance(said, Mapping):
+                continue
+            for router, source in said.items():
+                if isinstance(source, Mapping) and str(router) not in found:
+                    found[str(router)] = {key: source[key] for key in ("form", "point") if key in source}
+        return self
+
+    def result(self) -> dict[str, dict[str, Any]] | None:
+        return copy.deepcopy(self.found) or None
 
 
 def moe_source_words(evidence: Mapping[str, Any]) -> dict[str, str]:
@@ -2899,17 +2927,29 @@ def superseded_rows(records: Iterable[Mapping[str, Any]]) -> int:
     """How many records belong to an attempt that is not the newest seen so far, in the order
     given: a late row of a superseded attempt (contract 1, a reader with only the local file).
     They are kept and judged by the rollback as before, and do not move the run's last step."""
-    newest: dict[tuple[str, Any], int] = {}
-    places: dict[tuple[str, Any], dict[Any, int]] = {}
-    late = 0
-    for record in records:
-        key = (_run_of(record), record.get("rank", 0))
-        known = places.setdefault(key, {})
-        place = known.setdefault(record.get("attempt", 0), len(known))
-        if place < newest.get(key, -1):
-            late += 1
-        newest[key] = max(newest.get(key, -1), place)
-    return late
+    return _Superseded().feed(records).late
+
+
+class _Superseded:
+    """`superseded_rows`'s state, fed records in the order they were written."""
+
+    __slots__ = ("newest", "places", "late")
+
+    def __init__(self) -> None:
+        self.newest: dict[tuple[str, Any], int] = {}
+        self.places: dict[tuple[str, Any], dict[Any, int]] = {}
+        self.late = 0
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Superseded":
+        newest, places = self.newest, self.places
+        for record in records:
+            key = (_run_of(record), record.get("rank", 0))
+            known = places.setdefault(key, {})
+            place = known.setdefault(record.get("attempt", 0), len(known))
+            if place < newest.get(key, -1):
+                self.late += 1
+            newest[key] = max(newest.get(key, -1), place)
+        return self
 
 
 def attempt_order_report(
@@ -3848,49 +3888,64 @@ def input_counts(records: Iterable[Mapping[str, Any]]) -> dict[str, int]:
     found every parameter changed), and a probe that failed carries no attention. A `layers`
     whose only entries are not objects carries no layer (`layer_entries`, row S5).
     """
-    counts = dict.fromkeys(INPUT_NEEDS, 0)
-    for record in records:
-        counts["steps"] += 1
-        moe = record.get("moe")
-        if isinstance(moe, Mapping) and any(
-                (total := _router_total(value)) is not None and total > 0 for value in moe.values()):
-            counts["moe"] += 1
-        # A total the column carries (`_carried`), as Rust counts it: a `grad_norm` of true is none (BUG-09).
-        total = _carried(record.get("grad_norm")) or _carried(record.get("clip_grad_norm"))
-        # A record holds a layer only through an entry that is an object (section 1.5; row S5, the
-        # owner's approved change, Nov 24): a value that is not an object, or one whose only entries
-        # are not objects, holds none, as Rust reads it.
-        norms, layers = bool(_object(record, "grad_norms")), bool(layer_entries(record))
-        counts["grad_total"] += total
-        # A step the loss scaler skipped is no update history (RUST-12): the update rule skips it.
-        # A map with no entry its column holds is an absent key (WAVE_AJ_CONTRACT.md section 2;
-        # AQ5-D1, the author: "Python brought to Rust"), as `_weight_check` reads `weight_norms`.
-        counts["update"] += total and _held_update_sizes(record) and not record.get("step_skipped")
-        counts["weight_check"] += _unchanged_names(record) is not None and norms
-        # A skip only the caller reported is not the loss scale's to judge unless the scaler was seen
-        # to apply that update (`detect_loss_scale_trouble`).
-        counts["loss_scale"] += record.get("step_skipped") is not None and (
-            skipped_by(record) != "caller" or record.get("scaler_applied") is True)
-        counts["lr"] += _lr_values(record) is not None
-        counts["data"] += isinstance(record.get("data"), Mapping)
-        # `resume_incomplete` judges a resume from a checkpoint manifest or from the loss scale
-        # (E3): either is its input.
-        counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None
-        counts["layers"] += layers
-        probe = record.get("probe")
-        counts["attention"] += (
-            isinstance(probe, dict) and "error" not in probe
-            and isinstance(probe.get("attention"), dict) and bool(probe["attention"])
-        )
-        counts["numbers"] += layers or total or norms
-        counts["replica_spread"] += bool(_held_spread_table(record))
-        system = record.get("system")
-        for part in ("cuda", "nvml"):
-            counts[part] += isinstance(system, dict) and isinstance(system.get(part), dict)
-        wait, took = _finite_number(record.get("data_wait")), _finite_number(record.get("step_time"))
-        counts["data_wait"] += wait is not None and took is not None and took > 0 and wait >= 0
-    return counts
+    return _InputCounts().feed(records).result()
 
+
+class _InputCounts:
+    """`input_counts`'s state: the counts so far, fed the records that count in step order (lane 1
+    of the one-engine work: `RankJudge` keeps one)."""
+
+    __slots__ = ("counts",)
+
+    def __init__(self) -> None:
+        self.counts = dict.fromkeys(INPUT_NEEDS, 0)
+
+    def result(self) -> dict[str, int]:
+        return dict(self.counts)
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_InputCounts":
+        counts = self.counts
+        for record in records:
+            counts["steps"] += 1
+            moe = record.get("moe")
+            if isinstance(moe, Mapping) and any(
+                    (total := _router_total(value)) is not None and total > 0 for value in moe.values()):
+                counts["moe"] += 1
+            # A total the column carries (`_carried`), as Rust counts it: a `grad_norm` of true is none (BUG-09).
+            total = _carried(record.get("grad_norm")) or _carried(record.get("clip_grad_norm"))
+            # A record holds a layer only through an entry that is an object (section 1.5; row S5, the
+            # owner's approved change, Nov 24): a value that is not an object, or one whose only entries
+            # are not objects, holds none, as Rust reads it.
+            norms, layers = bool(_object(record, "grad_norms")), bool(layer_entries(record))
+            counts["grad_total"] += total
+            # A step the loss scaler skipped is no update history (RUST-12): the update rule skips it.
+            # A map with no entry its column holds is an absent key (WAVE_AJ_CONTRACT.md section 2;
+            # AQ5-D1, the author: "Python brought to Rust"), as `_weight_check` reads `weight_norms`.
+            counts["update"] += total and _held_update_sizes(record) and not record.get("step_skipped")
+            counts["weight_check"] += _unchanged_names(record) is not None and norms
+            # A skip only the caller reported is not the loss scale's to judge unless the scaler was seen
+            # to apply that update (`detect_loss_scale_trouble`).
+            counts["loss_scale"] += record.get("step_skipped") is not None and (
+                skipped_by(record) != "caller" or record.get("scaler_applied") is True)
+            counts["lr"] += _lr_values(record) is not None
+            counts["data"] += isinstance(record.get("data"), Mapping)
+            # `resume_incomplete` judges a resume from a checkpoint manifest or from the loss scale
+            # (E3): either is its input.
+            counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None
+            counts["layers"] += layers
+            probe = record.get("probe")
+            counts["attention"] += (
+                isinstance(probe, dict) and "error" not in probe
+                and isinstance(probe.get("attention"), dict) and bool(probe["attention"])
+            )
+            counts["numbers"] += layers or total or norms
+            counts["replica_spread"] += bool(_held_spread_table(record))
+            system = record.get("system")
+            for part in ("cuda", "nvml"):
+                counts[part] += isinstance(system, dict) and isinstance(system.get(part), dict)
+            wait, took = _finite_number(record.get("data_wait")), _finite_number(record.get("step_time"))
+            counts["data_wait"] += wait is not None and took is not None and took > 0 and wait >= 0
+        return self
 
 def _finite_number(value: Any) -> float | None:
     return _finite(value)
@@ -7036,13 +7091,12 @@ def refused_routers_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     It is printed as written, so this entry, the server's and the session's warning say the
     same. Records from before that carry the why alone and read as before.
     """
-    first: dict[str, tuple[int, str]] = {}
-    for record in records:
-        refused = record.get("moe_refused")
-        if not isinstance(refused, Mapping):
-            continue
-        for name, why in refused.items():
-            first.setdefault(str(name), (int(record["step"]), str(why)))
+    return refused_routers_entry(_Said("moe_refused").feed(records))
+
+
+def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
+    """`refused_routers_not_checked`'s entry from its state."""
+    first = said.first
     if not first:
         return None
     names = sorted(first)
@@ -7054,6 +7108,33 @@ def refused_routers_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
         "step": min(step for step, _ in first.values()),
     }
 
+
+
+class _Said:
+    """The first step and reason each name was said under a record's `field` (a map of name to why),
+    fed records in step order: the state of the `not_checked` entries `router`, `update_size`,
+    `gradients` and `layers`. `read` says whether a record carried a layer, for `layers` only."""
+
+    __slots__ = ("field", "first", "read")
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+        self.first: dict[str, tuple[int, str]] = {}
+        self.read = False
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_Said":
+        first, field, layers = self.first, self.field, self.field == "layers_not_read"
+        for record in records:
+            if layers and not self.read:
+                # A record holds a layer only through an entry that is an object (row S5, the owner's
+                # approved change, Nov 24): one whose only entries are not objects read no layer, as Rust reads it.
+                self.read = bool(layer_entries(record))
+            said = record.get(field)
+            if not isinstance(said, Mapping):
+                continue
+            for name, why in said.items():
+                first.setdefault(str(name), (int(record["step"]), str(why)))
+        return self
 
 MOE_ROUTING_CHECK = "moe_routing"
 
@@ -7075,19 +7156,36 @@ def routers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[s
     (`_router_counts`) names no router on that record (A5)."""
     # Each router named, and whether a sum above 0 was seen for it. A router once seen read is not
     # looked at again: a whole run of a read router costs one dictionary lookup a record.
-    read: dict[str, bool] = {}
-    for record in records:
-        moe = record.get("moe")
-        if not isinstance(moe, Mapping):
-            continue
-        for name, value in moe.items():
-            name = str(name)
-            if read.get(name):
+    return routers_not_read_entry(_RoutersRead().feed(records).read)
+
+
+class _RoutersRead:
+    """`routers_not_read_not_checked`'s state: each router named, and whether a sum above 0 was seen."""
+
+    __slots__ = ("read",)
+
+    def __init__(self) -> None:
+        self.read: dict[str, bool] = {}
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_RoutersRead":
+        read = self.read
+        for record in records:
+            moe = record.get("moe")
+            if not isinstance(moe, Mapping):
                 continue
-            total = _router_total(value)
-            if total is None:
-                continue
-            read[name] = total > 0
+            for name, value in moe.items():
+                name = str(name)
+                if read.get(name):
+                    continue
+                total = _router_total(value)
+                if total is None:
+                    continue
+                read[name] = total > 0
+        return self
+
+
+def routers_not_read_entry(read: Mapping[str, bool]) -> dict[str, Any] | None:
+    """`routers_not_read_not_checked`'s entry from its state's `read`."""
     names = sorted(name for name, seen in read.items() if not seen)
     if not names:
         return None
@@ -7131,26 +7229,44 @@ def skipped_updates(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | No
     evidence of a capture written before the key is what it was; there, a skip without the key
     counts as the scaler's (`skipped_by`). It raises nothing and changes no kind's verdict."""
     listed = sorted((r for r in records if isinstance(r, Mapping)), key=lambda r: r["step"])
-    if not any("step_skipped_by" in r for r in listed):
-        return None
-    counts = dict.fromkeys(SKIPPED_BY, 0)
-    partial = 0
-    kept: dict[str, Any] | None = None
-    for record in listed:
-        by = skipped_by(record)
-        if by is None:
-            continue
-        if partial_step(record):
-            partial += 1
-        else:
-            counts[by] += 1
-        bad = _non_finite_gradients(record) if by in ("caller", "both") else []
-        if bad:
-            if kept is None:
-                kept = {"steps": 0, "first_step": int(record["step"]), "gradients": bad}
-            kept["steps"] += 1
-    return {**counts, **({"partial": partial} if partial else {}),
-            **({"non_finite_gradients": kept} if kept is not None else {})}
+    return _SkippedUpdates().feed(listed).result()
+
+
+class _SkippedUpdates:
+    """`skipped_updates`'s state, fed records in step order."""
+
+    __slots__ = ("keyed", "counts", "partial", "kept")
+
+    def __init__(self) -> None:
+        self.keyed = False  # whether a record carried `step_skipped_by`
+        self.counts = dict.fromkeys(SKIPPED_BY, 0)
+        self.partial = 0
+        self.kept: dict[str, Any] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_SkippedUpdates":
+        counts = self.counts
+        for record in records:
+            self.keyed = self.keyed or "step_skipped_by" in record
+            by = skipped_by(record)
+            if by is None:
+                continue
+            if partial_step(record):
+                self.partial += 1
+            else:
+                counts[by] += 1
+            bad = _non_finite_gradients(record) if by in ("caller", "both") else []
+            if bad:
+                if self.kept is None:
+                    self.kept = {"steps": 0, "first_step": int(record["step"]), "gradients": bad}
+                self.kept["steps"] += 1
+        return self
+
+    def result(self) -> dict[str, Any] | None:
+        if not self.keyed:
+            return None
+        kept = copy.deepcopy(self.kept)
+        return {**self.counts, **({"partial": self.partial} if self.partial else {}),
+                **({"non_finite_gradients": kept} if kept is not None else {})}
 
 
 def detect_non_finite(records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -8308,6 +8424,21 @@ class RankJudge:
         self.grad = _GradSpikes(self._grad_key)
         self.activation = _ActivationAnomalies()
         self.non_finite = _NonFinite()
+        self.inputs = _InputCounts()
+        self.said = {field: _Said(field) for field in ("moe_refused", "update_not_read", "grads_not_read",
+                                                       "layers_not_read")}
+        self.routers_read = _RoutersRead()
+        self.moe_source = _MoeSource()
+        self.skipped = _SkippedUpdates()
+        self.memory = _LatestMemory()
+        self.top_k = _LastTopK()
+        self.superseded = _Superseded()
+        self.count = 0  # the records that count
+        self.run_id: Any = records[0].get("run_id") if records else None
+        self.newest_ts: float | None = None
+        self.has_scalars = False
+        self.step_attempts: dict[Any, None] = {}  # attempts in step order (`newest_attempt`)
+        self._feed_arrival(every)
         self._feed_rules(records)
 
     def _refused(self, records: list[dict[str, Any]]) -> str | None:
@@ -8344,10 +8475,31 @@ class RankJudge:
         self._last_step = records[-1]["step"]
         self._every.extend(records)
         self._records.extend(records)
+        self._feed_arrival(records)
         self._feed_rules(records)
+
+    def _feed_arrival(self, records: list[dict[str, Any]]) -> None:
+        """Feeds the states that read every attempt the records in the order they were written."""
+        self.superseded.feed(records)
 
     def _feed_rules(self, records: list[dict[str, Any]]) -> None:
         """Feeds the rules kept in states the records that count, in step order."""
+        self.count += len(records)
+        for record in records:
+            stamp = _finite(record.get("ts"))
+            if stamp is not None and (self.newest_ts is None or stamp > self.newest_ts):
+                self.newest_ts = stamp
+            if not self.has_scalars and record.get("scalars"):
+                self.has_scalars = True
+            self.step_attempts.setdefault(_whole_attempt(record.get("attempt", 0)) or 0)
+        self.inputs.feed(records)
+        for said in self.said.values():
+            said.feed(records)
+        self.routers_read.feed(records)
+        self.moe_source.feed(records)
+        self.skipped.feed(records)
+        self.memory.feed(records)
+        self.top_k.feed(records)
         made = self.moe.feed(records)
         self.starved.feed(made)
         self.starved_firsts.feed(made)
@@ -8374,7 +8526,7 @@ class RankJudge:
         records, every_attempt = self._records, self._every
         router_sizes = self._router_sizes
         routers = list(router_sizes)
-        router_top_k = _router_top_k(records, routers, options["top_k"])
+        router_top_k = _top_k_at_end(self.top_k.found, routers, options["top_k"])
         self.handed = list(self.moe.samples)
         samples = self.handed
         incidents: list[dict[str, Any]] = []
@@ -8425,14 +8577,14 @@ class RankJudge:
         if non_finite_hit is not None:
             incidents.append(non_finite_hit)
         incidents.extend(detect_system_incidents(records, not_checked))
-        refused = refused_routers_not_checked(records)
+        refused = refused_routers_entry(self.said["moe_refused"])
         if refused is not None:
             not_checked.append(refused)
         # Routers recorded with no tokens on any step (section 8): right after the refused ones.
-        unread_routers = routers_not_read_not_checked(records)
+        unread_routers = routers_not_read_entry(self.routers_read.read)
         if unread_routers is not None:
             not_checked.append(unread_routers)
-        not_read = update_not_read_not_checked(records)
+        not_read = update_not_read_entry(self.said["update_not_read"])
         if not_read is not None:
             not_checked.append(not_read)
         # Right after `update_size`, the other entry of `update_spike`, and before `gradients`: where
@@ -8440,13 +8592,13 @@ class RankJudge:
         clip_groups = update_spike_not_checked(update_judged[1])
         if clip_groups is not None:
             not_checked.append(clip_groups)
-        grads_unread = grads_not_read_not_checked(records)
+        grads_unread = grads_not_read_entry(self.said["grads_not_read"])
         if grads_unread is not None:
             not_checked.append(grads_unread)
-        layers_unread = layers_not_read_not_checked(records)
+        layers_unread = layers_not_read_entry(self.said["layers_not_read"])
         if layers_unread is not None:
             not_checked.append(layers_unread)
-        rank_checks = kind_checks(input_counts(records), not_checked, starve_window=options["starve_window"],
+        rank_checks = kind_checks(self.inputs.result(), not_checked, starve_window=options["starve_window"],
                                   update_window=options["update_window"])
         _name_starting_state(rank_checks, self.starts.starting())
         # The Python detectors' own: under the Rust ones the server's report names them.
@@ -8459,8 +8611,32 @@ class RankJudge:
         }
 
     def _parts(self) -> dict[str, Any]:
-        """The rest of the evidence that is read from the records (`_record_parts`)."""
-        return _record_parts(self._records, self._every, self.options["drift_tolerance"])
+        """The rest of the evidence that is read from the records, as `_record_parts` reads it from
+        records in hand."""
+        records, every_attempt = self._records, self._every
+        drift_tolerance = self.options["drift_tolerance"]
+        observed = any(_observation(r) is not None for r in every_attempt)
+        last_step = self._last_step if self._whole_steps else max((int(r["step"]) for r in records), default=0)
+        return {
+            "last_step": last_step if last_step is not None else 0,
+            "newest_ts": lambda: self.newest_ts,
+            "drift_hit": _replica_drift(records, drift_tolerance),
+            "replica": _replica_judged(every_attempt, drift_tolerance, None) if observed else None,
+            "replica_records": (sum(_observation(r) is not None or _held_spread_table(r) is not None for r in records)
+                                if observed else 0),
+            "has_scalars": self.has_scalars,
+            "context": lambda step: scalar_context(records, step),
+            "run_id": self.run_id,
+            "trends": weight_norm_trends(records),
+            "head_trends": head_logit_trends(records),
+            "memory": self.memory.result(),
+            "moe_source": self.moe_source.result(),
+            "skipped_updates": self.skipped.result(),
+            "superseded": self.superseded.late,
+            "measurements": measurement_blocks(records),
+            "steps_judged": bool(self.count),
+            "attempt": next(reversed(self.step_attempts), None),
+        }
 
 
 def _record_parts(records: list[dict[str, Any]], every_attempt: list[dict[str, Any]],

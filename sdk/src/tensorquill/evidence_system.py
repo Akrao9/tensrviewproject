@@ -31,7 +31,7 @@ rank's latest memory reading, which the server's per-rank report carries as `mem
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 MEMORY_GROWTH_READINGS = 6
 MEMORY_GROWTH_FRACTION = 0.05
@@ -209,14 +209,28 @@ def _note_unavailable(
 def latest_memory(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The last memory reading, as the server's report carries it (`memory`): what
     `detect_memory_imbalance` compares across ranks."""
-    latest = None
-    for record in _in_order(records):
-        cuda = _part(record, "cuda")
-        if cuda is not None and _count(cuda.get("allocated")) is not None:
-            latest = {"step": int(record["step"]), **{
-                key: _count(cuda.get(key)) for key in ("allocated", "reserved", "peak_allocated", "total")
-            }}
-    return latest
+    return _LatestMemory().feed(_in_order(records)).result()
+
+
+class _LatestMemory:
+    """`latest_memory`'s state, fed records in step order."""
+
+    __slots__ = ("latest",)
+
+    def __init__(self) -> None:
+        self.latest: dict[str, Any] | None = None
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_LatestMemory":
+        for record in records:
+            cuda = _part(record, "cuda")
+            if cuda is not None and _count(cuda.get("allocated")) is not None:
+                self.latest = {"step": int(record["step"]), **{
+                    key: _count(cuda.get(key)) for key in ("allocated", "reserved", "peak_allocated", "total")
+                }}
+        return self
+
+    def result(self) -> dict[str, Any] | None:
+        return dict(self.latest) if self.latest is not None else None
 
 
 def detect_memory_imbalance(latest: Mapping[int, Mapping[str, Any] | None]) -> dict[str, Any] | None:
