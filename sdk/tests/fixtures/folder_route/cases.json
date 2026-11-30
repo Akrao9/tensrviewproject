@@ -386,6 +386,33 @@
    "record_to_row": "same"
   },
   {
+   "name": "convert_values_that_are_not_objects_in_the_json_columns",
+   "section": 2,
+   "kind": "conversion",
+   "about": "a checkpoint, data, system and probe that are not objects: each in its own column as JSON text, none in extra_json",
+   "run_id": "fr-convert-values-that-are-not-objects-in-the-json-columns",
+   "line": "{\"schema_version\":1,\"run_id\":\"fr-convert-values-that-are-not-objects-in-the-json-columns\",\"rank\":0,\"attempt\":1764201600000,\"step\":0,\"ts\":1.5,\"grad_norm\":0.25,\"checkpoint\":[1],\"data\":\"x\",\"system\":5,\"probe\":[null]}",
+   "skipped": 0,
+   "left_out": 0,
+   "moved": [],
+   "row": {
+    "schema_version": 2,
+    "run_id": "fr-convert-values-that-are-not-objects-in-the-json-columns",
+    "rank": 0,
+    "attempt": 1764201600000,
+    "step": 0,
+    "ts": 1.5,
+    "grad_norm": 0.25,
+    "probe_json": "[null]",
+    "data_json": "\"x\"",
+    "checkpoint_json": "[1]",
+    "system_json": "5",
+    "record_version": 1
+   },
+   "arrow_moves": false,
+   "record_to_row": "same"
+  },
+  {
    "name": "convert_a_key_with_no_column",
    "section": 2,
    "kind": "conversion",

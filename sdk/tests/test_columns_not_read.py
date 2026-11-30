@@ -1,6 +1,7 @@
-"""A stored row whose JSON-text column (`flight.JSON_OBJECT_COLUMNS`) cannot be read as a JSON object: text that does
-not parse, or another JSON value (a list, a number, a string, null), which a sender other than this SDK's can write
-(this SDK sends any value that is not an object in `extra_json` instead). The store's readers read the row with
+"""A stored row whose JSON-text column (`flight.JSON_OBJECT_COLUMNS`) cannot be read: text that does not parse (or
+nests too deep, `test_deep_json.py`), which a sender other than this SDK's can write, or an `extra_json` that is not
+an object. Another JSON value (a list, a number, a string, null) in the other columns is the record's value, read
+back as it is with no mark, as the server's folder route and every earlier SDK store it. The store's readers read the row with
 that column's fields absent, and the record carries `columns_not_read` (a `flight.ColumnsNotRead`), the column to
 why. The detectors do not pass such a record over as one that had nothing: for each kind whose input travels in
 that column (`evidence.COLUMN_KINDS`) the check reads `unavailable`, with a `columns_not_read` entry in
@@ -9,8 +10,8 @@ with the reason `not_checked`, which tells "stored but unreadable" from an input
 An incident found on the records that could be read stands.
 
 Held through `row_to_record`; through `build_evidence` (the smallest case where an unreadable checkpoint column hid a
-resume finding; `extra_json` unreadable on one row of 1,000 and on every row; each column with each wrong JSON
-value); through the report the judge makes and `read_server_report` reads back; through the judge beside a real
+resume finding; `extra_json` unreadable on one row of 1,000 and on every row; each column with text that does not
+parse; each column with a JSON value that is not an object); through the report the judge makes and `read_server_report` reads back; through the judge beside a real
 server given rows over DoPut, the one-read command line, the all-ranks view, `runs`, `compare`, the compact file
 and the MCP server; and a `.jsonl` record that carries a `columns_not_read` key of its own, which changes nothing.
 `test_rank_judge.py` holds the prefix rule on lists that carry such records. Before Nov 30, 2026 the reader raised
@@ -45,8 +46,8 @@ KINDS = {
     "checkpoint_json": ["resume_incomplete"],
     "system_json": ["memory_growth", "memory_pressure", "allocator_retries", "hardware_errors", "gpu_throttled"],
 }
-WRONG = {"text that does not parse": "{bad json", "a list": "[1, 2]", "a number": "5", "a string": '"x"',
-         "null": "null"}
+# JSON values that are not an object: the record's own value in every column but extra_json.
+OTHER_VALUES = {"a list": "[1, 2]", "a number": "5", "a string": '"x"', "null": "null"}
 
 
 def _record(step: int) -> dict:
@@ -90,33 +91,36 @@ def test_every_json_text_column_has_its_kinds():
     assert list(flight.JSON_OBJECT_COLUMNS) == list(KINDS) and {c: list(k) for c, k in ev.COLUMN_KINDS.items()} == KINDS
 
 
-def test_row_to_record_leaves_out_a_column_that_is_not_a_json_object_and_says_so():
+def test_row_to_record_leaves_out_a_column_that_cannot_be_read_and_says_so():
     record = flight.row_to_record(_row(30))
     assert "checkpoint" not in record and record["grad_norm"] == 1.0 and record["step"] == 30
     assert isinstance(record[flight.COLUMNS_NOT_READ], flight.ColumnsNotRead)
     assert list(record[flight.COLUMNS_NOT_READ]) == ["checkpoint_json"]
     assert record[flight.COLUMNS_NOT_READ]["checkpoint_json"].startswith("checkpoint_json is not JSON text (")
-    # Every JSON-text column alike, extra_json itself among them; another JSON value is read as text that does not
-    # parse is.
+    # Every JSON-text column alike, extra_json itself among them. Another JSON value is the record's value, except in
+    # extra_json, which holds the record's keys with no column and so only an object.
     row = flight.record_to_row({"schema_version": 1, "run_id": RUN, "rank": 0, "step": 3, "grad_norm": 1.0,
                                 "probe": {"a": 1}, "data": {"x": 1}, "unknown": 5})
-    row.update(probe_json="{", data_json="[1, 2]", extra_json="null", system_json="5")
+    row.update(probe_json="{", data_json="[1, 2]", extra_json="null", system_json="5", checkpoint_json='"x"')
     record = flight.row_to_record(row)
-    assert {"probe", "data", "unknown", "system"}.isdisjoint(record) and record["grad_norm"] == 1.0
+    assert {"probe", "unknown"}.isdisjoint(record) and record["grad_norm"] == 1.0
+    assert (record["data"], record["system"], record["checkpoint"]) == ([1, 2], 5, "x")
     assert record[flight.COLUMNS_NOT_READ] == {
-        "extra_json": "extra_json holds null, not a JSON object", "probe_json": record[flight.COLUMNS_NOT_READ]["probe_json"],
-        "data_json": "data_json holds a list, not a JSON object", "system_json": "system_json holds a number, not a JSON object"}
+        "extra_json": "extra_json holds null, not a JSON object", "probe_json": record[flight.COLUMNS_NOT_READ]["probe_json"]}
+    assert record[flight.COLUMNS_NOT_READ]["probe_json"].startswith("probe_json is not JSON text (")
     # A row whose text is a JSON object is read as before, with no mark.
     assert flight.COLUMNS_NOT_READ not in flight.row_to_record(_row(29))
 
 
-def test_this_sdk_never_writes_anything_but_an_object_in_those_columns():
-    """A record whose `checkpoint`, `data`, `system` or `probe` is not an object travels in `extra_json` and comes
-    back as it was: so a column holding anything else is never this SDK's own."""
+def test_a_value_that_is_not_an_object_travels_in_its_own_column_and_comes_back_unmarked():
+    """A record whose `checkpoint`, `data`, `system` or `probe` is not an object is sent in that key's own column,
+    as the server's folder route stores it (`fixtures/folder_route/cases.json`), and read back as it was."""
     record = {"schema_version": 1, "run_id": RUN, "rank": 0, "step": 3, "grad_norm": 1.0, "checkpoint": [1],
               "data": 5, "system": "x", "probe": [None]}
     row = flight.record_to_row(record)
-    assert all(row[column] is None for column in ("checkpoint_json", "data_json", "system_json", "probe_json"))
+    assert {column: row[column] for column in ("checkpoint_json", "data_json", "system_json", "probe_json")} == \
+        {"checkpoint_json": "[1]", "data_json": "5", "system_json": '"x"', "probe_json": "[null]"}
+    assert row["extra_json"] is None
     back = flight.row_to_record(row)
     assert {key: back[key] for key in ("checkpoint", "data", "system", "probe")} == \
         {"checkpoint": [1], "data": 5, "system": "x", "probe": [None]}
@@ -209,10 +213,8 @@ def _with_every_column(count: int = 12) -> list[dict]:
     return [{k: v for k, v in r.items() if v is not None} for r in out]
 
 
-@pytest.mark.parametrize("column", flight.JSON_OBJECT_COLUMNS)
-@pytest.mark.parametrize("wrong", list(WRONG))
-def test_each_column_with_text_that_is_not_a_json_object_is_read_the_same_way(column, wrong):
-    records = _with_every_column()
+def _stored_with(records: list[dict], column: str, text: str) -> list[dict]:
+    """`records` read back from stored rows, the fifth row's `column` holding `text`."""
     if column in ("layers_json", "moe_stats_json"):
         # Protocol 4's columns: a row of that layout holds the statistics as JSON text, not as a typed map.
         stored = []
@@ -221,10 +223,21 @@ def test_each_column_with_text_that_is_not_a_json_object_is_read_the_same_way(co
             key = column[:-len("_json")]
             row[column], row[key] = json.dumps(record[key]), None
             if at == 4:
-                row[column] = WRONG[wrong]
+                row[column] = text
             stored.append(flight.row_to_record(row))
-    else:
-        stored = unreadable(records, {4}, column, WRONG[wrong])
+        return stored
+    return unreadable(records, {4}, column, text)
+
+
+WRONG = {**{"text that does not parse": "{bad json"}, **{f"extra_json holding {name}": text
+                                                         for name, text in OTHER_VALUES.items()}}
+
+
+@pytest.mark.parametrize("column, wrong", [(column, "text that does not parse") for column in flight.JSON_OBJECT_COLUMNS]
+                         + [("extra_json", name) for name in WRONG if name.startswith("extra_json")])
+def test_each_column_that_cannot_be_read_is_read_the_same_way(column, wrong):
+    records = _with_every_column()
+    stored = _stored_with(records, column, WRONG[wrong])
     got = ev.build_evidence(stored)
     entry = _entry(got, column)
     assert (entry["kinds"], entry["records"], entry["first_step"], entry["last_step"]) == (KINDS[column], 1, 4, 4)
@@ -236,6 +249,28 @@ def test_each_column_with_text_that_is_not_a_json_object_is_read_the_same_way(co
     for kind, check in clean["kind_checks"].items():
         if kind not in KINDS[column] and not (check.get("check") or "").startswith("columns"):
             assert got["kind_checks"][kind]["value"] == check["value"], (column, kind)
+
+
+_KEY_OF = {"layers_json": "layers", "moe_stats_json": "moe_stats", "probe_json": "probe", "data_json": "data",
+           "checkpoint_json": "checkpoint", "system_json": "system"}
+
+
+@pytest.mark.parametrize("column", list(_KEY_OF))
+@pytest.mark.parametrize("value", list(OTHER_VALUES))
+def test_a_json_value_that_is_not_an_object_is_the_record_s_value(column, value):
+    """A list, a number, a string or null in a column of its own is what the record held: read back with no mark, and
+    judged as the same records with that value read from a `.jsonl` file."""
+    records = _with_every_column()
+    stored = _stored_with(records, column, OTHER_VALUES[value])
+    key = _KEY_OF[column]
+    as_stored = json.dumps(records[4][key]) if column in ("layers_json", "moe_stats_json") else \
+        flight.record_to_row(records[4])[column]
+    held = _stored_with(records, column, as_stored)  # the same rows with the record's own text
+    assert flight.COLUMNS_NOT_READ not in held[4] and held[4][key] == records[4][key]
+    held[4][key] = json.loads(OTHER_VALUES[value])
+    assert stored == held
+    assert not any(flight.COLUMNS_NOT_READ in r for r in stored)
+    assert ev.build_evidence(stored) == ev.build_evidence(held)
 
 
 def test_a_jsonl_record_with_a_columns_not_read_key_of_its_own_changes_nothing(tmp_path):
@@ -273,6 +308,62 @@ def test_the_judge_s_report_carries_the_entry_and_reads_back_equal(tmp_path):
 
 
 # --- a real server, its judge and every reader -----------------------------------------------------------------
+
+
+NOT_OBJECTS = "convert_values_that_are_not_objects_in_the_json_columns"
+
+
+def test_values_that_are_not_objects_store_alike_by_either_route_and_are_judged_as_the_file(tmp_path):
+    """The folder route's case of a `checkpoint`, `data`, `system` and `probe` that are not objects
+    (`fixtures/folder_route/cases.json`), among ordinary steps: `tensorquill-server --records` and the Python
+    sender (`flight.send_file`) store the same rows, the records read back from either store are the file's, and
+    `build_evidence` on either store gives the evidence of the file."""
+    pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
+    from test_lane_gz_server import BINARY, _Folder, _Listening, _rows, _wait
+
+    if BINARY is None or not BINARY.is_file():
+        pytest.skip("tensorquill-server is not built")
+    cases = json.loads((SDK / "tests" / "fixtures" / "folder_route" / "cases.json").read_text(encoding="utf-8"))
+    [case] = [c for c in cases["cases"] if c["name"] == NOT_OBJECTS]
+    given = json.loads(case["line"])
+    values = {key: given[key] for key in ("checkpoint", "data", "system", "probe")}
+    assert values == {"checkpoint": [1], "data": "x", "system": 5, "probe": [None]}
+    run = "not-objects"
+    records = [{**r, "run_id": run, "ts": 1000.0 + r["step"]} for r in _with_every_column(40)]
+    for at, (key, value) in enumerate(values.items()):  # each alone on a row, then all four on one row
+        records[10 + at][key] = value
+    records[20].update(values)
+    for r in records:  # something for the detectors to find: a gradient spike at step 30
+        r["grad_norm"] = 50.0 if r["step"] == 30 else 1.0 + 0.01 * (r["step"] % 5)
+    folder = tmp_path / "records"
+    folder.mkdir()
+    path = folder / f"{run}.rank0.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    by_folder, by_sender = tmp_path / "store-folder", tmp_path / "store-sender"
+    servers = [_Folder(tmp_path, folder, by_folder), _Listening(tmp_path, by_sender)]
+    try:
+        assert flight.send_file(path, servers[1].endpoint, run, 0, timeout=30.0)
+        for store in (by_folder, by_sender):
+            assert _wait(lambda: len(_rows(store, run)) == len(records)), store.name
+    finally:
+        for server in servers:
+            server.stop()
+    assert _rows(by_folder, run) == _rows(by_sender, run)
+    want = ev.build_evidence(path)
+    on_file = ev.load_records(path, all_attempts=True)
+    for store in (by_folder, by_sender):
+        rank = store / "runs" / run / "rank=0"
+        back = ev.load_records(rank, all_attempts=True)
+        assert back == on_file, store.name
+        assert not any(flight.COLUMNS_NOT_READ in r for r in back)
+        got = ev.build_evidence(rank)
+        # A store's own words of its liveness (the server's status) aside, which a file has none of.
+        status_kinds = {"job_stalled", "rank_silent"}
+        assert {k: c for k, c in got["kind_checks"].items() if k not in status_kinds} == \
+            {k: c for k, c in want["kind_checks"].items() if k not in status_kinds}, store.name
+        assert got["incidents"] == want["incidents"] and got["incidents"], store.name
+        assert [i for i in got.get("not_checked", ()) if i.get("check") not in ("liveness", "status")] == \
+            want.get("not_checked", []), store.name
 
 
 def test_the_judge_and_every_reader_take_a_stored_row_whose_checkpoint_text_is_not_json(tmp_path):

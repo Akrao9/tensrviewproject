@@ -4283,7 +4283,7 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
     "traincheck": ("traincheck_violation",),
 }
 # The kinds whose input a stored row's JSON-text column holds (`flight.JSON_OBJECT_COLUMNS`): when that column
-# could not be read as a JSON object on a record (`flight.ColumnsNotRead`), these kinds are not judged on that
+# could not be read on a record (`flight.ColumnsNotRead`), these kinds are not judged on that
 # record, and the `columns_not_read` entry of `not_checked` makes each `unavailable` (`_ColumnsUnread`). From
 # `KIND_INPUTS`: `checkpoint` is in checkpoint_json, `data` in data_json, `cuda` and `nvml` in system_json, the
 # attention in probe_json, and protocol 4's `layers` (and so `non_finite`'s layer statistics) in layers_json; a

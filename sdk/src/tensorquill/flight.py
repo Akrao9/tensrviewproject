@@ -199,8 +199,6 @@ _STRUCT_MAPS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
     "layers": (LAYER_FIELDS, frozenset()),
     "moe_stats": (MOE_FIELDS, frozenset({"routed_tokens", "dead_experts"})),
 }
-# The keys whose column holds a JSON object as text (`_json`, `_ordered_json`, the probe's light part).
-_OBJECT_KEYS = frozenset({"probe", "data", "checkpoint", "system"})
 # Protocol 4's JSON columns for the same keys: never written now, still read (section 3).
 _JSON_COLUMNS = {"layers": "layers_json", "moe_stats": "moe_stats_json"}
 _HIST_KEYS = ("lo", "hi", "counts", "nonfinite")
@@ -338,11 +336,6 @@ def _row(
             continue
         spec = _FIELDS.get(key)
         if spec is None or (value is None and key not in always):
-            extra[key] = value
-            continue
-        if key in _OBJECT_KEYS and not isinstance(value, dict):
-            # Not an object: in `extra_json` as it is, so that the column's text is always an object and a reader
-            # that finds anything else there knows the row is not this SDK's (`ColumnsNotRead`).
             extra[key] = value
             continue
         if key in _STRUCT_MAPS:
@@ -747,7 +740,13 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
     if seq is not None:
         record["seq"] = seq
     unread: dict[str, str] = {}
-    extra = _object_back(row, "extra_json", unread) if row.get("extra_json") else {}
+    extra = _text_back(row, "extra_json", unread) if row.get("extra_json") else {}
+    if not isinstance(extra, dict):
+        # The record's keys with no column of their own, which only an object can hold: any other value there is
+        # read as text that does not parse is, as before Nov 30, 2026 (it cannot be merged into the record).
+        if "extra_json" not in unread:
+            unread["extra_json"] = f"extra_json holds {_json_kind(extra)}, not a JSON object"
+        extra = {}
     for key, (column, convert) in _FIELDS.items():
         if key in _STRUCT_MAPS:
             pairs = row.get(column)
@@ -755,13 +754,13 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
                 refused = extra.pop(key) if isinstance(extra.get(key), dict) else None
                 record[key] = _structs_back(pairs, refused)
             elif row.get(_JSON_COLUMNS[key]) is not None:
-                value = _object_back(row, _JSON_COLUMNS[key], unread)
+                value = _text_back(row, _JSON_COLUMNS[key], unread)
                 if _JSON_COLUMNS[key] not in unread:
                     record[key] = value
             continue
         if key == "probe":
             if row.get(column) is not None:
-                _object_back(row, column, unread)  # said here when its text is not a JSON object
+                _text_back(row, column, unread)  # said here when its text is not JSON
                 if column not in unread:
                     record[key] = _probe_back(row)
             continue
@@ -770,7 +769,7 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
             if key in _ALWAYS and seq is None:
                 record[key] = None
         elif convert in (_json, _ordered_json):
-            value = _object_back(row, column, unread)
+            value = _text_back(row, column, unread)
             if column not in unread:
                 record[key] = value
         elif column in _MAP_COLUMNS:
@@ -793,15 +792,17 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # The key a record read back from a part carries when a JSON-text column of its row (`JSON_OBJECT_COLUMNS`)
-# held text that is not a JSON object: text that does not parse, or a list, a number, a string, true or null
-# (a sender other than this SDK's can write one; this SDK writes only objects there). Its value is a
-# `ColumnsNotRead`, the column to why. The record's fields that column holds are then absent, as the server's
+# held text that could not be read: text that does not parse, or JSON nested deeper than `jsontext.DEPTH_LIMIT`
+# (a sender other than this SDK's can write either), and in `extra_json` any value that is not an object. A
+# column that holds another JSON value (a list, a number, a string, null), as the server's folder route and every
+# older SDK store a record's non-object `checkpoint`, `data`, `system` or `probe`, is the record's value and is
+# read back as it is, with no mark. Its value is a `ColumnsNotRead`, the column to why. The record's fields that column holds are then absent, as the server's
 # Rust detectors read such a row (no checkpoint on that record, say), and the rest of the row is read. The
 # detectors list the kinds that read that column as not checked on such records (`evidence.COLUMN_KINDS`,
 # the `columns_not_read` entry of `not_checked`). Before Nov 30, 2026 the reader raised there, and a store
 # holding such a row could not be read at all.
 COLUMNS_NOT_READ = "columns_not_read"
-# The columns that hold a JSON object as text, in both row layouts (protocol 4's `layers_json` and
+# The columns that hold JSON text, in both row layouts (protocol 4's `layers_json` and
 # `moe_stats_json` among them).
 JSON_OBJECT_COLUMNS = ("extra_json", "layers_json", "moe_stats_json", "probe_json", "data_json", "checkpoint_json",
                        "system_json")
@@ -813,19 +814,18 @@ class ColumnsNotRead(dict):
     holds an unknown key like any other, which no rule reads."""
 
 
-def _object_back(row: Mapping[str, Any], column: str, unread: dict[str, str]) -> Any:
-    """`row[column]` parsed as JSON when it is a JSON object, or `{}` with `unread[column]` saying why when it is
-    text that does not parse or another JSON value."""
+def _text_back(row: Mapping[str, Any], column: str, unread: dict[str, str]) -> Any:
+    """`row[column]` parsed as JSON, whatever value it holds, or None with `unread[column]` saying why when it is
+    text that does not parse or nests too deep (`jsontext.loads`)."""
     try:
-        value = _json_loads(row[column])
+        return _json_loads(row[column])
     except (TypeError, ValueError) as error:
         unread[column] = f"{column} is not JSON text ({type(error).__name__}: {str(error)[:120]})"
-        return {}
-    if not isinstance(value, dict):
-        kind = {list: "a list", str: "a string", bool: "a boolean", type(None): "null"}.get(type(value), "a number")
-        unread[column] = f"{column} holds {kind}, not a JSON object"
-        return {}
-    return value
+        return None
+
+
+def _json_kind(value: Any) -> str:
+    return {list: "a list", str: "a string", bool: "a boolean", type(None): "null"}.get(type(value), "a number")
 
 
 def _structs_back(pairs: Iterable[tuple[str, Any]], refused: Mapping[str, Any] | None) -> dict[str, Any]:
