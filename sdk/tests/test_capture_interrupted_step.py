@@ -51,6 +51,7 @@ import sys
 import textwrap
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -843,8 +844,8 @@ def test_a_cut_before_the_scalers_own_update_runs_and_the_update_made_again_writ
     assert _scaler_run(tmp_path, "cut", fail) == _scaler_run(tmp_path, "clean")
 
 
-def _reentrant_run(tmp_path: Path, name: str, line: int, *, every: int, before: int, more: int, close: bool,
-                   raises: bool, pinned: bool = False) -> dict:
+def _reentrant_run(tmp_path: Path, name: str, line: int | None, *, every: int, before: int, more: int, close: bool,
+                   raises: bool, pinned: bool = False, replica: Any = None) -> dict:
     """`before` steps, then one whose end is entered at `line` of `Session.<name>` by what a signal handler does:
     `session.close()` or `session.flush()`, then raise (`Cut`) or return; then `more` steps, the cut caught."""
     code, _ = _code_lines(name)
@@ -853,8 +854,9 @@ def _reentrant_run(tmp_path: Path, name: str, line: int, *, every: int, before: 
     model = nn.Linear(4, 1)
     opt = torch.optim.SGD(model.parameters(), lr=0.001)
     fired = [False]
+    extra = {} if replica is None else {"replica_group": replica, "replica_every": 1, "stack_seconds": None}
     session = tensorquill.init(model, run_id="re", every=every, sink=JsonlSink(path), heartbeat_seconds=None,
-                               capture="full", pinned_flush=pinned)
+                               capture="full", pinned_flush=pinned, **extra)
 
     def handler() -> None:
         session.close() if close else session.flush()
@@ -868,8 +870,11 @@ def _reentrant_run(tmp_path: Path, name: str, line: int, *, every: int, before: 
         for it in range(before):
             _step(model, opt, session, it)
         try:
-            with _cut_at(code, line, fired, action=handler):
+            if line is None:
                 _step(model, opt, session, before)
+            else:
+                with _cut_at(code, line, fired, action=handler):
+                    _step(model, opt, session, before)
         except Cut:
             pass
         for it in range(before + 1, before + 1 + more):
@@ -903,11 +908,27 @@ def test_a_handler_that_closes_or_flushes_inside_a_step_end_loses_no_step_before
         if name == "_hold_newest":
             pytest.skip("the pinned path keeps the newest step back inside _flush_ring_pinned")
     more = 0 if close else 4
+    _judge_reentrant(tmp_path, name, every=every, before=before, more=more, close=close, raises=raises, pinned=pinned)
+
+
+def _judge_reentrant(tmp_path: Path, name: str, **kwargs) -> None:
+    """Each line of `Session.<name>` entered by the handler (`_reentrant_run`), every field of every record compared
+    with the run with no signal (round 4: before, only the learning rate and logged value were, so a record that
+    carried another step's gradient norms and activation statistics from a stale ring row went unseen)."""
+    before, more = kwargs["before"], kwargs["more"]
+
+    def kept(record: dict) -> dict:
+        out = {k: v for k, v in record.items() if k not in _VOLATILE}
+        if isinstance(out.get("replica"), dict):
+            out["replica"] = {k: v for k, v in out["replica"].items() if k != "launch"}  # the launch's own id
+        return out
+
+    clean = {r["scalars"]["it"]: kept(r) for r in _reentrant_run(tmp_path, name, None, **kwargs)["records"]
+             if r.get("seq") is None}
     _, lines = _code_lines(name)
     fired = 0
     for line in lines:
-        run = _reentrant_run(tmp_path, name, line, every=every, before=before, more=more, close=close, raises=raises,
-                             pinned=pinned)
+        run = _reentrant_run(tmp_path, name, line, **kwargs)
         if not run["fired"]:
             continue
         fired += 1
@@ -925,5 +946,68 @@ def test_a_handler_that_closes_or_flushes_inside_a_step_end_loses_no_step_before
         assert len(run["took_back"]) <= 1, where
         if run["took_back"]:
             assert before not in its, where
+        problems = [f"it={r['scalars']['it']}{d}" for r in rows for d in _differences(clean[r["scalars"]["it"]], kept(r))]
+        assert not problems, f"{where}:\n  " + "\n  ".join(problems[:12])
         assert read_end_marker(run["path"])["state"] == "closed", where
     assert fired >= 1
+
+
+@pytest.mark.parametrize(("close", "raises"), [(False, False), (True, True)], ids=["flush_then_return", "close_then_exit"])
+def test_a_handler_inside_a_step_end_with_the_replica_observation_on_writes_each_steps_own_observation(tmp_path, close,
+                                                                                                       raises):
+    """With the replica observation made on every step (one rank, gloo): its row of the observation ring is written
+    in the step's end too, so it is covered by the same mark (round 4: the row is read after the mark is stored)."""
+    dist = torch.distributed
+    if not dist.is_available() or dist.is_initialized():
+        pytest.skip("needs torch.distributed with no process group yet")
+    from datetime import timedelta
+
+    dist.init_process_group("gloo", store=dist.FileStore(str(tmp_path / "store"), 1), rank=0, world_size=1,
+                            timeout=timedelta(seconds=15))
+    try:
+        _judge_reentrant(tmp_path, "_commit", every=4, before=11, more=0 if close else 4, close=close, raises=raises,
+                         replica=dist.group.WORLD)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("again", ["close", "atexit"])
+def test_a_close_cut_short_by_a_second_signal_can_be_closed_again(tmp_path, monkeypatch, again):
+    """A SIGTERM handler's `close()` inside the step's end, and a second signal (Ctrl-C twice) whose exception comes
+    out of that close's flush, before the writer was told to end: the close is undone, and the job's next `close()`,
+    or the `atexit` close, writes every step before the cut and the end marker. Before round 4 `_closed` stayed set,
+    every later close did nothing, and every unwritten step was lost (`every=50`: no step)."""
+    code, lines = _code_lines("_commit")
+    source = inspect.getsource(capture).splitlines()
+    line = next(n for n in lines if "self._ring_ts.append" in source[n - 1])
+    path = tmp_path / "twice.jsonl"
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.001)
+    session = tensorquill.init(model, run_id="twice", every=50, sink=JsonlSink(path), heartbeat_seconds=None,
+                               capture="full")
+    real_flush_ring, second = capture.Session._flush_ring, [False]
+
+    def flush_ring(self, **kwargs):
+        if not second[0]:
+            second[0] = True
+            raise KeyboardInterrupt("the second signal, inside the handler's close")
+        return real_flush_ring(self, **kwargs)
+
+    def handler() -> None:
+        monkeypatch.setattr(capture.Session, "_flush_ring", flush_ring)
+        session.close()
+        raise Cut("the handler's exit")
+
+    for it in range(10):
+        _step(model, opt, session, it)
+    fired = [False]
+    with pytest.raises(KeyboardInterrupt), _cut_at(code, line, fired, action=handler):
+        _step(model, opt, session, 10)
+    assert fired[0] and second[0] and not session._closed
+    if again == "close":
+        session.close()
+    else:
+        capture._close_open_sessions()
+    assert session._closed and session.writer_error is None
+    assert [r["step"] for r in _records(path) if r.get("seq") is None] == list(range(10))
+    assert read_end_marker(path)["state"] == "closed"
