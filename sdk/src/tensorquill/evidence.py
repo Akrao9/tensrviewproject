@@ -5042,9 +5042,28 @@ def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
                     "last_step": max(steps) if steps else None, "listed": listed,
                     **({"spreads": spreads} if spreads else {}),
                     **({"more_first_step": min(rest), "more_last_step": max(rest)} if rest else {})}
+    # A rank's rows with a gathered spread not raised past the lowest steps the object lists (`not_raised_more`):
+    # counted in rows, apart from the entries above (which count steps), with their first and last step.
+    extra, first, last, of = 0, [], [], []
+    for more in replica.get("not_raised_more") or ():
+        if not isinstance(more, Mapping):
+            continue
+        rows, listed = more.get("rows"), more.get("rows_listed")
+        if not all(isinstance(n, int) and not isinstance(n, bool) for n in (rows, listed)) or rows <= listed:
+            continue
+        extra += rows - listed
+        of.append(more.get("rank"))
+        first += [more["first_step"]] if isinstance(more.get("first_step"), int) else []
+        last += [more["last_step"]] if isinstance(more.get("last_step"), int) else []
+    if extra:
+        out["spread_rows_more"] = {"rows": extra, "ranks": len(of), "first_step": min(first) if first else None,
+                                   "last_step": max(last) if last else None}
     if not out:
         return None
-    out["whole_lists"] = _WHOLE_LISTS
+    # Where a rank's rows of spreads not raised went past the steps the status lists (`UNREAD_SPREAD_STEPS_KEPT`).
+    counted = (f", but for a rank's gathered spreads past its lowest {UNREAD_SPREAD_STEPS_KEPT} steps listed, which it"
+               " counts under not_raised_more")
+    out["whole_lists"] = _WHOLE_LISTS + (counted if "spread_rows_more" in out else "")
     return out
 
 
@@ -5083,6 +5102,14 @@ def _withheld_words(summary: Mapping[str, Any]) -> str:
 
     if held and held["count"] > len(held.get("listed") or ()):
         said.append(more(held, "drift was not raised", "drifts were not raised"))
+    spread_rows = summary.get("spread_rows_more") or {}
+    if spread_rows.get("rows"):
+        first, last = spread_rows.get("first_step"), spread_rows.get("last_step")
+        where = "" if first is None else f" at step {first}" if first == last else f" between steps {first} and {last}"
+        count, of = spread_rows["rows"], spread_rows.get("ranks")
+        said.append(f"{count} more {'row' if count == 1 else 'rows'} of {of} {'rank' if of == 1 else 'ranks'} held a"
+                    f" gathered spread over the tolerance not raised for a row not read, past the first"
+                    f" {UNREAD_SPREAD_STEPS_KEPT} steps of each rank listed (of such rows{where})")
     left = summary.get("not_compared") or {}
     for entry in left.get("listed") or ():
         said.append(f"the observations of ranks {ranks(entry)} at step {entry.get('step')} were left"
@@ -8933,6 +8960,33 @@ class _ReplicaDrift:
                 }
         return self
 
+# Of a rank's rows whose extra_json was not read and whose typed spread is over the tolerance, how many of its
+# lowest steps the comparison keeps with the parameters they put over (`_ReplicaObservations.unread_over`); the rest
+# are counted, with their first and last step (`not_raised_more`), so that a rank whose every row was not read keeps,
+# and its object lists, a bounded share whatever its steps and parameters. The lowest steps, so that what is kept is
+# the same whatever order and chunks the rows came in.
+UNREAD_SPREAD_STEPS_KEPT = 20
+
+
+def _note_unread_over(store: dict[int, dict[str, Any]], rank: int, steps: Mapping[int, set[str]],
+                      rows: Mapping[int, int], count: int, first: int, last: int) -> None:
+    """Adds to `store` (`_ReplicaObservations.unread_over`) a rank's rows not read with spreads over the tolerance:
+    `count` rows, from step `first` to `last`, of which `rows` at each of `steps` (step to the parameters they put
+    over). Of the rank's steps only the lowest `UNREAD_SPREAD_STEPS_KEPT` are kept, with their rows and parameters."""
+    held = store.setdefault(rank, {"count": 0, "first": first, "last": last, "steps": {}, "rows": {}})
+    held["count"] += count
+    held["first"], held["last"] = min(held["first"], first), max(held["last"], last)
+    for step, names in steps.items():
+        if step in held["steps"]:
+            held["steps"][step] |= names
+            held["rows"][step] += rows[step]
+            continue
+        held["steps"][step], held["rows"][step] = set(names), rows[step]
+        if len(held["steps"]) > UNREAD_SPREAD_STEPS_KEPT:
+            highest = max(held["steps"])
+            del held["steps"][highest], held["rows"][highest]
+
+
 def _over_names(table: Mapping[str, Any], tolerance: float) -> list[str]:
     """The parameters a gathered spread table puts over the tolerance, as `_ReplicaDrift` judges one (a value not
     finite counts), sorted, whatever the record's columns not read."""
@@ -9365,11 +9419,13 @@ class _ReplicaObservations:
         self.cells: dict[tuple[Any, int], dict[int, Mapping[str, Any]]] = {}
         self.keeps: dict[tuple[str, int], Any] = {}  # (launch, rank): the attempt that keeps the launch
         self.aside: dict[tuple[str, tuple[int, ...], int], set[int]] = {}
-        # Gathered spreads over the tolerance on rows whose extra_json was not read: step to rank to the parameters
-        # their typed spread puts over (kept only for such rows, which are rare). Their scope travels only in extra_json
-        # and their extra_json can replace the typed spread (`flight.row_to_record`), so they raise nothing here (their
-        # `over` is empty, `_over_tolerance`) and are listed as not raised (`not_raised` in the result).
-        self.unread_over: dict[int, dict[int, set[str]]] = {}
+        # Gathered spreads over the tolerance on rows whose extra_json was not read, rank by rank (`_note_unread_over`):
+        # how many such rows, their lowest and highest step, and the parameters at each of the rank's lowest
+        # `UNREAD_SPREAD_STEPS_KEPT` steps, with the rows there; kept only for such rows. Their scope travels only in
+        # extra_json and their extra_json can replace the typed spread (`flight.row_to_record`), so they raise nothing
+        # here (their `over` is empty, `_over_tolerance`) and are listed as not raised (`not_raised`, and
+        # `not_raised_more` for a rank's rows past the steps kept).
+        self.unread_over: dict[int, dict[str, Any]] = {}
         self.made: tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]] | None = None
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ReplicaObservations":
@@ -9391,11 +9447,14 @@ class _ReplicaObservations:
                 held["over"].update(over)
                 lost = _over_names(table, tolerance) if _extra_json_not_read(record) else []
                 if lost:
-                    self.unread_over.setdefault(step, {}).setdefault(rank, set()).update(lost)
+                    _note_unread_over(self.unread_over, rank, {step: set(lost)}, {step: 1}, 1, step, step)
                 if observation is None:  # an old capture: judged as before, on its own (contract 6)
-                    if lost:  # this row's own spread, which its extra_json not read may have replaced: not raised
-                        legacy.append({"rank": rank, "step": step, "drift": None, "not_raised": True,
-                                       "parameters": sorted(lost),
+                    if _extra_json_not_read(record):
+                        # This row's own spread, which its extra_json not read may have replaced: not judged (drift
+                        # null), `not_raised` when its typed spread is over the tolerance. Its parameters are listed
+                        # under `not_raised` (bounded: `UNREAD_SPREAD_STEPS_KEPT`), not here.
+                        legacy.append({"rank": rank, "step": step, "drift": None,
+                                       **({"not_raised": True} if lost else {}),
                                        "not_read": [{"rank": rank, "column": "extra_json", "step": step}]})
                     else:
                         legacy.append({"rank": rank, "step": step, "drift": bool(over),
@@ -9490,15 +9549,25 @@ class _ReplicaObservations:
         steps, table = _settings_table(steps)
         raised.sort(key=lambda i: (i["step"], i["source"], i.get("launch") or "", list(i.get("group") or ())))
         attribution.sort(key=lambda e: (e["step"], e["launch"], e["group"], e["parameter"], e["by"]))
+        by_step: dict[int, dict[int, set[str]]] = {}
+        more = []
+        for rank, held in sorted(self.unread_over.items()):
+            for step, names in held["steps"].items():
+                by_step.setdefault(step, {})[rank] = names
+            listed = sum(held["rows"].values())
+            if held["count"] > listed:  # rows past the lowest steps kept: counted, with the rank's first and last step
+                more.append({"rank": rank, "source": "replica_spread", "rows": held["count"], "rows_listed": listed,
+                             "first_step": held["first"], "last_step": held["last"]})
         not_raised = [
             {"step": step, "parameters": sorted(set().union(*by_rank.values())), "source": "replica_spread",
              "scope_lost": True,
              "not_read": [{"rank": rank, "column": "extra_json", "step": step} for rank in sorted(by_rank)]}
-            for step, by_rank in sorted(self.unread_over.items()) if by_rank]
+            for step, by_rank in sorted(by_step.items()) if by_rank]
         return {"steps": steps, "replica_drift": raised, **({"legacy": legacy} if legacy else {}),
                 **({"attribution": attribution} if attribution else {}),
                 **({"settings": table} if table else {}),
-                **({"not_raised": not_raised} if not_raised else {})}, details
+                **({"not_raised": not_raised} if not_raised else {}),
+                **({"not_raised_more": more} if more else {})}, details
 
 
 def compare_replicas(

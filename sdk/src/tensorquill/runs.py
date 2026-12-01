@@ -1686,9 +1686,18 @@ def _all_ranks_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
                 (block["count"] - spreads, "difference between ranks", "differences between ranks"),
                 (spreads, "gathered spread over the tolerance", "gathered spreads over the tolerance")) if n]
             said.append(f"{' and '.join(parts)} seen and not raised ({steps})")
+        extra = withheld.get("spread_rows_more")
+        if isinstance(extra, Mapping) and isinstance(extra.get("rows"), int) and extra["rows"] > 0:
+            # A rank's rows with such a spread past the steps the status lists (`evidence.UNREAD_SPREAD_STEPS_KEPT`):
+            # counted in rows, not steps.
+            n = extra["rows"]
+            said.append(f"{n} more row{'s' if n != 1 else ''} with a gathered spread over the tolerance not listed"
+                        f" (of such rows at steps {extra.get('first_step')} to {extra.get('last_step')})")
         if said:
             row["replica_not_raised"] = (" and ".join(said) + ", for a column not read; the all-ranks view lists the"
-                                         " first, and every one is in the run's status")
+                                         " first, and every one is in the run's status"
+                                         + (", which counts a rank's spreads past the steps it lists"
+                                            if isinstance(extra, Mapping) and extra.get("rows") else ""))
     check = (view.get("kind_checks") or {}).get("replica_activation_mismatch")
     if isinstance(check, Mapping) and check.get("value") == "unavailable" and isinstance(check.get("reason"), str):
         # The activation compare was asked for and could not be made: why (a GPU, ranks whose buffers differed).

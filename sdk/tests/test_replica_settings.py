@@ -138,7 +138,7 @@ def test_the_judges_object_is_made_again_once_for_the_settings():
     made_with = jd.Judge.made_with.__get__(type("J", (), {"tolerance": 1e-6})())()
     assert made_with["numerical_settings"] == 2
     assert {k: v for k, v in made_with.items() if k != "numerical_settings"} == {
-        "drift_tolerance": 1e-6, "duplicate_window": jd.DUPLICATE_WINDOW, "columns_not_read": 7, "activation_compare": 1}
+        "drift_tolerance": 1e-6, "duplicate_window": jd.DUPLICATE_WINDOW, "columns_not_read": 8, "activation_compare": 1}
 
 
 # --- the capture -----------------------------------------------------------------------------

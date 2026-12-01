@@ -544,9 +544,9 @@ class RunReplica(_ev._ReplicaObservations):
                 self._covered_again(key)
         for key, ranks in given.aside.items():
             self.aside.setdefault(key, set()).update(ranks)
-        for step, by_rank in given.unread_over.items():
-            for number, names in by_rank.items():
-                self.unread_over.setdefault(step, {}).setdefault(number, set()).update(names)
+        for number, held in given.unread_over.items():
+            _ev._note_unread_over(self.unread_over, number, held["steps"], held["rows"], held["count"], held["first"],
+                                  held["last"])
         self.legacy.extend(given.legacy)
         self.made = None
 
@@ -571,10 +571,7 @@ class RunReplica(_ev._ReplicaObservations):
             if not self.aside[key]:
                 del self.aside[key]
         self.legacy = [entry for entry in self.legacy if entry.get("rank") != rank]
-        for step in list(self.unread_over):
-            self.unread_over[step].pop(rank, None)
-            if not self.unread_over[step]:
-                del self.unread_over[step]
+        self.unread_over.pop(rank, None)
         for key in self.rank_covers.pop(rank, {}):
             if key not in self.covers_before:
                 self.covers_before[key] = copy.deepcopy(self.covers.get(key))
@@ -1417,13 +1414,14 @@ class Judge:
         # 2026), withholding one from spreads only where none read with no scope is over the tolerance and never one
         # from scoped spreads (5), and raising one with no scope with only the parameters a row read puts over the
         # tolerance and the legacy entries of rows not read alone marked (6), and listing every spread over the
-        # tolerance on a row not read, its scope possibly lost (7, all Dec 1, 2026), so one made before is made again
-        # at the first look. `numerical_settings`: the step entries compare the ranks' numerical settings and a drift
+        # tolerance on a row not read, its scope possibly lost (7), and giving a row not read no judgment of its own in
+        # `legacy` and its rank's spreads not raised bounded (8, all Dec 1, 2026), so one made before is made again at
+        # the first look. `numerical_settings`: the step entries compare the ranks' numerical settings and a drift
         # names them (1, since Dec 1, 2026), held once in the object's `settings` table that the step entries point at,
         # with `bitwise_expected` in it (2, since Dec 1, 2026): an object made before is made again once.
         # `activation_compare`: the object carries the ranks' activations compared under `replica.probe` (1, since Dec 1,
         # 2026), so an object made before is made again once.
-        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 7,
+        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 8,
                 "numerical_settings": 2, "activation_compare": 1}
 
     def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
