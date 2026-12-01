@@ -8102,7 +8102,7 @@ class _ReplicaDrift:
     """`_replica_drift`'s state, fed records in step order: the first drift found, after which
     nothing more is read."""
 
-    __slots__ = ("tolerance", "found", "not_raised")
+    __slots__ = ("tolerance", "found", "not_raised", "not_raised_count", "not_raised_last")
 
     def __init__(self, tolerance: float) -> None:
         self.tolerance = tolerance
@@ -8110,7 +8110,9 @@ class _ReplicaDrift:
         # The steps of spreads over the tolerance not raised, before the first drift raised, because their record's
         # extra_json was not read: the store's reader takes a spread from extra_json over the typed column
         # (`flight.row_to_record`), so the one read may not be the one the record held.
-        self.not_raised: list[int] = []
+        self.not_raised: list[int] = []  # the first `NOT_RAISED_LISTED`
+        self.not_raised_count = 0
+        self.not_raised_last: int | None = None
 
     def result(self) -> dict[str, Any] | None:
         return copy.deepcopy(self.found)
@@ -8138,6 +8140,8 @@ class _ReplicaDrift:
             if diverged and _extra_json_not_read(record):
                 if len(self.not_raised) < NOT_RAISED_LISTED:
                     self.not_raised.append(record["step"])
+                self.not_raised_count += 1
+                self.not_raised_last = record["step"]
                 continue
             if diverged:
                 self.found = {
@@ -9889,11 +9893,15 @@ class RankJudge:
             if withheld and entry["column"] == "extra_json":
                 # A gathered spread over the tolerance on a record whose extra_json was not read is not raised: the
                 # spread the record held may be another (`_ReplicaDrift.not_raised`).
+                count, last = self.replica_drift.not_raised_count, self.replica_drift.not_raised_last
                 entry["not_raised"] = [{"step": step, "source": "replica_spread"} for step in withheld]
+                entry["not_raised_count"], entry["not_raised_last_step"] = count, last
+                more = count - len(withheld)
                 entry["reason"] += (f"; a gathered spread over the tolerance was seen at step"
-                                    f"{'s' if len(withheld) != 1 else ''} {', '.join(map(str, withheld))} and not raised,"
-                                    " since the record's extra_json, which can hold the spread read in its place,"
-                                    " could not be read")
+                                    f"{'s' if len(withheld) != 1 else ''} {', '.join(map(str, withheld))}"
+                                    + (f" and {more} more, the last at step {last}," if more > 0 else "")
+                                    + " and not raised, since the record's extra_json, which can hold the spread read"
+                                    " in its place, could not be read")
         not_checked.extend(unread_entries)
         rank_checks = kind_checks(self.inputs.result(), not_checked, starve_window=options["starve_window"],
                                   update_window=options["update_window"])

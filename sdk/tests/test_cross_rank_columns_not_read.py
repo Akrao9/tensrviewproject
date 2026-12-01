@@ -1195,3 +1195,16 @@ def test_a_scoped_spread_drift_is_raised_whatever_row_was_not_read():
 def unreadable_rows(records: list[dict], places: set) -> list[dict]:
     rows = [flight.record_to_row(r) for r in records]
     return [flight.row_to_record(dict(row, extra_json=BAD) if at in places else row) for at, row in enumerate(rows)]
+
+
+def test_a_rank_s_spreads_not_raised_are_counted_with_their_last_step():
+    """Rank 1's spreads over the tolerance at 30 steps, each record's extra_json not read: its extra_json entry lists the
+    first five steps and says how many more there were and the last one (count and last step as keys too)."""
+    records = [{"schema_version": 1, "run_id": "many", "rank": 1, "attempt": 1, "step": s, "ts": 1000.0 + s,
+                "grad_norm": 1.0, "replica_spread": {"w": [0.0, 0.5]}} for s in range(0, 300, 10)]
+    rank = ev.build_evidence(unreadable_rows(records, set(range(len(records)))))
+    [entry] = [i for i in rank["not_checked"] if i.get("column") == "extra_json"]
+    assert [e["step"] for e in entry["not_raised"]] == [0, 10, 20, 30, 40]
+    assert (entry["not_raised_count"], entry["not_raised_last_step"]) == (30, 290)
+    assert "at steps 0, 10, 20, 30, 40 and 25 more, the last at step 290, and not raised" in entry["reason"]
+    assert len(entry["reason"]) < 800
