@@ -209,20 +209,20 @@ def _wait_for(condition, what: str, timeout: float = 60.0) -> None:
 
 
 class _Stream:
-    """Rank 0's rows given over one DoPut stream, held open as a training job holds it, until `close`."""
+    """Rank 0's rows of `run` given over one DoPut stream, held open as a training job holds it, until `close`."""
 
-    def __init__(self, endpoint: str) -> None:
+    def __init__(self, endpoint: str, run: str = "r") -> None:
         pa = pytest.importorskip("pyarrow")
         fl = pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
         from tensorquill import flight
 
-        rows = [flight.record_to_row({"schema_version": 1, "run_id": "r", "rank": 0, "attempt": 1, "step": s,
+        rows = [flight.record_to_row({"schema_version": 1, "run_id": run, "rank": 0, "attempt": 1, "step": s,
                                       "ts": float(s), "grad_norm": 1.0}) for s in range(10)]
         batch = pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema())
         self.client = fl.FlightClient(endpoint)
-        self.writer, self.reader = self.client.do_put(fl.FlightDescriptor.for_path("runs", "r", "rank=0"), batch.schema)
+        self.writer, self.reader = self.client.do_put(fl.FlightDescriptor.for_path("runs", run, "rank=0"), batch.schema)
         self.writer.write_with_metadata(batch, pa.py_buffer(json.dumps(
-            {"schema_version": 2, "run_id": "r", "rank": 0, "min_step": 0, "max_step": 9,
+            {"schema_version": 2, "run_id": run, "rank": 0, "min_step": 0, "max_step": 9,
              "end_byte_offset": 100}).encode()))
         self.reader.read()  # the acknowledgement
 
@@ -242,18 +242,25 @@ def _not_reported(tmp_path: Path, name: str):
     """`python -m tensorquill serve` whose judge looks once at its start and then not for an hour, given rank 0's
     rows after that look over a stream held open: waits until the status says the judge has not yet reported on the
     rank, the stream is open and the rank has no report. Returns the server, the run's folder and the stream."""
-    from _judge_harness import HAS_BINARY, JudgedServer
+    from _judge_harness import HAS_BINARY, JudgedServer, start_server, stored_rows
 
     pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
     if not HAS_BINARY:
         pytest.skip("tensorquill-server is not built")
     store = tmp_path / name
+    # The judge looks once as serve starts (0 to 0.06 s after "listening"), then not for an hour: rows that arrive
+    # before that look ends are reported on at it, and the rank is never pending. So a run is stored first by a bare
+    # server, and the rows go only once the judge has reported on that run, which proves its first look is over.
+    bare = start_server(store, "--no-detect", "--flush-steps", "5", "--flush-seconds", "0.2")
+    try:
+        seed = _Stream(bare.endpoint, "seed")
+        seed.close()
+        _wait_for(lambda: len(stored_rows(store, "seed", 0)) == 10, "the seed run's rows stored")
+    finally:
+        bare.terminate()
     server = JudgedServer(store, 0, "--flush-steps", "5", "--flush-seconds", "0.2", "--watchdog-seconds", "0.3",
                           interval=3600)
-    # The judge looks once as serve starts, then not for an hour: the rows go after that look, or the judge reports on
-    # them at it and the rank is never pending (seen once in 4 runs under load). serve says nothing of its first look,
-    # so the rows wait 3 s, far past it.
-    time.sleep(3)
+    _wait_for(lambda: (store / "runs" / "seed" / "rank=0" / "incidents.json").exists(), "the judge's first look")
     stream = _Stream(server.endpoint)
     run = store / "runs" / "r"
     _wait_for(lambda: ev._JUDGE_PENDING_WORDS in json.dumps(_status(run).get("run_state"))
