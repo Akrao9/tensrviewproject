@@ -8679,7 +8679,12 @@ def replica_kind_check(
     differ = [{"step": e.get("step"), "launch": e.get("launch"), "group": e.get("group"),
                "parameters": list(e.get("signature_parameters") or ())} for e in steps if e.get("signatures") == "differ"]
     alone = all(gap.get("fingerprints_why") == "one_rank" for gap in gaps)
-    if compared or check.get("value") == "checked":
+    # A record's extra_json not read (a store's `columns_not_read`) left the kind not judged on it, whatever the
+    # observations compared show: it stays `unavailable`, with its own check and reason.
+    not_read = check.get("value") == "unavailable" and check.get("check") == COLUMNS_NOT_READ_CHECK
+    if not_read:
+        value = "unavailable"
+    elif compared or check.get("value") == "checked":
         value = "checked"
     else:
         value = "unavailable" if all_ranks and not alone else "not_configured"
@@ -8708,7 +8713,9 @@ def replica_kind_check(
         **{k: check[k] for k in ("needs",) if k in check},
         **_noted("replica_drift", value),
     }
-    if value == "unavailable":
+    if not_read:
+        out["check"], out["reason"] = check.get("check"), check.get("reason")
+    elif value == "unavailable":
         out["check"] = "replica_coverage"
         out["reason"] = _replica_reason(coverage)
     elif value == "not_configured" and alone:

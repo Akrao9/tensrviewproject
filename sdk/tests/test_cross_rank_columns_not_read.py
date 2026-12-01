@@ -1208,3 +1208,56 @@ def test_a_rank_s_spreads_not_raised_are_counted_with_their_last_step():
     assert (entry["not_raised_count"], entry["not_raised_last_step"]) == (30, 290)
     assert "at steps 0, 10, 20, 30, 40 and 25 more, the last at step 290, and not raised" in entry["reason"]
     assert len(entry["reason"]) < 800
+
+
+def _observed_with_a_spread(run: str, rank: int) -> list[dict]:
+    """A rank observing at steps 49 and 99 (equal), and gathering a spread over the tolerance at step 60."""
+    out = []
+    for s in range(100):
+        record = {"schema_version": 1, "run_id": run, "rank": rank, "attempt": 1, "step": s, "ts": 1000.0 + s,
+                  "grad_norm": 1.0}
+        if s in (49, 99):
+            record["replica"] = _observation([0, 1])
+        if s == 60:
+            record["replica_spread"] = {"w": [0.0, 0.5]}
+        out.append(record)
+    return out
+
+
+def test_a_rank_with_observations_and_a_spread_not_raised_reads_replica_drift_unavailable():
+    """A rank whose records hold observations too: the comparison of observations (`replica_kind_check`) made its
+    `replica_drift` not_configured (one rank) or checked, over the `unavailable` its extra_json not read at step 60
+    had set while a spread there was withheld. It reads unavailable, with that entry's check and reason."""
+    records = _observed_with_a_spread("k", 1)
+    check = ev.build_evidence(unreadable_rows(records, {60}))["kind_checks"]["replica_drift"]
+    assert (check["value"], check["check"]) == ("unavailable", "columns_not_read")
+    assert "a gathered spread over the tolerance was seen at step 60 and not raised" in check["reason"]
+    assert ev.build_evidence(records)["kind_checks"]["replica_drift"]["value"] == "checked"
+
+
+def test_a_rank_with_observations_and_a_spread_not_raised_through_a_real_server(tmp_path):
+    pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
+    from _judge_harness import HAS_BINARY, JudgedServer, judged
+
+    if not HAS_BINARY:
+        pytest.skip("tensorquill-server is not built")
+    store = tmp_path / "store"
+    server = JudgedServer(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2", "--watchdog-seconds", "0.3")
+    try:
+        for rank in (0, 1):
+            rows = [flight.record_to_row(r) for r in _observed_with_a_spread("k", rank)]
+            if rank == 1:
+                rows[60] = dict(rows[60], extra_json=BAD)
+            _put(server.endpoint, "k", rank, rows)
+        deadline = time.monotonic() + 120
+        while not judged(store, "k", {0: 99, 1: 99}):
+            assert time.monotonic() < deadline, "\n".join(server.err[-20:])
+            time.sleep(0.1)
+    finally:
+        assert server.terminate() == 0
+    report = json.loads((store / "runs" / "k" / "rank=1" / "incidents.json").read_text(encoding="utf-8"))
+    check = report["kind_checks"]["replica_drift"]
+    assert (check["value"], check["check"]) == ("unavailable", "columns_not_read"), check
+    assert not [i for i in report["incidents"] if i["kind"] == "replica_drift"]
+    view = ev.all_ranks_evidence(store / "runs" / "k")
+    assert view["kind_checks"]["replica_drift"]["value"] == "unavailable"
