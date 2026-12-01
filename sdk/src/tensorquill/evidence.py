@@ -5119,12 +5119,37 @@ _JUDGE_PENDING_WORDS = "which has not yet reported"
 _STATUS_UNREAD = object()
 
 
+# The times a status or report gives in milliseconds since the epoch (`written_at_ms`) that a reader turns into an
+# age: from Jan 1, 2000 to a day after this reader's clock. Any other value (not a number, a bool, NaN, an integer
+# too large for a float, 0, a negative number, a time far ahead) is no time: no age is said and nothing raises.
+_EARLIEST_MS = 946_684_800_000.0
+_AHEAD_MS = 86_400_000.0
+
+
+def status_time_ms(value: Any) -> float | None:
+    """`value` as milliseconds since the epoch when it is a time a status could have been written at, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        stamp = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(stamp) or stamp < _EARLIEST_MS or stamp > time.time() * 1000.0 + _AHEAD_MS:
+        return None
+    return stamp
+
+
+def status_age_seconds(value: Any) -> float | None:
+    """Seconds since `value` (`status_time_ms`), never below 0, or None when it is no time."""
+    stamp = status_time_ms(value)
+    return None if stamp is None else max(0.0, time.time() - stamp / 1000.0)
+
+
 def _written(status: Mapping[str, Any]) -> str:
-    """When a status was written, by its own clock (`written_at_ms`), as the sentences put it: " (N s ago)"."""
-    stamp = status.get("written_at_ms")
-    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or not math.isfinite(stamp):
-        return ""
-    return f" ({max(0.0, time.time() - stamp / 1000.0):.0f} s ago)"
+    """When a status was written, by its own clock (`written_at_ms`), as the sentences put it: " (N s ago)", or
+    nothing when it gives no time (`status_time_ms`)."""
+    age = status_age_seconds(status.get("written_at_ms"))
+    return "" if age is None else f" ({age:.0f} s ago)"
 
 
 def _missing_reason(folder: Path, status: Any = _STATUS_UNREAD) -> str:
@@ -5743,12 +5768,12 @@ def _status_age(status: Mapping[str, Any] | None) -> float | None:
     """Seconds since a status that claims a running server was written, when that is too
     long ago for the server to be still writing it; None otherwise. A status with no
     `refresh_seconds` is from a server that wrote only on a change, and its age says nothing."""
-    written, refresh = (status or {}).get("written_at_ms"), (status or {}).get("refresh_seconds")
-    if not status or status.get("server_running") is not True or not isinstance(written, (int, float)):
+    age = status_age_seconds((status or {}).get("written_at_ms"))
+    refresh = _finite((status or {}).get("refresh_seconds"))
+    if not status or status.get("server_running") is not True or age is None:
         return None
-    if status.get("summary") == "finished" or not isinstance(refresh, (int, float)) or refresh <= 0:
+    if status.get("summary") == "finished" or refresh is None or refresh <= 0:
         return None  # every rank closed its stream: there is nothing left to watch
-    age = time.time() - written / 1000.0
     return age if age > STATUS_STALE_FACTOR * refresh else None
 
 
@@ -5768,12 +5793,12 @@ class _StatusAgeTracker:
     def check(self, status: Mapping[str, Any] | None) -> float | None:
         if not status:
             return None
-        written, refresh = status.get("written_at_ms"), status.get("refresh_seconds")
+        written, refresh = status_time_ms(status.get("written_at_ms")), _finite(status.get("refresh_seconds"))
         if (
             status.get("server_running") is not True
             or status.get("summary") == "finished"
-            or not isinstance(written, (int, float))
-            or not isinstance(refresh, (int, float))
+            or written is None
+            or refresh is None
             or refresh <= 0
         ):
             self._written = None

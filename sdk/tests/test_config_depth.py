@@ -128,8 +128,9 @@ def test_a_nested_value_logged_or_mirrored_is_never_written(toy_moe, tmp_path):
 
 
 def test_what_lies_under_a_cut_is_never_read():
-    """A value past the levels kept is cut without reading what it holds: a dictionary there whose items raise, and a
-    million values under the cut, cost nothing; both a cut and a dictionary inside itself are said in one sentence."""
+    """A value past the levels kept is cut without reading what it holds: a dictionary there whose items raise, and one
+    list of a thousand numbers repeated a thousand times under the cut, cost nothing; both a cut and a dictionary
+    inside itself are said in one sentence."""
     class Untouchable(dict):
         def items(self):
             raise AssertionError("read under a cut")

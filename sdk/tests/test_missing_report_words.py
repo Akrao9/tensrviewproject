@@ -301,3 +301,39 @@ def test_under_serve_the_run_finished_and_the_server_still_runs(tmp_path):
         assert server.terminate() == 0
     assert _status(run)["summary"] == "finished"
     _says(_readers(run, tmp_path), PENDING)
+
+
+# --- a status time that is no time ----------------------------------------------------------------------------------
+
+NO_TIMES = {"an integer of 400 digits": 10**400, "0": 0, "-1": -1, "true": True, "text": "x", "NaN": float("nan"),
+            "a year ahead": None}
+
+
+@pytest.mark.parametrize("name", list(NO_TIMES))
+def test_a_status_time_that_is_no_time_gives_no_age_and_never_raises(tmp_path, name):
+    """`written_at_ms` too large for a float (`math.isfinite` raised OverflowError on it, out of read_server_report
+    and the all-ranks view, and `--rank all` ended with status 1), 0, negative, a bool, text, NaN or a year ahead:
+    every reader that turns a status's time into an age (`evidence.status_time_ms`: the missing report's sentence,
+    the status's age for `status_old`, the watcher's age tracker) says no age and goes on."""
+    value = NO_TIMES[name] if name != "a year ahead" else int((time.time() + 365 * 86400) * 1000)
+    store = _store(tmp_path, SENTENCES["protocol 6, a judge attached"])
+    path = store / "runs" / "r" / "watchdog.json"
+    status = json.loads(path.read_text(encoding="utf-8"))
+    status.update(written_at_ms=value, server_running=True, refresh_seconds=10**400 if name == "true" else 3.0)
+    path.write_text(json.dumps(status), encoding="utf-8")
+    assert ev.status_time_ms(value) is None and ev.status_age_seconds(value) is None
+    expected = ev.MISSING_JUDGE_PENDING.format(written="")
+    assert ev.read_server_report(store / "runs" / "r" / "rank=0")["reason"] == expected
+    view = ev.all_ranks_evidence(store / "runs" / "r")
+    assert view["ranks"][0]["detection"]["reason"] == expected
+    assert "status_old" not in json.dumps(view["run_state"])
+    loaded = ev.read_watchdog(path)
+    assert ev._status_age(loaded) is None and ev._StatusAgeTracker().check(loaded) is None
+    out = _run(str(store / "runs" / "r"), "--rank", "all", "-o", str(tmp_path / "all.json"), cwd=tmp_path)
+    assert expected in out and " s ago)" not in out
+
+
+def test_a_sane_status_time_gives_its_age():
+    now = time.time()
+    assert abs(ev.status_age_seconds(int((now - 90) * 1000)) - 90) < 5
+    assert ev.status_age_seconds((now + 60) * 1000) == 0.0  # a clock a minute ahead: no age below 0
