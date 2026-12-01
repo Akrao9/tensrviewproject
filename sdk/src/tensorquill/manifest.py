@@ -298,18 +298,52 @@ def resolve_name(argument: str | None, run_id: str | None, tracker: str | None =
     return _text(argument) or _text(os.environ.get(NAME_ENV)) or _text(tracker) or run_id
 
 
-def _plain(value: Any) -> Any:
+# How deep a config is kept, counting the config's own dictionary as the first level: a dictionary or list nested
+# deeper is replaced by a short text that says so (`_plain`). Well under the 100 levels this package's readers take
+# (`jsontext.DEPTH_LIMIT`), with the manifest's own levels around it, so that nothing this package writes is refused
+# by its own readers: until Nov 30, 2026 `init(config=...)` with a value 99 dictionaries deep wrote a manifest that
+# `read_manifest` then returned None for, and a dictionary that held itself raised RecursionError out of `init`.
+CONFIG_DEPTH = 32
+
+
+def _depth_below(value: Any) -> int:
+    """How many levels of dictionaries and lists `value` holds, itself included, read without recursion; a
+    dictionary or list already on the way down counts once."""
+    deepest, stack, seen = 0, [(value, 1)], set()
+    while stack:
+        item, depth = stack.pop()
+        if not isinstance(item, (Mapping, list, tuple)) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in (item.values() if isinstance(item, Mapping) else item))
+    return deepest
+
+
+def _plain(value: Any, depth: int = 1, above: frozenset[int] = frozenset(), cut: list[str] | None = None) -> Any:
     """A config value as JSON can hold it: numbers, strings, booleans and None as they are (a
     number that is not finite as its text), lists and dictionaries of those, anything else
-    as its text."""
+    as its text. `depth` is the level `value` sits at (the config's own dictionary is 1): a dictionary or list at a
+    level past `CONFIG_DEPTH` is replaced by a text that says it was cut and how deep it went, and one that holds a
+    dictionary or list it is inside by a text that says so; each is noted in `cut`."""
     if value is None or isinstance(value, (bool, str, int)):
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
-    if isinstance(value, Mapping):
-        return {str(k): _plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value]
+    if isinstance(value, (Mapping, list, tuple)):
+        if id(value) in above:
+            if cut is not None:
+                cut.append("a dictionary or list that holds itself")
+            return f"<cut: holds a {type(value).__name__} it is inside>"
+        if depth > CONFIG_DEPTH:
+            below = _depth_below(value)
+            if cut is not None:
+                cut.append(f"{depth - 1 + below} levels")
+            return f"<cut: {below} more level{'s' if below != 1 else ''} of {type(value).__name__} here, past the {CONFIG_DEPTH} kept>"
+        inside = above | {id(value)}
+        if isinstance(value, Mapping):
+            return {str(k): _plain(v, depth + 1, inside, cut) for k, v in value.items()}
+        return [_plain(v, depth + 1, inside, cut) for v in value]
     try:
         return str(value)
     except Exception:  # noqa: BLE001  a config value's own __str__
@@ -317,11 +351,22 @@ def _plain(value: Any) -> Any:
 
 
 def clean_config(config: Any) -> dict[str, Any]:
+    """`config` as the manifest keeps it (`_plain`): nested at most `CONFIG_DEPTH` levels, with one warning, never an
+    error, when something was cut."""
     if config is None:
         return {}
     if not isinstance(config, Mapping):
         raise ValueError(f"config must be a dictionary of hyperparameters, not {type(config).__name__}")
-    return {str(k): _plain(v) for k, v in config.items()}
+    cut: list[str] = []
+    cleaned = _plain(config, 1, frozenset(), cut)
+    if cut:
+        deepest = [int(said.split()[0]) for said in cut if said.split()[0].isdigit()]
+        what = (f"nested {max(deepest)} levels deep" if deepest else "") + \
+            (" and " if deepest and len(deepest) != len(cut) else "") + \
+            ("holds a dictionary or list inside itself" if len(deepest) != len(cut) else "")
+        _say(f"the config given to init is {what}: the run manifest keeps {CONFIG_DEPTH} levels, and each value"
+             " past them is a text that says it was cut", stacklevel=3)
+    return cleaned
 
 
 def clean_tags(tags: Any) -> list[str]:
