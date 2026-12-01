@@ -769,8 +769,13 @@ def _hold_back(replica_object: dict[str, Any], ranks: Mapping[int, RankCross]) -
         return
     kept, held = [], []
     for entry in replica_object.get("replica_drift") or ():
-        rows = (gaps.rows(entry.get("launch"), list(entry.get("group") or ()), entry.get("step"))
-                if isinstance(entry, Mapping) and entry.get("source") == "replica" else [])
+        # A drift from observations (`source` replica), or from a gathered spread (`replica_spread`): the spread a row
+        # holds in its typed column is replaced by the one its extra_json holds (`flight.row_to_record`), so a row at
+        # the step with extra_json not read may have held another, and withholds it too. A spread with no scope is
+        # judged on its own: any rank's row at its step counts.
+        group = entry.get("group") if isinstance(entry, Mapping) else None
+        rows = (gaps.rows(entry.get("launch"), list(group) if isinstance(group, list) else None, entry.get("step"))
+                if isinstance(entry, Mapping) and entry.get("source") in ("replica", "replica_spread") else [])
         if rows:
             held.append({**entry, "not_read": rows})
         else:
@@ -1326,8 +1331,9 @@ class Judge:
         `drift_tolerance`; `detect_duplicate_batches`'s window, a constant): part of the object's mark."""
         # `columns_not_read`: the object says which ranks' columns could not be read (1, since Nov 30, 2026), withholds a
         # drift only where its comparison needed a row not read (2), and lists the steps such a row left not compared
-        # (3, both since Dec 1, 2026), so one made before is made again at the first look.
-        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 3}
+        # (3, both since Dec 1, 2026), and withholds a drift from a gathered spread as one from observations (4, Dec 1,
+        # 2026), so one made before is made again at the first look.
+        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 4}
 
     def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
         """At the first look: whether the run's status holds a cross-rank object whose mark is what this judge would

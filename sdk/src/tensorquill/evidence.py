@@ -4448,6 +4448,7 @@ def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
                 "group": group[:16] if group is not None else None,
                 **({"group_size": len(group)} if group is not None and len(group) > 16 else {}),
                 **({"coverage": entry["coverage"]} if "coverage" in entry else {}),
+                **({"source": entry["source"]} if "source" in entry else {}),
                 "not_read": rows[:NOT_READ_ROWS_LISTED],
                 **({"not_read_count": len(rows)} if len(rows) > NOT_READ_ROWS_LISTED else {}),
             })
@@ -4477,6 +4478,10 @@ def _withheld_words(summary: Mapping[str, Any]) -> str:
 
     held = summary.get("not_raised") or {}
     for entry in held.get("listed") or ():
+        if entry.get("source") == "replica_spread":
+            said.append(f"a gathered spread over the tolerance was seen at step {entry.get('step')} and not raised,"
+                        f" because {rows(entry)}")
+            continue
         said.append(f"a difference between ranks {ranks(entry)} was seen at step {entry.get('step')} and not raised,"
                     f" because {rows(entry)}")
     if held and held["count"] > len(held.get("listed") or ()):
@@ -8097,11 +8102,15 @@ class _ReplicaDrift:
     """`_replica_drift`'s state, fed records in step order: the first drift found, after which
     nothing more is read."""
 
-    __slots__ = ("tolerance", "found")
+    __slots__ = ("tolerance", "found", "not_raised")
 
     def __init__(self, tolerance: float) -> None:
         self.tolerance = tolerance
         self.found: dict[str, Any] | None = None
+        # The steps of spreads over the tolerance not raised, before the first drift raised, because their record's
+        # extra_json was not read: the store's reader takes a spread from extra_json over the typed column
+        # (`flight.row_to_record`), so the one read may not be the one the record held.
+        self.not_raised: list[int] = []
 
     def result(self) -> dict[str, Any] | None:
         return copy.deepcopy(self.found)
@@ -8126,6 +8135,10 @@ class _ReplicaDrift:
                     diverged[name] = {**detail, "non_finite": True}
                 elif max(values) > tolerance:
                     diverged[name] = detail
+            if diverged and _extra_json_not_read(record):
+                if len(self.not_raised) < NOT_RAISED_LISTED:
+                    self.not_raised.append(record["step"])
+                continue
             if diverged:
                 self.found = {
                     "kind": "replica_drift",
@@ -8134,6 +8147,12 @@ class _ReplicaDrift:
                     "parameters": diverged,
                 }
         return self
+
+def _extra_json_not_read(record: Mapping[str, Any]) -> bool:
+    """Whether the store's reader could not read `record`'s extra_json (its `flight.ColumnsNotRead` mark)."""
+    mark = record.get(COLUMNS_NOT_READ)
+    return isinstance(mark, ColumnsNotRead) and "extra_json" in mark
+
 
 _SPREAD_NAMES = ("norm_spread", "sum_spread", "projection_spread")  # as `detect_replica_drift` names them
 REPLICA_NOT_COMPARED_LISTED = 20  # steps a `kind_checks` coverage entry lists; the rest are counted
@@ -9864,7 +9883,18 @@ class RankJudge:
             not_checked.append(layers_unread)
         # Stored columns that could not be read (`flight.ColumnsNotRead`): last, so that a kind another entry names
         # keeps that entry's reason.
-        not_checked.extend(self.unread_rows.entries(self.unread_columns))
+        unread_entries = self.unread_rows.entries(self.unread_columns)
+        withheld = self.replica_drift.not_raised
+        for entry in unread_entries:
+            if withheld and entry["column"] == "extra_json":
+                # A gathered spread over the tolerance on a record whose extra_json was not read is not raised: the
+                # spread the record held may be another (`_ReplicaDrift.not_raised`).
+                entry["not_raised"] = [{"step": step, "source": "replica_spread"} for step in withheld]
+                entry["reason"] += (f"; a gathered spread over the tolerance was seen at step"
+                                    f"{'s' if len(withheld) != 1 else ''} {', '.join(map(str, withheld))} and not raised,"
+                                    " since the record's extra_json, which can hold the spread read in its place,"
+                                    " could not be read")
+        not_checked.extend(unread_entries)
         rank_checks = kind_checks(self.inputs.result(), not_checked, starve_window=options["starve_window"],
                                   update_window=options["update_window"])
         _name_starting_state(rank_checks, self.starts.starting())
