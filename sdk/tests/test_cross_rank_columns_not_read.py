@@ -300,9 +300,11 @@ def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_check
     assert not [i for i in got["run_incidents"] if i["kind"] == "replica_drift"]
     check = got["kind_checks"]["replica_drift"]
     assert (check["value"], check["check"]) == ("unavailable", "columns_not_read")
-    assert check["not_raised"] == [held]
-    assert check["reason"].endswith("a difference between ranks 0, 1 was seen at step 99 and not raised, because rank"
-                                    " 1's extra_json could not be read at step 99")
+    assert check["not_raised"]["not_raised"]["count"] == 1
+    assert check["not_raised"]["not_raised"]["listed"][0]["not_read"] == held["not_read"]
+    assert ev._withheld_words(check["not_raised"]).startswith(
+        "a difference between ranks 0-1 was seen at step 99 and not raised, because rank 1's extra_json could not be"
+        " read at step 99")
     # Without holding it back, the gap raised a drift: what the rule is for.
     kept = jd._hold_back
     try:
@@ -515,7 +517,8 @@ def test_the_row_that_keeps_a_launch_for_a_rank_not_read_withholds_the_drift_it_
     assert _drifts(made) == []
     [held] = made["replica"]["not_raised"]
     assert (held["step"], held["not_read"]) == (99, [{"rank": 1, "column": "extra_json", "step": 49}])
-    assert "rank 1's extra_json could not be read at step 49" in got["kind_checks"]["replica_drift"]["reason"]
+    assert "rank 1's extra_json could not be read at step 49" in ev._withheld_words(
+        got["kind_checks"]["replica_drift"]["not_raised"])
 
 
 def _replica_lists() -> list[tuple[str, list[dict]]]:
@@ -557,9 +560,12 @@ def test_one_row_not_read_at_a_time_withholds_a_drift_only_where_its_comparison_
                 else:
                     assert drift in now, (name, place, drift)
                     raised += 1
-            reason = got["kind_checks"]["replica_drift"].get("reason") or ""
-            for entry in made["replica"].get("not_raised", ()):
-                assert f"was seen at step {entry['step']} and not raised" in reason, (name, place, reason)
+            summary = got["kind_checks"]["replica_drift"].get("not_raised")
+            if made["replica"].get("not_raised"):
+                assert summary["not_raised"]["count"] == len(made["replica"]["not_raised"]), (name, place)
+                reason = ev._withheld_words(summary)
+                for entry in made["replica"]["not_raised"][:ev.NOT_RAISED_LISTED]:
+                    assert f"was seen at step {entry['step']} and not raised" in reason, (name, place, reason)
     assert withheld > 5 and raised > 20, (checked, withheld, raised)
 
 
@@ -601,7 +607,8 @@ def test_every_row_not_read_tried_with_a_gathered_spread_in_extra_json_raises_no
     assert tried > 50, tried
 
 
-WITHHELD = "a difference between ranks 0, 1 was seen at step 99 and not raised, because rank 1's extra_json could not be read at step 99"
+WITHHELD = "a difference between ranks 0-1 was seen at step 99 and not raised, because rank 1's extra_json could not be read at step 99"
+RUNS_LINE = "1 difference between ranks seen and not raised (step 99)"
 
 
 def test_every_reader_of_the_ranks_comparison_shows_a_drift_not_raised(tmp_path):
@@ -643,8 +650,8 @@ def test_every_reader_of_the_ranks_comparison_shows_a_drift_not_raised(tmp_path)
     finally:
         assert server.terminate() == 0
     view = ev.all_ranks_evidence(folder)
-    assert WITHHELD in view["kind_checks"]["replica_drift"]["reason"]
-    assert any(WITHHELD in (e.get("reason") or "") for e in view["not_checked"])
+    assert view["kind_checks"]["replica_drift"]["not_raised"]["not_raised"]["count"] == 1
+    assert sum(WITHHELD in (e.get("reason") or "") for e in view["not_checked"]) == 1
     assert not [i for i in view["run_incidents"] if i["kind"] == "replica_drift"]
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
 
@@ -678,7 +685,7 @@ def test_every_reader_of_the_ranks_comparison_shows_a_drift_not_raised(tmp_path)
         said["mcp"] = json.dumps(client.call("get_all_ranks_status"))
     finally:
         client.kill()
-    missing = [reader for reader, text in said.items() if WITHHELD not in text]
+    missing = [reader for reader, text in said.items() if (RUNS_LINE if reader.startswith("runs") else WITHHELD) not in text]
     assert missing == [], {reader: said[reader][:1500] for reader in missing}
 
 
@@ -862,3 +869,128 @@ def test_holding_back_costs_the_same_however_many_rows_were_not_read():
             (("rank", 1), ("column", "extra_json"), ("step", 0))}
         lines.append(counted[0])
     assert lines[0] == lines[1], lines
+
+
+def _withheld_many(count: int) -> list[dict]:
+    """Two ranks whose observations at `count` steps all differ, every one withheld: rank 1's row at step 0 of
+    attempt 1, before the attempt 2 that keeps launch L for it, is the one not read."""
+    out = [{"schema_version": 1, "run_id": "many", "rank": 1, "attempt": 1, "step": 0, "ts": 1000.0, "grad_norm": 1.0}]
+    for rank, attempt in ((0, 1), (1, 2)):
+        for s in range(1, 2 * count + 2):
+            record = {"schema_version": 1, "run_id": "many", "rank": rank, "attempt": attempt, "step": s,
+                      "ts": 1000.0 + s, "grad_norm": 1.0}
+            if s % 2 == 0:
+                record["replica"] = _observation([0, 1], 0.1 if rank == 1 else 0.0)
+            out.append(record)
+    return out
+
+
+@pytest.fixture(scope="module")
+def withheld_stores(tmp_path_factory):
+    """A real server and its judge given `_withheld_many` at 1, 3 and 500 drifts, rank 1's first row not readable."""
+    pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
+    from _judge_harness import HAS_BINARY, JudgedServer
+
+    if not HAS_BINARY:
+        pytest.skip("tensorquill-server is not built")
+    base = tmp_path_factory.mktemp("withheld")
+    store = base / "store"
+    server = JudgedServer(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2", "--watchdog-seconds", "0.3")
+    runs = {}
+    try:
+        for count in (1, 3, 500):
+            run = f"many-{count}"
+            records = [{**r, "run_id": run} for r in _withheld_many(count)]
+            for rank in (0, 1):
+                rows = []
+                for at, record in enumerate(records):
+                    if record["rank"] == rank:
+                        row = flight.record_to_row(record)
+                        if at == 0:
+                            row["extra_json"] = BAD
+                        rows.append(row)
+                for attempt in sorted({row["attempt"] for row in rows}):
+                    _put(server.endpoint, run, rank, [row for row in rows if row["attempt"] == attempt])
+            runs[count] = store / "runs" / run
+        deadline = time.monotonic() + 180
+        while not all(len(((ev.read_watchdog(f / "watchdog.json") or {}).get("replica") or {}).get("not_raised") or ())
+                      == count for count, f in runs.items()):
+            assert time.monotonic() < deadline, "the judge's objects:\n" + "\n".join(server.err[-20:])
+            time.sleep(0.2)
+    finally:
+        assert server.terminate() == 0
+    return base, store, runs
+
+
+def _outputs(base, store, folder) -> dict[str, str]:
+    import os
+    import subprocess
+    import sys
+
+    from tensorquill.compact import compact_evidence
+
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+
+    def command(*argv) -> str:
+        done = subprocess.run([sys.executable, "-m", "tensorquill", *argv], capture_output=True, text=True,
+                              timeout=300, cwd=base, env=env)
+        assert done.returncode == 0 and "Traceback" not in done.stderr, done.stdout + done.stderr
+        return done.stdout
+
+    out = base / f"{folder.name}.json"
+    said = {"--rank all": command(str(folder), "--rank", "all", "-o", str(out)),
+            "runs": command("runs", str(store)), "runs --json": command("runs", str(store), "--json")}
+    said["--rank all --json"] = out.read_text(encoding="utf-8")
+    said["compact"] = json.dumps(compact_evidence(json.loads(said["--rank all --json"])))
+    said["view"] = json.dumps(ev.all_ranks_evidence(folder))
+    from test_mcp_server import Client
+
+    client = Client(folder, cwd=base, log=base / f"{folder.name}.mcp.log")
+    try:
+        client.initialize()
+        said["mcp"] = json.dumps(client.call("get_all_ranks_status"))
+    finally:
+        client.kill()
+    return said
+
+
+def test_what_a_view_says_of_drifts_not_raised_is_bounded(withheld_stores):
+    """1, 3 and 500 drifts not raised: each reader lists at most `NOT_RAISED_LISTED` of them, in words once an output
+    (the kind's `not_checked` entry; the kind's own entry holds them as data, `runs` one count a run), and its output
+    grows by under 2 KB from 1 to 500. Before Dec 1, 2026 500 drifts made a reason of 63,060 characters, written three
+    times: 64 KB of --rank all text and a 63 KB line of runs."""
+    base, store, runs = withheld_stores
+    said = {count: _outputs(base, store, folder) for count, folder in runs.items()}
+    for count in (1, 3, 500):
+        listed = min(count, ev.NOT_RAISED_LISTED)
+        for reader in ("--rank all", "--rank all --json", "compact", "view", "mcp"):
+            words = said[count][reader]
+            # The MCP server answers with its block as text and as structured content: one copy each.
+            copies = words.count("every one is in the run's status") if reader == "mcp" else 1
+            assert copies <= 2, (count, reader, copies)
+            assert copies >= 1 and words.count("and not raised, because") == listed * copies, (count, reader)
+            if count > ev.NOT_RAISED_LISTED:
+                assert f"{count - listed} more differences were not raised so, at steps" in words, (count, reader)
+                assert "every one is in the run's status" in words
+        line = f"{count} difference{'s' if count != 1 else ''} between ranks seen and not raised"
+        assert line in said[count]["runs"] and line in said[count]["runs --json"]
+    # Text: the whole output. JSON: what it holds of the drifts not raised (any value under a key not_raised or
+    # not_compared_unread, and any text that says one was not raised); the rest of a view grows with the steps
+    # compared, as it did before (its replica's step entries), and the view's copy of the object holds no whole list.
+    for reader in said[1]:
+        if reader in ("--rank all", "runs"):
+            sizes = [len(said[count][reader].encode()) for count in (1, 500)]
+        else:
+            sizes = [len(_withheld_bytes(json.loads(said[count][reader]))) for count in (1, 500)]
+            assert '"not_compared_unread"' not in said[500][reader]
+        assert 0 <= sizes[1] - sizes[0] < 2_048, (reader, sizes)
+
+
+def _withheld_bytes(value, under: bool = False) -> bytes:
+    """Every value under a key `not_raised` or `not_compared_unread`, and every text that says a drift was not raised."""
+    if isinstance(value, dict):
+        return b"".join(_withheld_bytes(v, under or k in ("not_raised", "not_compared_unread")) for k, v in value.items())
+    if isinstance(value, list):
+        return b"".join(_withheld_bytes(v, under) for v in value)
+    text = json.dumps(value).encode()
+    return text if under or (isinstance(value, str) and "not raised" in value) else b""

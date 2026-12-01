@@ -1643,9 +1643,22 @@ def _all_ranks_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
     row["kinds_checked"] = _kinds_checked(view.get("kind_checks"))
     if row["kinds_checked"] is None and isinstance(view.get("kind_checks_not_stated"), Mapping):
         row["kinds_not_stated"] = view["kind_checks_not_stated"].get("detail")
-    if isinstance(view.get("replica_not_raised"), str):
-        # A drift between ranks the judge saw and did not raise, for a column not read (`judge._hold_back`).
-        row["replica_not_raised"] = view["replica_not_raised"]
+    withheld = ((view.get("kind_checks") or {}).get("replica_drift") or {}).get("not_raised")
+    if isinstance(withheld, Mapping):
+        # Drifts between ranks the judge saw and did not raise, and steps it left not compared, for a column not read
+        # (`judge._hold_back`): counted, with their steps, in one bounded line; the all-ranks view lists the first.
+        said = []
+        for key, what in (("not_raised", "difference{} between ranks seen and not raised"),
+                          ("not_compared", "step{} left not compared")):
+            block = withheld.get(key)
+            if isinstance(block, Mapping) and isinstance(block.get("count"), int):
+                many = block["count"] != 1
+                steps = (f"step {block['first_step']}" if block.get("first_step") == block.get("last_step")
+                         else f"steps {block.get('first_step')} to {block.get('last_step')}")
+                said.append(f"{block['count']} {what.format('s' if many else '')} ({steps})")
+        if said:
+            row["replica_not_raised"] = (" and ".join(said) + ", for a column not read; the all-ranks view lists the"
+                                         " first, and every one is in the run's status")
 
 
 DROPPED_ROWS_NOTE = (

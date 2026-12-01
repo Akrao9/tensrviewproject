@@ -4419,20 +4419,77 @@ def _cross_unread_check(kind: str, column: str, check: Mapping[str, Any],
             "not_read_ranks": ranks}
 
 
-def _not_raised_words(replica: Mapping[str, Any]) -> str:
-    """The judge's drifts from observations that it did not raise because a row their comparison reads could not be
-    read (`replica`'s `not_raised`, `judge._hold_back`), in words: each difference seen, at which step and between
-    which ranks, and the rank, column and step that withheld it. Empty when there is none."""
-    said = []
-    for entry in replica.get("not_raised") or ():
-        if not isinstance(entry, Mapping):
+# How many of the judge's drifts not raised, and of the steps it left not compared, for a row not read, a view lists,
+# each with at most `NOT_READ_ROWS_LISTED` of its rows: the rest are counted, with their first and last step, and every
+# one stays in the run's status (`replica`'s `not_raised` and `not_compared_unread`), as `REPLICA_NOT_COMPARED_LISTED`
+# bounds the steps not compared.
+NOT_RAISED_LISTED = 5
+NOT_READ_ROWS_LISTED = 3
+_WHOLE_LISTS = "the run's status (watchdog.json), under replica's not_raised and not_compared_unread"
+
+
+def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What a view keeps of the judge's drifts not raised (`replica`'s `not_raised`) and steps left not compared
+    (`not_compared_unread`) for a row not read (`judge._hold_back`): for each, how many, the first and last step, and
+    the first `NOT_RAISED_LISTED` entries with at most `NOT_READ_ROWS_LISTED` rows each; and where every one is.
+    None when there is neither."""
+    out: dict[str, Any] = {}
+    for key, source in (("not_raised", "not_raised"), ("not_compared", "not_compared_unread")):
+        entries = [e for e in replica.get(source) or () if isinstance(e, Mapping)]
+        if not entries:
             continue
-        group = ", ".join(str(rank) for rank in entry.get("group") or ())
-        why = "; ".join(f"rank {row.get('rank')}'s {row.get('column')} could not be read at step {row.get('step')}"
-                        for row in entry.get("not_read") or () if isinstance(row, Mapping))
-        said.append(f"a difference between ranks {group} was seen at step {entry.get('step')} and not raised, because"
-                    f" {why or 'a row its comparison reads could not be read'}")
-    return "; ".join(said)
+        steps = [e["step"] for e in entries if isinstance(e.get("step"), int) and not isinstance(e.get("step"), bool)]
+        listed = []
+        for entry in entries[:NOT_RAISED_LISTED]:
+            rows = [dict(r) for r in entry.get("not_read") or () if isinstance(r, Mapping)]
+            group = entry.get("group") if isinstance(entry.get("group"), list) else None
+            listed.append({
+                "step": entry.get("step"), "launch": entry.get("launch"),
+                "group": group[:16] if group is not None else None,
+                **({"group_size": len(group)} if group is not None and len(group) > 16 else {}),
+                **({"coverage": entry["coverage"]} if "coverage" in entry else {}),
+                "not_read": rows[:NOT_READ_ROWS_LISTED],
+                **({"not_read_count": len(rows)} if len(rows) > NOT_READ_ROWS_LISTED else {}),
+            })
+        out[key] = {"count": len(entries), "first_step": min(steps) if steps else None,
+                    "last_step": max(steps) if steps else None, "listed": listed}
+    if not out:
+        return None
+    out["whole_lists"] = _WHOLE_LISTS
+    return out
+
+
+def _withheld_words(summary: Mapping[str, Any]) -> str:
+    """`_withheld_summary` in words, bounded as it is: each difference listed, at which step and between which ranks,
+    and the rows that withheld it; each step listed left not compared; how many more, and where every one is."""
+    said = []
+
+    def rows(entry: Mapping[str, Any]) -> str:
+        found = "; ".join(f"rank {r.get('rank')}'s {r.get('column')} could not be read at step {r.get('step')}"
+                          for r in entry.get("not_read") or ())
+        more = int(entry.get("not_read_count") or 0) - len(entry.get("not_read") or ())
+        return (found or "a row its comparison reads could not be read") + (f" (and {more} more rows)" if more > 0 else "")
+
+    def ranks(entry: Mapping[str, Any]) -> str:
+        group = [r for r in entry.get("group") or () if isinstance(r, int)]
+        text = _rank_ranges(group, 8) if group else "not known"
+        return text + (f" (of {entry['group_size']})" if entry.get("group_size") else "")
+
+    held = summary.get("not_raised") or {}
+    for entry in held.get("listed") or ():
+        said.append(f"a difference between ranks {ranks(entry)} was seen at step {entry.get('step')} and not raised,"
+                    f" because {rows(entry)}")
+    if held and held["count"] > len(held.get("listed") or ()):
+        said.append(f"{held['count'] - len(held['listed'])} more differences were not raised so, at steps"
+                    f" {held['first_step']} to {held['last_step']} in all")
+    left = summary.get("not_compared") or {}
+    for entry in left.get("listed") or ():
+        said.append(f"the observations of ranks {ranks(entry)} at step {entry.get('step')} were left"
+                    f" {str(entry.get('coverage') or 'not compared').replace('_', ' ')}, because {rows(entry)}")
+    if left and left["count"] > len(left.get("listed") or ()):
+        said.append(f"{left['count'] - len(left['listed'])} more steps were left not compared so, at steps"
+                    f" {left['first_step']} to {left['last_step']} in all")
+    return "; ".join(said) + f"; every one is in {summary.get('whole_lists', _WHOLE_LISTS)}" if said else ""
 
 
 def _cross_unread_not_checked(checks: Any, not_checked: list[dict[str, Any]]) -> None:
@@ -4443,8 +4500,11 @@ def _cross_unread_not_checked(checks: Any, not_checked: list[dict[str, Any]]) ->
     for column, kind in CROSS_RANK_COLUMNS.items():
         check = checks.get(kind)
         if isinstance(check, Mapping) and check.get("check") == COLUMNS_NOT_READ_CHECK and "not_read_ranks" in check:
+            withheld = _withheld_words(check["not_raised"]) if isinstance(check.get("not_raised"), Mapping) else ""
+            # The one place the view says, in words, what the judge saw and did not raise: once an output.
             not_checked.append({"check": COLUMNS_NOT_READ_CHECK, "column": column, "kinds": [kind],
-                                "ranks": list(check["not_read_ranks"]), "reason": check.get("reason")})
+                                "ranks": list(check["not_read_ranks"]),
+                                "reason": f"{check.get('reason')}; {withheld}" if withheld else check.get("reason")})
 
 
 class _RowsUnread(_ColumnsUnread):
@@ -8747,7 +8807,9 @@ def _fold_replica(
         if not_stated is not None:
             evidence["replica_not_stated"] = dict(not_stated)
         return
-    evidence["replica"] = dict(replica)
+    # The view's copy leaves out the judge's whole lists of what a row not read held back: every one stays in the
+    # run's status, and the view says how many with the first few (`_withheld_summary`, under the kind's entry).
+    evidence["replica"] = {k: v for k, v in replica.items() if k not in ("not_raised", "not_compared_unread")}
     if replica.get("remake_pending") is True:
         # The judge is making the comparison again from every rank's parts, and sent the last one it made meanwhile.
         covers = replica.get("covers") if isinstance(replica.get("covers"), Mapping) else {}
@@ -8769,12 +8831,10 @@ def _fold_replica(
             # A rank whose observations or gathered spreads' scope could not be read on some steps (its extra_json)
             # was not compared there, whatever the steps that were compared show: not "sent no observation".
             checks["replica_drift"] = _cross_unread_check("replica_drift", "extra_json", checks["replica_drift"], unread)
-            withheld = _not_raised_words(replica)
-            if withheld:
-                checks["replica_drift"]["not_raised"] = [dict(e) for e in replica["not_raised"] if isinstance(e, Mapping)]
-                checks["replica_drift"]["reason"] += "; " + withheld
-                # The same words at the view's top level, for a reader that shows no kind's reason (`runs`).
-                evidence["replica_not_raised"] = withheld
+            withheld = _withheld_summary(replica)
+            if withheld is not None:
+                # Bounded (`NOT_RAISED_LISTED`); in words once, in the kind's `not_checked` entry.
+                checks["replica_drift"]["not_raised"] = withheld
         gap = replica_not_checked(checks["replica_drift"])
         if gap is not None:
             not_checked.append(gap)
