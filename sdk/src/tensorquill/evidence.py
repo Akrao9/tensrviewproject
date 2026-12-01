@@ -4449,6 +4449,9 @@ def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
                 **({"group_size": len(group)} if group is not None and len(group) > 16 else {}),
                 **({"coverage": entry["coverage"]} if "coverage" in entry else {}),
                 **({"source": entry["source"]} if "source" in entry else {}),
+                **({"parameters": [str(p) for p in entry["parameters"][:NOT_READ_ROWS_LISTED]]}
+                   if entry.get("source") == "replica_spread" and isinstance(entry.get("parameters"), list) else {}),
+                **({"scope_lost": True} if entry.get("scope_lost") else {}),
                 "not_read": rows[:NOT_READ_ROWS_LISTED],
                 **({"not_read_count": len(rows)} if len(rows) > NOT_READ_ROWS_LISTED else {}),
             })
@@ -4484,8 +4487,11 @@ def _withheld_words(summary: Mapping[str, Any]) -> str:
     held = summary.get("not_raised") or {}
     for entry in held.get("listed") or ():
         if entry.get("source") == "replica_spread":
-            said.append(f"a gathered spread over the tolerance was seen at step {entry.get('step')} and not raised,"
-                        f" because {rows(entry)}")
+            names = ", ".join(entry.get("parameters") or ()) or "some parameter"
+            said.append(f"a gathered spread over the tolerance ({names}) was seen at step {entry.get('step')} and not"
+                        f" raised, because {rows(entry)}"
+                        + (": that column holds the spread's scope and can replace it, so a scope may have been lost"
+                           if entry.get("scope_lost") else ""))
             continue
         said.append(f"a difference between ranks {ranks(entry)} was seen at step {entry.get('step')} and not raised,"
                     f" because {rows(entry)}")
@@ -8162,6 +8168,17 @@ class _ReplicaDrift:
                 }
         return self
 
+def _over_names(table: Mapping[str, Any], tolerance: float) -> list[str]:
+    """The parameters a gathered spread table puts over the tolerance, as `_ReplicaDrift` judges one (a value not
+    finite counts), sorted, whatever the record's columns not read."""
+    names = []
+    for name, entry in table.items():
+        values = _spread_values(entry)
+        if values and (not all(math.isfinite(v) for v in values) or max(values) > tolerance):
+            names.append(str(name))
+    return sorted(names)
+
+
 def _extra_json_not_read(record: Mapping[str, Any]) -> bool:
     """Whether the store's reader could not read `record`'s extra_json (its `flight.ColumnsNotRead` mark)."""
     mark = record.get(COLUMNS_NOT_READ)
@@ -8436,6 +8453,11 @@ class _ReplicaObservations:
         self.cells: dict[tuple[Any, int], dict[int, Mapping[str, Any]]] = {}
         self.keeps: dict[tuple[str, int], Any] = {}  # (launch, rank): the attempt that keeps the launch
         self.aside: dict[tuple[str, tuple[int, ...], int], set[int]] = {}
+        # Gathered spreads over the tolerance on rows whose extra_json was not read: step to rank to the parameters
+        # their typed spread puts over (kept only for such rows, which are rare). Their scope travels only in extra_json
+        # and their extra_json can replace the typed spread (`flight.row_to_record`), so they raise nothing here (their
+        # `over` is empty, `_over_tolerance`) and are listed as not raised (`not_raised` in the result).
+        self.unread_over: dict[int, dict[int, set[str]]] = {}
         self.made: tuple[dict[str, Any], dict[tuple[Any, ...], dict[str, Any]]] | None = None
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ReplicaObservations":
@@ -8455,9 +8477,17 @@ class _ReplicaObservations:
                 # covers nothing, so it cannot set aside the drift the observations show (wave AJ, A4).
                 held["covered"].update(str(name) for name, values in table.items() if _spread_values(values))
                 held["over"].update(over)
+                lost = _over_names(table, tolerance) if _extra_json_not_read(record) else []
+                if lost:
+                    self.unread_over.setdefault(step, {}).setdefault(rank, set()).update(lost)
                 if observation is None:  # an old capture: judged as before, on its own (contract 6)
-                    legacy.append({"rank": rank, "step": step, "drift": bool(over),
-                                   **({"parameters": copy.deepcopy(over)} if over else {})})
+                    if lost:  # this row's own spread, which its extra_json not read may have replaced: not raised
+                        legacy.append({"rank": rank, "step": step, "drift": None, "not_raised": True,
+                                       "parameters": sorted(lost),
+                                       "not_read": [{"rank": rank, "column": "extra_json", "step": step}]})
+                    else:
+                        legacy.append({"rank": rank, "step": step, "drift": bool(over),
+                                       **({"parameters": copy.deepcopy(over)} if over else {})})
             if observation is None:
                 continue
             # A copy: the caller's record is not kept (its `group`, `params` and the rest are read later).
@@ -8540,8 +8570,14 @@ class _ReplicaObservations:
         steps.sort(key=_replica_place)
         raised.sort(key=lambda i: (i["step"], i["source"], i.get("launch") or "", list(i.get("group") or ())))
         attribution.sort(key=lambda e: (e["step"], e["launch"], e["group"], e["parameter"], e["by"]))
+        not_raised = [
+            {"step": step, "parameters": sorted(set().union(*by_rank.values())), "source": "replica_spread",
+             "scope_lost": True,
+             "not_read": [{"rank": rank, "column": "extra_json", "step": step} for rank in sorted(by_rank)]}
+            for step, by_rank in sorted(self.unread_over.items()) if by_rank]
         return {"steps": steps, "replica_drift": raised, **({"legacy": legacy} if legacy else {}),
-                **({"attribution": attribution} if attribution else {})}, details
+                **({"attribution": attribution} if attribution else {}),
+                **({"not_raised": not_raised} if not_raised else {})}, details
 
 
 def compare_replicas(

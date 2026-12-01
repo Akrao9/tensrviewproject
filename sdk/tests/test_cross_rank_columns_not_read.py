@@ -316,7 +316,7 @@ def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_check
     assert [i["step"] for i in made["replica"]["replica_drift"]] == [99]
 
 
-@pytest.mark.parametrize("then", ["c804308", "b2cb4ea", "3f5ff29", "f60e0eb", "0be6238", "29aa648"])
+@pytest.mark.parametrize("then", ["c804308", "b2cb4ea", "3f5ff29", "f60e0eb", "0be6238", "29aa648", "d9b29d7"])
 def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp_path, monkeypatch, then):
     """An object made by a judge before the cross-rank count of columns not read (its `made_with` without
     `columns_not_read`, and no `columns_not_read`, as at c804308), or before a drift was withheld only where its
@@ -375,7 +375,7 @@ def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp
             time.sleep(0.1)
         # The judge as c804308 made the object.
         before = {"drift_tolerance": ev.DRIFT_TOLERANCE, "duplicate_window": jd.DUPLICATE_WINDOW,
-                  **({"columns_not_read": {"b2cb4ea": 1, "3f5ff29": 2, "f60e0eb": 3, "0be6238": 4, "29aa648": 5}[then]} if then != "c804308" else {})}
+                  **({"columns_not_read": {"b2cb4ea": 1, "3f5ff29": 2, "f60e0eb": 3, "0be6238": 4, "29aa648": 5, "d9b29d7": 6}[then]} if then != "c804308" else {})}
         made_now = jd._object
 
         def made_then(*args, **kwargs):
@@ -1063,8 +1063,8 @@ def test_a_gathered_spread_whose_extra_json_was_not_read_raises_no_drift():
     [legacy] = [e for e in made["replica"]["legacy"] if e["step"] == 60 and e["rank"] == 1]
     assert (legacy["drift"], legacy["not_raised"], legacy["not_read"]) == (None, True, held["not_read"])
     assert ev._withheld_words(view["kind_checks"]["replica_drift"]["not_raised"]).startswith(
-        "a gathered spread over the tolerance was seen at step 60 and not raised, because rank 1's extra_json could not"
-        " be read at step 60")
+        "a gathered spread over the tolerance (w) was seen at step 60 and not raised, because rank 1's extra_json could"
+        " not be read at step 60: that column holds the spread's scope and can replace it, so a scope may have been lost")
     rank = ev.build_evidence([r for r in hidden if r["rank"] == 1])
     assert not [i for i in rank["incidents"] if i["kind"] == "replica_drift"]
     [entry] = [i for i in rank["not_checked"] if i.get("column") == "extra_json"]
@@ -1153,8 +1153,8 @@ def _expected_spread_object(hidden: list[dict], place: int) -> tuple[dict, dict,
     """What the object holds of gathered spreads with the row at `place` not read, worked out from the records as the
     store's reader gives them (`hidden`: that row with no scope and its typed spread): the drifts raised with no scope
     (step: parameters, only those a row read with no scope puts over the tolerance where the row not read is at the
-    step), the scoped ones ((step, launch, group): parameters, rows read only), and those not raised (step: the
-    parameters only the row not read put over)."""
+    step), the scoped ones ((step, launch, group): parameters, rows read only), and those not raised (step: every
+    parameter the row not read puts over, its scope possibly lost, whether or not a row read raises it too)."""
     unscoped: dict = {}
     scoped: dict = {}
     for at, record in enumerate(hidden):
@@ -1169,8 +1169,8 @@ def _expected_spread_object(hidden: list[dict], place: int) -> tuple[dict, dict,
                 "not_read" if at == place else "read"].update(names)
     raised = {step: held["read"] if step == hidden[place]["step"] else held["read"] | held["not_read"]
               for step, held in unscoped.items()}
-    withheld = {step: held["not_read"] - held["read"] for step, held in unscoped.items()
-                if step == hidden[place]["step"] and held["not_read"] - held["read"]}
+    withheld = {step: held["not_read"] for step, held in unscoped.items()
+                if step == hidden[place]["step"] and held["not_read"]}
     return {s: p for s, p in raised.items() if p}, scoped, withheld
 
 
@@ -1180,8 +1180,8 @@ def test_one_row_not_read_at_a_time_raises_every_certain_spread_drift_and_withho
     records as the store's reader merges them (`row_to_record`): a spread's scope travels only in extra_json, so the
     row not read has none, and its typed spread may not be the one it held. Each entry the object holds is held to
     `_expected_spread_object` by its parameters: a drift from scoped spreads is raised with the parameters rows read
-    put over (it rests on them); one with no scope with only the parameters a row read with no scope puts over, the
-    rest under `not_raised`. No parameter is raised that the readable store does not raise at that step. Each
+    put over (it rests on them); one with no scope with only the parameters a row read with no scope puts over; and
+    every parameter the row not read puts over is under `not_raised`, its scope possibly lost. No parameter is raised that the readable store does not raise at that step. Each
     `legacy` entry reads its own row: `not_raised` for the row not read, as written for every other. A rank's own
     drift is raised unless its own record there is the one not read."""
     tried = 0
@@ -1433,3 +1433,72 @@ def test_a_drift_with_no_scope_through_a_real_judge_stopped_and_started_between_
     assert [(e["step"], e["parameters"]) for e in replica["not_raised"]] == [(20, ["v"])]
     assert sorted((e["rank"], e["drift"], e.get("not_raised")) for e in replica["legacy"]) == [
         (0, True, None), (1, None, True)]
+
+
+def test_a_spread_whose_scope_may_have_been_lost_is_listed_even_where_a_row_read_raises_its_parameter():
+    """Rank 0's row at 20 read, `w` over the tolerance with no scope; rank 1's row at 20 `w` over it under launch L
+    and group [0, 1], its extra_json not read. As written there are two drifts, (20, no scope, [w]) and (20, L
+    [0, 1], [w]); read with that row's extra_json lost, the scoped one cannot be told: (20, no scope, [w]) is raised
+    from rank 0's row, and rank 1's spread is under `not_raised` as one whose scope may have been lost (until
+    Dec 1, 2026 nothing listed it, since a row read raised the same parameter)."""
+    records = [_rec(rank, s) for rank in (0, 1) for s in range(30)]
+    records[20]["replica_spread"] = {"w": [0.0, 0.5]}
+    records[50].update(replica_spread={"w": [0.0, 0.5]}, replica_spread_scope={"launch": "L", "group": [0, 1]})
+    made, view = _judged_view(unreadable_rows(records, {50}))
+    replica = made["replica"]
+    assert [(e["step"], e.get("launch"), e["parameters"]) for e in replica["replica_drift"]] == [(20, None, ["w"])]
+    [held] = replica["not_raised"]
+    assert (held["step"], held["parameters"], held["scope_lost"], held["not_read"]) == (
+        20, ["w"], True, [{"rank": 1, "column": "extra_json", "step": 20}])
+    words = ev._withheld_words(view["kind_checks"]["replica_drift"]["not_raised"])
+    assert "a scope may have been lost" in words and "(w) was seen at step 20" in words
+
+
+@pytest.mark.parametrize("unread_over", [True, False])
+def test_each_legacy_entry_is_its_own_row_s_when_a_rank_has_two_rows_at_a_step(unread_over):
+    """Rank 1 started twice holds two rows at step 20: attempt 1's, its extra_json not read (its typed spread over the
+    tolerance or not), and attempt 2's, read, `w` over it with no scope. Each legacy entry is made from its own row
+    as the row is read: the read row's says drift, the row not read's says not raised when its typed spread is over
+    and no drift when it is not (until Dec 1, 2026 every legacy entry of a rank with a row not read at the step was
+    blanked, the read row's among them)."""
+    records = [_rec(0, s) for s in range(30)]
+    records += [dict(_rec(1, s), attempt=1) for s in range(25)] + [dict(_rec(1, s), attempt=2) for s in range(15, 30)]
+    first = next(i for i, r in enumerate(records) if (r["rank"], r["attempt"], r["step"]) == (1, 1, 20))
+    second = next(i for i, r in enumerate(records) if (r["rank"], r["attempt"], r["step"]) == (1, 2, 20))
+    records[first]["replica_spread"] = {"w": [0.0, 0.5 if unread_over else 0.0]}
+    records[second]["replica_spread"] = {"w": [0.0, 0.5]}
+    made, _ = _judged_view(unreadable_rows(records, {first}))
+    legacy = sorted(((e["drift"], e.get("not_raised", False)) for e in made["replica"]["legacy"] if e["rank"] == 1),
+                    key=repr)
+    assert legacy == sorted([(True, False), (None, True) if unread_over else (False, False)], key=repr)
+
+
+def test_a_healthy_run_s_spreads_cost_the_rank_s_feed_nothing(monkeypatch):
+    """Counted, not timed: a rank's feed reads one value of a record's gathered spread, to tell whether it holds one,
+    whatever its parameters, and keeps nothing for it when no column was left unread (the comparison reads them, as
+    before); and the comparison keeps nothing of a spread under the
+    tolerance on a row read. 29aa648 to 17d5e6a kept a map of every parameter of every read row with a spread and no
+    scope: 432 MB at 65,000 steps of 200 parameters each, the feed of 20,000 of them 5.5 s against 0.1 s now (Apple M1
+    Pro, Dec 1, 2026)."""
+    from tensorquill import judge as jd
+
+    calls = [0]
+    real = ev._spread_values
+
+    def counted(value):
+        calls[0] += 1
+        return real(value)
+
+    monkeypatch.setattr(ev, "_spread_values", counted)
+    names = [f"p{i}" for i in range(200)]
+    records = [{"run_id": "m", "rank": 0, "attempt": 1, "step": s, "replica_spread": {n: [0.0, 0.0, 0.0] for n in names}}
+               for s in range(50)]
+    cross = jd.RankCross(0)
+    cross.feed(records)
+    # One value a record, as before: whether it holds a spread at all (`_held_spread_table`), whatever its parameters.
+    assert calls[0] == len(records)
+    assert vars(cross).keys() == vars(jd.RankCross(0)).keys()
+    assert not cross.unread_steps and not cross.unread_low
+    replica = jd.RunReplica(ev.DRIFT_TOLERANCE)
+    replica.take(0, cross.pending)
+    assert replica.unread_over == {}
