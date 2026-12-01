@@ -250,6 +250,10 @@ def _not_reported(tmp_path: Path, name: str):
     store = tmp_path / name
     server = JudgedServer(store, 0, "--flush-steps", "5", "--flush-seconds", "0.2", "--watchdog-seconds", "0.3",
                           interval=3600)
+    # The judge looks once as serve starts, then not for an hour: the rows go after that look, or the judge reports on
+    # them at it and the rank is never pending (seen once in 4 runs under load). serve says nothing of its first look,
+    # so the rows wait 3 s, far past it.
+    time.sleep(3)
     stream = _Stream(server.endpoint)
     run = store / "runs" / "r"
     _wait_for(lambda: ev._JUDGE_PENDING_WORDS in json.dumps(_status(run).get("run_state"))
