@@ -8,15 +8,20 @@ the judge's own copies, `json.dumps` on output). `tensorquill.jsontext.loads` re
 a stored column is not read (`ColumnsNotRead`, its kinds not checked), a `.jsonl` line is left out and counted,
 a report or status reads as unreadable, a client's line is a parse error.
 
-The depths: 500, 900, 1,500 and 3,000 on each JSON column, and one chosen from `sys.getrecursionlimit()` (twenty
-times it) that raises in the parser on every supported Python.
+The depths: 500, 900, 1,500 and 3,000 on each JSON column, and twenty times `sys.getrecursionlimit()`, which raised in
+the parser up to Python 3.13 and parses on 3.14 (its parser's depth check changed): what is held is ours, that
+`loads` refuses each with a `ValueError` on every Python. The parser's `RecursionError`, where it raises one, is
+made here by replacing `json.loads`. The scan before the parse is linear in its text whatever it holds (a ratio of
+times at two sizes, not a time), and agrees with the parsed depth on generated documents.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import random
 import subprocess
 import sys
 import time
@@ -31,7 +36,7 @@ from test_columns_not_read import KINDS, unreadable, _entry
 
 RUN = "deep"
 SDK = Path(__file__).resolve().parents[1]
-DEEP = 20 * sys.getrecursionlimit()  # raises in json.loads on every supported Python
+DEEP = 20 * sys.getrecursionlimit()  # raised in json.loads up to Python 3.13
 DEPTHS = [500, 900, 1_500, 3_000, DEEP]
 
 
@@ -40,9 +45,11 @@ def nested(depth: int) -> str:
     return '{"a":' * depth + "1" + "}" * depth
 
 
-def test_the_parser_alone_raises_recursion_error_at_this_depth_and_loads_refuses_it_as_a_value_error():
-    with pytest.raises(RecursionError):
-        json.loads(nested(DEEP))
+def test_loads_refuses_text_nested_too_deep_as_a_value_error_on_every_python():
+    try:
+        json.loads(nested(DEEP))  # the parser alone: RecursionError up to 3.13, parsed on 3.14
+    except RecursionError:
+        pass
     for depth in DEPTHS:
         with pytest.raises(jsontext.DeepJSONError) as refused:
             jsontext.loads(nested(depth))
@@ -183,3 +190,113 @@ def test_the_judge_and_every_reader_take_rows_nested_too_deep_over_doput(tmp_pat
         client.call("get_all_ranks_status")
     finally:
         client.kill()
+
+
+# --- the parser's RecursionError, and the scan's cost ------------------------------------------------------------
+
+
+def test_a_recursion_error_while_parsing_is_a_value_error_through_a_status_and_a_column(tmp_path, monkeypatch):
+    """`loads` turns the parser's `RecursionError` into `DeepJSONError`: here the parser is made to raise it, which
+    no depth does on every Python (3.14's parses twenty times the recursion limit), on text the scan lets through."""
+    status = tmp_path / "watchdog.json"
+    status.write_text('{"schema_version": 1, "run_id": "r", "ranks": []}', encoding="utf-8")
+    assert ev.read_watchdog(status) is not None
+
+    def deep_parse(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(jsontext.json, "loads", deep_parse)
+    with pytest.raises(jsontext.DeepJSONError):
+        jsontext.loads('{"schema_version": 1, "run_id": "r", "ranks": []}')
+    assert ev.read_watchdog(status) is None
+    row = flight.record_to_row(_records(1)[0])
+    record = flight.row_to_record(row)
+    assert "checkpoint_json" in record[flight.COLUMNS_NOT_READ]
+    assert "too deep" in record[flight.COLUMNS_NOT_READ]["checkpoint_json"]
+
+
+def test_a_million_brackets_never_closed_are_refused_before_the_parse(tmp_path):
+    """`'[' * 10**6`: the scan counts the brackets opened and refuses it, through a status and a column alike."""
+    text = "[" * 10**6
+    with pytest.raises(jsontext.DeepJSONError):
+        jsontext.loads(text)
+    status = tmp_path / "watchdog.json"
+    status.write_text(text, encoding="utf-8")
+    assert ev.read_watchdog(status) is None
+    row = flight.record_to_row(_records(1)[0])
+    row["data_json"] = text
+    assert "data_json" in flight.row_to_record(row)[flight.COLUMNS_NOT_READ]
+
+
+BACKSLASH = chr(92)
+ADVERSARIAL = {
+    "an unclosed string of escaped quotes": lambda n: "[" * 101 + '"' + (BACKSLASH + '"') * n,
+    "a run of backslashes": lambda n: "[" * 101 + '"' + BACKSLASH * (2 * n),
+    "quotes": lambda n: "[" * 101 + '"' * (2 * n),
+    "brackets inside a string": lambda n: "[" * 101 + '"' + "[{" * n + '"' + "]" * 101,
+    "brackets nested deep": lambda n: "[" * n + "]" * n,
+    "brackets never closed": lambda n: "[" * (2 * n),
+}
+
+
+def _best(text, repeat: int = 5) -> float:
+    best = math.inf
+    for _ in range(repeat):
+        started = time.perf_counter()
+        try:
+            jsontext.loads(text)
+        except ValueError:
+            pass
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+@pytest.mark.parametrize("name", list(ADVERSARIAL))
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text", "bytes"])
+def test_reading_adversarial_text_costs_time_linear_in_its_length(name, as_bytes):
+    """Four times the text takes about four times as long (a quadratic scan takes sixteen): the best of five reads
+    at 200,000 and 800,000 repeats, compared with each other, never with a fixed time. Before Nov 30, 2026 the first
+    case took 1.2 s at 10,000 escaped quotes and 19 s at 40,000."""
+    small, large = (ADVERSARIAL[name](n) for n in (200_000, 800_000))
+    if as_bytes:
+        small, large = small.encode(), large.encode()
+    ratio = _best(large) / max(_best(small), 1e-6)
+    assert ratio < 8, f"{name}: {ratio:.1f} times as long for four times the text"
+
+
+def _depth(value) -> int:
+    if isinstance(value, dict):
+        return 1 + max((_depth(v) for v in value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max((_depth(v) for v in value), default=0)
+    return 0
+
+
+def _document(rng, depth: int):
+    """A JSON value up to `depth` deep whose strings hold brackets, quotes and backslashes."""
+    pick = rng.random()
+    if depth <= 0 or pick < 0.3:
+        return rng.choice(["[", "]{", '"', BACKSLASH, BACKSLASH + '"[', "x" * rng.randint(0, 5), 1, None, True, -2.5,
+                           chr(233) + "[", "}" * 3])
+    if pick < 0.65:
+        return [_document(rng, depth - 1) for _ in range(rng.randint(0, 3))]
+    return {rng.choice(["a", "[", '"]', BACKSLASH + "{"]) + str(i): _document(rng, depth - 1)
+            for i in range(rng.randint(0, 3))}
+
+
+def test_the_scan_gives_the_depth_the_parser_finds():
+    """On 3,000 generated documents, half of them wrapped 92 to 105 times so that they end near the limit, as text,
+    as UTF-8 and as UTF-16: over the limit exactly when the parsed value is (a depth counts each list and object)."""
+    rng = random.Random(20261130)
+    over = 0
+    for _ in range(3_000):
+        value = _document(rng, rng.randint(0, 6))
+        if rng.random() < 0.5:
+            for _ in range(rng.randint(92, 105)):
+                value = [value] if rng.random() < 0.5 else {"k[": value}
+        text = json.dumps(value, ensure_ascii=rng.random() < 0.5)
+        want = _depth(json.loads(text)) > jsontext.DEPTH_LIMIT
+        over += want
+        assert jsontext.depth_over(text) == want == jsontext.depth_over(text.encode()), text[:200]
+        assert jsontext.depth_over(text.encode("utf-16")) == want
+    assert 300 < over < 1_400, over
