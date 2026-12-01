@@ -1648,14 +1648,20 @@ def _all_ranks_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
         # Drifts between ranks the judge saw and did not raise, and steps it left not compared, for a column not read
         # (`judge._hold_back`): counted, with their steps, in one bounded line; the all-ranks view lists the first.
         said = []
-        for key, what in (("not_raised", "difference{} between ranks seen and not raised"),
-                          ("not_compared", "step{} left not compared")):
+        for key in ("not_raised", "not_compared"):
             block = withheld.get(key)
-            if isinstance(block, Mapping) and isinstance(block.get("count"), int):
-                many = block["count"] != 1
-                steps = (f"step {block['first_step']}" if block.get("first_step") == block.get("last_step")
-                         else f"steps {block.get('first_step')} to {block.get('last_step')}")
-                said.append(f"{block['count']} {what.format('s' if many else '')} ({steps})")
+            if not (isinstance(block, Mapping) and isinstance(block.get("count"), int)):
+                continue
+            steps = (f"step {block['first_step']}" if block.get("first_step") == block.get("last_step")
+                     else f"steps {block.get('first_step')} to {block.get('last_step')}")
+            if key == "not_compared":
+                said.append(f"{block['count']} step{'s' if block['count'] != 1 else ''} left not compared ({steps})")
+                continue
+            spreads = block.get("spreads") if isinstance(block.get("spreads"), int) else 0
+            parts = [f"{n} {one if n == 1 else many}" for n, one, many in (
+                (block["count"] - spreads, "difference between ranks", "differences between ranks"),
+                (spreads, "gathered spread over the tolerance", "gathered spreads over the tolerance")) if n]
+            said.append(f"{' and '.join(parts)} seen and not raised ({steps})")
         if said:
             row["replica_not_raised"] = (" and ".join(said) + ", for a column not read; the all-ranks view lists the"
                                          " first, and every one is in the run's status")

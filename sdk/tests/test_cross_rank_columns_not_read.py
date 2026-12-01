@@ -971,7 +971,8 @@ def test_what_a_view_says_of_drifts_not_raised_is_bounded(withheld_stores):
             assert copies <= 2, (count, reader, copies)
             assert copies >= 1 and words.count("and not raised, because") == listed * copies, (count, reader)
             if count > ev.NOT_RAISED_LISTED:
-                assert f"{count - listed} more differences were not raised so, at steps" in words, (count, reader)
+                assert (f"{count - listed} more drifts were not raised for a row not read, all of them between steps"
+                        in words), (count, reader)
                 assert "every one is in the run's status" in words
         line = f"{count} difference{'s' if count != 1 else ''} between ranks seen and not raised"
         assert line in said[count]["runs"] and line in said[count]["runs --json"]
@@ -1101,6 +1102,16 @@ def test_a_gathered_spread_whose_extra_json_was_not_read_through_a_real_server(t
     view = ev.all_ranks_evidence(folder)
     assert not [g for g in view["incident_groups"] if g["incident"]["kind"] == "replica_drift"]
     assert view["run_state"]["state"] != "unhealthy", view["run_state"]
+    # runs names it as what it is: a gathered spread, not a difference between ranks.
+    import os
+    import subprocess
+    import sys
+
+    done = subprocess.run([sys.executable, "-m", "tensorquill", "runs", str(store), "--json"], capture_output=True,
+                          text=True, timeout=300, cwd=tmp_path,
+                          env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")})
+    assert "1 gathered spread over the tolerance seen and not raised (step 60)" in done.stdout, done.stdout[-2000:]
+    assert "difference between ranks" not in done.stdout
 
 
 def _spread_lists() -> dict[str, list[dict]]:

@@ -4452,8 +4452,10 @@ def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
                 "not_read": rows[:NOT_READ_ROWS_LISTED],
                 **({"not_read_count": len(rows)} if len(rows) > NOT_READ_ROWS_LISTED else {}),
             })
+        spreads = sum(1 for e in entries if e.get("source") == "replica_spread")
         out[key] = {"count": len(entries), "first_step": min(steps) if steps else None,
-                    "last_step": max(steps) if steps else None, "listed": listed}
+                    "last_step": max(steps) if steps else None, "listed": listed,
+                    **({"spreads": spreads} if spreads else {})}
     if not out:
         return None
     out["whole_lists"] = _WHOLE_LISTS
@@ -4485,15 +4487,17 @@ def _withheld_words(summary: Mapping[str, Any]) -> str:
         said.append(f"a difference between ranks {ranks(entry)} was seen at step {entry.get('step')} and not raised,"
                     f" because {rows(entry)}")
     if held and held["count"] > len(held.get("listed") or ()):
-        said.append(f"{held['count'] - len(held['listed'])} more differences were not raised so, at steps"
-                    f" {held['first_step']} to {held['last_step']} in all")
+        more = held["count"] - len(held["listed"])
+        said.append(f"{more} more drift{'s were' if more != 1 else ' was'} not raised for a row not read, all of them"
+                    f" between steps {held['first_step']} and {held['last_step']}")
     left = summary.get("not_compared") or {}
     for entry in left.get("listed") or ():
         said.append(f"the observations of ranks {ranks(entry)} at step {entry.get('step')} were left"
                     f" {str(entry.get('coverage') or 'not compared').replace('_', ' ')}, because {rows(entry)}")
     if left and left["count"] > len(left.get("listed") or ()):
-        said.append(f"{left['count'] - len(left['listed'])} more steps were left not compared so, at steps"
-                    f" {left['first_step']} to {left['last_step']} in all")
+        more = left["count"] - len(left["listed"])
+        said.append(f"{more} more step{'s were' if more != 1 else ' was'} left not compared for a row not read, all of"
+                    f" them between steps {left['first_step']} and {left['last_step']}")
     return "; ".join(said) + f"; every one is in {summary.get('whole_lists', _WHOLE_LISTS)}" if said else ""
 
 
