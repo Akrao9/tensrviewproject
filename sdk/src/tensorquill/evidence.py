@@ -4419,6 +4419,22 @@ def _cross_unread_check(kind: str, column: str, check: Mapping[str, Any],
             "not_read_ranks": ranks}
 
 
+def _not_raised_words(replica: Mapping[str, Any]) -> str:
+    """The judge's drifts from observations that it did not raise because a row their comparison reads could not be
+    read (`replica`'s `not_raised`, `judge._hold_back`), in words: each difference seen, at which step and between
+    which ranks, and the rank, column and step that withheld it. Empty when there is none."""
+    said = []
+    for entry in replica.get("not_raised") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        group = ", ".join(str(rank) for rank in entry.get("group") or ())
+        why = "; ".join(f"rank {row.get('rank')}'s {row.get('column')} could not be read at step {row.get('step')}"
+                        for row in entry.get("not_read") or () if isinstance(row, Mapping))
+        said.append(f"a difference between ranks {group} was seen at step {entry.get('step')} and not raised, because"
+                    f" {why or 'a row its comparison reads could not be read'}")
+    return "; ".join(said)
+
+
 def _cross_unread_not_checked(checks: Any, not_checked: list[dict[str, Any]]) -> None:
     """The `not_checked` entry of each cross-rank kind `_cross_unread_check` made `unavailable`, so the run reads
     `degraded` as for a rank's own column not read."""
@@ -8702,6 +8718,12 @@ def _fold_replica(
             # A rank whose observations or gathered spreads' scope could not be read on some steps (its extra_json)
             # was not compared there, whatever the steps that were compared show: not "sent no observation".
             checks["replica_drift"] = _cross_unread_check("replica_drift", "extra_json", checks["replica_drift"], unread)
+            withheld = _not_raised_words(replica)
+            if withheld:
+                checks["replica_drift"]["not_raised"] = [dict(e) for e in replica["not_raised"] if isinstance(e, Mapping)]
+                checks["replica_drift"]["reason"] += "; " + withheld
+                # The same words at the view's top level, for a reader that shows no kind's reason (`runs`).
+                evidence["replica_not_raised"] = withheld
         gap = replica_not_checked(checks["replica_drift"])
         if gap is not None:
             not_checked.append(gap)

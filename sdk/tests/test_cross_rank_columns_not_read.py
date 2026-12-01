@@ -279,12 +279,12 @@ def _launch_case() -> list[dict]:
 
 
 def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_checked():
-    """The comparison reads every row of every attempt: a launch is kept by the first attempt that names it, and a
-    later attempt's rows under it are set aside (`fixtures/replica/no_incident_cases.json`,
-    `launch_read_from_an_earlier_start`: no drift). With rank 1's first row, the one attempt 1 keeps the old launch
-    by, not read, rank 1's later row under that launch took its place and was compared with rank 0's earlier row: a
-    drift at step 99 from the gap. Now no drift is raised from a step a rank of its group could not be read on (it is
-    under `not_raised`, with the ranks), and replica_drift reads not checked."""
+    """A launch is kept by the first attempt that names it, and a later attempt's rows under it are set aside
+    (`fixtures/replica/no_incident_cases.json`, `launch_read_from_an_earlier_start`: no drift). With rank 1's first
+    row, the one attempt 1 keeps the old launch by, not read, rank 1's later row under that launch took its place and
+    was compared with rank 0's earlier row: a drift at step 99 from the gap. It is not raised (it is under
+    `not_raised`, with the row that withheld it), replica_drift reads not checked, and the kind's reason says what
+    was seen and why it was not raised."""
     from test_columns_not_read import unreadable
 
     from tensorquill import judge as jd
@@ -296,10 +296,13 @@ def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_check
     made, got = _judged_view(unreadable(records, {first_of_rank_1}, "extra_json"))
     assert made["replica"]["replica_drift"] == []
     [held] = made["replica"]["not_raised"]
-    assert (held["step"], held["not_read_ranks"]) == (99, [1])
+    assert (held["step"], held["not_read"]) == (99, [{"rank": 1, "column": "extra_json", "step": 99}])
     assert not [i for i in got["run_incidents"] if i["kind"] == "replica_drift"]
     check = got["kind_checks"]["replica_drift"]
     assert (check["value"], check["check"]) == ("unavailable", "columns_not_read")
+    assert check["not_raised"] == [held]
+    assert check["reason"].endswith("a difference between ranks 0, 1 was seen at step 99 and not raised, because rank"
+                                    " 1's extra_json could not be read at step 99")
     # Without holding it back, the gap raised a drift: what the rule is for.
     kept = jd._hold_back
     try:
@@ -310,9 +313,12 @@ def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_check
     assert [i["step"] for i in made["replica"]["replica_drift"]] == [99]
 
 
-def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp_path, monkeypatch):
+@pytest.mark.parametrize("then", ["c804308", "b2cb4ea"])
+def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp_path, monkeypatch, then):
     """An object made by a judge before the cross-rank count of columns not read (its `made_with` without
-    `columns_not_read`, and no `columns_not_read`), with every report current and its `covers` matching: a judge
+    `columns_not_read`, and no `columns_not_read`, as at c804308), or before a drift was withheld only where its
+    comparison needed a row not read (`columns_not_read` 1, as at 2e5e789 and b2cb4ea), with every report current
+    and its `covers` matching: a judge
     started now makes it again at its first look, reading the ranks' parts, and carries rank 1's data_json not read;
     at its second look it reads no part and leaves the object as it is. A judge started after that, finding the
     object made with the mark, reads no part for it at its first look either."""
@@ -365,7 +371,8 @@ def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp
             assert time.monotonic() < deadline, "both ranks stored"
             time.sleep(0.1)
         # The judge as c804308 made the object.
-        before = {"drift_tolerance": ev.DRIFT_TOLERANCE, "duplicate_window": jd.DUPLICATE_WINDOW}
+        before = {"drift_tolerance": ev.DRIFT_TOLERANCE, "duplicate_window": jd.DUPLICATE_WINDOW,
+                  **({"columns_not_read": 1} if then == "b2cb4ea" else {})}
         made_now = jd._object
 
         def made_then(*args, **kwargs):
@@ -403,3 +410,228 @@ def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp
         process.send_signal(signal.SIGTERM)
         process.wait(60)
         process.stdout.close()
+
+
+def _observed_pair(steps: int = 151) -> list[dict]:
+    """Two ranks, observations at steps 49 (equal) and 99 (rank 1's `w` off)."""
+    out = []
+    for rank in (0, 1):
+        for s in range(steps):
+            record = {"schema_version": 1, "run_id": "pair", "rank": rank, "attempt": 1, "step": s, "ts": 1000.0 + s,
+                      "grad_norm": 1.0}
+            if s in (49, 99):
+                record["replica"] = {"v": 1, "launch": "L", "group": [0, 1], "device": "cuda", "projection": "name-v1",
+                                     "params": {"w": {"shape": [8], "dtype": "float32",
+                                                      "fp": [3.6 if (rank, s) == (1, 99) else 3.5, -1.25, 0.75]}}}
+            out.append(record)
+    return out
+
+
+def test_a_row_the_comparison_does_not_read_never_withholds_a_drift():
+    """Rank 1's extra_json not read only at steps 0 and 150, neither of which the comparison at step 99 reads (both
+    ranks' rows at 99 were read, and rank 1 has one attempt): the drift at 99 is raised, as it is with every row read,
+    beside replica_drift read not checked. Before Dec 1, 2026 every step between a rank's lowest and highest row not
+    read was withheld."""
+    from test_columns_not_read import unreadable
+
+    records = _observed_pair()
+    at = {(r["rank"], r["step"]): place for place, r in enumerate(records)}
+    clean, _ = _judged_view(records)
+    for places in ({at[1, 0], at[1, 150]}, {at[1, 0]}, {at[1, 150]}):
+        made, got = _judged_view(unreadable(records, places, "extra_json"))
+        assert made["replica"]["replica_drift"] == clean["replica"]["replica_drift"] != []
+        assert "not_raised" not in made["replica"]
+        assert [i["step"] for i in got["run_incidents"] if i["kind"] == "replica_drift"] == [99]
+        assert got["kind_checks"]["replica_drift"]["value"] == "unavailable"
+
+
+def _drifts(made: dict) -> list[tuple]:
+    return [(e["step"], e["launch"], tuple(e["group"]), tuple(e.get("parameters") or ()))
+            for e in made["replica"]["replica_drift"] if e.get("source") == "replica"]
+
+
+def _reads(records: list[dict], place: int, drift: tuple) -> bool:
+    """Whether the comparison of `drift` (step, launch, group) reads the row at `place`, worked out here from the
+    readable records on their own: a row at the drift's step, of any rank; or, for a rank of its group, a row of an
+    attempt that first came before the attempt keeping the launch for it (the attempt of its first row, in the order
+    written, that names the launch), since such a row may have named the launch first. A row of the keeping attempt
+    itself, at another step, changes nothing the comparison takes."""
+    row, (step, launch, group, _) = records[place], drift
+    if row["step"] == step:
+        return True
+    rank = row["rank"]
+    if rank not in group:
+        return False
+    own = [(at, r) for at, r in enumerate(records) if r["rank"] == rank]
+    first = next(((at, r) for at, r in own if (r.get("replica") or {}).get("launch") == launch), None)
+    if first is None:
+        return False
+    seen = []
+    for at, r in own:
+        if r.get("attempt", 0) not in seen:
+            seen.append(r.get("attempt", 0))
+    attempt = row.get("attempt", 0)
+    return attempt != first[1].get("attempt", 0) and seen.index(attempt) < seen.index(first[1].get("attempt", 0))
+
+
+def _restarted_under_one_launch() -> list[dict]:
+    """Rank 0 under launch L to step 99, observations at 49 and 99; rank 1's attempt 1 to step 60 under L (an
+    observation at 49, equal), then its attempt 2 from step 50 still naming L (it read the launch an earlier start
+    left), its observation at 99 off. Attempt 1 keeps L for rank 1, so attempt 2's row at 99 is set aside: no drift."""
+    def observation(off: float) -> dict:
+        return {"v": 1, "launch": "L", "group": [0, 1], "device": "cuda", "projection": "name-v1",
+                "params": {"w": {"shape": [8], "dtype": "float32", "fp": [3.5 + off, -1.25, 0.75]}}}
+
+    out = []
+    for rank, attempt, steps in ((0, 1, range(100)), (1, 1, range(61)), (1, 2, range(50, 100))):
+        for s in steps:
+            record = {"schema_version": 1, "run_id": "again", "rank": rank, "attempt": attempt, "step": s,
+                      "ts": 1000.0 + attempt * 1000 + s, "grad_norm": 1.0}
+            if s in (49, 99):
+                record["replica"] = observation(0.1 if (rank, attempt, s) == (1, 2, 99) else 0.0)
+            out.append(record)
+    return out
+
+
+def test_the_row_that_keeps_a_launch_for_a_rank_not_read_withholds_the_drift_it_lets_through():
+    """Rank 1's observation at step 49 of attempt 1, the row by which attempt 1 keeps launch L for it, not read:
+    attempt 2's row at 99 under L, set aside on the readable records, would then be compared with rank 0's and drift.
+    That drift is not raised: the row not read is of an attempt that came before the one now keeping L. A row of
+    attempt 2 not read at another step withholds nothing."""
+    from test_columns_not_read import unreadable
+
+    records = _restarted_under_one_launch()
+    clean, _ = _judged_view(records)
+    assert _drifts(clean) == []
+    keeper = next(at for at, r in enumerate(records) if (r["rank"], r["attempt"], r["step"]) == (1, 1, 49))
+    made, got = _judged_view(unreadable(records, {keeper}, "extra_json"))
+    assert _drifts(made) == []
+    [held] = made["replica"]["not_raised"]
+    assert (held["step"], held["not_read"]) == (99, [{"rank": 1, "column": "extra_json", "step": 49}])
+    assert "rank 1's extra_json could not be read at step 49" in got["kind_checks"]["replica_drift"]["reason"]
+
+
+def _replica_lists() -> list[tuple[str, list[dict]]]:
+    from test_rank_judge import _fixture_sets
+
+    found = [("two ranks, a drift at 99", _observed_pair(120)), ("launch_read_from_an_earlier_start", _launch_case()),
+             ("rank 1 restarted under one launch", _restarted_under_one_launch())]
+    for name, records in _fixture_sets():
+        if len({r.get("rank", 0) for r in records}) > 1 and any("replica" in r for r in records):
+            found.append((name, records))
+    return found
+
+
+def test_one_row_not_read_at_a_time_withholds_a_drift_only_where_its_comparison_reads_that_row():
+    """Every list of records of several ranks with observations in the shared cases, and the two above, with one
+    row's extra_json not read at a time: each drift raised on the readable records is raised again, unchanged, unless
+    its comparison reads that row (`_reads`), and then it is not raised; no drift is raised that the readable records
+    do not raise, and each one withheld is in `not_raised` and in the kind's reason."""
+    from test_columns_not_read import unreadable
+
+    lists = _replica_lists()
+    assert len(lists) >= 10
+    checked = withheld = raised = 0
+    for name, records in lists:
+        try:
+            clean, _ = _judged_view(records)
+        except (ValueError, KeyError):
+            continue  # records the detectors refuse as a whole
+        expected = _drifts(clean)
+        for place in range(len(records)):
+            made, got = _judged_view(unreadable(records, {place}, "extra_json"))
+            now = _drifts(made)
+            assert set(now) <= set(expected), (name, place, now, expected)
+            for drift in expected:
+                checked += 1
+                if _reads(records, place, drift):
+                    assert drift not in now, (name, place, drift)
+                    withheld += 1
+                else:
+                    assert drift in now, (name, place, drift)
+                    raised += 1
+            reason = got["kind_checks"]["replica_drift"].get("reason") or ""
+            for entry in made["replica"].get("not_raised", ()):
+                assert f"was seen at step {entry['step']} and not raised" in reason, (name, place, reason)
+    assert withheld > 5 and raised > 20, (checked, withheld, raised)
+
+
+WITHHELD = "a difference between ranks 0, 1 was seen at step 99 and not raised, because rank 1's extra_json could not be read at step 99"
+
+
+def test_every_reader_of_the_ranks_comparison_shows_a_drift_not_raised(tmp_path):
+    """Through a real server and its judge: `launch_read_from_an_earlier_start` with rank 1's first row not readable.
+    The drift is not raised, and the all-ranks view in Python, the command line's all-ranks view (text and --json),
+    `runs` (text and --json), the compact file and the MCP server's all-ranks status each say what was seen and why
+    it was not raised. One rank's own view, and `compare`, which reads one rank of each run, compare no ranks, so they
+    show no comparison at all."""
+    import os
+    import subprocess
+    import sys
+
+    pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
+    from _judge_harness import HAS_BINARY, JudgedServer, judged
+
+    if not HAS_BINARY:
+        pytest.skip("tensorquill-server is not built")
+    records = _launch_case()
+    first = next(at for at, r in enumerate(records) if r["rank"] == 1)
+    store = tmp_path / "store"
+    server = JudgedServer(store, 0, "--flush-steps", "1", "--flush-seconds", "0.2", "--watchdog-seconds", "0.3")
+    run = records[0]["run_id"]
+    folder = store / "runs" / run
+    try:
+        for rank in (0, 1):
+            rows = []
+            for at, record in enumerate(records):
+                if record["rank"] == rank:
+                    row = flight.record_to_row(record)
+                    if at == first:
+                        row["extra_json"] = BAD
+                    rows.append(row)
+            for row in rows:  # one batch a row: each attempt as its own stream batch, in the order written
+                _put(server.endpoint, run, rank, [row])
+        deadline = time.monotonic() + 120
+        while "not_raised" not in ((ev.read_watchdog(folder / "watchdog.json") or {}).get("replica") or {}):
+            assert time.monotonic() < deadline, "the judge's object with not_raised:\n" + "\n".join(server.err[-20:])
+            time.sleep(0.1)
+    finally:
+        assert server.terminate() == 0
+    view = ev.all_ranks_evidence(folder)
+    assert WITHHELD in view["kind_checks"]["replica_drift"]["reason"]
+    assert any(WITHHELD in (e.get("reason") or "") for e in view["not_checked"])
+    assert not [i for i in view["run_incidents"] if i["kind"] == "replica_drift"]
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+
+    def command(*argv) -> str:
+        done = subprocess.run([sys.executable, "-m", "tensorquill", *argv], capture_output=True, text=True,
+                              timeout=300, cwd=tmp_path, env=env)
+        assert done.returncode == 0 and "Traceback" not in done.stderr, done.stdout + done.stderr
+        return done.stdout
+
+    said = {
+        "--rank all": command(str(folder), "--rank", "all", "-o", str(tmp_path / "all.json")),
+        "--rank all --json": (tmp_path / "all.json").read_text(encoding="utf-8"),
+        "runs": command("runs", str(store), "--json"),
+    }
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for rank in (0, 1):
+        (plain / f"{run}-plain.rank{rank}.jsonl").write_text("".join(
+            json.dumps({**r, "run_id": f"{run}-plain"}) + "\n" for r in records if r["rank"] == rank), encoding="utf-8")
+    said["runs text"] = command("runs", str(store))
+    # compare reads one rank of each run, and so shows no comparison of ranks: it says nothing of the drift either.
+    assert WITHHELD not in command("compare", str(folder), str(plain), "--rank", "1")
+    from tensorquill.compact import compact_evidence
+
+    said["compact"] = json.dumps(compact_evidence(json.loads(said["--rank all --json"])))
+    from test_mcp_server import Client
+
+    client = Client(folder, cwd=tmp_path, log=tmp_path / "mcp.log")
+    try:
+        client.initialize()
+        said["mcp"] = json.dumps(client.call("get_all_ranks_status"))
+    finally:
+        client.kill()
+    missing = [reader for reader, text in said.items() if WITHHELD not in text]
+    assert missing == [], {reader: said[reader][:1500] for reader in missing}

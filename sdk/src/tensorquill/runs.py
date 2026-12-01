@@ -1417,7 +1417,7 @@ def _with_freshness(row: dict[str, Any], block: Mapping[str, Any] | None) -> dic
     if block["why"] != "records_newer":
         row["run_state"] = "unknown"
         row["incidents"] = row["first_incident"] = row["kinds_checked"] = None
-        for key in ("ranks_with_incidents", "rank_incidents_not_known", "kinds_not_stated"):
+        for key in ("ranks_with_incidents", "rank_incidents_not_known", "kinds_not_stated", "replica_not_raised"):
             row.pop(key, None)
     return row
 
@@ -1643,6 +1643,9 @@ def _all_ranks_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
     row["kinds_checked"] = _kinds_checked(view.get("kind_checks"))
     if row["kinds_checked"] is None and isinstance(view.get("kind_checks_not_stated"), Mapping):
         row["kinds_not_stated"] = view["kind_checks_not_stated"].get("detail")
+    if isinstance(view.get("replica_not_raised"), str):
+        # A drift between ranks the judge saw and did not raise, for a column not read (`judge._hold_back`).
+        row["replica_not_raised"] = view["replica_not_raised"]
 
 
 DROPPED_ROWS_NOTE = (
@@ -2075,6 +2078,8 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
                              "files, which hold every record")
             if isinstance(row.get("freshness"), Mapping):
                 notes.append(f"{row['run_id']}: {freshness_text(row['freshness'])}")
+            if row.get("replica_not_raised"):
+                notes.append(f"{row['run_id']}: replica_drift not checked: {row['replica_not_raised']}")
             if row.get("rank_count_not_known"):
                 notes.append(f"{row['run_id']}: ranks not counted: {row['rank_count_not_known']}")
             if isinstance(row.get("dropped_rows"), Mapping):
