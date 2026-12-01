@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -204,3 +205,106 @@ def _data_checked() -> dict:
     checks = {kind: {"value": "not_configured", "enough_history": False} for kind in ev.SERVER_KINDS}
     checks[ev._DATA_KIND] = {"value": "checked", "enough_history": True, "records": 20}
     return checks
+
+
+# --- rows the comparisons do not read, and an object made before the mark -----------------------------------------
+
+
+def _judged_view(records):
+    """The cross-rank object the judge makes of `records` (several ranks), and the all-ranks view of it."""
+    from tensorquill import judge as jd
+
+    by_rank: dict[int, list] = {}
+    for record in records:
+        by_rank.setdefault(record["rank"], []).append(record)
+    crosses = {}
+    for rank, own in by_rank.items():
+        crosses[rank] = jd.RankCross(rank)
+        crosses[rank].feed(own)
+    made = jd.cross_rank_object(crosses, ev.DRIFT_TOLERANCE)
+    view = ev.combine_rank_evidence({rank: ev.build_evidence(own) for rank, own in by_rank.items()},
+                                    status=dict(made), status_expected=True)
+    return made, view
+
+
+def _resumed_batches() -> list[dict]:
+    """Two ranks: attempt 1 to step 19, then attempt 2 from step 15 (rows 15 to 19 of attempt 1 replaced); rank 1
+    draws rank 0's batch at step 10."""
+    out = []
+    for rank in (0, 1):
+        for attempt, steps in ((1, range(20)), (2, range(15, 25))):
+            for s in steps:
+                digest = f"{(0 if (rank, s) == (1, 10) else rank) * 1000 + attempt * 100 + s:016x}"
+                if (rank, s) == (1, 10):
+                    digest = f"{0 * 1000 + 100 + 10:016x}"
+                out.append({"schema_version": 1, "run_id": "dup", "rank": rank, "attempt": attempt, "step": s,
+                            "ts": 1000.0 + attempt * 100 + s, "grad_norm": 1.0,
+                            "data": {"batches": s + 1, "data_rank": rank, "batch_hash": digest}})
+    return out
+
+
+def test_data_json_not_read_only_on_replaced_rows_leaves_duplicate_batches_checked():
+    """The batches compared are those of the rows that count: data_json not read on rank 1's rows of attempt 1 that
+    attempt 2 replaced changes no batch compared, so the incident and the check are as with every row read."""
+    from test_columns_not_read import unreadable
+
+    records = _resumed_batches()
+    replaced = {at for at, r in enumerate(records) if r["rank"] == 1 and r["attempt"] == 1 and r["step"] >= 15}
+    clean_made, clean = _judged_view(records)
+    made, got = _judged_view(unreadable(records, replaced, "data_json"))
+    assert clean_made["duplicate_batches"] and made["duplicate_batches"] == clean_made["duplicate_batches"]
+    assert "columns_not_read" not in made["replica"]
+    assert got["kind_checks"]["duplicate_batches"] == clean["kind_checks"]["duplicate_batches"]
+    assert got["kind_checks"]["duplicate_batches"]["value"] == "checked"
+    # A rank read whole (its parts at a judge's start) counts as one fed part by part.
+    from tensorquill import judge as jd
+
+    marked = unreadable(records, replaced | {min(replaced) - 10}, "data_json")
+    fed = jd.RankCross(1)
+    fed.feed([r for r in marked if r["rank"] == 1])
+    whole = jd.RankCross.whole(1, [("part", [r for r in marked if r["rank"] == 1])])
+    step = records[min(replaced) - 10]["step"]
+    assert fed.unread == whole.unread == {"data_json": [1, step, step]}
+    # A row that counts is still counted.
+    made, got = _judged_view(marked)
+    assert made["replica"]["columns_not_read"]["1"]["data_json"]["records"] == 1
+    assert got["kind_checks"]["duplicate_batches"]["value"] == "unavailable"
+
+
+def _launch_case() -> list[dict]:
+    cases = json.loads((Path(__file__).parent / "fixtures" / "replica" / "no_incident_cases.json").read_text())["cases"]
+    [case] = [c for c in cases if c["name"] == "launch_read_from_an_earlier_start"] if isinstance(cases, list) \
+        else [cases["launch_read_from_an_earlier_start"]]
+    return case["records"]
+
+
+def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_checked():
+    """The comparison reads every row of every attempt: a launch is kept by the first attempt that names it, and a
+    later attempt's rows under it are set aside (`fixtures/replica/no_incident_cases.json`,
+    `launch_read_from_an_earlier_start`: no drift). With rank 1's first row, the one attempt 1 keeps the old launch
+    by, not read, rank 1's later row under that launch took its place and was compared with rank 0's earlier row: a
+    drift at step 99 from the gap. Now no drift is raised from a step a rank of its group could not be read on (it is
+    under `not_raised`, with the ranks), and replica_drift reads not checked."""
+    from test_columns_not_read import unreadable
+
+    from tensorquill import judge as jd
+
+    records = _launch_case()
+    made, got = _judged_view(records)
+    assert made["replica"]["replica_drift"] == [] and got["kind_checks"]["replica_drift"]["value"] == "checked"
+    first_of_rank_1 = next(at for at, r in enumerate(records) if r["rank"] == 1)
+    made, got = _judged_view(unreadable(records, {first_of_rank_1}, "extra_json"))
+    assert made["replica"]["replica_drift"] == []
+    [held] = made["replica"]["not_raised"]
+    assert (held["step"], held["not_read_ranks"]) == (99, [1])
+    assert not [i for i in got["run_incidents"] if i["kind"] == "replica_drift"]
+    check = got["kind_checks"]["replica_drift"]
+    assert (check["value"], check["check"]) == ("unavailable", "columns_not_read")
+    # Without holding it back, the gap raised a drift: what the rule is for.
+    kept = jd._hold_back
+    try:
+        jd._hold_back = lambda *_: None
+        made, _ = _judged_view(unreadable(records, {first_of_rank_1}, "extra_json"))
+    finally:
+        jd._hold_back = kept
+    assert [i["step"] for i in made["replica"]["replica_drift"]] == [99]

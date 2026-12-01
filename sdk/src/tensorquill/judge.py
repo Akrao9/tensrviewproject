@@ -391,17 +391,22 @@ class RankCross:
         step = record["step"]
         if not isinstance(step, int):
             return
-        mark = record.get(COLUMNS_NOT_READ)
-        if isinstance(mark, ColumnsNotRead):
-            for column in mark:
-                if column in _ev.CROSS_RANK_COLUMNS:
-                    seen = self.unread.setdefault(column, [0, step, step])
-                    seen[0], seen[1], seen[2] = seen[0] + 1, min(seen[1], step), max(seen[2], step)
+        # The ranks' comparison of observations reads every row of every attempt (a launch is kept by the first attempt
+        # that names it, and a later one's rows are read to be set aside), so extra_json not read on any row counts.
+        self.note_unread([record], "extra_json")
         held = self.attempts.setdefault(record.get("attempt", 0), [step, step, set()])
         held[0], held[1] = min(held[0], step), max(held[1], step)
         observation = _ev._observation(record)
         if observation is not None and isinstance(observation.get("launch"), str):
             held[2].add(observation["launch"])
+
+    def note_unread(self, records: Iterable[Mapping[str, Any]], column: str) -> None:
+        """Counts the records of `records` whose `column` the store's reader could not read (`unread`)."""
+        for record in records:
+            mark, step = record.get(COLUMNS_NOT_READ), record.get("step")
+            if isinstance(mark, ColumnsNotRead) and column in mark and isinstance(step, int):
+                seen = self.unread.setdefault(column, [0, step, step])
+                seen[0], seen[1], seen[2] = seen[0] + 1, min(seen[1], step), max(seen[2], step)
 
     def progress(self) -> list[tuple[int, int, frozenset[str]]]:
         """Each attempt's first step, newest step and launches, in the order the attempts came."""
@@ -411,7 +416,11 @@ class RankCross:
         training = [r for r in records if not is_scalar_record(r) and r.get("rank", 0) == self.rank]
         for record in training:
             self.reached(record)
-        self.hashed.extend(_hashed_steps(_ev.resolve_attempts(training)).get(self.rank, []))
+        resolved = _ev.resolve_attempts(training)
+        self.hashed.extend(_hashed_steps(resolved).get(self.rank, []))
+        # The batches compared are those of the rows that count: data_json not read on a row a later attempt
+        # replaced changes nothing the comparison reads.
+        self.note_unread(resolved, "data_json")
         self.pending.extend(_replica_part(r) for r in training if _observed(r))
         if name is not None:
             self.names.add(name)
@@ -692,7 +701,39 @@ def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: floa
         # The ranks whose batches or observations the store's reader could not read on some records: the readers call
         # the kind not checked (`evidence._cross_unread`). Under `replica`, the one key of the three that may hold more.
         replica_object["columns_not_read"] = unread
+        _hold_back(replica_object, {rank: cross.unread["extra_json"] for rank, cross in ranks.items()
+                                    if "extra_json" in cross.unread})
     return {"duplicate_batches": duplicates, "ranks_compared": compared, "replica": replica_object}
+
+
+def _hold_back(replica_object: dict[str, Any], unread: Mapping[int, list[int]]) -> None:
+    """Raises no drift from the ranks' observations on a step that a rank of its group could not be read on: an
+    observation whose row was not read is gone with its launch, so a later attempt's row under that launch can be
+    paired in its place (`fixtures/replica/no_incident_cases.json`, `launch_read_from_an_earlier_start`). Each such
+    entry of `replica_drift` (with its `attribution`) moves to `not_raised`, naming the ranks; the step's rows not
+    read lie between a rank's lowest and highest step not read (`unread`, rank to [records, lowest, highest])."""
+    if not unread:
+        return
+
+    def gap(entry: Mapping[str, Any]) -> list[int]:
+        step = entry.get("step")
+        return [rank for rank in entry.get("group") or () if rank in unread and isinstance(step, int)
+                and unread[rank][1] <= step <= unread[rank][2]]
+
+    kept, held = [], []
+    for entry in replica_object.get("replica_drift") or ():
+        ranks = gap(entry) if isinstance(entry, Mapping) and entry.get("source") == "replica" else []
+        (held if ranks else kept).append(entry)
+        if ranks:
+            held[-1] = {**entry, "not_read_ranks": ranks}
+    if held:
+        replica_object["replica_drift"] = kept
+        replica_object["not_raised"] = held
+        gone = {(e.get("step"), e.get("launch"), tuple(e.get("group") or ())) for e in held}
+        if isinstance(replica_object.get("attribution"), list):
+            replica_object["attribution"] = [
+                e for e in replica_object["attribution"] if not isinstance(e, Mapping)
+                or (e.get("step"), e.get("launch"), tuple(e.get("group") or ())) not in gone]
 
 
 def cross_rank_object(ranks: Mapping[int, RankCross], tolerance: float) -> dict[str, Any]:
@@ -1459,13 +1500,20 @@ class _Whole:
             batch = _hashed(record)
             if batch is not None:
                 self.slim.append(batch)
+            mark = record.get(COLUMNS_NOT_READ)
+            if isinstance(mark, ColumnsNotRead) and "data_json" in mark:
+                # Kept slim too, so that it is counted only if its row counts once the attempts are resolved.
+                self.slim.append({"run_id": record.get("run_id"), "rank": rank, "attempt": key[1], "step": step,
+                                  COLUMNS_NOT_READ: ColumnsNotRead(data_json=mark["data_json"])})
             if _observed(record):
                 self.cross.pending.append(_replica_part(record))
             self.cross.reached(record)
         self.cross.names.add(name)
 
     def finish(self) -> RankCross:
-        self.cross.hashed.extend(_hashed_steps(_ev.resolve_attempts(self.slim)).get(self.rank, []))
+        resolved = _ev.resolve_attempts(self.slim)
+        self.cross.hashed.extend(_hashed_steps(resolved).get(self.rank, []))
+        self.cross.note_unread(resolved, "data_json")
         self.slim, self.firsts = [], {}
         return self.cross
 

@@ -6685,10 +6685,9 @@ def run_kind_checks(
                 " in the server's `ranks_compared`: it compares the ranks whose stores it has read since it started"
                 " (none right after a restart), and only batches with a batch hash")
     # A rank whose batches could not be read on some steps (its data_json, `CROSS_RANK_COLUMNS`) was not compared there.
-    unread = dict(_cross_unread(status, "data_json"))
-    for rank, own in rank_checks.items():
-        if rank not in unread and own[_DATA_KIND].get("check") == COLUMNS_NOT_READ_CHECK:
-            unread[rank] = {}
+    # Only from the judge's count (`_cross_unread`), which counts the rows the comparison reads: a rank's own data
+    # kinds also count the rows a later attempt replaced, which the resume rules read and this comparison does not.
+    unread = _cross_unread(status, "data_json")
     if unread:
         # Whatever the comparison of the batches read says: a rank none of whose batches could be read reads as
         # having none, which would leave one rank "with no peer" (not_configured) though two recorded batches.
