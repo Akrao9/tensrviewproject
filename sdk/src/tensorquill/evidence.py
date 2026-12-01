@@ -5087,51 +5087,44 @@ def thresholds_line(evidence: Mapping[str, Any]) -> str | None:
 
 # What a rank's `missing` report reads, by what the run's status says of the ranks with no current report. A server
 # with the judge's intake on (under `python -m tensorquill serve`) says the judge "has not yet reported" on them
-# (`JUDGE_PENDING` in server/src/watchdog.rs): the judge is running, and the reader must not send the user to
-# start it. Every other server (one started on its own, or an older one with `--no-detect`) gets the sentence
-# that names the command.
+# (`JUDGE_PENDING` in server/src/watchdog.rs). A status is what the server last wrote, and a server does not write
+# it again for a finished run, nor at its stop when that run finished (the status then says its server runs
+# however long ago it stopped), nor if it is killed. So the reader says only what the status said and when, in the
+# past tense: never that a judge or a server is running now, and never to start one (it cannot know that none
+# runs). Every other server (one started on its own, or an older one with `--no-detect`) gets the sentence that
+# names the command.
 MISSING_NO_JUDGE = ("the server holds no incidents.json for this rank: no judge has reported on it (python -m"
                     " tensorquill serve runs the judge beside the server)")
-MISSING_JUDGE_PENDING = ("the server holds no incidents.json for this rank yet: the judge beside it is running and has"
-                         " not reported on this rank yet")
+MISSING_JUDGE_PENDING = ("the server holds no incidents.json for this rank yet; when its status was written{written}"
+                         " a judge was attached and had not reported on it")
+MISSING_SERVER_STOPPED = ("the server holds no incidents.json for this rank; when its status was written{written} the"
+                          " server had stopped")
 _JUDGE_PENDING_WORDS = "which has not yet reported"
-# A server that has stopped, or whose status is too old for it to be still writing it, runs no judge beside it
-# that will report: the pending sentence is for a status that is fresh and says the server runs.
-MISSING_SERVER_STOPPED = ("the server holds no incidents.json for this rank: the server has stopped, so nothing"
-                          " reports on this rank until it runs again (python -m tensorquill serve runs the judge"
-                          " beside it)")
-MISSING_STATUS_OLD = ("the server holds no incidents.json for this rank, and the server's status was last written"
-                      " {age:.0f} s ago: the server is not writing it, so nothing says a judge runs beside it")
 _STATUS_UNREAD = object()
 
 
-def _written_long_ago(status: Any) -> float | None:
-    """Seconds since a status that says its server runs was written, when that is longer than its server would leave
-    it (`STATUS_STALE_FACTOR` times its `refresh_seconds`), whatever its summary says (a killed server's last status
-    can say `finished`); None otherwise, and for a status with no refresh period."""
-    if not isinstance(status, Mapping) or status.get("server_running") is not True:
-        return None
-    written, refresh = status.get("written_at_ms"), status.get("refresh_seconds")
-    if not isinstance(written, (int, float)) or not isinstance(refresh, (int, float)) or refresh <= 0:
-        return None
-    age = time.time() - written / 1000.0
-    return age if age > STATUS_STALE_FACTOR * refresh else None
+def _written(status: Mapping[str, Any]) -> str:
+    """When a status was written, by its own clock (`written_at_ms`), as the sentences put it: " (N s ago)"."""
+    stamp = status.get("written_at_ms")
+    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or not math.isfinite(stamp):
+        return ""
+    return f" ({max(0.0, time.time() - stamp / 1000.0):.0f} s ago)"
 
 
 def _missing_reason(folder: Path, status: Any = _STATUS_UNREAD) -> str:
     """The reason of a `missing` report of the rank folder `folder`, from the run's status (`status`, or the
     `watchdog.json` beside the folder, read only here when it is not given and a rank has parts and no report):
-    `MISSING_SERVER_STOPPED` for a server that has stopped, `MISSING_STATUS_OLD` for a status too old for its server
-    to be still writing it (`_status_age`: a server killed, say), `MISSING_JUDGE_PENDING` for a fresh status whose
-    server's judge has not reported on the rank, and `MISSING_NO_JUDGE` for any other."""
+    `MISSING_SERVER_STOPPED` for a status that says its server had stopped, `MISSING_JUDGE_PENDING` for one whose
+    judge had not reported on the rank, each with how long ago the status was written, and `MISSING_NO_JUDGE` for
+    any other (no status, a server on its own, an older one with `--no-detect`). The limit: a status cannot say
+    whether its server or its judge still runs, so neither sentence does."""
     if status is _STATUS_UNREAD:
         status = read_watchdog(folder.parent / "watchdog.json")
-    if isinstance(status, Mapping) and (status.get("summary") == "server_stopped" or status.get("server_running") is False):
-        return MISSING_SERVER_STOPPED
-    age = _written_long_ago(status)
-    if age is not None:
-        return MISSING_STATUS_OLD.format(age=age)
-    state = status.get("run_state") if isinstance(status, Mapping) else None
+    if not isinstance(status, Mapping):
+        return MISSING_NO_JUDGE
+    if status.get("summary") == "server_stopped" or status.get("server_running") is False:
+        return MISSING_SERVER_STOPPED.format(written=_written(status))
+    state = status.get("run_state")
     reasons = state.get("reasons") if isinstance(state, Mapping) else None
     number = rank_number(folder.name)
     for reason in reasons if isinstance(reasons, list) else ():
@@ -5140,7 +5133,7 @@ def _missing_reason(folder: Path, status: Any = _STATUS_UNREAD) -> str:
         ranks = reason.get("ranks")
         named = not isinstance(ranks, list) or number in ranks or len(ranks) >= LISTED_RANKS
         if named and _JUDGE_PENDING_WORDS in str(reason.get("detail") or ""):
-            return MISSING_JUDGE_PENDING
+            return MISSING_JUDGE_PENDING.format(written=_written(status))
     return MISSING_NO_JUDGE
 
 
