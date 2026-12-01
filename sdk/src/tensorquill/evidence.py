@@ -5095,13 +5095,43 @@ MISSING_NO_JUDGE = ("the server holds no incidents.json for this rank: no judge 
 MISSING_JUDGE_PENDING = ("the server holds no incidents.json for this rank yet: the judge beside it is running and has"
                          " not reported on this rank yet")
 _JUDGE_PENDING_WORDS = "which has not yet reported"
+# A server that has stopped, or whose status is too old for it to be still writing it, runs no judge beside it
+# that will report: the pending sentence is for a status that is fresh and says the server runs.
+MISSING_SERVER_STOPPED = ("the server holds no incidents.json for this rank: the server has stopped, so nothing"
+                          " reports on this rank until it runs again (python -m tensorquill serve runs the judge"
+                          " beside it)")
+MISSING_STATUS_OLD = ("the server holds no incidents.json for this rank, and the server's status was last written"
+                      " {age:.0f} s ago: the server is not writing it, so nothing says a judge runs beside it")
+_STATUS_UNREAD = object()
 
 
-def _missing_reason(folder: Path) -> str:
-    """The reason of a `missing` report of the rank folder `folder` (`MISSING_JUDGE_PENDING` or `MISSING_NO_JUDGE`),
-    from the run's status beside it: read only here, when a rank has parts and no report."""
-    status = read_watchdog(folder.parent / "watchdog.json")
-    state = status.get("run_state") if status else None
+def _written_long_ago(status: Any) -> float | None:
+    """Seconds since a status that says its server runs was written, when that is longer than its server would leave
+    it (`STATUS_STALE_FACTOR` times its `refresh_seconds`), whatever its summary says (a killed server's last status
+    can say `finished`); None otherwise, and for a status with no refresh period."""
+    if not isinstance(status, Mapping) or status.get("server_running") is not True:
+        return None
+    written, refresh = status.get("written_at_ms"), status.get("refresh_seconds")
+    if not isinstance(written, (int, float)) or not isinstance(refresh, (int, float)) or refresh <= 0:
+        return None
+    age = time.time() - written / 1000.0
+    return age if age > STATUS_STALE_FACTOR * refresh else None
+
+
+def _missing_reason(folder: Path, status: Any = _STATUS_UNREAD) -> str:
+    """The reason of a `missing` report of the rank folder `folder`, from the run's status (`status`, or the
+    `watchdog.json` beside the folder, read only here when it is not given and a rank has parts and no report):
+    `MISSING_SERVER_STOPPED` for a server that has stopped, `MISSING_STATUS_OLD` for a status too old for its server
+    to be still writing it (`_status_age`: a server killed, say), `MISSING_JUDGE_PENDING` for a fresh status whose
+    server's judge has not reported on the rank, and `MISSING_NO_JUDGE` for any other."""
+    if status is _STATUS_UNREAD:
+        status = read_watchdog(folder.parent / "watchdog.json")
+    if isinstance(status, Mapping) and (status.get("summary") == "server_stopped" or status.get("server_running") is False):
+        return MISSING_SERVER_STOPPED
+    age = _written_long_ago(status)
+    if age is not None:
+        return MISSING_STATUS_OLD.format(age=age)
+    state = status.get("run_state") if isinstance(status, Mapping) else None
     reasons = state.get("reasons") if isinstance(state, Mapping) else None
     number = rank_number(folder.name)
     for reason in reasons if isinstance(reasons, list) else ():
@@ -5123,6 +5153,7 @@ def read_server_report(
     starve_ratio: float | None = None,
     top_k: int | Mapping[str, int] | None = None,
     update_window: int | None = None,
+    status: Any = _STATUS_UNREAD,
 ) -> dict[str, Any]:
     """Read a rank's `incidents.json` from a server's store and say whether it can be used.
 
@@ -5144,7 +5175,9 @@ def read_server_report(
       from the one the server applied.
     - `nothing_stored`: no parts and no report yet.
     - `missing`: parts, but no report (no judge runs beside the server, `python -m tensorquill
-      serve`, or the moment between the first part and its report).
+      serve`, or the moment between the first part and its report). Its reason is read from the run's status:
+      `status`, the one a caller looking at many ranks read once, or else the `watchdog.json` beside the folder,
+      read only then (`_missing_reason`).
     - `behind`: the report stops before the newest stored part. Normal for a moment after
       each part; lasting, it means no judge runs or its judging failed, or the judge stopped
       between a part and its report.
@@ -5173,7 +5206,7 @@ def read_server_report(
     except FileNotFoundError:
         if stored is None and not unknown:
             return result("nothing_stored", "nothing is stored for this rank yet")
-        return result("missing", _missing_reason(folder))
+        return result("missing", _missing_reason(folder, status))
     except OSError as error:
         return result("unreadable", f"incidents.json cannot be read ({error})")
     except UnicodeDecodeError:
@@ -6261,6 +6294,7 @@ def _rank_look(
     thresholds: Mapping[str, Any],
     report_grace: float,
     now: float,
+    status: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """One rank's `read_server_report`, with the single-rank watcher's wait applied to it.
 
@@ -6272,7 +6306,7 @@ def _rank_look(
     if folder is None:
         memory.reset()
         return {"state": "nothing_stored", "reason": absent, "stored": None, "report": None}, False
-    look = read_server_report(folder, **thresholds)
+    look = read_server_report(folder, **thresholds, status=status)
     state = look["state"]
     in_grace = False
     if state == "current":
@@ -7377,7 +7411,8 @@ def _look_at_ranks(
     keys: list[tuple[int, Any]] = []
     for number in numbers:
         held = memory.setdefault(number, _RankMemory())
-        look, in_grace = _rank_look(folders.get(number), absent.get(number), held, thresholds, report_grace, now)
+        look, in_grace = _rank_look(folders.get(number), absent.get(number), held, thresholds, report_grace, now,
+                                    status)
         if look["state"] == "current":
             held.last_current_look = look
         elif in_grace and held.last_current_look is not None:
