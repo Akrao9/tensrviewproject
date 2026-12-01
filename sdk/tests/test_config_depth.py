@@ -7,8 +7,8 @@ for, so `runs` listed the run as uncategorized, and a dictionary that held itsel
 server's `run.json`), `list_runs` and `compare_runs`.
 
 The other writers that take values from the job write none nested: `session.log` refuses anything but a number or a
-one-element tensor, the trackers give names and numbers, the mirrored scalars are numbers, and the trigger's payload
-is made of the evidence's own blocks.
+one-element tensor, and the scalars mirrored from W&B or MLflow are numbers only (both held below). The trackers give
+names, and the trigger's payload is made of the evidence's own blocks: read in the code, not tested here.
 """
 
 from __future__ import annotations
@@ -104,3 +104,17 @@ def test_a_server_stores_the_manifest_of_a_config_5000_levels_deep(toy_moe, tmp_
     assert rows["deep"]["project"] == "deep"
     setup = tensorquill.compare_runs("deep", "other", source=store)["setup"]
     assert "config_not_known" not in setup
+
+
+def test_a_nested_value_logged_or_mirrored_is_never_written(toy_moe, tmp_path):
+    """`session.log` refuses a dictionary as a value before anything is recorded, and the mirror of a tracker's
+    logged values takes numbers only, so neither writes a nested value into a record."""
+    from tensorquill import mirror
+
+    with tensorquill.init(toy_moe, run_id="logged", routers={"router": 4}, every=2,
+                          sink=tensorquill.JsonlSink(tmp_path / "logged.rank0.jsonl")) as session:
+        with pytest.raises(TypeError):
+            session.log({"nested": _nest(150)})
+    assert mirror._number(_nest(150)) is mirror._MISSING and mirror._number([1.0]) is mirror._MISSING
+    taken = mirror._wandb_values(({"loss": 1.0, "nested": _nest(150)},), {})
+    assert [name for name, _ in taken] == ["loss"] and all(isinstance(v, (int, float)) for _, v in taken)

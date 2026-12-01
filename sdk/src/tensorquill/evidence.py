@@ -6696,7 +6696,9 @@ def run_kind_checks(
     for rank, own in rank_checks.items():
         if rank not in unread and own[_DATA_KIND].get("check") == COLUMNS_NOT_READ_CHECK:
             unread[rank] = {}
-    if unread and duplicates["value"] == "checked":
+    if unread:
+        # Whatever the comparison of the batches read says: a rank none of whose batches could be read reads as
+        # having none, which would leave one rank "with no peer" (not_configured) though two recorded batches.
         duplicates = _cross_unread_check("duplicate_batches", "data_json", duplicates, unread)
     checks["duplicate_batches"] = duplicates
     return {kind: checks[kind] for kind in INCIDENT_CLASSES}
@@ -8703,7 +8705,8 @@ def _fold_replica(
     if isinstance(checks, dict) and isinstance(checks.get("replica_drift"), Mapping):
         checks["replica_drift"] = replica_kind_check(checks["replica_drift"], replica, all_ranks=True)
         unread = _cross_unread({"replica": replica}, "extra_json")
-        if unread and checks["replica_drift"].get("value") in ("checked", "unavailable"):
+        value = checks["replica_drift"].get("value")
+        if unread and (value in ("checked", "unavailable") or (value == "not_configured" and replica.get("steps"))):
             # A rank whose observations or gathered spreads' scope could not be read on some steps (its extra_json)
             # was not compared there, whatever the steps that were compared show: not "sent no observation".
             checks["replica_drift"] = _cross_unread_check("replica_drift", "extra_json", checks["replica_drift"], unread)

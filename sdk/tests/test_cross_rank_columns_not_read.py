@@ -88,10 +88,14 @@ def _spreads(run: str, rank: int) -> list[dict]:
 
 
 CASES = {
-    # name: (records of a rank, the column not read on rank 1, its steps, the kind)
+    # name: (records of a rank, the column not read on rank 1, its steps, the kind); each on one step and on every
+    # step of rank 1 (where it reads as a rank with no batch or no observation at all)
     "dup": (_batches, "data_json", {10}, "duplicate_batches"),
     "obs": (_observed, "extra_json", {99}, "replica_drift"),
     "spread": (_spreads, "extra_json", {60}, "replica_drift"),
+    "dup-all": (_batches, "data_json", set(range(20)), "duplicate_batches"),
+    "obs-all": (_observed, "extra_json", set(range(100)), "replica_drift"),
+    "spread-all": (_spreads, "extra_json", set(range(70)), "replica_drift"),
 }
 
 
@@ -148,18 +152,20 @@ def test_a_rank_whose_column_could_not_be_read_leaves_the_cross_rank_kind_not_ch
     status, got = _view(store, f"{name}-bad")
     assert "columns_not_read" not in clean_status["replica"]
     assert clean["kind_checks"][kind]["value"] in ("checked", "unavailable")
-    if name != "spread":
+    if not name.startswith("spread"):
         assert clean["kind_checks"][kind]["value"] == "checked" and _found(clean, kind), clean["kind_checks"][kind]
     # The cross-rank object says which rank's column was not read, on which steps; the intake kept it.
     assert status["replica"]["columns_not_read"] == {"1": {column: {
         "records": len(steps), "first_step": min(steps), "last_step": max(steps), "kinds": [kind]}}}
     check = got["kind_checks"][kind]
     assert (check["value"], check["check"], check["not_read_ranks"]) == ("unavailable", "columns_not_read", [1]), check
-    assert f"rank 1 on 1 record (step {min(steps)})" in check["reason"]
+    where = f"step {min(steps)}" if len(steps) == 1 else f"steps {min(steps)} to {max(steps)}"
+    assert f"rank 1 on {len(steps)} record{'s' if len(steps) != 1 else ''} ({where})" in check["reason"]
+    assert not _found(got, kind) or name.startswith("spread"), got["run_incidents"]
     [entry] = [i for i in got["not_checked"] if i.get("kinds") == [kind] and i.get("check") == "columns_not_read"]
     assert (entry["column"], entry["ranks"]) == (column, [1])
     assert got["run_state"]["state"] == "degraded"
-    if name == "obs":
+    if name == "obs":  # every step of rank 1 unread: none compared
         # Step 49 was compared, step 99 could not be: not "rank 1 sent no observation".
         assert check["coverage"]["compared"] == 1 and not _found(got, kind)
 

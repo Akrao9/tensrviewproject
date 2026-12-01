@@ -215,15 +215,20 @@ def test_a_server_under_serve_not_reported_yet_then_stopped(tmp_path):
         assert server.terminate() == 0
         client.close()
     assert not (run / "rank=0" / "incidents.json").exists()
-    # The server's last write leaves a finished run's status as it was, and writes no status for a run the judge has
-    # sent no cross-rank object for: this one still says its server runs, until it is too old for that.
+    # The server's last write leaves a finished run's status as it was (the stream reads finished once the server
+    # ends it at its stop), so this one still says its server runs until it is too old for that. Either sentence of
+    # a server that does not run is right; the pending one never is.
+    def stopped_or_old(status):
+        return status["summary"] == "server_stopped" or ev._written_long_ago(status) is not None
+
     deadline = time.monotonic() + 30
-    while ev._written_long_ago(ev.read_watchdog(run / "watchdog.json")) is None:
+    while not stopped_or_old(ev.read_watchdog(run / "watchdog.json")):
         assert time.monotonic() < deadline
         time.sleep(0.1)
     said = _readers(run, tmp_path)
     for reader in ("read_server_report", "all_ranks_evidence", "--rank all"):
-        assert "the server's status was last written" in said[reader], (reader, said[reader][:600])
+        assert ev.MISSING_SERVER_STOPPED in said[reader] or "the server's status was last written" in said[reader], \
+            (reader, said[reader][:600])
     for reader, words in said.items():
         assert "is running and has not reported" not in words, (reader, words[:600])
 
