@@ -38,11 +38,15 @@ def _cut_at(levels: int):
     """What the manifest keeps of `_nest(levels)`."""
     if levels <= mf.CONFIG_DEPTH:
         return _nest(levels)
-    below = levels - mf.CONFIG_DEPTH
-    value = f"<cut: {below} more level{'s' if below != 1 else ''} of dict here, past the {mf.CONFIG_DEPTH} kept>"
+    value = f"<cut: a dict nested past the {mf.CONFIG_DEPTH} levels kept>"
     for _ in range(mf.CONFIG_DEPTH):
         value = {"a": value}
     return value
+
+
+DEEP_WORDS = (f"the config given to init is nested more than {mf.CONFIG_DEPTH} levels deep: the run manifest keeps"
+              f" {mf.CONFIG_DEPTH} levels and no dictionary or list inside itself, and each value cut is a text that"
+              " says so")
 
 
 @pytest.mark.parametrize("levels", DEPTHS)
@@ -54,8 +58,7 @@ def test_a_config_nested_deep_is_kept_to_32_levels_and_every_reader_takes_its_ma
     if levels <= mf.CONFIG_DEPTH:
         assert about == []
     else:
-        assert about == [f"the config given to init is nested {levels} levels deep: the run manifest keeps"
-                         f" {mf.CONFIG_DEPTH} levels, and each value past them is a text that says it was cut"]
+        assert about == [DEEP_WORDS]
     manifest = mf.read_manifest(tmp_path / "deep.run.json")
     assert manifest is not None and manifest["config"] == _cut_at(levels)
     sent, left_out = mf.manifest_to_send(manifest)
@@ -72,8 +75,12 @@ def test_a_config_that_holds_itself_is_cut_there(toy_moe, tmp_path):
     config = {"lr": 0.01, "inner": {"b": [1, 2]}}
     config["inner"]["back"] = config
     config["inner"]["b"].append(config["inner"]["b"])
-    with pytest.warns(RuntimeWarning, match="holds a dictionary or list inside itself"):
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
         run(toy_moe, tmp_path, "loop", project="deep", config=config)
+    assert [str(w.message) for w in said if "config given to init" in str(w.message)] == [
+        "the config given to init holds a dictionary or list inside itself: the run manifest keeps"
+        f" {mf.CONFIG_DEPTH} levels and no dictionary or list inside itself, and each value cut is a text that says so"]
     manifest = mf.read_manifest(tmp_path / "loop.run.json")
     assert manifest["config"] == {"lr": 0.01, "inner": {"b": [1, 2, "<cut: holds a list it is inside>"],
                                                         "back": "<cut: holds a dict it is inside>"}}
@@ -90,7 +97,7 @@ def test_a_server_stores_the_manifest_of_a_config_5000_levels_deep(toy_moe, tmp_
     store = tmp_path / "store"
     server = real_server(store)
     try:
-        with pytest.warns(RuntimeWarning, match="nested 5000 levels deep"):
+        with pytest.warns(RuntimeWarning, match=f"nested more than {mf.CONFIG_DEPTH} levels deep"):
             streamed(toy_moe, tmp_path, monkeypatch, server.endpoint, "deep", project="deep", name="deep",
                      config=_nest(5_000))
         streamed(toy_moe, tmp_path, monkeypatch, server.endpoint, "other", project="deep", name="other",
@@ -118,3 +125,31 @@ def test_a_nested_value_logged_or_mirrored_is_never_written(toy_moe, tmp_path):
     assert mirror._number(_nest(150)) is mirror._MISSING and mirror._number([1.0]) is mirror._MISSING
     taken = mirror._wandb_values(({"loss": 1.0, "nested": _nest(150)},), {})
     assert [name for name, _ in taken] == ["loss"] and all(isinstance(v, (int, float)) for _, v in taken)
+
+
+def test_what_lies_under_a_cut_is_never_read():
+    """A value past the levels kept is cut without reading what it holds: a dictionary there whose items raise, and a
+    million values under the cut, cost nothing; both a cut and a dictionary inside itself are said in one sentence."""
+    class Untouchable(dict):
+        def items(self):
+            raise AssertionError("read under a cut")
+
+        def values(self):
+            raise AssertionError("read under a cut")
+
+        def __iter__(self):
+            raise AssertionError("read under a cut")
+
+    config = {"wide": _nest(mf.CONFIG_DEPTH - 1)}
+    inner = config["wide"]
+    for _ in range(mf.CONFIG_DEPTH - 2):
+        inner = inner["a"]
+    inner["a"] = {"u": Untouchable(x=1), "many": [list(range(1_000))] * 1_000}
+    config["self"] = config
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        cleaned = mf.clean_config(config)
+    [words] = [str(w.message) for w in said]
+    assert words.startswith(f"the config given to init is nested more than {mf.CONFIG_DEPTH} levels deep and holds a"
+                            " dictionary or list inside itself:"), words
+    assert cleaned["self"] == "<cut: holds a dict it is inside>"

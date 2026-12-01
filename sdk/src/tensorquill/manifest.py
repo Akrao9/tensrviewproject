@@ -306,26 +306,13 @@ def resolve_name(argument: str | None, run_id: str | None, tracker: str | None =
 CONFIG_DEPTH = 32
 
 
-def _depth_below(value: Any) -> int:
-    """How many levels of dictionaries and lists `value` holds, itself included, read without recursion; a
-    dictionary or list already on the way down counts once."""
-    deepest, stack, seen = 0, [(value, 1)], set()
-    while stack:
-        item, depth = stack.pop()
-        if not isinstance(item, (Mapping, list, tuple)) or id(item) in seen:
-            continue
-        seen.add(id(item))
-        deepest = max(deepest, depth)
-        stack.extend((child, depth + 1) for child in (item.values() if isinstance(item, Mapping) else item))
-    return deepest
-
-
 def _plain(value: Any, depth: int = 1, above: frozenset[int] = frozenset(), cut: list[str] | None = None) -> Any:
     """A config value as JSON can hold it: numbers, strings, booleans and None as they are (a
     number that is not finite as its text), lists and dictionaries of those, anything else
     as its text. `depth` is the level `value` sits at (the config's own dictionary is 1): a dictionary or list at a
-    level past `CONFIG_DEPTH` is replaced by a text that says it was cut and how deep it went, and one that holds a
-    dictionary or list it is inside by a text that says so; each is noted in `cut`."""
+    level past `CONFIG_DEPTH` is replaced by a text that says it was cut there, and one that holds a dictionary or
+    list it is inside by a text that says so; each is noted in `cut`. What lies under a cut is not read at all, so a
+    cut costs nothing however much it held (its depth is not measured: that would walk every value under it)."""
     if value is None or isinstance(value, (bool, str, int)):
         return value
     if isinstance(value, float):
@@ -333,13 +320,12 @@ def _plain(value: Any, depth: int = 1, above: frozenset[int] = frozenset(), cut:
     if isinstance(value, (Mapping, list, tuple)):
         if id(value) in above:
             if cut is not None:
-                cut.append("a dictionary or list that holds itself")
+                cut.append("itself")
             return f"<cut: holds a {type(value).__name__} it is inside>"
         if depth > CONFIG_DEPTH:
-            below = _depth_below(value)
             if cut is not None:
-                cut.append(f"{depth - 1 + below} levels")
-            return f"<cut: {below} more level{'s' if below != 1 else ''} of {type(value).__name__} here, past the {CONFIG_DEPTH} kept>"
+                cut.append("deep")
+            return f"<cut: a {type(value).__name__} nested past the {CONFIG_DEPTH} levels kept>"
         inside = above | {id(value)}
         if isinstance(value, Mapping):
             return {str(k): _plain(v, depth + 1, inside, cut) for k, v in value.items()}
@@ -360,12 +346,10 @@ def clean_config(config: Any) -> dict[str, Any]:
     cut: list[str] = []
     cleaned = _plain(config, 1, frozenset(), cut)
     if cut:
-        deepest = [int(said.split()[0]) for said in cut if said.split()[0].isdigit()]
-        what = (f"nested {max(deepest)} levels deep" if deepest else "") + \
-            (" and " if deepest and len(deepest) != len(cut) else "") + \
-            ("holds a dictionary or list inside itself" if len(deepest) != len(cut) else "")
-        _say(f"the config given to init is {what}: the run manifest keeps {CONFIG_DEPTH} levels, and each value"
-             " past them is a text that says it was cut", stacklevel=3)
+        what = [words for kind, words in (("deep", f"is nested more than {CONFIG_DEPTH} levels deep"),
+                                          ("itself", "holds a dictionary or list inside itself")) if kind in cut]
+        _say(f"the config given to init {' and '.join(what)}: the run manifest keeps {CONFIG_DEPTH} levels and no"
+             " dictionary or list inside itself, and each value cut is a text that says so", stacklevel=3)
     return cleaned
 
 
