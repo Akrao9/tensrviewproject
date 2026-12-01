@@ -37,7 +37,6 @@ def serve_env(base: Path, **extra: str) -> dict[str, str]:
         env["TENSORQUILL_SERVER_BIN"] = str(BINARY)
     env["XDG_STATE_HOME"] = str(base / "state")
     env["XDG_CACHE_HOME"] = str(base / "cache")
-    env["PYTHONFAULTHANDLER"] = "1"  # a serve stopped by SIGABRT (a test's timeout) writes every thread's stack
     env.update(extra)
     return env
 
@@ -102,16 +101,24 @@ def servers_under(pid: int) -> list[int]:
     return [child for child, parent, _, command in processes() if parent == pid and "tensorquill-server" in command]
 
 
+# `python -m tensorquill` with faulthandler registered on SIGUSR1 first: the same module run as __main__ with the
+# same sys.argv (runpy sets argv[0] as -m does), and a stack dump on request. A test that gives up on a serve asks
+# for the dump with SIGUSR1 and then ends it with SIGKILL: no SIGABRT, which on macOS writes a crash report and puts
+# a "Python quit unexpectedly" window on the screen for each serve so ended.
+SERVE = [sys.executable, "-c", "import faulthandler, runpy, signal; faulthandler.register(signal.SIGUSR1, "
+         "all_threads=True); runpy.run_module('tensorquill', run_name='__main__', alter_sys=True)"]
+DUMP_STACKS = "import faulthandler, signal; faulthandler.register(signal.SIGUSR1, all_threads=True)"
+
+
 def stack_dump(process: subprocess.Popen) -> None:
-    """Ends `process` (a serve that did not stop) with SIGABRT, so that it writes each thread's stack to its stderr
-    (serve_env sets PYTHONFAULTHANDLER), and then with SIGKILL if it is still there 10 s later; its server, started
-    with --exit-with-parent, follows. The stderr reader is given a moment to take the dump."""
-    try:
-        process.send_signal(signal.SIGABRT)
-        process.wait(10)
-    except subprocess.TimeoutExpired:
+    """Asks `process` (a serve that did not stop, started with faulthandler on SIGUSR1: `SERVE`, `DUMP_STACKS`)
+    for each thread's stack on its stderr, gives it a second to write them, and ends it with SIGKILL; its server,
+    started with --exit-with-parent, follows. The stderr reader is given a moment to take the dump."""
+    if process.poll() is None:
+        process.send_signal(signal.SIGUSR1)
+        time.sleep(1.0)
         process.kill()
-        process.wait(10)
+    process.wait(10)
     time.sleep(0.5)
 
 
@@ -132,7 +139,7 @@ class Served:
                  env: dict[str, str] | None = None, wait: bool = True) -> None:
         self.base, self.records, self.store = base, records, store
         self.reads = base / f"reads-{time.monotonic_ns()}.jsonl"
-        command = [sys.executable, "-m", "tensorquill", "serve", "--records", str(records), "--store", str(store),
+        command = [*SERVE, "serve", "--records", str(records), "--store", str(store),
                    "--flush-seconds", "0.2", "--watchdog-seconds", "0.3", "--http-listen", "127.0.0.1:0",
                    "--judge-interval", str(interval), *extra]
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -249,7 +256,7 @@ class JudgedServer:
     def __init__(self, store: Path, port: int = 0, *extra: str, interval: float = 0.1,
                  env: dict[str, str] | None = None) -> None:
         base = Path(store).parent
-        command = [sys.executable, "-m", "tensorquill", "serve", "--listen", f"127.0.0.1:{port}", "--store", str(store),
+        command = [*SERVE, "serve", "--listen", f"127.0.0.1:{port}", "--store", str(store),
                    "--judge-interval", str(interval), *extra]
         if not any(arg == "--http-listen" or arg.startswith("--http-listen=") for arg in extra):
             command += ["--http-listen", "127.0.0.1:0"]  # never serve's fixed default: tests run side by side
