@@ -4453,9 +4453,12 @@ def _withheld_summary(replica: Mapping[str, Any]) -> dict[str, Any] | None:
                 **({"not_read_count": len(rows)} if len(rows) > NOT_READ_ROWS_LISTED else {}),
             })
         spreads = sum(1 for e in entries if e.get("source") == "replica_spread")
+        rest = [e["step"] for e in entries[NOT_RAISED_LISTED:] if isinstance(e.get("step"), int)
+                and not isinstance(e.get("step"), bool)]
         out[key] = {"count": len(entries), "first_step": min(steps) if steps else None,
                     "last_step": max(steps) if steps else None, "listed": listed,
-                    **({"spreads": spreads} if spreads else {})}
+                    **({"spreads": spreads} if spreads else {}),
+                    **({"more_first_step": min(rest), "more_last_step": max(rest)} if rest else {})}
     if not out:
         return None
     out["whole_lists"] = _WHOLE_LISTS
@@ -4486,18 +4489,20 @@ def _withheld_words(summary: Mapping[str, Any]) -> str:
             continue
         said.append(f"a difference between ranks {ranks(entry)} was seen at step {entry.get('step')} and not raised,"
                     f" because {rows(entry)}")
+    def more(block: Mapping[str, Any], one: str, many: str) -> str:
+        count = block["count"] - len(block.get("listed") or ())
+        first, last = block.get("more_first_step"), block.get("more_last_step")
+        where = f" at step {first}" if first == last else f" between steps {first} and {last}"
+        return f"{count} more {one if count == 1 else many} for a row not read{where if first is not None else ''}"
+
     if held and held["count"] > len(held.get("listed") or ()):
-        more = held["count"] - len(held["listed"])
-        said.append(f"{more} more drift{'s were' if more != 1 else ' was'} not raised for a row not read, all of them"
-                    f" between steps {held['first_step']} and {held['last_step']}")
+        said.append(more(held, "drift was not raised", "drifts were not raised"))
     left = summary.get("not_compared") or {}
     for entry in left.get("listed") or ():
         said.append(f"the observations of ranks {ranks(entry)} at step {entry.get('step')} were left"
                     f" {str(entry.get('coverage') or 'not compared').replace('_', ' ')}, because {rows(entry)}")
     if left and left["count"] > len(left.get("listed") or ()):
-        more = left["count"] - len(left["listed"])
-        said.append(f"{more} more step{'s were' if more != 1 else ' was'} left not compared for a row not read, all of"
-                    f" them between steps {left['first_step']} and {left['last_step']}")
+        said.append(more(left, "step was left not compared", "steps were left not compared"))
     return "; ".join(said) + f"; every one is in {summary.get('whole_lists', _WHOLE_LISTS)}" if said else ""
 
 
@@ -8103,17 +8108,18 @@ def _replica_drift(records: Iterable[Mapping[str, Any]], tolerance: float) -> di
 
 
 class _ReplicaDrift:
-    """`_replica_drift`'s state, fed records in step order: the first drift found, after which
-    nothing more is read."""
+    """`_replica_drift`'s state, fed records in step order: the first drift found, after which only the
+    spreads not raised (`not_raised`) are still read."""
 
     __slots__ = ("tolerance", "found", "not_raised", "not_raised_count", "not_raised_last")
 
     def __init__(self, tolerance: float) -> None:
         self.tolerance = tolerance
         self.found: dict[str, Any] | None = None
-        # The steps of spreads over the tolerance not raised, before the first drift raised, because their record's
-        # extra_json was not read: the store's reader takes a spread from extra_json over the typed column
-        # (`flight.row_to_record`), so the one read may not be the one the record held.
+        # The spreads over the tolerance not raised because their record's extra_json was not read (the store's reader
+        # takes a spread from extra_json over the typed column, `flight.row_to_record`, so the one read may not be the
+        # one the record held): the steps of the first five, and the count and last step of every one, past the first
+        # drift raised too.
         self.not_raised: list[int] = []  # the first `NOT_RAISED_LISTED`
         self.not_raised_count = 0
         self.not_raised_last: int | None = None
@@ -8124,8 +8130,8 @@ class _ReplicaDrift:
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_ReplicaDrift":
         tolerance = self.tolerance
         for record in records:
-            if self.found is not None:
-                break
+            if self.found is not None and not _extra_json_not_read(record):
+                continue  # past the first drift raised, only the spreads not raised are still counted
             spreads = _spread_table(record)
             if not spreads:
                 continue

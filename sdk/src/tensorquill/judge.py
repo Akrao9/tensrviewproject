@@ -391,8 +391,9 @@ class RankCross:
         self.unread_low: dict[Any, int] = {}
         self.unread_steps: set[int] = set()
         # Of its rows whose extra_json was read and whose gathered spread has no scope, each step's largest spread
-        # value (infinity for one not finite): what makes a drift from spreads with no scope at that step certain.
-        self.read_unscoped_worst: dict[int, float] = {}
+        # value of each parameter (infinity for one not finite): which parameters of a drift from spreads with no
+        # scope at that step are certain.
+        self.read_unscoped_worst: dict[int, dict[str, float]] = {}
 
     def reached(self, record: Mapping[str, Any]) -> None:
         step = record["step"]
@@ -402,11 +403,12 @@ class RankCross:
         # that names it, and a later one's rows are read to be set aside), so extra_json not read on any row counts.
         self.note_unread([record], "extra_json")
         if not _ev._extra_json_not_read(record) and _ev._spread_scope(record) is None:
-            table = _ev._held_spread_table(record)
-            values = [v for entry in (table or {}).values() for v in (_ev._spread_values(entry) or ())]
-            if values:
-                worst = max(v if math.isfinite(v) else math.inf for v in values)
-                self.read_unscoped_worst[step] = max(worst, self.read_unscoped_worst.get(step, -math.inf))
+            for name, entry in (_ev._held_spread_table(record) or {}).items():
+                values = _ev._spread_values(entry)
+                if values:
+                    worst = max(v if math.isfinite(v) else math.inf for v in values)
+                    held_worst = self.read_unscoped_worst.setdefault(step, {})
+                    held_worst[str(name)] = max(worst, held_worst.get(str(name), -math.inf))
         held = self.attempts.setdefault(record.get("attempt", 0), [step, step, set()])
         held[0], held[1] = min(held[0], step), max(held[1], step)
         observation = _ev._observation(record)
@@ -778,36 +780,45 @@ def _hold_back(replica_object: dict[str, Any], ranks: Mapping[int, RankCross]) -
         return
     tolerance = replica_object.get("tolerance")
     kept, held = [], []
-    withheld_unscoped: dict[int, list[dict[str, Any]]] = {}
     for entry in replica_object.get("replica_drift") or ():
-        rows: list[dict[str, Any]] = []
         if isinstance(entry, Mapping) and entry.get("source") == "replica":
             group = entry.get("group")
             rows = gaps.rows(entry.get("launch"), list(group) if isinstance(group, list) else None, entry.get("step"))
+            (held if rows else kept).append({**entry, "not_read": rows} if rows else entry)
         elif isinstance(entry, Mapping) and entry.get("source") == "replica_spread" and entry.get("launch") is None:
-            # A drift from gathered spreads with no scope. A spread's scope travels only in extra_json, so a row whose
-            # extra_json was not read has none, and its typed spread, which its extra_json can replace
-            # (`flight.row_to_record`), may not be the one it held: the drift is certain only when a row read, with no
-            # scope, is over the tolerance at that step; otherwise a row not read there withholds it. A drift from
-            # scoped spreads rests on rows read only, whose spreads are as written, and is never withheld.
+            # A drift from gathered spreads with no scope: its parameters are those over the tolerance on any row at
+            # the step with no scope, a row whose extra_json was not read among them. A spread's scope travels only
+            # in extra_json, so such a row has none (its spread may have been under a scope, another drift's), and
+            # its typed spread, which its extra_json can replace (`flight.row_to_record`), may not be the one it held.
+            # So the entry raised lists only the parameters a row read, with no scope, puts over the tolerance; the
+            # others, which only a row not read put there, are not raised but listed under `not_raised` with the rows
+            # not read at the step. A drift from scoped spreads rests on rows read only, whose spreads are as written,
+            # and is never withheld.
             step = entry.get("step")
-            certain = isinstance(tolerance, (int, float)) and any(
-                cross.read_unscoped_worst.get(step, -math.inf) > tolerance for cross in ranks.values())
-            rows = [] if certain else gaps.rows(None, None, step)
+            names = [str(name) for name in entry.get("parameters") or ()]
+            certain = {name for cross in ranks.values() for name, worst in cross.read_unscoped_worst.get(step, {}).items()
+                       if isinstance(tolerance, (int, float)) and worst > tolerance}
+            rows = gaps.rows(None, None, step) if any(name not in certain for name in names) else []
             if rows:
-                withheld_unscoped[step] = rows
-        if rows:
-            held.append({**entry, "not_read": rows})
+                raised = [name for name in names if name in certain]
+                if raised:
+                    kept.append({**entry, "parameters": raised})
+                held.append({**entry, "parameters": [name for name in names if name not in certain], "not_read": rows})
+            else:
+                kept.append(entry)
         else:
             kept.append(entry)
+    # The judgment on its own (`legacy`) of a row whose extra_json was not read, which can hold the spread read in
+    # place of its typed one: not raised, as `not_raised` says. A row read keeps its own.
+    for entry in replica_object.get("legacy") or ():
+        cross = ranks.get(entry.get("rank")) if isinstance(entry, dict) else None
+        if entry and entry.get("drift") and cross is not None and entry.get("step") in cross.unread_steps:
+            entry.update(drift=None, not_raised=True,
+                         not_read=[{"rank": entry["rank"], "column": "extra_json", "step": entry["step"]}])
     if held:
         replica_object["replica_drift"] = kept
         replica_object["not_raised"] = held
-        # The judgment of each such spread on its own (`legacy`) says it was not raised, as `not_raised` does.
-        for entry in replica_object.get("legacy") or ():
-            if isinstance(entry, dict) and entry.get("drift") and entry.get("step") in withheld_unscoped:
-                entry.update(drift=None, not_raised=True, not_read=withheld_unscoped[entry["step"]])
-        gone = {(e.get("step"), e.get("launch"), tuple(e.get("group") or ())) for e in held}
+        gone = {(e.get("step"), e.get("launch"), tuple(e.get("group") or ())) for e in held if e.get("source") == "replica"}
         if isinstance(replica_object.get("attribution"), list):
             replica_object["attribution"] = [
                 e for e in replica_object["attribution"] if not isinstance(e, Mapping)
@@ -1357,8 +1368,10 @@ class Judge:
         # drift only where its comparison needed a row not read (2), and lists the steps such a row left not compared
         # (3, both since Dec 1, 2026), and withholds a drift from a gathered spread as one from observations (4, Dec 1,
         # 2026), withholding one from spreads only where none read with no scope is over the tolerance and never one
-        # from scoped spreads (5, Dec 1, 2026), so one made before is made again at the first look.
-        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 5}
+        # from scoped spreads (5), and raising one with no scope with only the parameters a row read puts over the
+        # tolerance and the legacy entries of rows not read alone marked (6, both Dec 1, 2026), so one made before is
+        # made again at the first look.
+        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 6}
 
     def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
         """At the first look: whether the run's status holds a cross-rank object whose mark is what this judge would
