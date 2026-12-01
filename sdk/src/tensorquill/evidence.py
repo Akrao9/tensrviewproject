@@ -5764,12 +5764,24 @@ def _per_rank_run_state(evidence: Mapping[str, Any], status: Mapping[str, Any] |
     )
 
 
+def _refresh_seconds(value: Any) -> float | None:
+    """A status's `refresh_seconds` as a finite float (a bool as 0 or 1, as it was read before Dec 1, 2026), or None
+    for anything else, an integer too large for a float among them."""
+    if not isinstance(value, (int, float)):
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
 def _status_age(status: Mapping[str, Any] | None) -> float | None:
     """Seconds since a status that claims a running server was written, when that is too
     long ago for the server to be still writing it; None otherwise. A status with no
     `refresh_seconds` is from a server that wrote only on a change, and its age says nothing."""
     age = status_age_seconds((status or {}).get("written_at_ms"))
-    refresh = _finite((status or {}).get("refresh_seconds"))
+    refresh = _refresh_seconds((status or {}).get("refresh_seconds"))
     if not status or status.get("server_running") is not True or age is None:
         return None
     if status.get("summary") == "finished" or refresh is None or refresh <= 0:
@@ -5783,40 +5795,54 @@ class _StatusAgeTracker:
     On poll 1, when clocks agree, this matches `_status_age`. Once `written_at_ms` advances
     during watching, or fails to advance for `STATUS_STALE_FACTOR * refresh_seconds` of local
     monotonic time, staleness comes from `time.monotonic()` directly.
-    """
+
+    Whether the status changed is told by `written_at_ms` as it is, compared for equality and never used in
+    arithmetic (a NaN counts as equal to itself), so a status whose time is no time (`status_time_ms`: Infinity,
+    1e300, an integer too large for a float, a day ahead, before 2000) that stops changing is still old after twice
+    its refresh period by this tracker's own timer; only the wall clock's age on the first polls needs a time
+    (`_status_age`). Before Dec 1, 2026 such a status was never flagged."""
+
+    _NAN = object()
 
     def __init__(self) -> None:
-        self._written: int | float | None = None
+        self._written: Any = None
         self._seen_at: float | None = None
+        self._observed_live = False
+
+    def _reset(self) -> None:
+        self._written = None
+        self._seen_at = None
         self._observed_live = False
 
     def check(self, status: Mapping[str, Any] | None) -> float | None:
         if not status:
             return None
-        written, refresh = status_time_ms(status.get("written_at_ms")), _finite(status.get("refresh_seconds"))
+        written, refresh = status.get("written_at_ms"), status.get("refresh_seconds")
         if (
             status.get("server_running") is not True
             or status.get("summary") == "finished"
-            or written is None
-            or refresh is None
+            or not isinstance(written, (int, float))
+            or not isinstance(refresh, (int, float))
             or refresh <= 0
         ):
-            self._written = None
-            self._seen_at = None
-            self._observed_live = False
+            self._reset()
             return None
+        try:
+            stale_after = STATUS_STALE_FACTOR * float(refresh)
+        except OverflowError:  # a refresh period too large for a float: the status is never old by it
+            self._reset()
+            return None
+        key = self._NAN if isinstance(written, float) and written != written else written
         now = time.monotonic()
-        if self._written is None:
-            self._written = written
+        if self._seen_at is None:
+            self._written = key
             self._seen_at = now
             self._observed_live = False
-        elif written != self._written:
-            self._written = written
+        elif key != self._written:
+            self._written = key
             self._seen_at = now
             self._observed_live = True
-        assert self._seen_at is not None
         mono_age = now - self._seen_at
-        stale_after = STATUS_STALE_FACTOR * refresh
         if self._observed_live:
             return mono_age if mono_age > stale_after else None
         if mono_age > stale_after:
@@ -10162,9 +10188,9 @@ def run_end_line(evidence: Mapping[str, Any]) -> str | None:
     if not isinstance(end, Mapping):
         return None
     if end.get("state") == "closed":
-        when = end.get("closed_at")
-        at = (" at " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when))
-              if isinstance(when, (int, float)) and not isinstance(when, bool) else "")
+        when = end.get("closed_at")  # seconds: a time through `status_time_ms`, or none said
+        stamp = status_time_ms(when * 1000 if isinstance(when, (int, float)) and not isinstance(when, bool) else None)
+        at = " at " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp / 1000.0)) if stamp is not None else ""
         if end.get("outcome") == "raised":
             return f"Run end: the session was closed{at} by an exception ({end.get('exception', 'unknown')})."
         return f"Run end: the session closed the file{at}."
