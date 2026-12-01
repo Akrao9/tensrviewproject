@@ -308,3 +308,98 @@ def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_check
     finally:
         jd._hold_back = kept
     assert [i["step"] for i in made["replica"]["replica_drift"]] == [99]
+
+
+def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp_path, monkeypatch):
+    """An object made by a judge before the cross-rank count of columns not read (its `made_with` without
+    `columns_not_read`, and no `columns_not_read`), with every report current and its `covers` matching: a judge
+    started now makes it again at its first look, reading the ranks' parts, and carries rank 1's data_json not read;
+    at its second look it reads no part and leaves the object as it is. A judge started after that, finding the
+    object made with the mark, reads no part for it at its first look either."""
+    import secrets
+    import signal
+    import subprocess
+
+    pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
+    from _judge_harness import BINARY, HAS_BINARY, serve_env
+
+    from tensorquill import judge as jd
+
+    if not HAS_BINARY:
+        pytest.skip("tensorquill-server is not built")
+    store, token = tmp_path / "store", secrets.token_urlsafe(32)
+    process = subprocess.Popen(
+        [str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store), "--http-listen", "127.0.0.1:0",
+         "--flush-seconds", "0.2", "--watchdog-seconds", "0.2", "--catalog", "off"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        env=serve_env(tmp_path, TENSORQUILL_JUDGE_TOKEN=token))
+    endpoint = address = ""
+    for line in iter(process.stdout.readline, ""):
+        if line.startswith("tensorquill-server listening on "):
+            endpoint = "grpc://" + line.split()[-1]
+        elif line.startswith("tensorquill-server http on "):
+            address = line.split()[-1]
+        if endpoint and address:
+            break
+    folder = store / "runs" / "dup-bad"
+
+    def status():
+        return ev.read_watchdog(folder / "watchdog.json") or {}
+
+    def judged():
+        replica = status().get("replica") or {}
+        return all((replica.get("covers") or {}).get(str(r)) == [1, 19] for r in (0, 1))
+
+    def looks(judge, until, what):
+        deadline = time.monotonic() + 60
+        while not until():
+            assert time.monotonic() < deadline, f"no {what}"
+            judge.look()
+            time.sleep(0.2)
+
+    try:
+        for rank in (0, 1):
+            _put(endpoint, "dup-bad", rank, _rows(_batches("dup-bad", rank), "data_json" if rank else None, {10}))
+        deadline = time.monotonic() + 60
+        while not all(any((folder / f"rank={r}").glob("attempt=*/part-*-00000019.parquet")) for r in (0, 1)):
+            assert time.monotonic() < deadline, "both ranks stored"
+            time.sleep(0.1)
+        # The judge as c804308 made the object.
+        before = {"drift_tolerance": ev.DRIFT_TOLERANCE, "duplicate_window": jd.DUPLICATE_WINDOW}
+        made_now = jd._object
+
+        def made_then(*args, **kwargs):
+            found = made_now(*args, **kwargs)
+            found["replica"].pop("columns_not_read", None)
+            return found
+
+        monkeypatch.setattr(jd, "_object", made_then)
+        monkeypatch.setattr(jd.Judge, "made_with", lambda self: dict(before))
+        old = jd.Judge(store, address, token, interval=0.2)
+        looks(old, judged, "object from the earlier judge")
+        assert status()["replica"]["made_with"] == before and "columns_not_read" not in status()["replica"]
+        monkeypatch.undo()
+        reads: list = []
+        monkeypatch.setattr(jd, "PART_READS", reads)
+        new = jd.Judge(store, address, token, interval=0.2)
+        new.look()
+        first = len(reads)
+        deadline = time.monotonic() + 30
+        while "columns_not_read" not in (status().get("replica") or {}):
+            assert time.monotonic() < deadline, "the object made again"
+            time.sleep(0.1)
+        replica = status()["replica"]
+        assert replica["made_with"] == new.made_with() and replica["columns_not_read"] == {
+            "1": {"data_json": {"records": 1, "first_step": 10, "last_step": 10, "kinds": ["duplicate_batches"]}}}
+        new.look()
+        assert first > 0 and len(reads) == first, (first, len(reads))
+        time.sleep(0.6)
+        assert status()["replica"] == replica
+        third = jd.Judge(store, address, token, interval=0.2)
+        reads.clear()
+        third.look()
+        assert reads == [], reads
+    finally:
+        process.send_signal(signal.SIGTERM)
+        process.wait(60)
+        process.stdout.close()
