@@ -587,8 +587,9 @@ def test_a_resume_with_a_rank_one_part_behind_makes_no_remake_and_sends_the_obje
     """Three resumes, under a new launch (L2) and under the same one (L1): attempt 1,
     then attempt 2 back at an earlier step, written a part at a time with one rank a part behind the other. The
     trailing rank's attempt-1 steps never make it past the new launch's steps: no remake, every look at which a
-    rank got rows sends the object, and the object is the Python functions' on the files at every look; a look
-    reads its new parts, and the whole rank twice when a resume makes it a start-over."""
+    rank got rows sends the object, once its turn has come (an object slower to make than the interval waits ten
+    times as long, which a loaded machine meets), and the object is the Python functions' on the files at every look;
+    a look reads its new parts, and the whole rank twice when a resume makes it a start-over."""
     first, resume_at, last, every, chunk, lead = {
         "80 steps": (80, 40, 120, 10, 10, 0),
         "400 steps": (400, 200, 440, 10, 40, 0),
@@ -622,6 +623,12 @@ def test_a_resume_with_a_rank_one_part_behind_makes_no_remake_and_sends_the_obje
                 written[rank] = min(upto, len(chunks[rank]))
             wanted = {rank: sum(len(c) for c in chunks[rank][:written[rank]]) for rank in (0, 1)}
             _wait(lambda: all(_stored(server, rank) == wanted[rank] for rank in (0, 1)), "the written rows stored")
+            held = judge.runs.get(RUN)
+            if held is not None:
+                # An object that took longer than the judge's interval to make is made no sooner than ten times that
+                # long after (test_an_object_slower_than_the_interval_is_made_less_often_and_the_reports_go_meanwhile):
+                # a look before then sends none, whatever came. Each look here is one at which the object's turn came.
+                _wait(lambda: time.monotonic() >= held.next_at, "the object's turn", timeout=30)
             before_puts, before_reads = len(puts), len(jd.PART_READS)
             rebuilds = sum(judge.ranks[(RUN, r)].rebuilds for r in (0, 1) if (RUN, r) in judge.ranks)
             judge.look()
