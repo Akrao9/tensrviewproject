@@ -893,6 +893,25 @@ def _first(incidents: Iterable[Any]) -> dict[str, Any] | None:
     return {"kind": first.get("kind"), "step": first.get("step"), **since}
 
 
+def _below_precision(kind_checks: Any) -> dict[str, Any] | None:
+    """The stalls of weights held as 16-bit floats that the evidence shows and does not raise (`kind_checks.
+    stalled_weights.below_precision`): how many, from which step, with the ranks in a run of several; None for none."""
+    check = kind_checks.get("stalled_weights") if isinstance(kind_checks, Mapping) else None
+    below = check.get("below_precision") if isinstance(check, Mapping) else None
+    if not isinstance(below, Mapping):
+        return None
+    return {key: below[key] for key in ("count", "step", "ranks", "optimizer", "reason") if key in below}
+
+
+def _below_precision_text(found: Mapping[str, Any]) -> str:
+    from .evidence import optimizer_words
+
+    ranks = [rank for rank in found.get("ranks") or () if isinstance(rank, int)]
+    where = f" on rank{'s' if len(ranks) != 1 else ''} {', '.join(map(str, ranks))}" if ranks else ""
+    return (f"stalled_weights shows {found.get('count')} weight(s) held as 16-bit floats unchanged from step"
+            f" {found.get('step')}{where}, not an incident: {found.get('reason')}; {optimizer_words(found.get('optimizer'))}")
+
+
 def _kinds_checked(kind_checks: Any) -> dict[str, int] | None:
     if not isinstance(kind_checks, Mapping):
         return None
@@ -1202,6 +1221,8 @@ def _local_row_of(run: Mapping[str, Any], known: Mapping[str, Any] | None) -> di
     row["incidents"] = _by_class(incidents)
     row["first_incident"] = _first(incidents)
     row["kinds_checked"] = _kinds_checked(evidence.get("kind_checks"))
+    if (below := _below_precision(evidence.get("kind_checks"))) is not None:
+        row["below_precision"] = below
     return _with_freshness(row, freshness([(evidence, look, step)], step))
 
 
@@ -1417,7 +1438,8 @@ def _with_freshness(row: dict[str, Any], block: Mapping[str, Any] | None) -> dic
     if block["why"] != "records_newer":
         row["run_state"] = "unknown"
         row["incidents"] = row["first_incident"] = row["kinds_checked"] = None
-        for key in ("ranks_with_incidents", "rank_incidents_not_known", "kinds_not_stated", "replica_not_raised"):
+        for key in ("ranks_with_incidents", "rank_incidents_not_known", "kinds_not_stated", "replica_not_raised",
+                    "activation_not_raised", "activation_not_checked"):
             row.pop(key, None)
     return row
 
@@ -1641,6 +1663,8 @@ def _all_ranks_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
     _incident_cells(row, view)
     row["ranks_with_incidents"] = list(view.get("ranks_with_incidents") or ())
     row["kinds_checked"] = _kinds_checked(view.get("kind_checks"))
+    if (below := _below_precision(view.get("kind_checks"))) is not None:
+        row["below_precision"] = below
     if row["kinds_checked"] is None and isinstance(view.get("kind_checks_not_stated"), Mapping):
         row["kinds_not_stated"] = view["kind_checks_not_stated"].get("detail")
     withheld = ((view.get("kind_checks") or {}).get("replica_drift") or {}).get("not_raised")
@@ -1665,6 +1689,14 @@ def _all_ranks_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
         if said:
             row["replica_not_raised"] = (" and ".join(said) + ", for a column not read; the all-ranks view lists the"
                                          " first, and every one is in the run's status")
+    check = (view.get("kind_checks") or {}).get("replica_activation_mismatch")
+    if isinstance(check, Mapping) and check.get("value") == "unavailable" and isinstance(check.get("reason"), str):
+        # The activation compare was asked for and could not be made: why (a GPU, ranks whose buffers differed).
+        row["activation_not_checked"] = check["reason"]
+    if isinstance(view.get("activation_not_raised"), str):
+        # A difference in the ranks' activations the judge saw and did not raise, for the same reason
+        # (`judge._probe_object`), said bounded (`activation_compare.not_raised_words`).
+        row["activation_not_raised"] = view["activation_not_raised"]
 
 
 DROPPED_ROWS_NOTE = (
@@ -1898,6 +1930,8 @@ def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
         return row
     row["run_state"] = (view.get("run_state") or {}).get("state")
     _incident_cells(row, view)
+    if (below := _below_precision(view.get("kind_checks"))) is not None:
+        row["below_precision"] = below
     # One rank: the count is that rank's own evidence, as before the all-ranks view said what
     # was checked, and the row names the rank.
     if judged:
@@ -2099,6 +2133,12 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
                 notes.append(f"{row['run_id']}: {freshness_text(row['freshness'])}")
             if row.get("replica_not_raised"):
                 notes.append(f"{row['run_id']}: replica_drift not checked: {row['replica_not_raised']}")
+            if isinstance(row.get("below_precision"), Mapping):
+                notes.append(f"{row['run_id']}: {_below_precision_text(row['below_precision'])}")
+            if row.get("activation_not_checked") and not row.get("activation_not_raised"):
+                notes.append(f"{row['run_id']}: replica_activation_mismatch not checked: {row['activation_not_checked']}")
+            if row.get("activation_not_raised"):
+                notes.append(f"{row['run_id']}: replica_activation_mismatch not checked: {row['activation_not_raised']}")
             if row.get("rank_count_not_known"):
                 notes.append(f"{row['run_id']}: ranks not counted: {row['rank_count_not_known']}")
             if isinstance(row.get("dropped_rows"), Mapping):

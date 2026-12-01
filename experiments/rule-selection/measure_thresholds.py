@@ -479,9 +479,12 @@ def measure_stall(rows: list[dict]) -> dict:
     out = {"checks": checks, "checks_with_grads": with_grads}
     if not checks:
         return out
-    out["longest"] = longest(lambda n: ev.detect_stalled_weights(rows, steps=n) is not None, checks)
+    # The streak rule itself, every stall an incident: since Dec 1, 2026 a stall of a weight held as a 16-bit float is
+    # shown apart by default, which would leave the BF16 captures with nothing to measure here.
+    out["longest"] = longest(lambda n: ev.detect_stalled_weights(rows, steps=n, below_precision="incident") is not None,
+                             checks)
     for n in STALL_STEPS:
-        hit = ev.detect_stalled_weights(rows, steps=n)
+        hit = ev.detect_stalled_weights(rows, steps=n, below_precision="incident")
         out[f"fires@{n}"] = (hit["step"], hit["stalled_total"]) if hit else None
         out[f"onsets@{n}"] = [(o["step"], o["stalled"], o["trained_before"]) for o in hit["onsets"]] if hit else []
     return out

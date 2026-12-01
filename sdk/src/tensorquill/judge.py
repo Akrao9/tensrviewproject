@@ -42,6 +42,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
+from . import activation_compare as _ac
 from . import evidence as _ev
 from .jsontext import loads as _json_loads
 from .data_checks import (
@@ -90,7 +91,10 @@ INSTALL_HINT = "pip install tensorquill-server"
 # 6 (Nov 30, 2026, the one-engine work): the Rust detectors and `detect` are gone from the server; the
 # detectors run in Python only, and a server's reports come from the judge through its intake. Until then the
 # number lived in the SDK's server_detect.py, which went with the Rust detectors.
-PROTOCOL = 6
+# 7 (Nov 30, 2026): two more incident kinds, `routing_entropy_collapse` and `replica_activation_mismatch`. The
+# server's class table (`INCIDENT_CLASSES` in server/src/watchdog.rs) holds 35 kinds, and its run state counts a
+# kind it does not know as an incident: a binary of 6 would class neither kind.
+PROTOCOL = 7
 _PROTOCOL_TIMEOUT = 10.0
 # What each binary answered, by path, modification time and size: one probe per binary and process.
 _protocols: dict[tuple[str, int, int], int | str] = {}
@@ -186,8 +190,8 @@ PART_READS_ENV = "TENSORQUILL_JUDGE_READS"
 
 
 def report_thresholds(options: Mapping[str, Any]) -> dict[str, Any]:
-    """The thresholds a report lists as applied: the six options (`THRESHOLD_NAMES`, `top_k` as a report gives
-    it, None for "what the run recorded") and every fixed constant the Rust report listed
+    """The thresholds a report lists as applied: the detector options (`THRESHOLD_NAMES`, `below_precision` among
+    them; `top_k` as a report gives it, None for "what the run recorded") and every fixed constant the Rust report listed
     (`Thresholds::applied` in detect.rs), by the same names. `read_server_report` reads `spike_sustain`."""
     six = {**_ev.THRESHOLD_DEFAULTS, **{k: v for k, v in options.items() if k in _ev.THRESHOLD_NAMES}}
     six["top_k"] = _ev._top_k_option(six["top_k"])
@@ -198,7 +202,9 @@ def report_thresholds(options: Mapping[str, Any]) -> dict[str, Any]:
         "attention_sustain": _ev.ATTN_SUSTAIN, "attention_uniform": _ev.ATTN_UNIFORM,
         "attention_uniform_rise": _ev.ATTN_UNIFORM_RISE, "attention_window": _ev.ATTN_WINDOW,
         "data_stall_steps": DATA_STALL_STEPS, "diversity_drop": _ev.DIVERSITY_DROP,
-        "duplicate_window": DUPLICATE_WINDOW, "input_rise": INPUT_RISE, "input_share": INPUT_SHARE,
+        "duplicate_window": DUPLICATE_WINDOW, "entropy_collapse_ratio": _ev.ENTROPY_COLLAPSE_RATIO, "entropy_gap": _ev.ENTROPY_GAP,
+        "entropy_min_history": _ev.ENTROPY_MIN_HISTORY, "entropy_sustain": _ev.ENTROPY_SUSTAIN,
+        "entropy_window": _ev.ENTROPY_WINDOW, "input_rise": INPUT_RISE, "input_share": INPUT_SHARE,
         "input_window": INPUT_WINDOW, "memory_growth_bytes": MEMORY_GROWTH_BYTES,
         "memory_growth_fraction": MEMORY_GROWTH_FRACTION, "memory_growth_readings": MEMORY_GROWTH_READINGS,
         "memory_reserved_fraction": MEMORY_RESERVED_FRACTION, "order_compare": ORDER_COMPARE,
@@ -321,7 +327,7 @@ def report_body(document: Mapping[str, Any]) -> bytes:
 
 # What the replica comparison reads of an observation (`_observation_read`, `_compare_one_group`, `_attribution`),
 # and of each of its parameters: the rest of an observation is not kept.
-_OBSERVATION_KEYS = ("v", "launch", "group", "device", "projection", "signature", "params", "unread")
+_OBSERVATION_KEYS = ("v", "launch", "group", "device", "projection", "signature", "params", "unread", "settings")
 _PARAMETER_KEYS = ("fp", "sig", "shape", "dtype")
 _IDENTITY = ("schema_version", "run_id", "rank", "attempt", "step")
 
@@ -394,6 +400,9 @@ class RankCross:
         # costs the same however many there are: each attempt's lowest such step, and the steps of all of them.
         self.unread_low: dict[Any, int] = {}
         self.unread_steps: set[int] = set()
+        # What the cross-rank activation compare reads of the rank's records (`activation_compare.probe_part`) that
+        # its run's compare has not taken yet, as `pending` is for the replica comparison.
+        self.probe_pending: list[dict[str, Any]] = []
 
     def reached(self, record: Mapping[str, Any]) -> None:
         step = record["step"]
@@ -437,6 +446,7 @@ class RankCross:
         # replaced changes nothing the comparison reads.
         self.note_unread(resolved, "data_json")
         self.pending.extend(_replica_part(r) for r in training if _observed(r))
+        self.probe_pending.extend(_ac.probe_part(r) for r in training if _ac.wanted(r))
         if name is not None:
             self.names.add(name)
 
@@ -479,6 +489,9 @@ class RunReplica(_ev._ReplicaObservations):
 
     def __init__(self, tolerance: float) -> None:
         super().__init__(tolerance)
+        # The run's activation compare (`activation_compare.ProbeCompare`), kept with its replica comparison and given
+        # each rank's probe records as they come; a step is let go once final.
+        self.probes = _ac.ProbeCompare()
         self.shares: dict[tuple[Any, int], Any] = {}
         self.touched: set[tuple[Any, int]] = set()
         self.final: set[tuple[Any, int]] = set()
@@ -724,7 +737,36 @@ def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: floa
         # the kind not checked (`evidence._cross_unread`). Under `replica`, the one key of the three that may hold more.
         replica_object["columns_not_read"] = unread
         _hold_back(replica_object, ranks)
+    # The ranks' activations compared (`activation_compare`), under `replica` as `probe`: only for a run where a rank
+    # wrote a `replica_probe` (the intake takes `replica` as it is; its three top-level keys are fixed).
+    probes = getattr(replica, "probes", None)
+    if probes is not None and probes.asked():
+        replica_object["probe"] = _probe_object(probes, replica, ranks)
     return {"duplicate_batches": duplicates, "ranks_compared": compared, "replica": replica_object}
+
+
+def _probe_object(probes: _ac.ProbeCompare, replica: RunReplica, ranks: Mapping[int, RankCross]) -> dict[str, Any]:
+    """The activation compare's result for the cross-rank object. The steps that are final now (as the replica
+    comparison tells a rank past a step, `RunReplica._past`; for a record that names no launch, any attempt of the
+    rank past the step) are folded and let go first. A difference whose comparison needed a row the store's reader
+    could not read (extra_json, where `replica_probe` travels) is withheld by `_hold_back`'s rule (`_Gaps.rows`): the
+    comparison at launch L, group G and step S reads every rank's rows at S and, for each rank of G, the rows of its
+    attempts before the one keeping L. The result is bounded (`activation_compare.bounded`), and carries, for the
+    server's run state, the `not_checked` entry the kind's check gives where it is unavailable."""
+    gaps = _Gaps(ranks)
+
+    def rows(incident: Mapping[str, Any]) -> list[dict[str, Any]]:
+        group = incident.get("group")
+        return gaps.rows(incident.get("launch"), list(group) if isinstance(group, list) else None,
+                         incident.get("step")) if gaps.ranks else []
+
+    def past(rank: int, launch: Any, step: int) -> bool:
+        if launch is not None:
+            return replica._past(rank, launch, step)
+        return rank in replica.ended or any(newest > step for _, newest, _ in replica.progress.get(rank) or ())
+
+    probes.finalize(past, rows)
+    return _ac.status_section(probes.result(rows))
 
 
 class _Gaps:
@@ -821,8 +863,34 @@ def cross_rank_object(ranks: Mapping[int, RankCross], tolerance: float) -> dict[
     replica = RunReplica(tolerance)
     for rank, cross in sorted(ranks.items()):
         replica.take(rank, cross.pending)
-        cross.pending = []
+        replica.probes.take(rank, cross.probe_pending)
+        cross.pending, cross.probe_pending = [], []
     return _object(ranks, replica, tolerance)
+
+
+def _within_cap(made: dict[str, Any]) -> tuple[dict[str, Any], bytes, bool]:
+    """The object and its body, and whether it is within the intake's cap. Over it, the activation compare is cut to
+    a stub first (`PROBE_STUB` bytes: its counts, spans and first incident); where the stub does not fit either, to
+    the line that says it was not sent (`activation_compare.not_sent`, at most about 170 bytes: the kind unavailable,
+    the run degraded, and the first incident's kind and step if one was raised); and where not even that fits, it is
+    left out (the judge says so in its log; a reader then reads the kind as not configured). So it is never what costs
+    the run its replica comparison. Only if the object is over the cap without it is the comparison left out
+    (`Judge._not_made`), and the object returned then is the one with the stub, which fits beside what is kept."""
+    body = _object_body(made)
+    probe = made["replica"].get("probe")
+    if len(body) <= INTAKE_CAP or not isinstance(probe, dict):
+        return made, body, len(body) <= INTAKE_CAP
+    stub = {**made, "replica": {**made["replica"], "probe": _ac.bounded(probe, PROBE_STUB)}}
+    body = _object_body(stub)
+    if len(body) <= INTAKE_CAP:
+        return stub, body, True
+    for smaller in (_ac.not_sent(probe), None):
+        replica = {**made["replica"], "probe": smaller} if smaller is not None else {
+            k: v for k, v in made["replica"].items() if k != "probe"}
+        if len(_object_body({**made, "replica": replica})) <= INTAKE_CAP:
+            out = {**made, "replica": replica}
+            return out, _object_body(out), True
+    return stub, body, False
 
 
 def _object_body(document: Mapping[str, Any]) -> bytes:
@@ -848,6 +916,9 @@ _SERVER_NOT_CHECKED = (
 
 # The intake's cap on one body (one-engine contract I3).
 INTAKE_CAP = 64 * 1024 * 1024
+# The activation compare's result when the object is over the cap: cut to this many JSON bytes (its counts, spans and
+# first incident), so the replica comparison is kept wherever the rest fits.
+PROBE_STUB = 64 * 1024
 
 
 class _Rank:
@@ -1347,8 +1418,13 @@ class Judge:
         # from scoped spreads (5), and raising one with no scope with only the parameters a row read puts over the
         # tolerance and the legacy entries of rows not read alone marked (6), and listing every spread over the
         # tolerance on a row not read, its scope possibly lost (7, all Dec 1, 2026), so one made before is made again
-        # at the first look.
-        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 7}
+        # at the first look. `numerical_settings`: the step entries compare the ranks' numerical settings and a drift
+        # names them (1, since Dec 1, 2026), held once in the object's `settings` table that the step entries point at,
+        # with `bitwise_expected` in it (2, since Dec 1, 2026): an object made before is made again once.
+        # `activation_compare`: the object carries the ranks' activations compared under `replica.probe` (1, since Dec 1,
+        # 2026), so an object made before is made again once.
+        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 7,
+                "numerical_settings": 2, "activation_compare": 1}
 
     def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
         """At the first look: whether the run's status holds a cross-rank object whose mark is what this judge would
@@ -1396,7 +1472,7 @@ class Judge:
             if run in self.remake:
                 crosses = self._remade(run, run_folder, crosses)
         self._give(held, crosses)
-        if held.replica.spoiled:
+        if held.replica.spoiled or held.replica.probes.spoiled:
             # A final step's observations changed (a rank judged again that gives it otherwise, an observation for a
             # step a missing rank was thought past): made again from every rank's records, read from the parts each
             # rank's share was made from. The k-th time in a row for a run no sooner than 2**(k-1) looks after the one
@@ -1422,8 +1498,12 @@ class Judge:
         made["replica"]["made_with"] = self.made_with()
         if waiting:
             made["replica"]["waiting"] = waiting
-        body = _object_body(made)
-        whole = len(body) <= INTAKE_CAP
+        made, body, whole = _within_cap(made)
+        probe = made["replica"].get("probe")
+        if whole and (isinstance(probe, dict) and "not_sent" in probe or probe is None and held.replica.probes.asked()):
+            self._say(("probe_not_sent", run), f"run {run}: the activation compare's result is not sent:"
+                      f" {_ac.NOT_SENT_WORDS['over_cap']}; "
+                      + ("the status says so" if probe is not None else "not even that line fits, and the status has none"))
         if not whole:
             body = self._not_made(run, made, f"its object is {len(body)} bytes, over the intake's {INTAKE_CAP} bytes")
         took = time.perf_counter() - started
@@ -1469,13 +1549,17 @@ class Judge:
         for rank, cross in crosses.items():
             if held.given.get(rank) != cross.generation:
                 held.replica.forget(rank)
+                held.replica.probes.forget(rank)
                 held.given[rank] = cross.generation
             held.replica.take(rank, cross.pending)
-            cross.pending = []
+            held.replica.probes.take(rank, cross.probe_pending)
+            cross.pending, cross.probe_pending = [], []
         for rank in [rank for rank in held.given if rank not in crosses]:
             held.replica.forget(rank)
+            held.replica.probes.forget(rank)
             del held.given[rank]
         held.replica.settle()
+        held.replica.probes.settle()
 
     def _remade(self, run: str, run_folder: Path, crosses: Mapping[int, RankCross]) -> dict[int, RankCross]:
         """Each rank's §RankCross§ made again from the parts its current one was made from."""
@@ -1493,7 +1577,9 @@ class Judge:
         kept = {"v": replica.get("v"), "tolerance": replica.get("tolerance"), "steps": [], "replica_drift": [],
                 "covers": replica.get("covers"), "made_with": replica.get("made_with"), "not_made": why,
                 **({"waiting": replica["waiting"]} if "waiting" in replica else {}),
-                **({"columns_not_read": replica["columns_not_read"]} if "columns_not_read" in replica else {})}
+                **({"columns_not_read": replica["columns_not_read"]} if "columns_not_read" in replica else {}),
+                # The activation compare stays, cut to a stub: what was compared and raised is still said.
+                **({"probe": _ac.bounded(replica["probe"], PROBE_STUB)} if isinstance(replica.get("probe"), dict) else {})}
         return report_body({**made, "replica": kept})
 
     def _whole(self, run: str, rank: int, folder: Path, state: _Rank, names: Iterable[str] | None = None) -> RankCross:
@@ -1588,6 +1674,8 @@ class _Whole:
                                   COLUMNS_NOT_READ: ColumnsNotRead(data_json=mark["data_json"])})
             if _observed(record):
                 self.cross.pending.append(_replica_part(record))
+            if _ac.wanted(record):
+                self.cross.probe_pending.append(_ac.probe_part(record))
             self.cross.reached(record)
         self.cross.names.add(name)
 

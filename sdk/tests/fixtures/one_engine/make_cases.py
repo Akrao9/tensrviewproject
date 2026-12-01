@@ -151,6 +151,24 @@ def parity_steps(intake_on):
     return steps
 
 REPLICA = {"v": 1, "tolerance": 1e-6, "steps": [], "replica_drift": []}
+# The object of `settings_object_accepted_by_intake` (`../replica/settings_cases.json`): the ranks' numerical settings
+# in a table inside `replica` that a step entry points at, which the intake keeps as sent. Written here again, as this file writes alone;
+# `test_replica_settings.py` holds the two equal.
+_LAUNCH = "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b"
+_DET = "torch.are_deterministic_algorithms_enabled()"
+SETTINGS_OBJECT = {
+    "duplicate_batches": None,
+    "ranks_compared": [],
+    "replica": {
+        "v": 1, "tolerance": 1e-6,
+        "steps": [{"launch": _LAUNCH, "group": [0, 1, 2], "step": 99, "coverage": "complete", "fingerprints": "drift",
+                   "drift_parameters": ["w"], "signatures": "differ", "signature_parameters": ["w"], "settings": 0}],
+        "replica_drift": [{"step": 99, "parameters": ["w"], "source": "replica", "launch": _LAUNCH, "group": [0, 1, 2]}],
+        "settings": [{"launch": _LAUNCH, "group": [0, 1, 2], "step": 99, "same": False,
+                      "differ": {_DET: {"0": {"value": False}, "1": {"value": False}, "2": {"value": True}}},
+                      "bitwise_expected": False}],
+    },
+}
 DUPLICATES = {"step": 3, "ranks": [0, 1], "duplicated_steps": 1, "ranks_compared": [0, 1]}
 JUDGE_WORDS = "its reports come from the judge"
 
@@ -320,6 +338,13 @@ CASES = [
                cross({"duplicate_batches": None, "ranks_compared": [], "replica": None}),
                watchdog(ranks_compared=[], replica=False, duplicate_batches=False, incident_kinds=[],
                         state="degraded")]},
+    {"name": "cross_rank_with_settings_in_replica", "rules": ["I6"],
+     "why": "`replica` may carry the ranks' numerical settings (a `settings` table its step entries point at): the"
+            " intake checks only `steps`, `replica_drift` and `tolerance` there, answers 204 and writes the object"
+            " into the status.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": [put(), put(rank=1), cross(SETTINGS_OBJECT),
+               watchdog(ranks_compared=[], replica=True, duplicate_batches=False)]},
     {"name": "cross_rank_checks", "rules": ["I6"],
      "why": "Each key missing, unknown or of the wrong shape is 400 naming it; a run with no stored part is 404.",
      "server": {"token": "ok", "no_detect": True},

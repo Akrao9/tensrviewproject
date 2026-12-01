@@ -13,7 +13,7 @@ from __future__ import annotations
 import test_attention
 import _data_cases
 import test_evidence_system
-from _records import edges, everything, moe_edges, one_parameter, record, wobble
+from _records import edges, everything, moe_edges, one_parameter, record, routing_entropy, wobble
 from test_update_size import UPDATE_CASES
 
 
@@ -49,6 +49,7 @@ def growing(stretches) -> list[list[dict]]:
 
 def cases() -> dict[str, list[dict]]:
     out = {"everything": everything(), "one parameter": one_parameter(), "moe edges": moe_edges()}
+    out["routing entropy"] = routing_entropy()
     out.update({f"edge {name}": records for name, records in edges().items()})
     stretches = _data_cases.attempts()
     out.update({

@@ -276,7 +276,7 @@ SCALAR_LIVE = [c for c in SCALAR if "live_server" in c["paths"]
 # The kinds a rank's report does not carry: read from other files (Flight Recorder dumps, TrainCheck), across
 # ranks, or from the server's status.
 NOT_IN_A_REPORT = {"collective_desync", "collective_hang", "duplicate_batches", "job_stalled", "memory_imbalance",
-                   "rank_silent", "traincheck_violation"}
+                   "rank_silent", "traincheck_violation", "replica_activation_mismatch"}
 
 
 @pytest.mark.parametrize("case", SCALAR_LIVE, ids=[c["name"] for c in SCALAR_LIVE])
@@ -319,8 +319,8 @@ def test_a_scalar_record_on_a_live_server_is_stored_apart_and_never_judged(case,
     assert last == case["expect"].get("last_training_step", last)
     want = evidence.build_evidence(copy.deepcopy(training))
     assert [_brief(i) for i in report["incidents"]] == [_brief(i) for i in want["incidents"]]
-    # Both ways: a report carries the 26 kinds read from step records (`SERVER_KINDS`), each entry whole as
-    # `build_evidence` gives it, and not the seven read from elsewhere or across ranks, which it cannot carry.
+    # Both ways: a report carries the 27 kinds read from step records (`SERVER_KINDS`), each entry whole as
+    # `build_evidence` gives it, and not the eight read from elsewhere or across ranks, which it cannot carry.
     assert set(report["kind_checks"]) == set(evidence.SERVER_KINDS)
     assert set(want["kind_checks"]) - set(report["kind_checks"]) == NOT_IN_A_REPORT
     assert {k: report["kind_checks"][k] for k in evidence.SERVER_KINDS} == \

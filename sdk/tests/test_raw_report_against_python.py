@@ -210,7 +210,9 @@ def test_the_row_round_trip_keeps_the_exact_integer() -> None:
 DRIFT_ON_B = {
     "steps": [{"launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47", "group": [0, 1], "step": 99, "coverage": "complete",
                "fingerprints": "drift", "drift_parameters": ["b"], "signatures": "differ",
-               "signature_parameters": ["b"]}],
+               "signature_parameters": ["b"],
+               # The fixture's observations carry no numerical settings (written before they were recorded).
+               "settings": 0}],
     "replica_drift": [{"step": 99, "parameters": ["b"], "source": "replica",
                        "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47", "group": [0, 1]}],
 }

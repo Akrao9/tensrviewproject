@@ -2002,10 +2002,25 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
-    "replica_drift": []
+    "replica_drift": [],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
+       0,
+       1
+      ]
+     }
+    ]
    }
   },
   "signature_method_differs": {
@@ -3311,10 +3326,25 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
-    "replica_drift": []
+    "replica_drift": [],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
+       0,
+       1
+      ]
+     }
+    ]
    }
   },
   "zero_norm_parameter": {

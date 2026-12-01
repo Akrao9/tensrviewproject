@@ -192,7 +192,7 @@ _COLUMNS = (*_KEY_COLUMNS, *(column for column, _ in _FIELDS.values()), "probe_m
 
 # The struct maps of section 1.2: their fields in the capture's order (`capture.py` `STATS`,
 # `_router_stats`), and the fields that are Int64. Readers look a field up by name, so a field added
-# later (K3's `token_entropy`) is absent in an older part and needs no row version (D3).
+# later (a router's `token_entropy`) is absent in an older part and needs no row version (D3).
 LAYER_FIELDS = ("mean", "std", "abs_max", "zero_frac")
 MOE_FIELDS = ("routed_tokens", "entropy", "diversity", "dead_experts", "dead_frac")
 _STRUCT_MAPS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {

@@ -9,10 +9,12 @@ does not parse on one row (chosen by a fixed seed) and on every row that holds i
 uncorrupted, every kind whose incidents or `kind_checks` entry differs must be in that column's list and read
 `unavailable`, and the `columns_not_read` entry must name the column with its list. Before Nov 30, 2026 the list
 of `extra_json` left out `non_finite`, which reads a layer's field the struct has no place for (wave AL's case
-6, `{"p99": "nan"}`). The whole sweep (818 corruptions of 232 record sets) takes about 11 s on an Apple M1 Pro
+6, `{"p99": "nan"}`). The whole sweep (850 corruptions of 236 record sets since the two keys of protocol 7 joined `OVERFLOWS`; 818 of 232 before) takes about 11 s on an Apple M1 Pro
 (Nov 30, 2026), so it runs whole in every job, the plain ones too; nothing is sampled but the one row. Dropping any
 one kind from any list makes it fail, except `moe_imbalance` from `moe_stats_json` (its diversity rule on a
-protocol 4 row), which no set here reaches and which stays listed.
+protocol 4 row), which no set here reaches and which stays listed, and `replica_activation_mismatch` from `extra_json`,
+which no rule of one rank reads: it reads `unavailable` where a `not_checked` entry names it, and its place in the
+list is held by `test_kind_checks.py`.
 """
 
 from __future__ import annotations
@@ -86,6 +88,12 @@ OVERFLOWS = {
     "a layer entry that is not an object": {"layers": {"blocks.0": "x"}},
     "a router field as text": {"moe_stats": {"r": {"routed_tokens": 20, "diversity": "x"}}},
     "a scalar that is a bool": {"scalars": {"loss": 1.0, "flag": True}},
+    # Keys of protocol 7 with no column: a router's token entropy (`routing_entropy_collapse`'s input) and a probe's
+    # block signatures (`replica_probe`, which no rule of one rank reads).
+    "a router's token entropy": {"token_entropy": {"r": {"mean": 1.2, "tokens": 20}}},
+    "a probe's block signatures": {"replica_probe": {"v": 1, "blocks": {"blocks.0": {"sig": "-46116", "std": 0.8}}}},
+    # The names of the unchanged weights held as 16-bit floats (`stalled_weights`'s input beside a mixed weight_dtypes).
+    "a 16-bit stall's names": {"weights_unchanged_16bit": ["a"], "weight_dtypes": {"bfloat16": 1, "float32": 1}},
     "the capture's marks": {"moe_refused": {"r": "why"}, "grads_not_read": {"c": "why"}, "layers_not_read": {"d": "why"},
                             "update_not_read": "why", "step_skipped_by": "scaler", "scaler_applied": False,
                             "clip_calls": 1, "optimizer_ownership": "all", "weight_dtypes": {"a": "float32"}},

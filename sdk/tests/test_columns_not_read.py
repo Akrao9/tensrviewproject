@@ -39,7 +39,7 @@ SDK = Path(__file__).resolve().parents[1]
 KINDS = {
     "extra_json": ["moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
                    "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
-                   "non_finite"],
+                   "non_finite", "routing_entropy_collapse", "replica_activation_mismatch"],
     "layers_json": ["activation_spike", "activation_drift", "dead_activations", "non_finite"],
     "moe_stats_json": ["moe_imbalance"],
     "probe_json": ["attention_collapse", "attention_uniform", "attention_logit_growth"],

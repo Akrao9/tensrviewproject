@@ -2579,7 +2579,7 @@ impl RankReport {
 /// claims no failure). Every kind either language reports, the server's or not, is here.
 /// Here since Nov 30, 2026 (one-engine contract I9): the run state and the status's incidents read it, and the
 /// Python judge's reports are classed by it; until then it was in `detect.rs`, with the server's own detectors.
-pub const INCIDENT_CLASSES: [(&str, &str); 33] = [
+pub const INCIDENT_CLASSES: [(&str, &str); 35] = [
     ("moe_imbalance", "anomaly"),
     ("starved_experts", "anomaly"),
     ("grad_spike", "anomaly"),
@@ -2613,6 +2613,8 @@ pub const INCIDENT_CLASSES: [(&str, &str); 33] = [
     ("collective_hang", "invariant"),
     ("collective_desync", "invariant"),
     ("traincheck_violation", "invariant"),
+    ("routing_entropy_collapse", "anomaly"),
+    ("replica_activation_mismatch", "invariant"),
 ];
 
 /// The class of an incident kind, or None for a kind this version does not know.
@@ -2743,6 +2745,18 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
             .filter(|incident| incident["source"] == "replica")
             .map(|_| "replica_drift".to_string()),
     );
+    // A `replica_activation_mismatch` the judge raised from the ranks' probe records (the cross-rank activation
+    // compare, `activation_compare.py`) is a finding about the run too, carried in `replica.probe.incidents`. What the
+    // compare kept as evidence only (a difference on a GPU, or with a probe batch that was not read) is in its step
+    // entries, and what it withheld for a row it could not read is under `not_raised`: neither is an incident.
+    listed.extend(
+        status["replica"]["probe"]["incidents"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(|incident| incident["kind"] == "replica_activation_mismatch")
+            .map(|_| "replica_activation_mismatch".to_string()),
+    );
     let (observed, counted): (Vec<String>, Vec<String>) = listed
         .into_iter()
         .partition(|kind| incident_class(kind) == Some("observation"));
@@ -2860,6 +2874,14 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
             if !checks.contains(check) {
                 checks.push(check.clone());
             }
+        }
+    }
+    // The judge's activation compare, where its check could not be made (a GPU run, a probe batch that was not read,
+    // ranks whose buffers differ): its `not_checked` entry under `replica.probe`, counted as a rank's is, so the
+    // server's run state reads `degraded` where Python's does.
+    if let Some(check) = status["replica"]["probe"]["not_checked"]["check"].as_str() {
+        if !checks.iter().any(|held| held == check) {
+            checks.push(check.to_string());
         }
     }
     if !checks.is_empty() {
@@ -4837,6 +4859,119 @@ mod tests {
                 ("duplicate_batches".into(), "invariant".into())
             ]
         );
+    }
+
+    /// The judge's cross-rank activation compare raises `replica_activation_mismatch` under `replica.probe.incidents`:
+    /// the run state counts each as it counts a `replica_drift` from observations, an invariant. A difference kept as
+    /// evidence (a GPU step entry) or withheld (`not_raised`) is no incident and leaves the run healthy.
+    #[test]
+    fn an_activation_mismatch_in_the_cross_rank_object_is_counted_and_evidence_is_not() {
+        let ranks0 = || {
+            [(0, RankReport::default()), (1, RankReport::default())]
+                .into_iter()
+                .collect()
+        };
+        let mut gpu = two_ranks("active");
+        gpu["replica"] = json!({"v": 1, "tolerance": 1e-6, "steps": [], "replica_drift": [], "probe": {"v": 2,
+            "incidents": [], "not_checked": {"check": "replica_probe", "kinds": ["replica_activation_mismatch"],
+            "reason": "3 probe steps compared on cuda"}}});
+        let found = run_state(&gpu, &ranks0());
+        assert_eq!(found["state"], "degraded", "{found}");
+        assert_eq!(found["reasons"][0]["checks"], json!(["replica_probe"]), "{found}");
+        let none: &[&str] = &[];
+        let ranks = || {
+            [(0, RankReport::default()), (1, RankReport::default())]
+                .into_iter()
+                .collect()
+        };
+        let mut status = two_ranks("active");
+        status["replica"] = json!({"v": 1, "tolerance": 1e-6, "steps": [], "replica_drift": [], "probe": {"v": 1,
+            "steps": [{"step": 999, "result": "differ", "device": "cuda", "can_raise": false,
+                       "evidence_only": "bitwise_not_measured_on_gpu"}],
+            "incidents": [],
+            "not_raised": [{"kind": "replica_activation_mismatch", "step": 1999, "group": [0, 1],
+                            "not_read": [{"rank": 1, "column": "extra_json", "step": 1999}]}]}});
+        let found = run_state(&status, &ranks());
+        assert_eq!(found["state"], "healthy", "{found}");
+        assert_eq!(
+            state_of(&status, &[(0, none, none), (1, none, none)]),
+            ("healthy".into(), Vec::<String>::new())
+        );
+        status["replica"]["probe"]["incidents"] = json!([{"kind": "replica_activation_mismatch", "step": 999,
+            "group": [0, 1, 2], "blocks": ["blocks.1"], "source": "replica_probe"}]);
+        let found = run_state(&status, &ranks());
+        assert_eq!(found["state"], "unhealthy", "{found}");
+        assert_eq!(found["reasons"][0]["code"], "incidents", "{found}");
+        assert_eq!(
+            found["reasons"][0]["kinds"],
+            json!(["replica_activation_mismatch"]),
+            "{found}"
+        );
+        // Beside a drift from observations, both are counted.
+        status["replica"]["replica_drift"] = json!([{"step": 99, "parameters": ["w"], "source": "replica"}]);
+        let found = run_state(&status, &ranks());
+        assert_eq!(
+            found["reasons"][0]["kinds"],
+            json!(["replica_drift", "replica_activation_mismatch"]),
+            "{found}"
+        );
+    }
+
+    /// The two kinds of protocol 7 (Nov 30, 2026) are in the class table with the classes `evidence.py` gives them.
+    /// What the table changes for the server is two things only: the class `with_classes` writes on an incident of
+    /// the kind (here overriding a wrong one), and whether a kind a report or the cross-rank object lists is an
+    /// observation, which the run state lists apart and does not count as a failure. Neither new kind is an
+    /// observation, so the run state with either is the one an unknown kind gives (a kind this version does not know
+    /// is counted as a failure): the run-state assertions below hold that equality, and the class assertions are
+    /// what fails without the table's entry. The judge's reports carry no class of their own for the server to
+    /// read, so a protocol-6 binary given the same reports gives the same run state.
+    #[test]
+    fn the_kinds_of_protocol_7_are_classed() {
+        assert_eq!(INCIDENT_CLASSES.len(), 35);
+        assert_eq!(incident_class("routing_entropy_collapse"), Some("anomaly"));
+        assert_eq!(incident_class("replica_activation_mismatch"), Some("invariant"));
+        let mut found = vec![
+            json!({"kind": "routing_entropy_collapse", "step": 3}),
+            json!({"kind": "replica_activation_mismatch", "step": 4, "class": "observation"}),
+        ];
+        with_classes(&mut found);
+        assert_eq!(
+            (found[0]["class"].as_str(), found[1]["class"].as_str()),
+            (Some("anomaly"), Some("invariant"))
+        );
+        let none: &[&str] = &[];
+        for kind in ["routing_entropy_collapse", "replica_activation_mismatch"] {
+            let held: &[&str] = &[kind];
+            let found = run_state(
+                &two_ranks("active"),
+                &[(
+                    0,
+                    RankReport {
+                        kinds: held.iter().map(|k| k.to_string()).collect(),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .chain([(1, RankReport::default())])
+                .collect(),
+            );
+            assert_eq!(found["state"], "unhealthy", "{kind}");
+            assert_eq!(found["reasons"][0]["kinds"], json!([kind]), "{kind}");
+            assert_eq!(
+                state_of(&two_ranks("active"), &[(0, held, none), (1, none, none)]).0,
+                "unhealthy"
+            );
+            // The same as an unknown kind gives, and counted because the table says it is no observation.
+            let unknown: &[&str] = &["something_new"];
+            assert_eq!(
+                state_of(&two_ranks("active"), &[(0, held, none), (1, none, none)]),
+                state_of(&two_ranks("active"), &[(0, unknown, none), (1, none, none)])
+            );
+            assert!(
+                incident_class(kind).is_some_and(|class| class != "observation"),
+                "{kind}"
+            );
+        }
     }
 
     // --- Lane U6 (Nov 19, 2026): a run read as finished or healthy when it is not ---------------

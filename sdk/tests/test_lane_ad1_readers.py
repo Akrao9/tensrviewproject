@@ -252,7 +252,7 @@ def test_item2_the_store_path_of_compare_through_the_combined_view(tmp_path):
 # --- Item 3: which thresholds a reader used ---------------------------------------------------------
 
 LISTED = {"overload_threshold": 0.5, "drift_tolerance": 0.001, "starve_window": 20, "starve_ratio": 0.5,
-          "top_k": None, "update_window": 30}
+          "top_k": None, "update_window": 30, "below_precision": "shown"}
 
 
 def _report_look(tmp_path: Path, thresholds: dict) -> tuple[Path, dict]:
@@ -293,8 +293,9 @@ def test_item3_the_all_ranks_view_says_which_thresholds_a_rank_s_report_did_not_
     entries = {e["rank"]: e["detection"] for e in evidence["ranks"]}
     assert "thresholds_assumed" not in entries[0]
     # fail-before: KeyError
+    # `below_precision` too, which a report from before the option does not list (read as "incident").
     assert entries[1]["thresholds_assumed"] == ["drift_tolerance", "starve_window", "starve_ratio", "top_k",
-                                                "update_window"]
+                                                "update_window", "below_precision"]
 
 
 def test_item3_the_combined_view_says_which_ranks_were_judged_with_which_thresholds():

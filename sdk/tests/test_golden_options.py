@@ -7,7 +7,9 @@ both engines alike, or in Python alone once Rust was gone, passed. Here the same
 `overload_threshold` and `top_k`, three each of `drift_tolerance`, `starve_window` and `starve_ratio`, and one
 set of all five) are frozen on the same record sets: every set of `CASES` with MoE counts or a replica spread,
 and Gate 1's seeded fixture. Gate 1's held-out cases (unseen-1 to unseen-6), which the deleted test also read,
-are left out: nothing built from them is frozen here.
+are left out: nothing built from them is frozen here. Since Dec 1, 2026 one more value, `below_precision="incident"`
+(every stall an incident, a 16-bit weight's too), is frozen on the sets with a weight check, written by this tree; on
+each of those sets it gives what the set's golden file held before the option (`test_stalled_precision.py`).
 
 The files were written by this module's `--write-golden` (`pytest tests/test_golden_options.py --write-golden`)
 run in a checkout of commit 334f3c9, the tree where the two engines were last held equal on these values, so they
@@ -45,7 +47,11 @@ OPTIONS: list[dict] = (
     + [{"starve_ratio": v} for v in (0.0, 0.5, 0.9)]
     + [{"top_k": v} for v in (1, 2, 3, 8)]
     + [{"overload_threshold": 0.5, "drift_tolerance": 1e-3, "starve_window": 20, "starve_ratio": 0.5, "top_k": 2}]
+    # Every stall an incident, a 16-bit weight's too (Dec 1, 2026), on the sets with a weight check: written by this
+    # tree, and held equal, set by set, to the golden files those sets had before the option (`test_stalled_precision`).
+    + [{"below_precision": "incident"}]
 )
+STALL_OPTIONS = ("below_precision",)  # the options judged on the sets with a weight check, not the MoE and replica sets
 
 
 def option_id(option: dict) -> str:
@@ -74,8 +80,11 @@ def seeded() -> list[dict]:
 
 
 @functools.lru_cache(maxsize=None)
-def option_sets() -> dict[str, list[dict]]:
-    """The record sets the options can change: those with MoE counts or a replica spread."""
+def option_sets(names: tuple[str, ...] = ()) -> dict[str, list[dict]]:
+    """The record sets the options `names` can change: those with MoE counts or a replica spread, or for a stall
+    option (`STALL_OPTIONS`) those with a weight check."""
+    if any(name in STALL_OPTIONS for name in names):
+        return {name: records for name, records in CASES.items() if any("weights_unchanged" in r for r in records)}
     sets = {name: records for name, records in CASES.items()
             if any(r.get("moe") or r.get("replica_spread") for r in records)}
     return {**sets, SEEDED: seeded()}
@@ -96,7 +105,7 @@ def flagged_samples(samples: list[dict]) -> dict:
 def document(option: dict) -> dict:
     """What the detectors give under `option` on every set, as its file is read back."""
     found: dict[str, Any] = {"option": option}
-    for name, records in option_sets().items():
+    for name, records in option_sets(tuple(option)).items():
         evidence = tensorquill.build_evidence(records, **option)
         found[f"{name} | records"] = {"count": len(records), "sha256": records_hash(records)}
         for key in JUDGED:
@@ -139,7 +148,7 @@ def _rewritten(request):
 def test_the_option_sets_are_the_ones_frozen_and_hold_what_the_options_judge():
     assert sorted(path.name for path in OPTIONS_FOLDER.glob("*.json")) == sorted(map(file_name, OPTIONS))
     sets = option_sets()
-    assert sorted(sets) == ["edge apart", "everything", SEEDED, "moe edges"], sorted(sets)
+    assert sorted(sets) == ["edge apart", "everything", SEEDED, "moe edges", "routing entropy"], sorted(sets)
     assert not any("unseen" in name for name in sets)
     recorded = {k for records in sets.values() for r in records for k in (r.get("moe_top_k") or {}).values()}
     assert 1 in recorded and any(k >= 3 for k in recorded), recorded
@@ -162,7 +171,7 @@ def test_each_option_value_moves_an_incident_or_a_sample_on_some_set(option):
     def judged(evidence: dict) -> tuple:
         return evidence["incidents"], evidence["samples"]
 
-    usual = {name: judged(tensorquill.build_evidence(records)) for name, records in option_sets().items()}
-    moved = [name for name, records in option_sets().items()
+    usual = {name: judged(tensorquill.build_evidence(records)) for name, records in option_sets(tuple(option)).items()}
+    moved = [name for name, records in option_sets(tuple(option)).items()
              if judged(tensorquill.build_evidence(records, **option)) != usual[name]]
     assert moved, option

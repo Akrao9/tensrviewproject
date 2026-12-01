@@ -55,18 +55,18 @@ def _port_taken(out: Path) -> bool:
     return log.exists() and PORT_TAKEN in log.read_text(errors="replace")
 
 
-def _run(flavor: str, out: Path) -> dict:
+def _run(flavor: str, out: Path, *more: str) -> dict:
     """One case, with the port chosen again (three times at most) when another process took it between
     `_free_port` and rank 0's listen: that is this harness's race, not what the case is about."""
     for last in (False, False, True):
-        run = _run_once(flavor, out)
+        run = _run_once(flavor, out, *more)
         if last or not _port_taken(out):
             break
         shutil.rmtree(out)
     return run
 
 
-def _run_once(flavor: str, out: Path) -> dict:
+def _run_once(flavor: str, out: Path, *more: str) -> dict:
     """Both ranks of one case: whether each ended inside the deadline, its exit status, its trace,
     the records its sink was handed and its output. Every process is ended before this returns."""
     out.mkdir()
@@ -83,7 +83,7 @@ def _run_once(flavor: str, out: Path) -> dict:
         logs.append(log)
         procs.append(subprocess.Popen(
             # A RuntimeWarning is an error here: what the session says must not raise out of `init`.
-            [sys.executable, "-W", "error::RuntimeWarning", str(WORKER), "--flavor", flavor, "--out", str(out)],
+            [sys.executable, "-W", "error::RuntimeWarning", str(WORKER), "--flavor", flavor, "--out", str(out), *more],
             env=env, stdout=log, stderr=subprocess.STDOUT,
         ))
     start = time.monotonic()
@@ -247,3 +247,23 @@ def test_a_model_that_is_not_sharded_keeps_its_probe_and_detection_never_raises(
     assert len(calls) == 2
     probes = [r["probe"] for r in sink.records if "probe" in r]
     assert len(probes) == 2 and all("not_run" not in p and "error" not in p for p in probes)
+
+
+@pytest.mark.parametrize("flavor", ["fsdp2", "fsdp1", "fsdp1-inner"])
+def test_the_activation_compare_is_refused_by_name_on_a_sharded_model(flavor: str, tmp_path: Path) -> None:
+    """`replica_probe=True` on a sharded model: its probe forward is never run, both ranks train to the end when one
+    stops, and the first record of the healthy rank says why under `replica_probe`; the compare then reads the kind
+    unavailable with that reason."""
+    from tensorquill import activation_compare
+
+    run = _run(flavor, tmp_path / flavor, "--replica-probe")
+    healthy, stopped = run["ranks"]
+    assert not healthy["entered"] and not stopped["entered"], _where(run)
+    assert all(r["in_time"] for r in run["ranks"]) and [r["code"] for r in run["ranks"]] == [0, 0], _where(run)
+    assert [r["steps"] for r in run["ranks"]] == [STEPS, STEPS], _where(run)
+    notes = [r for r in healthy["records"] if "replica_probe" in r]
+    assert [r["step"] for r in notes] == [0], notes
+    assert "shard" in notes[0]["replica_probe"]["not_run"] and notes[0]["replica_probe"]["group"] == [0, 1]
+    check, gap = activation_compare.kind_check(activation_compare.compare_probes(healthy["records"]))
+    assert check["value"] == "unavailable" and notes[0]["replica_probe"]["not_run"] in check["reason"], check
+    assert gap == {"check": "replica_probe", "kinds": [activation_compare.KIND], "reason": check["reason"]}

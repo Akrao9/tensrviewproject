@@ -252,6 +252,7 @@ def report(rank: int, incidents: list[dict], last_step: int = 59) -> dict:
         name.lower(): value for name, value in vars(ev).items()
         if name.isupper() and isinstance(value, (int, float)) and not isinstance(value, bool)
     }
+    thresholds["below_precision"] = ev.BELOW_PRECISION_SHOWN  # this version's judge lists it
     return {
         "schema_version": 1, "source": "tensorquill-server", "run_id": RUN, "rank": rank, "attempt": 1,
         "last_step": last_step, "steps": last_step + 1, "rebuilds": 0, "checked": list(ev.SERVER_KINDS),
@@ -668,12 +669,12 @@ def test_the_all_ranks_status_says_what_was_checked_for_the_run_and_never_counts
     assert (kinds["judged_ranks"], kinds["ranks_not_counted"]) == ("0-1", "")
     # Since E3 (lane V3), a kind that reports an incident (resume_lr_change here) is counted as checked.
     assert [row["kinds"] for row in status["per_rank"]] == [
-        {"checked": 5, "not_enough_history": 1, "not_configured": 21, "unavailable": 0},
-        {"checked": 4, "not_enough_history": 1, "not_configured": 22, "unavailable": 0},
+        {"checked": 5, "not_enough_history": 1, "not_configured": 22, "unavailable": 0},
+        {"checked": 4, "not_enough_history": 1, "not_configured": 23, "unavailable": 0},
     ]
     assert status["summary"].splitlines()[-1] == (
-        "6 of 33 kinds checked on both ranks, 1 of them without enough history yet (resume_lr_change 0 of 1 records"
-        " but reported by a faster rule), 27 not configured, 1 of them checked on some ranks only"
+        "6 of 35 kinds checked on both ranks, 1 of them without enough history yet (resume_lr_change 0 of 1 records"
+        " but reported by a faster rule), 29 not configured, 1 of them checked on some ranks only"
         " (stalled_weights on rank 0)"
     )
     assert client.call("list_incidents")["kinds"] == kinds
@@ -798,8 +799,8 @@ def test_a_path_that_does_not_exist_is_an_error_until_it_does(start, tmp_path):
     assert kinds["not_enough_history"] == {"activation_drift": {"records": 30, "records_needed": 110},
                                            "dead_activations": {"records": 30, "records_needed": 60}}
     assert not set(kinds["checked"]) & set(kinds["not_enough_history"]) and "history_not_stated" not in kinds
-    assert len(kinds["checked"]) + len(kinds["not_enough_history"]) + len(kinds["not_configured"]) == 33
-    assert (f"{len(kinds['checked']) + 2} of 33 kinds checked, 2 of them without enough history yet"
+    assert len(kinds["checked"]) + len(kinds["not_enough_history"]) + len(kinds["not_configured"]) == 35
+    assert (f"{len(kinds['checked']) + 2} of 35 kinds checked, 2 of them without enough history yet"
             " (activation_drift 30 of 110 records, dead_activations 30 of 60)") in listed["summary"]
     assert client.call("get_series", name="loss")["range"]["end"] == 29
 
@@ -899,7 +900,7 @@ def test_list_runs_gives_the_runs_beside_this_one_by_project(start, kept):
     rows = {row["run_id"]: row for row in listed["runs"]}
     assert (rows["run-2"]["name"], rows["run-2"]["run_state"], rows["run-2"]["first_incident"]) == (
         "after-the-fix", "unhealthy", {"kind": "grad_spike", "step": 40})
-    assert rows["run-1"]["incidents"] == {} and rows["run-1"]["kinds_checked"]["of"] == 33
+    assert rows["run-1"]["incidents"] == {} and rows["run-1"]["kinds_checked"]["of"] == 35
     # No evidence file was written for run-3: nothing is said of it, and that is not "clean".
     assert (rows["run-3"]["run_state"], rows["run-3"]["incidents"], rows["run-3"]["evidence"]["state"]) == (None, None, "missing")
     assert (rows["old-run"]["project"], rows["old-run"]["name"], rows["old-run"]["has_manifest"]) == ("uncategorized", "old-run", False)
@@ -1104,3 +1105,37 @@ def test_a_store_written_by_the_real_server(start, tmp_path):
     assert client.call("get_series", name="blocks.2.weight")["rank"] == 0  # the lowest, when none is named
     assert client.call("get_series", name="blocks.2.weight")["over_range"]["grad_norm"]["max"] < 1
     assert client.close() == 0
+
+
+# --- a router's token entropy (`init(token_entropy=True)`) ---------------------------------------------------
+
+
+def test_a_routing_entropy_collapse_reads_through_the_tools_with_the_routers_share_as_a_series(tmp_path):
+    from tensorquill import mcp_server
+
+    records = []
+    for step in range(15):
+        share = 0.3 if step >= 10 else 0.8
+        records.append({"schema_version": 1, "run_id": "entropy", "rank": 0, "attempt": 1, "step": step,
+                        "ts": float(step), "lr": [1e-3], "moe": {"r": [100] * 8}, "moe_top_k": {"r": 2},
+                        "token_entropy": {"r": {"mean": share * math.log(8), "tokens": 400}}})
+    path = tmp_path / "entropy.rank0.jsonl"
+    sink = tensorquill.JsonlSink(path)
+    sink.write(records)
+    sink.close()
+    source = mcp_server.Source(path)
+    listed = mcp_server.list_incidents(source, {})
+    assert [(i["id"], i["where"]) for i in listed["incidents"]] == [("routing_entropy_collapse@10", {"router": "r"})]
+    answer = mcp_server.get_incident(source, {"id": "routing_entropy_collapse@10"})
+    assert answer["look_next"][0]["arguments"] == {"name": "r", "kind": "router", "stat": "token_entropy_share",
+                                                   "rank": 0}
+    assert [s["at"] for s in answer["scores"]] == ["incident", "routers: r"]
+    series = mcp_server.get_series(source, {"name": "r", "stat": "token_entropy_share"})
+    assert series["values"]["token_entropy_share"] == pytest.approx([0.8] * 10 + [0.3] * 5, rel=1e-5)
+    every = mcp_server.get_series(source, {"name": "r"})  # six significant digits, as every series
+    assert every["values"]["token_entropy"][0] == pytest.approx(0.8 * math.log(8), rel=1e-5)
+    assert "routing_entropy_collapse" in mcp_server.INCIDENT_BLOCKS
+    # Read from the records alone (no detectors' samples, as from a store's report), the columns are the same.
+    rows = dict(mcp_server._rows("router", "r", records, None))
+    assert rows[12]["token_entropy_share"] == pytest.approx(0.3, rel=1e-12) and rows[0]["token_entropy"] == pytest.approx(
+        0.8 * math.log(8), rel=1e-12)

@@ -32,6 +32,7 @@ import gc
 import importlib.util
 import json
 import math
+import pickle
 import random
 import re
 import sys
@@ -140,6 +141,126 @@ def test_every_fixture_record_list_fed_in_pieces_gives_what_build_evidence_gives
     sets = _fixture_sets()
     looks = sum(_hold_the_prefix_rule(name, records, every=9) for name, records in sets)
     assert len(sets) > 400 and looks > 5_000, (len(sets), looks)
+
+
+def test_the_token_entropy_count_holds_the_prefix_rule():
+    """The input of `routing_entropy_collapse` (`token_entropy`, protocol 7) is counted by the judge's running counts:
+    fed in pieces, a resume that rewrites steps among them, every look gives what `build_evidence` gives on the
+    records so far, and the count is of the records that count on which the rule judged a router's share: a map with
+    no entry, and an entry it cannot read, count for nothing."""
+    def record(step: int, attempt: int) -> dict:
+        found = {"run_id": "entropy", "rank": 0, "attempt": attempt, "step": step, "ts": float(step + 100 * attempt),
+                 "moe": {"r": [5, 4, 6, 5]}, "moe_top_k": {"r": 1}}
+        if step % 7 == 0:
+            found["token_entropy"] = {}  # no router: carries nothing
+        elif step % 5 == 0:
+            found["token_entropy"] = {"r": {"mean": "junk", "tokens": 64}}  # not a mean: not judged
+        elif step % 3:
+            found["token_entropy"] = {"r": {"mean": 0.6 + 0.01 * step, "tokens": 64}}  # under ln 4
+        return found
+
+    records = [*(record(s, 1) for s in range(30)), *(record(s, 2) for s in range(20, 40))]
+    assert _hold_the_prefix_rule("token entropy", records) > 50
+    counted = [r for r in records if (r["attempt"], r["step"] < 20) in ((1, True), (2, False))]
+    carried = sum(isinstance((r.get("token_entropy") or {}).get("r", {}).get("mean"), float) for r in counted)
+    assert ev.input_counts(counted)["token_entropy"] == carried == 18
+    assert sum(bool(r.get("token_entropy")) for r in counted) == 24  # six more carry an entry it cannot read
+    judge = ev.RankJudge()
+    assert judge.feed([dict(r) for r in records]) == "ok"
+    assert judge.evidence()["kind_checks"]["routing_entropy_collapse"] == {
+        "value": "checked", "records": carried, "records_needed": 13, "enough_history": True,
+        "needs": ev.INPUT_NEEDS["token_entropy"]}
+
+
+def _entropy_lists() -> dict[str, list[dict]]:
+    """Record lists that exercise `routing_entropy_collapse`'s running state: a collapse across feeds, a resume that
+    rewrites the collapsing steps, a resume after it that starts the baseline again, a late row of a replaced
+    attempt, a router that appears late (a whole-run fact), refusals and entries not judged."""
+    def row(step: int, attempt: int, shares: dict, **more) -> dict:
+        found = {"run_id": "entropy", "rank": 0, "attempt": attempt, "step": step, "ts": float(step + 1000 * attempt),
+                 "lr": [1e-3], "moe": {name: [10] * 8 for name in shares}, "moe_top_k": {name: 2 for name in shares},
+                 "token_entropy": {name: {"mean": share * math.log(8), "tokens": 64} for name, share in shares.items()},
+                 **more}
+        return found
+
+    def share(step: int, low: range) -> float:
+        return 0.3 if step in low else 0.8 + 0.01 * (step % 5)
+
+    collapse = [row(s, 1, {"a": share(s, range(20, 26)), "b": share(s, range(0))}) for s in range(40)]
+    rewritten = collapse[:24] + [row(s, 2, {"a": 0.8, "b": 0.8}) for s in range(21, 40)]
+    restarted = collapse[:30] + [row(s, 2, {"a": share(s, range(33, 36))}) for s in range(30, 50)]
+    late = collapse[:30] + [row(s, 2, {"a": 0.8}) for s in range(25, 45)] + [row(s, 1, {"a": 0.3}) for s in (30, 31)]
+    late_router = collapse[:20] + [row(s, 1, {"a": share(s, range(20, 26)), "c": 0.8}) for s in range(20, 40)]
+    # Gaps: the router absent or marked as read from no token for stretches of 5 and 11 recorded steps around its
+    # flagged records, the second stretch breaking a run, a third run then raised (ENTROPY_GAP).
+    gaps = [row(s, 1, {"a": 0.8}) for s in range(12)] + [row(s, 1, {"a": 0.3}) for s in (12, 13)]
+    gaps += [row(s, 1, {}) | {"token_entropy": {"a": {"mean": None, "tokens": 0, "called": s % 2 == 0}}}
+             for s in range(14, 25)]
+    gaps += [row(s, 1, {"a": 0.3}) for s in (25, 26)] + [row(s, 1, {"b": 0.8}) for s in range(27, 32)]
+    gaps += [row(s, 1, {"a": 0.3}) for s in (32, 33)]
+    probabilities = [row(s, 1, {"a": 0.99}) for s in range(20)] + [row(s, 1, {}) for s in range(20, 26)]
+    probabilities[20]["token_entropy_refused"] = {"a": "its output reads as probabilities, not logits: at step 20"}
+    refused = [dict(r) for r in collapse]
+    refused[5] = {**refused[5], "token_entropy_refused": {"g": "why"}}
+    refused[22] = {**refused[22], "token_entropy": {"a": {"mean": float("nan"), "tokens": 64}}}
+    return {"a collapse fed across feeds": collapse, "a resume that rewrites the collapse": rewritten,
+            "a resume that starts the baseline again": restarted, "a late row of a replaced attempt": late,
+            "a router that appears late": late_router, "refusals and entries not judged": refused,
+            "gaps of the router's own": gaps, "refused as probabilities after twenty records": probabilities}
+
+
+def test_the_routing_entropy_rule_holds_the_prefix_rule_and_feed_all_through_resumes_and_late_rows():
+    """`_RoutingEntropy` is running state in `RankJudge`: on lists that raise it, rewrite it by a resume, start its
+    baseline again, come late or name a router late, every look of a judge fed in pieces gives what
+    `build_evidence` gives on the records so far, and `feed_all` in every chunking gives what one feed gives."""
+    lists = _entropy_lists()
+    raised = {name for name, records in lists.items()
+              if any(i["kind"] == "routing_entropy_collapse" for i in ev.build_evidence(records)["incidents"])}
+    assert raised == set(lists) - {"a resume that rewrites the collapse", "refused as probabilities after twenty records"}, raised
+    looks = sum(_hold_the_prefix_rule(name, records) for name, records in lists.items())
+    assert looks > 300, looks
+    for name, records in lists.items():
+        want = _one_feed(records)
+        for size in (1, 7, 64, "attempt"):
+            assert _feed_all(records, size)[0] == want, (name, size)
+
+
+def test_records_with_the_activation_compare_s_key_hold_the_prefix_rule_and_feed_all():
+    """`replica_probe` (protocol 7) is compared across ranks by the judge, not by a rank's own rules: a rank's records
+    that carry it, fed in pieces through a resume that rewrites steps, late rows of the earlier attempt after the
+    later one began, and a probe row whose extra_json could not be read, give at every look what `build_evidence`
+    gives on the records so far, and `feed_all` what one feed gives. One rank's evidence calls the kind not
+    configured (it compares ranks), and unavailable where a row's extra_json, which holds the key, was not read."""
+    from test_columns_not_read import unreadable
+
+    def record(step: int, attempt: int) -> dict:
+        found = {"run_id": "acts", "rank": 0, "attempt": attempt, "step": step, "ts": float(step + 100 * attempt),
+                 "loss": 1.0, "grad_norm": 1.0 + 0.01 * (step % 5)}
+        if step % 5 == 4:
+            found["replica"] = {"v": 1, "launch": f"L{attempt}", "group": [0, 1], "device": "cpu",
+                                "params": {"w": {"shape": [2], "dtype": "float32", "fp": [1.0, 2.0, 0.5], "sig": "7"}}}
+            found["replica_probe"] = {"v": 1, "launch": f"L{attempt}", "group": [0, 1], "device": "cpu",
+                                      "device_name": None, "threads": 4, "signature": "fold64-v1", "seed": 0,
+                                      "input": {"sig": "3", "shape": [1], "dtype": "int64"},
+                                      "buffers": {"sig": "5", "count": 1},
+                                      "blocks": {"b": {"shape": [2], "dtype": "float32", "sig": str(step), "std": 0.5,
+                                                       "abs_max": 1.0, "nonfinite": 0}}, "unread": {}}
+        return found
+
+    records = [*(record(s, 1) for s in range(30)), *(record(s, 2) for s in range(20, 45)),
+               *(record(s, 1) for s in range(30, 35))]
+    probe_row = next(i for i, r in enumerate(records) if r["attempt"] == 2 and "replica_probe" in r)
+    lists = {"resumed with late rows": records, "a probe row not read": unreadable(records, {probe_row}, "extra_json")}
+    for name, given in lists.items():
+        assert _hold_the_prefix_rule(name, given, sizes=(1, 7, "all")) > 50
+        for size in (1, 7, "attempt"):
+            assert _feed_all(given, size)[0] == _one_feed(given), (name, size)
+    judge = ev.RankJudge()
+    assert judge.feed([dict(r) for r in records]) == "ok"
+    assert judge.evidence()["kind_checks"]["replica_activation_mismatch"]["value"] == "not_configured"
+    judge = ev.RankJudge()
+    assert judge.feed([dict(r) for r in lists["a probe row not read"]]) == "ok"
+    assert judge.evidence()["kind_checks"]["replica_activation_mismatch"]["value"] == "unavailable"
 
 
 def _unread_lists() -> dict[str, list[dict]]:
@@ -1262,3 +1383,115 @@ def test_a_look_cut_short_while_it_takes_in_a_few_points_one_at_a_time_is_sorted
     expected = ev.robust_trend(list(range(130)), [130.0 - i for i in range(130)])
     assert expected is not None and expected["last"] == 22.0
     assert cut >= 6, cut
+
+
+# --- A stall of a weight held as a 16-bit float (shown, or an incident with below_precision="incident") ---------------
+
+
+def _unreadable(record: dict) -> dict:
+    row = flight.record_to_row(dict(record))
+    row["extra_json"] = "{bad json"
+    return flight.row_to_record(row)
+
+
+def _stall_lists() -> dict[str, list[dict]]:
+    """The shared cases of the 16-bit stall, and lists that resume, replace steps or bring a late row of a replaced
+    attempt, on BF16 weights beside a float32 one that stalls later (named 16-bit through `weights_unchanged_16bit`)."""
+    cases = json.loads((FIXTURES / "stalled_precision" / "cases.json").read_text(encoding="utf-8"))["cases"]
+    lists = {name: case["records"] for name, case in cases.items()}
+    # The rows of a case's `unread_extra_json` steps as the store's reader gives them back (marked, keys absent), so
+    # a stall raised at an onset that could not say is classed later across the splits.
+    for name, case in cases.items():
+        unread = set(case.get("unread_extra_json") or ())
+        if unread:
+            lists[name] = [_unreadable(r) if r["step"] in unread else r for r in case["records"]]
+    unclassed = lists["unread_every_row_of_the_stall"]
+    lists["a resume while a stall is unclassed"] = [*unclassed, *[{**r, "attempt": 2, "step": r["step"] + 60}
+                                                                  for r in cases["all_bf16_below_precision_healthy"]["records"]]]
+    # Generated lists with rows unreadable at random (`test_stalled_precision.seed_lists`): one in 30 of the 900.
+    from test_stalled_precision import seed_lists
+
+    generator = seed_lists()
+    for index, made in enumerate(generator.make_lists()[::30]):
+        lists[f"generated list {index * 30}"] = generator.as_stored(made)
+    mixed = cases["bf16_then_fp32_later_onset"]["records"]
+    again = [{**r, "attempt": 2} for r in mixed if r["step"] >= 30]
+    lists["a later attempt replaces steps judged"] = [*[r for r in mixed if r["step"] < 45], *again]
+    lists["a late row of the replaced attempt"] = [*[r for r in mixed if r["step"] < 40], *again,
+                                                   *[r for r in mixed if 40 <= r["step"] < 45]]
+    lists["a resume after the 16-bit onset"] = [*mixed, *[{**r, "attempt": 2, "step": r["step"] + 60} for r in mixed]]
+    return lists
+
+
+@pytest.mark.parametrize("below_precision", ["shown", "incident"])
+def test_the_stalls_of_16bit_weights_hold_the_prefix_rule_and_feed_all(below_precision):
+    """Fed in pieces, after a start over, or read by `feed_all`, a judge gives `build_evidence` on the records so far,
+    with either value of the option: the class of each parameter is fixed at its own onset and the two readings
+    (every stall, the stalls of the rest) are kept forward."""
+    looks = 0
+    for name, records in _stall_lists().items():
+        cache: dict[int, str] = {}
+        for size in (1, 7, 64, "all"):
+            given = len(records) if size == "all" else size
+            for end, text in _looks(records, given, below_precision=below_precision):
+                if end not in cache:
+                    cache[end] = _full(records[:end], below_precision=below_precision)
+                assert text == cache[end], (name, size, end)
+                looks += 1
+        for size in (1, 7, "attempt"):
+            assert _feed_all(records, size, below_precision=below_precision)[0] == cache[len(records)], (name, size)
+    assert looks > 1_000, looks
+    # The lists exercise both readings: a stall shown apart beside a float32 one raised.
+    shown = ev.build_evidence(_stall_lists()["a resume after the 16-bit onset"], below_precision=below_precision)
+    stalled = [i for i in shown["incidents"] if i["kind"] == "stalled_weights"]
+    assert stalled and ("below_precision" in shown["kind_checks"]["stalled_weights"]) is (below_precision == "shown")
+
+
+def _stalling(step: int, waiting: bool) -> dict:
+    """Eight parameters, a weight check on every step, and a stalled set that changes on every check: parameter i is
+    unchanged unless (i + step) % 7 is 0, so each stalls for three checks and breaks every seven, and `held` never
+    moves (a float32 stall that goes on to the end). With `waiting` every
+    row's `extra_json` could not be read (the store reader's mark, the keys it holds absent), so every stall is
+    raised unclassed, its dtype not read, until it ends."""
+    names = [f"p{i}" for i in range(8)]
+    found = {"schema_version": 1, "run_id": "cost", "rank": 0, "attempt": 1, "step": step, "ts": float(step),
+             "grad_norms": {n: 1.0 for n in [*names, "held"]}, "grad_norm": 1.0}
+    if step:
+        found["weights_unchanged"] = [n for i, n in enumerate(names) if (i + step) % 7] + ["held"]
+    if waiting:
+        found[flight.COLUMNS_NOT_READ] = flight.ColumnsNotRead({"extra_json": "not JSON text"})
+    else:
+        found["weight_dtypes"] = {"bfloat16": 4, "float32": 4}
+        found["weights_unchanged_16bit"] = [n for n in found.get("weights_unchanged", ()) if n != "held" and int(n[1:]) < 4]
+    return found
+
+
+@pytest.mark.parametrize("waiting", [False, True], ids=["classed at onset", "unclassed, its dtype not read"])
+def test_the_work_and_the_state_of_the_stall_rule_do_not_grow_with_the_checks_fed_before(monkeypatch, waiting):
+    """Counted, for 100 new checks and a look after 650, 6,500 and 65,000 checks with stalls on every one: what the
+    stall rule keeps (its sets of unclassed stalls and their names, its onsets' facts, the onsets each reading lists)
+    and the parameters it hands the optimizer evidence at a look, where the unclassed stalls are taken into the
+    incident on a copy. None grows with the checks: the rule keeps no log of them."""
+
+    def work(history: int) -> tuple[int, int]:
+        judge = ev.RankJudge(samples=False)
+        for start in range(0, history, 650):
+            judge.feed([_stalling(s, waiting) for s in range(start, min(history, start + 650))])
+        judge.evidence()
+        judge.feed([_stalling(s, waiting) for s in range(history, history + 100)])
+        handed = [0]
+        real = ev._optimizer_evidence
+        monkeypatch.setattr(ev, "_optimizer_evidence", lambda ownership, names: handed.__setitem__(
+            0, handed[0] + len(names)) or real(ownership, names))
+        judge.evidence()
+        monkeypatch.undo()
+        rule = judge.stalled
+        # Unread: `held`'s stall is still unclassed at the look, taken into the incident there on a copy.
+        assert rule.waits == ({"held"} if waiting else set()), rule.waits
+        rule.made = {}  # the look's answers, which are the same size whatever came before
+        return len(pickle.dumps(rule)), handed[0]
+
+    small, middle, large = work(650), work(6_500), work(65_000)
+    # Everything the rule keeps, pickled: only the counts' and steps' digits grow (a few bytes).
+    assert large[0] - small[0] < 64 and middle[0] - small[0] < 64, (small, middle, large)
+    assert small[1] == middle[1] == large[1], (small, middle, large)

@@ -316,12 +316,15 @@ def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_check
     assert [i["step"] for i in made["replica"]["replica_drift"]] == [99]
 
 
-@pytest.mark.parametrize("then", ["c804308", "b2cb4ea", "3f5ff29", "f60e0eb", "0be6238", "29aa648", "d9b29d7"])
+@pytest.mark.parametrize("then", ["c804308", "b2cb4ea", "3f5ff29", "f60e0eb", "0be6238", "29aa648", "d9b29d7",
+                                  "before_settings"])
 def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp_path, monkeypatch, then):
     """An object made by a judge before the cross-rank count of columns not read (its `made_with` without
     `columns_not_read`, and no `columns_not_read`, as at c804308), or before a drift was withheld only where its
-    comparison needed a row not read (`columns_not_read` 1, as at 2e5e789 and b2cb4ea), with every report current
-    and its `covers` matching: a judge
+    comparison needed a row not read (`columns_not_read` 1, as at 2e5e789 and b2cb4ea), or before the step entries
+    named the ranks' numerical settings (`made_with` with `columns_not_read` 7 and without `numerical_settings`,
+    `before_settings`), with every
+    report current and its `covers` matching: a judge
     started now makes it again at its first look, reading the ranks' parts, and carries rank 1's data_json not read;
     at its second look it reads no part and leaves the object as it is. A judge started after that, finding the
     object made with the mark, reads no part for it at its first look either."""
@@ -375,19 +378,22 @@ def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp
             time.sleep(0.1)
         # The judge as c804308 made the object.
         before = {"drift_tolerance": ev.DRIFT_TOLERANCE, "duplicate_window": jd.DUPLICATE_WINDOW,
-                  **({"columns_not_read": {"b2cb4ea": 1, "3f5ff29": 2, "f60e0eb": 3, "0be6238": 4, "29aa648": 5, "d9b29d7": 6}[then]} if then != "c804308" else {})}
+                  **({"columns_not_read": {"b2cb4ea": 1, "3f5ff29": 2, "f60e0eb": 3, "0be6238": 4, "29aa648": 5, "d9b29d7": 6,
+                                           "before_settings": 7}[then]} if then != "c804308" else {})}
         made_now = jd._object
 
         def made_then(*args, **kwargs):
             found = made_now(*args, **kwargs)
-            found["replica"].pop("columns_not_read", None)
+            if then != "before_settings":
+                found["replica"].pop("columns_not_read", None)
             return found
 
         monkeypatch.setattr(jd, "_object", made_then)
         monkeypatch.setattr(jd.Judge, "made_with", lambda self: dict(before))
         old = jd.Judge(store, address, token, interval=0.2)
         looks(old, judged, "object from the earlier judge")
-        assert status()["replica"]["made_with"] == before and "columns_not_read" not in status()["replica"]
+        assert status()["replica"]["made_with"] == before
+        assert ("columns_not_read" in status()["replica"]) is (then == "before_settings")
         monkeypatch.undo()
         reads: list = []
         monkeypatch.setattr(jd, "PART_READS", reads)
@@ -395,7 +401,8 @@ def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp
         new.look()
         first = len(reads)
         deadline = time.monotonic() + 30
-        while "columns_not_read" not in (status().get("replica") or {}):
+        while not ("columns_not_read" in (status().get("replica") or {})
+                   and status()["replica"].get("made_with") == new.made_with()):
             assert time.monotonic() < deadline, "the object made again"
             time.sleep(0.1)
         replica = status()["replica"]

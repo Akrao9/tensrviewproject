@@ -247,7 +247,8 @@ def run_main(out, *argv):
 
 def evidence_of(out, case):
     records = tensorquill.load_records(Path(out) / f"{case}.jsonl")  # every case in --out itself (CLI-19)
-    return records, tensorquill.build_evidence(records)
+    # The stall case is judged as the script judges it: every stall an incident, a 16-bit weight's too.
+    return records, tensorquill.build_evidence(records, **({"below_precision": "incident"} if case == "stalled_weights" else {}))
 
 
 def incident(evidence, kind):
@@ -338,6 +339,19 @@ def test_a_freeze_off_the_default_boundary_is_found_where_the_arithmetic_says(tm
     assert sf.unchanged_streak_start(records, SEEDED) == 299  # one step later and it waits a whole interval
 
 
+def test_a_seeded_routing_collapse_is_found_at_the_seeded_step_and_an_unseeded_one_fails(tmp_path):
+    code, text = run_main(tmp_path / "out", "--case", "routing_entropy_collapse", "--seed-step", "100")
+    assert code == 0, text
+    records, evidence = evidence_of(tmp_path / "out", "routing_entropy_collapse")
+    found = incident(evidence, "routing_entropy_collapse")
+    assert (found["step"], found["router"]) == (100, "gate") and all("token_entropy" in r for r in records)
+    assert "PASS: routing_entropy_collapse at step 100, seeded at step 100 in the gate" in text
+    code, text = run_main(tmp_path / "flat", "--case", "routing_entropy_collapse", "--seed-step", "100", "--factor", "1")
+    assert code == 1 and "FAIL: no routing_entropy_collapse incident" in text
+    code, _ = run_main(tmp_path / "early", "--case", "routing_entropy_collapse", "--seed-step", "5")
+    assert code == 2
+
+
 def test_too_few_steps_is_refused_before_any_training(tmp_path):
     code, _ = run_main(tmp_path / "out", "--case", "stalled_weights", "--steps", "200")
     assert code == 2 and not (tmp_path / "out").exists()
@@ -360,6 +374,26 @@ def test_with_bfloat16_weights_the_capture_sees_the_freeze_whatever_the_incident
     assert stalled["stalled"] >= 2 and any("norm" in name for name in stalled["parameters"])  # the background
     assert stalled["optimizer"]["state"] == "known"
     assert stalled["weight_dtypes"] == {"bfloat16": len(records[0]["grad_norms"])}
+
+
+def test_with_bfloat16_weights_by_default_every_stall_is_shown_apart_and_none_is_an_incident(bfloat16_stall):
+    # The seeded weight is bfloat16 too: by default its freeze is shown beside the background, not raised.
+    evidence = tensorquill.build_evidence(bfloat16_stall["records"])
+    assert not any(i["kind"] == "stalled_weights" for i in evidence["incidents"])
+    below = evidence["kind_checks"]["stalled_weights"]["below_precision"]
+    assert below["step"] == 199 and SEEDED in below["parameters"] and below["trained_before"] == 1
+    assert below["weight_dtypes"] == {"bfloat16": len(bfloat16_stall["records"][0]["grad_norms"])}
+
+
+def test_the_healthy_case_in_bfloat16_passes(tmp_path):
+    """The healthy case in BF16 is clean: its RMSNorm weights never move at lr 1e-5, and their stalls are shown apart,
+    not raised."""
+    pytest.importorskip("transformers")
+    code, text = run_main(tmp_path / "out", "--case", "healthy", "--dtype", "bfloat16")
+    assert code == 0 and "PASS: no incident in steps 0 to" in text and "All cases passed" in text, text
+    records, evidence = evidence_of(tmp_path / "out", "healthy")
+    assert evidence["incidents"] == [] and evidence["run_state"]["state"] == "healthy"
+    assert all("norm" in name for name in evidence["kind_checks"]["stalled_weights"]["below_precision"]["parameters"])
 
 
 def test_with_bfloat16_weights_the_incident_names_the_seeded_parameter(bfloat16_stall):

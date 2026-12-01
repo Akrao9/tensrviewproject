@@ -282,7 +282,8 @@ def test_the_observation_has_every_key_of_contract_section_1(world1):
     assert [s for s, r in rows.items() if "replica" in r] == [2, 5]
     for step in (2, 5):
         obs = rows[step]["replica"]
-        assert set(obs) == {"v", "launch", "group", "device", "projection", "signature", "params", "unread"}
+        # `settings`: the rank's numerical settings at the step (since Dec 1, 2026), beside the observation's first keys.
+        assert set(obs) == {"v", "launch", "group", "device", "projection", "signature", "params", "unread", "settings"}
         assert obs["v"] == 1 and HEX32.fullmatch(obs["launch"]) and obs["launch"] == session.launch
         assert obs["group"] == [0] and obs["device"] == "cpu"
         assert obs["projection"] == "name-v1" and obs["signature"] == "fold64-v1"

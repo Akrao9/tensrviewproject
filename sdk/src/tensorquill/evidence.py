@@ -157,6 +157,23 @@ ATTN_MODULES = 20  # modules listed in one incident; `affected` counts them all
 # many weight checks in a row while it has a gradient. Checks run every 50 steps by default.
 STALL_STEPS = 3
 STALL_ONSETS = 20  # onsets listed in one incident; `onsets_omitted` counts the rest
+# Routing entropy collapse (`routing_entropy_collapse`, from `token_entropy`, `init(token_entropy=True)`): a
+# router's share, its mean token entropy over ln(n_experts) (1.0 is uniform over its experts), at or below
+# ENTROPY_COLLAPSE_RATIO times its baseline on ENTROPY_SUSTAIN of its records in a row. The baseline is the median
+# of its last ENTROPY_WINDOW records that were not flagged, once ENTROPY_MIN_HISTORY of them exist, and starts
+# again at each attempt. First values, not calibrated on this quantity: the ratio is the attention entropy
+# share's (ATTN_COLLAPSE_RATIO), the windows `moe_imbalance`'s (OVERLOAD_WINDOW, OVERLOAD_MIN_HISTORY) and the
+# run the gradient rule's (SPIKE_SUSTAIN). No kept capture holds token entropy: they were tried on a seeded
+# collapse of a CPU toy router and on healthy CPU toys only (tests/test_routing_entropy_rule.py).
+ENTROPY_COLLAPSE_RATIO = 0.5
+ENTROPY_WINDOW = 50
+ENTROPY_MIN_HISTORY = 10
+ENTROPY_SUSTAIN = 3
+ENTROPY_ROUTERS = 20  # routers listed in one incident; `routers_total` counts them all
+# A run of flagged records is three of the router's own judged records in a row; more than this many recorded steps
+# on which the router was not judged (absent, read from no token, not a mean entropy) between two of them break it.
+ENTROPY_GAP = 10
+ENTROPY_STEPS_SHOWN = 5  # a router's first steps not judged named in the not_checked entry, with its last
 # Loss scaling (first guesses): GradScaler skips a few steps in a row at the start while it
 # halves its initial 65,536 scale, so only a longer run of skips, or a scale below 1 (the
 # gradients overflow even unscaled), is reported.
@@ -454,6 +471,287 @@ class _StarvedFirsts:
             return None
         experts = sorted(copy.deepcopy(list(self.first.values())), key=lambda e: (e["window_share"], e["layer"], e["expert"]))
         return {"kind": "starved_experts", "step": min(e["step"] for e in experts), "experts": experts}
+
+
+ENTROPY_CHECK = "token_entropy"  # the `not_checked` entry of `routing_entropy_collapse`
+
+
+ENTROPY_ABOVE = 1e-6  # a share above 1 by more than float32 rounding is no entropy over the router's experts
+
+
+def _entropy_idle(entry: Any) -> str | None:
+    """What a router's `token_entropy` entry says when it is the capture's mark of a step with no token read from its
+    logits (`{"mean": None, "tokens": 0, "called": ..., "held": ...}`): None when it is not one, else "held" (its
+    forwards were held as possible evaluations and none counted), "called" (counted, on no token) or "never"."""
+    if isinstance(entry, Mapping) and entry.get("mean") is None and type(entry.get("tokens")) is int \
+            and entry["tokens"] == 0:
+        return "held" if entry.get("held") is True else "called" if entry.get("called") is True else "never"
+    return None
+
+
+def _entropy_mean(entry: Any) -> float | None:
+    """A router's `token_entropy` entry as the rule reads it: its `mean` when that is a finite number at or above 0
+    (a bool is no number) and `tokens` an integer above 0, else None. A mean above ln(n_experts) is refused where
+    the size is known (`_RoutingEntropy`)."""
+    if not isinstance(entry, Mapping):
+        return None
+    tokens = entry.get("tokens")
+    if type(tokens) is not int or tokens <= 0:
+        return None
+    mean = _finite(entry.get("mean"))
+    return mean if mean is not None and mean >= 0 else None
+
+
+class _EntropySeries:
+    """One router's token entropy share: its baseline (the shares of its records not flagged, the last
+    ENTROPY_WINDOW of them) and its run of flagged records (the place among every recorded step of its last judged
+    record, the run's length and its first record's numbers)."""
+
+    __slots__ = ("baseline", "last", "length", "onset")
+
+    def __init__(self) -> None:
+        self.baseline: deque[float] = deque(maxlen=ENTROPY_WINDOW)
+        self.last, self.length = -2, 0
+        self.onset: dict[str, Any] = {}
+
+
+def _steps_words(count: int, at: Mapping[str, Any]) -> str:
+    """`step 15`, `steps 3, 7 and 8`, or `steps 14, 15, 16, 17, 18, ... and 24`: the first steps not judged and
+    the last, of `count`."""
+    shown = [str(step) for step in at["first"]]
+    if count > len(shown):
+        shown.append(("... and " if count > len(shown) + 1 else "") + str(at["last"]))
+    if len(shown) == 1:
+        return f"step {shown[0]}"
+    if not shown[-1].startswith("..."):
+        return f"steps {', '.join(shown[:-1])} and {shown[-1]}"
+    return f"steps {', '.join(shown[:-1])}, {shown[-1]}"
+
+
+# How the capture's refusal of a router whose output reads as probabilities begins (`Session._entropy_entries`).
+ENTROPY_PROBABILITIES_WORDS = "its output reads as probabilities"
+
+
+def _entropy_refusals(records: Iterable[Mapping[str, Any]]) -> set[tuple[Any, str]]:
+    """(attempt, router) of every refusal as probabilities the records hold (`token_entropy_refused`): the router's
+    entries of that attempt were never logits' entropy, those before the refusal included. A router refused for
+    another reason keeps the entries it had (its logits were read until then), as its counts do."""
+    found: set[tuple[Any, str]] = set()
+    for record in records:
+        said = record.get("token_entropy_refused")
+        if isinstance(said, Mapping):
+            found.update((record.get("attempt", 0), str(name)) for name, why in said.items()
+                         if str(why).startswith(ENTROPY_PROBABILITIES_WORDS))
+    return found
+
+
+class _RoutingEntropy:
+    """`routing_entropy_collapse`'s state, fed the records that count in step order.
+
+    Each router's share on a record is its `token_entropy` mean over ln(n_experts), n_experts being the
+    router's size in the run (`_router_sizes`, a whole-run fact, the same for every record). It is judged against
+    the router's baseline, the median of its last ENTROPY_WINDOW records that were not flagged, once
+    ENTROPY_MIN_HISTORY of them exist; before that the record goes into the baseline. A record is flagged when its
+    share is at most ENTROPY_COLLAPSE_RATIO times a baseline above 0, and stays out of the baseline. The incident
+    is raised once ENTROPY_SUSTAIN records in a row are flagged, dated at the first of them, and confirmed at the
+    last: "in a row" counts that router's own judged records, whatever other routers did, so one of its records
+    judged and not flagged breaks the run, and so does a stretch of more than ENTROPY_GAP recorded steps on which it
+    was not judged (absent, read from no token, an entry that is not a mean entropy) between two flagged records.
+    A new attempt starts every router's baseline and run again, as the stall streaks do. One incident, at the first record that confirms any run: its first router, and up to
+    ENTROPY_ROUTERS routers confirmed there (`routers_total` counts them all).
+
+    n_experts is the largest size the run's `moe` counts give the router, so a router whose size changed mid-run
+    is judged on its largest throughout. An entry is judged only when its mean is a finite number from 0 to
+    ln(n_experts) (a share up to 1 + ENTROPY_ABOVE, for float32 rounding) over a whole number of tokens.
+
+    What could not be judged is the `token_entropy` entry of `not_checked` (`entry`): each router the capture
+    refused (`token_entropy_refused`, once, with why); each router that carried token entropy and whose number of
+    experts no record gives (no `moe` entry for it, so no share), or gives as fewer than two; each router with
+    records whose entry could not be judged (a NaN mean, which a row of all `-inf` or holding `+inf` gives, an
+    infinite or negative one, one above ln(n_experts), a token count that is not a whole number above 0), with
+    how many such steps; and each router asked for that the capture marked on every record as read from no token
+    (`{"mean": None, "tokens": 0, "called": ...}`): never called, or called on no token. Such a mark on a record
+    is otherwise as if the router were absent there. A router judged on some steps and not on others is named too,
+    and `steps_not_judged` gives, for each router with any, how many recorded steps from its first appearance it was
+    not judged on. `routers_read` counts the routers that had a share judged: above 0 the kind stays `checked`
+    (`_PARTIAL_CHECKS`), at 0 it reads `unavailable`, never `not_configured`."""
+
+    def __init__(self, router_sizes: Mapping[str, int], dropped: Iterable[tuple[Any, str]] = ()) -> None:
+        self.sizes = dict(router_sizes)
+        # (attempt, router) the capture refused in that attempt as probabilities (`_entropy_refusals`), a whole-run
+        # fact: its entries of that attempt are not judged, those before the refusal too (they were never logits). `RankJudge` gives the set read from every record, and starts over when a refusal arrives for a
+        # router already seen (`_refused`).
+        self.dropped: set[tuple[Any, str]] = set(dropped)
+        # Each router's steps not judged from its first appearance: the first ENTROPY_STEPS_SHOWN and the last.
+        self.missed_at: dict[str, list[Any]] = {}
+        self.series: dict[str, _EntropySeries] = {}
+        self.seen = 0  # every recorded step fed so far
+        self.first: dict[str, int] = {}  # each router's place among the recorded steps when it first appeared
+        self.judged_by: dict[str, int] = {}  # each router's judged records
+        self.attempt: Any = _UNCARRIED
+        self.found: dict[str, Any] | None = None
+        self.refused: dict[str, tuple[int, str]] = {}  # `token_entropy_refused`: the first step and why, by router
+        self.read: set[str] = set()  # routers with a share judged
+        self.unsized: dict[str, int] = {}  # a router of no known size: the first step it carried token entropy
+        self.small: dict[str, int] = {}  # a router of fewer than two experts: the first step it carried token entropy
+        self.idle: dict[str, list[Any]] = {}  # a router marked as read from no token: [first step, ever called]
+        self.unjudged: dict[str, list[int]] = {}  # a router's entries not judged: [how many, first step]
+        # Records on which some router's share was judged: what `token_entropy` counts in `kind_checks`, so the kind
+        # reads `checked` only where the rule judged something; an entry it cannot read counts for nothing.
+        self.judged = 0
+
+    def feed(self, records: Iterable[Mapping[str, Any]]) -> "_RoutingEntropy":
+        for record in records:
+            place = self.seen
+            self.seen += 1
+            judged = self._take(record, place)
+            step = int(record["step"])
+            for name in self.first:  # every router seen so far that this record did not judge
+                if name not in judged:
+                    at = self.missed_at.setdefault(name, [[], step])
+                    if len(at[0]) < ENTROPY_STEPS_SHOWN:
+                        at[0].append(step)
+                    at[1] = step
+        return self
+
+    def _take(self, record: Mapping[str, Any], place: int) -> set[str]:
+        """One recorded step: the routers whose share it judged."""
+        judged: set[str] = set()
+        attempt = record.get("attempt", 0)
+        said = record.get("token_entropy_refused")
+        if isinstance(said, Mapping):
+            for name, reason in said.items():
+                self.refused.setdefault(str(name), (int(record["step"]), str(reason)))
+            self.dropped.update(_entropy_refusals([record]))  # its entries of this attempt are no logits' entropy
+        entropy = record.get("token_entropy")
+        if not isinstance(entropy, Mapping) or not entropy:
+            return judged
+        readable: dict[str, Any] = {}
+        for name, entry in entropy.items():
+            self.first.setdefault(str(name), place)
+            called = _entropy_idle(entry)
+            if called is None:
+                readable[str(name)] = entry
+                continue
+            self.idle.setdefault(str(name), [int(record["step"]), set()])[1].add(called)
+        if not readable:
+            return judged
+        if attempt != self.attempt:
+            if self.attempt is not _UNCARRIED:
+                self.series.clear()  # a new attempt: every baseline and run starts again
+            self.attempt = attempt
+        step = int(record["step"])
+        confirmed: list[dict[str, Any]] = []
+        judged_here = False
+        for name, entry in readable.items():
+            if (attempt, name) in self.dropped:
+                continue  # refused in this attempt (as probabilities, say): never judged
+            size = self.sizes.get(name)
+            if size is None or size < 2:
+                (self.unsized if size is None else self.small).setdefault(name, step)
+                continue
+            mean = _entropy_mean(entry)
+            share = None if mean is None else mean / math.log(size)
+            if share is None or share > 1 + ENTROPY_ABOVE:
+                counted = self.unjudged.setdefault(name, [0, step])
+                counted[0] += 1
+                continue
+            self.read.add(name)
+            judged.add(name)
+            self.judged_by[name] = self.judged_by.get(name, 0) + 1
+            judged_here = True
+            series = self.series.setdefault(name, _EntropySeries())
+            gap = place - series.last - 1  # recorded steps since its last judged record, on which it was not
+            series.last = place
+            if len(series.baseline) < ENTROPY_MIN_HISTORY:
+                series.baseline.append(share)
+                continue
+            base = _median(list(series.baseline))
+            if not (base > 0 and share <= ENTROPY_COLLAPSE_RATIO * base):
+                series.length = 0
+                series.baseline.append(share)
+                continue
+            if series.length and gap > ENTROPY_GAP:
+                series.length = 0
+            if not series.length:
+                series.onset = {"step": step, "share": share, "baseline": base, "earlier": list(series.baseline)}
+            series.length += 1
+            if series.length == ENTROPY_SUSTAIN:
+                onset = series.onset
+                confirmed.append({
+                    "router": name, "share": onset["share"], "baseline": onset["baseline"],
+                    "ratio": onset["share"] / onset["baseline"], "n_experts": size,
+                    "baseline_records": len(onset["earlier"]), **robust_score(onset["share"], onset["earlier"]),
+                })
+        self.judged += judged_here
+        if confirmed and self.found is None:
+            first = confirmed[0]
+            self.found = {
+                "kind": "routing_entropy_collapse",
+                "step": self.series[first["router"]].onset["step"],
+                "confirmed_step": step,
+                **first,
+                "consecutive": ENTROPY_SUSTAIN,
+                "routers": confirmed[:ENTROPY_ROUTERS],
+                "routers_total": len(confirmed),
+            }
+        return judged
+
+    def result(self) -> dict[str, Any] | None:
+        return copy.deepcopy(self.found)
+
+    def entry(self) -> dict[str, Any] | None:
+        """The `token_entropy` entry of `not_checked`, or None when every router that carried token entropy, and
+        every one asked for, was judged on every record."""
+        why: dict[str, tuple[int, str]] = {name: (step, f"router {name} is not read: {reason}")
+                                           for name, (step, reason) in self.refused.items()}
+        for name, step in self.unsized.items():
+            why.setdefault(name, (step, f"router {name} carried token entropy but no record gives its number of "
+                                        "experts (no moe entry), so its share could not be worked out"))
+        for name, step in self.small.items():
+            why.setdefault(name, (step, f"router {name} carried token entropy but the run's moe counts give it fewer "
+                                        "than two experts, where an entropy says nothing"))
+        for name, (count, step) in self.unjudged.items():
+            why.setdefault(name, (step, f"router {name}: {count} record{'s' if count != 1 else ''} carried a token "
+                                        "entropy that was not a mean entropy over its experts (a finite number from 0 "
+                                        "to ln n_experts, over a whole number of tokens), so "
+                                        f"{'those steps were' if count != 1 else 'that step was'} not judged"))
+        for name, (step, seen) in self.idle.items():
+            if name in self.read or name in why:
+                continue
+            why[name] = (step, f"router {name} was asked for and " + (
+                "called, but its forwards were held as possible evaluations (eval mode or no gradients) and none was "
+                "counted, on every step recorded" if "held" in seen else
+                "called on no token on any step recorded" if "called" in seen else
+                "never called in a training step recorded") + ", so its token entropy was not read")
+        missed = {name: self.seen - first - self.judged_by.get(name, 0) for name, first in self.first.items()}
+        missed = {name: count for name, count in sorted(missed.items()) if count > 0}
+        at = {name: {"first": list(self.missed_at[name][0]), "last": self.missed_at[name][1]} for name in missed}
+        for name, (step, words) in list(why.items()):
+            if name in missed:
+                # Every step not judged from its first, whatever the cause (absent included), with their count: the
+                # cause's own count above may be smaller, so the two are said apart.
+                count = missed[name]
+                why[name] = (step, f"{words} (not judged, for any cause, on {count} recorded step"
+                                   f"{'s' if count != 1 else ''} from its first: {_steps_words(count, at[name])})")
+        for name, count in missed.items():
+            if name not in why:
+                total = self.seen - self.first[name]
+                why[name] = (-1, f"router {name} was not judged on {count} of the {total} recorded steps from its "
+                                 f"first (absent there, or read from no token), at {_steps_words(count, at[name])}")
+        if not why:
+            return None
+        names = sorted(why)
+        steps = [step for step, _ in why.values() if step >= 0]
+        return {
+            "check": ENTROPY_CHECK,
+            "kinds": ["routing_entropy_collapse"],
+            "routers": names,
+            "routers_read": len(self.read),
+            "reason": "; ".join(why[name][1] for name in names),
+            **({"step": min(steps)} if steps else {}),
+            **({"steps_not_judged": missed, "steps_not_judged_at": at} if missed else {}),
+        }
 
 
 def _top_k_entries(record: Mapping[str, Any]) -> Iterable[tuple[Any, int]]:
@@ -2259,8 +2557,42 @@ def _optimizer_evidence(ownership: Mapping[str, Any] | None, stalled: list[str])
             "held_count": len(stalled) - len(not_held)}
 
 
+# A stall of a weight held as a 16-bit float. An update smaller than half the weight's spacing rounds away, and the
+# spacing below a power of two is half the one above it: around 1.0 in BF16 the next values are 0.99609375 and
+# 1.0078125, so 1.0 + 0.0039 gives 1.0 but 1.0 - 0.002 gives 0.99609375, and only a step of 0.00195 or less leaves
+# 1.0 unchanged either way (rounded from float32, PyTorch 2.15 on CPU, Dec 1, 2026). So such a stall is shown under `kind_checks.stalled_weights.below_precision` and is not an incident unless
+# `below_precision="incident"` is asked for, which judges every stall as before the option.
+SIXTEEN_BIT_DTYPES = frozenset({"bfloat16", "float16"})
+BELOW_PRECISION_SHOWN = "shown"
+BELOW_PRECISION_INCIDENT = "incident"
+BELOW_PRECISION_VALUES = (BELOW_PRECISION_SHOWN, BELOW_PRECISION_INCIDENT)
+BELOW_PRECISION_REASON = "an update below the weight's 16-bit precision rounds away"
+
+
+def _class_not_read(record: Mapping[str, Any]) -> bool:
+    """Whether the record's `extra_json` could not be read from the store (`flight.ColumnsNotRead`): its
+    `weight_dtypes` and `weights_unchanged_16bit` travel there, so whether its stalled parameters are held as 16-bit
+    floats is not known."""
+    mark = record.get(COLUMNS_NOT_READ)
+    return isinstance(mark, ColumnsNotRead) and "extra_json" in mark
+
+
+def _held_as_16bit(record: Mapping[str, Any]) -> bool | frozenset[str]:
+    """Which of the record's stalled parameters are held as 16-bit floats (BF16 or float16): True when its
+    `weight_dtypes` names only those dtypes (every trainable parameter is one), else the names its
+    `weights_unchanged_16bit` lists (the capture writes it beside `weights_unchanged` when the dtypes are
+    mixed). A record with neither, or with a value of another shape, names none: its stalls are judged as before."""
+    dtypes = record.get("weight_dtypes")
+    if isinstance(dtypes, Mapping) and dtypes and all(str(name) in SIXTEEN_BIT_DTYPES for name in dtypes):
+        return True
+    named = record.get("weights_unchanged_16bit")
+    if isinstance(named, list):
+        return frozenset(name for name in named if isinstance(name, str))
+    return frozenset()
+
+
 def detect_stalled_weights(
-    records: list[dict[str, Any]], *, steps: int = STALL_STEPS
+    records: list[dict[str, Any]], *, steps: int = STALL_STEPS, below_precision: str = BELOW_PRECISION_SHOWN,
 ) -> dict[str, Any] | None:
     """Return the parameters with a gradient that stopped changing, and when each did, or None.
 
@@ -2319,43 +2651,194 @@ def detect_stalled_weights(
     parameter that no optimizer holds is the likely cause. Captures without
     `weights_unchanged` (older files, or Apple MPS) are not checked: a float32 norm stays the
     same while bf16 weights change by a few elements.
+
+    **Weights held as 16-bit floats** (since Dec 1, 2026). A stall is below precision when its onset
+    record's `weight_dtypes` names only BF16 and float16, or the parameter's name is in that record's
+    `weights_unchanged_16bit` (`_held_as_16bit`), and the record's `optimizer_ownership` does not say
+    that no optimizer that stepped holds it (a weight that gets no update has none to round away). It is
+    classed once, at its own onset. With `below_precision="shown"`, the default, such a stall is not an
+    incident: the incident is made from the other parameters alone, as if only they had stalled, with
+    `below_precision_count` beside it, and `build_evidence` lists the 16-bit ones under
+    `kind_checks.stalled_weights.below_precision` with the reason (`BELOW_PRECISION_REASON`) and
+    whether an optimizer that stepped holds them. With `"incident"` every stall is judged as before the
+    option. Every other stall, and every stall of a record with neither key, is judged as before either
+    way. An onset record whose stored `extra_json` could not be read (where both keys travel,
+    `_class_not_read`) cannot say: the stall is judged as before the 16-bit rule, an incident from its onset
+    named under `dtype_not_read`, until the first later weight check of the same stall whose row can say
+    classes it: a 16-bit one held by an optimizer that stepped (or with ownership not recorded) then leaves
+    the incident for `below_precision`, any other stays, and either takes that row's optimizer evidence and
+    dtypes and names it under `classed_at`. A stall that ends unclassed (a check that breaks its streak, or a
+    new attempt) stays the incident. Beside ownership the class goes by dtype alone: a 16-bit weight held by an optimizer that trained
+    and then stopped (frozen during the run) is shown too, counted under `trained_before`.
     """
-    return _StalledWeights(steps).feed(sorted(records, key=lambda r: r["step"])).result()
+    if below_precision not in BELOW_PRECISION_VALUES:
+        raise ValueError(f"below_precision must be one of {', '.join(BELOW_PRECISION_VALUES)}, got {below_precision!r}")
+    return _StalledWeights(steps).feed(sorted(records, key=lambda r: r["step"])).result(below_precision)
+
+
+class _StallTrack:
+    """One reading of the stalls (`_StalledWeights`), kept forward: every stalled parameter (`every`), or those classed
+    `other` or `unread` (`other`). `onset_at` holds the step of every onset counted, listed or not."""
+
+    def __init__(self) -> None:
+        self.first: dict[str, Any] | None = None
+        self.onsets: list[dict[str, Any]] = []
+        self.onset_at: set[int] = set()
+        self.stalled_steps = 0
+        self.onset_steps = 0
+        self.total = 0
+
+    def take(self, step: int, mine: list[str], fresh: list[str], changed: set[str], with_gradients: int,
+             ownership: Any, dtypes: Any, consecutive: int) -> None:
+        """A weight check on which `mine` are stalled, `fresh` of them for the first time."""
+        self.stalled_steps += 1
+        if fresh:
+            self.total += len(fresh)
+            self.onset_steps += 1
+            self.onset_at.add(step)
+            trained = [name for name in fresh if name in changed]
+            listed = trained + [name for name in fresh if name not in changed]
+            if len(self.onsets) < STALL_ONSETS:
+                self.onsets.append({"step": step, "parameters": listed[:20], "stalled": len(fresh),
+                                    "trained_before": len(trained), "optimizer": _optimizer_evidence(ownership, fresh)})
+        if self.first is None:
+            self.first = {"kind": "stalled_weights", "step": step, "parameters": mine[:20], "stalled": len(mine),
+                          "with_gradients": with_gradients, "consecutive": consecutive,
+                          "optimizer": _optimizer_evidence(ownership, mine)}
+            if isinstance(dtypes, dict) and dtypes:
+                self.first["weight_dtypes"] = copy.deepcopy(dtypes)
+
+    def add_late(self, name: str, info: Mapping[str, Any], counted: int, order: Mapping[str, int],
+                 consecutive: int) -> None:
+        """A parameter whose onset row could not say its dtype, added to this reading: once it is classed `other`, or
+        raised `unread` (its stall ended unclassed), and, while it is unclassed, at each look on a copy. Its onset
+        (`info`: the step, whether it changed before, the count with gradients there, and the ownership and dtypes of
+        the row that classed it, with that row's step as `classed_at`, or the onset row's when none did) joins the
+        onsets and, when it is the earliest, the first; `counted` more weight checks had it stalled with no other
+        parameter of this reading stalled. The same as `take` would have made had the class been known at the onset:
+        within an onset the names are in the order a check lists them (those changed before first), and in the first
+        in that order too."""
+        step, trained = info["step"], info["trained"]
+        found = _optimizer_evidence(info["ownership"], [name])
+        classed = {"classed_at": {name: info["classed_at"]}} if info.get("classed_at") is not None else {}
+        self.stalled_steps += counted
+        self.total += 1
+        entry = next((e for e in self.onsets if e["step"] == step), None)
+        if entry is not None:
+            held = entry["parameters"]
+            part = sorted([*held[:entry["trained_before"]], *([name] if trained else [])], key=lambda n: order.get(n, 0))
+            rest = sorted([*held[entry["trained_before"]:], *([] if trained else [name])], key=lambda n: order.get(n, 0))
+            entry["parameters"] = (part + rest)[:20]
+            entry["stalled"] += 1
+            entry["trained_before"] += int(trained)
+            entry["optimizer"] = _joined_evidence(entry["optimizer"], found)
+            if classed:
+                entry["classed_at"] = {**entry.get("classed_at", {}), **classed["classed_at"]}
+        elif step not in self.onset_at:
+            self.onset_steps += 1
+            self.onset_at.add(step)
+            entry = {"step": step, "parameters": [name], "stalled": 1, "trained_before": int(trained),
+                     "optimizer": found, **classed}
+            self.onsets.append(entry)
+            self.onsets.sort(key=lambda e: e["step"])
+            del self.onsets[STALL_ONSETS:]
+        first = self.first
+        if first is None or step < first["step"]:
+            self.first = {"kind": "stalled_weights", "step": step, "parameters": [name], "stalled": 1,
+                          "with_gradients": info["with_gradients"], "consecutive": consecutive, "optimizer": found,
+                          **({"weight_dtypes": copy.deepcopy(info["dtypes"])}
+                             if isinstance(info["dtypes"], dict) and info["dtypes"] else {}), **classed}
+        elif step == first["step"]:
+            names = sorted([*first["parameters"], name], key=lambda n: order.get(n, 0))
+            first["parameters"] = names[:20]
+            first["stalled"] += 1
+            first["optimizer"] = _joined_evidence(first["optimizer"], found)
+            if classed:
+                first["classed_at"] = {**first.get("classed_at", {}), **classed["classed_at"]}
+
+
+def _joined_evidence(one: Mapping[str, Any], two: Mapping[str, Any]) -> dict[str, Any]:
+    """Two parameters' optimizer evidence as one: known while both are, else the first unknown."""
+    if one.get("state") == "known" and two.get("state") == "known":
+        return {"state": "known", "not_held": (list(one["not_held"]) + list(two["not_held"]))[:20],
+                "not_held_count": one["not_held_count"] + two["not_held_count"],
+                "held_count": one["held_count"] + two["held_count"]}
+    return dict(one if one.get("state") != "known" else two)
 
 
 class _StalledWeights:
-    """`detect_stalled_weights`'s state, fed records in step order: each parameter's streak, the
-    parameters seen changing and those reported, and the onsets so far (one entry a parameter)."""
+    """`detect_stalled_weights`'s state, fed records in step order: each parameter's streak, the parameters seen
+    changing and those reported, and two readings kept forward (`_StallTrack`): `every` stalled parameter, and those
+    classed `other` or `unread`.
+
+    Each parameter reported is classed once (`_class`): at its onset record, or, when that record's `extra_json`
+    could not be read (`_class_not_read`), at the first later weight check of the same stall that can say. Until
+    then (`pending`) it is judged as before the 16-bit rule: an incident from its onset, named under
+    `dtype_not_read`. The class: `sixteen` (held as a 16-bit float, and held by an optimizer that stepped or with
+    ownership not recorded: shown under `below_precision`, and out of the incident once a later row says so),
+    `other` (raised, with the facts of the row that classed it), or `unread` (its stall ended with no row able to
+    say: raised, named under `dtype_not_read`, for good). Nothing waits on the rank's end: the evidence is a
+    function of the records so far. With `below_precision="incident"` every stall is raised as before the option.
+
+    What is kept does not grow with the checks: a few facts a parameter (its place in the streak order, and for a
+    16-bit one or an unclassed one, its onset), and while a stall is unclassed, for each set of unclassed parameters
+    that were the only ones stalled on a check, how many such checks there were (`waiting`), from which the readings
+    take it in, at each look on a copy, and for good once it is classed `other` or `unread`."""
 
     def __init__(self, steps: int = STALL_STEPS) -> None:
         self.steps = steps
         self.streak: dict[str, int] = {}
+        self.order: dict[str, int] = {}  # each parameter's place in the streak order (the order a check lists them)
         self.changed: set[str] = set()  # not shown unchanged at some weight check: changed, or not compared
         self.reported: set[str] = set()
-        self.onsets: list[dict[str, Any]] = []
-        self.first: dict[str, Any] | None = None
-        self.stalled_steps = 0
-        self.onset_steps = 0
+        self.klass: dict[str, str] = {}
+        self.info: dict[str, dict[str, Any]] = {}  # a parameter classed late, waiting, or 16-bit: its onset's facts
+        self.waiting: dict[frozenset[str], int] = {}
+        self.waits: set[str] = set()  # the parameters classed `pending`
+        self.unread: list[str] = []
+        self.every = _StallTrack()
+        self.other = _StallTrack()
         self.attempt_before: Any = None
         self.index = 0
+        self.made: dict[str, Any] = {}
 
-    def result(self) -> dict[str, Any] | None:
-        if self.first is None:
-            return None
-        return {**copy.deepcopy(self.first), "stalled_steps": self.stalled_steps, "stalled_total": len(self.reported),
-                "onsets": copy.deepcopy(self.onsets), "onsets_omitted": self.onset_steps - len(self.onsets)}
+    def _settle(self, name: str, value: str, record: Mapping[str, Any] | None) -> None:
+        """A waiting parameter classed: `sixteen` or `other` from `record`, or `unread` (no record said)."""
+        self.klass[name] = value
+        self.waits.discard(name)
+        info = self.info[name]
+        if record is not None:
+            info.update(ownership=copy.deepcopy(record.get("optimizer_ownership")),
+                        dtypes=copy.deepcopy(record.get("weight_dtypes")), classed_at=int(record["step"]))
+        counted = 0
+        for held in [held for held in self.waiting if name in held]:
+            count = self.waiting.pop(held)
+            if value == "sixteen":
+                rest = held - {name}
+                if rest:
+                    self.waiting[rest] = self.waiting.get(rest, 0) + count
+            else:
+                counted += count
+        if value != "sixteen":
+            self.other.add_late(name, info, counted, self.order, self.steps)
+            if value == "unread":
+                self.unread.append(name)
 
     def feed(self, records: Iterable[Mapping[str, Any]]) -> "_StalledWeights":
-        steps, streak, changed, reported, onsets = self.steps, self.streak, self.changed, self.reported, self.onsets
-        first, stalled_steps, onset_steps, attempt_before = (
-            self.first, self.stalled_steps, self.onset_steps, self.attempt_before)
+        steps, streak, changed, reported, klass = self.steps, self.streak, self.changed, self.reported, self.klass
+        attempt_before = self.attempt_before
         records = list(records)
+        if records:
+            self.made = {}
         for index, record in enumerate(records, self.index):
             attempt = record.get("attempt", 0)
             if index and attempt != attempt_before:
-                # A new attempt: every streak starts again; what was seen changing and reported is kept.
+                # A new attempt: every streak starts again (an unclassed stall ends, `unread`); what was seen changing
+                # and reported is kept.
                 for name in streak:
                     streak[name] = 0
+                for name in self._pending() if self.waits else ():
+                    self._settle(name, "unread", None)
             attempt_before = attempt
             unchanged = _unchanged_names(record)
             if unchanged is None:
@@ -2379,43 +2862,132 @@ class _StalledWeights:
                     streak[name] = streak.get(name, 0) + 1
                 else:
                     streak.setdefault(name, 0)
+                if name in streak and name not in self.order:
+                    self.order[name] = len(self.order)
             changed.update(name for name in streak if name not in unchanged_set)
+            readable = not _class_not_read(record)
+            # An unclassed stall: classed at this weight check when it goes on and the row can say, `unread` once it ended.
+            for name in self._pending() if self.waits else ():
+                if streak.get(name, 0) < steps:
+                    self._settle(name, "unread", None)
+                elif readable:
+                    self._settle(name, self._class(name, record), record)
             if not evidence:
                 continue
-            stalled =[name for name, count in streak.items() if count >= steps]
-            if stalled:
-                stalled_steps += 1
-                new = [name for name in stalled if name not in reported]
-                if new:
-                    reported.update(new)
-                    onset_steps += 1
-                    trained = [name for name in new if name in changed]
-                    listed = trained + [name for name in new if name not in changed]
-                    if len(onsets) < STALL_ONSETS:
-                        onsets.append({
-                            "step": int(record["step"]),
-                            "parameters": listed[:20],
-                            "stalled": len(new),
-                            "trained_before": len(trained),
-                            "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), new),
-                        })
-                if first is None:
-                    first = {
-                        "kind": "stalled_weights",
-                        "step": int(record["step"]),
-                        "parameters": stalled[:20],
-                        "stalled": len(stalled),
-                        "with_gradients": sum(1 for v in grads.values() if (_finite(v) or 0) > 0),
-                        "consecutive": steps,
-                        "optimizer": _optimizer_evidence(record.get("optimizer_ownership"), stalled),
-                    }
-                    dtypes = record.get("weight_dtypes")
-                    if isinstance(dtypes, dict) and dtypes:
-                        first["weight_dtypes"] = copy.deepcopy(dtypes)  # the caller's record is not kept
+            stalled = [name for name, count in streak.items() if count >= steps]
+            if not stalled:
+                continue
+            new = [name for name in stalled if name not in reported]
+            reported.update(new)
+            step = int(record["step"])
+            with_gradients = sum(1 for v in grads.values() if (_finite(v) or 0) > 0)
+            ownership, dtypes = record.get("optimizer_ownership"), record.get("weight_dtypes")
+            for name in new:
+                if readable:
+                    klass[name] = self._class(name, record)
+                    if klass[name] == "sixteen":
+                        self.info[name] = {"step": step, "trained": name in changed,
+                                           "ownership": copy.deepcopy(ownership), "dtypes": copy.deepcopy(dtypes)}
+                else:
+                    klass[name] = "pending"
+                    self.waits.add(name)
+                    self.info[name] = {"step": step, "trained": name in changed, "with_gradients": with_gradients,
+                                       "ownership": copy.deepcopy(ownership), "dtypes": copy.deepcopy(dtypes)}
+            self.every.take(step, stalled, new, changed, with_gradients, ownership, dtypes, steps)
+            mine = [name for name in stalled if klass[name] in ("other", "unread")]
+            if mine:
+                self.other.take(step, mine, [name for name in new if klass[name] == "other"], changed,
+                                with_gradients, ownership, dtypes, steps)
+            else:
+                held = frozenset(name for name in stalled if klass[name] == "pending")
+                if held:
+                    self.waiting[held] = self.waiting.get(held, 0) + 1
         self.index += len(records)
-        self.first, self.stalled_steps, self.onset_steps, self.attempt_before = (
-            first, stalled_steps, onset_steps, attempt_before)
+        self.attempt_before = attempt_before
         return self
+
+    def _pending(self) -> list[str]:
+        """The parameters whose stall waits for a row that can say their dtype, by onset and place in the order."""
+        return sorted(self.waits, key=lambda name: (self.info[name]["step"], self.order.get(name, 0)))
+
+    def _class(self, name: str, record: Mapping[str, Any]) -> str:
+        """`sixteen` or `other` from a row that can say (`_held_as_16bit`, `optimizer_ownership`): a 16-bit weight
+        that the row says no optimizer that stepped holds gets no update to round away, so it is `other`."""
+        held = _held_as_16bit(record)
+        if not (held is True or (held and name in held)):
+            return "other"
+        ownership = record.get("optimizer_ownership")
+        if isinstance(ownership, Mapping) and ownership.get("state") == "known" and name in set(ownership.get("unheld", ())):
+            return "other"
+        return "sixteen"
+
+    def result(self, below_precision: str = BELOW_PRECISION_SHOWN) -> dict[str, Any] | None:
+        """The incident: of every stalled parameter with `"incident"`, else of the parameters classed `other`,
+        `unread` or not yet classed, with `below_precision_count` beside them when 16-bit ones stalled too and
+        `dtype_not_read` naming those raised for want of a row that could say their dtype."""
+        if below_precision not in self.made:
+            self.made[below_precision] = self._result(below_precision)
+        return copy.deepcopy(self.made[below_precision])
+
+    def _result(self, below_precision: str) -> dict[str, Any] | None:
+        if below_precision == BELOW_PRECISION_INCIDENT:
+            track, unread = self.every, []
+        else:
+            track, unread = self.other, list(self.unread)
+            waiting = self._pending() if self.waits else []
+            if waiting:
+                # Not yet classed: raised as the stall rule raised it before the 16-bit rule, on copies, so a later row
+                # that says can still move it.
+                track, held = copy.deepcopy(self.other), dict(self.waiting)
+                for name in waiting:
+                    counted = 0
+                    for key in [key for key in held if name in key]:
+                        counted += held.pop(key)
+                    track.add_late(name, self.info[name], counted, self.order, self.steps)
+                unread += waiting
+        if track.first is None:
+            return None
+        found = {**track.first, "stalled_steps": track.stalled_steps, "stalled_total": track.total,
+                 "onsets": track.onsets, "onsets_omitted": track.onset_steps - len(track.onsets)}
+        if below_precision != BELOW_PRECISION_INCIDENT:
+            sixteen = sum(1 for value in self.klass.values() if value == "sixteen")
+            if sixteen:
+                found["below_precision_count"] = sixteen
+            if unread:
+                found["dtype_not_read"] = sorted(unread, key=lambda name: (self.info[name]["step"],
+                                                                           self.order.get(name, 0)))[:20]
+        return copy.deepcopy(found)
+
+    def below_precision(self, below_precision: str = BELOW_PRECISION_SHOWN) -> dict[str, Any] | None:
+        """The stalls of parameters classed `sixteen`, shown and not raised (`"shown"`): the first onset's `step`, the
+        `parameters` in onset order (those changed before first within an onset, the first 20), `count`,
+        `trained_before`, `optimizer` (`known` with how many an optimizer that stepped holds while every row that
+        classed them says, else the first `unknown`), the `weight_dtypes` of the first row that classed one, and the
+        reason. None with `"incident"`, where they are in the incident, or when there are none."""
+        if below_precision == BELOW_PRECISION_INCIDENT:
+            return None
+        sixteen = sorted((name for name, value in self.klass.items() if value == "sixteen"),
+                         key=lambda name: (self.info[name]["step"], not self.info[name]["trained"],
+                                           self.order.get(name, 0)))
+        if not sixteen:
+            return None
+        optimizer: dict[str, Any] | None = None
+        for name in sixteen:
+            found = _optimizer_evidence(self.info[name]["ownership"], [name])
+            if found["state"] != "known":
+                optimizer = found
+                break
+            optimizer = optimizer or {"state": "known", "not_held": [], "not_held_count": 0, "held_count": 0}
+            optimizer["held_count"] += found["held_count"]
+        dtypes = self.info[sixteen[0]]["dtypes"]
+        # A stall classed at a later row than its onset (that row's extra_json not read), with that row's step: a
+        # reader that saw it raised from its onset sees why it is shown now.
+        late = {name: self.info[name]["classed_at"] for name in sixteen if self.info[name].get("classed_at") is not None}
+        return {"step": self.info[sixteen[0]]["step"], "parameters": sixteen[:20], "count": len(sixteen),
+                "trained_before": sum(1 for name in sixteen if self.info[name]["trained"]), "optimizer": optimizer,
+                **({"weight_dtypes": copy.deepcopy(dtypes)} if isinstance(dtypes, dict) and dtypes else {}),
+                **({"classed_at": dict(list(late.items())[:20])} if late else {}),
+                "reason": BELOW_PRECISION_REASON}
 
 def _first_in_forward_pass_leads(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The hits ordered largest ratio first, except that the first one in the capture's order leads.
@@ -4067,7 +4639,7 @@ SERVER_KINDS = (
     "moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights", "repeated_steps",
     "loss_scale_trouble", "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "data_stalled", "epoch_order_repeated",
     "activation_spike", "activation_drift", "dead_activations", *ATTN_KINDS, "non_finite", "replica_drift",
-    *SYSTEM_KINDS,
+    *SYSTEM_KINDS, "routing_entropy_collapse",
 )
 # What each incident kind claims, on every incident as `class` (in `evidence.json`, and in the
 # server's `incidents.json` and `watchdog.json`, whose table in `server/src/detect.rs` must be
@@ -4111,6 +4683,8 @@ INCIDENT_CLASSES: dict[str, str] = {
     "collective_hang": "invariant",
     "collective_desync": "invariant",
     "traincheck_violation": "invariant",
+    "routing_entropy_collapse": "anomaly",
+    "replica_activation_mismatch": "invariant",
 }
 
 
@@ -4179,6 +4753,7 @@ INPUT_NEEDS: dict[str, str] = {
     "cuda": "system.cuda (system=True)",
     "nvml": "system.nvml (system=True)",
     "data_wait": "data_wait with step_time (data_wait=True)",
+    "token_entropy": "token_entropy (token_entropy=True on a router read from its logits)",
 }
 # The input each of the server's kinds is judged from. `KIND_INPUTS` in server/src/detect.rs
 # must be this table, and test_kind_checks.py holds the two identical.
@@ -4190,7 +4765,7 @@ KIND_INPUTS: dict[str, str] = {
     "dead_activations": "layers", "attention_collapse": "attention", "attention_uniform": "attention",
     "attention_logit_growth": "attention", "non_finite": "numbers", "replica_drift": "replica_spread",
     "memory_growth": "cuda", "memory_pressure": "cuda", "allocator_retries": "cuda", "hardware_errors": "nvml",
-    "gpu_throttled": "nvml", "input_starvation": "data_wait",
+    "gpu_throttled": "nvml", "input_starvation": "data_wait", "routing_entropy_collapse": "token_entropy",
 }
 # How many records carrying a kind's input (`records`, as `input_counts` counts them) its
 # rule needs: `records_needed` in `kind_checks`, and `enough_history` is `records >=
@@ -4226,6 +4801,8 @@ KIND_INPUTS: dict[str, str] = {
 #   hardware_errors       an Xid 1; an ECC count above the attempt's first reading 2
 #   input_starvation      the share: one window of INPUT_WINDOW steps, 20; the rise: the first
 #                         full window as the baseline and one more step
+#   routing_entropy_collapse  ENTROPY_MIN_HISTORY records as a router's baseline, then ENTROPY_SUSTAIN
+#                         in a row
 #   every other kind      1: the rule reads one record (`non_finite`, `replica_drift`,
 #                         `memory_pressure`, `allocator_retries`, `gpu_throttled`), or compares a
 #                         resume or a repeated step with what earlier attempts wrote, which the
@@ -4268,6 +4845,7 @@ RECORDS_NEEDED: dict[str, int] = {
     "hardware_errors": 2,
     "gpu_throttled": 1,
     "input_starvation": INPUT_WINDOW + 1,
+    "routing_entropy_collapse": ENTROPY_MIN_HISTORY + ENTROPY_SUSTAIN,
 }
 # The kinds a `not_checked` entry stands for when it lists none itself (`kinds`). The
 # `attention` entry ("too few probes") is no longer written: it is read from evidence and
@@ -4293,7 +4871,9 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
 # `stalled_weights` leave out), the clip calls (`update_spike`), the optimizer's ownership and the weights' dtypes
 # (`stalled_weights`), and the capture's own words that a router, a gradient, a layer or an update could not be
 # read (`moe_refused`, `grads_not_read`, `layers_not_read`, `update_not_read`), whose kinds then cannot say so:
-# `moe_imbalance`, `starved_experts` and `grad_spike` are listed because those capture marks travel there. In
+# `moe_imbalance`, `starved_experts` and `grad_spike` are listed because those capture marks travel there. A
+# router's token entropy (`token_entropy`, read by `routing_entropy_collapse`) and a probe's block signatures
+# (`replica_probe`, compared across ranks by `replica_activation_mismatch`) have no column either. In
 # protocol 5's layout it also holds what a typed column could not hold (`flight._row`): a layer's or a router's
 # field the struct has no place for, or one of a type it cannot hold, and an entry that is not an object
 # (`_structs`: `non_finite` reads every number of a layer, the activation kinds and `moe_imbalance` their own
@@ -4307,7 +4887,7 @@ _CHECK_KINDS: dict[str, tuple[str, ...]] = {
 COLUMN_KINDS: dict[str, tuple[str, ...]] = {
     "extra_json": ("moe_imbalance", "starved_experts", "grad_spike", "update_spike", "stalled_weights",
                    "loss_scale_trouble", "activation_spike", "activation_drift", "dead_activations", "replica_drift",
-                   "non_finite"),
+                   "non_finite", "routing_entropy_collapse", "replica_activation_mismatch"),
     "layers_json": ("activation_spike", "activation_drift", "dead_activations", "non_finite"),
     "moe_stats_json": ("moe_imbalance",),
     "probe_json": ATTN_KINDS,
@@ -4535,8 +5115,9 @@ class _RowsUnread(_ColumnsUnread):
 
 # The `not_checked` entries that leave the kinds they name `checked`: some of a kind's judgments
 # were not made and every other was. `clip_groups` (WAVE_AE_CONTRACT.md, section 1) names
-# `update_spike`, whose pairs that needed no split were judged.
-_PARTIAL_CHECKS = frozenset({"clip_groups"})
+# `update_spike`, whose pairs that needed no split were judged; `token_entropy` names
+# `routing_entropy_collapse`, whose routers read were judged (`routers_read`).
+_PARTIAL_CHECKS = frozenset({"clip_groups", ENTROPY_CHECK})
 
 
 def _partial_check(item: Mapping[str, Any]) -> bool:
@@ -4546,6 +5127,11 @@ def _partial_check(item: Mapping[str, Any]) -> bool:
     one without the key, written before it, reads as before it."""
     if item.get("check") not in _PARTIAL_CHECKS:
         return False
+    if item.get("check") == ENTROPY_CHECK:
+        # Some router's share was judged: the kind stays `checked`, the others are named. None, or an entry
+        # without the count: `unavailable`.
+        read = item.get("routers_read")
+        return type(read) is int and read > 0
     compared = item.get("compared")
     return not (type(compared) is int and compared == 0)
 _STATUS_NEEDS = "the server's progress status (watchdog.json)"
@@ -4561,7 +5147,10 @@ def input_counts(records: Iterable[Mapping[str, Any]]) -> dict[str, int]:
     found every parameter changed), and a probe that failed carries no attention. A `layers`
     whose only entries are not objects carries no layer (`layer_entries`, row S5).
     """
-    return _InputCounts().feed(records).result()
+    records = list(records)
+    counts = _InputCounts().feed(records).result()
+    counts["token_entropy"] = _RoutingEntropy(_router_sizes(records), _entropy_refusals(records)).feed(records).judged
+    return counts
 
 
 class _InputCounts:
@@ -4618,6 +5207,8 @@ class _InputCounts:
                 counts[part] += isinstance(system, dict) and isinstance(system.get(part), dict)
             wait, took = _finite_number(record.get("data_wait")), _finite_number(record.get("step_time"))
             counts["data_wait"] += wait is not None and took is not None and took > 0 and wait >= 0
+            # `token_entropy` is not counted here: a record carries it only where the rule judged a router's share on
+            # it (`_RoutingEntropy.judged`), which needs the run's router sizes (`input_counts`, `RankJudge`).
         return self
 
 def _finite_number(value: Any) -> float | None:
@@ -4758,8 +5349,10 @@ def other_kind_checks(
     - `collective_hang`, `collective_desync` and `traincheck_violation` come from files:
       `checked` when the file was given (`flight_recorder`, `traincheck`) and read,
       `unavailable` when it could not be read, `not_configured` when it was not given.
-    - `duplicate_batches` and `memory_imbalance` compare ranks, which one rank's evidence
-      cannot: `not_configured` here. The all-ranks view (`--rank all`) judges them.
+    - `duplicate_batches`, `memory_imbalance` and `replica_activation_mismatch` compare ranks,
+      which one rank's evidence cannot: `not_configured` here. The all-ranks view (`--rank all`)
+      judges them. `replica_activation_mismatch` reads its input from `extra_json` (`COLUMN_KINDS`),
+      so a `not_checked` entry that names it (that column not read) makes it `unavailable`.
 
     None of these is counted in records, so they have no `records` or `records_needed`.
     Their source is whole once it is read (the status is the server's own verdict, which
@@ -4787,8 +5380,11 @@ def other_kind_checks(
                 checks[kind] = _unavailable(named[kind], needs=needs)
             else:
                 checks[kind] = {"value": "checked" if given else "not_configured", "needs": needs}
-    for kind in ("duplicate_batches", "memory_imbalance"):
+    for kind in ("duplicate_batches", "memory_imbalance", "replica_activation_mismatch"):
         checks[kind] = {"value": "not_configured", "needs": "every rank's report (--rank all)"}
+    if "replica_activation_mismatch" in named:
+        checks["replica_activation_mismatch"] = _unavailable(named["replica_activation_mismatch"],
+                                                             needs="every rank's report (--rank all)")
     for kind, check in checks.items():
         # After `value`, before `needs`, where the server's kinds have it.
         checks[kind] = {"value": check["value"], "enough_history": check["value"] == "checked",
@@ -4813,7 +5409,7 @@ def checked_counts(evidence: Mapping[str, Any]) -> dict[str, Any] | None:
     Of the checked kinds, `not_enough_history` counts those whose rule is still warming up,
     named under `not_enough_history_kinds`, and `history_not_stated` those whose entry does
     not say (a file from before `enough_history`). None for evidence without the key.
-    `kinds` is every kind this version knows (33)."""
+    `kinds` is every kind this version knows (35)."""
     checks = evidence.get("kind_checks")
     if not isinstance(checks, Mapping):
         return None
@@ -4867,8 +5463,8 @@ def _reported_kinds(evidence: Mapping[str, Any]) -> set[Any]:
 
 
 def checked_line(evidence: Mapping[str, Any]) -> str | None:
-    """`9 of 33 kinds checked, 2 of them without enough history yet (grad_spike 5 of 13
-    records, ...), 21 not configured, 2 unavailable (...)`, for the summary; None for
+    """`9 of 35 kinds checked, 2 of them without enough history yet (grad_spike 5 of 13
+    records, ...), 23 not configured, 2 unavailable (...)`, for the summary; None for
     evidence that does not say what was checked. The part about history is there only when a
     checked kind is still warming up, or when the file does not say. A warming-up kind that
     is among the incidents is marked "but reported by a faster rule", so the line is not read
@@ -4990,13 +5586,19 @@ def _top_k_option(top_k: int | Mapping[str, int] | None) -> int | dict[str, int]
     return {str(name): int(k) for name, k in top_k.items()}
 
 
-# The six detector options: `build_evidence`'s, and the keys of the server's `--thresholds`.
-THRESHOLD_NAMES = ("overload_threshold", "drift_tolerance", "starve_window", "starve_ratio", "top_k", "update_window")
+# The detector options: `build_evidence`'s, and the keys of the judge's `--thresholds`. The six numbers, and
+# `below_precision` (whether a stall of a weight held as a 16-bit float is an incident, "incident", or shown
+# beside the kind's check, "shown"), which is read and compared with them so a report made with one value is not
+# read as the other.
+THRESHOLD_NAMES = ("overload_threshold", "drift_tolerance", "starve_window", "starve_ratio", "top_k", "update_window",
+                   "below_precision")
 THRESHOLD_DEFAULTS: dict[str, Any] = {
     "overload_threshold": OVERLOAD_THRESHOLD, "drift_tolerance": DRIFT_TOLERANCE,
     "starve_window": STARVE_WINDOW, "starve_ratio": STARVE_RATIO, "top_k": None,
-    "update_window": UPDATE_WINDOW,
+    "update_window": UPDATE_WINDOW, "below_precision": BELOW_PRECISION_SHOWN,
 }
+# What a report that does not list `below_precision` was made with: before the option every stall was an incident.
+BELOW_PRECISION_UNLISTED = BELOW_PRECISION_INCIDENT
 
 
 def _threshold_problem(name: str, value: Any) -> str | None:
@@ -5019,6 +5621,8 @@ def _threshold_problem(name: str, value: Any) -> str | None:
                 return f"top_k must be a whole number or one per router name, got {k!r}"
             if k < 1:
                 return f"top_k must be at least 1, got {k}"
+    elif name == "below_precision" and (not isinstance(value, str) or value not in BELOW_PRECISION_VALUES):
+        return f"below_precision must be one of {', '.join(BELOW_PRECISION_VALUES)}, got {value!r}"
     return None
 
 
@@ -5073,6 +5677,13 @@ def _read_thresholds(report: Mapping[str, Any] | None) -> tuple[dict[str, Any], 
         out["top_k"] = {str(name): k for name, k in top_k.items()}
     if "top_k" in listed and (top_k is None or out["top_k"] is not None):
         read.add("top_k")  # null is listed: "what the run recorded"
+    if listed.get("below_precision") in BELOW_PRECISION_VALUES:
+        out["below_precision"] = listed["below_precision"]
+        read.add("below_precision")
+    else:
+        # A report from before the option (or with a value this version does not read) judged every stall as an
+        # incident: it is read as made with "incident", never as the default "shown" it was not made with.
+        out["below_precision"] = BELOW_PRECISION_UNLISTED
     return out, [name for name in THRESHOLD_NAMES if name not in read]
 
 
@@ -5085,10 +5696,12 @@ def applied_thresholds(report: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def thresholds_assumed(report: Mapping[str, Any] | None) -> list[str]:
-    """The names of the six thresholds that a server's report does not list in a form this
+    """The names of the thresholds that a server's report does not list in a form this
     version reads (not there, as from a server older than the threshold, or of another type),
     and that `applied_thresholds` therefore gives as this version's defaults, which that server
-    may not have applied. Empty for a report of this version's server, which lists all six."""
+    may not have applied; `below_precision` is given as "incident" (`BELOW_PRECISION_UNLISTED`),
+    what every judge before the option applied. Empty for a report of this version's judge, which
+    lists them all."""
     return _read_thresholds(report)[1]
 
 
@@ -5130,7 +5743,7 @@ def _threshold_text(value: Any) -> str:
 
 
 def _off_default(values: Any) -> list[str]:
-    """`name value (default: D)` for each of the six thresholds in `values` that is not the default."""
+    """`name value (default: D)` for each of the thresholds in `values` that is not the default."""
     values = values if isinstance(values, Mapping) else {}
     return [
         f"{name} {_threshold_text(values[name])} (default: {_threshold_text(THRESHOLD_DEFAULTS[name])})"
@@ -5267,6 +5880,7 @@ def read_server_report(
     starve_ratio: float | None = None,
     top_k: int | Mapping[str, int] | None = None,
     update_window: int | None = None,
+    below_precision: str | None = None,
     status: Any = _STATUS_UNREAD,
 ) -> dict[str, Any]:
     """Read a rank's `incidents.json` from a server's store and say whether it can be used.
@@ -5307,7 +5921,7 @@ def read_server_report(
     """
     check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                      starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
-                     update_window=update_window)
+                     update_window=update_window, below_precision=below_precision)
     folder = Path(folder)
     stored, _, unknown = _newest_part(folder)
     order, attempt_order = stored_attempt_order(folder)
@@ -5352,11 +5966,14 @@ def read_server_report(
     asked = _given_thresholds({
         "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
         "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
-        "update_window": update_window,
+        "update_window": update_window, "below_precision": below_precision,
     })
     # A server started with `--thresholds` lists what it applied, `top_k` among them (null: what
     # the run recorded). A server from before that option has no `top_k` there, which reads the same.
     # Only what the reader gave is compared: the rest is taken as the server applied it.
+    # `below_precision` is compared as `_read_thresholds` reads it: a report that does not list it was made with
+    # "incident" (`BELOW_PRECISION_UNLISTED`).
+    applied = {**applied, "below_precision": _read_thresholds(report)[0]["below_precision"]}
     differing = [name for name, value in asked.items() if not _same_threshold(value, applied.get(name))]
     if differing:
         what = ", ".join(f"{name} {applied.get(name)!r} where {asked[name]!r} was asked for" for name in differing)
@@ -6188,7 +6805,13 @@ def watch(
     status_clock = _StatusAgeTracker()
     others_seen: set[int] = set()  # the ranks seen when the watcher locked onto `default_rank`
     told_absent: list[int] | None = None
-    try:
+    # The looks run in a function of their own, called inside the `try`: on Python 3.12 and 3.13 an interrupt that lands
+    # on the loop's jump back to its top (a `continue`, the loop's end) is raised at an instruction the `try`'s
+    # exception table does not cover, and would end the watcher with a traceback (and `--watch` with status -2);
+    # raised inside the callee it reaches this frame at the call, which the `try` covers.
+    def run_looks() -> None:
+        nonlocal done, picked_rank, others_seen, emitted, emitted_grace, tail, memo, folder, waiting_since, was_current
+        nonlocal last_current_report, adopted, told_absent, written
         while polls is None or done < polls:
             if done:
                 time.sleep(interval)
@@ -6346,6 +6969,8 @@ def watch(
             if trigger is not None:
                 own = _own_rank(folder) if report_look is not None else tail.records[0].get("rank", 0)
                 trigger.look(evidence, written, rank=own)
+    try:
+        run_looks()
     except KeyboardInterrupt:
         pass
     return written
@@ -6507,6 +7132,8 @@ def _incident_identity(incident: Mapping[str, Any]) -> str:
         parts = [[m.get("module"), m.get("stat")] for m in incident.get("modules") or ()]
     elif kind in ATTN_KINDS:
         parts = [incident.get("confirmed_step"), [m.get("module") for m in incident.get("modules") or ()]]
+    elif kind == "routing_entropy_collapse":
+        parts = [incident.get("confirmed_step"), [r.get("router") for r in incident.get("routers") or ()]]
     elif kind == "non_finite":
         parts = [list(incident.get("layers") or ()), list(incident.get("gradients") or ())]
     elif kind == "loss_scale_trouble":
@@ -6588,13 +7215,13 @@ def _group_incidents(looks: Mapping[int, Mapping[str, Any]], judged: list[int]) 
 
 # --- What was checked, for the whole run --------------------------------------------------
 #
-# The all-ranks view carries `kind_checks` too: one entry for each of the 33 kinds, with the
+# The all-ranks view carries `kind_checks` too: one entry for each of the 35 kinds, with the
 # same three values and the same `enough_history` as one rank's evidence, so `checked_counts`,
 # `kinds_by_value` and `kind_history` read it as they read a rank's. The rule (`run_kind_checks`):
 #
 #   1. Only judged ranks count (those whose report is current). A rank that is not judged is
 #      named beside the count (`unknown_ranks`) and is in no value: it is never "checked".
-#   2. For a kind read from one rank's step records (the server's 25), the worst judged rank
+#   2. For a kind read from one rank's step records (the server's 27), the worst judged rank
 #      gives the run's value: `unavailable` if any judged rank is, else `not_configured` if
 #      any is, else `checked`. So `checked` means checked on every judged rank, and "nothing
 #      found" for it is said of every judged rank. When the judged ranks differ, the entry
@@ -6633,6 +7260,8 @@ _CROSS_RANK_NEEDS = {
     "duplicate_batches": "data (session.watch_loader) on every judged rank, at least two ranks, and the server's"
                          " progress status (watchdog.json)",
     "memory_imbalance": "system.cuda (system=True) on every judged rank, and at least two ranks",
+    "replica_activation_mismatch": "replica_probe (replica_probe=True, with probe= and replica_group=) on every judged"
+                                   " rank, and at least two ranks",
 }
 _DATA_KIND = "data_stalled"  # a server kind judged from `data`: its `records` count the steps that carried it
 _MEMORY_KIND = "memory_pressure"  # a server kind judged from `system.cuda`
@@ -6703,6 +7332,39 @@ def _run_parameters_not_judged(check: dict[str, Any], by_rank: Mapping[int, Mapp
     differ. A judged rank without the key judged every parameter it read: its list is empty, and
     it is in the map only through that difference, by its absence."""
     _run_names_not_judged(check, by_rank, "parameters_not_judged")
+
+
+def _run_below_precision(check: dict[str, Any], by_rank: Mapping[int, Mapping[str, Any]]) -> None:
+    """The run's `stalled_weights` entry shows the stalls some rank's entry shows under `below_precision` (the stalls of
+    weights held as 16-bit floats, not incidents): `below_precision` with the `ranks` that show one, the earliest
+    `step`, the `parameters` the ranks name (sorted, the first 20), the largest `count` of one rank, whether an
+    optimizer that stepped holds them (`optimizer`), and the reason; and `below_precision_by_rank` (rank, as a string, to its own entry), so no rank's is lost."""
+    held = {rank: dict(found["below_precision"]) for rank, found in sorted(by_rank.items())
+            if isinstance(found, Mapping) and isinstance(found.get("below_precision"), Mapping)}
+    if not held:
+        return
+    steps = [entry["step"] for entry in held.values() if isinstance(entry.get("step"), int)]
+    counts = [entry["count"] for entry in held.values() if isinstance(entry.get("count"), int)]
+    names = sorted({str(name) for entry in held.values() for name in entry.get("parameters") or ()})
+    # Whether an optimizer that stepped holds them: `known` while every rank's entry says so, else the first rank's
+    # reason with the ranks it is not known on.
+    unknown = [rank for rank, entry in held.items()
+               if not (isinstance(entry.get("optimizer"), Mapping) and entry["optimizer"].get("state") == "known")]
+    optimizer = ({"state": "known"} if not unknown else
+                 {"state": "unknown", "ranks": unknown,
+                  "reason": (held[unknown[0]].get("optimizer") or {}).get("reason", "not recorded by this capture")})
+    classed: dict[str, Any] = {}
+    for entry in held.values():  # the rows that classed a stall later than its onset, the first rank's for a name
+        for name, step in (entry.get("classed_at") or {}).items() if isinstance(entry.get("classed_at"), Mapping) else ():
+            classed.setdefault(str(name), step)
+    check["below_precision"] = {
+        "ranks": list(held), **({"step": min(steps)} if steps else {}), "parameters": names[:20],
+        **({"count": max(counts)} if counts else {}), "optimizer": optimizer,
+        **({"classed_at": dict(list(classed.items())[:20])} if classed else {}),
+        "reason": next((entry["reason"] for entry in held.values() if isinstance(entry.get("reason"), str)),
+                       BELOW_PRECISION_REASON),
+    }
+    check["below_precision_by_rank"] = {str(rank): entry for rank, entry in held.items()}
 
 
 def _run_names_not_judged(check: dict[str, Any], by_rank: Mapping[int, Mapping[str, Any]], key: str) -> None:
@@ -6777,6 +7439,7 @@ def run_kind_checks(
         for kind in SERVER_KINDS
     }
     _run_parameters_not_judged(checks[GRADS_NOT_READ_NAMED], {rank: found[GRADS_NOT_READ_NAMED] for rank, found in rank_checks.items()})
+    _run_below_precision(checks["stalled_weights"], {rank: found["stalled_weights"] for rank, found in rank_checks.items()})
     # What `_run_check` leaves out of a rank's entry and the run's must say, with its ranks (EV-03).
     for kind in LAYERS_NOT_READ_KINDS:
         _run_names_not_judged(checks[kind], {rank: found[kind] for rank, found in rank_checks.items()}, "modules_not_judged")
@@ -6840,6 +7503,10 @@ def run_kind_checks(
         # having none, which would leave one rank "with no peer" (not_configured) though two recorded batches.
         duplicates = _cross_unread_check("duplicate_batches", "data_json", duplicates, unread)
     checks["duplicate_batches"] = duplicates
+    # Not compared by this version: `not_configured` for the run, or `unavailable` where a rank's own column was
+    # not read (`other_kind_checks`), with what the comparison needs.
+    probe = checks["replica_activation_mismatch"]
+    checks["replica_activation_mismatch"] = {**probe, "needs": _CROSS_RANK_NEEDS["replica_activation_mismatch"]}
     return {kind: checks[kind] for kind in INCIDENT_CLASSES}
 
 
@@ -6863,7 +7530,7 @@ def _all_ranks_kind_checks(
 ) -> None:
     """Put what was checked into the all-ranks evidence: `kind_checks` for the run, or
     `kind_checks_not_stated` with why there is none, and on each judged rank's entry
-    `kind_counts`, the count of its own report's kinds (the server's 25)."""
+    `kind_counts`, the count of its own report's kinds (the server's 27)."""
     judged = evidence["judged_ranks"]
     stated = {n: found for n in judged if (found := stated_kind_checks(looks[n]["report"])) is not None}
     for entry in evidence["ranks"]:
@@ -7017,6 +7684,7 @@ def combine_rank_evidence(
                                            "needs": _CROSS_RANK_NEEDS["duplicate_batches"]}
         combined["kind_checks"] = checks
         _cross_unread_not_checked({"duplicate_batches": checks["duplicate_batches"]}, not_checked)
+    replica_records = None if replica_records is None else list(replica_records)  # read twice: below and the activations
     if replica_records is not None:
         listed = [dict(r) for r in replica_records]
         if any(_observation(r) is not None for r in listed):
@@ -7025,6 +7693,13 @@ def combine_rank_evidence(
     else:
         _fold_replica(combined, *_replica_from_status(status), run_incidents, not_checked)
     _cross_unread_not_checked({"replica_drift": (combined.get("kind_checks") or {}).get("replica_drift")}, not_checked)
+    if replica_records is not None:
+        _fold_activation(combined, activation_across_ranks(replica_records, attempt_order=attempt_order), run_incidents,
+                         not_checked)
+    else:
+        found = status.get("replica") if isinstance(status, Mapping) else None
+        _fold_activation(combined, found.get("probe") if isinstance(found, Mapping) else None, run_incidents, not_checked,
+                         replica=found)
     with_classes(run_incidents)
     incidents = [group["incident"] for group in groups] + run_incidents
     combined["run_state"] = run_state(
@@ -7038,6 +7713,84 @@ def combine_rank_evidence(
                       if isinstance(end := per_rank[n].get("run_end"), Mapping) and end.get("state") == "capture_stopped"},
     )
     return combined
+
+
+# --- the cross-rank activation compare in an all-ranks view (`activation_compare`) ---------------------------------
+
+
+def activation_across_ranks(
+    records: Iterable[Mapping[str, Any]], *, attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
+) -> dict[str, Any] | None:
+    """The ranks' activations compared (`activation_compare.compare_probes`) from a run's local rank files, as the
+    judge puts it under the status's `replica.probe`; None when no record holds a `replica_probe`. `records` are every
+    rank's records as written, in the order `compare_replicas` takes (`attempt_order` as there)."""
+    from . import activation_compare as _ac
+
+    listed = [dict(r) for r in records]
+    if not any(isinstance(r.get("replica_probe"), Mapping) for r in listed):
+        return None
+    if attempt_order:
+        listed = in_attempt_order(listed, attempt_order)
+    return _ac.bounded(_ac.compare_probes(listed))
+
+
+def _fold_activation(
+    evidence: dict[str, Any], found: Any, run_incidents: list[dict[str, Any]], not_checked: list[dict[str, Any]],
+    *, replica: Any = None,
+) -> None:
+    """Put the ranks' activations compared into an all-ranks evidence: the result under `activation_across_ranks`
+    (taken out of `replica`, where the status carries it), its first incident among `run_incidents`, and the run's
+    `replica_activation_mismatch` entry of `kind_checks` (`activation_compare.kind_check`) with its `not_checked`
+    entry when it is unavailable. `replica` is the status's `replica` object: where some rank's extra_json could
+    not be read (`columns_not_read`) the kind is unavailable with that reason, and the differences the judge withheld
+    for it (`not_raised`) are said, bounded (`activation_compare.not_raised_words`), in the reason, the
+    `not_checked` entry and `activation_not_raised`. A rank's own report that names the kind not checked (its
+    extra_json not read) leaves it unavailable, as it is."""
+    from . import activation_compare as _ac
+
+    kind = _ac.KIND
+    if isinstance(evidence.get("replica"), dict):
+        evidence["replica"].pop("probe", None)
+    if isinstance(found, Mapping):
+        evidence["activation_across_ranks"] = dict(found)
+        first = _ac.first_incident(found)
+        if first is not None:
+            run_incidents.append(first)
+    checks = evidence.get("kind_checks")
+    if not isinstance(checks, dict) or not isinstance(checks.get(kind), Mapping):
+        return
+    needs = _CROSS_RANK_NEEDS[kind]
+    # A judged rank's own `not_checked` that names the kind (its extra_json, where the key travels, not read): the
+    # store's view holds those on each rank's entry, where `combine_rank_evidence` has already read them, so the kind
+    # reads unavailable with that entry's check and reason in every view, as it does in one rank's evidence.
+    named = _kinds_not_checked([item for entry in evidence.get("ranks") or () if isinstance(entry, Mapping)
+                                for item in entry.get("not_checked") or () if isinstance(item, Mapping)])
+    if kind in named and checks[kind].get("value") != "unavailable":
+        checks[kind] = {"value": "unavailable", "enough_history": False, "needs": needs,
+                        "check": named[kind].get("check"), "reason": named[kind].get("reason")}
+    own = checks[kind].get("value") == "unavailable"  # a rank's own report named it not checked
+    check, gap = (dict(checks[kind]), None) if own else _ac.kind_check(found, needs)
+    unread = _cross_unread({"replica": replica}, "extra_json") if isinstance(replica, Mapping) else {}
+    if unread and isinstance(found, Mapping):
+        check = _cross_unread_check(kind, "extra_json", check, unread)
+        withheld = _ac.not_raised_words(found)
+        if withheld:
+            check["not_raised"] = [dict(e) for e in found["not_raised"] if isinstance(e, Mapping)]
+            if isinstance(found.get("not_raised_steps"), Mapping):
+                check["not_raised_steps"] = dict(found["not_raised_steps"])
+            check["reason"] += "; " + withheld
+            evidence["activation_not_raised"] = withheld
+        gap = {"check": COLUMNS_NOT_READ_CHECK, "column": "extra_json", "kinds": [kind],
+               "ranks": list(check["not_read_ranks"]), "reason": check.get("reason")}
+    checks[kind] = check
+    if gap is not None:
+        not_checked.append(gap)
+
+
+def _activation_line(evidence: Mapping[str, Any]) -> str | None:
+    from . import activation_compare as _ac
+
+    return _ac.line(evidence.get("activation_across_ranks"), (evidence.get("kind_checks") or {}).get(_ac.KIND))
 
 
 def _head_trends_by_rank(found: Mapping[int, Any]) -> list[dict[str, Any]]:
@@ -7132,8 +7885,8 @@ def all_ranks_checked_line(evidence: Mapping[str, Any]) -> str | None:
     """The all-ranks summary's count line, or the line that says why there is no count; None
     for evidence that says neither (an older version wrote it).
 
-    `7 of 33 kinds checked on both ranks, 1 of them without enough history yet (grad_spike 5
-    of 13 records on rank 1), 25 not configured, 1 of them checked on some ranks only
+    `7 of 35 kinds checked on both ranks, 1 of them without enough history yet (grad_spike 5
+    of 13 records on rank 1), 27 not configured, 1 of them checked on some ranks only
     (stalled_weights on rank 0)`. A kind is counted as checked only when every judged rank
     checked it; ranks are named wherever the judged ranks differ, and the ranks that are not
     judged are named as not counted. A kind checked on some ranks only says so when those
@@ -7376,6 +8129,10 @@ def _all_ranks_evidence(
     # as everything here is (contract 8), and no part is opened for it.
     _fold_replica(evidence, *_replica_from_status(status), run_incidents, not_checked)
     _cross_unread_not_checked(evidence.get("kind_checks"), not_checked)
+    # The ranks' activations compared by the judge, under the status's `replica` as `probe` (`_fold_activation`).
+    found = status.get("replica") if isinstance(status, Mapping) else None
+    _fold_activation(evidence, found.get("probe") if isinstance(found, Mapping) else None, run_incidents, not_checked,
+                     replica=found)
     with_classes(run_incidents)
     if not_checked:
         evidence["not_checked"] = not_checked
@@ -7662,6 +8419,7 @@ def all_ranks_evidence(
     starve_ratio: float | None = None,
     top_k: int | Mapping[str, int] | None = None,
     update_window: int | None = None,
+    below_precision: str | None = None,
 ) -> dict[str, Any]:
     """One look at every rank of a run: the evidence `watch(source, rank="all")` writes on its
     first look, returned and not written.
@@ -7686,7 +8444,7 @@ def all_ranks_evidence(
     given = {
         "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
         "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
-        "update_window": update_window,
+        "update_window": update_window, "below_precision": below_precision,
     }
     check_thresholds(**given)
     source = _all_ranks_source(source)
@@ -7769,7 +8527,12 @@ def watch_all_ranks(
     emitted: Any = None
     written: Path | None = None
     done = 0
-    try:
+    # The looks run in a function of their own, called inside the `try`: on Python 3.12 and 3.13 an interrupt that lands
+    # on the loop's jump back to its top (a `continue`, the loop's end) is raised at an instruction the `try`'s
+    # exception table does not cover, and would end the watcher with a traceback (and `--watch` with status -2);
+    # raised inside the callee it reaches this frame at the call, which the `try` covers.
+    def run_looks() -> None:
+        nonlocal done, emitted, written
         while polls is None or done < polls:
             if done:
                 time.sleep(interval)
@@ -7805,6 +8568,8 @@ def watch_all_ranks(
                 on_update(evidence, written)
             if trigger is not None:
                 trigger.look(evidence, written)
+    try:
+        run_looks()
     except KeyboardInterrupt:
         pass
     return written
@@ -8353,6 +9118,14 @@ def _compare_one_group(seen: Mapping[int, Mapping[str, Any]], tolerance: float) 
         facts["not_compared"] = left_out
     if not projection_column and projections != {None}:
         facts["projection_compared"] = False
+    # The ranks' numerical settings, on a step whose fingerprints drift or signatures differ, or whose settings
+    # differ (evidence only: no verdict reads them). Here, so that a judge's kept facts of a final step hold them too.
+    tables = [o.get("settings") for o in observed]
+    alike = all(isinstance(t, Mapping) for t in tables) and all(t is tables[0] for t in tables)
+    if not alike or facts.get("fingerprints") == "drift" or facts.get("signatures") == "differ":
+        settings = _settings_compared(seen)
+        if facts.get("fingerprints") == "drift" or facts.get("signatures") == "differ" or settings.get("same") is False:
+            facts["settings"] = settings
     return facts, drifted
 
 
@@ -8360,6 +9133,145 @@ def _median(values: list[float]) -> float:
     ordered = sorted(values)
     half = len(ordered) // 2
     return ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2
+
+
+REPLICA_SETTINGS_LISTED = 20  # settings a table entry's `differ` names; the rest are counted
+# The settings `bitwise_expected` reads besides "no setting differs" (`manifest._TORCH_SETTINGS`'s names).
+_DETERMINISTIC_SETTING = "torch.are_deterministic_algorithms_enabled()"
+_WARN_ONLY_SETTING = "torch.is_deterministic_algorithms_warn_only_enabled()"
+_BENCHMARK_SETTING = "torch.backends.cudnn.benchmark"
+# Each distinct settings mapping an observation carries, kept once (its JSON text, keys sorted, as the key): every
+# observation with the same settings holds the same object, so the comparison of a step's ranks is a test of identity
+# and no observation's settings are copied again. Capped: past the cap a mapping is copied as any value is.
+_SETTINGS_POOL: dict[str, Mapping[str, Any]] = {}
+_SETTINGS_POOL_CAP = 1024
+
+
+_SETTINGS_LAST: list[Any] = []  # the mappings pooled last (at most 8): most observations carry one of them
+_SETTINGS_POOLED: set[int] = set()  # the ids of the pooled mappings, which live as long as the pool
+_SETTINGS_COMPARED: dict[tuple[Any, ...], dict[str, Any]] = {}  # ranks and pooled mappings: `_settings_compared`'s answer
+
+
+def _same_leaves(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Two mappings already equal by `==` hold values of the same types too (so `1`, `1.0` and `True` are told
+    apart, as their JSON text is), one level of nesting down, as a settings mapping has."""
+    for name, value in a.items():
+        other = b[name]
+        if type(value) is not type(other):
+            return False
+        if isinstance(value, dict) and any(type(leaf) is not type(other[key]) for key, leaf in value.items()):
+            return False
+    return True
+
+
+def _pooled_settings(settings: Mapping[str, Any]) -> Mapping[str, Any]:
+    for last in _SETTINGS_LAST:
+        if settings == last and _same_leaves(settings, last):
+            return last
+    try:
+        key = json.dumps(settings, sort_keys=True, default=repr)
+    except (TypeError, ValueError):
+        return copy.deepcopy(settings)
+    found = _SETTINGS_POOL.get(key)
+    if found is None:
+        found = copy.deepcopy(dict(settings))
+        if len(_SETTINGS_POOL) < _SETTINGS_POOL_CAP:
+            _SETTINGS_POOL[key] = found
+    if key in _SETTINGS_POOL:
+        _SETTINGS_POOLED.add(id(found))
+        _SETTINGS_LAST.insert(0, found)
+        del _SETTINGS_LAST[8:]
+    return found
+
+
+def _settings_compared(members: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
+    """The compared ranks' numerical settings at one complete step (each observation's `settings`, read by the
+    capture at that step): `{"not_recorded": [ranks]}` when a rank's observation carries none (an older capture:
+    never read as the same, and no `bitwise_expected`); else `{"same": true, "values": {...}}` with the one mapping
+    they share, or `{"same": false, "differ": {name: {rank: entry}}}` with the first `REPLICA_SETTINGS_LISTED` names
+    that differ and `differ_omitted` counting the rest, each with `bitwise_expected`. An entry is compared as the
+    value it is (`_json_key`): `{"value": ...}`, or `{"not_read": why}` as any other value, and a name one rank
+    lacks as null.
+
+    `bitwise_expected` is true only when no setting differs between the ranks (the PyTorch version, the device name,
+    TF32 and matmul precision among them), deterministic algorithms are on and not warn-only, and cudnn.benchmark is
+    off; false otherwise. It says what the settings promise, not why replicas differ."""
+    ranks = sorted(members)
+    tables = {rank: members[rank].get("settings") for rank in ranks}
+    missing = [rank for rank, table in tables.items() if not isinstance(table, Mapping)]
+    if missing:
+        return {"not_recorded": missing}
+    # The same ranks holding the same pooled mappings say the same: their answer is made once and kept (it is only
+    # read). A mapping not pooled is compared each time.
+    key = (*ranks, *(id(table) for table in tables.values()))
+    if all(id(table) in _SETTINGS_POOLED for table in tables.values()):
+        if key not in _SETTINGS_COMPARED:
+            if len(_SETTINGS_COMPARED) >= _SETTINGS_POOL_CAP:
+                _SETTINGS_COMPARED.clear()
+            _SETTINGS_COMPARED[key] = _settings_said(ranks, tables)
+        return _SETTINGS_COMPARED[key]
+    return _settings_said(ranks, tables)
+
+
+def _settings_said(ranks: list[int], tables: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
+    first = tables[ranks[0]]
+    differ: dict[str, dict[str, Any]] = {}
+    if not all(table is first for table in tables.values()):  # the same pooled object: the same settings
+        for name in sorted({str(name) for table in tables.values() for name in table}):
+            values = {rank: tables[rank].get(name) for rank in ranks}
+            if len({_json_key(value) for value in values.values()}) > 1:
+                differ[name] = {str(rank): copy.deepcopy(value) for rank, value in values.items()}
+    if differ:
+        listed = list(differ)[:REPLICA_SETTINGS_LISTED]
+        return {"same": False, "differ": {name: differ[name] for name in listed},
+                **({"differ_omitted": len(differ) - len(listed)} if len(differ) > len(listed) else {}),
+                "bitwise_expected": False}
+
+    def value(name: str) -> Any:
+        entry = first.get(name)
+        return entry.get("value") if isinstance(entry, Mapping) and "value" in entry else None
+
+    expected = value(_DETERMINISTIC_SETTING) is True and value(_WARN_ONLY_SETTING) is False and (
+        value(_BENCHMARK_SETTING) is False)
+    return {"same": True, "values": first, "bitwise_expected": expected}
+
+
+def _settings_table(steps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The step entries (in their order) with each one's `settings` given as its place in a table, and the table: one
+    entry for each launch and group, and another at the first listed step after what the ranks' settings say changed (a
+    change at a step that lists no settings is dated at the next one that does)
+    (`launch`, `group`, the first `step` it holds for, then `_settings_compared`'s keys). A step entry is a new
+    object: the kept shares are not changed."""
+    table: list[dict[str, Any]] = []
+    said_by: list[Mapping[str, Any]] = []  # what each table entry says, as given
+    last: dict[tuple[Any, tuple[Any, ...]], int] = {}
+    out: list[dict[str, Any]] = []
+    for entry in steps:
+        said = entry.get("settings")
+        if not isinstance(said, Mapping):
+            out.append(entry)
+            continue
+        key = (entry.get("launch"), tuple(entry.get("group") or ()))
+        at = last.get(key)
+        held = None if at is None else said_by[at]
+        if held is not said and (held is None or held != said or json.dumps(held, sort_keys=True, default=repr)
+                                 != json.dumps(said, sort_keys=True, default=repr)):
+            table.append({"launch": entry.get("launch"), "group": list(entry.get("group") or ()), "step": entry["step"],
+                          **said})
+            said_by.append(said)
+            at = last[key] = len(table) - 1
+        out.append({**entry, "settings": at})
+    return out, table
+
+
+def _settings_of(replica: Mapping[str, Any], entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    """A step entry's settings, read through the object's table (`_settings_table`): `_settings_compared`'s keys, or
+    None for an entry with none or a place the table does not hold."""
+    at, table = entry.get("settings"), replica.get("settings")
+    if isinstance(at, bool) or not isinstance(at, int) or not isinstance(table, list) or not 0 <= at < len(table):
+        return None
+    found = table[at]
+    return {k: v for k, v in found.items() if k not in ("launch", "group", "step")} if isinstance(found, Mapping) else None
 
 
 def _attributed_by_fingerprints(rows: Mapping[int, Mapping[str, Any]], width: int, tolerance: float) -> dict[str, Any]:
@@ -8490,8 +9402,15 @@ class _ReplicaObservations:
                                        **({"parameters": copy.deepcopy(over)} if over else {})})
             if observation is None:
                 continue
-            # A copy: the caller's record is not kept (its `group`, `params` and the rest are read later).
-            observation = copy.deepcopy(_observation_read(observation))
+            # A copy: the caller's record is not kept (its `group`, `params` and the rest are read later). The settings
+            # are pooled, not copied (`_pooled_settings`).
+            observation = _observation_read(observation)
+            settings = observation.pop("settings", None)
+            observation = copy.deepcopy(observation)
+            if isinstance(settings, Mapping):
+                observation["settings"] = _pooled_settings(settings)
+            elif settings is not None:
+                observation["settings"] = copy.deepcopy(settings)
             launch = observation.get("launch")
             if launch is not None:
                 attempt = record.get("attempt", 0)
@@ -8568,6 +9487,7 @@ class _ReplicaObservations:
                 raised.append({"step": step, "parameters": sorted(held["over"]), "source": "replica_spread",
                                **({"launch": scope[0], "group": list(scope[1])} if scope else {})})
         steps.sort(key=_replica_place)
+        steps, table = _settings_table(steps)
         raised.sort(key=lambda i: (i["step"], i["source"], i.get("launch") or "", list(i.get("group") or ())))
         attribution.sort(key=lambda e: (e["step"], e["launch"], e["group"], e["parameter"], e["by"]))
         not_raised = [
@@ -8577,6 +9497,7 @@ class _ReplicaObservations:
             for step, by_rank in sorted(self.unread_over.items()) if by_rank]
         return {"steps": steps, "replica_drift": raised, **({"legacy": legacy} if legacy else {}),
                 **({"attribution": attribution} if attribution else {}),
+                **({"settings": table} if table else {}),
                 **({"not_raised": not_raised} if not_raised else {})}, details
 
 
@@ -8814,12 +9735,22 @@ def _replica_incident(
                   if isinstance(e, Mapping) and e.get("by") == "fingerprints" and e.get("step") == first.get("step")
                   and e.get("launch") == first.get("launch") and list(e.get("group") or ()) == group
                   and str(e.get("parameter")) in names]
+    # The ranks' numerical settings at that step, read through the object's table from its step entry (evidence only:
+    # the verdict is the fingerprints'). An object made before the settings were compared has none, and the incident
+    # says nothing.
+    entry = next((e for e in replica.get("steps") or () if isinstance(e, Mapping) and e.get("coverage") == "complete"
+                  and e.get("step") == first.get("step") and e.get("launch") == first.get("launch")
+                  and list(e.get("group") or ()) == group), None)
+    said = _settings_of(replica, entry) if entry is not None else None
     return {
         "kind": "replica_drift", "step": first.get("step"), "tolerance": replica.get("tolerance"),
         "parameters": {name: dict(spreads.get(name) or {}) for name in names},
         "source": "replica", "launch": first.get("launch"), "group": group,
         **({"attribution": attributed} if attributed else {}),
         **({"also": also} if also else {}),
+        **({"numerical_settings": {k: copy.deepcopy(v) for k, v in said.items() if k != "bitwise_expected"}}
+           if said is not None else {}),
+        **({"bitwise_expected": said["bitwise_expected"]} if said is not None and "bitwise_expected" in said else {}),
     }
 
 
@@ -8851,6 +9782,13 @@ def replica_line(evidence: Mapping[str, Any]) -> str | None:
     if differ:
         line += (f"; signatures differ at step {differ[-1]['step']} on {', '.join(differ[-1]['parameters'][:3])}"
                  " (evidence only: fingerprints decide drift)")
+    unlike = [(entry, said) for entry in evidence["replica"].get("steps") or () if isinstance(entry, Mapping)
+              and (said := _settings_of(evidence["replica"], entry)) is not None and said.get("same") is False]
+    if unlike:
+        named = [str(name) for name in unlike[-1][1].get("differ") or ()]
+        line += (f"; the ranks' numerical settings differ at {len(unlike)} step entr{'ies' if len(unlike) != 1 else 'y'},"
+                 f" the latest step {unlike[-1][0].get('step')} on {', '.join(named[:3])}"
+                 + (f" and {len(named) - 3} more" if len(named) > 3 else "") + " (evidence only)")
     return line + "." + again
 
 
@@ -9220,7 +10158,7 @@ def _whole_run_fact(record: Mapping[str, Any]) -> tuple[Any, ...]:
     with their sizes, in its order, and whether its `clip_grad_norm` holds a value."""
     moe = record.get("moe")
     sizes = tuple(_router_sizes([record]).items()) if isinstance(moe, Mapping) else ()
-    return sizes, _carried(record.get("clip_grad_norm"))
+    return sizes, _carried(record.get("clip_grad_norm")), tuple(sorted(_entropy_refusals([record]), key=repr))
 
 
 class RankJudge:
@@ -9343,16 +10281,17 @@ class RankJudge:
         top_k: int | Mapping[str, int] | None = None,
         update_window: int = UPDATE_WINDOW,
         samples: bool = True,
+        below_precision: str = BELOW_PRECISION_SHOWN,
     ) -> None:
         check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                          starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
-                         update_window=update_window, none_given=True)
+                         update_window=update_window, below_precision=below_precision, none_given=True)
         self.rank = rank
         self.keep_samples = samples
         self.options: dict[str, Any] = {
             "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
             "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
-            "update_window": update_window,
+            "update_window": update_window, "below_precision": below_precision,
         }
         self.state = "ok"
         self.why: str | None = None  # what a "start_over" refused
@@ -9540,6 +10479,7 @@ class RankJudge:
     def _empty(self) -> None:
         """The states of a judge fed no record of its rank."""
         self._router_sizes, self._grad_key, self._attempts = {}, "grad_norm", {}
+        self._entropy_dropped = set()
         self._whole_steps, self._last_step, self.run_id = True, None, None
         self._start_states(0)
         self._rule_states()
@@ -9563,6 +10503,7 @@ class RankJudge:
         self.moe.keep = self.keep_samples
         self.starved = _StarvedMarks(options["starve_window"], options["starve_ratio"])
         self.starved_firsts = _StarvedFirsts()
+        self.entropy = _RoutingEntropy(self._router_sizes, self._entropy_dropped)
         self.starts = _RouterStarts()
         self.grad = _GradSpikes(self._grad_key)
         self.activation = _ActivationAnomalies()
@@ -9681,13 +10622,16 @@ class RankJudge:
         by_number = {number: fact for fact, number in fact_of.items()}
         sizes_found: dict[str, int] = {}
         clips = False
+        refusals: set[tuple[Any, str]] = set()
         for number in sorted(first_place, key=first_place.__getitem__):
-            sizes, clip = by_number[number]
+            sizes, clip, refused = by_number[number]
             clips = clips or clip
+            refusals.update(refused)
             for name, size in sizes:
                 if name not in sizes_found or size > sizes_found[name]:
                     sizes_found[name] = size
         self._router_sizes = sizes_found
+        self._entropy_dropped = refusals
         self._grad_key = "clip_grad_norm" if clips else "grad_norm"
         self._attempts = dict.fromkeys(attempt_of)
         self._whole_steps = whole
@@ -9787,6 +10731,14 @@ class RankJudge:
                 return "a whole-run fact changed"
         if self._grad_key != "clip_grad_norm" and _gradient_key(records) == "clip_grad_norm":
             return "a whole-run fact changed"
+        # A router refused in an attempt after its entries were seen (as probabilities, on a step of enough tokens):
+        # its earlier entries of that attempt are not judged after all, so the rank is judged again from its first.
+        seen = set(self.entropy.first) | {str(name) for record in records
+                                          if isinstance(record.get("token_entropy"), Mapping)
+                                          for name in record["token_entropy"]}
+        for attempt, name in _entropy_refusals(records):
+            if (attempt, name) not in self.entropy.dropped and name in seen:
+                return "a whole-run fact changed"
         return None
 
     def _append(self, records: list[dict[str, Any]]) -> None:
@@ -9824,6 +10776,7 @@ class RankJudge:
         for said in self.said.values():
             said.feed(records)
         self.routers_read.feed(records)
+        self.entropy.feed(records)
         self.moe_source.feed(records)
         self.skipped.feed(records)
         self.memory.feed(records)
@@ -9895,10 +10848,13 @@ class RankJudge:
         starved_hit = self.starved_firsts.result()
         if starved_hit is not None:
             incidents.append(starved_hit)
+        entropy_hit = self.entropy.result()
+        if entropy_hit is not None:
+            incidents.append(entropy_hit)
         update_judged = self.update.result()
         # `repeated_steps` alone looks at what a later attempt replaced.
-        for hit in (self.grad.result(), update_judged[0], self.stalled.result(), self.repeated.result(),
-                    self.loss_scale.result()[0]):
+        for hit in (self.grad.result(), update_judged[0], self.stalled.result(options["below_precision"]),
+                    self.repeated.result(), self.loss_scale.result()[0]):
             if hit is not None:
                 incidents.append(hit)
         not_checked: list[dict[str, Any]] = copy.deepcopy(self.resume_lr.skipped)
@@ -9924,6 +10880,9 @@ class RankJudge:
         unread_routers = routers_not_read_entry(self.routers_read.read)
         if unread_routers is not None:
             not_checked.append(unread_routers)
+        entropy_unread = self.entropy.entry()
+        if entropy_unread is not None:
+            not_checked.append(entropy_unread)
         not_read = update_not_read_entry(self.said["update_not_read"])
         if not_read is not None:
             not_checked.append(not_read)
@@ -9956,11 +10915,16 @@ class RankJudge:
                                     + " and not raised, since the record's extra_json, which can hold the spread read"
                                     " in its place, could not be read")
         not_checked.extend(unread_entries)
-        rank_checks = kind_checks(self.inputs.result(), not_checked, starve_window=options["starve_window"],
+        counts = self.inputs.result()
+        counts["token_entropy"] = self.entropy.judged
+        rank_checks = kind_checks(counts, not_checked, starve_window=options["starve_window"],
                                   update_window=options["update_window"])
         _name_starting_state(rank_checks, self.starts.starting())
         name_gradients_not_judged(rank_checks, not_checked)
         name_modules_not_judged(rank_checks, not_checked)
+        below = self.stalled.below_precision(options["below_precision"])
+        if below is not None:  # a 16-bit stall: shown with its reason, not an incident
+            rank_checks["stalled_weights"]["below_precision"] = below
         return {
             "samples": samples, "incidents": incidents, "not_checked": not_checked, "rank_checks": rank_checks,
             "tensors": tensor_entries, "routers": routers, "expert_count": max(router_sizes.values(), default=0),
@@ -10009,6 +10973,7 @@ def build_evidence(
     update_window: int = UPDATE_WINDOW,
     records_file: str | Path | None = None,
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
+    below_precision: str = BELOW_PRECISION_SHOWN,
 ) -> dict[str, Any]:
     """Build viewer-neutral detector evidence from captured step records.
 
@@ -10056,15 +11021,19 @@ def build_evidence(
     `update_window` is how many of the last step-to-step changes of the update size make the
     baseline of `update_spike` (`detect_update_spikes`), where the rule's paper averages once
     over the run's learning-rate warm-up.
+    `below_precision` is what a stall of a weight held as a 16-bit float is (`detect_stalled_weights`):
+    "shown", the default, lists it under `kind_checks.stalled_weights.below_precision` with its reason
+    and raises no incident for it, so it neither marks the run unhealthy nor fires a trigger; "incident"
+    judges it as every other stall, as before the option.
 
-    A value of the six options the detectors refuse (a negative or non-finite number, a window or
-    `top_k` below 1 or not whole, a bool) raises `ValueError` before anything is read
-    (`check_thresholds`).
+    A value of the options the detectors refuse (a negative or non-finite number, a window or
+    `top_k` below 1 or not whole, a bool, a `below_precision` other than "shown" or "incident")
+    raises `ValueError` before anything is read (`check_thresholds`).
     `detectors` is "python", the default and only value: the detectors run in Python, here, and a
     library call starts no process. "rust" and "auto" raise `ValueError` (`RUST_RETIRED`): the Rust
     detectors were retired in this version.
 
-    When one of the six options is not the default, the evidence lists all six as `thresholds`
+    When one of the options is not the default, the evidence lists them all as `thresholds`
     (the name a server's report gives them), and `thresholds_line` names those that differ. At
     the defaults there is no such key, so that evidence is what it was before the key.
     """
@@ -10073,7 +11042,7 @@ def build_evidence(
         starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k, watchdog=watchdog,
         flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix, traincheck=traincheck,
         detectors=detectors, run_manifest=run_manifest, update_window=update_window,
-        records_file=records_file, attempt_order=attempt_order,
+        records_file=records_file, attempt_order=attempt_order, below_precision=below_precision,
     )
 
 
@@ -10100,6 +11069,7 @@ def _build_evidence(
     update_window: int = UPDATE_WINDOW,
     records_file: str | Path | None = None,
     attempt_order: Mapping[tuple[str, Any], list[Any]] | None = None,
+    below_precision: str = BELOW_PRECISION_SHOWN,
     identity_checked: bool = False,
     judge: "RankJudge | None" = None,
 ) -> dict[str, Any]:
@@ -10112,7 +11082,7 @@ def _build_evidence(
     # Refused here before anything is read.
     check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
                      starve_window=starve_window, starve_ratio=starve_ratio, top_k=top_k,
-                     update_window=update_window, none_given=True)
+                     update_window=update_window, below_precision=below_precision, none_given=True)
     held_ranks: list[int] | None = None
     if judge is not None:
         every_attempt = []
@@ -10155,19 +11125,19 @@ def _build_evidence(
     if judge is None:
         options = {"overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
                    "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": top_k,
-                   "update_window": update_window}
+                   "update_window": update_window, "below_precision": below_precision}
         if memo is not None:
             judge = memo.judge(every_attempt, options)
         else:
             judge = RankJudge(**options)
             judge._take(every_attempt)
+    status = read_watchdog(watchdog if watchdog is not None else _watchdog_beside(source))
     ruled = judge._ruled()
     samples, incidents, not_checked, rank_checks = (
         ruled["samples"], ruled["incidents"], ruled["not_checked"], ruled["rank_checks"])
     tensor_entries = ruled["tensors"]
     routers, expert_count, router_top_k = ruled["routers"], ruled["expert_count"], ruled["router_top_k"]
     parts = judge._parts()
-    status = read_watchdog(watchdog if watchdog is not None else _watchdog_beside(source))
     # A status is expected where a server stores the run (a directory of its parts, or one
     # part) or when one was named. A local file or a list of records has no server to miss.
     status_expected = watchdog is not None or (
@@ -10237,7 +11207,7 @@ def _build_evidence(
         **({"thresholds": ran_with} if _off_default(ran_with := {
             "overload_threshold": overload_threshold, "drift_tolerance": drift_tolerance,
             "starve_window": starve_window, "starve_ratio": starve_ratio, "top_k": _top_k_option(top_k),
-            "update_window": update_window,
+            "update_window": update_window, "below_precision": below_precision,
         }) else {}),
         "incidents": incidents,
         "samples": samples,
@@ -10816,6 +11786,10 @@ def _tensor_words(finding: Mapping[str, Any]) -> str | None:
 
 def _describe(incident: Mapping[str, Any]) -> str | None:
     kind = incident["kind"]
+    if kind == "replica_activation_mismatch":
+        from . import activation_compare as _ac
+
+        return _ac.describe(incident)
     if kind == "update_spike":
         where = ""
         if incident.get("parameters"):
@@ -10908,6 +11882,12 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             f" {incident['consecutive']} weight checks in a row ({names}{f', and {extra} more' if extra > 0 else ''})"
             f"{since}{held}; {incident['stalled_steps']} step{'s' if incident['stalled_steps'] != 1 else ''} affected"
             f"{later}. Equal norms do not prove the weights are equal"
+            + (f"; {incident['below_precision_count']} more held as 16-bit floats are shown apart, not in this incident"
+               if isinstance(incident.get("below_precision_count"), int) else "")
+            + (f"; raised with their dtype not known ({', '.join(map(str, incident['dtype_not_read'][:3]))}): their onset"
+               " row could not be read and no later row of the stall could say it" if incident.get("dtype_not_read") else "")
+            + (f"; classed at a later check, their onset row not read ({_classed_words(incident['classed_at'])})"
+               if isinstance(incident.get("classed_at"), Mapping) and incident["classed_at"] else "")
         )
     if kind == "activation_spike":
         top = incident["modules"][0]
@@ -10943,6 +11923,16 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         )
     if kind in ATTN_KINDS:
         return _describe_attention(incident)
+    if kind == "routing_entropy_collapse":
+        more = incident.get("routers_total", 1) - 1
+        return (
+            f"Routing entropy collapse at step {incident['step']} in {incident['router']}: its tokens' mean entropy"
+            f" share {incident['share']:.2f} (1.0 is uniform over its {incident['n_experts']} experts),"
+            f" {incident['ratio']:.2f}× its earlier records ({incident['baseline']:.2f}){_with_score(incident)},"
+            f" for {incident['consecutive']} records in a row to step {incident['confirmed_step']}"
+            + (f", and {more} more router{'s' if more > 1 else ''}" if more > 0 else "")
+            + f"; judged against {incident['baseline_records']} earlier records of this attempt"
+        )
     if kind == "repeated_steps":
         return (
             f"Repeated step numbers from step {incident['step']}: {incident['repeated']} steps"
@@ -11074,8 +12064,36 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             text += _attribution_words(incident.get("attribution") or ())
             for other in incident.get("also") or ():
                 text += f"; a gathered spread ({other.get('source')}) shows drift on that step too"
+            text += _settings_words(incident)
         return text
     return describe_system(incident)
+
+
+def _settings_words(incident: Mapping[str, Any]) -> str:
+    """What a replica incident's `numerical_settings` and `bitwise_expected` say: which settings differed between
+    the ranks compared, or that they were the same, or not recorded; and whether bitwise-equal replicas were
+    expected. Nothing for an incident without them."""
+    settings = incident.get("numerical_settings")
+    if not isinstance(settings, Mapping):
+        return ""
+    if settings.get("not_recorded"):
+        missing = [rank for rank in settings["not_recorded"] if isinstance(rank, int)]
+        said = (f"; the numerical settings of rank{'s' if len(missing) != 1 else ''} {_rank_ranges(missing, 8)} were"
+                " not recorded (an older capture), so whether they differed is not known")
+    elif settings.get("same") is False:
+        names = list(settings.get("differ") or ())
+        more = int(settings.get("differ_omitted") or 0)
+        said = (f"; the ranks' numerical settings differed: {', '.join(names[:5])}"
+                + (f" and {len(names) - 5 + more} more" if len(names) - 5 + more > 0 else ""))
+    else:
+        said = "; the ranks' numerical settings were the same"
+    expected = incident.get("bitwise_expected")
+    if expected is True:
+        said += (" (deterministic algorithms on and not warn-only, cudnn.benchmark off, and no setting different between"
+                 " the ranks: these settings promise bitwise-equal results across ranks)")
+    elif expected is False:
+        said += "; these settings do not promise bitwise-equal results across ranks"
+    return said
 
 
 _NO_RANK_NAMED = {
@@ -11099,6 +12117,46 @@ def _attribution_words(attributed: Iterable[Mapping[str, Any]]) -> str:
             parts.append(f"{entry.get('parameter')}: no rank named ("
                          f"{_NO_RANK_NAMED.get(str(entry.get('why')), entry.get('why'))})")
     return f"; by fingerprints, {'; '.join(parts[:5])}" if parts else ""
+
+
+def below_precision_line(evidence: Mapping[str, Any]) -> str | None:
+    """One line on the stalls of weights held as 16-bit floats, which are shown and are not incidents:
+    how many, from which step, the first names and the reason, and the ranks in the all-ranks view; None when the
+    evidence's `stalled_weights` entry shows none."""
+    check = (evidence.get("kind_checks") or {}).get("stalled_weights")
+    below = check.get("below_precision") if isinstance(check, Mapping) else None
+    if not isinstance(below, Mapping):
+        return None
+    names = [str(name) for name in below.get("parameters") or ()]
+    count = below.get("count") if isinstance(below.get("count"), int) else len(names)
+    ranks = [rank for rank in below.get("ranks") or () if isinstance(rank, int)]
+    where = f" on rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 8)}" if ranks else ""
+    shown = ", ".join(names[:5]) + (f" and {count - min(len(names), 5)} more" if count > min(len(names), 5) else "")
+    trained = below.get("trained_before")
+    return (f"Stalled weights held as 16-bit floats{where}, shown and not an incident: {count}"
+            f" parameter{'s' if count != 1 else ''}{' on a rank at most' if ranks else ''} unchanged on {STALL_STEPS}"
+            f" weight checks in a row from step {below.get('step')} ({shown}): {below.get('reason') or BELOW_PRECISION_REASON}"
+            + (f"; {trained} of them had changed before" if isinstance(trained, int) and trained else "")
+            + f"; {optimizer_words(below.get('optimizer'))}"
+            + (f"; classed at a later check, their onset row not read ({_classed_words(below['classed_at'])})"
+               if isinstance(below.get("classed_at"), Mapping) and below["classed_at"] else "")
+            + ". below_precision=\"incident\" (--below-precision incident) makes them incidents.")
+
+
+def _classed_words(classed: Mapping[str, Any]) -> str:
+    return ", ".join(f"{name} at step {step}" for name, step in list(classed.items())[:3])
+
+
+def optimizer_words(optimizer: Any) -> str:
+    """What a `below_precision` entry's `optimizer` says, for every reader's text: that an optimizer that stepped holds
+    them, or that whether one does is not known and why (with the ranks it is not known on, in a run's entry)."""
+    if not isinstance(optimizer, Mapping) or optimizer.get("state") != "known":
+        why = optimizer.get("reason") if isinstance(optimizer, Mapping) else None
+        ranks = [rank for rank in (optimizer.get("ranks") or ()) if isinstance(rank, int)] if isinstance(
+            optimizer, Mapping) else []
+        on = f" on rank{'s' if len(ranks) != 1 else ''} {_rank_ranges(ranks, 8)}" if ranks else ""
+        return f"whether an optimizer that stepped holds them is not known{on}" + (f" ({why})" if why else "")
+    return "an optimizer that stepped holds them"
 
 
 def incident_summary(evidence: Mapping[str, Any]) -> str:
@@ -11134,6 +12192,9 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
             text = _describe(incident)
             lines.append(text or f"Incident at step {incident['step']}: {incident['kind']}")
             lines += _scalar_lines(incident)
+    below = below_precision_line(evidence)
+    if below:
+        lines.append(below)
     classes = _class_line(incidents)
     if classes:
         lines.append(classes)
@@ -11308,9 +12369,15 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
             f"Pauses the job reported: {seen}. A silence threshold of {recommended:.0f} s (twice the longest)"
             " would have tolerated them: set the server's --silent-seconds to it or more."
         )
+    below = below_precision_line(evidence)
+    if below:
+        lines.append(below)
     replica = replica_line(evidence)
     if replica:
         lines.append(replica)
+    activation = _activation_line(evidence)
+    if activation:
+        lines.append(activation)
     checked = all_ranks_checked_line(evidence)
     if checked:
         lines.append(checked)
@@ -11929,7 +12996,7 @@ def _main() -> None:
         "--overload-threshold",
         type=float,
         help="base assignment-share threshold for top-1 and top-2 routers (default: 0.35). Reading a server's "
-        "report, this and the four options below default to what the server applied; one given here that differs "
+        "report, this and the threshold options below default to what the server applied; one given here that differs "
         "from it makes the report `other_thresholds`",
     )
     parser.add_argument(
@@ -11958,6 +13025,14 @@ def _main() -> None:
         "--update-window",
         type=int,
         help="how many of the last step-to-step changes of the update size make the baseline of update_spike (default: 100)",
+    )
+    parser.add_argument(
+        "--below-precision",
+        choices=BELOW_PRECISION_VALUES,
+        help="what a stall of a weight held as a 16-bit float (BF16 or float16) is: shown (the default) lists it under "
+        "kind_checks.stalled_weights.below_precision with its reason, an update below the weight's precision, and it "
+        "neither marks the run unhealthy nor fires --on-incident or --webhook; incident makes it a stalled_weights "
+        "incident, as every other stall is. Reading a server's report, it defaults to what the judge applied",
     )
     parser.add_argument(
         "--detectors",

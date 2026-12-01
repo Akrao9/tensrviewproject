@@ -1066,7 +1066,7 @@ INCIDENT_BLOCKS = {
     **{kind: ("attention_trends", "attention_trends_by_rank")
        for kind in ("attention_collapse", "attention_uniform", "attention_logit_growth")},
     # A router's incident in the all-ranks view: the ranks' routing sources (one rank's is `moe_source`).
-    **{kind: ("moe_source_by_rank",) for kind in ("moe_imbalance", "starved_experts")},
+    **{kind: ("moe_source_by_rank",) for kind in ("moe_imbalance", "starved_experts", "routing_entropy_collapse")},
 }
 
 # What a reader shows for a score (DETECTOR_RULES_CONTRACT.md, part 1): the number to one decimal place,
@@ -1107,11 +1107,11 @@ def _scores(incident: Mapping[str, Any]) -> list[dict[str, Any]]:
                           **({"score_note": entry["score_note"]} if "score_note" in entry else {}), "display": said})
 
     add("incident", incident)
-    for key in ("parameters", "modules"):
+    for key in ("parameters", "modules", "routers"):
         listed = incident.get(key)
         for item in listed if isinstance(listed, list) else ():
             if isinstance(item, Mapping):
-                name = item.get("name", item.get("module"))
+                name = item.get("name", item.get("module", item.get("router")))
                 add(f"{key}: {name}" + (f" ({item['stat']})" if isinstance(item.get("stat"), str) else ""), item)
     return found
 
@@ -1316,6 +1316,8 @@ def _look_next(incident: Mapping[str, Any], rank: int | None = None) -> list[dic
             calls.append({"tool": "get_series", "arguments": arguments})
 
     if isinstance(incident.get("router"), str):
+        if incident.get("kind") == "routing_entropy_collapse":
+            add(name=incident["router"], kind="router", stat="token_entropy_share")
         add(name=incident["router"], kind="router")
         for expert in (incident.get("overloaded") or incident.get("dead") or [])[:1]:
             add(name=incident["router"], kind="router", expert=expert)
@@ -1551,6 +1553,19 @@ def _router_point(counts: Any, diversity: Any, expert: int | None) -> dict[str, 
     return point
 
 
+def _entropy_columns(record: Mapping[str, Any], name: str, experts: int) -> dict[str, Any]:
+    """A router's token entropy on a record (`init(token_entropy=True)`), where it carries one: `token_entropy`, the
+    mean over the step's tokens in nats, and `token_entropy_share`, that over ln(n_experts) (1.0 is uniform), which
+    `routing_entropy_collapse` judges. A mean that is not a finite number is shown as recorded, with no share."""
+    entropy = record.get("token_entropy")
+    entry = entropy.get(name) if isinstance(entropy, Mapping) else None
+    if not isinstance(entry, Mapping) or "mean" not in entry:
+        return {}
+    mean = entry["mean"]
+    finite = isinstance(mean, (int, float)) and not isinstance(mean, bool) and math.isfinite(mean)
+    return {"token_entropy": mean, **({"token_entropy_share": mean / math.log(experts)} if finite and experts >= 2 else {})}
+
+
 def _rows(kind: str, name: str, records: Iterable[Mapping[str, Any]], expert: int | None) -> list[tuple[int, dict[str, Any]]]:
     """`(step, columns)` for every record that carries the series."""
     rows: list[tuple[int, dict[str, Any]]] = []
@@ -1571,7 +1586,10 @@ def _rows(kind: str, name: str, records: Iterable[Mapping[str, Any]], expert: in
             stats = moe_stats.get(name) if isinstance(moe_stats, Mapping) else None
             diversity = stats.get("diversity") if isinstance(stats, Mapping) else None
             moe = record.get("moe")
-            point = _record_router_point(moe.get(name) if isinstance(moe, Mapping) else None, diversity, expert)
+            counts = moe.get(name) if isinstance(moe, Mapping) else None
+            point = _record_router_point(counts, diversity, expert)
+            if point is not None:
+                point.update(_entropy_columns(record, name, len(counts)))
         elif kind in PROBE_KINDS:
             point = _probe_point(kind, name, record.get("probe"))
         else:
@@ -1799,6 +1817,17 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
         raise ToolError(f"`expert` is for a router's series; {name!r} is {_a(kind)}.")
     if evidence is not None and any(isinstance(s, dict) and s.get("router") == name for s in evidence.get("samples") or ()):
         rows = _sample_rows(name, evidence, expert)
+        if held is not None:
+            # The router's token entropy is in the records, not in the samples: added at the steps both have.
+            entropy = {}
+            for record in records:
+                moe = record.get("moe")
+                counts = moe.get(name) if isinstance(moe, Mapping) else None
+                found = _entropy_columns(record, name, len(counts) if isinstance(counts, list) else 0)
+                if found:
+                    entropy[int(record["step"])] = found
+            for step, point in rows:
+                point.update(entropy.get(step, {}))
     else:
         rows = _rows(kind, name, records if held is not None else (), expert)
         if kind == "scalar" and held is not None and scalar_only:
@@ -2089,7 +2118,11 @@ _KIND_KEYS_WORDS = (
     " looked for on them (the kind is still checked on the rest); `replica_drift.coverage`, how many of the ranks'"
     " replica step entries compared fingerprints (`steps`, `compared`), the ranks missing from any"
     " (`missing_ranks`), and the latest steps not compared with why (`not_compared`, `not_compared_omitted` the"
-    f" rest); and `note` \"{NO_PEER_WORDS}\" on a cross-rank kind (`duplicate_batches`, `replica_drift`) that saw"
+    " rest); `replica_activation_mismatch.coverage`, how many of the ranks' probe steps were compared (`steps`,"
+    " `compared`, and `evidence_only` for those that could not raise, on a GPU or with a probe batch not read)"
+    " and the latest not compared with why;"
+    f" and `note` \"{NO_PEER_WORDS}\" on a cross-rank kind (`duplicate_batches`, `replica_drift`,"
+    " `replica_activation_mismatch`) that saw"
     " one rank and had no other to compare it with, which is why it reads not_configured. With no `kind_checks`,"
     " no kind's entry has any of these."
 )
@@ -2220,7 +2253,8 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "description": (
             "The recorded values of one layer (module: mean, std, abs_max, zero_frac), parameter (grad_norm, update_rms,"
             " weight_norm), MoE router (diversity, largest share and expert, experts with no tokens; `expert` adds"
-            " that expert's share), logged scalar (such as the loss, or grad_norm and lr for the whole model), or,"
+            " that expert's share; token_entropy and token_entropy_share where the capture recorded the router's"
+            " token entropy, which routing_entropy_collapse judges), logged scalar (such as the loss, or grad_norm and lr for the whole model), or,"
             " from the probe, its language-model head (kind head: norm, mean, log_z, gap, gap_relative, positions)"
             " or an attention module (kind attention: entropy_share, the mean of its heads' finite shares; max_logit;"
             " heads; the rows counted) over a step range. A name that is also a layer's is the layer unless"

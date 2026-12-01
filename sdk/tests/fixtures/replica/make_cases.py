@@ -40,7 +40,15 @@ def D(s, p, src="replica", launch=L0, group=(0,1)):
     d={"step":s,"parameters":p,"source":src}
     if launch is not None: d.update(launch=launch, group=list(group))
     return d
-DR=lambda p: dict(fingerprints="drift",drift_parameters=p,signatures="differ",signature_parameters=p)
+# A step whose fingerprints drift or whose signatures differ names the ranks' numerical settings (evidence only); these
+# observations carry none (written before the settings were recorded), so each points at a table entry that reads
+# not_recorded with the group's
+# ranks, never the same, and whether bitwise-equal replicas were expected is not known.
+OLD=lambda group=(0,1): dict(settings=0)
+# The object's settings table: one entry for the launch and group, from step 99, saying the ranks' settings were not
+# recorded (and so no bitwise_expected).
+NR=lambda launch, group: {"launch":launch,"group":list(group),"step":99,"not_recorded":list(group)}
+DR=lambda p, group=(0,1): dict(fingerprints="drift",drift_parameters=p,signatures="differ",signature_parameters=p,**OLD(group))
 NONE=lambda why: dict(fingerprints="not_compared",fingerprints_why=why,signatures="not_compared",signatures_why=why)
 CLEAN={"w":[0.0,0.0,0.0],"b":[0.0,0.0,0.0]}
 OVER={"w":[0.03,0.01,0.02],"b":[0.0,0.0,0.0]}
@@ -90,7 +98,7 @@ healthy={
   "expected":{"steps":[step(L0,(0,1),99,"complete",**AGREE)],"replica_drift":[]}},
  "signature_only_disagreement": {"says":"Fingerprints within the tolerance, signatures different on w. Reported as evidence; no incident under the v1 rule.",
   "records":[rec(0,99,A[0],group=(0,1)),rec(1,99,A[1],group=(0,1),params={"w":P(3.5,-1.25,0.75,123456789)})],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",fingerprints="agree",signatures="differ",signature_parameters=["w"])],"replica_drift":[]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",fingerprints="agree",signatures="differ",signature_parameters=["w"],**OLD())],"replica_drift":[],"settings":[NR(L0,(0,1))]}},
  "signature_method_differs": {"says":"Rank 1 records no signature. Fingerprints are compared and agree; signatures are not compared, and are not said to agree.",
   "records":[rec(0,99,A[0],group=(0,1)),
              rec(1,99,A[1],group=(0,1),signature=None,params={"w":P(3.5,-1.25,0.75,None),"b":P(0.5,0.25,-0.125,None,shape=(8,))})],
@@ -125,7 +133,7 @@ healthy={
  "explicit_spread_clean_and_observations_drift": {"says":"An explicit record_replica_spread() at step 99 gathered a clean spread over the same launch, group and parameters, and the observations of the same step disagree on w. The gathered spread decides w: no incident, and the observations' drift is shown as evidence.",
   "records":[rec(0,99,A[0],group=(0,1),spread=CLEAN,scope=(L0,(0,1))),
              rec(1,99,A[1],group=(0,1),params=WX,spread=CLEAN,scope=(L0,(0,1)))],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",gathered=["b","w"],**DR(["w"]))],"replica_drift":[]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",gathered=["b","w"],**DR(["w"]))],"replica_drift":[],"settings":[NR(L0,(0,1))]}},
  "zero_norm_parameter": {"says":"A parameter of all zeros on both ranks: the spread's scale is the mean norm, never below 1e-12, so equal zeros agree.",
   "records":[rec(0,99,A[0],group=(0,1),params={"b":P(0.0,0.0,0.0,7,shape=(8,))}),rec(1,99,A[1],group=(0,1),params={"b":P(0.0,0.0,0.0,7,shape=(8,))})],
   "expected":{"steps":[step(L0,(0,1),99,"complete",**AGREE)],"replica_drift":[]}},
@@ -136,45 +144,45 @@ healthy={
 faulted={
  "drift_on_one_of_three": {"says":"Rank 1's w differs by far more than the tolerance.",
   "records":[rec(0,99,A[0]),rec(1,99,A[1],params=WX),rec(2,99,A[2])],
-  "expected":{"steps":[step(L0,(0,1,2),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"],group=(0,1,2))]}},
+  "expected":{"steps":[step(L0,(0,1,2),99,"complete",**DR(["w"],(0,1,2)))],"replica_drift":[D(99,["w"],group=(0,1,2))],"settings":[NR(L0,(0,1,2))]}},
  "drift_between_two_ranks": {"says":"Two ranks disagree on b. Drift is established; which rank is wrong is not (D1: inconclusive).",
   "records":[rec(0,99,A[0],group=(0,1)),rec(1,99,A[1],group=(0,1),params={"b":P(0.51,0.25,-0.125,4242,shape=(8,))})],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["b"]))],"replica_drift":[D(99,["b"])]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["b"]))],"replica_drift":[D(99,["b"])],"settings":[NR(L0,(0,1))]}},
  "drift_in_the_projection_only": {"says":"Two rows of w swapped on rank 1: norm and sum are equal, the projection and the signature are not.",
   "records":[rec(0,99,A[0],group=(0,1)),rec(1,99,A[1],group=(0,1),params={"w":P(3.5,-1.25,0.70,31337)})],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"])]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"])],"settings":[NR(L0,(0,1))]}},
  "not_finite_on_one_rank": {"says":"Rank 1's w holds a NaN, written as the string \"nan\". A NaN weight that was read reads as drift.",
   "records":[rec(0,99,A[0],group=(0,1)),rec(1,99,A[1],group=(0,1),params={"w":P("nan","nan","nan",8)})],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"])]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"])],"settings":[NR(L0,(0,1))]}},
  "shape_differs": {"says":"The two ranks hold w with different shapes: not compared, with why. b drifts and is reported.",
   "records":[rec(0,99,A[0],group=(0,1)),rec(1,99,A[1],group=(0,1),params={"w":P(3.5,-1.25,0.75,W["sig"],shape=(4,8)),"b":P(0.6,0.25,-0.125,4243,shape=(8,))})],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",not_compared={"w":"shape_dtype"},**DR(["b"]))],"replica_drift":[D(99,["b"])]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",not_compared={"w":"shape_dtype"},**DR(["b"]))],"replica_drift":[D(99,["b"])],"settings":[NR(L0,(0,1))]}},
  "projection_setting_differs": {"says":"Rank 1 records no projection. Norm and sum are compared, and b's norm drifts.",
   "records":[rec(0,99,A[0],group=(0,1)),rec(1,99,A[1],group=(0,1),projection=None,params={"w":P(3.5,-1.25,None,W["sig"]),"b":P(0.6,0.25,None,4243,shape=(8,))})],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",projection_compared=False,**DR(["b"]))],"replica_drift":[D(99,["b"])]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",projection_compared=False,**DR(["b"]))],"replica_drift":[D(99,["b"])],"settings":[NR(L0,(0,1))]}},
  "explicit_spread_and_observations_on_one_step": {"says":"Both an explicit record_replica_spread() over the same launch and group and the automatic observations at step 99, both showing drift on w. One incident, from the gathered spread.",
   "records":[rec(0,99,A[0],group=(0,1),spread=OVER,scope=(L0,(0,1))),
              rec(1,99,A[1],group=(0,1),params=WX,spread=OVER,scope=(L0,(0,1)))],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",gathered=["b","w"],**DR(["w"]))],"replica_drift":[D(99,["w"],"replica_spread")]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",gathered=["b","w"],**DR(["w"]))],"replica_drift":[D(99,["w"],"replica_spread")],"settings":[NR(L0,(0,1))]}},
  "explicit_spread_in_another_launch": {"says":"The earlier launch gathered a clean spread at step 99. The new launch reaches step 99 and its ranks disagree on w. A gathered spread decides only its own launch's step, so the new launch's drift is raised.",
   "records":[rec(0,99,A[0],group=(0,1),spread=CLEAN,scope=(L0,(0,1))),rec(1,99,A[1],group=(0,1),spread=CLEAN,scope=(L0,(0,1))),
              rec(0,99,A[0]+900000,launch=L1,group=(0,1)),rec(1,99,A[1]+900000,launch=L1,group=(0,1),params=WX)],
   "expected":{"steps":[step(L0,(0,1),99,"complete",gathered=["b","w"],**AGREE),step(L1,(0,1),99,"complete",**DR(["w"]))],
-              "replica_drift":[D(99,["w"],launch=L1)]}},
+              "replica_drift":[D(99,["w"],launch=L1)],"settings":[NR(L1,(0,1))]}},
  "explicit_spread_of_another_group": {"says":"The job gathered a clean spread over all four ranks at step 99, and the replica group of ranks 0 and 1 disagrees on w. The gathered spread is of another group, so it does not decide this one's step.",
   "records":[rec(0,99,A[0],group=(0,1),spread=CLEAN,scope=(L0,(0,1,2,3))),
              rec(1,99,A[1],group=(0,1),params=WX,spread=CLEAN,scope=(L0,(0,1,2,3)))],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"])]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"])],"settings":[NR(L0,(0,1))]}},
  "explicit_spread_without_a_scope": {"says":"A clean spread table the job computed itself and passed in, so the record cannot say which ranks or which start it covers. It keeps its own verdict and decides nothing else: the observations' drift on w is raised.",
   "records":[rec(0,99,A[0],group=(0,1),spread=CLEAN),rec(1,99,A[1],group=(0,1),params=WX,spread=CLEAN)],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"])]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"])],"settings":[NR(L0,(0,1))]}},
  "explicit_spread_covers_one_parameter": {"says":"The gathered spread of the same launch and group holds w only, and is clean. The observations disagree on w and on b. The gathered spread decides w; b is raised from the observations.",
   "records":[rec(0,99,A[0],group=(0,1),spread={"w":[0.0,0.0,0.0]},scope=(L0,(0,1))),
              rec(1,99,A[1],group=(0,1),params={**WX,"b":P(0.6,0.25,-0.125,4243,shape=(8,))},spread={"w":[0.0,0.0,0.0]},scope=(L0,(0,1)))],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",gathered=["w"],**DR(["b","w"]))],"replica_drift":[D(99,["b"])]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",gathered=["w"],**DR(["b","w"]))],"replica_drift":[D(99,["b"])],"settings":[NR(L0,(0,1))]}},
  "explicit_spread_without_a_scope_and_both_drift": {"says":"A spread with no scope shows drift on w, and so do the observations. They cannot be shown to be the same comparison, so each is listed, with its source. The only case here with two entries.",
   "records":[rec(0,99,A[0],group=(0,1),spread=OVER),rec(1,99,A[1],group=(0,1),params=WX,spread=OVER)],
-  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"]),D(99,["w"],"replica_spread",launch=None)]}},
+  "expected":{"steps":[step(L0,(0,1),99,"complete",**DR(["w"]))],"replica_drift":[D(99,["w"]),D(99,["w"],"replica_spread",launch=None)],"settings":[NR(L0,(0,1))]}},
  "legacy_replica_spread_above_tolerance": {"says":"A record from before this format whose gathered spread is above the tolerance: drift, as it always read.",
   "records":[rec(0,99,0,no_obs=True,spread={"w":[0.02,0.0,0.0],"b":[0.0,0.0,0.0]})],
   "expected":{"steps":[],"legacy":[{"rank":0,"step":99,"drift":True,"parameters":["w"]}],"replica_drift":[D(99,["w"],"replica_spread",launch=None)]}},

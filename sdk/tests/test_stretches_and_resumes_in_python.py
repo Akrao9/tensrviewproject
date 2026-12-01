@@ -19,11 +19,14 @@ from __future__ import annotations
 import pytest
 
 import tensorquill
-from _records import everything, moe_edges, one_parameter, record, reference, wobble
+from _records import PORTED, everything, moe_edges, one_parameter, record, reference, wobble
 
 
 def _found(records: list[dict]) -> list[tuple[str, int]]:
-    return [(i["kind"], i["step"]) for i in reference(records)]
+    # Every stall an incident, a 16-bit weight's too: `one_parameter`'s weights are all bfloat16, whose stalls are
+    # shown apart by default (`test_stalled_precision.py`); the stretches here are about when each rule fires.
+    return [(i["kind"], i["step"]) for i in tensorquill.build_evidence(records, below_precision="incident")["incidents"]
+            if i["kind"] in PORTED]
 
 
 def flagged(records: list[dict]) -> dict:

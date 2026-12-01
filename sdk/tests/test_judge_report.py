@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 import tensorquill
+from tensorquill import activation_compare as ac
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 from tensorquill.data_checks import _hashed_steps, _ranks_compared, detect_duplicate_batches
@@ -224,7 +225,8 @@ def _cross_lists() -> list[str]:
 def test_the_cross_rank_object_is_what_the_python_functions_give_on_the_records(where):
     """J6: each rank's `RankCross` fed that rank's records, in two feeds where the judge takes the second forward,
     gives the object the status carries: `detect_duplicate_batches` of every rank's effective records without its
-    `kind`, `ranks_compared`, and `compare_replicas` of every record as written, as the server's object."""
+    `kind`, `ranks_compared`, and `compare_replicas` of every record as written, as the server's object, with the
+    ranks' activations compared (`activation_across_ranks`) under its `probe` where any rank wrote a `replica_probe`."""
     records = RECORD_LISTS[where]
     try:
         expected_replica = ev.replica_across_ranks(records)
@@ -252,7 +254,12 @@ def test_the_cross_rank_object_is_what_the_python_functions_give_on_the_records(
     assert made["ranks_compared"] == _ranks_compared(_hashed_steps(resolved))
     if expected_replica is None:
         expected_replica = ev._replica_object(ev.compare_replicas(records), ev.DRIFT_TOLERANCE)
-    assert differences(expected_replica, made["replica"], "replica") == []
+    probe = ev.activation_across_ranks(records)
+    probe = ac.status_section(probe) if probe is not None and ac.asked(probe) else None
+    # The compare's numbers are as the records spell them ("nan"), on both sides: compared as they are.
+    assert made["replica"].get("probe") == probe
+    without = {k: v for k, v in made["replica"].items() if k != "probe"}
+    assert differences(expected_replica, without, "replica") == []
 
 
 CHECKPOINT = json.loads((FIXTURES / "checkpoint" / "cases.json").read_text(encoding="utf-8"))["cases"]

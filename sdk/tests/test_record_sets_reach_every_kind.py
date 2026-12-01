@@ -148,7 +148,21 @@ CHECK_SETS: dict[str, list[dict]] = {
     "probes, too few": probed(steps=30),
     "probes, too few and one failed": probed(steps=30, fail_at=(20,)),
     "a probe whose error is not text": [{"run_id": "r", "step": 0, "ts": 0.0, "probe": {"error": {"code": 3, "why": [1, 2]}}}],
+    # A router's token entropy on every step (protocol 7), steady: `routing_entropy_collapse` reads `checked` with
+    # enough history and reports nothing.
+    "routers with token entropy": [{**r, "token_entropy": {"router": {"mean": 1.5, "tokens": 750}}} for r in router_only(20)],
+    # The same records with an entropy the rule cannot read: nothing judged, so never checked.
+    "routers with token entropy it cannot read": [{**r, "token_entropy": {"router": {"mean": None, "tokens": 750}}}
+                                                   for r in router_only(20)],
 }
+
+
+def test_a_token_entropy_the_rule_cannot_read_is_never_counted_as_checked():
+    checks = tensorquill.build_evidence(CHECK_SETS["routers with token entropy it cannot read"])["kind_checks"]
+    check = checks["routing_entropy_collapse"]
+    assert (check["value"], check["records"], check["check"]) == ("unavailable", 0, "token_entropy")
+    read = tensorquill.build_evidence(CHECK_SETS["routers with token entropy"])["kind_checks"]["routing_entropy_collapse"]
+    assert (read["value"], read["records"], read["enough_history"]) == ("checked", 20, True)
 
 
 def test_every_kind_says_the_records_it_needs_and_every_value_is_reached():
@@ -172,7 +186,7 @@ def test_every_kind_says_the_records_it_needs_and_every_value_is_reached():
     can_fail = {
         "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "attention_collapse", "attention_uniform",
         "attention_logit_growth", "memory_growth", "memory_pressure", "allocator_retries", "hardware_errors", "gpu_throttled",
-        "update_spike",
+        "update_spike", "routing_entropy_collapse",
     }
     assert {kind for kind, found in reached.items() if "unavailable" in found} == can_fail
 
@@ -181,7 +195,7 @@ def test_every_kind_says_the_records_it_needs_and_every_value_is_reached():
 def test_what_was_checked_on_the_probe_and_router_sets(name):
     evidence = tensorquill.build_evidence(CHECK_SETS[name])
     # Too few probes alone is a rule warming up, which degrades nothing; a probe that failed does.
-    degraded = "failed" in name or "error" in name
+    degraded = "failed" in name or "error" in name or "cannot read" in name
     assert evidence["run_state"]["state"] == ("degraded" if degraded else "healthy")
     attention = evidence["kind_checks"]["attention_collapse"]
     if name == "probes, too few":

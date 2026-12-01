@@ -106,12 +106,12 @@ def test_without_pyarrow_it_names_the_extra_and_starts_nothing(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the stand-in binaries are shell scripts")
-@pytest.mark.parametrize("answer", ["older", "newer", "none"])
+@pytest.mark.parametrize("answer", ["older", "oldest", "newer", "none"])
 def test_a_binary_of_another_protocol_or_of_none_is_refused_before_anything_starts(tmp_path, answer):
-    """`serve` asks the binary its protocol first and refuses any number but `PROTOCOL` (6 since the Rust detectors
-    were retired) with one line naming both numbers, or a binary that reports none with one line saying so; the
+    """`serve` asks the binary its protocol first and refuses any number but `PROTOCOL` (7 since the server's class
+    table grew to 35 kinds; a binary of 6, the number before, is refused too) with one line naming both numbers, or a binary that reports none with one line saying so; the
     binary is run for nothing else, and nothing is written."""
-    lines = {"older": "echo 5; exit 0", "newer": f"echo {jd.PROTOCOL + 1}; exit 0",
+    lines = {"older": "echo 6; exit 0", "oldest": "echo 5; exit 0", "newer": f"echo {jd.PROTOCOL + 1}; exit 0",
              "none": "echo \"error: unrecognized subcommand 'protocol'\" >&2; exit 2"}[answer]
     binary = _stand_in(tmp_path / "bin" / "tensorquill-server", lines)
     done = _serve(tmp_path, "--store", str(tmp_path / "store"), TENSORQUILL_SERVER_BIN=str(binary))
@@ -122,7 +122,7 @@ def test_a_binary_of_another_protocol_or_of_none_is_refused_before_anything_star
         assert "does not report a protocol number" in said and f"needs protocol {jd.PROTOCOL}" in said
         assert jd.INSTALL_HINT in said
     else:
-        spoken = 5 if answer == "older" else jd.PROTOCOL + 1
+        spoken = {"older": 6, "oldest": 5}.get(answer, jd.PROTOCOL + 1)
         assert f"{binary} speaks protocol {spoken} and this tensorquill needs protocol {jd.PROTOCOL}" in said
     assert not (tmp_path / "bin" / "tensorquill-server.ran").exists() and not (tmp_path / "store").exists()
 

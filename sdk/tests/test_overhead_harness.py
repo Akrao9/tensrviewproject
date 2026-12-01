@@ -279,6 +279,62 @@ def test_every_run_has_two_capture_off_arms_and_the_ready_made_sets():
     assert grads[:3] == ["off", "off-again", "routers"] and all(g.startswith("grads-") for g in grads[3:])
 
 
+def test_the_token_entropy_set_judges_it_over_the_same_capture_at_half_a_percent():
+    arms = {a["name"]: a for a in oh.resolve_arms("token_entropy", [], None, default_limit=0.01)}
+    assert list(arms) == ["off", "off-again", "routers-logits", "token-entropy"]
+    assert arms["routers-logits"]["init"] == {"capture": "routers", "routers": "logits"}
+    assert arms["token-entropy"]["init"] == {"capture": "routers", "routers": "logits", "token_entropy": True}
+    assert (arms["token-entropy"]["baseline"], arms["token-entropy"]["limit"]) == ("routers-logits", 0.005)
+    oh.check_routers(list(arms.values()), model_has_routers=True)
+
+
+def test_routers_named_at_their_logits_are_the_linear_layer_inside_one_read_through_indices():
+    import tensorquill
+    from torch import nn
+
+    class Gate(nn.Module):  # transformers 4.46 to 5.12: the router holds its logits Linear at .layer
+        def __init__(self, inner: bool) -> None:
+            super().__init__()
+            if inner:
+                self.layer = nn.Linear(4, 8)
+
+    model = nn.Module()
+    model.plain, model.old, model.new = nn.Linear(4, 8), Gate(True), Gate(False)
+    given = {"plain": tensorquill.Router(8, 2), "old": tensorquill.Router(8, 2, indices=lambda out: out[2])}
+    assert oh.logits_routers(model, given) == {"plain": given["plain"], "old.layer": tensorquill.Router(8, 2)}
+    with pytest.raises(oh.ArmError, match="has no nn.Linear at .layer whose output is its logits"):
+        oh.logits_routers(model, {"new": tensorquill.Router(8, 2, indices=lambda out: out[2])})
+
+
+def test_the_registrys_routers_are_a_spec_its_logits_form_given_with_no_indices(monkeypatch):
+    import tensorquill
+    from tensorquill import router_registry
+    from tensorquill.capture import _AutoIndices
+
+    found = router_registry.Resolution(model_class="m", routers={"a.layer": (8, 2, router_registry.LOGITS),
+                                                                 "b": (8, 2, router_registry.INDICES)})
+    monkeypatch.setattr(router_registry, "resolve", lambda model: found)
+    spec = oh.registry_routers(object())
+    assert spec["a.layer"] == tensorquill.Router(8, 2) and isinstance(spec["b"].indices, _AutoIndices)
+
+
+def test_an_arm_that_asked_for_token_entropy_and_read_none_is_an_error(tmp_path):
+    import tensorquill
+
+    path = tmp_path / "entropy.jsonl"
+    sink = tensorquill.JsonlSink(path)
+    sink.write([{"schema_version": 1, "run_id": "k", "rank": 0, "step": 0, "token_entropy_refused": {"r": "why"}},
+                {"schema_version": 1, "run_id": "k", "rank": 0, "step": 1}])
+    sink.close()
+    assert oh.entropy_read(path) == "token_entropy was asked for and no record carries a router's token entropy: r: why"
+    read = tmp_path / "read.jsonl"
+    sink = tensorquill.JsonlSink(read)
+    sink.write([{"schema_version": 1, "run_id": "k", "rank": 0, "step": 0,
+                 "token_entropy": {"r": {"mean": 1.0, "tokens": 4}}}])
+    sink.close()
+    assert oh.entropy_read(read) is None
+
+
 def test_an_arm_from_the_command_line_takes_any_init_settings_and_environment():
     arm = oh.parse_arm_option('pinned={"init": {"capture": "routers", "some_future_switch": 3}, '
                               '"env": {"TENSORQUILL_PINNED": "1"}, "limit": 0.005, "baseline": "routers"}')
@@ -459,6 +515,21 @@ def test_the_cpu_dry_run_runs_every_arm_in_a_fresh_process_and_writes_its_files(
     assert result["gpu_check"]["status"] == "not applicable"
     table = (out / "table.txt").read_text()
     assert "routers" in table and "cannot tell" in table and "dry run" in table
+
+
+def test_the_cpu_dry_run_of_the_token_entropy_set_reads_the_token_entropy_it_measures(tmp_path):
+    out = tmp_path / "run"
+    proc = run_harness("--out", str(out), "--model", "toy", "--device", "cpu", "--rounds", "1", "--warmup", "50",
+                       "--steps", "50", "--window", "50", "--compile", "default", "--arm-set", "token_entropy", "--seed", "5")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for name in ("routers-logits", "token-entropy"):
+        arm = json.loads((out / "arms" / f"{name}-r0.json").read_text())
+        assert arm["state"] == "measured" and arm["records"] == 100, arm
+    import tensorquill
+
+    read = tensorquill.load_records(out / "arms" / "capture" / "token-entropy-r0.jsonl")
+    plain = tensorquill.load_records(out / "arms" / "capture" / "routers-logits-r0.jsonl")
+    assert all(len(r["token_entropy"]) == 4 for r in read) and not any("token_entropy" in r for r in plain)
 
 
 def test_a_resumed_run_completes_the_planned_rounds_and_refuses_more_without_saying_so(tmp_path):

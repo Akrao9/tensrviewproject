@@ -251,7 +251,7 @@ def test_the_server_and_the_sdk_are_built_for_the_same_protocol_number():
         pytest.skip("server/ not in this checkout")
     [number] = re.findall(r"^const PROTOCOL: u32 = (\d+);$", main_rs.read_text(encoding="utf-8"), re.M)
     assert int(number) == judge.PROTOCOL, "PROTOCOL in server/src/main.rs and in judge.py must be the same"
-    assert judge.PROTOCOL == 6  # since the Rust detectors and `detect` left the server
+    assert judge.PROTOCOL == 7  # since the server's class table grew to 35 kinds (6 when `detect` left the server)
 
 
 @pytest.mark.skipif(REAL is None or not os.path.isfile(REAL), reason="tensorquill-server is not built")

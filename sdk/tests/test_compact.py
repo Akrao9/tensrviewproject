@@ -267,7 +267,7 @@ def test_evidence_with_no_incidents_keeps_no_samples_and_reads_the_same():
     assert marker["around"] == [] and marker["kept_steps"] == []
     assert marker["samples"] == {"total": 120, "kept": 0, "omitted": 120}
     assert marker["moe_flagged"] == {"samples": 0, "last_step": None}
-    assert incident_summary(small) == incident_summary(full) == "No incidents detected.\n5 of 33 kinds checked, 28 not configured"
+    assert incident_summary(small) == incident_summary(full) == "No incidents detected.\n5 of 35 kinds checked, 30 not configured"
     assert run_state_line(small) == run_state_line(full)
     with pytest.raises(SamplesOmitted, match="no step, since no MoE incident is listed"):
         tensorquill.expert_load_table(small, 10, 1)
@@ -441,10 +441,11 @@ def test_an_early_replica_fault_then_many_healthy_steps_keeps_the_fault_and_coun
     assert small["replica"]["attribution"] == full["replica"]["attribution"]
     assert small["kind_checks"]["replica_drift"] == full["kind_checks"]["replica_drift"]
     assert small["kind_checks"]["replica_drift"]["coverage"] == {"steps": 200, "compared": 200}
-    # Small, and no larger for a longer run: 7,837 bytes against 34,297 for the full view, and
-    # 7,831 at 2,000 steps (the step numbers' digits are the difference).
+    # Small, and no larger for a longer run: 8,226 bytes against 34,686 for the full view, and
+    # 8,220 at 2,000 steps (the step numbers' digits are the difference). Measured Nov 30, 2026, after the two
+    # `kind_checks` entries of protocol 7 added 389 bytes to each (7,837 and 34,297 before).
     shorter = compact_evidence(_replica_view(2_000, fault_at=99))
-    assert _size(small) < 8_000 < 30_000 < _size(full) and _size(small) - _size(shorter) < 50
+    assert _size(small) < 8_500 < 30_000 < _size(full) and _size(small) - _size(shorter) < 50
     # A window of 0 keeps the faulty step alone.
     alone = compact_evidence(full, window=0)
     assert [e["step"] for e in alone["replica"]["steps"]] == [99] and alone["compact"]["replica_steps"]["omitted"] == 199

@@ -58,6 +58,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--flavor", choices=["fsdp2", "fsdp1", "fsdp1-inner", "none"], required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--replica-probe", action="store_true", help="also replica_probe=True, the world as the replica group")
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     trace = (args.out / f"rank{rank}.trace").open("a", buffering=1)
@@ -109,6 +110,7 @@ def main() -> int:
     session = tensorquill.init(
         model.module if args.flavor == "fsdp1-inner" else model, sink=Sink(), every=EVERY, run_id=f"fsdp-probe-guard-{args.flavor}", probe=probe, probe_every=PROBE_EVERY,
         heartbeat_seconds=None, stack_seconds=None,
+        **({"replica_probe": True, "replica_group": dist.group.WORLD} if args.replica_probe else {}),
     )
     say("session started")
     data = torch.Generator().manual_seed(100 + rank)

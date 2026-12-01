@@ -23,6 +23,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .distributed import SIGNATURE_NAME, _dtype_word, _mix, _signed, dtype_name, fold64_finish, fold64_sum
+
 HIST_BINS = 64
 MAP_SIZE = 64
 # Elements of one chunk of attention scores, [batch, heads, rows, keys]: 2^26 float32
@@ -57,6 +59,17 @@ class ProbeState:
         self.head_off = False
         self.head_calls: list[dict[str, Any]] = []
         self.head_problem: str | None = None
+        # The cross-rank activation compare (`replica_probe=True`): each watched block's output signed and
+        # summed (`_note_block`), left on the device until the probe ends, and the blocks not read, with why.
+        self.compare = False
+        self.compare_blocks: dict[str, tuple[torch.Tensor, torch.Tensor, list[int], str, str]] = {}
+        self.compare_unread: dict[str, str] = {}
+        self.compare_seeded = False
+        self.device_names: dict[int, str | None] = {}
+        # The probed module's buffers as they are when the probe's forward starts, each `fold64_sum`ed on its device
+        # (`_note_buffers`), or why one could not be read.
+        self.compare_buffers: list[tuple[str, torch.Tensor, list[int], str]] = []
+        self.compare_buffers_unread: str | None = None
 
 
 def install_probe_hooks(blocks: list[tuple[str, nn.Module]], state: ProbeState) -> list[Any]:
@@ -71,6 +84,8 @@ def install_probe_hooks(blocks: list[tuple[str, nn.Module]], state: ProbeState) 
                 tensor = _first_float(output)
                 if tensor is not None:
                     state.histograms[name] = _histogram(tensor, state.bins)
+                if state.compare:
+                    _note_block(state, name, tensor)
                 state.block = None
 
         handles.append(module.register_forward_pre_hook(pre))
@@ -91,6 +106,187 @@ def _first_float(output: Any) -> torch.Tensor | None:
         if isinstance(item, torch.Tensor) and item.is_floating_point():
             return item
     return None
+
+
+# The cross-rank activation compare (`replica_probe=True`): every rank runs the same probe batch through the same
+# weights, and each watched block's whole output is signed as a replicated parameter is (`fold64-v1`), with two
+# numbers for a reader. The process's global generators are seeded with this constant inside the probe's fork (PyTorch's
+# CPU generator and the CUDA ones of the devices forked, Python's `random`, and NumPy's global generator when NumPy is
+# already imported), so a forward that draws from them draws the same numbers on every rank; the fork puts training's
+# own state back afterwards. A generator the model holds itself (a `torch.Generator` or a NumPy `Generator` made and
+# seeded per rank) cannot be reached: a forward that draws from one computes different outputs on each rank.
+REPLICA_PROBE_SEED = 0
+
+
+def _note_block(state: ProbeState, name: str, tensor: torch.Tensor | None) -> None:
+    """One block's output for the cross-rank compare, kept on the device (the CPU for MPS, which has no float64):
+    its `fold64_sum` and count of values that are not finite (int64), and its population standard deviation and
+    largest magnitude in float64. Read on the host once, when the probe ends (`_replica_probe_result`). A block
+    whose output cannot be read is listed with why, never written as zeros; nothing here fails the probe. A block
+    called twice in one forward keeps its last call, as its histogram does."""
+    try:
+        if tensor is None:
+            state.compare_unread[name] = "its output holds no floating-point tensor"
+            return
+        x = tensor.detach()
+        if x.numel() == 0:
+            state.compare_unread[name] = "its output is empty"
+            return
+        x = x.cpu() if x.device.type == "mps" else x
+        wide = x.to(torch.float64)
+        numbers = torch.stack([wide.std(correction=0), wide.abs().max()])
+        counts = torch.stack([fold64_sum(x), (~torch.isfinite(wide)).sum()])
+        state.compare_blocks[name] = (numbers, counts, list(tensor.shape), dtype_name(tensor.dtype), tensor.device.type)
+        state.compare_unread.pop(name, None)
+    except Exception as error:  # noqa: BLE001  loses the block's signature, not the probe
+        state.compare_blocks.pop(name, None)
+        state.compare_unread[name] = f"reading it raised {_short_error(error)}"
+
+
+def _note_buffers(state: ProbeState, model: nn.Module) -> None:
+    """Every buffer of the probed module, floating or integer (BatchNorm's running statistics and its
+    `num_batches_tracked` among them), `fold64_sum`ed on its device as a replicated weight is, before the probe's
+    forward: the forward depends on them as on the weights, and under DDP they are not the same on every rank between
+    two training forwards (each rank's BatchNorm updates its own running statistics, and DDP broadcasts rank 0's only
+    at the start of the next forward). No host read here: the sums are read with the blocks' at the probe's end. A
+    buffer that cannot be read leaves the whole signature unread, with why, never a partial one."""
+    state.compare_buffers, state.compare_buffers_unread = [], None
+    try:
+        for name, buffer in model.named_buffers():
+            if buffer.is_meta or buffer.is_sparse or getattr(buffer, "is_nested", False):
+                raise ValueError(f"{name!r} is a {'meta' if buffer.is_meta else 'sparse or nested'} tensor")
+            state.compare_buffers.append((name, fold64_sum(buffer.detach()), list(buffer.shape), dtype_name(buffer.dtype)))
+    except Exception as error:  # noqa: BLE001  loses the buffers' signature, not the probe
+        state.compare_buffers, state.compare_buffers_unread = [], f"reading a buffer raised {_short_error(error)}"
+
+
+def _buffers_signature(sums: list[tuple[str, int, list[int], str]]) -> str:
+    """One `fold64-v1` signature over the buffers: their count, then each buffer's name word and its own signature
+    (`fold64_finish` of its sum, dtype and shape), mixed in by turn in the order of their names."""
+    h = _mix(len(sums))
+    for name, total, shape, dtype in sorted(sums):
+        h = _mix(h ^ _dtype_word(name))
+        h = _mix(h ^ (fold64_finish(total, dtype, shape) & ((1 << 64) - 1)))
+    return str(_signed(h))
+
+
+def _short_error(error: BaseException) -> str:
+    text = " ".join(f"{type(error).__name__}: {error}".split())
+    return text if len(text) <= 200 else text[:199] + "…"
+
+
+def _number_or_text(value: float) -> float | str:
+    if math.isfinite(value):
+        return float(value)
+    return "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
+
+
+def _replica_probe_result(state: ProbeState, devices: list[torch.device]) -> dict[str, Any]:
+    """What one probe gives the cross-rank compare, read on the host once per device the blocks ran on: each
+    block's shape, dtype, signature, `std`, `abs_max` and `nonfinite`; the blocks not read; the device type the
+    forward ran on (the blocks' outputs', else the parameters'), the CUDA device's name, the CPU threads (the order
+    of a CPU reduction can depend on them) and the seed."""
+    names = list(state.compare_blocks)
+    blocks: dict[str, Any] = {}
+    by_device: dict[torch.device, list[str]] = {}
+    for name in names:
+        by_device.setdefault(state.compare_blocks[name][0].device, []).append(name)
+    buffers_on: dict[torch.device, list[int]] = {}
+    for index, held in enumerate(state.compare_buffers):
+        buffers_on.setdefault(held[1].device, []).append(index)
+    buffer_sums: list[tuple[str, int, list[int], str]] = []
+    for device in [*by_device, *(d for d in buffers_on if d not in by_device)]:
+        group, kept = by_device.get(device, []), buffers_on.get(device, [])
+        # Two host reads a device: the blocks' numbers (float64) and their counts with the buffers' sums (int64).
+        numbers = torch.stack([state.compare_blocks[n][0] for n in group]).tolist() if group else []
+        counts = torch.stack([*(state.compare_blocks[n][1] for n in group),
+                              *(torch.stack([state.compare_buffers[i][1], state.compare_buffers[i][1] * 0])
+                                for i in kept)]).tolist()
+        for name, (std, abs_max), (total, nonfinite) in zip(group, numbers, counts):
+            _, _, shape, dtype, _ = state.compare_blocks[name]
+            blocks[name] = {"shape": shape, "dtype": dtype, "sig": str(fold64_finish(total, dtype, shape)),
+                            "std": _number_or_text(std), "abs_max": _number_or_text(abs_max), "nonfinite": int(nonfinite)}
+        for index, (total, _) in zip(kept, counts[len(group):]):
+            name, _, shape, dtype = state.compare_buffers[index]
+            buffer_sums.append((name, total, shape, dtype))
+    buffers = ({"not_read": state.compare_buffers_unread} if state.compare_buffers_unread is not None
+               else {"sig": _buffers_signature(buffer_sums), "count": len(buffer_sums)})
+    types = sorted({entry[4] for entry in state.compare_blocks.values()}) or sorted({d.type for d in devices})
+    device = "+".join(types) if types else None
+    cuda = sorted({d.index for d in devices if d.type == "cuda"}, key=lambda i: -1 if i is None else i)
+    return {
+        "device": device,
+        "device_name": _cuda_name(state, cuda[0]) if device == "cuda" and cuda else None,
+        "threads": torch.get_num_threads(),
+        "signature": SIGNATURE_NAME,
+        "seed": REPLICA_PROBE_SEED if state.compare_seeded else None,
+        "buffers": buffers,
+        "blocks": {name: blocks[name] for name in sorted(blocks)},
+        "unread": dict(sorted(state.compare_unread.items())),
+    }
+
+
+def _cuda_name(state: ProbeState, index: int | None) -> str | None:
+    """The CUDA device's name, read on the host once per device (no sync), or None when it cannot be read."""
+    key = -1 if index is None else index
+    if key not in state.device_names:
+        try:
+            state.device_names[key] = torch.cuda.get_device_name(index)
+        except Exception:  # noqa: BLE001
+            state.device_names[key] = None
+    return state.device_names[key]
+
+
+def _seed_generators(cuda: list[torch.device], numpy: Any = None) -> bool:
+    """Seeds the generators the probe's fork saved (the CPU's, each CUDA device it forked, Python's `random`, and
+    `numpy`'s global one, given only when the fork saved its state) with `REPLICA_PROBE_SEED`, so every rank's
+    probe draws the same numbers. Called inside the fork only: no other generator is touched, and the fork restores
+    these. Whether every one was seeded: a generator that cannot be seeded (a CUDA one: this path has not run on a
+    GPU) leaves the probe to run with it unseeded, and the record's `seed` null, never fails the probe."""
+    torch.default_generator.manual_seed(REPLICA_PROBE_SEED)
+    random.seed(REPLICA_PROBE_SEED)
+    try:
+        if numpy is not None:
+            numpy.random.seed(REPLICA_PROBE_SEED)
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        for device in cuda:
+            index = device.index if device.index is not None else torch.cuda.current_device()
+            torch.cuda.default_generators[index].manual_seed(REPLICA_PROBE_SEED)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def input_signature(probe: Any) -> dict[str, Any]:
+    """The probe batch's `fold64-v1` signature, read on the host before the probe, for the cross-rank compare: of a
+    tensor, its signature with its shape and dtype; of a mapping of tensors, one signature over its keys in sorted
+    order (each key's word, then its tensor's signature, mixed in by turn after the count of keys) with each key's
+    own under `keys`. A callable, or a mapping holding anything but tensors, is `not_read` with why: the ranks'
+    inputs then cannot be shown to be the same."""
+    try:
+        if isinstance(probe, torch.Tensor):
+            return _tensor_signature(probe)
+        if isinstance(probe, Mapping):
+            keys: dict[str, Any] = {}
+            for key in sorted(probe, key=str):
+                if not isinstance(probe[key], torch.Tensor):
+                    return {"not_read": f"the probe batch's {str(key)!r} is a {type(probe[key]).__name__}, not a tensor"}
+                keys[str(key)] = _tensor_signature(probe[key])
+            h = _mix(len(keys))
+            for key, part in keys.items():
+                h = _mix(h ^ _dtype_word(key))
+                h = _mix(h ^ (int(part["sig"]) & ((1 << 64) - 1)))
+            return {"sig": str(_signed(h)), "keys": keys}
+        return {"not_read": "probe= is a callable"}
+    except Exception as error:  # noqa: BLE001
+        return {"not_read": f"reading it raised {_short_error(error)}"}
+
+
+def _tensor_signature(tensor: torch.Tensor) -> dict[str, Any]:
+    name, shape = dtype_name(tensor.dtype), list(tensor.shape)
+    return {"sig": str(fold64_finish(int(fold64_sum(tensor.detach())), name, shape)), "shape": shape, "dtype": name}
 
 
 def _histogram(tensor: torch.Tensor, bins: int) -> dict[str, Any]:
@@ -809,10 +1005,11 @@ def _sdpa_instead_of_flash(model: nn.Module) -> Iterator[bool]:
 
 
 @contextlib.contextmanager
-def _fork_host_rng() -> Iterator[None]:
+def _fork_host_rng() -> Iterator[Any]:
     """Python's `random` and, when NumPy is already imported, NumPy's global state are as they
     were afterwards (`torch.random.fork_rng` does it for PyTorch's generators). Both are the
-    process's: a draw another thread makes in between is rolled back too, as with fork_rng."""
+    process's: a draw another thread makes in between is rolled back too, as with fork_rng.
+    Yields the NumPy module when its state was saved (so it may be seeded inside), else None."""
     python = random.getstate()
     numpy = sys.modules.get("numpy")
     try:
@@ -820,7 +1017,7 @@ def _fork_host_rng() -> Iterator[None]:
     except Exception:  # noqa: BLE001
         numpy_state = None
     try:
-        yield
+        yield numpy if numpy_state is not None else None
     finally:
         random.setstate(python)
         if numpy_state is not None:
@@ -850,12 +1047,17 @@ def run_probe(
     cuda = [d for d in devices if d.type == "cuda"]
     state.histograms, state.attention, state.block = {}, {}, None
     state.head_calls, state.head_problem = [], None
+    state.compare_blocks, state.compare_unread = {}, {}
     state.thread = threading.get_ident()
     try:
         model.eval()
+        if state.compare:
+            _note_buffers(state, model)  # as they are when the forward starts
         with contextlib.ExitStack() as stack:
             stack.enter_context(torch.random.fork_rng(devices=cuda))
-            stack.enter_context(_fork_host_rng())
+            numpy = stack.enter_context(_fork_host_rng())
+            if state.compare:
+                state.compare_seeded = _seed_generators(cuda, numpy)
             stack.enter_context(torch.no_grad())
             switched = stack.enter_context(_sdpa_instead_of_flash(model))
             stack.enter_context(_open_probe(state))
@@ -876,8 +1078,14 @@ def run_probe(
         result["attention_note"] = "no scaled_dot_product_attention call seen"
     if not state.head_off:
         result["head"] = _head_result(state)
+    if state.compare:
+        try:
+            result["replica_probe"] = _replica_probe_result(state, devices)
+        except Exception as error:  # noqa: BLE001  the rank reads as missing from the compare, never as equal
+            result["replica_probe_error"] = _short_error(error)
     state.histograms, state.attention, state.block = {}, {}, None
     state.head_calls, state.head_problem = [], None
+    state.compare_blocks, state.compare_unread, state.compare_buffers = {}, {}, []
     return result
 
 

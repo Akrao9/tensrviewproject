@@ -130,7 +130,14 @@ def test_the_fixture_has_every_kind_the_server_reports():
 def test_the_one_parameter_fixture_shows_what_the_totals_cannot():
     records = one_parameter()
     by_kind = {i["kind"]: i for i in reference(records)}
+    # Every weight of the fixture is bfloat16: the stalls of those an optimizer holds are shown apart and are not
+    # incidents by default, while `late`, which no optimizer holds, is one (at its own onset, 329); the stall is read
+    # below as an incident, with every stall judged as before that option.
     assert set(by_kind) == {"grad_spike", "stalled_weights"}
+    assert (by_kind["stalled_weights"]["step"], by_kind["stalled_weights"]["parameters"]) == (329, ["late"])
+    below = tensorquill.build_evidence(records)["kind_checks"]["stalled_weights"]["below_precision"]
+    assert (below["step"], below["count"], below["trained_before"]) == (39, 4, 1)
+    by_kind.update({i["kind"]: i for i in tensorquill.build_evidence(records, below_precision="incident")["incidents"]})
     spike = by_kind["grad_spike"]
     assert (spike["step"], spike["trigger"], spike["sustained"]) == (250, "parameter", 3)
     assert [p["name"] for p in spike["parameters"]] == ["small", "a_tiny"] and spike["parameters"][0]["rising_since"] == 250
@@ -139,7 +146,7 @@ def test_the_one_parameter_fixture_shows_what_the_totals_cannot():
     # The logged values are those of the step the incident is dated at, not of the step that made it.
     assert "scalars" not in spike  # nothing was logged on step 250
     # Not before it has lasted three recorded steps, and never for the one- and two-step excursions.
-    assert [i["kind"] for i in reference(records[:252])] == ["stalled_weights"]
+    assert [i["kind"] for i in reference(records[:252])] == []  # `late` stalls only from step 329
     assert [i["step"] for i in reference(records[:253]) if i["kind"] == "grad_spike"] == [250]
     stalled = by_kind["stalled_weights"]
     assert (stalled["step"], stalled["parameters"], stalled["stalled"]) == (39, ["norm_a", "norm_b"], 2)

@@ -1152,6 +1152,117 @@
    ]
   },
   {
+   "name": "cross_rank_with_settings_in_replica",
+   "rules": [
+    "I6"
+   ],
+   "why": "`replica` may carry the ranks' numerical settings (a `settings` table its step entries point at): the intake checks only `steps`, `replica_drift` and `tolerance` there, answers 204 and writes the object into the status.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 1,
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "put_cross_rank",
+     "object": {
+      "duplicate_batches": null,
+      "ranks_compared": [],
+      "replica": {
+       "v": 1,
+       "tolerance": 1e-06,
+       "steps": [
+        {
+         "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+         "group": [
+          0,
+          1,
+          2
+         ],
+         "step": 99,
+         "coverage": "complete",
+         "fingerprints": "drift",
+         "drift_parameters": [
+          "w"
+         ],
+         "signatures": "differ",
+         "signature_parameters": [
+          "w"
+         ],
+         "settings": 0
+        }
+       ],
+       "replica_drift": [
+        {
+         "step": 99,
+         "parameters": [
+          "w"
+         ],
+         "source": "replica",
+         "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+         "group": [
+          0,
+          1,
+          2
+         ]
+        }
+       ],
+       "settings": [
+        {
+         "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+         "group": [
+          0,
+          1,
+          2
+         ],
+         "step": 99,
+         "same": false,
+         "differ": {
+          "torch.are_deterministic_algorithms_enabled()": {
+           "0": {
+            "value": false
+           },
+           "1": {
+            "value": false
+           },
+           "2": {
+            "value": true
+           }
+          }
+         },
+         "bitwise_expected": false
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 204
+     }
+    },
+    {
+     "do": "watchdog",
+     "expect": {
+      "ranks_compared": [],
+      "replica": true,
+      "duplicate_batches": false
+     }
+    }
+   ]
+  },
+  {
    "name": "cross_rank_checks",
    "rules": [
     "I6"

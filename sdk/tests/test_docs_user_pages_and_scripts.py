@@ -803,10 +803,11 @@ needs_binary = pytest.mark.skipif(BINARY is None or not os.path.isfile(BINARY),
 
 
 def test_the_protocol_the_pages_give_is_the_sdks():
-    assert judge.PROTOCOL == 6
-    assert ("both speak protocol 6 since Nov 30, 2026 (5 before, from Nov 24, 2026, when protocol 5's row layout was "
-            "added)") in ONE_ENGINE
-    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 6)." in WATCH_GUIDE
+    assert judge.PROTOCOL == 7
+    assert ("both speak protocol 7 since Nov 30, 2026, when the server's table of incident classes grew to 35 kinds (6 "
+            "earlier that day, when the Rust detectors were retired; 5 before, from Nov 24, 2026, when protocol 5's row "
+            "layout was added)") in ONE_ENGINE
+    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 7)." in WATCH_GUIDE
     assert "must be built again after you upgrade the SDK" in flat(README) and "must be built again after you upgrade the SDK" in WATCH_GUIDE
 
 
@@ -827,7 +828,7 @@ def test_the_pages_say_the_rust_detectors_were_retired_and_serve_refuses_another
     """The pages say one engine: `rust` and `auto` refused with one line, and the line `serve` gives for a binary of
     another protocol, which `test_serve_command.py` holds to the code."""
     assert "`rust` and `auto` are refused with one line" in ONE_ENGINE
-    assert ("`python -m tensorquill serve: <binary> speaks protocol 5 and this tensorquill needs protocol 6: install a "
+    assert ("`python -m tensorquill serve: <binary> speaks protocol 6 and this tensorquill needs protocol 7: install a "
             "tensorquill and a tensorquill-server that match") in ONE_ENGINE
     assert "detect --follow" not in WATCH_GUIDE and "Rust detectors" not in WATCH_GUIDE.replace(
         "since the Rust detectors were retired", "")

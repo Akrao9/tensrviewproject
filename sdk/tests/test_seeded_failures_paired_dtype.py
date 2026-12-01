@@ -62,7 +62,9 @@ def test_the_toy_pair_runs_on_cpu_and_says_what_each_recorded_and_where_they_dif
     for name in ("float32", "bfloat16"):
         assert (out / f"paired-{name}.jsonl").exists() and result["recorded"][name]["steps"] == 200
     diff = result["differences"]
-    # The toy's BF16 RMSNorm weights never move at lr 1e-5 (the script's docstring): a difference, reported.
-    assert "stalled_weights" in diff["incident_kinds_only_in_bfloat16"]
-    assert all("norm" in name for name in diff["stalled_only_in_bfloat16"])
+    # The toy's BF16 RMSNorm weights never move at lr 1e-5 (the script's docstring): a difference, reported. Held as
+    # 16-bit floats, they are shown apart and are not incidents, so no incident kind is in one arm alone.
+    assert "stalled_weights" not in diff["incident_kinds_only_in_bfloat16"]
+    assert diff["stalled_only_in_bfloat16"] and all("norm" in name for name in diff["stalled_only_in_bfloat16"])
+    assert result["recorded"]["bfloat16"]["stalled_below_precision"] >= len(diff["stalled_only_in_bfloat16"])
     assert diff["loss_gap_first"] < sf.PAIRED_START

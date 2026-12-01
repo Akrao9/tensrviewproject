@@ -121,6 +121,28 @@ def _compare(observations: dict[int, dict], tolerance: float) -> dict:
     else:
         out["signatures"] = "not_compared"
         out["signatures_why"] = "one_rank" if len(ranks) < 2 else "no_parameters" if same_method else "method"
+    # The ranks' numerical settings (each observation's `settings`), read a second time: what they say, on a step whose
+    # fingerprints drift, whose signatures differ or whose settings differ; a rank with none is not_recorded, never the
+    # same, with no bitwise_expected; else bitwise_expected is true only with no setting different, deterministic
+    # algorithms on and not warn-only, and cudnn.benchmark off.
+    if len(ranks) > 1:
+        held = {rank: observations[rank].get("settings") for rank in ranks}
+        if any(not isinstance(found, dict) for found in held.values()):
+            settings = {"not_recorded": [r for r, found in held.items() if not isinstance(found, dict)]}
+        else:
+            unlike = {name: {str(r): held[r].get(name) for r in ranks} for name in sorted(set().union(*held.values()))
+                      if len({json.dumps(held[r].get(name), sort_keys=True) for r in ranks}) > 1}
+            listed = dict(list(unlike.items())[:20])
+            first = held[ranks[0]]
+            flag = lambda name: (first.get(name) or {}).get("value")  # noqa: E731
+            settings = ({"same": False, "differ": listed, **({"differ_omitted": len(unlike) - 20} if len(unlike) > 20 else {}),
+                         "bitwise_expected": False} if unlike else
+                        {"same": True, "values": first, "bitwise_expected": flag(
+                            "torch.are_deterministic_algorithms_enabled()") is True and flag(
+                            "torch.is_deterministic_algorithms_warn_only_enabled()") is False and flag(
+                            "torch.backends.cudnn.benchmark") is False})
+        if out["fingerprints"] == "drift" or out["signatures"] == "differ" or settings.get("same") is False:
+            out["settings"] = settings
     return out
 
 
@@ -197,9 +219,22 @@ def reference(records: list[dict], tolerance: float) -> dict:
             named = {} if scope is None else {"launch": scope[0], "group": list(scope[1])}
             incidents.append({"step": step, "parameters": sorted(held["over"]), "source": "replica_spread", **named})
     order = lambda i: (i["step"], i["source"], i.get("launch") or "", i.get("group") or [])  # noqa: E731
+    # The settings kept once in a table, in the steps' order: one entry a launch and group, another only where what
+    # they say changes; a step entry points at its entry by place.
+    table, last = [], {}
+    for entry in steps:
+        if "settings" in entry:
+            key = (entry["launch"], tuple(entry["group"]))
+            said = entry["settings"]
+            if key not in last or {k: v for k, v in table[last[key]].items() if k not in ("launch", "group", "step")} != said:
+                table.append({"launch": entry["launch"], "group": entry["group"], "step": entry["step"], **said})
+                last[key] = len(table) - 1
+            entry["settings"] = last[key]
     out = {"steps": steps, "replica_drift": sorted(incidents, key=order)}
     if legacy:
         out["legacy"] = legacy
+    if table:
+        out["settings"] = table
     return out
 
 

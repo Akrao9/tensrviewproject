@@ -1,0 +1,7853 @@
+{
+ "three_ranks_equal": {
+  "says": "Three ranks, the same input, weights and buffers, every block's signature equal: compared and agree.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "steps": {
+    "count": 1,
+    "first": 999,
+    "last": 999
+   },
+   "compared": {
+    "count": 1,
+    "can_raise": 1
+   },
+   "agree": {
+    "count": 1,
+    "first": 999,
+    "last": 999
+   },
+   "incidents": [],
+   "check": "checked"
+  }
+ },
+ "three_ranks_one_block_differs_rank_named": {
+  "says": "Rank 2 computes another output in one block on the same input, weights and buffers: an incident, rank 2 named.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "201",
+       "std": 0.75,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 1,
+    "can_raise": 1
+   },
+   "differ": {
+    "count": 1,
+    "first": 999,
+    "last": 999,
+    "entries": [
+     {
+      "step": 999,
+      "result": "differ",
+      "blocks_differ": [
+       "blocks.1"
+      ],
+      "attribution": {
+       "verdict": "attributed",
+       "outliers": [
+        2
+       ]
+      }
+     }
+    ]
+   },
+   "incidents": [
+    {
+     "kind": "replica_activation_mismatch",
+     "step": 999,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "blocks": [
+      "blocks.1"
+     ],
+     "blocks_total": 1,
+     "last_step": 999,
+     "steps": 1,
+     "attribution": {
+      "verdict": "attributed",
+      "outliers": [
+       2
+      ]
+     },
+     "numbers": {
+      "blocks.1": {
+       "0": {
+        "std": 0.5,
+        "abs_max": 2.0,
+        "nonfinite": 0
+       },
+       "1": {
+        "std": 0.5,
+        "abs_max": 2.0,
+        "nonfinite": 0
+       },
+       "2": {
+        "std": 0.75,
+        "abs_max": 2.0,
+        "nonfinite": 0
+       }
+      }
+     },
+     "source": "replica_probe"
+    }
+   ],
+   "check": "checked"
+  }
+ },
+ "two_ranks_differ_inconclusive": {
+  "says": "Two ranks differ: an incident, and which rank is wrong cannot be said.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "101",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "incidents": [
+    {
+     "step": 999,
+     "blocks": [
+      "blocks.0"
+     ],
+     "attribution": {
+      "verdict": "inconclusive",
+      "why": "two_ranks"
+     }
+    }
+   ],
+   "check": "checked"
+  }
+ },
+ "weights_differ_not_compared": {
+  "says": "Rank 2's weights differ at the probe step (replica_drift's business): the outputs are not compared.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "101",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-6"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 0,
+    "can_raise": 0
+   },
+   "not_compared": {
+    "count": 1,
+    "by_why": {
+     "weights_differ": 1
+    },
+    "latest": [
+     {
+      "step": 999,
+      "why": "weights_differ"
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "no_replica_observation_at_probe_step": {
+  "says": "Rank 1's record has no replica observation, so equal weights cannot be shown: not compared.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "not_compared": {
+    "count": 1,
+    "latest": [
+     {
+      "step": 999,
+      "why": "no_replica_observation",
+      "ranks": [
+       1
+      ]
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "buffers_differ_not_compared": {
+  "says": "A healthy DDP run of a model with BatchNorm: the weights are equal and each rank's running statistics are its own at the probe, so the outputs differ and are not compared; nothing is raised.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "881",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "101",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "3002",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "102",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 0,
+    "can_raise": 0
+   },
+   "not_compared": {
+    "count": 1,
+    "by_why": {
+     "buffers_differ": 1
+    },
+    "latest": [
+     {
+      "step": 999,
+      "why": "buffers_differ"
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "buffers_not_recorded": {
+  "says": "Rank 1's record has no buffers' signature (written before it was recorded): not compared, not trusted.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "101",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "not_compared": {
+    "count": 1,
+    "latest": [
+     {
+      "step": 999,
+      "why": "buffers_not_recorded",
+      "ranks": [
+       1
+      ]
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "frozen_parameter_not_observed": {
+  "says": "A frozen parameter is not in the replica observation, and rank 2's differs: its outputs differ with the weights the observation lists equal. Not compared, and nothing is raised.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 3,
+      "not_observed": 1,
+      "first_not_observed": [
+       "frozen.weight"
+      ]
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 3,
+      "not_observed": 1,
+      "first_not_observed": [
+       "frozen.weight"
+      ]
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 3,
+      "not_observed": 1,
+      "first_not_observed": [
+       "frozen.weight"
+      ]
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "201",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 0,
+    "can_raise": 0
+   },
+   "not_compared": {
+    "count": 1,
+    "by_why": {
+     "parameters_not_all_observed": 1
+    },
+    "latest": [
+     {
+      "step": 999,
+      "why": "parameters_not_all_observed",
+      "observed": 2,
+      "parameters": 3,
+      "not_observed": [
+       "frozen.weight"
+      ]
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "replica_params_subset_not_compared": {
+  "says": "replica_params= selects 2 of 7 parameters: the outputs are not compared, though they agree.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 7,
+      "not_observed": 5,
+      "first_not_observed": [
+       "emb.weight",
+       "head.weight",
+       "head.bias",
+       "norm.weight",
+       "norm.bias"
+      ]
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 7,
+      "not_observed": 5,
+      "first_not_observed": [
+       "emb.weight",
+       "head.weight",
+       "head.bias",
+       "norm.weight",
+       "norm.bias"
+      ]
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 7,
+      "not_observed": 5,
+      "first_not_observed": [
+       "emb.weight",
+       "head.weight",
+       "head.bias",
+       "norm.weight",
+       "norm.bias"
+      ]
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "not_compared": {
+    "count": 1,
+    "latest": [
+     {
+      "step": 999,
+      "why": "parameters_not_all_observed",
+      "observed": 2,
+      "parameters": 7
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "parameters_not_recorded": {
+  "says": "Rank 1's record does not say how many parameters its module has (written before it did): not compared.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "101",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "not_compared": {
+    "count": 1,
+    "latest": [
+     {
+      "step": 999,
+      "why": "parameters_not_recorded",
+      "ranks": [
+       1
+      ]
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "probe_failed_on_one_rank_missing": {
+  "says": "Rank 2's probe raised: it is missing, with why, and never equal; ranks 0 and 1 are compared.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "probe": {
+     "error": "RuntimeError: boom"
+    },
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "error": "RuntimeError: boom"
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 1,
+    "can_raise": 1
+   },
+   "agree": {
+    "count": 1,
+    "first": 999,
+    "last": 999
+   },
+   "incidents": [],
+   "check": "checked"
+  }
+ },
+ "one_rank_no_peer": {
+  "says": "A group of one rank: compared with nothing, never said to agree.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 0,
+    "can_raise": 0
+   },
+   "not_compared": {
+    "count": 1,
+    "by_why": {
+     "one_rank": 1
+    },
+    "latest": [
+     {
+      "step": 999,
+      "why": "one_rank",
+      "note": "one rank observed, zero peers compared"
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "not_configured"
+  }
+ },
+ "device_name_differs_not_peers": {
+  "says": "Two GPUs of different models: not peers.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cuda",
+     "device_name": "NVIDIA A100-SXM4-80GB",
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cuda",
+     "device_name": "NVIDIA H100 80GB HBM3",
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "not_compared": {
+    "count": 1,
+    "latest": [
+     {
+      "step": 999,
+      "why": "device"
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "block_shape_differs_block_not_compared": {
+  "says": "One block's output has another shape on rank 1: that block is left out, the other compared.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        9
+       ],
+       "dtype": "float32",
+       "sig": "999",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 1,
+    "can_raise": 1
+   },
+   "agree": {
+    "count": 1,
+    "first": 999,
+    "last": 999
+   },
+   "incidents": [],
+   "check": "checked"
+  }
+ },
+ "input_signature_differs": {
+  "says": "Rank 1 ran another probe batch: not compared.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-7654321",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "101",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "not_compared": {
+    "count": 1,
+    "latest": [
+     {
+      "step": 999,
+      "why": "input"
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "probe_callable_input_not_read": {
+  "says": "probe= is a callable on every rank: compared with the note input_not_read, and a difference raises nothing.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "not_read": "probe= is a callable"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "not_read": "probe= is a callable"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "not_read": "probe= is a callable"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "101",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 1,
+    "can_raise": 0,
+    "evidence_only": 1,
+    "input_not_read": 1
+   },
+   "differ": {
+    "count": 1,
+    "entries": [
+     {
+      "step": 999,
+      "note": "input_not_read",
+      "can_raise": false,
+      "attribution": {
+       "verdict": "attributed",
+       "outliers": [
+        2
+       ]
+      }
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "cuda_difference_evidence_only": {
+  "says": "Three CUDA ranks of one model, rank 2 differs: kept as evidence, raised nothing.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cuda",
+     "device_name": "NVIDIA A100-SXM4-80GB",
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cuda",
+     "device_name": "NVIDIA A100-SXM4-80GB",
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cuda",
+     "device_name": "NVIDIA A100-SXM4-80GB",
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "101",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "compared": {
+    "count": 1,
+    "can_raise": 0,
+    "evidence_only": 1,
+    "devices": [
+     "cuda"
+    ]
+   },
+   "differ": {
+    "count": 1,
+    "entries": [
+     {
+      "step": 999,
+      "device": "cuda",
+      "can_raise": false,
+      "evidence_only": "bitwise_not_measured_on_gpu",
+      "attribution": {
+       "verdict": "attributed",
+       "outliers": [
+        2
+       ]
+      }
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "unavailable"
+  }
+ },
+ "sharded_model_unavailable": {
+  "says": "Asked for on a sharded model: not run, said on each rank's first record; unavailable with that reason.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 0,
+    "probe": {
+     "not_run": "the model is sharded across ranks (FSDP2, fully_shard), so a probe's forward would be a collective that every rank must enter"
+    },
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "not_run": "the model is sharded across ranks (FSDP2, fully_shard), so a probe's forward would be a collective that every rank must enter"
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 0,
+    "probe": {
+     "not_run": "the model is sharded across ranks (FSDP2, fully_shard), so a probe's forward would be a collective that every rank must enter"
+    },
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "not_run": "the model is sharded across ranks (FSDP2, fully_shard), so a probe's forward would be a collective that every rank must enter"
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 1
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 1
+   }
+  ],
+  "expected": {
+   "steps": {
+    "count": 0
+   },
+   "incidents": [],
+   "not_run": [
+    {
+     "rank": 0,
+     "reason": "the model is sharded across ranks (FSDP2, fully_shard), so a probe's forward would be a collective that every rank must enter"
+    },
+    {
+     "rank": 1,
+     "reason": "the model is sharded across ranks (FSDP2, fully_shard), so a probe's forward would be a collective that every rank must enter"
+    }
+   ],
+   "check": "unavailable"
+  }
+ },
+ "two_launches_not_compared": {
+  "says": "The job was started again: rank 0's new launch is never paired with rank 1's old one, whose outputs differ.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000900101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "b09d7e6f5a4c4b3a8f2e1d0c9b8a7f65",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "555",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "b09d7e6f5a4c4b3a8f2e1d0c9b8a7f65",
+     "group": [
+      0,
+      1
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "steps": {
+    "count": 2,
+    "first": 999,
+    "last": 999
+   },
+   "compared": {
+    "count": 1,
+    "can_raise": 1
+   },
+   "agree": {
+    "count": 1,
+    "first": 999,
+    "last": 999
+   },
+   "not_compared": {
+    "count": 1,
+    "latest": [
+     {
+      "step": 999,
+      "launch": "b09d7e6f5a4c4b3a8f2e1d0c9b8a7f65",
+      "why": "missing",
+      "missing": [
+       1
+      ],
+      "note": "one rank observed, zero peers compared"
+     }
+    ]
+   },
+   "incidents": [],
+   "check": "checked"
+  }
+ },
+ "nonfinite_block_stands_apart": {
+  "says": "A rank whose block output holds a NaN stands apart (step 999: rank 1 named). At step 1999 two ranks hold the same NaN output: they do not outvote the one finite rank, so no rank is named: another incident, since its differences name other ranks.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "9",
+       "std": "nan",
+       "abs_max": "nan",
+       "nonfinite": 3
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 1999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "9",
+       "std": "nan",
+       "abs_max": "nan",
+       "nonfinite": 3
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 1999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "9",
+       "std": "nan",
+       "abs_max": "nan",
+       "nonfinite": 3
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 1999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "incidents": [
+    {
+     "step": 999,
+     "last_step": 999,
+     "attribution": {
+      "verdict": "attributed",
+      "outliers": [
+       1
+      ]
+     }
+    },
+    {
+     "step": 1999,
+     "last_step": 1999,
+     "attribution": {
+      "verdict": "inconclusive",
+      "why": "no_majority"
+     }
+    }
+   ],
+   "check": "checked"
+  }
+ },
+ "consecutive_differences_one_incident": {
+  "says": "Rank 2's block 1 differs at three probe steps in a row, the ranks agree at the fourth and it differs again at the fifth: two incidents, the first dated at step 999 to step 2999 over three steps.",
+  "records": [
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "201",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 1999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 1999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 1999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "201",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 2999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 2999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 2999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "201",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 3999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 3999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 3999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 0,
+    "attempt": 1795000000101,
+    "step": 4999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 1,
+    "attempt": 1795000000207,
+    "step": 4999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "200",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   },
+   {
+    "schema_version": 1,
+    "run_id": "r1",
+    "rank": 2,
+    "attempt": 1795000000350,
+    "step": 4999,
+    "replica_probe": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "device_name": null,
+     "threads": 8,
+     "signature": "fold64-v1",
+     "seed": 0,
+     "input": {
+      "sig": "-1234567",
+      "shape": [
+       2,
+       4
+      ],
+      "dtype": "int64"
+     },
+     "parameters": {
+      "count": 2,
+      "not_observed": 0
+     },
+     "buffers": {
+      "sig": "-7311",
+      "count": 3
+     },
+     "blocks": {
+      "blocks.0": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "100",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      },
+      "blocks.1": {
+       "shape": [
+        2,
+        4,
+        8
+       ],
+       "dtype": "float32",
+       "sig": "201",
+       "std": 0.5,
+       "abs_max": 2.0,
+       "nonfinite": 0
+      }
+     },
+     "unread": {}
+    },
+    "replica": {
+     "v": 1,
+     "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+     "group": [
+      0,
+      1,
+      2
+     ],
+     "device": "cpu",
+     "projection": "name-v1",
+     "signature": "fold64-v1",
+     "params": {
+      "w": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "-5"
+      },
+      "b": {
+       "shape": [
+        4
+       ],
+       "dtype": "float32",
+       "fp": [
+        1.0,
+        0.5,
+        0.25
+       ],
+       "sig": "7"
+      }
+     },
+     "unread": {}
+    }
+   }
+  ],
+  "expected": {
+   "steps": {
+    "count": 5,
+    "first": 999,
+    "last": 4999
+   },
+   "compared": {
+    "count": 5,
+    "can_raise": 5
+   },
+   "agree": {
+    "count": 1,
+    "first": 3999,
+    "last": 3999
+   },
+   "differ": {
+    "count": 4,
+    "first": 999,
+    "last": 4999
+   },
+   "incidents": [
+    {
+     "step": 999,
+     "last_step": 2999,
+     "steps": 3,
+     "blocks": [
+      "blocks.1"
+     ],
+     "attribution": {
+      "verdict": "attributed",
+      "outliers": [
+       2
+      ]
+     }
+    },
+    {
+     "step": 4999,
+     "last_step": 4999,
+     "steps": 1
+    }
+   ],
+   "check": "checked"
+  }
+ }
+}

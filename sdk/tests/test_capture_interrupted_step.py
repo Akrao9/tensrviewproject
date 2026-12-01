@@ -451,12 +451,13 @@ def _rich_run(tmp_path: Path, tag: str, cut: tuple | None, *, every: int, before
               manual: bool = False, pinned: bool = False, variant: str = "full", retry: bool = False
               ) -> tuple[bool, list[dict], tensorquill.Session]:
     """`variant`: "full" (a linear layer, clipping), "moe" (a router counted, clipping's hook off), "routers"
-    (`capture="routers"`: router counts only) or "scaler" (a CPU `GradScaler` given to `init`, the step ended by
+    (`capture="routers"`: router counts only), "entropy" (router counts and the router's token entropy, read from
+    its logits module, `token_entropy=True`) or "scaler" (a CPU `GradScaler` given to `init`, the step ended by
     `scaler.update()`)."""
     from conftest import ToyMoE
 
     torch.manual_seed(0)
-    moe = variant in ("moe", "routers")
+    moe = variant in ("moe", "routers", "entropy")
     model = ToyMoE() if moe else nn.Linear(4, 2)
     xs = [torch.randn(16, 8) if moe else torch.randn(3, 4) for _ in range(before + more + 1)]
     opt = torch.optim.AdamW(model.parameters(), lr=0.001)
@@ -468,6 +469,8 @@ def _rich_run(tmp_path: Path, tag: str, cut: tuple | None, *, every: int, before
         options.update(routers={"router": 4}, clip_norm=False)
     if variant == "routers":
         options = {"capture": "routers", "routers": {"router": 4}}
+    if variant == "entropy":
+        options = {"capture": "routers", "routers": {"router.proj": 4}, "token_entropy": True}
     if scaler is not None:
         options["scaler"] = scaler
     session = tensorquill.init(model, run_id="rich", every=every, sink=JsonlSink(path), heartbeat_seconds=None,
@@ -580,6 +583,10 @@ RICH_SWEEPS = [(*row, "full") for row in RICH_SWEEPS] + [
     ("_commit", None, 4, 11, False, False, "moe"),
     ("_after_optimizer_step", None, 4, 11, False, False, "routers"),
     ("_commit", None, 4, 11, False, False, "routers"),
+    ("_after_optimizer_step", None, 4, 11, False, False, "entropy"),
+    ("_commit", None, 4, 11, False, False, "entropy"),
+    ("_flush_ring_pinned", None, 4, 11, False, True, "entropy"),
+    ("_release_held_pinned", None, 4, 12, False, True, "entropy"),
     # A cut before the scaler's own update has run leaves the scaler mid-update (its next `unscale_` raises), so the
     # job makes the update again, as it must to go on: that step's record is then complete (round 3).
     ("update", "scaler", 4, 11, False, False, "scaler-retry"),
@@ -609,8 +616,10 @@ def test_a_cut_leaves_every_field_of_every_record_its_own_steps(tmp_path, monkey
     assert clean[0].get("data") and clean[0].get("scalars")
     if variant == "full":
         assert clean[0].get("update_rms") and clean[0].get("clip_grad_norm") and clean[0].get("grad_norms")
-    if variant in ("moe", "routers"):
+    if variant in ("moe", "routers", "entropy"):
         assert clean[0].get("moe")
+    if variant == "entropy":
+        assert all(r["token_entropy"]["router.proj"]["tokens"] == 16 for r in clean)
     if variant == "scaler":
         assert "grad_scale" in clean[0] and clean[0].get("update_rms")
     if owner == "scaler":

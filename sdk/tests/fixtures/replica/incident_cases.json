@@ -162,7 +162,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -174,6 +175,22 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1,
+       2
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1,
        2
@@ -293,7 +310,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "b"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -305,6 +323,20 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -423,7 +455,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -435,6 +468,20 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -553,7 +600,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -565,6 +613,20 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -686,7 +748,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "b"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -698,6 +761,20 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -815,7 +892,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "b"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -827,6 +905,20 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -987,7 +1079,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -999,6 +1092,20 @@
       "source": "replica_spread",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -1260,7 +1367,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -1272,6 +1380,20 @@
       "source": "replica",
       "launch": "b09d7e6f5a4c4b3a8f2e1d0c9b8a7f65",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "b09d7e6f5a4c4b3a8f2e1d0c9b8a7f65",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -1432,7 +1554,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -1444,6 +1567,20 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -1586,7 +1723,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -1598,6 +1736,20 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -1749,7 +1901,8 @@
       "signature_parameters": [
        "b",
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -1761,6 +1914,20 @@
       "source": "replica",
       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
       "group": [
+       0,
+       1
+      ]
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
        0,
        1
       ]
@@ -1903,7 +2070,8 @@
       "signatures": "differ",
       "signature_parameters": [
        "w"
-      ]
+      ],
+      "settings": 0
      }
     ],
     "replica_drift": [
@@ -1925,6 +2093,20 @@
        "w"
       ],
       "source": "replica_spread"
+     }
+    ],
+    "settings": [
+     {
+      "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47",
+      "group": [
+       0,
+       1
+      ],
+      "step": 99,
+      "not_recorded": [
+       0,
+       1
+      ]
      }
     ]
    }

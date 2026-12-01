@@ -997,6 +997,10 @@ def compare_checked(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[
         differs.append(entry)
     whole = {label: run["read_from"].get("judged_ranks") or [] for label, run in zip(labels, opened)
              if run["read_from"].get("all_ranks")}
+    # The stalls of weights held as 16-bit floats each run shows and does not raise (`stalled_weights.below_precision`).
+    below = {label: {key: found[key] for key in ("count", "step", "ranks", "optimizer", "reason") if key in found}
+             for label, run in said if isinstance(found := (_check_of(run["evidence"], "stalled_weights") or {})
+                                                     .get("below_precision"), Mapping)}
     return {
         "ranks_read": {label: run["read_from"].get("rank") for label, run in zip(labels, opened)},
         # Runs read on every rank (`ranks_read` is None for them): the judged ranks, which are
@@ -1005,6 +1009,7 @@ def compare_checked(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[
         "differs": differs,
         "same": same if len(said) > 1 else 0,
         "not_said_by": not_said,
+        **({"below_precision": below} if below else {}),
         **({"not_said_why": {label: (run["evidence"].get("kind_checks_not_stated") or {}).get("detail")
                              for label, run in zip(labels, opened)
                              if label in not_said and isinstance(run["evidence"].get("kind_checks_not_stated"), Mapping)}}
@@ -1690,6 +1695,13 @@ def summary_text(result: Mapping[str, Any]) -> str:
                 text += " (" + ", ".join(f"{_LOOKED_TEXT.get(value, value)} on {_rank_text(ranks)}" for value, ranks in within.items()) + ")"
             states.append(f"{text} in {label}")
         lines.append(f"   {item['kind']}: " + "; ".join(states))
+    from .evidence import optimizer_words
+
+    for label, found in (checked.get("below_precision") or {}).items():
+        ranks = found.get("ranks") or ()
+        lines.append(f"   stalled_weights in {label}: {found.get('count')} weight(s) held as 16-bit floats unchanged from step"
+                     f" {found.get('step')}{f' on {_rank_text(ranks)}' if ranks else ''}, shown and not an incident"
+                     f" ({found.get('reason')}; {optimizer_words(found.get('optimizer'))})")
     if checked["not_said_by"]:
         lines.append(f"   the evidence of {', '.join(checked['not_said_by'])} does not say what was checked")
         for label, why in (checked.get("not_said_why") or {}).items():

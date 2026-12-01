@@ -1,0 +1,6329 @@
+{
+ "tolerance": 1e-06,
+ "cases": {
+  "settings_same_on_drift": {
+   "says": "Rank 2's w drifts; the three ranks' settings are the same, with deterministic algorithms off: they do not promise bitwise-equal results.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     },
+     "bitwise_expected": false
+    }
+   }
+  },
+  "settings_differ_on_drift": {
+   "says": "Rank 2's w drifts, and rank 2 alone has deterministic algorithms on: the setting is named with each rank's value.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": false,
+      "differ": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "0": {
+         "value": false
+        },
+        "1": {
+         "value": false
+        },
+        "2": {
+         "value": true
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": false,
+      "differ": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "0": {
+         "value": false
+        },
+        "1": {
+         "value": false
+        },
+        "2": {
+         "value": true
+        }
+       }
+      }
+     },
+     "bitwise_expected": false
+    }
+   }
+  },
+  "settings_differ_without_drift_listed": {
+   "says": "No drift, but rank 1's cudnn.benchmark is on: the step entry points at the difference; no incident.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": false,
+      "differ": {
+       "torch.backends.cudnn.benchmark": {
+        "0": {
+         "value": false
+        },
+        "1": {
+         "value": true
+        },
+        "2": {
+         "value": false
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": null
+   }
+  },
+  "settings_one_rank_not_recorded": {
+   "says": "Rank 2's w drifts and rank 1's observation has no settings (an older capture): not_recorded, never the same, and no bitwise_expected.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {}
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "not_recorded": [
+       1
+      ]
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "not_recorded": [
+       1
+      ]
+     }
+    }
+   }
+  },
+  "settings_not_read_compared_as_value": {
+   "says": "Every rank runs a PyTorch without fp32_precision and says so with the same words: compared as a value, the same; rank 2's w drifts.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "not_read": "this PyTorch (2.6.0) has no torch.backends.cuda.matmul.fp32_precision"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "not_read": "this PyTorch (2.6.0) has no torch.backends.cuda.matmul.fp32_precision"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "not_read": "this PyTorch (2.6.0) has no torch.backends.cuda.matmul.fp32_precision"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "not_read": "this PyTorch (2.6.0) has no torch.backends.cuda.matmul.fp32_precision"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      },
+      "bitwise_expected": true
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "not_read": "this PyTorch (2.6.0) has no torch.backends.cuda.matmul.fp32_precision"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     },
+     "bitwise_expected": true
+    }
+   }
+  },
+  "settings_change_mid_run": {
+   "says": "Steps 99 and 199 agree on w; at 199 rank 1 has turned deterministic algorithms on. Step 99 says nothing of settings; step 199 points at the difference.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     null,
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 199,
+      "same": false,
+      "differ": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "0": {
+         "value": false
+        },
+        "1": {
+         "value": true
+        },
+        "2": {
+         "value": false
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": null
+   }
+  },
+  "settings_bitwise_expected_true": {
+   "says": "Every rank has deterministic algorithms on and not warn-only, cudnn.benchmark off, and the same settings; rank 2's w drifts: the settings promised bitwise-equal results.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      },
+      "bitwise_expected": true
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     },
+     "bitwise_expected": true
+    }
+   }
+  },
+  "settings_bitwise_false_when_warn_only": {
+   "says": "As the last, but deterministic algorithms are warn-only on every rank.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": true
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": true
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": true
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": true
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": true
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     },
+     "bitwise_expected": false
+    }
+   }
+  },
+  "settings_bitwise_false_when_benchmark_on": {
+   "says": "As the last but one, but cudnn.benchmark is on on every rank.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     },
+     "bitwise_expected": false
+    }
+   }
+  },
+  "settings_bitwise_false_when_torch_versions_differ": {
+   "says": "Deterministic settings on every rank, but rank 2 runs another PyTorch.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu126"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": false,
+      "differ": {
+       "torch.__version__": {
+        "0": {
+         "value": "2.6.0+cu124"
+        },
+        "1": {
+         "value": "2.6.0+cu124"
+        },
+        "2": {
+         "value": "2.6.0+cu126"
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": false,
+      "differ": {
+       "torch.__version__": {
+        "0": {
+         "value": "2.6.0+cu124"
+        },
+        "1": {
+         "value": "2.6.0+cu124"
+        },
+        "2": {
+         "value": "2.6.0+cu126"
+        }
+       }
+      }
+     },
+     "bitwise_expected": false
+    }
+   }
+  },
+  "settings_bitwise_false_when_device_names_differ": {
+   "says": "Deterministic settings on every rank, but rank 2 is another GPU.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA A100-SXM4-80GB"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": false,
+      "differ": {
+       "device_name": {
+        "0": {
+         "value": "NVIDIA H100 80GB HBM3"
+        },
+        "1": {
+         "value": "NVIDIA H100 80GB HBM3"
+        },
+        "2": {
+         "value": "NVIDIA A100-SXM4-80GB"
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": false,
+      "differ": {
+       "device_name": {
+        "0": {
+         "value": "NVIDIA H100 80GB HBM3"
+        },
+        "1": {
+         "value": "NVIDIA H100 80GB HBM3"
+        },
+        "2": {
+         "value": "NVIDIA A100-SXM4-80GB"
+        }
+       }
+      }
+     },
+     "bitwise_expected": false
+    }
+   }
+  },
+  "settings_bitwise_false_when_tf32_differs": {
+   "says": "Deterministic settings on every rank, but rank 2 allows TF32 in matmuls.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": true
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": false,
+      "differ": {
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "0": {
+         "value": false
+        },
+        "1": {
+         "value": false
+        },
+        "2": {
+         "value": true
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": false,
+      "differ": {
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "0": {
+         "value": false
+        },
+        "1": {
+         "value": false
+        },
+        "2": {
+         "value": true
+        }
+       }
+      }
+     },
+     "bitwise_expected": false
+    }
+   }
+  },
+  "settings_bitwise_false_when_matmul_precision_differs": {
+   "says": "Deterministic settings on every rank, but rank 2's float32 matmul precision is tf32.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "tf32"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": false,
+      "differ": {
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "0": {
+         "value": "none"
+        },
+        "1": {
+         "value": "none"
+        },
+        "2": {
+         "value": "tf32"
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": false,
+      "differ": {
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "0": {
+         "value": "none"
+        },
+        "1": {
+         "value": "none"
+        },
+        "2": {
+         "value": "tf32"
+        }
+       }
+      }
+     },
+     "bitwise_expected": false
+    }
+   }
+  },
+  "settings_env_variable_differs": {
+   "says": "Rank 0 alone has CUBLAS_WORKSPACE_CONFIG set; w agrees: the variable is listed; no incident.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": ":4096:8"
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": false,
+      "differ": {
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "0": {
+         "value": ":4096:8"
+        },
+        "1": {
+         "value": null
+        },
+        "2": {
+         "value": null
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": null
+   }
+  },
+  "settings_change_at_an_unlisted_step_dated_at_the_next_listed": {
+   "says": "Rank 2's w drifts at steps 99 and 299; every rank turns cudnn.benchmark on before step 199, where w agrees, so step 199 points at no settings: the second table entry is dated at 299, the first listed step after the change.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 299,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 299,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 299,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0,
+     null,
+     1
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      },
+      "bitwise_expected": true
+     },
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 299,
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     },
+     "bitwise_expected": true
+    }
+   }
+  },
+  "settings_kept_once_per_comparison": {
+   "says": "Rank 2's w drifts at steps 99, 199 and 299 with the same settings: one table entry, which the three step entries point at; at 399 rank 1 has turned deterministic algorithms off: a second entry, from that step. The incident (step 99) names the first.",
+   "records": [
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 99,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 199,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 299,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 299,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 299,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 0,
+     "attempt": 1795000000101,
+     "step": 399,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 1,
+     "attempt": 1795000000207,
+     "step": 399,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.5,
+         -1.25,
+         0.75
+        ],
+        "sig": "-4611686018427387904"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": false
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    },
+    {
+     "schema_version": 1,
+     "run_id": "settings-cases",
+     "rank": 2,
+     "attempt": 1795000000350,
+     "step": 399,
+     "replica": {
+      "v": 1,
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "device": "cuda",
+      "projection": "name-v1",
+      "signature": "fold64-v1",
+      "params": {
+       "w": {
+        "shape": [
+         8,
+         4
+        ],
+        "dtype": "float32",
+        "fp": [
+         3.6,
+         -1.2,
+         0.7
+        ],
+        "sig": "999"
+       }
+      },
+      "unread": {},
+      "settings": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     }
+    }
+   ],
+   "expected": {
+    "steps": [
+     0,
+     0,
+     0,
+     1
+    ],
+    "table": [
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 99,
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      },
+      "bitwise_expected": true
+     },
+     {
+      "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+      "group": [
+       0,
+       1,
+       2
+      ],
+      "step": 399,
+      "same": false,
+      "differ": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "0": {
+         "value": true
+        },
+        "1": {
+         "value": false
+        },
+        "2": {
+         "value": true
+        }
+       }
+      },
+      "bitwise_expected": false
+     }
+    ],
+    "incident": {
+     "numerical_settings": {
+      "same": true,
+      "values": {
+       "torch.are_deterministic_algorithms_enabled()": {
+        "value": true
+       },
+       "torch.is_deterministic_algorithms_warn_only_enabled()": {
+        "value": false
+       },
+       "torch.backends.cudnn.deterministic": {
+        "value": false
+       },
+       "torch.backends.cudnn.benchmark": {
+        "value": false
+       },
+       "torch.backends.cuda.matmul.allow_tf32": {
+        "value": false
+       },
+       "torch.utils.deterministic.fill_uninitialized_memory": {
+        "value": true
+       },
+       "torch.backends.cuda.matmul.fp32_precision": {
+        "value": "none"
+       },
+       "torch.backends.cudnn.allow_tf32": {
+        "value": true
+       },
+       "os.environ.get('CUBLAS_WORKSPACE_CONFIG')": {
+        "value": null
+       },
+       "os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')": {
+        "value": null
+       },
+       "torch.__version__": {
+        "value": "2.6.0+cu124"
+       },
+       "torch.get_num_threads()": {
+        "value": 8
+       },
+       "device_name": {
+        "value": "NVIDIA H100 80GB HBM3"
+       }
+      }
+     },
+     "bitwise_expected": true
+    }
+   }
+  },
+  "settings_object_accepted_by_intake": {
+   "says": "The judge's cross-rank object with its settings table inside `replica`: the intake answers 204 and the run's status holds the object as sent.",
+   "object": {
+    "duplicate_batches": null,
+    "ranks_compared": [],
+    "replica": {
+     "v": 1,
+     "tolerance": 1e-06,
+     "steps": [
+      {
+       "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+       "group": [
+        0,
+        1,
+        2
+       ],
+       "step": 99,
+       "coverage": "complete",
+       "fingerprints": "drift",
+       "drift_parameters": [
+        "w"
+       ],
+       "signatures": "differ",
+       "signature_parameters": [
+        "w"
+       ],
+       "settings": 0
+      }
+     ],
+     "replica_drift": [
+      {
+       "step": 99,
+       "parameters": [
+        "w"
+       ],
+       "source": "replica",
+       "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+       "group": [
+        0,
+        1,
+        2
+       ]
+      }
+     ],
+     "settings": [
+      {
+       "launch": "5e1d2c3b4a5f4e6d8c7b9a0f1e2d3c4b",
+       "group": [
+        0,
+        1,
+        2
+       ],
+       "step": 99,
+       "same": false,
+       "differ": {
+        "torch.are_deterministic_algorithms_enabled()": {
+         "0": {
+          "value": false
+         },
+         "1": {
+          "value": false
+         },
+         "2": {
+          "value": true
+         }
+        }
+       },
+       "bitwise_expected": false
+      }
+     ]
+    }
+   }
+  }
+ }
+}

@@ -63,7 +63,15 @@ from .distributed import (
     unwrap_local,
 )
 from .flight import _without_traceback
-from .probe import ProbeState, find_head, install_head_hook, install_probe_hooks, probe_callable, run_probe
+from .probe import (
+    ProbeState,
+    find_head,
+    input_signature,
+    install_head_hook,
+    install_probe_hooks,
+    probe_callable,
+    run_probe,
+)
 from .beatfile import BeatFile
 from .sink import (
     COMPRESS_ENV,
@@ -630,6 +638,20 @@ def _sharded(model: nn.Module) -> str | None:
     return None
 
 
+def _probe_target(model: nn.Module) -> nn.Module:
+    """The module the probe's forward runs on: the module inside a `DistributedDataParallel` wrapper, else
+    `model`. A forward through the wrapper is a collective and changes the next training step: before it DDP
+    broadcasts rank 0's buffers (`_sync_buffers`, with `broadcast_buffers` at its default), and a forward made
+    without gradients leaves `require_forward_param_sync` False, so the next training forward makes no buffer
+    broadcast (two Gloo ranks on an Apple M1 Pro, macOS, PyTorch 2.15.0, Dec 1, 2026: the probe's step made one
+    collective more and the next step one fewer). The module inside runs no collective and leaves the wrapper's flags as they were. A
+    callable `probe=` therefore receives the module inside. Read by type, so an FSDP1 wrapper, which has a
+    `module` too, is never unwrapped (the probe is off on a sharded model, `_sharded`)."""
+    if isinstance(model, nn.parallel.DistributedDataParallel):
+        return model.module
+    return model
+
+
 def _explicit_step(step: Any, what: str = "session.log(..., step=...): step", least: int = 0) -> int:
     """`Session.log`'s `step=` as an `int`, or the refusal of contract section 4.2: a bool, a float and
     anything not an integer raise `TypeError`, a negative integer `ValueError`. Any `numbers.Integral`
@@ -775,6 +797,66 @@ def _ids_per_token_why(what: str, chosen: int, tokens: int, spec: Router) -> str
     )
 
 
+# A router is refused as one whose output is probabilities only on a step of at least this many tokens, every one of
+# whose rows reads so: ordinary logits read so one row at a time often enough at 2 experts (up to 3,044 rows in a
+# million in bfloat16) or near 1/n_experts that one short step must not end the router for the session. Decided on
+# the host at the flush, from the three numbers it already reads.
+_PROBABILITIES_TOKENS = 32
+
+
+def _probabilities_tolerance(dtype: torch.dtype) -> float:
+    """How far from 1 a row's sum, and the sum of its magnitudes, may be and still read as probabilities
+    (`_token_entropy`): the larger of 1e-3 and the machine epsilon of the hooked output's dtype. A softmax rounded to
+    that dtype has each `p_e` within half an epsilon of itself relative to it, so the row's sum is within half an
+    epsilon of 1 whatever the number of experts (sum of `p_e * eps / 2` is `eps / 2`): bfloat16 0.0039, so its
+    tolerance is 0.0078; float16 and float32 keep 1e-3. Read from the dtype alone, a constant under
+    `torch.compile`."""
+    return max(1e-3, float(torch.finfo(dtype).eps))
+
+
+def _token_entropy(logits: torch.Tensor, entropy: torch.Tensor) -> None:
+    """Add one forward's token entropy to a router's `entropy` buffer (`token_entropy=True`), in place, with no
+    sync: `[sum of H, tokens, tokens whose row reads as probabilities]`, where `H = -sum_e p_e log p_e` in nats
+    over the router's experts for each token. The flush writes `mean = sum of H / tokens` (`Session._decode`).
+
+    One `log_softmax` in float32, and `p = exp(log p)` from it: no second `softmax`, so one pair of reductions over
+    the experts, not two. The product is made in place in `p`, and the sums read the one float32 view of the
+    logits, so one call holds `log p` and `p` and, for 16-bit logits, one float32 copy of them. Measured on an Apple
+    M1 Pro (6 threads, load average about 180, PyTorch 2.15.0, Dec 1, 2026) at 65,536 tokens by 128 experts: one
+    call allocated 261 MiB for bfloat16 logits and 229 MiB for float32 ones before this, 101 and 69 MiB now, and
+    took 87 and 55 ms (119 and 86 before) against 11 ms for the counting's top-2.
+    PyTorch issue 179697 (an entropy written as `softmax` and `log_softmax` over a 32,768-wide vocabulary ran
+    about 2x slower compiled than eager on an RTX A6000) came from Inductor splitting a reduction that wide into
+    several kernels; a router's reduction is over its experts (8 to 256 in the registry's models), far below the
+    8,192 below which Inductor never splits one (`torch/_inductor/choices.py`, read in 2.6.0 and 2.15.0), and the
+    sum over tokens is the one that can be split. Inductor's settings are the user's and are not touched.
+
+    An expert whose logit is `-inf` (masked) adds 0, not `0 * -inf`. A row whose logits are all `-inf`, or that
+    holds `+inf` or NaN, has no distribution: its H is NaN, and so is the step's mean, which the rule then does not
+    judge and names as a step not judged. A row is counted as probabilities when its entries' sum and the sum of
+    their magnitudes are both within `_probabilities_tolerance` of 1 (non-negative entries summing to 1): two
+    reductions over the experts, each in float32 (`vector_norm` makes no tensor of magnitudes). Every token is summed in the buffer's dtype
+    (float64, float32 on MPS, which has no float64; its token count is then exact below 2**24 tokens a step).
+    Under `torch.compile` the write goes through `_add_compiled`, as the counts' does; the shapes come from the
+    logits alone, so a step with fewer tokens traces the same graph and the token count is a reduction, never a
+    Python number."""
+    x = logits.float()  # one float32 copy of a 16-bit output, shared by the three reductions; none of float32 logits
+    lp = torch.log_softmax(x, dim=-1)
+    p = lp.exp()
+    # A masked expert's -inf becomes the lowest finite float, so its p * log p is 0 * finite = 0, and a NaN stays NaN.
+    h = p.mul_(lp.clamp_min_(torch.finfo(torch.float32).min)).sum(dim=-1).neg_()
+    near = _probabilities_tolerance(logits.dtype)
+    total = x.sum(dim=-1)
+    size = torch.linalg.vector_norm(x, 1, dim=-1)
+    probs = ((total - 1).abs() <= near) & ((size - 1).abs() <= near)
+    rows = torch.stack((h, torch.ones_like(h), probs.to(h.dtype)), dim=-1).reshape(-1, 3)
+    added = rows.to(entropy.dtype).sum(dim=0)
+    if torch.compiler.is_compiling():
+        _add_compiled(entropy, added)
+    else:
+        entropy.add_(added)
+
+
 def _count_width(spec: Router) -> int:
     """Slots in a router's counts buffer, filled by `_router_hook` and read in `flush` with the copy to
     the CPU made anyway, so the values are judged without a sync and the hook's shapes depend on the
@@ -794,7 +876,10 @@ def _count_width(spec: Router) -> int:
       step's forward was read, and the router is left out of that record (AUD-1, wave AG).
 
     The last four tell `moe_source`'s form (`_moe_forms`) from the counts the flush copies anyway, so
-    the hooks keep no Python state of their own, which under `torch.compile` would be guarded on."""
+    the hooks keep no Python state of their own, which under `torch.compile` would be guarded on. They
+    also tell the flush whether a router asked for its token entropy (`token_entropy=True`) was read from
+    its logits (`2E + 5`) or from expert ids or a routing map, where it has no logits to read. The token
+    entropy itself is a float and has a buffer of its own (`_token_entropy`)."""
     return 2 * spec.n_experts + 7
 
 
@@ -804,13 +889,19 @@ def _router_hook(
     problems: list[tuple[str, str | None]] | None = None,
     phase: _Evaluating | None = None,
     held: _Held | None = None,
+    entropy: torch.Tensor | None = None,
 ) -> Callable[..., None]:
     """The forward hook that adds a router's chosen experts to `counts`. Nothing in it raises
     into training: what cannot be counted refuses the router for the session (`problems`,
     said once by the session and written under `moe_refused`), first from types, layouts,
     devices and shapes alone, so the same under `torch.compile`, and in eager mode from any
     exception left, which is caught. A forward that is not training (`_evaluating`) is left
-    out before anything is read, so an evaluation batch is neither counted nor refused."""
+    out before anything is read, so an evaluation batch is neither counted nor refused.
+
+    `entropy` (`token_entropy=True`, a router given with no `indices=`): the router's token entropy is
+    added to it on the top-k-of-logits path only, the one path where the hooked module's output is its
+    logits (`_token_entropy`). Without it the hook is the one it was: the choice is made here, before
+    any trace, not inside the hook."""
     phase = phase or _Evaluating()
     experts = spec.n_experts
     # What one forward adds to `counts` before its assignments (`_count_width`), made once on the
@@ -970,6 +1061,8 @@ def _router_hook(
                     if spec.top_k <= 1
                     else logits.topk(spec.top_k, dim=-1).indices
                 )
+                if entropy is not None:
+                    _token_entropy(logits, entropy)
         # Fixed output shape: `bincount` would make the shape depend on the data. Each assignment
         # adds one at its slot (`index_add_`), so what is made is in proportion to the assignments
         # and the counts' width: before lane AD3 every id was compared with every expert, a bool
@@ -1690,6 +1783,10 @@ class _Plan:
     scaler: Any
     mirror_scalars: bool = False  # wrap the trackers' logging calls (`mirror.py`)
     auto: Any = None  # what `routers="auto"` resolved (`router_registry.Resolution`), or None without it
+    # `token_entropy=True`: the routers whose token entropy is read (`_token_entropy`), and those refused
+    # before any hook, with why (`_entropy_refusal`). Both empty without the option.
+    entropy_routers: tuple[str, ...] = ()
+    entropy_refused: Any = None
 
 
 def _plan_session(
@@ -1710,6 +1807,8 @@ def _plan_session(
     auto_step: bool = True,
     mirror_scalars: bool = False,
     start_step: Any = 0,
+    token_entropy: bool = False,
+    replica_probe: Any = False,
 ) -> _Plan:
     """Every check `init` and `Session` make of the model and the options, and what they work
     out from them, with nothing changed: no hook, thread, file or global. `init` runs it before
@@ -1740,6 +1839,10 @@ def _plan_session(
         raise ValueError("probe_every must be a positive integer")
     if not isinstance(mirror_scalars, bool):
         raise ValueError(f"mirror_scalars must be True or False, not {type(mirror_scalars).__name__}")
+    if not isinstance(token_entropy, bool):
+        raise ValueError(f"token_entropy must be True or False, not {type(token_entropy).__name__}")
+    if not isinstance(replica_probe, bool):
+        raise ValueError(f"replica_probe must be True or False, not {type(replica_probe).__name__}")
     probe_fn = probe_callable(probe) if probe is not None else None
     probe_off = None
     if probe_fn is not None:
@@ -1794,13 +1897,69 @@ def _plan_session(
     if probe_fn is not None:
         probe_blocks = _select_layers(model, "blocks")
         head = find_head(model, probe_head)
+    entropy_refused: dict[str, str] = {}
+    if token_entropy:
+        if not planned_routers and auto is None:
+            # Asked for and nothing to read: refused here, as an option is, never left to read as not configured.
+            raise ValueError("token_entropy=True reads routers' logits, and no router is named: pass routers=")
+        for name in auto.refused if auto is not None else ():
+            # `routers="auto"` refused it before any hook (or found none, under the model's class): no logits read.
+            entropy_refused[name] = ("its expert loads are not counted (moe_refused says why), so its logits are not "
+                                     "read either")
+        for name, spec in planned_routers.items():
+            why = _entropy_refusal(name, spec, auto)
+            if why is not None:
+                entropy_refused[name] = why
     return _Plan(
         grad_every=grad_every, weight_every=weight_every, probe_fn=probe_fn, probe_off=probe_off, params=params,
         replicas=replicas,
         selected=selected, routers=planned_routers, probe_blocks=probe_blocks, head=head,
         scaler=scaler if scaler is not None and scaler.is_enabled() else None,
         mirror_scalars=mirror_scalars, auto=auto,
+        entropy_routers=tuple(name for name in planned_routers if token_entropy and name not in entropy_refused),
+        entropy_refused=entropy_refused,
     )
+
+
+def _entropy_fix(spec: Router) -> str:
+    """How to have a router's token entropy read, said in each of its refusals for `token_entropy=True`."""
+    return (
+        "to have it read, name in its place a module whose output is the router's logits (an nn.Linear gate inside "
+        f"it), with no indices=: routers={{'<that module>': tensorquill.Router({spec.n_experts}, {spec.top_k})}}. A "
+        "router that computes its logits inside its own forward, as the Hugging Face router classes of transformers 5 "
+        "do, has no such module"
+    )
+
+
+def _entropy_refusal(name: str, spec: Router, auto: Any) -> str | None:
+    """Why a router's token entropy is not read (`token_entropy=True`), from its `Router` alone, before any hook;
+    None when it is read. Only a router whose hooked module's output is its logits is read: one given with no
+    `indices=` (by hand, or the registry's `LOGITS` form). A router read through `indices=` (the user's function,
+    or the registry's `INDICES` form, `_AutoIndices`) is refused, never guessed at from its output's shapes. A
+    router with fewer than two experts has no entropy to speak of. No "; ": the evidence joins reasons with it. The
+    registry's `INDICES` routers compute their logits inline, so their refusal says the kind cannot read them and
+    offers no module to name."""
+    if spec.n_experts < 2:
+        return f"it has {spec.n_experts} expert{'s' if spec.n_experts != 1 else ''}, and a token's entropy over fewer than two says nothing"
+    if isinstance(spec.indices, _AutoIndices):
+        # Every INDICES layout of the registry is a router class that computes its logits with `F.linear` inside its
+        # own forward and returns the chosen ids (all six families on transformers 5.23.0, and DeepSeek-V3 on 4.51 to
+        # 4.57): no module's output is its logits, so there is nothing to name instead.
+        family = auto.entry.family if auto is not None and auto.entry is not None else "its model"
+        layout = getattr(auto, "layout", None)
+        router = layout.router.rsplit(".", 1)[-1] if layout is not None else f"the {family} router"
+        version = getattr(sys.modules.get("transformers"), "__version__", None)
+        return (
+            f'routers="auto" found {router}, which on this version of transformers'
+            f"{f' ({version})' if version else ''} computes its logits inside its own forward and returns the chosen "
+            "ids: no module's output is its logits, so token_entropy cannot read it"
+        )
+    if spec.indices is not None:
+        return (
+            "its chosen experts are read through its indices= function, not from its logits, and token_entropy "
+            f"reads only a router whose hooked module's output is its logits: {_entropy_fix(spec)}"
+        )
+    return None
 
 
 def _undo(undo: list[Callable[[], Any]]) -> None:
@@ -1896,6 +2055,8 @@ class Session:
         mirror_scalars: bool = False,
         pinned_flush: bool = False,
         min_free_bytes: int | None = None,
+        token_entropy: bool = False,
+        replica_probe: bool = False,
         _plan: _Plan | None = None,
         _beat_seconds: float | None = None,
     ) -> None:
@@ -1904,7 +2065,8 @@ class Session:
             model, every=every, layers=layers, routers=routers, grads=grads, weights=weights,
             replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
             replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
-            mirror_scalars=mirror_scalars, start_step=start_step,
+            mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
+            replica_probe=replica_probe,
         )
         # Checked by `_plan_session` (BUG-05); an integer that is not an `int` (NumPy's) is written as one.
         every, start_step = int(every), int(start_step)
@@ -2017,6 +2179,7 @@ class Session:
         self._exact_weights = self.device.type != "mps"
         self._prev_weight: torch.Tensor | None = None
         self._weight_dtypes: dict[str, int] = {}
+        self._weight_16bit: frozenset[int] = frozenset()  # the parameters held as BF16 or float16, by index
         self._spread: torch.Tensor | None = None
         # Replicated parameters the cross-GPU check could not read on this rank, with why
         # (`record_replica_spread`), and those already named in a warning (`_say_replica_unread`).
@@ -2074,6 +2237,7 @@ class Session:
         self._ring_obs_seen: list[Any] = []  # None, or what the row's observation needs on the host
         self._obs_unread_said: set[str] = set()
         self._obs_failed_said = False
+        self._obs_device_name: dict[str, Any] | None = None  # `_observed_device_name`, read once
         if replica_group is not None and not isinstance(replica_group, torch.Tensor) and self._replica_params:
             self._obs_group, why = group_ranks(replica_group)
             if self._obs_group is None:
@@ -2110,12 +2274,30 @@ class Session:
         }
         self._counts_list = list(self._counts.values())
         self._ring_counts_list = list(self._ring_counts.values())
+        # `token_entropy=True`: each router read from its logits gets `[sum of H, tokens, tokens whose row read
+        # as probabilities]` (`_token_entropy`) and a ring of them, beside its counts, which are int64 and cannot
+        # hold a float. Marked, zeroed, copied and kept wherever the counts are. Float64, or float32 on MPS.
+        # None of it is made without the option, so the hooks and the flush are as they were.
+        self._entropy_names = list(plan.entropy_routers)
+        entropy_dtype = torch.float32 if self.device.type == "mps" else torch.float64
+        self._entropy = {name: torch.zeros(3, dtype=entropy_dtype, device=self.device) for name in self._entropy_names}
+        self._ring_entropy = {name: torch.zeros(every, 3, dtype=entropy_dtype, device=self.device)
+                              for name in self._entropy_names}
+        self._entropy_list = list(self._entropy.values())
+        self._ring_entropy_list = list(self._ring_entropy.values())
+        # Each router whose token entropy is not read, with why: the ones refused before any hook, then those
+        # the writer finds (`_decode`), which owns this map after `init`; and those already written under
+        # `token_entropy_refused`, once each, on the first record of a block.
+        self._entropy_refused: dict[str, str] = dict(plan.entropy_refused or {})
+        self._entropy_refused_written: set[str] = set()
+        for name, why in self._entropy_refused.items():
+            _warn(f"TensorQuill is not reading the token entropy of the router {name!r}: {why}.")
         self._grad_idx_cache: dict[tuple[int, ...], torch.Tensor] = {}
         # Parameters whose gradient could not be read (`record_grads`), with why, and those already
         # said under `grads_not_read` on a record.
         self._grad_why: dict[str, str] = {}
         self._grad_why_written: set[str] = set()
-        for buf in (self._act, self._stat_idx, *self._counts_list):
+        for buf in (self._act, self._stat_idx, *self._counts_list, *self._entropy_list):
             _mark_static(buf)
 
         # Forwards that are not training (evaluation, the probe) are left out by the hooks
@@ -2129,6 +2311,38 @@ class Session:
             state = self._probe_state
             state.head_name, state.head_found_by, state.head_note = plan.head
             state.head_off = probe_head is False
+        # The cross-rank activation compare (`replica_probe=True`): run on each probe step (`_probe`), with that
+        # step's replica observation made whether or not it is due (`_commit`). On a sharded model the probe is off
+        # and so is the compare: the first record says why (`_compare_off`). Without a probe or a replica group whose
+        # ranks were read it is said once here and nothing is written.
+        self._compare = False
+        self._compare_off: str | None = None
+        self._probe_input = probe
+        if replica_probe:
+            if self._probe_off is not None:
+                self._compare_off = self._probe_off
+            else:
+                lacks = [what for what, missing in (
+                    ("probe= (the same fixed batch on every rank)", self._probe_fn is None),
+                    ("replica_group= (a process group whose ranks can be read)", self._obs_group is None),
+                ) if missing]
+                if lacks:
+                    _warn(f"TensorQuill does not compare the ranks' activations (replica_probe=True): it needs "
+                          f"{' and '.join(lacks)}. Nothing is written for it, and the check reads not configured.",
+                          stacklevel=4)
+                else:
+                    self._compare = True
+                    self._probe_state.compare = True
+        # How much of the probed module the replica observation covers: the compare is made only when it covers
+        # every parameter (a frozen one, or one `replica_params=` does not select, may differ between ranks unseen).
+        # Read once here, from the parameters' identities; the record carries it (`parameters`).
+        self._compare_coverage: dict[str, Any] = {}
+        if self._compare:
+            selected = {id(p) for p in self._replica_params}
+            named = list(self._model.named_parameters())
+            left = [name for name, p in named if id(p) not in selected]
+            self._compare_coverage = {"count": len(named), "not_observed": len(left),
+                                      **({"first_not_observed": left[:5]} if left else {})}
 
         self._steps: list[int] = []
         self._ring_lr: list[list[float] | None] = []
@@ -2348,7 +2562,7 @@ class Session:
             modules[name].register_forward_hook(
                 _router_hook(
                     self._counts[name], spec, self._router_problems[name], self._evaluating,
-                    self._held_forwards[len(plan.selected) + i]
+                    self._held_forwards[len(plan.selected) + i], self._entropy.get(name)
                 )
             )
             for i, (name, spec) in enumerate(self._routers.items())
@@ -2799,7 +3013,8 @@ class Session:
             self._grad_ring()[len(self._steps) - 1, :, 2:].copy_(self._grad[:, 2:])
             self._grad[:, 2:].zero_()
             self._mark_held("grad")
-            self._ring_weight_seen[-1] = {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes}
+            self._ring_weight_seen[-1] = {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes,
+                                          "sixteen": self._weight_16bit}
         if first and self._probe_fn is not None and self._ring_probe[-1] is not None:
             # The probe ran when the lead ended the step, before any follower was known: it runs
             # again once every optimizer of this iteration has stepped. Later probes wait (`_commit`).
@@ -2813,7 +3028,7 @@ class Session:
             return
         # The next iteration's forward may have begun filling the buffers that the probe clears
         # after it runs: they are put back as they were, versions included (see `_commit`).
-        buffers = [b for b in (self._act, *self._counts_list) if b.numel() > 0]
+        buffers = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
         versions = [b._version for b in buffers]
         kept = [b.clone() for b in buffers]
         try:
@@ -3064,6 +3279,7 @@ class Session:
         current = torch.zeros(n_params, dtype=dtype, device=self._grad.device)
         groups: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = {}
         dtypes: dict[str, int] = {}
+        sixteen: list[int] = []  # held as BF16 or float16 (`weights_unchanged_16bit`), read from the dtype on the host
         unread: list[int] = []  # no norm: NaN
         inexact: list[int] = []  # a norm, but not one to compare exactly
         for index, param in enumerate(self._params):
@@ -3072,6 +3288,8 @@ class Session:
                 data = unwrap_local(data)
             name = str(data.dtype).removeprefix("torch.")
             dtypes[name] = dtypes.get(name, 0) + 1
+            if data.dtype in _LOW_PRECISION:
+                sixteen.append(index)
             if data.device.type == "meta":
                 unread.append(index)
                 continue
@@ -3091,6 +3309,7 @@ class Session:
         # something else in bf16 or fp16, where a small update rounds away, than in float32.
         # A complex parameter is counted under its own dtype.
         self._weight_dtypes = dtypes
+        self._weight_16bit = frozenset(sixteen)
         for (device, param_dtype), items in groups.items():
             exact = self._exact_weights and device.type != "mps"  # MPS has no float64
             out = dtype if exact else (torch.float32 if param_dtype in _LOW_PRECISION else None)
@@ -3815,7 +4034,29 @@ class Session:
                     "It is listed under the observation's unread, and a reader leaves it out of the comparison.",
                     stacklevel=5,
                 )
-        return {"width": width, "device": device.type, "metas": metas, "unread": unread}
+        # The rank's numerical settings at this step, read here on the training thread at the step's end so a
+        # setting changed mid-run is seen at its own step; the flush, steps later, would read the setting of then.
+        # Host reads only (`manifest.observation_settings`), no device work. Never raises.
+        settings = _manifest.observation_settings(self._observed_device_name(device))
+        return {"width": width, "device": device.type, "metas": metas, "unread": unread, "settings": settings}
+
+    def _observed_device_name(self, device: torch.device) -> dict[str, Any]:
+        """The name of the device the observations are made on, read once and kept: the CUDA device's name
+        (`torch.cuda.get_device_name`, read only for a CUDA device, which the step has used already), else the
+        device type and the machine (`platform.machine`, no subprocess). An entry as the settings hold one."""
+        found = getattr(self, "_obs_device_name", None)
+        if found is None:
+            try:
+                if device.type == "cuda":
+                    found = {"value": str(torch.cuda.get_device_name(device))}
+                else:
+                    import platform
+
+                    found = {"value": f"{device.type} {platform.machine()}".strip()}
+            except Exception as error:  # noqa: BLE001  nothing here may stop a run
+                found = {"not_read": f"reading it raised {type(error).__name__}: {_short(error)}"}
+            self._obs_device_name = found
+        return found
 
     def _start_launch_read(self) -> LaunchRead:
         """Begin the second read of the launch (`tracker.LaunchRead`), once: at the end of the first
@@ -3886,6 +4127,8 @@ class Session:
             "signature": SIGNATURE_NAME,
             "params": params,
             "unread": dict(seen["unread"]),
+            # This rank's numerical settings at the observation's step (`manifest.observation_settings`).
+            **({"settings": seen["settings"]} if isinstance(seen.get("settings"), dict) else {}),
         }
 
     def step(
@@ -4103,7 +4346,11 @@ class Session:
         if cut is not None and cut[0] != row:
             self._commit_cut = (row, *cut[1:])
         observed = None
-        if self._replica_group is not None and self._replica_params and (current + 1) % self.replica_every == 0:
+        # A step the cross-rank activation compare probes is observed too, whether or not it is due: its comparison
+        # needs the weights shown equal at that step. Every rank counts the same committed steps, so every rank does.
+        compare_due = self._compare and self._cadence_probe()
+        due = (current + 1) % self.replica_every == 0 or compare_due
+        if self._replica_group is not None and self._replica_params and due:
             # Like Megatron's check_weight_hash_across_dp_replicas_interval: a float64 pass over
             # every weight is too costly for every step. Scheduled from the step number, which
             # the ranks share, so every rank observes the same steps and a reader can pair them.
@@ -4137,7 +4384,7 @@ class Session:
         self._recheck = weights_checked
         has_act = self._act.numel() > 0
         # The buffers the forward hooks write; their versions are kept over the zeroing below.
-        hooked = ([self._act] if has_act else []) + self._counts_list
+        hooked = ([self._act] if has_act else []) + self._counts_list + self._entropy_list
         hooked_versions = [buf._version for buf in hooked]
         if has_act and self._grads_recorded:
             torch._foreach_copy_((self._ring_act[row], self._grad_ring()[row]), (self._act, self._grad))
@@ -4150,7 +4397,8 @@ class Session:
             self._grad.zero_()
         self._ring_grad_seen.append(self._grads_recorded)
         self._ring_weight_seen.append(
-            {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes} if weights_checked else False
+            {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit}
+            if weights_checked else False
         )
         if self._clip_recorded:
             self._ring_clip[row].copy_(self._clip)
@@ -4193,6 +4441,9 @@ class Session:
                 [ring[row] for ring in self._ring_counts_list], self._counts_list
             )
             torch._foreach_zero_(self._counts_list)
+        if self._entropy_list:
+            torch._foreach_copy_([ring[row] for ring in self._ring_entropy_list], self._entropy_list)
+            torch._foreach_zero_(self._entropy_list)
         if hooked:
             _restore_versions(hooked, hooked_versions)
         self._grads_recorded = False
@@ -4202,7 +4453,9 @@ class Session:
         self._ring_probe.append(None)
         if self._probe_off is not None and not self._probe_off_written:
             self._probe_off_written = True
-            self._ring_probe[-1] = {"not_run": self._probe_off}
+            self._ring_probe[-1] = {"not_run": self._probe_off,
+                                    **({"replica_probe": {"group": list(self._obs_group or []), "not_run": self._compare_off}}
+                                       if self._compare_off is not None else {})}
         self._ring_lr.append(self._pending_lr)
         self._ring_ts.append(time.time())  # when the step ended, Unix seconds
         self._pending_lr = None
@@ -4304,7 +4557,8 @@ class Session:
         # unzeroed is said once, and its flag is already cleared, so it is not read for the next step.
         failed = []
         try:
-            hooked = [buf for buf in [self._act, *self._counts_list] if buf is not None and buf.numel() > 0]
+            hooked = [buf for buf in [self._act, *self._counts_list, *self._entropy_list]
+                      if buf is not None and buf.numel() > 0]
             versions = [buf._version for buf in hooked]
             others = [getattr(self, name, None) for name in ("_grad", "_clip", "_update", "_spread")]
         except Exception as error:  # noqa: BLE001  the training's own exception is what goes on
@@ -4336,14 +4590,26 @@ class Session:
         # the probe's forward pass too, so their buffers are cleared again afterwards.
         devices = sorted({p.device for p in self._params}, key=str) or [self.device]
         try:
-            return run_probe(self._model, self._probe_fn, self._probe_state, devices)
+            given = input_signature(self._probe_input) if self._compare else None  # read on the host before the probe
+            result = run_probe(_probe_target(self._model), self._probe_fn, self._probe_state, devices)
+            if given is not None and isinstance(result.get("replica_probe"), dict):
+                made = result["replica_probe"]
+                result["replica_probe"] = {"group": list(self._obs_group or []), **{k: made[k] for k in (
+                    "device", "device_name", "threads", "signature", "seed")}, "input": given,
+                    "parameters": dict(self._compare_coverage), **{k: made[k] for k in ("buffers", "blocks", "unread")}}
+            return result
         except Exception as error:  # noqa: BLE001
             # The failure is in the step's record (`probe.error`); the warning only points at it, and
             # cannot raise out of `optimizer.step()` under `python -W error` (`_warn`).
             _warn(f"TensorQuill probe failed and was skipped: {error!r}", stacklevel=3)
-            return {"error": f"{type(error).__name__}: {error}"}
+            failed: dict[str, Any] = {"error": f"{type(error).__name__}: {error}"}
+            if self._compare:
+                # The compare says so too, with no block: what the forward reached before it raised is never written,
+                # so this rank reads as missing at the step, with why, and never as equal.
+                failed["replica_probe"] = {"group": list(self._obs_group or []), "error": failed["error"]}
+            return failed
         finally:
-            buffers = [b for b in (self._act, *self._counts_list) if b.numel() > 0]
+            buffers = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
             if buffers:
                 torch._foreach_zero_(buffers)
 
@@ -4670,6 +4936,7 @@ class Session:
         if counts is not None:
             self._judge_index_ranges(counts, n)
             self._say_router_problems(stacklevel=4)
+        entropy = torch.cat([ring[:n].reshape(-1) for ring in self._ring_entropy_list]).cpu() if self._ring_entropy_list else None
         spreads = (
             _cpu_copy(self._ring_spread[:n])
             if self._ring_spread is not None and any(self._ring_spread_seen)
@@ -4727,7 +4994,7 @@ class Session:
             steps, lrs, floats, counts, spreads, clips, clip_seen, grad_seen, weight_seen,
             spread_seen, scalars, probes, stamps, amps, data_rows, checkpoints, waits, system,
             refused, announce, updates, update_seen, update_why, grad_why, obs, obs_sig, obs_seen, scopes,
-            self.param_names, sources, layers_why,
+            self.param_names, sources, layers_why, entropy,
         )
         if hold_newest:
             first = self._hold_newest(dict(zip(_BLOCK_FIELDS, block)), act_size=self._act.numel() if has_act else 0,
@@ -4857,6 +5124,8 @@ class Session:
             floats = moves.add(self._ring_grad[:n].reshape(-1))  # type: ignore[index]
         counts = (moves.add(torch.cat([ring[:n].reshape(-1) for ring in self._ring_counts.values()]))
                   if self._ring_counts else None)
+        entropy = (moves.add(torch.cat([ring[:n].reshape(-1) for ring in self._ring_entropy_list]))
+                   if self._ring_entropy_list else None)
         spread_seen = self._ring_spread_seen
         spreads = moves.add(self._ring_spread[:n]) if self._ring_spread is not None and any(spread_seen) else None
         obs_seen, scopes = self._ring_obs_seen, self._ring_scope
@@ -4881,7 +5150,8 @@ class Session:
         act_size = self._act.numel() if has_act else 0
         data = {
             "n": n, "has_act": has_act, "act_size": act_size, "hold": hold_newest, "steps": steps, "lrs": lrs,
-            "floats": floats, "counts": counts, "spreads": spreads, "clips": clips, "clip_seen": clip_seen,
+            "floats": floats, "counts": counts, "entropy": entropy, "spreads": spreads, "clips": clips,
+            "clip_seen": clip_seen,
             "grad_seen": grad_seen, "weight_seen": weight_seen, "spread_seen": spread_seen, "scalars": scalars,
             "probes": probes, "stamps": stamps, "amps": amps, "data_rows": data_rows, "checkpoints": checkpoints,
             "waits": waits, "updates": updates, "update_seen": update_seen, "obs": obs, "obs_sig": obs_sig,
@@ -5009,8 +5279,8 @@ class Session:
             return None if d[key] is None else values[d[key]]
 
         n = d["n"]
-        floats, counts, spreads, clips, updates, obs, obs_sig = (
-            get(key) for key in ("floats", "counts", "spreads", "clips", "updates", "obs", "obs_sig")
+        floats, counts, spreads, clips, updates, obs, obs_sig, entropy = (
+            get(key) for key in ("floats", "counts", "spreads", "clips", "updates", "obs", "obs_sig", "entropy")
         )
         amps = _scalars_settle(d["amps"], values)
         scalars = _scalars_settle(d["scalars"], values)
@@ -5032,7 +5302,7 @@ class Session:
             d["steps"], d["lrs"], floats, counts, spreads, clips, d["clip_seen"], d["grad_seen"], d["weight_seen"],
             d["spread_seen"], scalars, d["probes"], d["stamps"], amps, d["data_rows"], checkpoints, d["waits"],
             d["system"], refused, announce, updates, d["update_seen"], update_why, d["grad_why"], obs, obs_sig,
-            d["obs_seen"], d["scopes"], d["param_names"], sources, layers_why,
+            d["obs_seen"], d["scopes"], d["param_names"], sources, layers_why, entropy,
         )
         if d["hold"]:
             first, item.held = self._split_newest(dict(zip(_BLOCK_FIELDS, block)), d["act_size"])
@@ -5135,6 +5405,12 @@ class Session:
                 offset += n * width
             first["counts"] = torch.cat([part[:-1].reshape(-1) for part in parts])
             held["counts"] = torch.cat([part[-1] for part in parts])
+        entropy = block["entropy"]
+        if entropy is None:
+            first["entropy"] = held["entropy"] = None
+        else:
+            rows = entropy.view(len(self._entropy_names), n, 3)  # router by step (`_flush_ring`)
+            first["entropy"], held["entropy"] = rows[:, :-1].reshape(-1), rows[:, -1:].reshape(-1).clone()
         # What is said once for the block goes on its first record, written now (with one step, on
         # that step); the system readings on its last, as for any block.
         last = n == 1
@@ -5790,6 +6066,62 @@ class Session:
             write_stop_notice(records_file, run_id=self.run.run_id, rank=self.run.rank, attempt=self.attempt,
                               reason=self._stop_reason, step=self._stop_step)
 
+    def _entropy_entries(self, entropy: torch.Tensor | None, n: int, steps: Sequence[int],
+                         refused: Mapping[str, str] | None, counted: Mapping[str, list[bool]],
+                         not_logits: Mapping[str, list[tuple[int, int, int]]]) -> list[dict[str, dict[str, Any]]]:
+        """Each step's `token_entropy` (`token_entropy=True`): for each router read from its logits on that step
+        and counted there (`counted`), `{"mean": sum of H / tokens, "tokens": tokens}`, from its buffer's three
+        numbers, already on the CPU. On the writer, with no sync. A router is refused for the rest of the
+        session (`_entropy_refused`, written once under `token_entropy_refused` and said once), from the first
+        step that shows it, when its expert loads are not counted (`moe_refused`), when a forward was read from
+        expert ids or a routing map, which hold no logits, and when every token's row on a step of at least
+        `_PROBABILITIES_TOKENS` tokens read as probabilities (`_token_entropy`): a softmax of probabilities is near uniform whatever the router does. A
+        step with no token read from its logits has `{"mean": None, "tokens": 0, "called": called}`, `called`
+        saying whether any forward of the router was counted on the step, and `"held": True` added where its forwards
+        were held as possible evaluations (eval mode or no gradients) and none was counted: a router asked for and
+        never called, called on no token, or only held, is so named by the reader, never left out (the rule skips
+        such an entry otherwise)."""
+        out: list[dict[str, dict[str, Any]]] = [{} for _ in range(n)]
+        if not self._entropy_names:
+            return out
+        rows = entropy.reshape(len(self._entropy_names), n, 3).tolist() if entropy is not None else None
+
+        def refuse(name: str, why: str) -> None:
+            self._entropy_refused[name] = why
+            self._said_later.append(f"TensorQuill is not reading the token entropy of the router {name!r}: {why}.")
+
+        for j, name in enumerate(self._entropy_names):
+            if name in self._entropy_refused:
+                continue
+            if refused and name in refused:
+                refuse(name, "its expert loads are not counted (moe_refused says why), so its logits are not read either")
+                continue
+            if rows is None or name not in counted:
+                continue
+            spec = self._routers[name]
+            for i in range(n):
+                if not counted[name][i]:
+                    # Its forwards on the step were held as possible evaluations and none was counted (`counted`).
+                    out[i][name] = {"mean": None, "tokens": 0, "called": True, "held": True}
+                    continue
+                ids, maps, scored = not_logits[name][i]
+                if ids or maps:
+                    what = "an integer tensor, read as the chosen experts" if ids else "a routing map"
+                    refuse(name, f"its output at step {steps[i]} held {what}, not logits, and token_entropy reads only a "
+                                 f"router whose hooked module's output is its logits: {_entropy_fix(spec)}")
+                    break
+                total, tokens, probabilities = rows[j][i]
+                if not tokens > 0:
+                    out[i][name] = {"mean": None, "tokens": 0, "called": bool(scored)}
+                    continue
+                if probabilities >= tokens and tokens >= _PROBABILITIES_TOKENS:
+                    refuse(name, f"its output reads as probabilities, not logits: at step {steps[i]} every token's row "
+                                 f"was non-negative and summed to 1 within its dtype's rounding, and the entropy of a softmax of "
+                                 f"probabilities is near uniform whatever the router does: {_entropy_fix(spec)}")
+                    break
+                out[i][name] = {"mean": total / tokens, "tokens": int(tokens)}
+        return out
+
     def _decode(
         self,
         steps: list[int],
@@ -5823,6 +6155,7 @@ class Session:
         param_names: Sequence[str] | None = None,
         moe_source: Mapping[str, Mapping[str, str]] | None = None,
         layers_not_read: Mapping[str, str] | None = None,
+        entropy: torch.Tensor | None = None,
         scalar_records: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """The block's records: its steps' records, then the scalar-only records `_put` gave it, already
@@ -5867,6 +6200,7 @@ class Session:
         counted: dict[str, list[bool]] = {}
         unassigned: dict[str, list[int | None]] = {}  # None: the ids were not checked on that step
         left_out: dict[str, list[list[int] | None]] = {}  # None: no routing map was checked on that step
+        not_logits: dict[str, list[tuple[int, int, int]]] = {}
         offset = 0
         for name, spec in self._routers.items():
             width, e = _count_width(spec), spec.n_experts
@@ -5878,7 +6212,11 @@ class Session:
                                  for row in rows]
                 unassigned[name] = [row[e] if row[2 * e + 2] else None for row in rows]
                 left_out[name] = [row[e + 2 : 2 * e + 2] if row[2 * e + 3] else None for row in rows]
+                if name in self._entropy:
+                    # Whether each step's forward was read from expert ids or a routing map, not logits.
+                    not_logits[name] = [(row[2 * e + 2], row[2 * e + 4], row[2 * e + 5]) for row in rows]
             offset += size
+        token_entropy = self._entropy_entries(entropy, n, steps, refused, counted, not_logits)
 
         records = []
         for i, step in enumerate(steps):
@@ -5921,6 +6259,15 @@ class Session:
                     record["weights_unchanged"] = [
                         name for name, row in zip(names, grad[i]) if row[3] > 0
                     ]
+                    # Which of those are held as BF16 or float16 (each parameter's own dtype at the weight check,
+                    # read on the host), written only when the dtypes are mixed: with one dtype `weight_dtypes` says
+                    # it. A stall of such a weight is shown apart, not raised (`detect_stalled_weights`).
+                    seen = weight_seen[i]
+                    if isinstance(seen, dict) and len(seen["dtypes"]) > 1 and "sixteen" in seen:
+                        record["weights_unchanged_16bit"] = [
+                            name for index, (name, row) in enumerate(zip(names, grad[i]))
+                            if row[3] > 0 and index in seen["sixteen"]
+                        ]
             if clips is not None and clip_seen[i]:
                 record["clip_grad_norm"] = _norm_of_squares(float(clips[i][0]), float(clips[i][1]))
                 if amps is not None and amps[i] and _CLIP_CALLS in amps[i]:
@@ -5963,7 +6310,8 @@ class Session:
                 if waits[i][1] is not None:
                     record["step_time"] = waits[i][1]
             if probes is not None and probes[i] is not None:
-                record["probe"] = probes[i]
+                record["probe"] = ({k: v for k, v in probes[i].items() if k != "replica_probe"}
+                                   if "replica_probe" in probes[i] else probes[i])
             if data_rows is not None and data_rows[i] is not None:
                 record["data"] = data_rows[i]
             if checkpoints is not None and checkpoints[i] is not None:
@@ -5987,6 +6335,8 @@ class Session:
                         record["replica_spread_scope"] = {"launch": launch, "group": list(scope)}
             if obs_rows is not None and sig_rows is not None and obs_seen is not None and obs_seen[i]:
                 record["replica"] = self._observation_record(obs_rows[i], sig_rows[i], obs_seen[i], launch)
+            if probes is not None and probes[i] is not None and isinstance(probes[i].get("replica_probe"), dict):
+                record["replica_probe"] = {"v": 1, "launch": launch, **probes[i]["replica_probe"]}
             step_moe = {name: rows[i] for name, rows in moe.items() if counted[name][i]}
             if step_moe:
                 record["moe"] = step_moe
@@ -6003,11 +6353,20 @@ class Session:
                                  if rows[i] is not None and name in step_moe}
                 if step_left_out:
                     record["moe_left_out"] = step_left_out
+            if token_entropy[i]:
+                record["token_entropy"] = token_entropy[i]
             records.append(record)
         if announce and records:
             # Once per router and session: the reason it is not counted, so a reader of the
             # records (the evidence, the server) can say MoE was not checked for it.
             records[0]["moe_refused"] = dict(announce)
+        entropy_said = {name: why for name, why in self._entropy_refused.items()
+                        if name not in self._entropy_refused_written}
+        if entropy_said and records:
+            # Once per router (`token_entropy=True`): why its token entropy is not read, so a reader can say
+            # `routing_entropy_collapse` was not checked for it.
+            self._entropy_refused_written.update(entropy_said)
+            records[0]["token_entropy_refused"] = entropy_said
         if moe_source and records:
             # Once per router (contract part 7): how its counts reached the capture and from where.
             records[0]["moe_source"] = {name: dict(source) for name, source in moe_source.items()}
@@ -6033,7 +6392,7 @@ _BLOCK_FIELDS = (
     "steps", "lrs", "floats", "counts", "spreads", "clips", "clip_seen", "grad_seen", "weight_seen",
     "spread_seen", "scalars", "probes", "stamps", "amps", "data_rows", "checkpoints", "waits", "system",
     "refused", "announce", "updates", "update_seen", "update_why", "grad_why", "obs", "obs_sig", "obs_seen",
-    "scopes", "param_names", "moe_source", "layers_not_read",
+    "scopes", "param_names", "moe_source", "layers_not_read", "entropy",
 )
 
 
@@ -6627,6 +6986,7 @@ def init(
     probe: Any = None,
     probe_every: int = PROBE_EVERY,
     probe_head: str | bool | None = None,
+    replica_probe: bool = False,
     scaler: Any = None,
     replica_params: Any = None,
     endpoint: str | None = None,
@@ -6638,6 +6998,7 @@ def init(
     pinned_flush: bool = False,
     compress: str | None = None,
     min_free_bytes: int | None = DEFAULT_MIN_FREE_BYTES,
+    token_entropy: bool = False,
 ) -> Session:
     """Start capturing `model`. Call after `model.to(device)` and before `torch.compile`.
 
@@ -6794,6 +7155,20 @@ def init(
             A module name, which must be a plain `nn.Linear`; by default the module
             `model.get_output_embeddings()` returns, if the model has that method, and
             otherwise the head is recorded as not read, with the reason. `False` turns it off.
+        replica_probe: `True` compares what the ranks of `replica_group` compute (off by default). On each
+            probe step every rank signs each watched block's whole output on the probe batch (`fold64-v1`,
+            as a replicated weight is signed) and writes it under `replica_probe`, with the step's replica
+            observation made whether or not it is due; the judge compares the ranks' records afterwards, so
+            no collective is added. Needs `probe=` (the same batch on every rank) and `replica_group=`;
+            without either it is said once and nothing is written. On a sharded model it is not run, and the
+            first record says why. An incident is raised only where every compared rank ran its probe on the
+            CPU: on a GPU the differences are kept as evidence and the check reads unavailable (bitwise equality
+            across GPU ranks has not been measured), so such a run reads degraded. Under DDP a model with
+            BatchNorm running statistics (or any buffer a training forward updates that DDP synchronises only at
+            the next forward) cannot be compared: the ranks' buffers differ at the probe, the steps are not
+            compared and nothing is raised; SyncBatchNorm, `track_running_stats=False`, LayerNorm or GroupNorm
+            make it comparable. A model with a frozen parameter, or a `replica_params=` that leaves any out, is
+            not compared either: the observation does not see them.
         scaler: the run's `torch.amp.GradScaler`. Each record then says whether the scaler
             skipped the optimizer step on Inf or NaN gradients (`step_skipped`) and the loss
             scale used (`grad_scale`), and with `auto_step` the step ends at
@@ -6882,6 +7257,22 @@ def init(
             training goes on, the stop notice and the beat file say `disk_reserve`), and nothing is deleted.
             A look that fails is said once at INFO and stops nothing. None or 0: never looked at. It is not a
             promise that a checkpoint fits; for that, give the room the job's own files need.
+        token_entropy: also record each router's mean token entropy over the step (`token_entropy`: the
+            mean of `H = -sum_e p_e log p_e` in nats over the step's training tokens, and their number), which
+            `routing_entropy_collapse` judges. Off by default: its cost under compile on a GPU (the 0.5%
+            target) has not been measured. Computed inside the router's existing hook from one `log_softmax`
+            of the logits, with no new hook and no sync. Read only for a router whose hooked module's output
+            is its logits: one given with no `indices=`, and `routers="auto"`'s `nn.Linear` gates. A router
+            read through `indices=` (yours, or `routers="auto"`'s for the newer Hugging Face router classes,
+            which return the chosen ids) is refused by name: yours with how to name a logits module by hand where
+            your model has one; the registry's saying the router computes its logits inline on this transformers
+            version, as all six registry families do on transformers 5 (read in 5.23.0), so
+            `routing_entropy_collapse` is not checked on them. Refused too are
+            a router with fewer than two experts, one whose output turns out to hold expert ids or a routing map,
+            one whose output reads as probabilities, and one whose loads are not counted (with `routers="auto"`,
+            one the registry refused, or the model's class when it found none). Each refusal is said once and
+            written under `token_entropy_refused`, and the kind reads it as not checked. With no router named,
+            `init` refuses `token_entropy=True` with a `ValueError`.
     """
     if not isinstance(pinned_flush, bool):
         raise ValueError(f"pinned_flush must be True or False, not {pinned_flush!r}")
@@ -6920,7 +7311,8 @@ def init(
         model, every=every, layers=layers, routers=routers, grads=grads, weights=weights,
         replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
         replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
-        mirror_scalars=mirror_scalars, start_step=start_step,
+        mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
+        replica_probe=replica_probe,
     )
     # What `init` opens is undone if a later step fails (`_undo`): the default sink and its file,
     # the run manifest, a rank's settings file, the stream to a server. A sink the caller passed in
@@ -6989,6 +7381,7 @@ def init(
             probe=probe,
             probe_every=probe_every,
             probe_head=probe_head,
+            replica_probe=replica_probe,
             scaler=scaler,
             replica_params=replica_params,
             system=system,
@@ -6998,6 +7391,7 @@ def init(
             mirror_scalars=mirror_scalars,
             pinned_flush=pinned_flush,
             min_free_bytes=min_free_bytes,
+            token_entropy=token_entropy,
             _plan=plan,
             _beat_seconds=heartbeat_seconds,
         )

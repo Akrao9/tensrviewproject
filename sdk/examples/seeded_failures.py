@@ -20,6 +20,11 @@ and fails unless the real capture and `build_evidence` report it in time, on tha
   149, ...). PASS when the incident lists the seeded parameter with an onset at the first step
   those 3 checks could show it or within one check interval (50 steps) after.
 
+- `routing_entropy_collapse` (`--case routing_entropy_collapse`, not part of `both` or `all`): a toy MoE of its
+  own (`RoutedToy`, whose gate is an `nn.Linear` that returns its logits; the dense models have no router), trained
+  with `init(..., token_entropy=True)`; at `--seed-step` the gate's weights are multiplied by `--factor` (5 unless
+  given), which sharpens every token's routing. PASS when the incident names the gate and is dated at the seeded
+  step. The rule's ratio and windows are first values: on CPU toys x5 was raised every time and x2 and x3 never.
 - `update_spike` (`--case update_spike`, not part of `both` or `all`): the same seeded gradient,
   times `--factor` (10,000 unless given) from `--seed-step`, with `init(..., updates=True)`, which
   records the size of AdamW's update to each parameter from the optimizer's own state. PASS when
@@ -48,7 +53,9 @@ listing shows them all:
     python -m tensorquill runs runs/seeded
     python -m tensorquill compare runs/seeded/healthy.jsonl runs/seeded/grad_spike.jsonl
 
-With bfloat16 weights the healthy run is not clean (see below), so use `--dtype float32` for the pair.
+With bfloat16 weights the toy's RMSNorm weights never move at this learning rate (see below): a stall of a weight held
+as a 16-bit float is shown under `kind_checks.stalled_weights.below_precision` and is not an incident, so the healthy
+run is clean in bfloat16 too, and `compare` shows that apart for the pair.
 
 `--case paired_dtype` (not part of `both` or `all`) is a paired BF16 and FP32 run. One model is built
 in float32 (the real one is loaded in float32, so neither arm starts from BF16-rounded weights), and
@@ -67,11 +74,14 @@ differences are reported, not judged.
 
 `--toy` uses a tiny random Llama on random tokens, for checking the script on CPU. Weights are
 bfloat16 on a GPU, as in `dense_outlier_check.py`. With a learning rate of 1e-5 some bfloat16
-weights (RMSNorm's, near 1.0) never change, so `stalled_weights` starts with those, from the third
-weight check on, before a freeze at step 100 can show. Each parameter is judged on its own history,
-so the incident's `onsets` name the seeded parameter at the step its own freeze shows, as one that
-had changed before, beside the earlier onset of weights that never changed. `--dtype float32`
-trains without that background; `--toy --dtype bfloat16` reproduces it on CPU.
+weights (RMSNorm's, near 1.0) never change, so they stall from the third weight check on, before a
+freeze at step 100 can show. A stall of a weight held as a 16-bit float is not an incident by default
+(it is shown under `kind_checks.stalled_weights.below_precision`), and the seeded weight is bfloat16
+too, so the `stalled_weights` case judges its run with `below_precision="incident"`, every stall an
+incident, as before that option: each parameter is judged on its own history, so the incident's
+`onsets` name the seeded parameter at the step its own freeze shows, as one that had changed before,
+beside the earlier onset of weights that never changed. The healthy case keeps the default. `--dtype
+float32` trains without that background; `--toy --dtype bfloat16` reproduces it on CPU.
 """
 
 from __future__ import annotations
@@ -92,6 +102,7 @@ import torch
 import tensorquill
 from tensorquill.capture import WEIGHT_EVERY
 from tensorquill.evidence import default_evidence_path, write_evidence
+from tensorquill.evidence import ENTROPY_MIN_HISTORY, ENTROPY_SUSTAIN
 from tensorquill.evidence import SPIKE_FACTOR, SPIKE_MIN_HISTORY, SPIKE_SUSTAIN, SPIKE_WINDOW, STALL_STEPS, UPDATE_WINDOW
 from tensorquill.sink import read_end_marker
 
@@ -101,6 +112,8 @@ from dense_outlier_check import FLUSH_EVERY, MODEL, build_models, load_batches, 
 CASES = ("grad_spike", "stalled_weights")
 UPDATE = "update_spike"  # its own case: `both` and `all` are the two above, as on the GPU runs so far
 UPDATE_FACTOR = 1e4
+ROUTING = "routing_entropy_collapse"  # its own case too: a toy MoE router read with token_entropy=True
+ROUTING_FACTOR = 5.0  # the gate's weights times this: on the CPU toy, x5 was raised every time, x3 and x2 never
 HEALTHY = "healthy"  # nothing planted: the run the seeded ones are compared with
 PAIRED = "paired_dtype"  # BF16 and FP32 from the same float32 weights on the same batches
 PAIRED_RTOL = 1e-3  # TensorQuill's loss and gradient norm against the script's own
@@ -316,6 +329,80 @@ def judge_update_spike(evidence: dict[str, Any], seeded: str, seed_step: int, fa
         f"update_spike at {where}, names {seeded} first (its update went {top['previous']:.3g} to {top['update_rms']:.3g}; gradient x{factor:g})",
         notes,
     )
+
+
+class RoutedToy(torch.nn.Module):
+    """A small MoE for `routing_entropy_collapse`: its gate, an `nn.Linear` named `gate`, returns its logits, so
+    `token_entropy=True` reads it; two of eight experts a token. The dense models of the other cases have no router."""
+
+    def __init__(self, dim: int = 64, experts: int = 8) -> None:
+        super().__init__()
+        self.embed = torch.nn.Embedding(128, dim)
+        self.gate = torch.nn.Linear(dim, experts)
+        self.experts = torch.nn.ModuleList(torch.nn.Linear(dim, dim) for _ in range(experts))
+        self.head = torch.nn.Linear(dim, 128)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        h = self.embed(tokens)
+        weights, chosen = self.gate(h).softmax(-1).topk(2, dim=-1)
+        stacked = torch.stack([expert(h) for expert in self.experts], -2)
+        picked = (stacked.gather(-2, chosen[..., None].expand(*chosen.shape, h.shape[-1])) * weights[..., None]).sum(-2)
+        logits = self.head(h + picked)
+        return torch.nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), tokens[:, 1:].flatten())
+
+
+def judge_routing_collapse(evidence: dict[str, Any], seed_step: int, factor: float) -> Verdict:
+    """PASS when the `routing_entropy_collapse` incident names the gate and is dated at `seed_step` (the first of
+    the ENTROPY_SUSTAIN records in a row it needs, all after the seed)."""
+    incident = next((i for i in evidence["incidents"] if i["kind"] == ROUTING), None)
+    check = evidence["kind_checks"][ROUTING]
+    notes = [f"{ROUTING}: {check['value']}, {check['records']} of {check['records_needed']} records"
+             + (f" ({check['reason']})" if check.get("reason") else "")]
+    if incident is None:
+        return Verdict(ROUTING, False, f"no {ROUTING} incident (gate weights x{factor:g} at step {seed_step})", notes)
+    notes.append(f"share {incident['share']:.3g} against a baseline of {incident['baseline']:.3g} (ratio"
+                 f" {incident['ratio']:.3g}), confirmed at step {incident['confirmed_step']}")
+    where = f"step {incident['step']}, seeded at step {seed_step}"
+    if incident["step"] != seed_step or incident["router"] != "gate":
+        return Verdict(ROUTING, False, f"{ROUTING} at {where}, router {incident['router']}", notes)
+    return Verdict(ROUTING, True, f"{ROUTING} at {where} in the gate (weights x{factor:g})", notes)
+
+
+def run_routing_collapse(args, device, out: Path) -> Verdict:
+    """Train `RoutedToy` with `token_entropy=True`, multiply its gate's weights by `--factor` (ROUTING_FACTOR
+    unless given) at `--seed-step`, which sharpens every token's routing, and judge what `build_evidence` reports."""
+    factor = args.factor if args.factor is not None else ROUTING_FACTOR
+    steps = args.steps or steps_for(ROUTING, args)
+    torch.manual_seed(0)
+    model = RoutedToy().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    tokens = torch.randint(0, 128, (steps, 8, 32), generator=torch.Generator().manual_seed(0)).to(device)
+    jsonl = out / f"{ROUTING}.jsonl"
+    out.mkdir(parents=True, exist_ok=True)
+    planted = {"case": ROUTING, "router": "gate", "seed_step": args.seed_step, "factor": factor, "steps": steps}
+    print(f"Seeding the toy router's gate: weights x{factor:g} at step {args.seed_step}, {steps} steps", flush=True)
+    with tensorquill.init(model, run_id=f"seeded-{ROUTING}", every=FLUSH_EVERY, sink=tensorquill.JsonlSink(jsonl),
+                          project=PROJECT, name=ROUTING, config=planted, routers={"gate": tensorquill.Router(8, 2)},
+                          token_entropy=True):
+        for step in range(steps):
+            if step == args.seed_step:
+                with torch.no_grad():
+                    model.gate.weight.mul_(factor)
+            optimizer.zero_grad(set_to_none=True)
+            model(tokens[step]).backward()
+            optimizer.step()
+    records = tensorquill.load_records(jsonl)
+    evidence = tensorquill.build_evidence(records)
+    write_evidence(evidence, default_evidence_path(jsonl, records))
+    print(f"\n--- Detection ({ROUTING}) ---")
+    print(tensorquill.incident_summary(evidence))
+    verdict = judge_routing_collapse(evidence, args.seed_step, factor)
+    print()
+    for note in verdict.notes:
+        print(f"  {note}")
+    print(f"{'PASS' if verdict.passed else 'FAIL'}: {verdict.summary}")
+    print(f"Capture: {jsonl}\n")
+    return verdict
 
 
 def judge_healthy(
@@ -545,14 +632,18 @@ def arm_summary(arm: dict[str, Any]) -> dict[str, Any]:
     """What TensorQuill recorded for one arm."""
     evidence, records = arm["evidence"], arm["records"]
     stalled = next((i for i in evidence["incidents"] if i["kind"] == "stalled_weights"), None)
+    # The stalls of weights held as 16-bit floats are shown apart, not raised: counted here with the incident's.
+    below = evidence.get("kind_checks", {}).get("stalled_weights", {}).get("below_precision") or {}
     unchanged = {r["step"]: len(r["weights_unchanged"]) for r in records if r.get("weights_unchanged") is not None}
     norms = [r["grad_norm"] for r in records if isinstance(r.get("grad_norm"), (int, float))]
     return {
         "capture": str(arm["path"]), "steps": len(records),
         "incidents": [{"kind": i["kind"], "step": i["step"]} for i in evidence["incidents"]],
         "kind_checks": {k: v.get("value") for k, v in evidence.get("kind_checks", {}).items()},
-        "stalled_parameters": sorted({n for o in (stalled or {}).get("onsets", []) for n in o["parameters"]}),
-        "stalled_total": (stalled or {}).get("stalled_total", (stalled or {}).get("stalled", 0)),
+        "stalled_parameters": sorted({n for o in (stalled or {}).get("onsets", []) for n in o["parameters"]}
+                                     | set(below.get("parameters", []))),
+        "stalled_total": (stalled or {}).get("stalled_total", (stalled or {}).get("stalled", 0)) + below.get("count", 0),
+        "stalled_below_precision": below.get("count", 0),
         "weights_unchanged_by_check": unchanged,
         "grad_norm_median": statistics.median(norms) if norms else None,
         "loss_first": arm["losses"][0], "loss_last": arm["losses"][-1],
@@ -625,7 +716,7 @@ def steps_for(case: str, args) -> int:
     The healthy run takes as many as the longer seeded case, so it reaches every step they do."""
     if case in (HEALTHY, PAIRED):
         return max(steps_for(seeded, args) for seeded in CASES)
-    needed = args.seed_step if case in ("grad_spike", UPDATE) else first_visible_stall(args.freeze_step)
+    needed = args.seed_step if case in ("grad_spike", UPDATE, ROUTING) else first_visible_stall(args.freeze_step)
     return (needed // FLUSH_EVERY + 2) * FLUSH_EVERY
 
 
@@ -687,7 +778,11 @@ def run_case(case: str, args, device, batches: torch.Tensor, out: Path) -> Verdi
             scale.remove()
 
     records = tensorquill.load_records(jsonl)
-    evidence = tensorquill.build_evidence(records, **({"update_window": args.update_window} if case == UPDATE else {}))
+    # The seeded freeze is of a weight of the model's dtype: in bfloat16 its stall is shown apart and not raised by default,
+    # so the case asks for every stall as an incident, as before that option. Every other case keeps the default.
+    options = ({"update_window": args.update_window} if case == UPDATE
+               else {"below_precision": "incident"} if case == "stalled_weights" else {})
+    evidence = tensorquill.build_evidence(records, **options)
     write_evidence(evidence, default_evidence_path(jsonl, records))  # what `tensorquill runs` reads beside it
     print(f"\n--- Detection ({case}) ---")
     print(tensorquill.incident_summary(evidence))
@@ -710,9 +805,10 @@ def run_case(case: str, args, device, batches: torch.Tensor, out: Path) -> Verdi
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--case", choices=[*CASES, UPDATE, "both", HEALTHY, "all", PAIRED], default="both",
+    parser.add_argument("--case", choices=[*CASES, UPDATE, ROUTING, "both", HEALTHY, "all", PAIRED], default="both",
                         help="both: grad_spike and stalled_weights; healthy: nothing planted; all: healthy, then both; "
                              "update_spike: the seeded gradient read as the size of the optimizer's update; "
+                             "routing_entropy_collapse: a toy MoE router's gate sharpened, read with token_entropy=True; "
                              "paired_dtype: BF16 and FP32 from the same float32 weights on the same batches")
     parser.add_argument("--update-window", type=int, default=UPDATE_WINDOW,
                         help="update_spike: how many of the last step-to-step changes make the rule's baseline; the seed "
@@ -755,7 +851,12 @@ def main(argv: list[str] | None = None) -> None:
                              f"needs at least {HEALTHY_MIN_STEPS} steps")
             continue
         # A spike in one parameter is known once it has lasted SPIKE_SUSTAIN recorded steps.
-        if case == UPDATE:
+        if case == ROUTING:
+            if args.seed_step < ENTROPY_MIN_HISTORY:
+                parser.error(f"--seed-step {args.seed_step} is inside the baseline: {ROUTING} needs "
+                             f"{ENTROPY_MIN_HISTORY} records before it judges one")
+            need = args.seed_step + ENTROPY_SUSTAIN
+        elif case == UPDATE:
             if args.update_window < 1 or args.seed_step < args.update_window + 1:
                 parser.error(f"--seed-step {args.seed_step} is inside the baseline: update_spike is first judged at step "
                              f"{args.update_window + 1} with --update-window {args.update_window}")
@@ -767,11 +868,14 @@ def main(argv: list[str] | None = None) -> None:
 
     args.out.mkdir(parents=True)
     total = max(args.steps or steps_for(case, args) for case in cases)
-    batches = make_batches(args, device, total)
+    # The routing case trains its own toy on its own tokens.
+    batches = make_batches(args, device, total) if any(case != ROUTING for case in cases) else None
     name = torch.cuda.get_device_name() if device.type == "cuda" else "CPU"
     print(f"{torch.__version__} on {name} | {'toy Llama' if args.toy else args.model} | eager\n", flush=True)
 
-    verdicts = [run_paired(args, device, batches, args.out) if case == PAIRED else run_case(case, args, device, batches, args.out)
+    verdicts = [run_paired(args, device, batches, args.out) if case == PAIRED
+                else run_routing_collapse(args, device, args.out) if case == ROUTING
+                else run_case(case, args, device, batches, args.out)
                 for case in cases]
     print(f"List them: python -m tensorquill runs {args.out}")
     failed = [v.case for v in verdicts if not v.passed]

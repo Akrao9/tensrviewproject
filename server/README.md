@@ -29,8 +29,9 @@ detectors; `python -m tensorquill serve` needs the program. To get it there, bui
 source with `cargo build --release` in the `server` directory.
 
 The `tensorquill` package and this program must speak the same protocol number
-(`tensorquill-server protocol` prints it; 6 since Nov 30, 2026, when the server's own detectors, its
-`detect` subcommand and `--thresholds` were taken out; 5 from Nov 24, 2026, when the stored row's
+(`tensorquill-server protocol` prints it; 7 since Nov 30, 2026, when its table of incident classes grew to
+35 kinds; 6 from earlier that day, when the server's own detectors, its `detect` subcommand and `--thresholds`
+were taken out; 5 from Nov 24, 2026, when the stored row's
 layout changed; 4 from Nov 21, 2026, when `detect --follow` was added; 3 before). `python -m
 tensorquill serve` refuses a binary with another number and says which to install.
 
@@ -408,7 +409,10 @@ detectors' report until they were taken out (Nov 30, 2026):
   reads behind; one before the report held (an earlier attempt, or a lower
   `last_step`) is `409`.
 - `PUT /v1/judge/runs/{run_id}/cross-rank`: `{"duplicate_batches", "ranks_compared", "replica"}`,
-  written into every status of the run.
+  written into every status of the run. The run state counts, beside a `replica_drift` from observations,
+  each incident under `replica.probe.incidents` (the activation compare's `replica_activation_mismatch`),
+  and reads `degraded` for the `not_checked` entry under `replica.probe` (the compare asked for and not
+  made: a GPU run, ranks whose buffers differed), as for a rank's report's.
 
 Each answers `204` when taken, `400` naming the key that is wrong, `404` for a run or rank with no
 stored part (or a run ID no run can have), `413` past 64 MiB and `503` when the store refuses the

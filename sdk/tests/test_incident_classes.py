@@ -28,11 +28,12 @@ EXPECTED = {
     "invariant": [
         "stalled_weights", "repeated_steps", "loss_scale_trouble", "data_stalled", "epoch_order_repeated",
         "duplicate_batches", "non_finite", "replica_drift", "hardware_errors", "collective_hang", "collective_desync",
-        "traincheck_violation",
+        "traincheck_violation", "replica_activation_mismatch",
     ],
     "anomaly": [
         "moe_imbalance", "starved_experts", "grad_spike", "update_spike", "activation_spike", "activation_drift", "dead_activations",
         "attention_collapse", "attention_uniform", "attention_logit_growth", "memory_growth", "input_starvation",
+        "routing_entropy_collapse",
     ],
     "observation": [
         "resume_lr_change", "resume_data_mismatch", "resume_incomplete", "memory_pressure", "allocator_retries",
@@ -40,7 +41,10 @@ EXPECTED = {
     ],
 }
 # The kinds reported outside a rank's `incidents.json`: the server's status, and Python alone.
-STREAM_KINDS = {"job_stalled", "rank_silent", "duplicate_batches"}
+# `replica_activation_mismatch` reaches the status inside the judge's cross-rank object, nested under
+# `replica.probe.incidents` (the object's three top-level keys are fixed), where the server's run state counts it and
+# the all-ranks views read it (`judge._object`, `evidence._fold_activation`; `test_activation_compare_judge.py`).
+STREAM_KINDS = {"job_stalled", "rank_silent", "duplicate_batches", "replica_activation_mismatch"}
 PYTHON_ONLY = {"memory_imbalance", "collective_hang", "collective_desync", "traincheck_violation"}
 
 
@@ -54,7 +58,7 @@ def test_every_kind_has_the_class_its_rule_supports():
 
 def test_the_table_has_every_kind_reported_and_no_other():
     every = set(ev.SERVER_KINDS) | STREAM_KINDS | PYTHON_ONLY
-    assert len(every) == 33
+    assert len(every) == 35
     assert set(ev.INCIDENT_CLASSES) == every
 
 

@@ -201,6 +201,36 @@ def moe_edges(steps: int = 30) -> list[dict]:
     return out
 
 
+def routing_entropy(steps: int = 60) -> list[dict]:
+    """A router's token entropy (`routing_entropy_collapse`, written with `init(token_entropy=True)`): routers "a"
+    (8 experts) and "b" (16) over two attempts, and "c", which the capture refused for it.
+
+    - "a" holds a share near 0.8, then falls to 0.3 on steps 25 to 28: raised at 25, confirmed at 27;
+    - "b" holds a share near 0.7 and falls to 0.3 on steps 15 and 16 only, two in a row: not raised;
+    - "b"'s mean on step 33 is NaN: that step is not judged, and is named under `not_checked`;
+    - "c" is named under `token_entropy_refused` on the first record, so the kind names it and stays `checked`;
+    - the second attempt, from step 40, starts each baseline again: "a" falls to 0.35 on steps 45 to 47, among
+      the first ten records of that attempt, which only fill its new baseline."""
+    out = []
+    for step in range(steps):
+        attempt = 1 if step < 40 else 2
+        share_a = 0.3 if 25 <= step <= 28 else 0.35 if 45 <= step <= 47 else 0.8 + (wobble(step) - 1.0) / 10
+        share_b = 0.3 if step in (15, 16) else 0.7 + (wobble(step, 1) - 1.0) / 10
+        mean_b = math.nan if step == 33 else share_b * math.log(16)
+        values = {
+            "moe": {"a": [100] * 8, "b": [50] * 16, "c": [200] * 4},
+            "moe_top_k": {"a": 2, "b": 2, "c": 2},
+            "lr": [1e-3],
+            "token_entropy": {"a": {"mean": share_a * math.log(8), "tokens": 400},
+                              "b": {"mean": mean_b, "tokens": 400}},
+        }
+        if step == 0:
+            values["token_entropy_refused"] = {"c": "its chosen experts are read through its indices= function, not "
+                                                    "from its logits"}
+        out.append(record(step, attempt, **values))
+    return out
+
+
 def edges() -> dict[str, list[dict]]:
     """Short runs, each for one rule the long run does not reach."""
     def run(name, steps, **by_step):

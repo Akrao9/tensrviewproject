@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 import tensorquill
+from tensorquill import activation_compare as ac
 from tensorquill import evidence as ev
 from tensorquill.data_checks import _hashed_steps, _ranks_compared, detect_duplicate_batches
 from tensorquill.identity import MalformedRecordError, is_scalar_record
@@ -163,6 +164,9 @@ def _expected_cross(files: list[Path]) -> dict:
     resolved = ev.resolve_attempts([r for r in records if not is_scalar_record(r)])
     found = detect_duplicate_batches(resolved)
     replica = ev.replica_across_ranks(records) or ev._replica_object(ev.compare_replicas(records), ev.DRIFT_TOLERANCE)
+    probe = ev.activation_across_ranks(records)  # the ranks' activations compared, where any rank wrote replica_probe
+    if probe is not None and ac.asked(probe):
+        replica = {**replica, "probe": ac.status_section(probe)}
     return {"duplicate_batches": {k: v for k, v in found.items() if k != "kind"} if found else None,
             "ranks_compared": _ranks_compared(_hashed_steps(resolved)), "replica": replica}
 
@@ -234,6 +238,37 @@ def test_every_rank_reads_as_build_evidence_on_its_file_and_the_cross_rank_objec
         assert differences(local["kind_checks"], view["kind_checks"], "kind_checks") == []
         assert differences(local["run_state"]["state"], view["run_state"]["state"], "run_state") == []
         assert view["judged_ranks"] == [0, 1]
+    finally:
+        assert served.stop() == 0, served.said()
+
+
+def test_a_routing_entropy_collapse_and_its_not_checked_entry_read_back_from_the_server_as_build_evidence(tmp_path):
+    """`routing_entropy_collapse` through the judge, the server's intake and `read_server_report`: a run that raises it
+    with one router refused and an entry not judged (the kind `checked`, the `token_entropy` entry with
+    `routers_read`), and a run whose only router was refused (the kind `unavailable`) read back from the store as
+    `build_evidence` gives them on the files, and the all-ranks view takes each rank's value."""
+    from _records import routing_entropy
+
+    records = tmp_path / "records"
+    records.mkdir()
+    collapse = [{**r, "run_id": "entropy", "rank": 0} for r in routing_entropy()]
+    refused = [{**r, "run_id": "entropy", "rank": 1} for r in routing_entropy()]
+    for record in refused:
+        record.pop("token_entropy")
+    refused[0]["token_entropy_refused"] = {"a": "why a", "b": "why b"}
+    files = {rank: _write(records, "entropy", rank, own) for rank, own in ((0, collapse), (1, refused))}
+    lasts = {rank: _last(tensorquill.load_records(path, all_attempts=True)) for rank, path in files.items()}
+    served = Served(tmp_path, records, tmp_path / "store")
+    try:
+        served.wait_for(lambda: judged(served.store, "entropy", lasts), "both ranks judged through their last step")
+        assert [d for rank, path in files.items() for d in _rank_differences(served, "entropy", rank, path)] == []
+        report = json.loads((served.store / "runs" / "entropy" / "rank=0" / "incidents.json").read_text())
+        assert [i["kind"] for i in report["incidents"] if i["kind"] == "routing_entropy_collapse"] == [
+            "routing_entropy_collapse"]
+        assert [n["routers_read"] for n in report["not_checked"] if n["check"] == "token_entropy"] == [2]
+        view = ev.all_ranks_evidence(served.store / "runs" / "entropy")
+        check = view["kind_checks"]["routing_entropy_collapse"]
+        assert check["value"] == "unavailable" and check["ranks"] == {"checked": [0], "unavailable": [1]}, check
     finally:
         assert served.stop() == 0, served.said()
 

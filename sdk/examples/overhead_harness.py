@@ -2,8 +2,7 @@
 
     python examples/overhead_harness.py --out runs/overhead-routers --model granite --rounds 30
     python examples/overhead_harness.py --out runs/overhead-grads --model granite --arm-set grads --rounds 30
-    python examples/overhead_harness.py --out runs/overhead-k3 --model granite --limit 0.005 \\
-        --arm 'k3={"init": {"capture": "routers", "some_switch": true}, "baseline": "routers"}'
+    python examples/overhead_harness.py --out runs/overhead-token-entropy --model granite --arm-set token_entropy --rounds 30
     python examples/overhead_harness.py --out runs/overhead-toy --model toy --device cpu --rounds 2   # dry run
     python examples/overhead_harness.py plan --sd 0.011 --limit 0.01 --true 0.005                  # rounds needed
 
@@ -12,13 +11,17 @@ TensorQuill at all), `env` (environment variables for its process), `limit` (a f
 0.01, or null to report it without judging it; absent: `--limit`), `baseline` (the arm it is paired
 with, `off` unless given) and `log_loss` (whether it logs the loss each step, as the gate does;
 default true). A detector or switch is judged over the same capture without it, not over capture
-off (the author, Nov 26, 2026, for `K3`'s 0.5%): give it `"baseline": "routers"`, or whichever arm
+off (the author, Nov 26, 2026, for the token entropy's 0.5%): give it `"baseline": "routers"`, or whichever arm
 is that capture. The harness passes `sink` (a JSON Lines file under `arms/capture/`) and `run_id`
 itself, so an arm may not set them; it passes the model's router spec as `routers` unless the arm
 sets `"routers"` itself (`null`: none). Every run has two capture-off arms, `off` (the baseline)
 and `off-again` (the same arm again), so the noise between identical arms is measured in the same
 run. Ready-made sets (`--arm-set`): `routers` (the default), `capture` (router-only and full
-capture), `grads` (router-only, and `grads=1`, `10`, `50` with it), `none`. More arms come from
+capture), `grads` (router-only, and `grads=1`, `10`, `50` with it), `token_entropy` (router-only with the routers named
+at their logits, `"routers": "logits"`, and `token_entropy=True` over it at 0.5%; on Granite this needs
+transformers 5.12 or earlier, whose router has an `nn.Linear` at `.layer`, read from the registry there since
+`moe_dogfood.granite_routers`' class came with 5.13 (not run with Granite on those versions), and an arm whose
+capture reads no token entropy is an error, not a figure), `none`. More arms come from
 `--arm NAME=JSON` (repeatable) or `--arms-file` (a JSON list of objects with a `name`), so a switch
 not yet built (a pinned flush, a new detector) needs no change here.
 
@@ -105,12 +108,20 @@ BASELINE_ARMS = (
     {"name": TWIN, "init": None, "env": {}, "limit": None, "baseline": BASELINE, "log_loss": True},
 )
 _ROUTERS = {"name": "routers", "init": {"capture": "routers"}}
+# `"routers": "logits"` in an arm's init: the model's routers named where their output is their logits, which is
+# what `token_entropy=True` reads (`logits_routers`). `token_entropy` is judged over that same capture without
+# it, at 0.5% (the author, Nov 27, 2026: on by default only if this says "met" at 0.5%).
+LOGITS_ROUTERS = "logits"
+TOKEN_ENTROPY_LIMIT = 0.005
+_LOGITS = {"name": "routers-logits", "init": {"capture": "routers", "routers": LOGITS_ROUTERS}}
 ARM_SETS: dict[str, list[dict]] = {
     "none": [],
     "routers": [_ROUTERS],
     "capture": [_ROUTERS, {"name": "full", "init": {"capture": "full"}, "limit": None}],
     "grads": [_ROUTERS] + [{"name": f"grads-{n}", "init": {"capture": "routers", "grads": n}, "limit": None}
                            for n in (1, 10, 50)],
+    "token_entropy": [_LOGITS, {"name": "token-entropy", "init": {"capture": "routers", "routers": LOGITS_ROUTERS, "token_entropy": True},
+                     "baseline": "routers-logits", "limit": TOKEN_ENTROPY_LIMIT}],
 }
 
 
@@ -568,7 +579,11 @@ def build_model(spec: dict, device):
 
         model = granite_model()
         batches = load_batches(SimpleNamespace(batch_size=spec["batch_size"], seq_len=spec["seq_len"]), total)
-        return model, granite_routers(model), batches
+        try:
+            routers = granite_routers(model)
+        except ImportError:  # transformers 5.12 and earlier: the router is GraniteMoeTopKGating
+            routers = registry_routers(model)
+        return model, routers, batches
     from transformers import AutoModelForCausalLM
 
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -583,6 +598,61 @@ def build_model(spec: dict, device):
     vocab = int(model.config.vocab_size)
     shape = (total, spec["batch_size"], spec["seq_len"])
     return model, routers, torch.randint(0, vocab, shape, generator=generator).to(device)
+
+
+def registry_routers(model) -> dict:
+    """The routers `routers="auto"` counts, as a router spec: the registry's LOGITS form with no `indices=` (on Granite
+    before transformers 5.13, the `nn.Linear` at `block_sparse_moe.router.layer`), its INDICES form through the
+    registry's own `indices=`. For a model whose router class `moe_dogfood.granite_routers` names does not exist
+    there (`GraniteMoeTopKRouter` came with transformers 5.13)."""
+    import tensorquill
+    from tensorquill import router_registry
+    from tensorquill.capture import _AutoIndices
+
+    found = router_registry.resolve(model)
+    family = found.entry.family if found.entry is not None else found.model_class
+    return {name: tensorquill.Router(n, k, indices=_AutoIndices(family) if form == router_registry.INDICES else None)
+            for name, (n, k, form) in found.routers.items()}
+
+
+def logits_routers(model, routers: dict) -> dict:
+    """The routers `token_entropy=True` reads, for `"routers": "logits"`: a router given with no `indices=` as it is;
+    one read through `indices=` (Granite's `GraniteMoeTopKRouter`, `moe_dogfood.granite_routers`) at its `.layer`,
+    the `nn.Linear` whose output is its logits on transformers 4.46 to 5.12 (`router_registry`'s LOGITS layout),
+    with the same experts and top_k. A router with no such module (transformers 5.13 and later compute Granite's
+    logits inside the router's own forward) is refused: the token entropy cannot be read there, and the arm would measure a
+    capture that reads no token entropy."""
+    import torch
+
+    import tensorquill
+
+    modules = dict(model.named_modules())
+    out = {}
+    for name, spec in routers.items():
+        if spec.indices is None:
+            out[name] = spec
+            continue
+        inner = modules.get(f"{name}.layer")
+        if not isinstance(inner, torch.nn.Linear):
+            raise ArmError(f"\"routers\": \"logits\": the router {name!r} is read through indices= and has no "
+                           "nn.Linear at .layer whose output is its logits (Granite's router on transformers 5.13 and "
+                           "later computes them inside its own forward), so token_entropy cannot read it: run with "
+                           "transformers 5.12 or earlier")
+        out[f"{name}.layer"] = tensorquill.Router(spec.n_experts, spec.top_k)
+    return out
+
+
+def entropy_read(sink_path: Path) -> str | None:
+    """Why an arm asked for `token_entropy` read none, from its capture: None when some record carries a router's
+    token entropy. An arm that read none measured a capture without it, so it is an error, not a figure."""
+    import tensorquill
+
+    records = tensorquill.load_records(sink_path)
+    if any(record.get("token_entropy") for record in records):
+        return None
+    refused = {name: why for record in records for name, why in (record.get("token_entropy_refused") or {}).items()}
+    return ("token_entropy was asked for and no record carries a router's token entropy"
+            + (f": {'; '.join(f'{name}: {why}' for name, why in refused.items())}" if refused else ""))
 
 
 def run_arm(spec: dict) -> dict[str, Any]:
@@ -604,6 +674,9 @@ def run_arm(spec: dict) -> dict[str, Any]:
     model, routers, batches = build_model(spec, device)
     if arm["init"] is not None:
         check_routers([arm], model_has_routers=bool(routers))
+        if arm["init"].get("routers") == LOGITS_ROUTERS:
+            routers = logits_routers(model, routers)
+            arm = {**arm, "init": {key: value for key, value in arm["init"].items() if key != "routers"}}
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5, fused=device.type == "cuda")
     session = None
     sink_path = out.parent / "capture" / f"{arm['name']}-r{spec['round']}.jsonl"  # TensorQuill's own files
@@ -676,6 +749,7 @@ def run_arm(spec: dict) -> dict[str, Any]:
         if session is not None:
             session.close()
     records = len(tensorquill.load_records(sink_path)) if session is not None else None
+    unread = entropy_read(sink_path) if session is not None and arm["init"].get("token_entropy") else None
     slowest = max(range(len(step_ms)), key=step_ms.__getitem__) if step_ms else None
     result.update(
         state="measured", block_ms=sum(window_ms) / steps, window_ms=window_ms, step_ms=step_ms,
@@ -688,6 +762,8 @@ def run_arm(spec: dict) -> dict[str, Any]:
     )
     if not math.isfinite(last):
         result.update(state="error", error=f"the final loss is not finite ({last})")
+    elif unread is not None:
+        result.update(state="error", error=unread)
     return result
 
 
@@ -1031,7 +1107,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--arm-set", default="routers", help=f"one of {', '.join(ARM_SETS)}")
     parser.add_argument("--arm", action="append", default=[],
-                        help="NAME=JSON, an arm of its own (repeatable); a detector or switch such as K3 is judged "
+                        help="NAME=JSON, an arm of its own (repeatable); a detector or switch such as token_entropy is judged "
                              'over the same capture without it: "baseline": "routers"')
     parser.add_argument("--arms-file", type=Path, help="a JSON list of arms")
     parser.add_argument("--limit", type=float, default=DEFAULT_LIMIT, help="the default limit, e.g. 0.01 or 0.005")
