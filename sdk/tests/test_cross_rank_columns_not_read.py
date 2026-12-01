@@ -573,9 +573,10 @@ def test_every_row_not_read_tried_with_a_gathered_spread_in_extra_json_raises_no
     """The sweep again, each hidden row first given a gathered spread of its step's observed parameters, under its
     step's launch and group, carried in extra_json (its `replica_spread` column null) as the store's reader merges it
     back: read cleanly it covers the step; with its extra_json not read, no drift is raised that the readable store
-    does not raise, and a drift is withheld exactly where its comparison reads the hidden row. With the narrowing
-    that 7030a3c first had (a row whose `replica_spread` column was null set aside as holding no spread), the review
-    found 18 cases on the shared lists that raised a drift the readable store did not, and this test fails."""
+    does not raise, and a drift is withheld exactly where its comparison reads the hidden row. With a narrowing put
+    back that sets aside a row of an attempt after the one keeping the launch when its `replica_spread` column is
+    null (taking the null column for "no spread"), 4 of the 183 rows tried here raise a drift the readable store does
+    not (measured Dec 1, 2026), and this test fails."""
     lists = _replica_lists()
     tried = 0
     for name, records in lists:
@@ -720,7 +721,7 @@ def _spread_in_extra_json(record: dict, launch, group, names) -> dict:
     return row
 
 
-def _reviewer_rows() -> tuple[list[dict], int]:
+def _restart_rows_with_a_spread_in_extra_json() -> tuple[list[dict], int]:
     """`_drift_then_a_restart` as stored rows, rank 1's attempt-2 row at step 99 holding a gathered spread of `w`
     under launch L and group [0, 1] in extra_json; and that row's place."""
     records = _drift_then_a_restart()
@@ -731,12 +732,11 @@ def _reviewer_rows() -> tuple[list[dict], int]:
 
 
 def test_a_row_whose_extra_json_was_not_read_may_have_held_a_gathered_spread_so_it_withholds():
-    """The review's case: rank 1's row at step 99 of attempt 2, after the attempt keeping L for it, holds a gathered
+    """Rank 1's row at step 99 of attempt 2, after the attempt keeping L for it, holds a gathered
     spread of `w` that the store's reader takes from extra_json. Read, it covers the step: no drift. Its extra_json
-    not read, the judge cannot know it held none, so the drift at 99 is not raised but listed under `not_raised`.
-    7030a3c, as first written, set such a row aside as holding no spread (its `replica_spread` column was null) and
-    raised the drift."""
-    rows, at = _reviewer_rows()
+    not read, the judge cannot know it held none, so the drift at 99 is not raised but listed under `not_raised`. A
+    rule that set such a row aside, taking its null `replica_spread` column for "no spread", raised the drift."""
+    rows, at = _restart_rows_with_a_spread_in_extra_json()
     clean, _ = _judged_view([flight.row_to_record(dict(r)) for r in rows])
     assert _drifts(clean) == []
     rows[at] = dict(rows[at], extra_json=BAD)
@@ -746,7 +746,7 @@ def test_a_row_whose_extra_json_was_not_read_may_have_held_a_gathered_spread_so_
     assert (held["step"], held["not_read"]) == (99, [{"rank": 1, "column": "extra_json", "step": 99}])
 
 
-def test_the_review_case_through_a_real_server(tmp_path):
+def test_a_row_that_may_have_held_a_gathered_spread_withholds_through_a_real_server(tmp_path):
     """The same rows over DoPut to a server and its judge, read cleanly and with the row's extra_json not readable:
     neither status raises a drift, the second lists it under `not_raised`, and its all-ranks view is not unhealthy."""
     pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
@@ -754,7 +754,7 @@ def test_the_review_case_through_a_real_server(tmp_path):
 
     if not HAS_BINARY:
         pytest.skip("tensorquill-server is not built")
-    rows, at = _reviewer_rows()
+    rows, at = _restart_rows_with_a_spread_in_extra_json()
     store = tmp_path / "store"
     server = JudgedServer(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2", "--watchdog-seconds", "0.3")
     folders = {}
