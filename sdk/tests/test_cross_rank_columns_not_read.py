@@ -313,7 +313,7 @@ def test_an_observation_lost_with_its_launch_raises_no_drift_and_reads_not_check
     assert [i["step"] for i in made["replica"]["replica_drift"]] == [99]
 
 
-@pytest.mark.parametrize("then", ["c804308", "b2cb4ea"])
+@pytest.mark.parametrize("then", ["c804308", "b2cb4ea", "3f5ff29"])
 def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp_path, monkeypatch, then):
     """An object made by a judge before the cross-rank count of columns not read (its `made_with` without
     `columns_not_read`, and no `columns_not_read`, as at c804308), or before a drift was withheld only where its
@@ -372,7 +372,7 @@ def test_an_object_made_before_the_mark_is_made_again_once_at_the_first_look(tmp
             time.sleep(0.1)
         # The judge as c804308 made the object.
         before = {"drift_tolerance": ev.DRIFT_TOLERANCE, "duplicate_window": jd.DUPLICATE_WINDOW,
-                  **({"columns_not_read": 1} if then == "b2cb4ea" else {})}
+                  **({"columns_not_read": {"b2cb4ea": 1, "3f5ff29": 2}[then]} if then != "c804308" else {})}
         made_now = jd._object
 
         def made_then(*args, **kwargs):
@@ -450,28 +450,35 @@ def _drifts(made: dict) -> list[tuple]:
             for e in made["replica"]["replica_drift"] if e.get("source") == "replica"]
 
 
+def _attempts_and_keeper(records: list[dict], rank: int, launch) -> tuple[list, object]:
+    """The rank's attempts in the order they first came, and the attempt of its first row, in the order written, that
+    names `launch` (None when none does): the attempt that keeps the launch for it."""
+    order, keeper = [], None
+    for r in records:
+        if r["rank"] != rank:
+            continue
+        if r.get("attempt", 0) not in order:
+            order.append(r.get("attempt", 0))
+        if keeper is None and (r.get("replica") or {}).get("launch") == launch:
+            keeper = r.get("attempt", 0)
+    return order, keeper
+
+
 def _reads(records: list[dict], place: int, drift: tuple) -> bool:
     """Whether the comparison of `drift` (step, launch, group) reads the row at `place`, worked out here from the
-    readable records on their own: a row at the drift's step, of any rank; or, for a rank of its group, a row of an
-    attempt that first came before the attempt keeping the launch for it (the attempt of its first row, in the order
-    written, that names the launch), since such a row may have named the launch first. A row of the keeping attempt
-    itself, at another step, changes nothing the comparison takes."""
+    records as the store's reader gives them back (`row_to_record`, which takes a gathered spread and its scope from
+    extra_json too): a row at the drift's step, of any rank and any attempt (with its extra_json not read, it may
+    have held a gathered spread covering the step); or, for a rank of its group, a row of an attempt that came before
+    the one keeping the launch for it (the attempt of its first row, in the order written, that names the launch),
+    since such a row may have named the launch first. A row of the keeping attempt itself, at another step, changes
+    nothing the comparison takes."""
     row, (step, launch, group, _) = records[place], drift
     if row["step"] == step:
         return True
-    rank = row["rank"]
-    if rank not in group:
+    order, keeper = _attempts_and_keeper(records, row["rank"], launch)
+    if row["rank"] not in group or keeper is None:
         return False
-    own = [(at, r) for at, r in enumerate(records) if r["rank"] == rank]
-    first = next(((at, r) for at, r in own if (r.get("replica") or {}).get("launch") == launch), None)
-    if first is None:
-        return False
-    seen = []
-    for at, r in own:
-        if r.get("attempt", 0) not in seen:
-            seen.append(r.get("attempt", 0))
-    attempt = row.get("attempt", 0)
-    return attempt != first[1].get("attempt", 0) and seen.index(attempt) < seen.index(first[1].get("attempt", 0))
+    return order.index(row.get("attempt", 0)) < order.index(keeper)
 
 
 def _restarted_under_one_launch() -> list[dict]:
@@ -556,6 +563,44 @@ def test_one_row_not_read_at_a_time_withholds_a_drift_only_where_its_comparison_
     assert withheld > 5 and raised > 20, (checked, withheld, raised)
 
 
+def test_every_row_not_read_tried_with_a_gathered_spread_in_extra_json_raises_no_drift_the_store_would_not():
+    """The sweep again, each hidden row first given a gathered spread of its step's observed parameters, under its
+    step's launch and group, carried in extra_json (its `replica_spread` column null) as the store's reader merges it
+    back: read cleanly it covers the step; with its extra_json not read, no drift is raised that the readable store
+    does not raise, and a drift is withheld exactly where its comparison reads the hidden row. With the narrowing
+    that 7030a3c first had (a row whose `replica_spread` column was null set aside as holding no spread), the review
+    found 18 cases on the shared lists that raised a drift the readable store did not, and this test fails."""
+    lists = _replica_lists()
+    tried = 0
+    for name, records in lists:
+        try:
+            _judged_view(records)
+        except (ValueError, KeyError):
+            continue
+        observed = {}
+        for r in records:
+            observation = r.get("replica")
+            if isinstance(observation, dict) and isinstance(observation.get("params"), dict) and observation["params"]:
+                observed.setdefault(r["step"], (observation.get("launch"), observation.get("group") or [],
+                                                sorted(observation["params"])))
+        for place, record in enumerate(records):
+            if record["step"] not in observed:
+                continue
+            tried += 1
+            launch, group, names = observed[record["step"]]
+            rows = [flight.record_to_row(r) for r in records]
+            rows[place] = _spread_in_extra_json(record, launch, group, names)
+            readable = [flight.row_to_record(dict(r)) for r in rows]
+            assert readable[place].get("replica_spread") and readable[place].get("replica_spread_scope")
+            expected = _drifts(_judged_view(readable)[0])
+            rows[place] = dict(rows[place], extra_json=BAD)
+            now = _drifts(_judged_view([flight.row_to_record(dict(r)) for r in rows])[0])
+            assert set(now) <= set(expected), (name, place, now, expected)
+            for drift in expected:
+                assert (drift not in now) == _reads(readable, place, drift), (name, place, drift)
+    assert tried > 50, tried
+
+
 WITHHELD = "a difference between ranks 0, 1 was seen at step 99 and not raised, because rank 1's extra_json could not be read at step 99"
 
 
@@ -635,3 +680,185 @@ def test_every_reader_of_the_ranks_comparison_shows_a_drift_not_raised(tmp_path)
         client.kill()
     missing = [reader for reader, text in said.items() if WITHHELD not in text]
     assert missing == [], {reader: said[reader][:1500] for reader in missing}
+
+
+def _observation(group, off: float = 0.0, launch: str = "L") -> dict:
+    return {"v": 1, "launch": launch, "group": list(group), "device": "cuda", "projection": "name-v1",
+            "params": {"w": {"shape": [8], "dtype": "float32", "fp": [3.5 + off, -1.25, 0.75]}}}
+
+
+def _drift_then_a_restart() -> list[dict]:
+    """Ranks 0 and 1 under launch L, observations at 49 and 99, rank 1 off at 99 (a drift); then rank 1's attempt 2,
+    still naming L, from step 90 to 119, its own row at 99 set aside since attempt 1 keeps L for rank 1."""
+    out = []
+    for rank, attempt, steps in ((0, 1, range(120)), (1, 1, range(100)), (1, 2, range(90, 120))):
+        for s in steps:
+            record = {"schema_version": 1, "run_id": "aside", "rank": rank, "attempt": attempt, "step": s,
+                      "ts": 1000.0 + attempt * 1000 + s, "grad_norm": 1.0}
+            if s in (49, 99):
+                record["replica"] = _observation([0, 1], 0.1 if (rank, attempt, s) == (1, 1, 99) else 0.0)
+            out.append(record)
+    return out
+
+
+def _spread_in_extra_json(record: dict, launch, group, names) -> dict:
+    """`record`'s stored row with a gathered spread of `names` (each 0) and its scope carried in extra_json, its
+    `replica_spread` column null: as an SDK before Nov 22, 2026 wrote the whole map there when an entry was refused,
+    and as any other sender can. The store's reader merges it back (`flight.row_to_record`)."""
+    row = flight.record_to_row(record)
+    extra = json.loads(row["extra_json"]) if row.get("extra_json") else {}
+    extra.update(replica_spread={name: [0.0, 0.0] for name in names},
+                 replica_spread_scope={"launch": launch, "group": list(group)})
+    row["replica_spread"], row["extra_json"] = None, json.dumps(extra, sort_keys=True)
+    return row
+
+
+def _reviewer_rows() -> tuple[list[dict], int]:
+    """`_drift_then_a_restart` as stored rows, rank 1's attempt-2 row at step 99 holding a gathered spread of `w`
+    under launch L and group [0, 1] in extra_json; and that row's place."""
+    records = _drift_then_a_restart()
+    at = next(i for i, r in enumerate(records) if (r["rank"], r["attempt"], r["step"]) == (1, 2, 99))
+    rows = [flight.record_to_row(r) for r in records]
+    rows[at] = _spread_in_extra_json(records[at], "L", [0, 1], ["w"])
+    return rows, at
+
+
+def test_a_row_whose_extra_json_was_not_read_may_have_held_a_gathered_spread_so_it_withholds():
+    """The review's case: rank 1's row at step 99 of attempt 2, after the attempt keeping L for it, holds a gathered
+    spread of `w` that the store's reader takes from extra_json. Read, it covers the step: no drift. Its extra_json
+    not read, the judge cannot know it held none, so the drift at 99 is not raised but listed under `not_raised`.
+    7030a3c, as first written, set such a row aside as holding no spread (its `replica_spread` column was null) and
+    raised the drift."""
+    rows, at = _reviewer_rows()
+    clean, _ = _judged_view([flight.row_to_record(dict(r)) for r in rows])
+    assert _drifts(clean) == []
+    rows[at] = dict(rows[at], extra_json=BAD)
+    made, got = _judged_view([flight.row_to_record(dict(r)) for r in rows])
+    assert _drifts(made) == [] and not [i for i in got["run_incidents"] if i["kind"] == "replica_drift"]
+    [held] = made["replica"]["not_raised"]
+    assert (held["step"], held["not_read"]) == (99, [{"rank": 1, "column": "extra_json", "step": 99}])
+
+
+def test_the_review_case_through_a_real_server(tmp_path):
+    """The same rows over DoPut to a server and its judge, read cleanly and with the row's extra_json not readable:
+    neither status raises a drift, the second lists it under `not_raised`, and its all-ranks view is not unhealthy."""
+    pytest.importorskip("pyarrow.flight", reason="pyarrow is not installed")
+    from _judge_harness import HAS_BINARY, JudgedServer
+
+    if not HAS_BINARY:
+        pytest.skip("tensorquill-server is not built")
+    rows, at = _reviewer_rows()
+    store = tmp_path / "store"
+    server = JudgedServer(store, 0, "--flush-steps", "50", "--flush-seconds", "0.2", "--watchdog-seconds", "0.3")
+    folders = {}
+    try:
+        for name, bad in (("aside-read", False), ("aside-not-read", True)):
+            stored = [dict(r, run_id=name, extra_json=(BAD if bad and i == at else r.get("extra_json")))
+                      for i, r in enumerate(rows)]
+            for rank, attempt in ((0, 1), (1, 1), (1, 2)):
+                _put(server.endpoint, name, rank, [r for r in stored if (r["rank"], r["attempt"]) == (rank, attempt)])
+            folders[name] = store / "runs" / name
+
+        def covered(folder):
+            replica = (ev.read_watchdog(folder / "watchdog.json") or {}).get("replica") or {}
+            covers = replica.get("covers") or {}
+            return covers.get("0") == [1, 119] and covers.get("1") == [2, 119]
+
+        deadline = time.monotonic() + 120
+        while not all(covered(f) for f in folders.values()):
+            assert time.monotonic() < deadline, "the judge's objects:\n" + "\n".join(server.err[-20:])
+            time.sleep(0.1)
+    finally:
+        assert server.terminate() == 0
+    read = ev.read_watchdog(folders["aside-read"] / "watchdog.json")["replica"]
+    not_read = ev.read_watchdog(folders["aside-not-read"] / "watchdog.json")["replica"]
+    assert read["replica_drift"] == [] and "not_raised" not in read
+    assert not_read["replica_drift"] == [] and [e["step"] for e in not_read["not_raised"]] == [99]
+    view = ev.all_ranks_evidence(folders["aside-not-read"])
+    assert not [i for i in view["run_incidents"] if i["kind"] == "replica_drift"]
+    assert view["run_state"]["state"] != "unhealthy", view["run_state"]
+
+
+def test_a_step_left_not_compared_by_a_row_not_read_is_listed():
+    """Two shapes that left nothing in `not_raised` and vanished unlisted: a group member's own row at the step not
+    read (the group then insufficient), and a non-member's row of an earlier attempt not read (its later attempt's
+    row, set aside on the readable records, then overlaps the group: not established). Each is under
+    `not_compared_unread` with the step and the row not read, and the kind's reason says so."""
+    from test_columns_not_read import unreadable
+
+    records = _observed_pair(120)
+    own = next(at for at, r in enumerate(records) if (r["rank"], r["step"]) == (1, 99))
+    made, got = _judged_view(unreadable(records, {own}, "extra_json"))
+    [entry] = made["replica"]["not_compared_unread"]
+    assert (entry["step"], entry["coverage"], entry["not_read"]) == (99, "insufficient", [
+        {"rank": 1, "column": "extra_json", "step": 99}])
+    # Rank 2, outside the group of ranks 0 and 1: its attempt 1 names L at step 49 (group [1, 2]), its attempt 2
+    # names L again at step 99, set aside while attempt 1's row is read.
+    more = []
+    for attempt, steps in ((1, range(60)), (2, range(50, 120))):
+        for s in steps:
+            record = {"schema_version": 1, "run_id": "pair", "rank": 2, "attempt": attempt + 10, "step": s,
+                      "ts": 1000.0 + attempt * 1000 + s, "grad_norm": 1.0}
+            if (attempt, s) in ((1, 49), (2, 99)):
+                record["replica"] = _observation([1, 2])
+            more.append(record)
+    records = _observed_pair(120) + more
+    clean, _ = _judged_view(records)
+    assert "not_compared_unread" not in clean["replica"]
+    first = next(at for at, r in enumerate(records) if (r["rank"], r["attempt"], r["step"]) == (2, 11, 49))
+    made, got = _judged_view(unreadable(records, {first}, "extra_json"))
+    listed = [e for e in made["replica"]["not_compared_unread"] if e["step"] == 99]
+    assert listed and listed[0]["coverage"] == "not_established" and listed[0]["not_read"] == [
+        {"rank": 2, "column": "extra_json", "step": 49}], made["replica"]["steps"]
+
+
+def _many_unread(rows: int, drifts: int):
+    """The cross-rank state of rank 1 with `rows` rows of attempt 1 not read, before attempt 2 that keeps launch L,
+    and a comparison holding `drifts` drifts of the group of ranks 0 and 1, one a step."""
+    from tensorquill import flight
+    from tensorquill import judge as jd
+
+    crosses = {0: jd.RankCross(0), 1: jd.RankCross(1)}
+    mark = flight.ColumnsNotRead(extra_json="x")
+    crosses[1].feed([{"run_id": "many", "rank": 1, "attempt": 1, "step": s, flight.COLUMNS_NOT_READ: mark}
+                     for s in range(rows)])
+    for rank in (0, 1):
+        crosses[rank].feed([{"run_id": "many", "rank": rank, "attempt": 2, "step": rows + s,
+                             "replica": _observation([0, 1])} for s in range(0, drifts * 10, 10)])
+    replica = {"steps": [], "tolerance": 1e-6, "replica_drift": [
+        {"step": rows + s, "launch": "L", "group": [0, 1], "source": "replica", "parameters": ["w"]}
+        for s in range(0, drifts * 10, 10)]}
+    return crosses, replica
+
+
+def test_holding_back_costs_the_same_however_many_rows_were_not_read():
+    """Counted, not timed: the lines of Python `_hold_back` runs are the same with 650 rows not read as with 65,000,
+    for 650 drifts (none sorts or walks a rank's rows a drift), and every drift is withheld by the lowest row not read.
+    Before Dec 1, 2026 each drift sorted its rank's rows of earlier attempts: 10.44 s at 65,000 rows and 6,500 drifts
+    (the comparison itself 0.27 s)."""
+    import sys
+
+    from tensorquill import judge as jd
+
+    lines = []
+    for rows in (650, 65_000):
+        crosses, replica = _many_unread(rows, 650)
+        counted = [0]
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_filename != jd.__file__:  # every frame of judge.py, a generator's among them
+                return None
+            if event == "line":
+                counted[0] += 1
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            jd._hold_back(replica, crosses)
+        finally:
+            sys.settrace(None)
+        assert len(replica["not_raised"]) == 650 and replica["replica_drift"] == []
+        assert {tuple(e["not_read"][0].items()) for e in replica["not_raised"]} == {
+            (("rank", 1), ("column", "extra_json"), ("step", 0))}
+        lines.append(counted[0])
+    assert lines[0] == lines[1], lines

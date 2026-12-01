@@ -386,7 +386,10 @@ class RankCross:
         # Of the columns the comparisons read (`evidence.CROSS_RANK_COLUMNS`), those the store's reader could not read
         # on some records: column to [records, lowest step, highest step].
         self.unread: dict[str, list[int]] = {}
-        self.unread_rows: dict[Any, set[int]] = {}  # attempt: the steps of its rows whose extra_json was not read
+        # Of the rows whose extra_json was not read, what `_hold_back` needs, kept as they are noted so that its check
+        # costs the same however many there are: each attempt's lowest such step, and the steps of all of them.
+        self.unread_low: dict[Any, int] = {}
+        self.unread_steps: set[int] = set()
 
     def reached(self, record: Mapping[str, Any]) -> None:
         step = record["step"]
@@ -403,14 +406,18 @@ class RankCross:
 
     def note_unread(self, records: Iterable[Mapping[str, Any]], column: str) -> None:
         """Counts the records of `records` whose `column` the store's reader could not read (`unread`), and keeps
-        each such extra_json row's attempt and step (`unread_rows`), which `_hold_back` reads."""
+        what `_hold_back` reads of each such extra_json row (`unread_low`, `unread_steps`)."""
         for record in records:
             mark, step = record.get(COLUMNS_NOT_READ), record.get("step")
             if isinstance(mark, ColumnsNotRead) and column in mark and isinstance(step, int):
                 seen = self.unread.setdefault(column, [0, step, step])
                 seen[0], seen[1], seen[2] = seen[0] + 1, min(seen[1], step), max(seen[2], step)
                 if column == "extra_json":
-                    self.unread_rows.setdefault(record.get("attempt", 0), set()).add(step)
+                    attempt = record.get("attempt", 0)
+                    low = self.unread_low.get(attempt)
+                    if low is None or step < low:
+                        self.unread_low[attempt] = step
+                    self.unread_steps.add(step)
 
     def progress(self) -> list[tuple[int, int, frozenset[str]]]:
         """Each attempt's first step, newest step and launches, in the order the attempts came."""
@@ -709,40 +716,61 @@ def _object(ranks: Mapping[int, RankCross], replica: RunReplica, tolerance: floa
     return {"duplicate_batches": duplicates, "ranks_compared": compared, "replica": replica_object}
 
 
-def _hold_back(replica_object: dict[str, Any], ranks: Mapping[int, RankCross]) -> None:
-    """Raises no drift from the ranks' observations at a launch, group and step whose comparison needed a row the
-    store's reader could not read (extra_json), and says each so in `not_raised`. What the comparison at launch L,
-    group G and step S reads (`_ReplicaObservations.feed`): every rank's rows at step S, which hold the observations
-    and any gathered spread that covers the step; and, for each rank of G, the row that made the attempt keeping L
-    for it, the first of its observations to name L (a rank's later attempt under L is set aside). A row not read at
-    step S, of any rank, or a row not read of a rank of G in an attempt that came before the one keeping L for it
-    (that row may have named L first: `fixtures/replica/no_incident_cases.json`,
-    `launch_read_from_an_earlier_start`), withholds the drift; a row not read anywhere else never does. Each entry
-    withheld moves from `replica_drift` to `not_raised` (its `attribution` with it), with `not_read`: the rank, the
-    column and the step of each row that withheld it."""
-    unread = {rank: cross.unread_rows for rank, cross in ranks.items() if cross.unread_rows}
-    if not unread:
-        return
+class _Gaps:
+    """For `_hold_back`: each rank's rows whose extra_json was not read, as the comparison of one launch, group and
+    step would have read them (`_ReplicaObservations.feed`). Made once a look from what each `RankCross` kept as its
+    rows were noted, so that each entry's check costs a constant per rank with such rows, however many rows."""
 
-    def gaps(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
-        step, launch, group = entry.get("step"), entry.get("launch"), list(entry.get("group") or ())
+    def __init__(self, ranks: Mapping[int, RankCross]) -> None:
+        self.ranks: dict[int, tuple[RankCross, list[Any], dict[Any, int]]] = {}
+        for rank, cross in ranks.items():
+            if not cross.unread_steps:
+                continue
+            order = list(cross.attempts)
+            lowest: list[Any] = [None]  # lowest[i]: the lowest step not read in the attempts before order[i]
+            for attempt in order:
+                low, held = cross.unread_low.get(attempt), lowest[-1]
+                lowest.append(low if held is None or (low is not None and low < held) else held)
+            keeper: dict[Any, int] = {}  # launch: where the attempt keeping it for this rank is in `order`
+            for at, attempt in enumerate(order):
+                for launch in cross.attempts[attempt][2]:
+                    keeper.setdefault(launch, at)
+            self.ranks[rank] = (cross, lowest, keeper)
+
+    def rows(self, launch: Any, group: list[int] | None, step: Any) -> list[dict[str, Any]]:
+        """The rows not read that the comparison of `launch`, `group` (None: not known, so every rank may be in it)
+        and `step` reads: a row at `step`, of any rank, of any attempt (with its extra_json not read, it may have held
+        a gathered spread covering the step, which a reader takes from extra_json too, so none is known to be set
+        aside); and, of a rank of the group, the lowest row of an attempt before the one keeping `launch` for it (it
+        may have named the launch first)."""
         found: list[dict[str, Any]] = []
-        for rank, rows in sorted(unread.items()):
-            if any(step in steps for steps in rows.values()):
+        for rank, (cross, lowest, keeper) in sorted(self.ranks.items()):
+            kept = keeper.get(launch)
+            if step in cross.unread_steps:
                 found.append({"rank": rank, "column": "extra_json", "step": step})
-                continue
-            if rank not in group:
-                continue
-            order = list(ranks[rank].attempts)
-            keeping = next((a for a in order if launch in ranks[rank].attempts[a][2]), None)
-            earlier = sorted(s for a in (order[:order.index(keeping)] if keeping is not None else ()) for s in rows.get(a, ()))
-            if earlier:
-                found.append({"rank": rank, "column": "extra_json", "step": earlier[0]})
+            elif kept is not None and (group is None or rank in group) and lowest[kept] is not None:
+                found.append({"rank": rank, "column": "extra_json", "step": lowest[kept]})
         return found
 
+
+def _hold_back(replica_object: dict[str, Any], ranks: Mapping[int, RankCross]) -> None:
+    """Raises no drift from the ranks' observations at a launch, group and step whose comparison needed a row the
+    store's reader could not read (extra_json), and lists the steps that row left not compared. What the comparison
+    at launch L, group G and step S reads (`_ReplicaObservations.feed`, `_Gaps.rows`): every rank's rows at step S,
+    which hold the observations and any gathered spread that covers the step (a row whose extra_json was not read may
+    hold one, since a reader takes `replica_spread` and its scope from extra_json too, so it always counts); and, for
+    each rank of G, the rows of attempts that came before the one keeping L for it (one of them may have named L first:
+    `fixtures/replica/no_incident_cases.json`, `launch_read_from_an_earlier_start`). A row not read anywhere else
+    never counts. Each drift withheld moves from `replica_drift` to `not_raised` (its `attribution` with it), and
+    each step entry left insufficient or not established by such a row is listed under `not_compared_unread`, each
+    with `not_read`: the rank, the column and the step of each row."""
+    gaps = _Gaps(ranks)
+    if not gaps.ranks:
+        return
     kept, held = [], []
     for entry in replica_object.get("replica_drift") or ():
-        rows = gaps(entry) if isinstance(entry, Mapping) and entry.get("source") == "replica" else []
+        rows = (gaps.rows(entry.get("launch"), list(entry.get("group") or ()), entry.get("step"))
+                if isinstance(entry, Mapping) and entry.get("source") == "replica" else [])
         if rows:
             held.append({**entry, "not_read": rows})
         else:
@@ -755,6 +783,16 @@ def _hold_back(replica_object: dict[str, Any], ranks: Mapping[int, RankCross]) -
             replica_object["attribution"] = [
                 e for e in replica_object["attribution"] if not isinstance(e, Mapping)
                 or (e.get("step"), e.get("launch"), tuple(e.get("group") or ())) not in gone]
+    open_steps = []
+    for entry in replica_object.get("steps") or ():
+        if not isinstance(entry, Mapping) or entry.get("coverage") not in ("insufficient", "not_established"):
+            continue
+        group = entry.get("group")
+        rows = gaps.rows(entry.get("launch"), list(group) if isinstance(group, list) else None, entry.get("step"))
+        if rows:
+            open_steps.append({**entry, "not_read": rows})
+    if open_steps:
+        replica_object["not_compared_unread"] = open_steps
 
 
 def cross_rank_object(ranks: Mapping[int, RankCross], tolerance: float) -> dict[str, Any]:
@@ -1286,10 +1324,10 @@ class Judge:
     def made_with(self) -> dict[str, Any]:
         """What the cross-rank functions read besides the records (`compare_replicas`'s `tolerance`, the judge's
         `drift_tolerance`; `detect_duplicate_batches`'s window, a constant): part of the object's mark."""
-        # `columns_not_read`: the object says which ranks' columns could not be read (1, since Nov 30, 2026), and withholds
-        # a drift only where its comparison needed a row not read (2, since Dec 1, 2026), so one made before is made
-        # again at the first look.
-        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 2}
+        # `columns_not_read`: the object says which ranks' columns could not be read (1, since Nov 30, 2026), withholds a
+        # drift only where its comparison needed a row not read (2), and lists the steps such a row left not compared
+        # (3, both since Dec 1, 2026), so one made before is made again at the first look.
+        return {"drift_tolerance": self.tolerance, "duplicate_window": DUPLICATE_WINDOW, "columns_not_read": 3}
 
     def _object_covers_reports(self, run: str, run_folder: Path) -> bool:
         """At the first look: whether the run's status holds a cross-rank object whose mark is what this judge would
