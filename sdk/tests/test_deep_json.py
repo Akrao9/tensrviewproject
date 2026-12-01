@@ -233,10 +233,55 @@ ADVERSARIAL = {
     "an unclosed string of escaped quotes": lambda n: "[" * 101 + '"' + (BACKSLASH + '"') * n,
     "a run of backslashes": lambda n: "[" * 101 + '"' + BACKSLASH * (2 * n),
     "quotes": lambda n: "[" * 101 + '"' * (2 * n),
+    "a quote and a bracket in turn": lambda n: "[" * 101 + '"[' * n,
     "brackets inside a string": lambda n: "[" * 101 + '"' + "[{" * n + '"' + "]" * 101,
     "brackets nested deep": lambda n: "[" * n + "]" * n,
     "brackets never closed": lambda n: "[" * (2 * n),
 }
+
+
+def _python_lines(text) -> int:
+    """How many lines of Python `jsontext` runs to read `text`: the same at every length when it has no loop of its
+    own, every pass over the text being one call of a built-in."""
+    counted = [0]
+    module = jsontext.__file__
+
+    def tracer(frame, event, arg):
+        if frame.f_code.co_filename != module:
+            return None
+        if event == "line":
+            counted[0] += 1
+        return tracer
+
+    sys.settrace(tracer)
+    try:
+        jsontext.loads(text)
+    except ValueError:
+        pass
+    finally:
+        sys.settrace(None)
+    return counted[0]
+
+
+@pytest.mark.parametrize("name", list(ADVERSARIAL))
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text", "bytes"])
+def test_reading_adversarial_text_is_linear_by_its_counted_work(name, as_bytes):
+    """The work of the scan, counted, not timed: the same lines of Python at 1,000 and at 16,000 repeats (each pass a
+    built-in's, which CPython makes in one pass over its input), and the two steps that make an object an element
+    given no more elements than the text has brackets (and one more piece). Before Nov 30, 2026 a text of quotes
+    alone made one piece a quote."""
+    lines, sizes = [], []
+    for n in (1_000, 16_000):
+        text = ADVERSARIAL[name](n)
+        brackets = sum(text.count(c) for c in "[]{}")
+        given = text.encode() if as_bytes else text
+        lines.append(_python_lines(given))
+        found: list[int] = []
+        jsontext.depth_over(given, sizes=found)
+        pieces, steps = found
+        assert pieces <= brackets + 2 and steps <= brackets, (name, n, pieces, steps, brackets)
+        sizes.append(found)
+    assert lines[0] == lines[1], (name, lines)
 
 
 def _best(text, repeat: int = 5) -> float:
@@ -252,16 +297,18 @@ def _best(text, repeat: int = 5) -> float:
 
 
 @pytest.mark.parametrize("name", list(ADVERSARIAL))
-@pytest.mark.parametrize("as_bytes", [False, True], ids=["text", "bytes"])
-def test_reading_adversarial_text_costs_time_linear_in_its_length(name, as_bytes):
-    """Four times the text takes about four times as long (a quadratic scan takes sixteen): the best of five reads
-    at 200,000 and 800,000 repeats, compared with each other, never with a fixed time. Before Nov 30, 2026 the first
-    case took 1.2 s at 10,000 escaped quotes and 19 s at 40,000."""
-    small, large = (ADVERSARIAL[name](n) for n in (200_000, 800_000))
-    if as_bytes:
-        small, large = small.encode(), large.encode()
-    ratio = _best(large) / max(_best(small), 1e-6)
-    assert ratio < 8, f"{name}: {ratio:.1f} times as long for four times the text"
+def test_reading_adversarial_text_sixteen_times_as_long_takes_less_than_64_times_the_time(name):
+    """A backstop against a gross regression only, which a loaded runner cannot flip and a quadratic scan fails in
+    seconds: sixteen times the text (1,000 and 16,000 repeats) takes under 64 times the time, the shorter text's best
+    of five reads against one read of the longer, or the best of three when that one is over; linear is about 16. The scan before Nov 30, 2026 took 273 times as long for sixteen times an unclosed string of
+    escaped quotes (2,000 and 32,000, Apple M1 Pro; 1.15 s at 10,000), and its counted lines were the same at both
+    lengths (14), the regular expression's own steps not being lines; this test fails on it in about 10 s."""
+    small, large = (ADVERSARIAL[name](n) for n in (1_000, 16_000))
+    base = max(_best(small), 1e-6)
+    taken = _best(large, repeat=1)
+    if taken >= 64 * base:  # a slow moment, or a scan that is not linear: two more reads decide
+        taken = min(taken, _best(large, repeat=2))
+    assert taken < 64 * base, f"{name}: {taken / base:.1f} times as long for sixteen times the text"
 
 
 def _depth(value) -> int:

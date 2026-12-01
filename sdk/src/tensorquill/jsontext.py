@@ -38,14 +38,20 @@ class DeepJSONError(ValueError):
     """JSON text nested deeper than `DEPTH_LIMIT` levels: refused as not readable, before it is parsed."""
 
 
-def depth_over(text: str | bytes | bytearray, limit: int = DEPTH_LIMIT) -> bool:
+def depth_over(text: str | bytes | bytearray, limit: int = DEPTH_LIMIT, sizes: list[int] | None = None) -> bool:
     """Whether `text`'s brackets, outside its strings, nest more than `limit` levels deep: more brackets opened
     than closed at some point (text that never closes them is not JSON either). Each step is one pass of a
     built-in over the bytes (`bytes.replace`, `translate`, `split`, `itertools.accumulate`), with no regular
-    expression and nothing that goes back: an escaped backslash, then an escaped quote, is removed, so that every
-    quote left opens or closes a string; everything but quotes and brackets is dropped; the brackets between every
-    other quote are inside strings and dropped too (an unclosed last string runs to the end); and the running depth
-    of what is left is counted."""
+    expression, no loop in Python and nothing that goes back: an escaped backslash, then an escaped quote, is
+    removed, so that every quote left opens or closes a string; everything but quotes and brackets is dropped; two
+    quotes side by side are dropped (an empty string, or one string's end and the next one's start: either way no
+    bracket is between them and every later quote keeps its place in the count), so that the quotes left are at
+    most one more than the brackets; the brackets between every other quote are inside strings and dropped too (an
+    unclosed last string runs to the end); and the running depth of what is left is counted. Only the last two
+    steps make an object an element, and each is given no more elements than the text has brackets (and one more
+    piece): `sizes`, when given, gets those two counts, the pieces between quotes and the brackets outside strings
+    (`tests/test_deep_json.py` holds them). Before Nov 30, 2026 the pieces were one a quote, so a text of quotes
+    alone made a list as long as itself, which took 8 to 10 times as long for four times the text on Linux."""
     if isinstance(text, (bytes, bytearray)):
         data = bytes(text)
         found = json.detect_encoding(data)  # as json.loads reads bytes: UTF-8, or UTF-16 or 32 by their zero bytes
@@ -55,8 +61,11 @@ def depth_over(text: str | bytes | bytearray, limit: int = DEPTH_LIMIT) -> bool:
         data = text.encode("utf-8", "surrogatepass")
     if b"\\" in data:
         data = data.replace(b"\\\\", b"").replace(b'\\"', b"")
-    data = data.translate(None, _DROP)
-    steps = b"".join(data.split(b'"')[0::2]).translate(_STEP)
+    data = data.translate(None, _DROP).replace(b'""', b"")
+    pieces = data.split(b'"')
+    steps = b"".join(pieces[0::2]).translate(_STEP)
+    if sizes is not None:
+        sizes[:] = [len(pieces), len(steps)]
     return max(map(operator.sub, itertools.accumulate(steps), itertools.count(1)), default=0) > limit
 
 
