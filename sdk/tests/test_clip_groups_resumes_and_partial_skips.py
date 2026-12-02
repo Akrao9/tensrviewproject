@@ -402,7 +402,8 @@ def test_the_all_ranks_view_carries_both_counts_as_written():
                       {"rank": 2}])
     said = ev._dropped_rows_said(status)
     assert said == {"rows_not_newer": {"rows": 15, "late_steps_confirmed": 12, "rank_ranges": "0-1",
-                                       "includes_replays": True, "note": ev.rows_not_newer_note(15, 12)}}
+                                       "includes_replays": True, "note": ev.rows_not_newer_note(15, 12),
+                                       "repeated_steps_note": ev.REPEATS_NOT_SEEN}}
     combined = ev.combine_rank_evidence({0: {"rank": 0, "incidents": [], "last_step": 59}}, status=status)
     assert combined["watchdog"]["rows_not_newer"] == said["rows_not_newer"]
     assert "dropped_rows" not in combined["watchdog"]  # never added to the rows dropped
@@ -421,7 +422,7 @@ def test_one_rank_s_evidence_carries_its_own_counts(tmp_path):
     status["ranks"][1]["rows_not_newer"] = 40  # rank 1's, not this rank's
     evidence = ev._report_evidence(run / "rank=0", ev.read_server_report(run / "rank=0"), status)
     assert evidence["watchdog"]["rows_not_newer"] == {"rows": 12, "late_steps_confirmed": 12, "includes_replays": True,
-                                                      "note": SENTENCE}
+                                                      "note": SENTENCE, "repeated_steps_note": ev.REPEATS_NOT_SEEN}
     assert ev._rank_dropped_rows_said(status, 1)["rows_not_newer"]["note"] == ev.rows_not_newer_note(40, 0)
 
 

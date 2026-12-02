@@ -105,3 +105,25 @@ def test_the_late_row_counts_of_a_real_server_reach_the_evidence_readers(tmp_pat
     block = (evidence.get("watchdog") or {}).get("rows_not_newer")
     assert isinstance(block, dict) and (block.get("rows"), block.get("late_steps_confirmed")) == (12, 12), evidence.get("watchdog")
     assert "lower bound" in block["note"] and "not a number of steps lost" in block["note"], block["note"]
+
+
+@pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
+def test_a_step_repeated_within_one_attempt_is_said_beside_the_rows_not_newer(tmp_path):
+    """A rank writes step 9 twice in one attempt. The server stores the first row only, so the judge never
+    sees the repeat and `repeated_steps` reads `checked` with no incident; a replay after a lost
+    acknowledgement gives the same count on a healthy run, so the kind is not made `unavailable`: the
+    block of rows not newer says what they may hide (until Dec 2, 2026 it did not)."""
+    from test_wave_ad_seams import _row
+
+    rows = [_row(step, grad_norm=1.0) for step in range(10)] + [_row(9, grad_norm=1.0)] + [
+        _row(step, grad_norm=1.0) for step in range(10, 21)]
+    report, stored, folder = _live(tmp_path, rows)
+    assert len(stored) == 21 and [i["kind"] for i in report.get("incidents", [])] == []
+    status = ev.read_watchdog(folder.parent / "watchdog.json")
+    evidence = ev._report_evidence(folder, ev.read_server_report(folder), status)
+    assert evidence["kind_checks"]["repeated_steps"]["value"] == "checked"
+    block = evidence["watchdog"]["rows_not_newer"]
+    assert block["rows"] == 1 and block["repeated_steps_note"] == ev.REPEATS_NOT_SEEN
+    assert "repeated_steps" in block["repeated_steps_note"] and "sent again" in block["repeated_steps_note"]
+    view = ev.combine_rank_evidence({0: {**evidence, "last_step": 20}}, status=status)
+    assert view["watchdog"]["rows_not_newer"]["repeated_steps_note"] == ev.REPEATS_NOT_SEEN

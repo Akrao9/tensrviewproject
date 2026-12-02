@@ -8529,14 +8529,28 @@ def _rows_not_newer(entries: Iterable[Any]) -> dict[str, Any] | None:
     return {"rows": rows, **({"late_steps_confirmed": late} if late else {}), "ranks": sorted(ranks)}
 
 
+# What the rows not stored as not newer hide from `repeated_steps` (said beside the page's sentence, not in it).
+REPEATS_NOT_SEEN = (
+    "A step written twice within one attempt is among such rows: the server stored its first row only, so"
+    " repeated_steps, judged from the stored rows, does not see the repeat, and it is not told apart from a row sent"
+    " again (a sender's replay after a lost acknowledgement or a restart)."
+)
+
+
 def _rows_not_newer_said(found: Mapping[str, Any], *, ranges: bool) -> dict[str, Any]:
     """The `rows_not_newer` block of a `watchdog` block (WAVE_AE_CONTRACT.md, section 6): the
-    counts as the status wrote them, the ranks as ranges in the all-ranks view, and the note."""
+    counts as the status wrote them, the ranks as ranges in the all-ranks view, and the note.
+
+    And `repeated_steps_note` (`REPEATS_NOT_SEEN`, Dec 2, 2026): `repeated_steps` still reads
+    `checked`, since a replay from a sender whose acknowledgement was lost makes such rows on a
+    healthy run as often as a repeat does, and most of the server's own cases of them are replays;
+    an `unavailable` kind would read such a run `degraded`."""
     return {"rows": found["rows"],
             **({"late_steps_confirmed": found["late_steps_confirmed"]} if "late_steps_confirmed" in found else {}),
             **({"rank_ranges": _rank_ranges(found["ranks"], 8)} if ranges else {}),
             "includes_replays": True,
-            "note": rows_not_newer_note(found["rows"], found.get("late_steps_confirmed", 0))}
+            "note": rows_not_newer_note(found["rows"], found.get("late_steps_confirmed", 0)),
+            "repeated_steps_note": REPEATS_NOT_SEEN}
 
 
 def _dropped_rows_said(status: Mapping[str, Any] | None) -> dict[str, Any]:
