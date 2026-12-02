@@ -25,6 +25,7 @@ from torch.utils.checkpoint import checkpoint
 import tensorquill
 from tensorquill.capture import Router
 from tensorquill.evidence import MOE_KINDS, incident_summary, input_counts
+from _said import nothing_said
 
 EXPERTS, TOP_K = 8, 2
 
@@ -186,8 +187,7 @@ def test_a_refused_router_beside_a_counted_one_leaves_no_entry_and_no_history(tm
 
 
 def test_the_same_router_is_counted_through_its_inner_logits_or_an_indices_function(tmp_path):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
+    with nothing_said(RuntimeWarning):
         inner = _run(tmp_path / "a", CountsFirstRouter(16), {"router.w_g": Router(EXPERTS, TOP_K)})
         given = _run(tmp_path / "b", CountsFirstRouter(16),
                      {"router": Router(EXPERTS, TOP_K, indices=lambda out: out[2].nonzero()[:, -1])})
@@ -196,8 +196,7 @@ def test_the_same_router_is_counted_through_its_inner_logits_or_an_indices_funct
 
 
 def test_a_router_that_returns_indices_is_counted_as_before(tmp_path):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
+    with nothing_said(RuntimeWarning):
         records = _run(tmp_path, IndexRouter(16), {"router": Router(EXPERTS, TOP_K)})
     assert set(_routed(records)) == {120 * TOP_K}
 
@@ -335,8 +334,7 @@ def test_the_reason_names_the_router_and_both_fixes_in_every_place_it_is_printed
 
 
 def test_a_model_with_no_refused_router_writes_no_refusal(tmp_path):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
+    with nothing_said(RuntimeWarning):
         records = _run(tmp_path, IndexRouter(16), {"router": Router(EXPERTS, TOP_K)})
     assert not any("moe_refused" in r for r in records)
     evidence = tensorquill.build_evidence(records)
@@ -617,8 +615,7 @@ def test_in_eager_mode_anything_else_the_counting_raises_on_refuses_the_router(t
     ids=["int32", "uint8", "float16", "weights-then-logits"],
 )
 def test_what_was_counted_before_is_counted_as_before(tmp_path, make, spec, routed, compile_backend):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
+    with nothing_said(RuntimeWarning):
         records = _run(tmp_path, Emits(make), {"router": spec}, compile_backend=compile_backend)
     assert _routed(records) == [routed] * 4 and not any("moe_refused" in r for r in records)
 

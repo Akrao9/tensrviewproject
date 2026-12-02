@@ -26,6 +26,7 @@ from torch import nn
 import tensorquill
 from tensorquill.capture import Router
 from tensorquill.sink import JsonlSink
+from _said import nothing_said
 
 
 EXPERTS, TOP_K = 4, 2
@@ -209,8 +210,7 @@ def test_an_evaluation_batch_cannot_refuse_a_router(tmp_path):
     model = Net()
     model.router = Shifty()
     sink = tensorquill.MemorySink()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
+    with nothing_said(RuntimeWarning):
         session = tensorquill.init(model, sink=sink, routers={"router": Router(EXPERTS, TOP_K)}, every=1)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
         for step in range(3):

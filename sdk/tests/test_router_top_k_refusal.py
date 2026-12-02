@@ -14,6 +14,7 @@ import tensorquill
 from tensorquill.capture import Router
 
 from test_router_guard import COMPILED, EXPERTS, TOP_K, Emits, _refused, _routed, _run
+from _said import nothing_said
 
 
 # ==== Lane X1 (wave X): C06, its open part ========================================================
@@ -284,8 +285,7 @@ def test_c06_the_refusal_leaves_training_untouched_and_never_raises(tmp_path):
     ids=["top-2", "top-1", "top_k-equal"],
 )
 def test_c06_a_valid_top_k_is_counted_as_before(tmp_path, make, spec, routed, compile_backend):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
+    with nothing_said(RuntimeWarning):
         records = _run(tmp_path, Emits(make), {"router": spec}, compile_backend=compile_backend)
     assert _routed(records) == [routed] * 4 and not any("moe_refused" in r for r in records)
     assert all(r["moe_top_k"]["router"] == spec.top_k for r in records)

@@ -9,6 +9,7 @@ from torch.utils.checkpoint import checkpoint
 
 import tensorquill
 from tensorquill import probe as probe_mod
+from _said import nothing_said
 
 
 class _Routed(nn.Module):
@@ -253,8 +254,7 @@ def test_no_warning_when_the_models_optimizer_steps_too():
     other = torch.optim.SGD([nn.Parameter(torch.zeros(5, requires_grad=True))], lr=0.1)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     session = tensorquill.init(model, sink=tensorquill.MemorySink(), capture="full")
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with nothing_said():
         for _ in range(25):
             model(torch.randn(2, 4)).sum().backward()
             optimizer.step()

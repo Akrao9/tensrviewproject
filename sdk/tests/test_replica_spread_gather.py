@@ -33,6 +33,7 @@ import torch
 
 import tensorquill
 from tensorquill import distributed as D
+from _said import nothing_said
 
 needs_dist = pytest.mark.skipif(not torch.distributed.is_available(), reason="needs torch.distributed")
 
@@ -260,8 +261,7 @@ def test_sdk22_public_replica_spread_still_finds_drift_and_keeps_its_columns(mon
         return t
 
     _stand_in(monkeypatch, other=other)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # nothing to say: every parameter was read
+    with nothing_said():  # nothing to say: every parameter was read
         three = D.replica_spread([torch.ones(3), torch.ones(4)], object())
         two = D.replica_spread([torch.ones(3), torch.ones(4)], object(), projection=False)
     assert three.shape == (2, 3) and two.shape == (2, 2)

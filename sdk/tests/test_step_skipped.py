@@ -19,6 +19,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import tensorquill
 from tensorquill import capture as capture_module
 from tensorquill.flight import record_to_row, row_to_record
+from _said import nothing_said
 
 
 # ==== Lane AB3 ====================================================================================
@@ -292,8 +293,7 @@ def test_on_a_closed_session_a_wrong_skipped_does_what_a_wrong_lr_does():
     session.step()
     session.close()
     written, next_step = len(sink.records), session._next_step
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # no warning either: one would raise under `python -W error`
+    with nothing_said():  # no warning either: one would raise under `python -W error`
         session.step(lr="not a number")
         assert (len(sink.records), session._next_step) == (written, next_step)
         for wrong in (1, "yes", torch.tensor(True)):
@@ -311,8 +311,7 @@ def test_on_a_stopped_session_a_wrong_skipped_does_what_a_wrong_lr_does():
         warnings.simplefilter("ignore")  # the stop's own warning
         session, model = _stopped_session()
     first, committed, held = session._next_step, session._steps_committed, list(session._steps)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with nothing_said():
         session.step(lr="not a number")
         assert session._next_step == first + 1
         session.step(skipped=1)

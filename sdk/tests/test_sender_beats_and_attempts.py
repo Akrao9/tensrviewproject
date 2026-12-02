@@ -31,6 +31,7 @@ from torch import nn
 
 import tensorquill
 from tensorquill import capture
+from _said import nothing_said
 
 DEADLINE = 20.0  # seconds: a call that waits for good never returns, so a deadline is the only way to see it
 STOPPED = "capture_stopped"  # heartbeat key, contract 3
@@ -342,8 +343,7 @@ def test_contract1_a_refused_claim_is_sent_again_at_the_next_beat_silently(tmp_p
     Nothing is printed or raised, the stream still opens, and training goes on. Guard."""
     server = _beat_server(fail_beats=2)
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        with nothing_said():
             session, model = _streamed(server, tmp_path / "w1-claim.rank0.jsonl", heartbeat_seconds=0.2)
             _train(model, 5)
             claimed = server.wait_for(lambda beats: any(b.get("attempt") == session.attempt for b in beats))

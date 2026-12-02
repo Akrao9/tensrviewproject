@@ -22,6 +22,7 @@ import tensorquill
 from tensorquill import identity
 from tensorquill.evidence import load_records
 from tensorquill.sink import MemorySink
+from _said import nothing_said
 
 MOST = 2**63 - 1
 
@@ -137,8 +138,7 @@ def test_a_closed_session_still_returns_without_raising_for_a_wrong_step():
     model, session = _session(sink)
     _train(model, session)
     session.close()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with nothing_said():
         session.step(step=2.0)
     assert len(sink.records) == 1
 

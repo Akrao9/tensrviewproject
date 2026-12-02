@@ -20,6 +20,7 @@ import tensorquill
 from tensorquill import manifest
 from tensorquill import manifest as _manifest
 from tensorquill.manifest import find_manifest
+from _said import nothing_said
 
 
 # ==== Wave AO, lane AO-1: BUG-06 ==================================================================
@@ -107,8 +108,7 @@ def test_a_run_id_from_the_environment_is_made_to_fit_with_a_warning(tmp_path, m
 @pytest.mark.parametrize("run_id", ["run-slurm1234.0", "exp 1", "résumé_7", "a..b", "...x", "UPPER-lower_09"])
 def test_a_run_id_that_stays_in_the_folder_is_taken_as_given(tmp_path, monkeypatch, run_id):
     work = _work_folder(tmp_path, monkeypatch)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
+    with nothing_said(RuntimeWarning):
         with tensorquill.init(nn.Linear(2, 2), run_id=run_id, project="p", heartbeat_seconds=None) as session:
             pass
     assert session.run.run_id == run_id
