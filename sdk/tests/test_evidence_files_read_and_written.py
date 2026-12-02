@@ -10,9 +10,12 @@ import os
 import threading
 from pathlib import Path
 
+import pytest
+
 import tensorquill
 from tensorquill import compact, mcp_server
 from tensorquill import evidence as ev
+from tensorquill.identity import MalformedRecordError
 from tensorquill.trigger import Trigger
 
 
@@ -118,6 +121,24 @@ def test_a_torn_line_in_the_middle_is_skipped_counted_and_said(tmp_path, monkeyp
     # MCP already read whole lines and said how many it left out.
     listed = mcp_server.list_incidents(mcp_server.Source(capture), {})
     assert listed["source"]["lines_left_out"] == 1 and [i["kind"] for i in listed["incidents"]] == ["non_finite"]
+
+
+def test_load_records_reads_past_a_line_that_is_not_a_json_object_as_read_jsonl_does(tmp_path):
+    """Until Dec 2, 2026 `load_records` raised ValueError on the first such line anywhere in the file;
+    its callers caught it and read the file again, and `scalar_series` and a script calling it did not."""
+    whole = [json.dumps({"run_id": "r", "rank": 0, "step": s, "grad_norm": 1.0}) for s in range(5)]
+    capture = tmp_path / "r.rank0.jsonl"
+    capture.write_bytes("\n".join([whole[0], '{"run_id": "r", "st', whole[1], "5", whole[2], "[1, 2]", whole[3]]).encode()
+                        + b"\n\xff\xfe not text\n" + whole[4].encode() + b'\n{"run_id": "r", "rank": 0, "st')
+    records, left_out = ev.read_jsonl(capture)
+    assert [r["step"] for r in records] == [0, 1, 2, 3, 4] and left_out == 5
+    assert ev.load_records(capture, all_attempts=True) == records
+    assert ev.load_records(capture) == records
+    assert ev.load_records(capture, rank=1) == []
+    # A whole record whose identity is not valid still refuses the file, with its line.
+    capture.write_text(whole[0] + '\n{"run_id": "r", "rank": 0, "step": -1}\n', encoding="utf-8")
+    with pytest.raises(MalformedRecordError, match="line 2"):
+        ev.load_records(capture)
 
 
 def test_a_last_line_being_written_is_counted_and_a_whole_one_without_newline_is_read(tmp_path):

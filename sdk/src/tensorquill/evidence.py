@@ -3649,6 +3649,11 @@ def load_records(
     needs `pyarrow` (`pip install pyarrow`) and gives the same dicts as the
     `.jsonl` file the parts were streamed from.
 
+    A line of a `.jsonl` file that is not a JSON object (one torn by a killed process, a last line
+    still being written) is left out, and the records after it are read, as `read_jsonl` reads the
+    file; `read_jsonl` also says how many lines were left out. Until Dec 2, 2026 such a line raised
+    `ValueError` here.
+
     `rank` keeps one rank's records. When a job resumed from an earlier checkpoint under
     the same run ID, the records the later attempt replaced are left out (see
     `resolve_attempts`); `all_attempts=True` returns everything that was written.
@@ -3676,12 +3681,7 @@ def load_records(
         elif path.suffix == ".parquet":
             records = _checked_part(path)
         else:
-            records = []
-            for number, line in enumerate(read_records(path)[0].decode("utf-8").splitlines(), 1):
-                if line.strip():
-                    record = _json_loads(line)
-                    check_identity(record, in_file(path, number))
-                    records.append(record)
+            records, _ = read_jsonl(path)  # a line that is not a JSON object is left out, as it reads them
     else:
         records = []
         for index, item in enumerate(source):

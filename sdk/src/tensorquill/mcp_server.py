@@ -63,6 +63,7 @@ from .evidence import (
     SERVER_KINDS,
     _attention_values,
     _discover_rank_folders,
+    _load_counted,  # a capture's records and its lines that are not a JSON object
     _parquet_parts,
     _router_total,  # the detectors' rule for a router's counts on a record (wave AP, AO-05)
     rank_number,  # the one reader of `rank=<n>`: ASCII digits (lane X5, DET-17: `isdecimal()` took `rank=٣`)
@@ -310,13 +311,12 @@ class Source:
 
         def read() -> tuple[list[dict[str, Any]], int]:
             try:
-                try:
-                    return load_records(path, all_attempts=True, scalars=True), 0
-                except MalformedRecordError:
-                    raise
-                except ValueError:  # a job that is still running may be in the middle of a line
-                    records, skipped = _complete_lines(path)
-                    return load_records(records, all_attempts=True, scalars=True), skipped
+                records, left_out = _load_counted(path, None, scalars=True)
+                if not left_out:
+                    return records, 0
+                # A job that is still running may be in the middle of a line.
+                records, skipped = _complete_lines(path)
+                return load_records(records, all_attempts=True, scalars=True), skipped
             except MalformedRecordError as error:
                 # The error's own text: the field, the value and the line (section 1).
                 raise ToolError(str(error)) from None

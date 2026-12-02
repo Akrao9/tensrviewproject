@@ -188,8 +188,8 @@ def test_a_cut_member_is_one_line_left_out_for_every_whole_file_reader(tmp_path)
     path.write_bytes(first + second[: len(second) // 2] + second)
     records, left_out = evidence.read_jsonl(path)
     assert [r["step"] for r in records] == list(range(10)) and left_out == 1
-    with pytest.raises(ValueError):  # as for a torn line: callers read the whole lines and count it
-        evidence.load_records(path)
+    # As read_jsonl reads it, the cut member left out (it raised ValueError until Dec 2, 2026).
+    assert [r["step"] for r in evidence.load_records(path)] == list(range(10))
     assert evidence.build_evidence(path)["lines_left_out"] == 1
     found, skipped = mcp_server._complete_lines(path)
     assert len(found) == 10 and skipped == 1

@@ -112,18 +112,17 @@ def _is_step(value: Any) -> bool:
 
 def _read_local(path: Path) -> tuple[list[dict[str, Any]], bool]:
     """Every record of a `.jsonl` file, and whether a line that is not whole was left out."""
-    from .evidence import _Tail, load_records
+    from .evidence import _load_counted, _Tail
 
-    try:
-        return load_records(path, all_attempts=True), False
-    except MalformedRecordError:
-        raise  # a record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1)
-    except ValueError:
-        # A line the job is still writing, or one torn by a killed process: the whole lines are
-        # read, as the watcher reads them, and the result says so.
-        tail = _Tail(Path(path), None)
-        tail.poll()
-        return tail.records, True
+    # A record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1): it raises here.
+    records, left_out = _load_counted(path, None)
+    if not left_out:
+        return records, False
+    # A line the job is still writing, or one torn by a killed process: the whole lines are read, as
+    # the watcher reads them, and the result says so.
+    tail = _Tail(Path(path), None)
+    tail.poll()
+    return tail.records, True
 
 
 def _rank_of(record: Mapping[str, Any]) -> int:
@@ -1322,34 +1321,25 @@ def _step_records(path: str | Path | list[str], rank: int) -> tuple[list[dict[st
     attempt's in the order read, so the order `first_divergence` reads from them is the whole
     stream's: once a rollback has left out every training record of an older attempt, its late
     scalar-only point would otherwise come after the newer attempt's records and stand (BUG-20)."""
-    from .evidence import load_records, resolve_attempts_across
+    from .evidence import _load_counted, resolve_attempts_across
 
+    # A record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1): it raises here.
+    # `left_out` counts a `.jsonl` file's lines that are not a JSON object (0 for a store's parts).
     if isinstance(path, (list, tuple)):
         per_file: list[list[dict[str, Any]]] = []  # each file's own order kept (contract 1, lane W3)
         seen: set[str] = set()
         torn = False
         for one in path:
-            try:
-                found = load_records(one, rank=rank, all_attempts=True, scalars=True)
-            except MalformedRecordError:
-                raise  # a record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1)
-            except ValueError:
-                source = Path(one)
-                if source.is_dir() or source.suffix == ".parquet":
-                    raise
-                found = _whole_lines(source, rank)
+            found, left_out = _load_counted(one, rank, scalars=True)
+            if left_out:
+                found = _whole_lines(Path(one), rank)
                 torn = True
             per_file.append(_not_read_yet(found, seen))
         return resolve_attempts_across(per_file), torn
-    try:
-        return _in_stream_order(load_records(path, rank=rank, all_attempts=True, scalars=True)), False
-    except MalformedRecordError:
-        raise  # a record that is not valid refuses the input (WAVE_AF_CONTRACT.md, section 1)
-    except ValueError:
-        source = Path(path)
-        if source.is_dir() or source.suffix == ".parquet":
-            raise
-        return _in_stream_order(_whole_lines(source, rank)), True
+    every, left_out = _load_counted(path, rank, scalars=True)
+    if left_out:
+        return _in_stream_order(_whole_lines(Path(path), rank)), True
+    return _in_stream_order(every), False
 
 
 def _in_stream_order(every: list[dict[str, Any]]) -> list[dict[str, Any]]:
