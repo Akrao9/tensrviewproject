@@ -7152,7 +7152,7 @@ def init(
             (an `nn.Linear` alone) is summarized under its class name (`"Linear"`). Or module
             names, or a `(name, module) -> bool` filter; `()` for none.
         routers: MoE router module names mapped to their expert count or a `Router`. Or `"auto"`
-            (opt-in): the routers of a Hugging Face model class in TensorQuill's router registry
+            (opt-in; any other string raises `ValueError`): the routers of a Hugging Face model class in TensorQuill's router registry
             (`router_registry`: Mixtral, OLMoE, Qwen2-MoE, Qwen3-MoE, DeepSeek-V3, Granite-MoE), matched
             exactly by the class's module and name, with `n_experts` and `top_k` read from
             `model.config`. Worked out here, before any hook, and logged once on the `tensorquill` logger
@@ -7365,6 +7365,11 @@ def init(
     """
     if not isinstance(pinned_flush, bool):
         raise ValueError(f"pinned_flush must be True or False, not {pinned_flush!r}")
+    if isinstance(routers, str) and routers != "auto":
+        # Any other string was taken for a mapping and raised AttributeError ('str' object has no attribute
+        # 'items') from deep inside `init`.
+        raise ValueError(f'routers must be "auto", or a mapping of router module names to their expert count or a '
+                         f"Router, not the string {routers!r}")
     compress = _compress_form(compress, sink)
     min_free_bytes = _min_free_bytes(min_free_bytes)
     if capture is not None:

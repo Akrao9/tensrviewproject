@@ -98,3 +98,24 @@ def test_logs_step_rule_and_its_message_are_unchanged():
             session.log({"a": 1.0}, step=-1)
     finally:
         session.close()
+
+
+# ---- routers= given a string other than "auto" -----------------------------------------------------
+#
+# Any other string was taken for a mapping and raised AttributeError ('str' object has no attribute
+# 'items') from deep inside `init`. It is refused with words that say what is taken, before anything
+# is opened.
+
+
+@pytest.mark.parametrize("value", ["foo", "Auto", "auto ", ""])
+def test_init_refuses_a_routers_string_other_than_auto(tmp_path, monkeypatch, value):
+    with pytest.raises(ValueError, match=r'^routers must be "auto", or a mapping of router module names'):
+        _init_in(tmp_path, monkeypatch, routers=value)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("capture", [None, "full", "routers"])
+def test_the_refusal_comes_whatever_the_capture_mode(tmp_path, monkeypatch, capture):
+    with pytest.raises(ValueError, match=r"not the string 'foo'"):
+        _init_in(tmp_path, monkeypatch, routers="foo", capture=capture)
+    assert list(tmp_path.iterdir()) == []
