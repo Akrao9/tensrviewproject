@@ -1664,8 +1664,14 @@ def weight_norm_trends(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     Numbers only, with no threshold and no incident: steady growth, and shrinkage under
     weight decay, are normal in a healthy run, and a cutoff for "too much" needs real
     failing runs to set (OLMo 2's embedding shrinkage is the case to look for). Parameters
-    are grouped by name into embeddings, norms, biases and matrices. Returns None with
-    fewer than two weight checks.
+    are grouped by name into embeddings, norms, biases and matrices.
+
+    The first recorded norm is the first weight check of the latest attempt (Dec 2, 2026; the
+    first of the run before): the first check after a reload is the new baseline, as for
+    `weight_jumps`, since the weights a reload brings are not growth from the first attempt's
+    (a ratio of 50 in the case that showed it). So the change since the start of the run is not
+    given once a run has resumed. Returns None with fewer than two weight checks in that
+    attempt. The records are read as resolved (one row a step), as `weight_jumps` reads them.
     """
     # A weight check as `weight_jumps` counts one (`_weight_check`): a `weight_norms` that is not an
     # object, or holds no norm the column carries, is none, so the last check is the last that holds one.
@@ -1746,7 +1752,8 @@ def weight_jumps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
 
     Two checks are compared only within one attempt: the first check after a reload is the new
     baseline, and the change across the reload is no jump (wave AJ, A10, the author's decision of
-    Nov 22). `checks` still counts every check. `weight_norm_trends` reads across reloads as before."""
+    Nov 22). `checks` still counts every check. `weight_norm_trends` starts again at a reload too
+    (Dec 2, 2026)."""
     rows = sorted(records, key=lambda r: r["step"])
     return _Measurements(_gradient_key(rows)).feed(rows).weight_jumps()
 
@@ -1847,7 +1854,8 @@ class _Measurements:
         self.past: dict[str, deque[float]] = {}
         self.lowest: dict[str, dict[str, Any]] = {}
         self.checks = 0
-        self.first_check: tuple[int, Mapping[str, Any]] | None = None
+        self.first_check: tuple[int, Mapping[str, Any]] | None = None  # the first of the latest attempt
+        self.attempt_checks = 0  # weight checks of the latest attempt
         self.last_check: tuple[int, Any, Mapping[str, Any]] | None = None  # step, attempt, norms
         self.best: dict[str, dict[str, Any]] = {}
         self.head_probes = 0
@@ -1905,9 +1913,11 @@ class _Measurements:
         norms = record["weight_norms"]
         self.checks += 1
         norms = dict(norms)  # its numbers, not the caller's map
-        if self.first_check is None:
-            self.first_check = (step, norms)
         before = self.last_check
+        if self.first_check is None or (before is not None and before[1] != record.get("attempt")):
+            self.first_check = (step, norms)  # a reload: the trends' baseline starts again here
+            self.attempt_checks = 0
+        self.attempt_checks += 1
         self.last_check = (step, record.get("attempt"), norms)
         if before is None or before[1] != record.get("attempt"):
             return
@@ -1988,7 +1998,7 @@ class _Measurements:
 
     def weight_trends(self) -> dict[str, Any] | None:
         """`weight_norm_trends`."""
-        if self.checks < 2 or self.first_check is None or self.last_check is None:
+        if self.attempt_checks < 2 or self.first_check is None or self.last_check is None:
             return None
         (first_step, first), (last_step, _, last) = self.first_check, self.last_check
         kinds: dict[str, list[tuple[str, float]]] = {}
