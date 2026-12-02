@@ -4218,7 +4218,13 @@ class Session:
         """
         if self._closed_call("step()"):
             if self._stopped and not self._closed and not self.auto_step:
-                self._count_stopped(step)  # the drift check's schedule goes on (`_count_stopped`)
+                # The drift check's schedule goes on (`_count_stopped`). A step that is no valid step
+                # counts as one given none: it raised TypeError here ("3" + 1), or left a float counter.
+                try:
+                    counted = None if step is None else _explicit_step(step)
+                except (TypeError, ValueError):
+                    counted = None
+                self._count_stopped(counted)
             return
         if self.auto_step:
             raise RuntimeError("step() is called automatically; pass auto_step=False to call it yourself")

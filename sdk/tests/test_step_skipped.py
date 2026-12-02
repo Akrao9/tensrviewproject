@@ -325,6 +325,23 @@ def test_on_a_stopped_session_a_wrong_skipped_does_what_a_wrong_lr_does():
     session.close()
 
 
+def test_on_a_stopped_session_a_wrong_step_is_counted_as_no_step_and_never_raised():
+    """A stopped session returns without raising for a wrong `step` too, and counts the step as one
+    given none: a text or a list raised TypeError out of the count ("3" + 1), and a float left the
+    counter a float."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the stop's own warning
+        session, model = _stopped_session()
+    first = session._next_step
+    with nothing_said():
+        for n, wrong in enumerate(("3", [3], 2.5, True, -1, 2**63), start=1):
+            session.step(step=wrong)
+            assert session._next_step == first + n and type(session._next_step) is int, wrong
+        session.step(step=50)
+        assert session._next_step == 51
+    session.close()
+
+
 def test_on_a_live_session_a_wrong_lr_and_a_wrong_skipped_are_both_refused():
     """The sessions that refuse one refuse the other. A wrong `skipped` is refused before anything of
     the step is recorded (no gradients read); a wrong `lr` is refused after the gradients are read,
