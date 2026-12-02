@@ -1281,6 +1281,40 @@ def _location(endpoint: str) -> str:
     raise ValueError(f"endpoint must be grpc://host:port or grpcs://host:port, got {endpoint!r}")
 
 
+# The `grpc://` endpoints beyond loopback that a token was said to go to in cleartext (`_say_cleartext_token`).
+_SAID_CLEARTEXT: set[str] = set()
+
+
+def _say_cleartext_token(location: str, token: str | None) -> None:
+    """Says once per process and endpoint (`_say`: a RuntimeWarning, logged instead under `python -W error`) that
+    `token` goes to a host beyond loopback over `grpc://`, where anyone on the network path can read it and then
+    send rows as this job: the server takes `--tls-cert` and `--tls-key`, and the sender `grpcs://`. Loopback is
+    read from the address as written (`localhost`, 127.0.0.0/8, `::1`), never by a lookup. Nothing is refused and
+    nothing raises."""
+    try:
+        if not token or not location.startswith("grpc://") or location in _SAID_CLEARTEXT:
+            return
+        import ipaddress
+
+        rest = location[len("grpc://"):].split("/", 1)[0]
+        if rest.startswith("["):
+            host = rest[1:].split("]", 1)[0]
+        else:
+            host = rest.rsplit(":", 1)[0] if ":" in rest else rest
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host.lower().rstrip(".") == "localhost"
+        if loopback:
+            return
+        _SAID_CLEARTEXT.add(location)
+        _say(f"tensorquill: the token goes to {location} in cleartext (grpc://): anyone on the network path can read "
+             f"it and send rows as this job. Give the server --tls-cert and --tls-key and use grpcs://{rest}. "
+             "Said once.", stacklevel=3)
+    except Exception:  # noqa: BLE001  nothing here may stop a run
+        pass
+
+
 def _read_tls_root_certs(tls_root_certs: bytes | str | os.PathLike[str] | None) -> bytes | None:
     if tls_root_certs is None:
         env_path = os.environ.get(TLS_CA_ENV)
@@ -1368,6 +1402,7 @@ class FlightSender:
         self._life: dict[str, Any] | None = None  # the stream now open: when, and what it carried
         self._location = _location(endpoint)
         self._token = token if token is not None else os.environ.get(TOKEN_ENV)
+        _say_cleartext_token(self._location, self._token)
         self._tls_root_certs = (
             _read_tls_root_certs(tls_root_certs)
             if (tls_root_certs is not None or self._location.startswith("grpc+tls://"))
@@ -2334,6 +2369,7 @@ class Heartbeat:
         self._run_id = run_id
         self._rank = rank
         self._token = token if token is not None else os.environ.get(TOKEN_ENV)
+        _say_cleartext_token(self._location, self._token)
         self._tls_root_certs = (
             _read_tls_root_certs(tls_root_certs)
             if (tls_root_certs is not None or self._location.startswith("grpc+tls://"))

@@ -19,7 +19,7 @@ use tensorquill_server::ingest::{Ingest, IngestConfig, DEFAULT_FLUSH_STEPS, DEFA
 use tensorquill_server::judge::{self, JudgeToken};
 use tensorquill_server::read::{CatalogIndex, Index, NoIndex};
 use tensorquill_server::say_err;
-use tensorquill_server::server::{check_bind, serve_limited, Keepalive, Limits, ReceiveBudget, Tls};
+use tensorquill_server::server::{check_bind, cleartext_token, serve_limited, Keepalive, Limits, ReceiveBudget, Tls};
 use tensorquill_server::storage::{Error, Storage, StoreOptions};
 use tensorquill_server::store_lock::{self, Chosen, Mode};
 use tensorquill_server::watchdog::check_silent_factor;
@@ -663,6 +663,12 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     // serve reads only. It binds no Flight port, takes no ingest lock and writes nothing to the store (not even its
     // folder), so an ingest server started beside it, before or after, takes the store at once. Its port in use is the
     // page's one line (D20), at once.
+    // A Flight listener beyond loopback with a token and no TLS: said once, never refused.
+    if records.is_none() && (listen_given || args.http_listen.is_none()) {
+        if let Some(line) = cleartext_token(&args.listen, token.is_some(), tls.is_some()) {
+            say_err!("{line}");
+        }
+    }
     if records.is_none() && !listen_given {
         if let Some(address) = args.http_listen {
             let http_listener = bind_now(address, "--http-listen")?;

@@ -33,6 +33,19 @@ pub fn check_bind(address: &SocketAddr, has_token: bool, allow_unauthenticated: 
     ))
 }
 
+/// What the server says once at start when it listens beyond loopback with a token and no TLS: the token then travels
+/// in cleartext, and anyone on the network path can read it and send rows. Said, not refused, so a setup that works
+/// keeps working (from Dec 2, 2026).
+pub fn cleartext_token(address: &SocketAddr, has_token: bool, has_tls: bool) -> Option<String> {
+    (!address.ip().is_loopback() && has_token && !has_tls).then(|| {
+        format!(
+            "tensorquill-server: listening on {address} with a token and no TLS: the token travels in cleartext, and \
+             anyone on the network path can read it and send rows; give --tls-cert and --tls-key (senders then use \
+             grpcs://)"
+        )
+    })
+}
+
 /// Compares every byte, so the time taken does not reveal how much of a guess was right.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut difference = a.len() ^ b.len();
@@ -194,6 +207,23 @@ mod tests {
         assert!(check_bind(&public, false, true).is_ok());
         assert!(check_bind(&loopback, false, false).is_ok());
         assert!(check_bind(&loopback6, false, false).is_ok());
+    }
+
+    #[test]
+    fn a_token_beyond_loopback_without_tls_is_said_and_not_refused() {
+        let public: SocketAddr = "0.0.0.0:50051".parse().unwrap();
+        let host: SocketAddr = "192.0.2.7:50051".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:50051".parse().unwrap();
+        let loopback6: SocketAddr = "[::1]:50051".parse().unwrap();
+        for address in [public, host] {
+            assert!(cleartext_token(&address, true, false).is_some_and(|line| line.contains("cleartext")));
+            assert!(check_bind(&address, true, false).is_ok());
+            assert_eq!(cleartext_token(&address, true, true), None);
+            assert_eq!(cleartext_token(&address, false, false), None);
+        }
+        for address in [loopback, loopback6] {
+            assert_eq!(cleartext_token(&address, true, false), None);
+        }
     }
 
     #[test]

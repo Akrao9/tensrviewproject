@@ -190,6 +190,41 @@ fn the_binary_refuses_an_unauthenticated_public_bind() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("TENSORQUILL_TOKEN"));
 }
 
+/// Beyond loopback with a token and no TLS, the server serves and says once that the token travels in cleartext; on
+/// loopback it says nothing of it (from Dec 2, 2026).
+#[test]
+fn a_token_beyond_loopback_without_tls_is_said_once_at_start() {
+    use std::io::{BufRead, BufReader, Read};
+    for (listen, said) in [("0.0.0.0:0", true), ("127.0.0.1:0", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state_home = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tensorquill-server"))
+            .env("XDG_STATE_HOME", state_home.path())
+            .env("TENSORQUILL_TOKEN", "s3cret")
+            .args(["--listen", listen, "--catalog", "off", "--store"])
+            .arg(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.starts_with("tensorquill-server listening on "), "{line}");
+        // SAFETY: a signal sent to the child this test started.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        assert!(child.wait().unwrap().success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("travels in cleartext").count(),
+            usize::from(said),
+            "{listen}: {stderr}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The watchdog across a restart, on local disk.
 
