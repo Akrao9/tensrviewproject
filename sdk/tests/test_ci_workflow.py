@@ -126,6 +126,22 @@ def test_pip_is_handed_what_requirements_py_printed(tmp_path, block):
     assert not any(work.iterdir()), "the requirements were written into the checkout"
 
 
+TOMLI = 'python -c "import tomllib" 2>/dev/null || pip install tomli'
+
+
+@pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
+@pytest.mark.parametrize("block", [0, 3], ids=["cpu", "gpu"])
+def test_an_install_block_on_a_python_it_does_not_choose_installs_tomli_before_requirements_py(block):
+    """The cpu matrix runs Python 3.10 and the GPU job runs the self-hosted runner's own Python, which may
+    be 3.10: there packaging/requirements.py needs tomli to read pyproject.toml. The GPU job lacked the
+    line the cpu job has."""
+    start, script = install_blocks(WORKFLOW.read_text(encoding="utf-8"))[block]
+    lines = [line.strip() for line in script.splitlines()]
+    assert TOMLI in lines, f"ci.yml line {start}"
+    assert lines.index(TOMLI) < next(i for i, line in enumerate(lines) if "requirements.py" in line and
+                                     not line.startswith("#")), f"ci.yml line {start}"
+
+
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
 @needs_bash
 @pytest.mark.parametrize("flags", list(RUNNER_FLAGS), ids=list(RUNNER_FLAGS))

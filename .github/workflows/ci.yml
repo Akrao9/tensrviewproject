@@ -514,6 +514,8 @@ jobs:
       - name: Install
         run: |
           python -c "import torch; assert torch.cuda.is_available(), 'this runner has no CUDA'; print(torch.__version__)"
+          # Python 3.10 has no tomllib: packaging/requirements.py then reads pyproject.toml with tomli.
+          python -c "import tomllib" 2>/dev/null || pip install tomli
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
           python packaging/requirements.py dev > "$RUNNER_TEMP/requirements.txt"
