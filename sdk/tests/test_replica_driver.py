@@ -21,7 +21,6 @@ import importlib.util
 import json
 import math
 import os
-import socket
 import subprocess
 import sys
 import threading
@@ -33,6 +32,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 import replica_proof as proof  # noqa: E402
+from _ports import run_with_a_port  # noqa: E402
 from tensorquill.flight import offset_path, write_offset  # noqa: E402
 from tensorquill.sink import JsonlSink  # noqa: E402
 from test_replica_attribution_contract import attribution  # noqa: E402
@@ -983,19 +983,15 @@ NEEDS_PYARROW = pytest.mark.skipif(importlib.util.find_spec("pyarrow") is None,
                                    reason="pyarrow is not installed (the judge reads the server's parts)")
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _torchrun(world: int, *argv: str, timeout: float = 240) -> subprocess.CompletedProcess:
+    """The driver under torchrun, run again on a new port when its agent found the port taken (`_ports`)."""
     env = {**os.environ, "PYTHONPATH": str(SDK / "src")}
     env.pop("TENSORQUILL_ENDPOINT", None)
-    return subprocess.run(
-        [sys.executable, "-m", "torch.distributed.run", f"--nproc-per-node={world}", "--master-addr", "127.0.0.1",
-         "--master-port", str(_free_port()), str(SDK / "examples" / "replica_check.py"), "--cpu", *argv],
-        capture_output=True, text=True, timeout=timeout, env=env, cwd=SDK,
+    return run_with_a_port(
+        lambda port: [sys.executable, "-m", "torch.distributed.run", f"--nproc-per-node={world}", "--master-addr",
+                      "127.0.0.1", "--master-port", str(port), str(SDK / "examples" / "replica_check.py"), "--cpu",
+                      *argv],
+        timeout=timeout, env=env, cwd=SDK,
     )
 
 
@@ -1030,11 +1026,11 @@ def test_the_driver_needs_no_numpy(tmp_path):
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(hidden), str(SDK / "src")])}
     env.pop("TENSORQUILL_ENDPOINT", None)
     out = tmp_path / "out"
-    done = subprocess.run(
-        [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
-         "--master-port", str(_free_port()), str(SDK / "examples" / "replica_check.py"), "--cpu",
-         "--out", str(out), "--steps", "16", "--step-seconds", "0.2", "--hold-rank", "1"],
-        capture_output=True, text=True, timeout=240, env=env, cwd=SDK,
+    done = run_with_a_port(
+        lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
+                      "--master-port", str(port), str(SDK / "examples" / "replica_check.py"), "--cpu",
+                      "--out", str(out), "--steps", "16", "--step-seconds", "0.2", "--hold-rank", "1"],
+        timeout=240, env=env, cwd=SDK,
     )
     assert "Numpy is not available" not in done.stdout + done.stderr, done.stdout + done.stderr
     [verdict] = [json.loads(q.read_text()) for q in out.glob("*/verdict.json")]

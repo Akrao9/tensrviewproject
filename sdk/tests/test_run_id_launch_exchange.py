@@ -18,6 +18,8 @@ import torch
 
 import tensorquill
 
+from _ports import PortTaken, port_taken, with_a_port
+
 
 needs_dist = pytest.mark.skipif(not torch.distributed.is_available(), reason="needs torch.distributed")
 
@@ -29,12 +31,6 @@ SCRUBBED = (
 )
 
 
-def _free_port() -> int:
-    import socket
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 # =============================================================================================
@@ -259,9 +255,17 @@ with open(out, "w") as file:
 
 
 def _agent_store():
-    port = _free_port()
-    return torch.distributed.TCPStore("127.0.0.1", port, is_master=True, wait_for_workers=False,
-                                      timeout=timedelta(seconds=30)), port
+    """The agent's store, listening, and its port: chosen again when another process took the port between its
+    choice and the listen (`_ports`)."""
+    def listen(port: int):
+        try:
+            return torch.distributed.TCPStore("127.0.0.1", port, is_master=True, wait_for_workers=False,
+                                              timeout=timedelta(seconds=30)), port
+        except RuntimeError as error:
+            if port_taken(str(error)):
+                raise PortTaken(str(error)) from None
+            raise
+    return with_a_port(listen)
 
 
 def _start_rank(tmp_path, port, rank, restart, tag, plan=None, agents="1"):

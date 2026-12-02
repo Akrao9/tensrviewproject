@@ -18,8 +18,6 @@ import json
 import os
 import re
 import signal
-import socket
-import subprocess
 import sys
 import textwrap
 import threading
@@ -36,6 +34,8 @@ import tensorquill  # noqa: E402
 from tensorquill import capture  # noqa: E402
 from tensorquill import huggingface as hf  # noqa: E402
 from accelerate import Accelerator  # noqa: E402
+
+from _ports import run_with_a_port  # noqa: E402
 
 SRC = str(Path(tensorquill.__file__).resolve().parents[1])
 
@@ -211,12 +211,6 @@ print(f"rank {rank} trained to step {trainer.state.global_step}", flush=True)
 """
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _exit_codes(stderr: str) -> dict[int, int]:
     """Each failed rank's exit code, from torchrun's summary ("rank : R ..." then "exitcode : C").
     Empty when torchrun printed none: on this Mac it raised `PermissionError` from `os.killpg` in its
@@ -244,10 +238,10 @@ def test_an_interrupted_trainer_on_two_ranks_under_torchrun(tmp_path, how, who):
     script.write_text(textwrap.dedent(_SCRIPT))
     env = {**os.environ, "PYTHONPATH": SRC + os.pathsep + os.environ.get("PYTHONPATH", "")}
     env.pop("TENSORQUILL_ENDPOINT", None)
-    done = subprocess.run(
-        [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
-         "--master-port", str(_free_port()), str(script), how, who],
-        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300,
+    done = run_with_a_port(  # run again on a new port when torchrun's agent found it taken (`_ports`)
+        lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
+                      "--master-port", str(port), str(script), how, who],
+        cwd=tmp_path, env=env, timeout=300,
     )
     said = done.stdout + done.stderr
     run = f"run-{how}"

@@ -29,6 +29,9 @@ from torch import nn
 import tensorquill
 from tensorquill import distributed as D
 
+from _ports import communicate, with_a_port
+from _ports import free_port as _free_port
+
 
 needs_dist = pytest.mark.skipif(not torch.distributed.is_available(), reason="needs torch.distributed")
 
@@ -66,16 +69,16 @@ dist.destroy_process_group()
 """
 
 
-def _free_port() -> int:
-    import socket
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _ranks(tmp_path: Path, world: int, body: str, plan: dict | None = None) -> list[dict]:
+    """Every rank's result. With a `port` in `plan` (a TCPStore that rank 0 listens on), the ranks are started again
+    on a new port when another process took it between its choice and rank 0's listen (`_ports`)."""
     plan = plan or {}
+    if not plan.get("port"):
+        return _ranks_once(tmp_path, world, body, plan)
+    return with_a_port(lambda port: _ranks_once(tmp_path, world, body, {**plan, "port": port}), first=plan["port"])
+
+
+def _ranks_once(tmp_path: Path, world: int, body: str, plan: dict) -> list[dict]:
     script = tmp_path / "worker.py"
     script.write_text(_HEADER + textwrap.dedent(body) + _FOOTER)
     env = {k: v for k, v in os.environ.items() if k not in SCRUBBED}
@@ -93,10 +96,8 @@ def _ranks(tmp_path: Path, world: int, body: str, plan: dict | None = None) -> l
         )
         for rank in range(world)
     ]
-    logs = []
     try:
-        for proc in procs:
-            logs.append(proc.communicate(timeout=90)[0])
+        logs = communicate(procs, timeout=90)
     except subprocess.TimeoutExpired:
         for proc in procs:
             proc.kill()

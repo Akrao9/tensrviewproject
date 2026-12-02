@@ -193,8 +193,18 @@ def megatron_router(router_module, hidden: int, experts: int, topk: int, capacit
 
     if not torch.distributed.is_initialized():
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", str(_free_port()))
-        torch.distributed.init_process_group("nccl", rank=0, world_size=1)
+        chosen = "MASTER_PORT" not in os.environ
+        for attempt in range(PORT_TRIES):
+            if chosen:
+                os.environ["MASTER_PORT"] = str(_free_port())
+            try:
+                torch.distributed.init_process_group("nccl", rank=0, world_size=1)
+                break
+            except RuntimeError as error:
+                # Another process took the port chosen here before the store listened on it: chosen again, at most
+                # PORT_TRIES times in all, and only for that error and a port this script chose.
+                if not chosen or attempt == PORT_TRIES - 1 or not any(words in str(error) for words in PORT_TAKEN):
+                    raise
     if not parallel_state.model_parallel_is_initialized():
         parallel_state.initialize_model_parallel(1, 1)
     config = TransformerConfig(
@@ -204,6 +214,12 @@ def megatron_router(router_module, hidden: int, experts: int, topk: int, capacit
         moe_pad_expert_input_to_capacity=pad_to_capacity, add_bias_linear=False, use_cpu_initialization=True,
     )
     return router_module.TopKRouter(config, pg_collection=get_default_pg_collection()).cuda()
+
+
+# What PyTorch's TCPStore says when its port is taken, and how many ports are tried (the tests' `_ports.py` holds the
+# same rule; this script does not import the tests).
+PORT_TAKEN = ("failed to listen on any local network address", "Address already in use", "EADDRINUSE")
+PORT_TRIES = 3
 
 
 def _free_port() -> int:

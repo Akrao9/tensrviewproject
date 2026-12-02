@@ -35,30 +35,24 @@ import torch
 
 from tensorquill.evidence import ATTN_KINDS, detect_attention_anomalies
 
+from _ports import TRIES, port_taken
+from _ports import free_port as _free_port
+
 WORKER = Path(__file__).with_name("fsdp_probe_worker.py")
 STEPS, PROBE_EVERY = 16, 4
 DEADLINE = 60.0  # seconds; the cases that end take a few
 SAID = "the probe is off"
 
 
-def _free_port() -> int:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
-
-
-PORT_TAKEN = "failed to listen on any local network address"  # PyTorch's TCPStore, when the port is in use
-
-
 def _port_taken(out: Path) -> bool:
     log = out / "rank0.log"
-    return log.exists() and PORT_TAKEN in log.read_text(errors="replace")
+    return log.exists() and port_taken(log.read_text(errors="replace"))
 
 
 def _run(flavor: str, out: Path, *more: str) -> dict:
-    """One case, with the port chosen again (three times at most) when another process took it between
+    """One case, with the port chosen again (`_ports.TRIES` attempts in all) when another process took it between
     `_free_port` and rank 0's listen: that is this harness's race, not what the case is about."""
-    for last in (False, False, True):
+    for last in [False] * (TRIES - 1) + [True]:
         run = _run_once(flavor, out, *more)
         if last or not _port_taken(out):
             break

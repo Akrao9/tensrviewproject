@@ -29,7 +29,8 @@ SDK = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SDK / "examples"))
 
 import replica_proof as proof  # noqa: E402
-from test_replica_driver import READER, _free_port, _passed  # noqa: E402
+from _ports import run_with_a_port  # noqa: E402
+from test_replica_driver import READER, _passed  # noqa: E402
 
 _WRAPPER = """
 import os, sys, time
@@ -67,11 +68,11 @@ def _run(tmp_path: Path, case: str) -> tuple[subprocess.CompletedProcess, Path]:
     env = {**os.environ, "PYTHONPATH": str(SDK / "src"), "AD6_CASE": case}
     env.pop("TENSORQUILL_ENDPOINT", None)
     out = tmp_path / "out"
-    done = subprocess.run(
-        [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
-         "--master-port", str(_free_port()), str(wrapper), "--cpu", "--out", str(out), "--steps", "16",
-         "--step-seconds", "0.2", "--hold-rank", "1"],
-        capture_output=True, text=True, timeout=300, env=env, cwd=SDK,
+    done = run_with_a_port(  # run again on a new port when torchrun's agent found it taken (`_ports`)
+        lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
+                      "--master-port", str(port), str(wrapper), "--cpu", "--out", str(out), "--steps", "16",
+                      "--step-seconds", "0.2", "--hold-rank", "1"],
+        timeout=300, env=env, cwd=SDK,
     )
     return done, out
 

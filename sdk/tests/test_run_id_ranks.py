@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import textwrap
@@ -30,6 +29,8 @@ from pathlib import Path
 import pytest
 
 import tensorquill
+
+from _ports import communicate, with_a_port
 
 WORKER = textwrap.dedent(
     """
@@ -122,13 +123,15 @@ SCRUBBED = (
 )
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 def _two_ranks(tmp_path: Path, plan: dict, launcher: dict[str, str]) -> list[dict]:
+    """Both ranks' results. Through a TCPStore (`tcp` in `plan`), the ranks are started again on a new port when
+    another process took it between its choice and rank 0's listen (`_ports`)."""
+    if plan.get("tcp"):
+        return with_a_port(lambda port: _two_ranks_once(tmp_path, plan, launcher, f"tcp:{port}"))
+    return _two_ranks_once(tmp_path, plan, launcher, str(tmp_path / "store"))
+
+
+def _two_ranks_once(tmp_path: Path, plan: dict, launcher: dict[str, str], store: str) -> list[dict]:
     script = tmp_path / "worker.py"
     script.write_text(WORKER)
     env = {k: v for k, v in os.environ.items() if k not in SCRUBBED}
@@ -137,8 +140,7 @@ def _two_ranks(tmp_path: Path, plan: dict, launcher: dict[str, str]) -> list[dic
     source = str(Path(tensorquill.__file__).resolve().parents[1])
     env["PYTHONPATH"] = os.pathsep.join([source, *filter(None, [os.environ.get("PYTHONPATH")])])
     work = tmp_path / "work"
-    work.mkdir()
-    store = f"tcp:{_free_port()}" if plan.get("tcp") else str(tmp_path / "store")
+    work.mkdir(exist_ok=True)
     procs = [
         subprocess.Popen(
             [sys.executable, str(script), str(rank), store, str(tmp_path / f"rank{rank}.json"), json.dumps(plan)],
@@ -146,10 +148,8 @@ def _two_ranks(tmp_path: Path, plan: dict, launcher: dict[str, str]) -> list[dic
         )
         for rank in (0, 1)
     ]
-    logs = []
     try:
-        for proc in procs:
-            logs.append(proc.communicate(timeout=60)[0])
+        logs = communicate(procs, timeout=60)
     except subprocess.TimeoutExpired:
         for proc in procs:
             proc.kill()

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +21,7 @@ EXAMPLES = SDK / "examples"
 sys.path.insert(0, str(EXAMPLES))
 
 import megatron_routing_check as mrc  # noqa: E402
+from _ports import run_with_a_port  # noqa: E402
 
 CLONE = mrc.DEFAULT_CLONE
 needs_distributed = pytest.mark.skipif(not torch.distributed.is_available(), reason="needs torch.distributed")
@@ -34,12 +34,6 @@ def _env() -> dict[str, str]:
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "NODE_RANK", "MASTER_ADDR", "MASTER_PORT"):
         env.pop(name, None)
     return env
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def _run(args: list[str], cwd: Path, timeout: float = 300) -> subprocess.CompletedProcess:
@@ -146,10 +140,12 @@ def test_lightning_fsdp_without_cuda_stops_with_lightnings_own_refusal(tmp_path)
 
 
 def _torchrun(tmp_path, *args):
-    return _run(["-m", "torch.distributed.run", "--nproc-per-node", "2", "--master-addr", "127.0.0.1",
-                 "--master-port", str(_free_port()), str(EXAMPLES / "trainer_ddp_check.py"), "--toy",
-                 "--steps", "120", "--seed-step", "60", "--log-every", "10", "--probe-every", "40", *args],
-                cwd=tmp_path)
+    """The check under torchrun, run again on a new port when torchrun's agent found it taken (`_ports`)."""
+    return run_with_a_port(
+        lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node", "2", "--master-addr",
+                      "127.0.0.1", "--master-port", str(port), str(EXAMPLES / "trainer_ddp_check.py"), "--toy",
+                      "--steps", "120", "--seed-step", "60", "--log-every", "10", "--probe-every", "40", *args],
+        cwd=tmp_path, env=_env(), timeout=300)
 
 
 @needs_distributed

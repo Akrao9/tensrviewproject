@@ -38,9 +38,10 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 import replica_proof as proof  # noqa: E402
+from _ports import run_with_a_port  # noqa: E402
 from tensorquill.evidence import compare_replicas  # noqa: E402
 from test_replica_driver import (  # noqa: E402
-    LAUNCH, OTHER_LAUNCH, SDK, _free_port, _passing, _plan, _records, _serve, _server_binary,
+    LAUNCH, OTHER_LAUNCH, SDK, _passing, _plan, _records, _serve, _server_binary,
     _stand_in_compare_replicas,
 )
 from test_replica_attribution_contract import DOCUMENT as ATTRIBUTION_CASES  # noqa: E402
@@ -519,10 +520,11 @@ def _run(world: int, *argv: str, extra_path: Path | None = None,
     path = [str(p) for p in (hide_numpy, extra_path) if p]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(path + [str(SDK / "src")])}
     env.pop("TENSORQUILL_ENDPOINT", None)
-    done = subprocess.run(
-        [sys.executable, "-m", "torch.distributed.run", f"--nproc-per-node={world}", "--master-addr", "127.0.0.1",
-         "--master-port", str(_free_port()), str(SDK / "examples" / "replica_check.py"), "--cpu", *argv],
-        capture_output=True, text=True, timeout=300, env=env, cwd=SDK,
+    done = run_with_a_port(  # run again on a new port when torchrun's agent found it taken (`_ports`)
+        lambda port: [sys.executable, "-m", "torch.distributed.run", f"--nproc-per-node={world}", "--master-addr",
+                      "127.0.0.1", "--master-port", str(port), str(SDK / "examples" / "replica_check.py"), "--cpu",
+                      *argv],
+        timeout=300, env=env, cwd=SDK,
     )
     found = [json.loads(p.read_text()) for p in out.glob("*/verdict.json")]
     assert len(found) == 1, done.stdout + done.stderr

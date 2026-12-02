@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -27,24 +26,20 @@ from pathlib import Path
 import pytest
 import torch
 
+from _ports import TRIES, port_taken
+from _ports import free_port as _free_port
+
 WORKER = Path(__file__).with_name("replica_probe_ddp_worker.py")
 DEADLINE = 90.0  # seconds; a case takes a few
-PORT_TAKEN = "failed to listen on any local network address"  # PyTorch's TCPStore, when the port is in use
-
-
-def _free_port() -> int:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
 
 
 def run_ranks(out: Path, *args: str, world: int = 2, worker: Path = WORKER) -> dict:
-    """Every rank of one case, the port chosen again (three times at most) when another process took it
+    """Every rank of one case, the port chosen again (`_ports.TRIES` attempts in all) when another process took it
     between `_free_port` and rank 0's listen. Every process is ended before this returns."""
-    for last in (False, False, True):
+    for last in [False] * (TRIES - 1) + [True]:
         run = _run_once(out, list(args), world, worker)
         log = out / "rank0.log"
-        if last or not (log.exists() and PORT_TAKEN in log.read_text(errors="replace")):
+        if last or not (log.exists() and port_taken(log.read_text(errors="replace"))):
             return run
         shutil.rmtree(out)
     raise AssertionError("unreachable")

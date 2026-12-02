@@ -16,8 +16,6 @@ from __future__ import annotations
 import json
 import os
 import pickle
-import socket
-import subprocess
 import sys
 from pathlib import Path
 
@@ -32,12 +30,7 @@ import fault_injection_check as fic  # noqa: E402
 import fault_injection_check_entry as entry  # noqa: E402
 import fault_injection_check_stub as stub  # noqa: E402
 import flight_recorder_hang_check as frc  # noqa: E402
-
-
-def _port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from _ports import run_with_a_port  # noqa: E402
 
 
 def _env() -> dict[str, str]:
@@ -53,8 +46,9 @@ def _alive(pid: int) -> bool:
 
 def test_the_hang_is_real_bounded_and_every_process_is_gone(tmp_path):
     out = tmp_path / "fr"
-    done = subprocess.run([sys.executable, str(EXAMPLES / "flight_recorder_hang_check.py"), "--cpu", "--out", str(out),
-                           "--master-port", str(_port())], env=_env(), capture_output=True, text=True, timeout=240)
+    # Run again on a new port when its torchrun found the port taken (`_ports`).
+    done = run_with_a_port(lambda port: [sys.executable, str(EXAMPLES / "flight_recorder_hang_check.py"), "--cpu",
+                                         "--out", str(out), "--master-port", str(port)], env=_env(), timeout=240)
     result = json.loads((out / "result.json").read_text())
     assert result["backend"] == "gloo" and result["dump"] == "on-request"
     assert result["hang_established"] is True, done.stdout
@@ -155,10 +149,11 @@ def stub_run(tmp_path_factory):
     root = tmp_path_factory.mktemp("stub")
     stub.write_stub_tree(root)
     artifacts = tmp_path_factory.mktemp("artifacts")
-    done = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=3", "--master-addr",
-                           "127.0.0.1", "--master-port", str(_port()), str(EXAMPLES / "fault_injection_check_entry.py"),
-                           "--lm-resiliency", str(root), "--cpu-stub", "--artifact-dir", str(artifacts)],
-                          env=_env(), capture_output=True, text=True, timeout=240)
+    done = run_with_a_port(  # run again on a new port when torchrun's agent found it taken (`_ports`)
+        lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=3", "--master-addr", "127.0.0.1",
+                      "--master-port", str(port), str(EXAMPLES / "fault_injection_check_entry.py"),
+                      "--lm-resiliency", str(root), "--cpu-stub", "--artifact-dir", str(artifacts)],
+        env=_env(), timeout=240)
     assert done.returncode == 0, done.stdout + done.stderr
     return artifacts
 
