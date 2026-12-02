@@ -72,6 +72,7 @@ from .evidence_system import (
     latest_memory,
     SystemIncidents,
     _LatestMemory,
+    _median,
 )
 
 OVERLOAD_THRESHOLD = 0.35
@@ -887,12 +888,6 @@ def partial_step(record: Mapping[str, Any]) -> bool:
 
 
 PARTIAL_STEP_WORDS = "{n} step(s) on which the scaler skipped some optimizers and applied others"
-
-
-def _median(values: list[float]) -> float:
-    ordered = sorted(values)
-    mid = len(ordered) // 2
-    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
 
 
 # The score beside a ratio (DETECTOR_RULES_CONTRACT.md, part 1): how far a value is from the
@@ -9501,12 +9496,6 @@ def _compare_one_group(seen: Mapping[int, Mapping[str, Any]], tolerance: float) 
         if facts.get("fingerprints") == "drift" or facts.get("signatures") == "differ" or settings.get("same") is False:
             facts["settings"] = settings
     return facts, drifted
-
-
-def _median(values: list[float]) -> float:
-    ordered = sorted(values)
-    half = len(ordered) // 2
-    return ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2
 
 
 REPLICA_SETTINGS_LISTED = 20  # settings a table entry's `differ` names; the rest are counted
