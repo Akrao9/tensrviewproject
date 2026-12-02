@@ -374,6 +374,10 @@ def _train(session: Any, model: Any, steps: int, log_step: int | None = None) ->
         if log_step is None:
             session.log({"loss": 1.0})
             session.step()
+        elif log_step + i > INT64_MAX:
+            # Refused at the call since the explicit steps are bounded (Dec 2, 2026): nothing is recorded.
+            with pytest.raises(ValueError, match=r"step must be at most 9223372036854775807"):
+                session.log({"loss": 1.0}, step=log_step + i)
         else:
             session.log({"loss": 1.0}, step=log_step + i)
     session.flush()
@@ -381,10 +385,12 @@ def _train(session: Any, model: Any, steps: int, log_step: int | None = None) ->
 
 @pytest.mark.parametrize("how", ["start_step", "log_step"])
 def test_d6_a_session_past_int64_never_raises_and_sends_the_steps_it_can(how, tmp_path, monkeypatch):
-    """`init(start_step=)` near the bound and `log(step=)` past it (both take any integer of 0 or more):
-    `step()`, `log()`, `flush()` and `close()` return, the file keeps every record as written, and the
-    sender sends the steps Int64 holds and goes on. A pin: no caller of `identity.check` is in the
-    training thread, and the sender's thread catches its refusal."""
+    """`init(start_step=)` near the bound, and `log(step=)` up to it: `step()`, `log()`, `flush()` and
+    `close()` return, the file keeps every record as written, and the sender sends the steps Int64 holds
+    and goes on. `init(start_step=)` takes the bound itself, so the steps counted on from it pass Int64
+    and are written as counted; `log(step=)` past the bound raises `ValueError` at the call and records
+    nothing (since Dec 2, 2026; it was written and every reader then refused the file). A pin: no caller
+    of `identity.check` is in the training thread, and the sender's thread catches its refusal."""
     torch = pytest.importorskip("torch")
     Server = _server()
     import pyarrow.parquet as pq
@@ -404,7 +410,10 @@ def test_d6_a_session_past_int64_never_raises_and_sends_the_steps_it_can(how, tm
     # `log(step=)` with no `step()` writes scalar-only records, stored as `scalars-*.parquet`.
     written = [json.loads(line) for line in (tmp_path / "tensorquill-out" / f"ar2-{how}.rank0.jsonl").read_text().splitlines()]
     steps = sorted({r["step"] for r in written})
-    assert steps[:2] == [INT64_MAX - 1, INT64_MAX] and max(steps) > INT64_MAX
+    if how == "log_step":
+        assert steps == [INT64_MAX - 1, INT64_MAX]
+    else:
+        assert steps[:2] == [INT64_MAX - 1, INT64_MAX] and max(steps) > INT64_MAX
     stored = sorted({step for part in (tmp_path / "store").rglob("*.parquet")
                      for step in pq.read_table(part, partitioning=None).column("step").to_pylist()})
     assert stored == [INT64_MAX - 1, INT64_MAX]
