@@ -488,7 +488,58 @@ def _ddp_spec(world: int, *, steps, timeout: float = 60, **more) -> dict:
     return {"world": world, "steps": steps, "ddp": {"master": "host-a:29500", "timeout": timeout}, **more}
 
 
+def _kill_independent(cluster: Cluster) -> tuple[list[str], str, dict]:
+    """Ranks that do not talk to each other on two hosts, one host killed: its ranks lost and named in
+    rank_silent while the others go on stepping, and the others' captures whole."""
+    layout = {"host-a": [0, 1], "host-b": [2, 3]}
+    cluster.start_server()
+    for host, ranks in layout.items():
+        cluster.start_host(host, {"ranks": ranks, "world": 4, "steps": None, "step_seconds": 0.1})
+    sampler = Sampler(cluster, streams=True)
+    try:
+        cluster.wait_status(lambda s: len([e for e in cluster.states(s).values() if e.get("state") == "active"
+                                           and (e.get("last_step") or 0) >= 20]) == 4, 120, "4 ranks active")
+        killed = time.time()
+        docker("kill", f"{PREFIX}-host-b")
+        named = cluster.wait_status(lambda s: any(i.get("kind") == "rank_silent" and set(i.get("lost_ranks") or []) == {2, 3}
+                                                  for i in s.get("incidents") or []), 60, "rank_silent naming 2 and 3")
+        named_after = round(time.time() - killed, 1)
+        time.sleep(5)  # the survivors go on stepping beside the lost ranks
+        watched = time.time()
+        cluster.stop_hosts(["host-a"])
+        codes = cluster.wait_hosts(["host-a"], 120)
+        found = cluster.check({"wait": 60, "summaries": None})
+    finally:
+        sampler.stop()
+    lines = {r: sampler.timeline(r, killed, watched) for r in range(4)}
+    incident = next(i for i in named.get("incidents") or [] if i.get("kind") == "rank_silent")
+    rows = found["rows"]
+    problems = []
+    if any(_label_state(s) != "active" for r in (0, 1) for _, s in lines[r]):
+        problems.append(f"the survivors did not stay active: {lines[0]}, {lines[1]}")
+    if incident.get("assessment") != "lost_connection":
+        problems.append(f"rank_silent assessed {incident.get('assessment')}")
+    if not all(rows[str(r)]["missing"] == rows[str(r)]["extra"] == rows[str(r)]["doubled"] == 0 for r in (0, 1)):
+        problems.append(f"the survivors' captures not whole: {[rows[str(r)] for r in (0, 1)]}")
+    if any(rows[str(r)]["extra"] or rows[str(r)]["doubled"] for r in (2, 3)):
+        problems.append(f"the killed host's rows stored that it never wrote or twice: {[rows[str(r)] for r in (2, 3)]}")
+    if codes.get("host-a"):
+        problems.append(f"host-a exit {codes}")
+    say = lambda r: " -> ".join(f"{s}@{t:g}s" for t, s in lines[r])  # noqa: E731
+    line = (f"independent ranks, host-b killed: rank 2 read {say(2)}; rank 0 read {say(0)}; rank_silent "
+            f"({incident.get('assessment')}) naming lost ranks {incident.get('lost_ranks')} {named_after} s after the "
+            f"kill while ranks 0 and 1 stepped on; their captures whole; host-b's rows stored "
+            f"{rows['2']['store'] + rows['3']['store']} of {rows['2']['local'] + rows['3']['local']} written")
+    return problems, line, {"timelines": lines, "rank_silent": incident, "rows": rows, "codes": codes}
+
+
 def row_kill(cluster: Cluster, cut_first: bool = False) -> tuple:
+    first: tuple = ([], "", {})
+    if not cut_first:
+        first = _kill_independent(cluster)
+        cluster.down(False)
+        cluster.__init__(cluster.image, cluster.row)
+        cluster.up()
     layout = {"host-a": [0, 1], "host-b": [2, 3]}
     cluster.start_server()
     for host, ranks in layout.items():
@@ -535,15 +586,22 @@ def row_kill(cluster: Cluster, cut_first: bool = False) -> tuple:
             problems.append(f"host-b's ranks not stopped: {final}")
         if not named:
             problems.append("no rank_silent or job_stalled")
+    done = cluster.done_files().get("host-a") or {}
+    raised = {r: json.loads(done[str(r)]).get("error") if str(r) in done else None for r in (0, 1)}
+    ended = {r: cluster.states(final_status).get(r, {}).get("ended") for r in (0, 1)}
+    problems = first[0] + problems
     verdict = not problems
-    say = lambda r: " -> ".join(f"{s}@{t:g}s" for t, s in lines[r])
-    line = (f"{'cut, then ' if cut_first else ''}killed host-b; rank 2 read {say(2)}; rank 0 read {say(0)}; "
+    say = lambda r: " -> ".join(f"{s}@{t:g}s" for t, s in lines[r])  # noqa: E731
+    line = ((f"{first[1]}; then " if first[1] else "") + f"a Gloo job, {'cut, then ' if cut_first else ''}killed "
+            f"host-b; rank 2 read {say(2)}; rank 0 read {say(0)} (its training raised "
+            f"{(raised[0] or 'nothing').split('] ')[-1][:60]!r}); "
             f"incidents {' -> '.join(kinds)}; host-a's captures {'whole' if whole else 'NOT whole'}; host-b's rows "
             f"stored {sum(v['stored'] for v in killed_rows.values())} of {sum(v['written'] for v in killed_rows.values())} "
             f"written; host-a exit {codes.get('host-a')}"
             + (f"; {'; '.join(problems)}" if problems else ""))
     return verdict, line, {"timelines": lines, "incidents": incidents, "final": final, "rows": rows,
-                           "final_incidents": named, "codes": codes}
+                           "final_incidents": named, "codes": codes, "survivors_raised": raised,
+                           "survivors_ended": ended, "independent": first[2]}
 
 
 def row_cut_then_kill(cluster: Cluster) -> tuple:
@@ -670,6 +728,12 @@ def row_clocks(cluster: Cluster) -> tuple:
     if "status_old" in ((reader_true.get("view") or {}).get("reasons") or []):
         problems.append("a reader on the server's clock called the live status old")
     order = found.get("attempt_order_across") or {}
+    # The moved clocks, read from the attempt numbers (each a time in ms on its host's clock, taken at init
+    # within a second or two of each other): host-b's 2 h ahead of host-a's, host-c's 90 min behind.
+    attempts = {r: found["rows"][str(r)]["attempts"][0] for r in (0, 1, 2)}
+    offsets = {"host-b": attempts[1] - attempts[0], "host-c": attempts[2] - attempts[0]}
+    if abs(offsets["host-b"] - 7_200_000) > 30_000 or abs(offsets["host-c"] + 5_400_000) > 30_000:
+        problems.append(f"the hosts' clocks are not where they were set: {offsets} ms from host-a's")
     def old(reader: dict) -> str:
         """Whether a one-shot reader called the live run's status old (its clock against the status's
         written_at_ms; the other reasons of its run state are timing: a report one part behind the store)."""
@@ -677,7 +741,8 @@ def row_clocks(cluster: Cluster) -> tuple:
         return (f"status_old ({view.get('not_written_for_seconds')} s)" if "status_old" in (view.get("reasons") or [])
                 else "no status_old")
     verdict = ok and not problems
-    line = (f"rank 1 (+2 h) in eval at {pauses[1][0]} s, paused at {pauses[1][1]} s, suspected at {pauses[1][2]} s, "
+    line = (f"clocks moved {offsets['host-b']} ms (host-b) and {offsets['host-c']} ms (host-c) from host-a's; "
+            f"rank 1 (+2 h) in eval at {pauses[1][0]} s, paused at {pauses[1][1]} s, suspected at {pauses[1][2]} s, "
             f"active at {pauses[1][3]} s, as rank 0 on a true clock {pauses[0]}; rank 2 (-90 min) never stopped; "
             f"rank 3 resumed on a host 3 h "
             f"behind: attempt {second} < {first}, the newest in the status and its report (last step 119); reports "
@@ -688,7 +753,7 @@ def row_clocks(cluster: Cluster) -> tuple:
             f"10 min ahead: {old(reader_ahead)}, 10 min behind: {old(reader_behind)}, on the server's clock: "
             f"{old(reader_true)}; {rows}"
             + (f"; {'; '.join(problems)}" if problems else ""))
-    return verdict, line, {"attempts": {"first": first, "second": second}, "rank3_status": entry3,
+    return verdict, line, {"attempts": {"first": first, "second": second}, "rank3_status": entry3, "offsets": offsets,
                            "pauses": pauses, "timelines": timelines, "attempt_order_across": order,
                            "reader_true": reader_true.get("view"), "reader_ahead": reader_ahead.get("view"),
                            "reader_behind": reader_behind.get("view"),
