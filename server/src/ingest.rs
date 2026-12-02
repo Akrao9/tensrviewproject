@@ -108,7 +108,7 @@ use arrow_flight::{
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -3916,12 +3916,63 @@ fn batch_bytes(batch: &RecordBatch) -> Result<usize, Status> {
     Ok(bytes)
 }
 
+/// How a `DoPut` stream ends whose request ended without error and whose response the transport dropped before its
+/// end (`AckResponse`): as a stream whose connection closed.
+const CONNECTION_GONE: &str = "the connection closed before the call ended: its sender did not answer the server's \
+     keepalive pings, or reset the call";
+
+/// A `DoPut` stream's response as the transport polls it. It says once whether it was polled to its end (`true`)
+/// or dropped before (`false`), and keeps whether it is still held, for the stream's line.
+///
+/// A request body that ends is not enough to tell a sender's half-close from a connection that closed: when the
+/// server closes a connection whose keepalive PING went unanswered, hyper ends each request body on it as if
+/// the sender had half-closed (h2 resets its streams with `NO_ERROR`, which hyper 1.12 reads as the end of the
+/// body), and a call reset by its sender with `NO_ERROR` reads the same. Its response tells them apart: after a
+/// half-close the sender is still there to take the last acknowledgement and the call's end, so the transport
+/// polls the response to its end; after a close, the response is dropped first.
+struct AckResponse {
+    acks: UnboundedReceiverStream<Result<PutResult, Status>>,
+    ended: Option<oneshot::Sender<bool>>,
+    held: Arc<AtomicBool>,
+}
+
+impl futures::Stream for AckResponse {
+    type Item = Result<PutResult, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let next = std::task::ready!(self.acks.poll_next_unpin(cx));
+        if next.is_none() {
+            if let Some(ended) = self.ended.take() {
+                let _ = ended.send(true);
+            }
+        }
+        std::task::Poll::Ready(next)
+    }
+}
+
+impl Drop for AckResponse {
+    fn drop(&mut self) {
+        self.held.store(false, Ordering::SeqCst);
+        if let Some(ended) = self.ended.take() {
+            let _ = ended.send(false);
+        }
+    }
+}
+
 /// Says on stderr how a `DoPut` stream ended (`Ingest::stream_closed`), once: when its task gives the
 /// status, or, if the task panicked or was dropped before it could, when it goes.
 struct StreamEnd {
     ingest: Arc<Ingest>,
     key: Option<Key>,
-    ack: AckSender,
+    tally: Arc<StreamTally>,
+    /// The response is still held by the transport (`AckResponse`).
+    response_held: Arc<AtomicBool>,
+    /// Whether the response was held when the request ended without error: what the line says for such a stream,
+    /// read before the response's end is waited for.
+    held_at_end: Option<bool>,
     opened: Instant,
     said: bool,
 }
@@ -3935,11 +3986,13 @@ impl StreamEnd {
         // that. A client that resets its call (a deadline that passed) ends the request and has
         // its response dropped by the transport on another task, so such a call can be written as
         // open or as closed; a response written as open may close a moment later.
-        let response_open = !self.ack.responses.is_closed();
+        let response_open = self
+            .held_at_end
+            .unwrap_or_else(|| self.response_held.load(Ordering::SeqCst));
         self.ingest.stream_closed(
             self.key.as_ref(),
             status,
-            &self.ack.tally,
+            &self.tally,
             self.opened.elapsed(),
             response_open,
         );
@@ -3991,6 +4044,13 @@ impl FlightService for IngestService {
         let ingest = self.ingest.clone();
         let stream = request.into_inner();
         let (responses, acks) = mpsc::unbounded_channel();
+        let (ended, response_ended) = oneshot::channel();
+        let response_held = Arc::new(AtomicBool::new(true));
+        let response = AckResponse {
+            acks: UnboundedReceiverStream::new(acks),
+            ended: Some(ended),
+            held: response_held.clone(),
+        };
         let ack = AckSender {
             responses,
             tally: Arc::new(StreamTally {
@@ -4004,7 +4064,9 @@ impl FlightService for IngestService {
             let mut end = StreamEnd {
                 ingest: ingest.clone(),
                 key: None,
-                ack: ack.clone(),
+                tally: ack.tally.clone(),
+                response_held,
+                held_at_end: None,
                 opened: Instant::now(),
                 said: false,
             };
@@ -4028,17 +4090,44 @@ impl FlightService for IngestService {
                 // panics in its turn.
                 let _ = ack.responses.send(Err(Status::internal(STREAM_FAULT)));
             }
-            if let Some(key) = &end.key {
-                let close = result.as_ref().map_or(StreamClose::Dropped, Clone::clone);
-                ingest.stream_ended(key, stream_id, close);
-                ingest.detach(key, &ack).await;
-            }
-            end.say(result.as_ref().err());
-            if let (false, Err(status)) = (panicked, result) {
-                let _ = ack.responses.send(Err(status));
+            match result {
+                // The request ended with no error: a half-close, or the call's connection closed (`AckResponse`).
+                // The response ends once no sender of it is left (this task's and the rank buffer's), and how it
+                // ended decides: polled to its end, the stream ended as it ended; dropped, it is a stream whose
+                // connection closed, as one that ends in an error, unless it carried the rank's end, which only
+                // the sender sends and which counts once its rows are stored, as they are here.
+                Ok(close) => {
+                    end.held_at_end = Some(end.response_held.load(Ordering::SeqCst));
+                    if let Some(key) = &end.key {
+                        ingest.detach(key, &ack).await;
+                    }
+                    drop(ack);
+                    let result = match (response_ended.await, close) {
+                        (Ok(true), close) | (_, close @ StreamClose::Clean(Some(_))) => Ok(close),
+                        _ => Err(Status::unavailable(CONNECTION_GONE)),
+                    };
+                    if let Some(key) = &end.key {
+                        ingest.stream_ended(
+                            key,
+                            stream_id,
+                            result.as_ref().map_or(StreamClose::Dropped, Clone::clone),
+                        );
+                    }
+                    end.say(result.as_ref().err());
+                }
+                Err(status) => {
+                    if let Some(key) = &end.key {
+                        ingest.stream_ended(key, stream_id, StreamClose::Dropped);
+                        ingest.detach(key, &ack).await;
+                    }
+                    end.say(Some(&status));
+                    if !panicked {
+                        let _ = ack.responses.send(Err(status));
+                    }
+                }
             }
         });
-        Ok(Response::new(UnboundedReceiverStream::new(acks).boxed()))
+        Ok(Response::new(response.boxed()))
     }
 
     async fn handshake(&self, _: Request<Streaming<HandshakeRequest>>) -> Reply<Self::HandshakeStream> {

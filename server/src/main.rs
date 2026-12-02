@@ -19,7 +19,7 @@ use tensorquill_server::ingest::{Ingest, IngestConfig, DEFAULT_FLUSH_STEPS, DEFA
 use tensorquill_server::judge::{self, JudgeToken};
 use tensorquill_server::read::{CatalogIndex, Index, NoIndex};
 use tensorquill_server::say_err;
-use tensorquill_server::server::{check_bind, serve, Tls};
+use tensorquill_server::server::{check_bind, serve_with, Keepalive, Tls};
 use tensorquill_server::storage::{Error, Storage, StoreOptions};
 use tensorquill_server::store_lock::{self, Chosen, Mode};
 use tensorquill_server::watchdog::check_silent_factor;
@@ -153,6 +153,16 @@ struct Args {
     /// a write in progress, then the last parts, then the stopped status.
     #[arg(long, default_value_t = 30.0, value_parser = seconds)]
     store_retry_seconds: f64,
+    /// A sender's connection that has sent nothing for this long is sent an HTTP/2 PING (and TCP keepalive probes
+    /// start after it), so that a sender whose host was cut off or lost power, which closes nothing, is found gone:
+    /// its stream is then dropped, the rank `reconnecting` and then `lost`. 0 turns both off.
+    #[arg(long, default_value_t = 30.0, value_parser = seconds)]
+    keepalive_seconds: f64,
+    /// A PING not answered within this long closes the sender's connection (and TCP probes take about as long).
+    /// A sender stopped whole for longer (SIGSTOP, a debugger that stops every thread) is found gone and sends again
+    /// from its offset when it goes on.
+    #[arg(long, default_value_t = 20.0, value_parser = seconds)]
+    keepalive_timeout_seconds: f64,
     /// A run with no stream open, whose ranks have all been disconnected or finished for this many hours,
     /// is given up: its watchdog.json is no longer refreshed and a restarted server does not take it up
     /// again. 0 never gives a run up.
@@ -208,6 +218,30 @@ fn duration(seconds: f64) -> Result<Duration, String> {
         ));
     }
     Duration::try_from_secs_f64(seconds).map_err(|_| format!("{seconds} seconds is longer than the server can hold"))
+}
+
+/// The keepalive of Flight's connections (`server::Keepalive`): off at an interval of zero; a timeout of zero with
+/// an interval is refused, since every connection would then be closed at its first PING.
+fn keepalive(interval: f64, timeout: f64) -> Result<Keepalive, String> {
+    let interval = flag("--keepalive-seconds", interval)?;
+    let timeout = flag("--keepalive-timeout-seconds", timeout)?;
+    if interval.is_zero() {
+        return Ok(Keepalive {
+            interval: None,
+            timeout,
+        });
+    }
+    if timeout.is_zero() {
+        return Err(
+            "--keepalive-timeout-seconds 0 would close every connection at its first ping: give a number \
+                    of seconds above 0, or turn keepalive off with --keepalive-seconds 0"
+                .into(),
+        );
+    }
+    Ok(Keepalive {
+        interval: Some(interval),
+        timeout,
+    })
 }
 
 /// A flag's value as a duration, named in the error. The parsers above have checked each flag;
@@ -479,6 +513,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     let options = StoreOptions {
         retry_timeout: flag("--store-retry-seconds", args.store_retry_seconds)?,
     };
+    let keepalive = keepalive(args.keepalive_seconds, args.keepalive_timeout_seconds)?;
     let catalog_config = CatalogConfig {
         setting: args
             .catalog
@@ -736,7 +771,9 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     {
         let serving = async {
             match listener {
-                Some(listener) => serve(listener, ingest.clone(), token, tls, std::future::pending()).await,
+                Some(listener) => {
+                    serve_with(listener, ingest.clone(), token, tls, keepalive, std::future::pending()).await
+                }
                 None => std::future::pending().await,
             }
         };
@@ -1135,12 +1172,13 @@ fn main() -> ExitCode {
 }
 
 /// The flags an ingest server reads and a viewer never does (its own are --store, --http-listen, --allow-host,
-/// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token), the
+/// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token,
+/// --keepalive-seconds, --keepalive-timeout-seconds), the
 /// ingest's (--quota-mib, --flush-steps, --flush-seconds, --abandon-hours), the watchdog's (--silent-seconds,
 /// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds) and --no-detect, which
 /// changes nothing since Nov 30, 2026 and is still an ingest server's flag. --listen and --records make a server no
 /// viewer at all.
-const INGEST_ONLY: [&str; 15] = [
+const INGEST_ONLY: [&str; 17] = [
     "tls_cert",
     "tls_key",
     "allow_unauthenticated",
@@ -1155,6 +1193,8 @@ const INGEST_ONLY: [&str; 15] = [
     "pause_seconds",
     "start_seconds",
     "watchdog_seconds",
+    "keepalive_seconds",
+    "keepalive_timeout_seconds",
     "no_detect",
 ];
 
@@ -1230,6 +1270,23 @@ mod tests {
         assert!(flag("--watchdog-seconds", 1e19 * 3.0)
             .unwrap_err()
             .starts_with("--watchdog-seconds"));
+    }
+
+    #[test]
+    fn keepalive_is_off_at_zero_and_needs_a_timeout_otherwise() {
+        assert_eq!(keepalive(30.0, 20.0), Ok(Keepalive::default()));
+        assert_eq!(keepalive(0.0, 20.0).map(|k| k.interval), Ok(None));
+        assert_eq!(keepalive(0.0, 0.0).map(|k| k.interval), Ok(None));
+        assert!(keepalive(1.0, 0.0)
+            .unwrap_err()
+            .starts_with("--keepalive-timeout-seconds 0"));
+        assert_eq!(
+            keepalive(0.5, 1.5),
+            Ok(Keepalive {
+                interval: Some(Duration::from_millis(500)),
+                timeout: Duration::from_millis(1500)
+            })
+        );
     }
 
     #[test]

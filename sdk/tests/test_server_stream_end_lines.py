@@ -5,8 +5,10 @@ from connection` and no line in the server's log, in 3 of 22 synthetic scaling r
 could say which side ended them. The server now writes one line on stderr per ended stream: the
 run, the rank, the gRPC code and message, the cause the transport gave, the batches, rows and bytes
 received, the last offset acknowledged on the stream, whether the request had ended first (a
-half-close, or a reset the server cannot tell from one: a call whose deadline passed), whether the
-response was open as the line was written, and how long the stream was open. Clean ends of a rank are
+half-close, or a reset that ends the request as one does: a call whose deadline passed, or a connection the
+server's keepalive closed), whether the response was open as the line was written, and how long the stream was
+open. Since Dec 1, 2026 a request that ended so is told from a half-close by its response: dropped by the
+transport before its end, the stream ended in an error (code Unavailable), and the rank's stream is dropped. Clean ends of a rank are
 held to one line per 10 s, and so are its errors, apart; another rank has limits of its own.
 
 Every test here runs the real binary (`TENSORQUILL_SERVER_BIN`, or the newest build under
@@ -204,9 +206,12 @@ def test_a_call_whose_deadline_passed_is_timed_out_for_the_sender_and_gets_one_l
     offset, and the call then reached its deadline (the response ends about when the deadline
     passes, with the writer and reader still held so no half-close was sent, and closing the writer
     afterwards is refused as timed out). The server: exactly one line for the
-    stream, for that run, at that offset. `the response was open|closed` is what the server saw as
-    it wrote the line: after a reset the transport closes the response on its own task, so either
-    is right here, and the line's pattern admits both. A real half-close is the clean-end test's."""
+    stream, for that run, at that offset, an error: the reset ends the request as a half-close
+    does, and the response is dropped before its end, which a half-close never does (`AckResponse`
+    in server/src/ingest.rs; until Dec 1, 2026 the line said `ended (code Ok)` and the rank read a
+    clean end). `the response was open|closed` is what the server saw as the request ended: the
+    transport drops the response on its own task, so either is right here, and the line's pattern
+    admits both. A real half-close is the clean-end test's."""
     server = Server(tmp_path)
     try:
         client = flight.FlightClient(server.endpoint)
@@ -231,8 +236,10 @@ def test_a_call_whose_deadline_passed_is_timed_out_for_the_sender_and_gets_one_l
     line = parsed(lines[0])
     assert (line["run"], line["rank"], line["offset"]) == ("ad2-deadline", "0", "7"), lines
     assert line["response"] in ("open", "closed"), lines
-    # The request ended with no error, which is how hyper reads the reset (200 of 200 under load).
-    assert (line["how"], line["half"]) == ("ended (code Ok)", "had"), lines
+    # The request ended with no error, which is how hyper reads the reset (200 of 200 under load), and the
+    # response was dropped before its end.
+    assert (line["code"], line["half"]) == ("Unavailable", "had"), lines
+    assert "the connection closed before the call ended" in line["how"], lines
 
 
 def test_each_rank_has_its_own_limit_and_a_ranks_clean_ends_do_not_hold_back_its_error(tmp_path):

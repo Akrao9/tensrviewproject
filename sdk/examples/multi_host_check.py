@@ -61,9 +61,13 @@ HOSTS = ("host-a", "host-b", "host-c", "host-d", "host-e")
 
 # The server's flags in every row: short enough that a row takes a minute or two. A rank whose steps
 # stop for 6 s is silent, critical at 20 s; a phase other than training with no sign of work is
-# suspected after 10 s.
+# suspected after 10 s. A sender's connection that has sent nothing for 2 s is pinged, and closed when the
+# ping is not answered within 5 s (the defaults are 30 s and 20 s): a host cut off is found gone within 7 s,
+# with room in the 5 s for TCP to resend a lost answer under row 2's netem loss.
 SERVER_FLAGS = ("--watchdog-seconds", "1", "--flush-seconds", "0.5", "--silent-seconds", "6", "--silent-factor", "0",
-                "--critical-seconds", "20", "--start-seconds", "60", "--pause-seconds", "10", "--judge-interval", "1")
+                "--critical-seconds", "20", "--start-seconds", "60", "--pause-seconds", "10", "--judge-interval", "1",
+                "--keepalive-seconds", "2", "--keepalive-timeout-seconds", "5")
+KEEPALIVE_SECONDS = 2.0 + 5.0  # a connection whose sender vanished is closed within this long
 HEARTBEAT_SECONDS = 1.0
 
 # The rows: (id, name, what is seeded and what the report should say). Printed by --list; a test reads it.
@@ -71,12 +75,13 @@ ROWS = (
     ("1", "streams", "4 ranks on 2 hosts stream to one server: one run, every rank, the store's rows equal to "
                      "each host's file by attempt and step (none lost, none doubled)"),
     ("2", "netem", "row 1 under tc netem on both rank hosts: 100 ms +- 20 ms delay and 5% packet loss"),
-    ("3", "cut", "one host's network disconnected for 50 s and connected again: its ranks read stopped while cut, "
-                 "active after, the run finished, nothing lost or doubled"),
+    ("3", "cut", "one host's network disconnected for 50 s and connected again: while cut its ranks read stopped, "
+                 "then reconnecting and lost once the server's keepalive closes their connections, the run "
+                 "rank_silent with lost_connection; active after, the run finished, nothing lost or doubled"),
     ("4", "kill", "a Gloo job over 2 hosts, one host killed (docker kill): its ranks lost and named, the others' "
                   "verdict by the rule, their captures whole"),
     ("4b", "cut-then-kill", "the same, the host first cut off and then killed, as a host that loses power: no "
-                            "connection is closed"),
+                            "connection is closed, the server's keepalive finds them gone and its ranks are lost"),
     ("5", "server-restart", "the server's container restarted twice mid-run (SIGTERM, then SIGKILL and start), "
                             "store on a volume: nothing lost or doubled, the ranks and reports come back"),
     ("6", "clocks", "hosts 2 h ahead and 90 min behind (libfaketime): liveness and the pause limit as on a true "
@@ -222,6 +227,13 @@ class Cluster:
         except ValueError:
             return None
 
+    def read_status(self) -> dict:
+        """The run's status, or an error: for a check, a status that cannot be read is a failure."""
+        status = self.status()
+        if status is None:
+            raise RuntimeError(f"the status of {self.run} cannot be read")
+        return status
+
     def states(self, status: dict | None = None) -> dict[int, dict]:
         status = self.status() if status is None else status
         return {entry["rank"]: entry for entry in (status or {}).get("ranks") or [] if isinstance(entry, dict)}
@@ -340,6 +352,11 @@ class Sampler:
                 out.append((round(at - since, 1), said))
         return out
 
+    def incident_entries(self, since: float = 0.0, until: float = float("inf")) -> list[tuple[float, dict]]:
+        """Every incident of every sample in the window, as (seconds after `since`, the incident)."""
+        return [(round(at - since, 1), incident) for at, status in self.samples if since <= at <= until
+                for incident in status.get("incidents") or [] if isinstance(incident, dict)]
+
     def incidents(self, since: float = 0.0, until: float = float("inf")) -> list[tuple[float, str]]:
         out: list[tuple[float, str]] = []
         for at, status in self.samples:
@@ -387,10 +404,18 @@ def row_streams(cluster: Cluster, netem: str | None = None) -> tuple:
     cluster.start_server()
     for host, ranks in layout.items():
         cluster.start_host(host, {"ranks": ranks, "world": 4, "steps": 200, "show_qdisc": bool(netem)}, netem=netem)
-    started = time.time()
-    codes = cluster.wait_hosts(layout, 300)
-    trained = time.time() - started
-    found = cluster.check({"wait": 120})
+    sampler = Sampler(cluster, streams=True)
+    try:
+        started = time.time()
+        codes = cluster.wait_hosts(layout, 300)
+        trained = time.time() - started
+        found = cluster.check({"wait": 120})
+    finally:
+        sampler.stop()
+    # A sender that is there answers the server's keepalive pings, under netem's delay and loss too: no stream
+    # of the run is dropped, and the server says no stream ended in an error.
+    dropped = sorted({r for r in range(4) for _, s in sampler.timeline(r) if "[stream dropped]" in s})
+    errors = [line for line in cluster.server_log().splitlines() if " ended in an error" in line]
     ok, rows = _rows_line(found["rows"])
     states = {r: e.get("state") for r, e in cluster.states().items()}
     problems = []
@@ -404,6 +429,8 @@ def row_streams(cluster: Cluster, netem: str | None = None) -> tuple:
         problems.append(f"reports {found['looks']}")
     if not found["acked"]:
         problems.append(f"senders not acknowledged to the end: {found['offsets']}")
+    if dropped or errors:
+        problems.append(f"streams dropped: ranks {dropped}, {errors[:2]}")
     qdisc = {}
     if netem:
         for host in layout:
@@ -416,7 +443,8 @@ def row_streams(cluster: Cluster, netem: str | None = None) -> tuple:
         if not all(q.get("dropped") for q in qdisc.values()):
             problems.append(f"netem dropped nothing: {qdisc}")
     verdict = ok and not problems
-    line = (f"{_ranks_on(layout)}; one run; {rows}; every rank finished and judged; trained {trained:.1f} s"
+    line = (f"{_ranks_on(layout)}; one run; {rows}; every rank finished and judged; no stream dropped; trained "
+            f"{trained:.1f} s"
             + "".join(f"; {h}'s netem dropped {q['dropped']} of {q['packets']} packets sent" for h, q in qdisc.items())
             + (f"; {'; '.join(problems)}" if problems else ""))
     return verdict, line, {"layout": layout, "rows": found["rows"], "states": states, "codes": codes, "qdisc": qdisc,
@@ -437,49 +465,72 @@ def row_cut(cluster: Cluster) -> tuple:
     try:
         cluster.wait_status(lambda s: len([e for e in cluster.states(s).values() if e.get("state") == "active"
                                            and (e.get("last_step") or 0) >= 20]) == 4, 120, "4 ranks active")
+        steps_at_cut = {r: e.get("last_step") or 0 for r, e in cluster.states(cluster.read_status()).items()}
         cut = time.time()
         docker("network", "disconnect", NETWORK, f"{PREFIX}-host-b")
         time.sleep(cut_seconds)
         joined = time.time()
+        steps_at_join = {r: e.get("last_step") or 0 for r, e in cluster.states(cluster.read_status()).items()}
         docker("network", "connect", "--ip", cluster.hosts["host-b"], "--alias", "host-b", NETWORK, f"{PREFIX}-host-b")
         # Back once its ranks have stored steps taken while the host was cut off.
-        steps_at_cut = {r: e.get("last_step") or 0 for r, e in cluster.states().items()}
         back = cluster.wait_status(lambda s: all(cluster.states(s).get(r, {}).get("state") == "active"
                                                  and (cluster.states(s)[r].get("last_step") or 0)
-                                                 > steps_at_cut.get(r, 0) + 50 for r in (2, 3)), 180,
+                                                 > steps_at_join.get(r, 0) + 50 for r in (2, 3)), 180,
                                    "host-b's ranks active again past the cut")
         recovered = time.time() - joined
         time.sleep(3)
         cluster.stop_hosts(layout)
         codes = cluster.wait_hosts(layout, 180)
         found = cluster.check({"wait": 120})
+        final_status = cluster.read_status()
     finally:
         sampler.stop()
     ok, rows = _rows_line(found["rows"])
     during = {r: sampler.timeline(r, cut, joined) for r in (2, 3)}
     others = {r: sampler.timeline(r, cut, joined) for r in (0, 1)}
     incidents = sampler.incidents(cut, joined + recovered)
-    stopped_seen = {r: [s for _, s in during[r] if _label_stopped(s)] for r in (2, 3)}
     first_stop = {r: next((t for t, s in during[r] if _label_stopped(s)), None) for r in (2, 3)}
-    raised = any("rank_silent" in kinds for _, kinds in incidents)
-    final = {r: e.get("state") for r, e in cluster.states().items()}
+    # The keepalive closes the connection: the stream reads dropped, the rank reconnecting (keeping the severity
+    # it had as unresponsive) and then lost after --silent-seconds.
+    dropped = {r: next((t for t, s in during[r] if "[stream dropped]" in s), None) for r in (2, 3)}
+    lost = {r: next((t for t, s in during[r] if _label_state(s) == "lost"), None) for r in (2, 3)}
+    named = [(t, i) for t, i in sampler.incident_entries(cut, joined)
+             if i.get("kind") == "rank_silent" and i.get("assessment") == "lost_connection"
+             and sorted(i.get("lost_ranks") or []) == [2, 3]
+             and sorted(e.get("rank") for e in i.get("ranks") or []) == [2, 3]]
+    final = {r: e.get("state") for r, e in cluster.states(final_status).items()}
     problems = []
-    if not all(stopped_seen.values()):
-        problems.append("host-b's ranks never read stopped while cut")
-    if not raised:
-        problems.append("no rank_silent while cut")
+    for r in (2, 3):
+        if first_stop[r] is None:
+            problems.append(f"rank {r} never read stopped while cut: {during[r]}")
+        if dropped[r] is None or dropped[r] > KEEPALIVE_SECONDS + 5:
+            problems.append(f"rank {r}'s stream not dropped within {KEEPALIVE_SECONDS + 5:g} s of the cut: {during[r]}")
+        if lost[r] is None:
+            problems.append(f"rank {r} never read lost while cut: {during[r]}")
+    if not named:
+        problems.append(f"no rank_silent with lost_connection naming ranks 2 and 3 while cut: {incidents}")
     if any(_label_state(s) != "active" for r in (0, 1) for _, s in others[r]):
         problems.append(f"host-a's ranks left active while host-b was cut: {others}")
-    if set(final.values()) != {"finished"} or (cluster.status() or {}).get("incidents"):
-        problems.append(f"after: {final}, incidents {(cluster.status() or {}).get('incidents')}")
+    if not all(steps_at_join.get(r, 0) > steps_at_cut.get(r, 0) + 100 for r in (0, 1)):
+        problems.append(f"host-a's ranks did not step on while host-b was cut: {steps_at_cut} -> {steps_at_join}")
+    if set(final.values()) != {"finished"} or final_status.get("incidents"):
+        problems.append(f"after: {final}, incidents {final_status.get('incidents')}")
+    if not found["settled"]:
+        problems.append(f"reports {found['looks']}")
+    if not found["acked"]:
+        problems.append(f"senders not acknowledged to the end: {found['offsets']}")
     if any(codes.values()):
         problems.append(f"host exits {codes}")
     verdict = ok and not problems
     line = (f"cut {cut_seconds:g} s: host-b's ranks read {' -> '.join(s for _, s in during[2])} "
-            f"(stopped at {first_stop[2]} s), incidents {' -> '.join(k for _, k in incidents)}; "
-            f"active again {recovered:.0f} s after the reconnect; {rows}"
+            f"(stopped at {first_stop[2]} s, stream dropped at {dropped[2]} s and {dropped[3]} s, lost at {lost[2]} s), "
+            f"incidents {' -> '.join(k for _, k in incidents)} (lost_connection naming ranks 2 and 3 at "
+            f"{named[0][0] if named else None} s); host-a's ranks active and stepping; active again "
+            f"{recovered:.0f} s after the reconnect; {rows}"
             + (f"; {'; '.join(problems)}" if problems else ""))
     return verdict, line, {"during_cut": during, "host_a_during_cut": others, "incidents": incidents,
+                           "dropped_seconds": dropped, "lost_seconds": lost,
+                           "rank_silent_lost": named[0] if named else None,
                            "recovered_seconds": round(recovered, 1), "final": final, "rows": found["rows"],
                            "codes": codes}
 
@@ -581,11 +632,12 @@ def row_kill(cluster: Cluster, cut_first: bool = False) -> tuple:
         if not any(set(i.get("lost_ranks") or []) == {2, 3} for i in named):
             problems.append(f"no incident names ranks 2 and 3 as lost: {named}")
     else:
-        if not all(is_stopped({"state": final.get(r, ("",))[0], "severity": final.get(r, (None, None))[1]})
-                   for r in (2, 3)):
-            problems.append(f"host-b's ranks not stopped: {final}")
-        if not named:
-            problems.append("no rank_silent or job_stalled")
+        # Cut first, nothing is closed: the server's keepalive closes host-b's connections, its ranks are lost.
+        if not all(final.get(r, ("",))[0] == "lost" for r in (2, 3)):
+            problems.append(f"host-b's ranks not lost: {final}")
+        if not any(set(i.get("lost_ranks") or []) == {2, 3} and i.get("assessment") == "lost_connection"
+                   for i in named):
+            problems.append(f"no incident names ranks 2 and 3 as lost with lost_connection: {named}")
     done = cluster.done_files().get("host-a") or {}
     raised = {r: json.loads(done[str(r)]).get("error") if str(r) in done else None for r in (0, 1)}
     ended = {r: cluster.states(final_status).get(r, {}).get("ended") for r in (0, 1)}

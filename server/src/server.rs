@@ -3,11 +3,12 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_flight::flight_service_server::FlightServiceServer;
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::service::interceptor::InterceptedService;
+use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Status};
 
@@ -58,7 +59,53 @@ pub struct Tls {
     pub key_pem: Vec<u8>,
 }
 
-/// Serves `DoPut` on `listener` until `shutdown` resolves.
+/// `--keepalive-seconds`'s default: an HTTP/2 PING on a connection that has had nothing from its sender for this
+/// long. A sender's client pings every 30 s itself (`flight.py`) and sends a batch at every flush, so a sender that is
+/// there is seldom pinged.
+pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// `--keepalive-timeout-seconds`'s default: a PING not answered within this long closes the connection.
+pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How the server finds a sender that went away without closing its connection: a host cut off from the network or
+/// powered off, or a process stopped whole (SIGSTOP), sends no FIN and no RST, so without these a stream of it stays
+/// open on the server for as long as one waits. A connection whose sender has sent nothing for `interval` is sent an
+/// HTTP/2 PING, and one not answered within `timeout` is closed; its streams then end as a stream whose connection
+/// closed does (`ingest::IngestService::do_put`), so the rank reads `reconnecting` and then `lost`. A sender that
+/// is there answers from its gRPC library's own threads, whatever its training thread is doing.
+///
+/// TCP keepalive is set as well, idle for `interval` and then probes for about `timeout`, for a connection that is
+/// not yet speaking HTTP/2 (the PINGs start once its handshake is done) and as a second check; while a PING is
+/// unanswered, TCP sends no probes of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keepalive {
+    /// None: no PING and no TCP keepalive, as before Dec 1, 2026 (`--keepalive-seconds 0`).
+    pub interval: Option<Duration>,
+    pub timeout: Duration,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Self {
+            interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
+            timeout: DEFAULT_KEEPALIVE_TIMEOUT,
+        }
+    }
+}
+
+impl Keepalive {
+    /// TCP keepalive: idle time, the time between probes and how many are sent, each in whole seconds of at least
+    /// one, as the kernel takes them: four probes spread over the timeout.
+    fn tcp(&self) -> (Option<Duration>, Option<Duration>, Option<u32>) {
+        const PROBES: u32 = 4;
+        let whole = |duration: Duration| Duration::from_secs(duration.as_secs_f64().ceil().max(1.0) as u64);
+        match self.interval {
+            Some(interval) => (Some(whole(interval)), Some(whole(self.timeout / PROBES)), Some(PROBES)),
+            None => (None, None, None),
+        }
+    }
+}
+
+/// Serves `DoPut` on `listener` until `shutdown` resolves, with the default keepalive.
 pub async fn serve(
     listener: TcpListener,
     ingest: Arc<Ingest>,
@@ -66,16 +113,40 @@ pub async fn serve(
     tls: Option<Tls>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
+    serve_with(listener, ingest, token, tls, Keepalive::default(), shutdown).await
+}
+
+/// Serves `DoPut` on `listener` until `shutdown` resolves, finding senders that went away by `keepalive`.
+pub async fn serve_with(
+    listener: TcpListener,
+    ingest: Arc<Ingest>,
+    token: Option<String>,
+    tls: Option<Tls>,
+    keepalive: Keepalive,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Error> {
     let service = FlightServiceServer::new(IngestService::new(ingest)).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let service = InterceptedService::new(service, move |request| check_token(request, token.as_deref()));
-    let mut builder = Server::builder().tcp_nodelay(true).http2_adaptive_window(Some(true));
+    let mut builder = Server::builder()
+        .tcp_nodelay(true)
+        .http2_adaptive_window(Some(true))
+        .http2_keepalive_interval(keepalive.interval)
+        .http2_keepalive_timeout(Some(keepalive.timeout));
     if let Some(tls) = tls {
         let identity = Identity::from_pem(tls.certificate_pem, tls.key_pem);
         builder = builder.tls_config(ServerTlsConfig::new().identity(identity))?;
     }
+    // The builder's TCP options are not applied to connections from an incoming stream given to it (tonic 0.14's
+    // `serve_with_incoming_shutdown`): the keepalive is set on the incoming stream itself. Its TCP_NODELAY is left
+    // unset, as it was.
+    let (idle, between, probes) = keepalive.tcp();
+    let incoming = TcpIncoming::from(listener)
+        .with_keepalive(idle)
+        .with_keepalive_interval(between)
+        .with_keepalive_retries(probes);
     builder
         .add_service(service)
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+        .serve_with_incoming_shutdown(incoming, shutdown)
         .await?;
     Ok(())
 }

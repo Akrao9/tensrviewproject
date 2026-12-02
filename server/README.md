@@ -98,7 +98,18 @@ The run's `watchdog.json` says, for each rank, whether it is making progress: `a
 (capture stopped while training went on: neither a hang nor finished).
 
 A rank reads `reconnecting` for `--silent-seconds` after its stream drops without ending, and `lost`
-after that. `reconnecting` is the state of the connection. A rank that was healthy at the drop has
+after that. A stream drops when its sender closes or resets its connection (a killed process), and when the
+sender went away and closed nothing (a host cut off from the network or powered off, a process stopped whole):
+the server sends an HTTP/2 PING on a connection that has had nothing from its sender for
+`--keepalive-seconds` (30 by default) and closes it when the PING is not answered within
+`--keepalive-timeout-seconds` (20), so such a rank reads `reconnecting` within 50 s of the last thing its
+sender sent. TCP keepalive probes, idle for the same time and then about as long, back the PING up, and find
+a connection gone before its HTTP/2 handshake is done. A sender that is there answers from its gRPC library's
+own threads, so a quiet, paused or slow one keeps its stream; one stopped whole for longer is called gone, and
+sends again from its offset when it goes on. `--keepalive-seconds 0` turns both off, which leaves such a
+stream open for as long as one waits, as before Dec 1, 2026. A request that ends while its response is dropped
+before its end (its connection closed under it, or the call was reset with `NO_ERROR`, which hyper reads as
+the end of the request) is such a dropped stream, not a clean close, unless it carried the rank's end. `reconnecting` is the state of the connection. A rank that was healthy at the drop has
 no severity for that time and counts as active. A rank that was already `silent` or `unresponsive`
 at the drop keeps its severity, on the clock it had, and stays in the run's `rank_silent` or
 `job_stalled`; its entry says what it was in `stopped_as`. Opening a stream again clears nothing, a
