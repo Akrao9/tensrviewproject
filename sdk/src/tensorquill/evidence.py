@@ -24,6 +24,7 @@ import re
 import secrets
 import statistics
 import sys
+import threading
 import time
 import warnings
 from array import array
@@ -2126,8 +2127,10 @@ def read_watchdog(source: str | Path | Mapping[str, Any] | None) -> dict[str, An
     """
     if source is None:
         return None
-    if isinstance(source, Mapping):
-        document: Any = dict(source)
+    if isinstance(source, _LookedStatus):
+        document: Any = source  # read by a single look, with what was found of its time (`read_status_once`)
+    elif isinstance(source, Mapping):
+        document = dict(source)
     else:
         try:
             document = _json_loads(Path(source).read_text(encoding="utf-8"))
@@ -5868,6 +5871,13 @@ def status_age_seconds(value: Any) -> float | None:
 def _written(status: Mapping[str, Any]) -> str:
     """When a status was written, by its own clock (`written_at_ms`), as the sentences put it: " (N s ago)", or
     nothing when it gives no time (`status_time_ms`)."""
+    clock = _status_clock(status)
+    ahead = clock.get("reader_ahead_seconds") if clock is not None else None
+    if clock is not None and clock.get("found") == "rewritten" and isinstance(ahead, (int, float)):
+        return (f" (written again while this reader watched it; this reader's clock is about {abs(ahead):.0f} s"
+                f" {'ahead of' if ahead >= 0 else 'behind'} the server's)")
+    if isinstance(ahead, (int, float)) and ahead < 0:
+        return f" ({-ahead:.0f} s ahead of this reader's clock)"
     age = status_age_seconds(status.get("written_at_ms"))
     return "" if age is None else f" ({age:.0f} s ago)"
 
@@ -6112,7 +6122,7 @@ def _report_evidence(
         **({"watchdog": {**{k: status[k] for k in (
             "summary", "written_at_ms", "world_size", "pauses", "recommended_silent_seconds",
             "silent_floor_seconds", "critical_seconds",
-        ) if k in status}, **_rank_dropped_rows_said(status, own_rank)}} if status else {}),
+        ) if k in status}, **_rank_dropped_rows_said(status, own_rank), **_clock_said(status)}} if status else {}),
     }
     # What was checked: the server's own values for the kinds it judges, and this reader's for
     # the rest. A store is expected to hold the server's status. A report from a server older
@@ -6301,7 +6311,8 @@ def run_state(
     version does not know among them, to `incidents`. Codes are stable: `incidents`;
     `no_steps`, `report_not_current`, `ranks_unknown`, `status_old`, `server_stopped`,
     `status_summary`, `capture_stopped`, `rank_state_unknown`; `no_status`, `liveness_not_checked`,
-    `not_checked`; `observations`. `ranks_unknown` lists the lowest `LISTED_RANKS` (1,000) of its ranks and counts
+    `not_checked`, `clocks_disagree`; `observations`. `status_old` and `clocks_disagree` carry `clock` when the status was
+    read by a single look (`read_status_once`); `clocks_disagree` is `healthy` (listed) or `degraded`. `ranks_unknown` lists the lowest `LISTED_RANKS` (1,000) of its ranks and counts
     the others in `ranks_omitted`, written only when some are left out; its `detail` gives the whole
     count, as the server's (lane AS-1).
 
@@ -6397,8 +6408,11 @@ def run_state(
             reasons.append(_reason("unknown", "server_stopped", "the server has stopped: no new steps are stored and"
                                    " nothing watches the run for stalls"))
         elif status_age is not None:
-            reasons.append(_reason("unknown", "status_old", f"the server's status was last written {status_age:.0f} s"
-                                   " ago: nothing is watching the run for stalls"))
+            clock = _status_clock(status)
+            reasons.append(_reason("unknown", "status_old", f"{_status_old_words(status_age, clock)}: nothing is watching"
+                                   " the run for stalls", **({"clock": dict(clock)} if clock else {})))
+        if (disagree := _clock_reason(_status_clock(status))) is not None:
+            reasons.append(disagree)  # a status read once whose time disagrees with this reader's clock
         if summary not in (*_STATUS_HEALTHY, "server_stopped"):
             reasons.append(_reason("unknown", "status_summary", f"the server's status says {summary!r}",
                                    summary=summary))
@@ -6430,6 +6444,9 @@ def run_state_line(evidence: Mapping[str, Any]) -> str | None:
         return None
     state = found.get("state")
     deciding = [r["detail"] for r in found.get("reasons") or () if r.get("state") == state]
+    # The clocks' disagreement is said whatever decides the state (`read_status_once`).
+    deciding += [r["detail"] for r in found.get("reasons") or () if r.get("code") == "clocks_disagree"
+                 and r.get("state") != state]
     fresh = freshness_text(evidence.get("freshness"))
     return f"Run state: {state}" + (f" ({'; '.join(deciding)})" if deciding else "") + (f"; {fresh}" if fresh else "")
 
@@ -6504,7 +6521,12 @@ def _status_age(status: Mapping[str, Any] | None) -> float | None:
     """Seconds since a status that claims a running server was written, when that is too
     long ago for the server to be still writing it; None otherwise. A status with no
     `refresh_seconds` is from a server that wrote only on a change, and its age says nothing."""
+    clock = _status_clock(status)
+    if clock is not None and clock.get("found") == "rewritten":
+        return None  # written again while a single look watched it: its server is writing it (`read_status_once`)
     age = status_age_seconds((status or {}).get("written_at_ms"))
+    if clock is not None and clock.get("found") == "not_rewritten":
+        return max(age or 0.0, float(clock["watched_seconds"]))  # unchanged for longer than its server rewrites it
     refresh = _refresh_seconds((status or {}).get("refresh_seconds"))
     if not status or status.get("server_running") is not True or age is None:
         return None
@@ -6572,6 +6594,245 @@ class _StatusAgeTracker:
         if mono_age > stale_after:
             return mono_age
         return _status_age(status)
+
+
+# --- A single look at a status whose time disagrees with this reader's clock ---------------------------------------
+#
+# A status's age is this reader's clock less the server's `written_at_ms`, so a reader whose clock is ahead of the
+# server's calls a live status old, and one behind calls a dead server's status current. The watcher settles it over
+# its polls (`_StatusAgeTracker`); a reader that looks once (the command line without --watch, `runs`, `compare`,
+# the MCP server) cannot tell a dead server from a skewed clock by the time alone. When a status that claims a running
+# server is off by more than `STATUS_STALE_FACTOR` times its refresh period either way, such a reader watches the file
+# for a while, without the clock: a new `written_at_ms` means the server is writing it and the clocks disagree; none
+# within the bound means it is old. Only a status that looks off is watched, never one that looks current.
+#
+# The file's modification time is not used: it is stamped by whichever host wrote the file (the server's on its own
+# disk, a file server's on a shared one, the copying host's for a store copied from S3 or GCS), so beside
+# `written_at_ms` it compares two clocks on the writer's side and says nothing about now, and beside this reader's
+# clock it disagrees in the same way `written_at_ms` does. It is read only to tell when to read the file again.
+#
+# The longest a single look watches a status: a status whose refresh period would need longer (`_recheck_seconds`,
+# 30 s by default, which needs 45.25 s) is not watched, and the evidence says what is known.
+STATUS_RECHECK_SECONDS = 5.0
+# How often the file's size, time and inode are looked at while it is watched; it is read again only when they change.
+STATUS_RECHECK_POLL_SECONDS = 0.1
+# The most a listing of runs (`runs.list_runs`) waits in all, over every run it reads; a run met once it is spent is
+# not watched, and says so.
+STATUS_RECHECK_BUDGET_SECONDS = 15.0
+
+
+def _recheck_seconds(refresh: float) -> float:
+    """How long a status must go unchanged to be called old without the clock: a server rewrites it at the first of
+    its looks (a third of the refresh period apart) once `refresh` has passed, so within 1.5 times `refresh`, with
+    0.25 s for the write."""
+    return 1.5 * refresh + 0.25
+
+
+def _status_clock_off(status: Mapping[str, Any] | None, now: float | None = None) -> float | None:
+    """How many seconds this reader's clock reads past a status's `written_at_ms` (negative when it was written ahead
+    of this clock), when the status claims a running server that has not finished and stopped, has a refresh period,
+    and is off by more than `STATUS_STALE_FACTOR` times it either way; None otherwise."""
+    if not status or status.get("server_running") is not True or status.get("summary") in ("finished", "server_stopped"):
+        return None
+    refresh = _refresh_seconds(status.get("refresh_seconds"))
+    stamp = status_time_ms(status.get("written_at_ms"))
+    if refresh is None or refresh <= 0 or stamp is None:
+        return None
+    off = (time.time() if now is None else now) - stamp / 1000.0
+    return off if abs(off) > STATUS_STALE_FACTOR * refresh else None
+
+
+class _LookedStatus(dict):
+    """A status read by a single look, with `clock`: None, or what was found of a time that disagreed with this
+    reader's clock (`_status_clock`). A plain dict to everything else; `read_watchdog` hands it on as it is."""
+
+    clock: dict[str, Any] | None = None
+
+
+def _status_clock(status: Any) -> dict[str, Any] | None:
+    """The `clock` of a status read by a single look, or None (a plain status, or one whose time agreed):
+    `found` is `rewritten` (written again while watched: the server is writing it and the clocks disagree),
+    `not_rewritten` (not written again within `_recheck_seconds`: old) or `not_rechecked` (not watched, `why`
+    says why); `reader_ahead_seconds` this reader's clock less the status's time (negative: behind it), for the
+    status read last; `refresh_seconds`; and `watched_seconds`, how long the same time was seen unchanged or until it
+    changed."""
+    clock = getattr(status, "clock", None)
+    return clock if isinstance(clock, dict) else None
+
+
+class _StatusLooks:
+    """What this process has seen of each status file it read by a single look: the time it held, when that time was
+    first and last seen (`time.monotonic`), and, when it was seen to change, the last look before the change, after
+    which it was written. A second look in the same command, or a long-lived reader's next call (the MCP server), then
+    needs no new wait. At most `LIMIT` files are kept, the oldest dropped."""
+
+    LIMIT = 4096
+    _NAN = object()
+
+    def __init__(self) -> None:
+        self._seen: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    @classmethod
+    def key(cls, status: Mapping[str, Any]) -> Any:
+        written = status.get("written_at_ms")
+        return cls._NAN if isinstance(written, float) and written != written else written
+
+    def note(self, path: str, status: Mapping[str, Any], at: float, window: float) -> dict[str, Any]:
+        """Note that `path` held `status` at `at`; a change seen no more than `window` seconds after the last look is
+        a write between the two. Returns a copy of the file's entry."""
+        key = self.key(status)
+        with self._lock:
+            entry = self._seen.get(path)
+            if entry is None or entry["key"] != key:
+                after = entry["last"] if entry is not None and at - entry["last"] <= window else None
+                entry = {"key": key, "first": at, "last": at, "after": after}
+                self._seen.pop(path, None)
+                if len(self._seen) >= self.LIMIT:
+                    self._seen.pop(next(iter(self._seen)))
+            entry["last"] = max(entry["last"], at)
+            self._seen[path] = entry
+            return dict(entry)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._seen.clear()
+
+
+_STATUS_LOOKS = _StatusLooks()
+# The seconds a listing may still wait (`status_wait_budget`), or None outside one: no bound but each look's own.
+_STATUS_WAIT_LEFT: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar("status_wait_left", default=None)
+
+
+class status_wait_budget:
+    """`with status_wait_budget(seconds):` bounds the waits of every single look at a status inside it, together."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self._token: Any = None
+
+    def __enter__(self) -> "status_wait_budget":
+        self._token = _STATUS_WAIT_LEFT.set([float(self.seconds)])
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        _STATUS_WAIT_LEFT.reset(self._token)
+
+
+def _file_mark(path: Path) -> Any:
+    try:
+        found = os.stat(path)
+    except OSError:
+        return None
+    return (found.st_ino, found.st_size, found.st_mtime_ns)
+
+
+def read_status_once(path: str | Path | None) -> dict[str, Any] | None:
+    """The status at `path` (`read_watchdog`) for a reader that looks once, with what was found of a time that
+    disagrees with this reader's clock (`_status_clock`): see the notes above `STATUS_RECHECK_SECONDS`. Waits only
+    for a status that looks off by this clock, at most `STATUS_RECHECK_SECONDS` (less inside `status_wait_budget`),
+    and returns the newest status read. Never raises: a file that cannot be read is None, as `read_watchdog` says."""
+    if path is None:
+        return None
+    try:
+        status = read_watchdog(path)
+        return None if status is None else _looked(Path(path), status)
+    except Exception:  # noqa: BLE001 - a reader must not fail for this: the status as read, with no clock
+        return read_watchdog(path)
+
+
+def _looked(path: Path, status: dict[str, Any]) -> dict[str, Any]:
+    refresh = _refresh_seconds(status.get("refresh_seconds"))
+    window = STATUS_STALE_FACTOR * refresh if refresh is not None and refresh > 0 else 0.0
+    name = str(path.absolute())
+    entry = _STATUS_LOOKS.note(name, status, time.monotonic(), window)
+    off = _status_clock_off(status)
+    if off is None or refresh is None:
+        return status
+    bound = _recheck_seconds(refresh)
+    now = time.monotonic()
+
+    def found(what: str, latest: dict[str, Any], ahead: float | None, watched: float, why: str | None = None) -> dict:
+        looked = _LookedStatus(latest)
+        looked.clock = {"found": what, "reader_ahead_seconds": None if ahead is None else round(ahead, 1),
+                        "refresh_seconds": refresh, "watched_seconds": round(watched, 1), **({"why": why} if why else {})}
+        return looked
+
+    if entry["after"] is not None and now - entry["after"] <= window:
+        return found("rewritten", status, off, now - entry["after"])  # seen to change by an earlier look
+    if now - entry["first"] >= bound:
+        return found("not_rewritten", status, off, now - entry["first"])  # seen unchanged for long enough already
+    left = _STATUS_WAIT_LEFT.get()
+    if bound > STATUS_RECHECK_SECONDS:
+        return found("not_rechecked", status, off, now - entry["first"],
+                     f"its refresh period of {refresh:g} s needs {bound:g} s, longer than a single look waits"
+                     f" ({STATUS_RECHECK_SECONDS:g} s)")
+    if left is not None and left[0] < entry["first"] + bound - now:
+        return found("not_rechecked", status, off, now - entry["first"],
+                     f"the {STATUS_RECHECK_BUDGET_SECONDS:g} s this listing may wait were spent on other runs")
+    started, mark = now, _file_mark(path)
+    try:
+        while (now := time.monotonic()) < entry["first"] + bound:
+            time.sleep(max(0.0, min(STATUS_RECHECK_POLL_SECONDS, entry["first"] + bound - now)))
+            if (again := _file_mark(path)) == mark:
+                _STATUS_LOOKS.note(name, status, time.monotonic(), window)
+                continue
+            mark = again
+            latest = read_watchdog(path)
+            if latest is None or _StatusLooks.key(latest) == entry["key"]:
+                continue
+            seen = time.monotonic()
+            _STATUS_LOOKS.note(name, latest, seen, window)
+            stamp = status_time_ms(latest.get("written_at_ms"))
+            return found("rewritten", latest, None if stamp is None else time.time() - stamp / 1000.0, seen - started)
+        _STATUS_LOOKS.note(name, status, time.monotonic(), window)
+        return found("not_rewritten", status, off, time.monotonic() - entry["first"])
+    finally:
+        if left is not None:
+            left[0] = max(0.0, left[0] - (time.monotonic() - started))
+
+
+def _clock_said(status: Any) -> dict[str, Any]:
+    """`{"status_clock": ...}` for an evidence's `watchdog` block when the status was read by a single look whose time
+    disagreed with this reader's clock (`_status_clock`), else nothing, so the block is as it was."""
+    clock = _status_clock(status)
+    return {"status_clock": dict(clock)} if clock is not None else {}
+
+
+def _status_old_words(age: float, clock: Mapping[str, Any] | None) -> str:
+    """How a status too old to be its server's is said (`status_old`, the summary's line), before ": nothing is
+    watching the run for stalls"."""
+    if clock is None:
+        return f"the server's status was last written {age:.0f} s ago"
+    ahead, refresh = clock.get("reader_ahead_seconds"), clock.get("refresh_seconds")
+    when = (f"was written {-ahead:.0f} s ahead of this reader's clock, so the two clocks disagree,"
+            if isinstance(ahead, (int, float)) and ahead < 0 else f"was last written {age:.0f} s ago by this reader's clock")
+    if clock.get("found") == "not_rewritten":
+        return (f"the server's status {when} and was not written again in the {clock.get('watched_seconds'):g} s this"
+                f" reader watched it, though a running server rewrites it every {refresh:g} s")
+    return (f"the server's status {when} (by that clock alone: it was not watched for a new write, as"
+            f" {clock.get('why')}, so a reader whose clock is ahead of the server's reads the same)")
+
+
+def _clock_reason(clock: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The `clocks_disagree` reason of a status read by a single look: listed (`healthy`) when it was written again
+    while watched, `degraded` when it was written ahead of this reader's clock and not watched (whether its server
+    still runs cannot be told from its time); None otherwise (an old status says it in `status_old`)."""
+    if clock is None:
+        return None
+    ahead = clock.get("reader_ahead_seconds")
+    if clock.get("found") == "rewritten":
+        if not isinstance(ahead, (int, float)):
+            return None
+        return _reason("healthy", "clocks_disagree", f"the server's status was written again {clock['watched_seconds']:g} s"
+                       f" into this look, so its server is writing it: this reader's clock is about {abs(ahead):.0f} s"
+                       f" {'ahead of' if ahead >= 0 else 'behind'} the server's", clock=dict(clock))
+    if clock.get("found") == "not_rechecked" and isinstance(ahead, (int, float)) and ahead < 0:
+        return _reason("degraded", "clocks_disagree", f"the server's status was written {-ahead:.0f} s ahead of this"
+                       " reader's clock: the clocks disagree by at least that, so whether its server still runs cannot"
+                       f" be told from its time, and it was not watched for a new write, as {clock.get('why')}",
+                       clock=dict(clock))
+    return None
 
 
 def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) -> Any:
@@ -6847,7 +7108,9 @@ def watch(
                 trigger.tick()
             # A hung job writes no new records, so the server's status file and any local
             # external sources are read on every poll, even while waiting on --report-grace.
-            status = read_watchdog(status_file) if status_file is not None else None
+            # Looking once (`polls=1`): a status whose time disagrees with this reader's clock is watched a moment.
+            status = ((read_status_once(status_file) if polls == 1 else read_watchdog(status_file))
+                      if status_file is not None else None)
             status_age = status_clock.check(status)
             stamp = _status_stamp(status, status_age)
             other_stamp = _other_sources_stamp(**other_sources)
@@ -6978,6 +7241,8 @@ def watch(
                 path = Path(output) if output else default_evidence_path(source, tail.records)
             if status_age is not None and "watchdog" in evidence:
                 evidence["watchdog"]["not_written_for_seconds"] = round(status_age, 1)
+            if (clock := _status_clock(status)) is not None and "watchdog" in evidence:
+                evidence["watchdog"]["status_clock"] = dict(clock)  # a single look's (`read_status_once`)
             judged = bool(report_look["report"].get("steps")) if report_look is not None else bool(tail.records)
             attempt = (_whole_attempt(report_look["report"].get("attempt")) if report_look is not None
                        else newest_attempt(tail.records))
@@ -8148,7 +8413,7 @@ def _all_ranks_evidence(
         **({"watchdog": {**{k: status[k] for k in (
             "summary", "written_at_ms", "world_size", "pauses", "recommended_silent_seconds",
             "silent_floor_seconds", "critical_seconds",
-        ) if k in status}, **_dropped_rows_said(status)}} if status else {}),
+        ) if k in status}, **_dropped_rows_said(status), **_clock_said(status)}} if status else {}),
     }
     _all_ranks_kind_checks(evidence, looks, status, flight_recorder=flight_recorder is not None,
                            traincheck=traincheck is not None)
@@ -8406,6 +8671,8 @@ def _all_ranks_whole(
     evidence = _all_ranks_evidence(source, folders, looks, status, **other_sources)
     if status_age is not None and "watchdog" in evidence:
         evidence["watchdog"]["not_written_for_seconds"] = round(status_age, 1)
+    if (clock := _status_clock(status)) is not None and "watchdog" in evidence:
+        evidence["watchdog"]["status_clock"] = dict(clock)  # a single look's (`read_status_once`)
     if (block := _all_ranks_freshness(evidence, looks)) is not None:
         evidence["freshness"] = block
     evidence["run_state"] = _all_ranks_run_state(evidence, looks, status, status_age)
@@ -8475,7 +8742,8 @@ def all_ranks_evidence(
     }
     check_thresholds(**given)
     source = _all_ranks_source(source)
-    status = read_watchdog(_all_ranks_status_file(source, watchdog))
+    # One look: a status whose time disagrees with this reader's clock is watched a moment (`read_status_once`).
+    status = read_status_once(_all_ranks_status_file(source, watchdog))
     thresholds = _given_thresholds(given)
     folders, looks, _ = _look_at_ranks(source, status, {}, thresholds, REPORT_GRACE_SECONDS)
     other_sources = {"traincheck": traincheck, "flight_recorder": flight_recorder,
@@ -8566,7 +8834,9 @@ def watch_all_ranks(
             done += 1
             if trigger is not None:
                 trigger.tick()
-            status = read_watchdog(status_file)
+            # A watcher that looks once (`polls=1`, the command line without --watch) has no later poll to see the
+            # status change, so a status whose time disagrees with this reader's clock is watched a moment instead.
+            status = read_status_once(status_file) if polls == 1 else read_watchdog(status_file)
             status_age = status_clock.check(status)
             stamp = (_status_stamp(status, status_age), _other_sources_stamp(**other_sources))
             if isinstance(status, Mapping) and "replica" in status:
@@ -11301,10 +11571,10 @@ def _build_evidence(
         **({"memory": memory} if memory else {}),
         **({"flight_recorder": recorder_summary} if recorder_summary else {}),
         **({"traincheck": traincheck_summary} if traincheck_summary else {}),
-        **({"watchdog": {k: status[k] for k in (
+        **({"watchdog": {**{k: status[k] for k in (
             "summary", "written_at_ms", "world_size", "pauses", "recommended_silent_seconds",
             "silent_floor_seconds", "critical_seconds",
-        ) if k in status}} if status else {}),
+        ) if k in status}, **_clock_said(status)}} if status else {}),
     }
     others = other_kind_checks(
         status=status, status_expected=status_expected, not_checked=not_checked,
@@ -12505,11 +12775,16 @@ def _source_lines(evidence: Mapping[str, Any]) -> list[str]:
     status = evidence.get("watchdog") or {}
     if status.get("summary") == "server_stopped":
         lines.append("The server has stopped: nothing is watching this run for stalls, and no new steps are stored.")
+    elif status.get("not_written_for_seconds") is not None and isinstance(status.get("status_clock"), Mapping):
+        words = _status_old_words(status["not_written_for_seconds"], status["status_clock"])
+        lines.append(f"{words[0].upper()}{words[1:]}. Nothing is watching this run for stalls.")
     elif status.get("not_written_for_seconds") is not None:
         lines.append(
             f"The server's status was last written {status['not_written_for_seconds']:.0f} s ago: the server is not"
             " running, or was restarted and no rank of this run has reconnected. Nothing is watching this run for stalls."
         )
+    if (said := _clock_reason(status.get("status_clock") if isinstance(status.get("status_clock"), dict) else None)):
+        lines.append(f"{said['detail'][0].upper()}{said['detail'][1:]}.")
     detection = evidence.get("detection")
     if detection:
         reason = detection["reason"]
@@ -13186,8 +13461,11 @@ def _main() -> None:
         check_one_run([*own, *(r for r in scalar_only if judged is None or r.get("rank", 0) == judged)])
     except ValueError as error:
         parser.error(str(error))
+    # One look: a status whose time disagrees with this reader's clock is watched a moment (`read_status_once`).
+    beside = _watchdog_beside(args.input)
+    looked = read_status_once(beside)
     evidence = build_evidence(
-        records, rank=rank, **args.thresholds, watchdog=_watchdog_beside(args.input),
+        records, rank=rank, **args.thresholds, watchdog=looked if looked is not None else beside,
         flight_recorder=args.flight_recorder, flight_recorder_prefix=args.flight_recorder_prefix,
         traincheck=args.traincheck, run_manifest=args.input, records_file=args.input,
     )

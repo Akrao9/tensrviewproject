@@ -1900,6 +1900,16 @@ def _dropped_text(dropped: Mapping[str, Any]) -> str:
             "bound")
 
 
+def _status_clock_cell(view: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What the view found of a status whose time disagreed with this reader's clock (`evidence.read_status_once`):
+    the reason's `clock` with its `detail`, from `clocks_disagree` or `status_old`; None when it found nothing."""
+    for reason in (view.get("run_state") or {}).get("reasons") or ():
+        if isinstance(reason, Mapping) and reason.get("code") in ("clocks_disagree", "status_old") \
+                and isinstance(reason.get("clock"), Mapping):
+            return {**reason["clock"], "code": reason["code"], "detail": reason.get("detail")}
+    return None
+
+
 def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
     """From each rank's `incidents.json`, the names of the newest parts and `watchdog.json`."""
     from .evidence import _report_evidence, all_ranks_evidence, read_server_report, read_watchdog
@@ -1925,6 +1935,8 @@ def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
         row["evidence"] = {"state": "unreadable", "detail": str(error)}
         return row
     judged = view.get("judged_ranks") or []
+    if (clock := _status_clock_cell(view)) is not None:
+        row["status_clock"] = clock
     row["ranks"] = sorted(entry["rank"] for entry in view.get("ranks") or () if isinstance(entry.get("rank"), int))
     row["evidence"] = {"state": "current" if judged and not view.get("unknown_ranks") else "ranks_unknown",
                        "from": "each rank's incidents.json and the run's watchdog.json",
@@ -2053,7 +2065,12 @@ def _newest_end(across: Mapping[str, Any]) -> dict[str, Any]:
 def list_runs(source: str | Path = DEFAULT_SOURCE, project: str | None = None) -> list[dict[str, Any]]:
     """One row for each run at `source`, ordered by project, then start time, then run ID.
     `project` keeps one project's runs. See the module's text for what is read."""
-    rows = [run_row(run) for run in discover_runs(source)]
+    from .evidence import STATUS_RECHECK_BUDGET_SECONDS, status_wait_budget
+
+    # A status whose time disagrees with this reader's clock is watched a moment, for all the runs together at most
+    # this long (`evidence.read_status_once`).
+    with status_wait_budget(STATUS_RECHECK_BUDGET_SECONDS):
+        rows = [run_row(run) for run in discover_runs(source)]
     if project is not None:
         rows = [row for row in rows if row["project"] == project]
     return sorted(rows, key=lambda row: (row["project"], row["started"] is None, row["started"] or "", row["run_id"]))
@@ -2135,6 +2152,8 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
                              f"({evidence.get('judged_ranks')} judged)")
             if isinstance(row.get("other_form"), dict):
                 notes.append(f"{row['run_id']}: {row['other_form']['detail']}")
+            if isinstance(row.get("status_clock"), dict):
+                notes.append(f"{row['run_id']}: {row['status_clock']['detail']}")
             if row.get("also_in_store"):
                 notes.append(f"{row['run_id']}: also in the store at {row['also_in_store']}; listed once, from its local "
                              "files, which hold every record")

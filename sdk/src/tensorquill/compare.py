@@ -370,7 +370,7 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
 def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> dict[str, Any]:
     from .evidence import (
         _discover_rank_folders, _ranks_without_folder, _report_evidence, applied_thresholds, build_evidence,
-        load_records, read_server_report, read_watchdog,
+        load_records, read_server_report, read_status_once, read_watchdog,
     )
 
     folder = Path(run["path"])
@@ -394,7 +394,8 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
         # all-ranks view leaves it, and its parts (the same attempt's) are not judged again (L14).
         return _unread_store_rank(run, folder, folders, picked, earlier)
     if look["state"] == "current":
-        evidence = _report_evidence(folders[picked], look, read_watchdog(folder / "watchdog.json"))
+        # One look: a status whose time disagrees with this reader's clock is watched a moment (`read_status_once`).
+        evidence = _report_evidence(folders[picked], look, read_status_once(folder / "watchdog.json"))
         last = look["report"].get("last_step")
         judged = "the server's report (incidents.json), with the thresholds the server applied; no part was read"
     elif not read_parts:
@@ -417,8 +418,9 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
         if not records:  # nothing to judge: unknown, never clean (lane V4, CLI-08)
             return _unread_store_rank(run, folder, folders, picked,
                                       f"{look['state']}: {look['reason']}; its parts hold no record")
-        evidence = build_evidence(records, watchdog=folder / "watchdog.json", run_manifest=run.get("manifest") or {},
-                                  **applied)
+        looked = read_status_once(folder / "watchdog.json")
+        evidence = build_evidence(records, watchdog=looked if looked is not None else folder / "watchdog.json",
+                                  run_manifest=run.get("manifest") or {}, **applied)
         last = _last_step(records)
         judged = ("the Python detectors, here, on the stored parts, with "
                   + ("the thresholds the server's last report applied" if applied else "the default thresholds")
@@ -453,9 +455,9 @@ def _unread_store_rank(run: Mapping[str, Any], folder: Path, folders: Mapping[in
     `pyarrow`, a torn part): unknown, with why, as the all-ranks path leaves such a rank. Its
     evidence is the all-ranks rules' over no judged rank: no incident of its own, what was
     checked not stated, the run state unknown; the server's status still counts."""
-    from .evidence import combine_rank_evidence, read_watchdog
+    from .evidence import combine_rank_evidence, read_status_once
 
-    combined = combine_rank_evidence({}, status=read_watchdog(folder / "watchdog.json"), status_expected=True,
+    combined = combine_rank_evidence({}, status=read_status_once(folder / "watchdog.json"), status_expected=True,
                                      unknown_ranks={picked: why})
     return {
         "evidence": _all_ranks_run(combined), "last_step": None,
@@ -476,7 +478,7 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
     stays unknown, with why."""
     from .evidence import (
         _report_evidence, all_ranks_evidence, applied_thresholds, build_evidence, combine_rank_evidence,
-        load_records, read_server_report, read_watchdog,
+        load_records, read_server_report, read_status_once,
     )
 
     view = all_ranks_evidence(folder)
@@ -492,7 +494,8 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
     judged_here: list[int] = []
     not_read: dict[int, str] = {}  # ranks whose parts were tried here and give no record: part 4 does not read them again
     if read_parts and stale:
-        status = read_watchdog(folder / "watchdog.json")
+        # Read as the view above read it: a second wait is not made (`read_status_once` remembers what it saw).
+        status = read_status_once(folder / "watchdog.json")
         per_rank: dict[int, dict[str, Any]] = {}
         memory: dict[int, Any] = {}
         unknown = {n: why for n, why in reasons.items() if n not in folders}
@@ -515,7 +518,7 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
             if not records:  # nothing to judge: unknown, never clean (lane V4, CLI-08)
                 unknown[number] = not_read[number] = f"{look['state']}: {look['reason']}; its parts hold no record"
                 continue
-            per_rank[number] = {**build_evidence(records, watchdog=folder / "watchdog.json",
+            per_rank[number] = {**build_evidence(records, watchdog=status if status is not None else folder / "watchdog.json",
                                                  run_manifest=run.get("manifest") or {}, **applied),
                                 "last_step": _last_step(records)}
             judged_here.append(number)
@@ -1499,6 +1502,12 @@ def _where_ranks_part(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
 # --- The whole comparison ---------------------------------------------------------------------
 
 
+def _ev_budget() -> Any:
+    from .evidence import STATUS_RECHECK_BUDGET_SECONDS, status_wait_budget
+
+    return status_wait_budget(STATUS_RECHECK_BUDGET_SECONDS)
+
+
 def compare_runs(*runs: str | Path, source: str | Path | None = None, project: str | None = None,
                  rank: int | None = None, paths: bool = True, read_parts: bool = True) -> dict[str, Any]:
     """Compare two or more runs and return the result (see the module's text). Nothing is written.
@@ -1513,7 +1522,10 @@ def compare_runs(*runs: str | Path, source: str | Path | None = None, project: s
     """
     if len(runs) < 2:
         raise _runs.RunLookupError("compare needs at least two runs")
-    opened = [open_run(wanted, source, project, rank, paths=paths, read_parts=read_parts) for wanted in runs]
+    # A status whose time disagrees with this reader's clock is watched a moment, for all the runs together at most
+    # this long (`evidence.read_status_once`).
+    with _ev_budget():
+        opened = [open_run(wanted, source, project, rank, paths=paths, read_parts=read_parts) for wanted in runs]
     seen: dict[tuple[str, str], int] = {}
     for index, run in enumerate(opened):
         key = (str(run["run_id"]), run["read_from"]["path"])
@@ -1542,6 +1554,8 @@ def compare_runs(*runs: str | Path, source: str | Path | None = None, project: s
             **({"refused_batches": run["refused_batches"]} if run.get("refused_batches") else {}),
             # L30: the rows not stored because their step was not newer, apart from both.
             **({"rows_not_newer": run["rows_not_newer"]} if run.get("rows_not_newer") else {}),
+            # A server's status whose time disagreed with this reader's clock (`evidence.read_status_once`).
+            **({"status_clock": clock} if (clock := _runs._status_clock_cell(run["evidence"])) else {}),
         } for label, wanted, run in zip(labels, runs, opened)],
         # The order of the four parts is part of the format: what was checked is read before
         # the incidents.
@@ -1634,6 +1648,8 @@ def summary_text(result: Mapping[str, Any]) -> str:
             lines.append(f"      {run['label']}: {_runs._refused_text(run['refused_batches'])}")
         if run.get("rows_not_newer"):
             lines.append(f"      {run['label']}: {_runs._not_newer_text(run['rows_not_newer'])}")
+        if isinstance(run.get("status_clock"), Mapping):
+            lines.append(f"      {run['label']}: {run['status_clock'].get('detail')}")
 
     setup = result["setup"]
     lines.append(f"1. Setup: {len(setup['differs'])} difference{'s' if len(setup['differs']) != 1 else ''}")
