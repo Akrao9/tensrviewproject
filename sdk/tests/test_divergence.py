@@ -582,6 +582,34 @@ def test_a_value_not_finite_in_one_run_in_the_early_steps_makes_the_series_not_c
     assert entry["early"]["largest_difference"] is None
 
 
+@pytest.mark.parametrize("spike", [1.5e307, 1e308, -1e308])
+def test_an_early_difference_past_a_twelfth_of_the_largest_float_makes_the_series_not_comparable(spike):
+    """Its line, 12 times that difference, was infinite: a NaN in one run later was under it, the series
+    read `agrees` and the result held Infinity, which strict JSON refuses (until Dec 2, 2026)."""
+    b = make(run_id="b", loss=lambda s: spike if s == 2 else math.nan if s >= 70 else wave(s))
+    result = strict(first_divergence(make(), b))
+    entry = result["series"]["scalars/train/loss"]
+    assert entry["status"] == "not_comparable" and "past the largest float" in entry["why"]
+    assert "threshold" not in entry and entry["early"]["largest_difference"] == pytest.approx(abs(spike - wave(2)))
+    assert {"series": "scalars/train/loss", "why": entry["why"]} in result["not_comparable"]
+    assert "scalars/train/loss" not in [item["series"] for item in result["diverged_series"]]
+
+
+def test_an_early_difference_below_that_still_finds_the_later_nan():
+    b = make(run_id="b", loss=lambda s: 1e300 if s == 2 else math.nan if s >= 70 else wave(s))
+    result = strict(first_divergence(make(), b))
+    assert result["answer"] == "diverged" and result["series"]["scalars/train/loss"]["status"] == "diverged"
+
+
+def test_a_movement_past_the_largest_float_makes_the_series_not_comparable():
+    """Two runs alike early whose series moves from -1e308 to 1e308: its movement overflows, so does its line."""
+    swing = lambda s: (1e308 if s % 2 else -1e308) if s < 30 else wave(s)  # noqa: E731
+    result = strict(first_divergence(make(loss=swing), make(run_id="b", loss=swing)))
+    entry = result["series"]["scalars/train/loss"]
+    assert entry["status"] == "not_comparable" and "past the largest float" in entry["why"]
+    assert entry["early"]["own_movement"] is None
+
+
 def test_a_non_finite_stretch_that_ends_is_counted_as_one_that_came_back():
     b = make(run_id="b", loss=lambda s: math.nan if 60 <= s < 64 else wave(s))
     result = strict(first_divergence(make(), b))

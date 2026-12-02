@@ -396,7 +396,7 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
         "samples": n_agree, "last_step": early[-1] if early else None,
         "largest_difference": _finite_or_none(largest),
         "typical_difference": _finite_or_none(typical),
-        "own_movement": movement,
+        "own_movement": _finite_or_none(movement),
         "ratio": _finite_or_none(ratio),
         # When a stand-in sample already differed: the samples the movement was measured on.
         **({"movement_samples": n_stand_in, "movement_last_step": stand_in[-1]} if n_agree < n_stand_in else {}),
@@ -415,6 +415,12 @@ def _judge(a: Mapping[int, float], b: Mapping[int, float], early_last: int, iden
         return {**out, "status": "not_comparable", "why": why}
 
     line = max(OUT_FACTOR * largest, MOVE_FLOOR * movement)
+    if not math.isfinite(line):
+        # About 1.5e307 or more early: the line is past the largest float, and no later difference,
+        # a NaN's among them, could be over it.
+        return {**out, "status": "not_comparable",
+                "why": "its early values are so far apart, or move so far, that the line a later difference is judged"
+                       " against is past the largest float"}
     out["threshold"] = line
     out["status"] = "agrees"
     is_out = [_gap(a[step], b[step]) > line for step in later]
