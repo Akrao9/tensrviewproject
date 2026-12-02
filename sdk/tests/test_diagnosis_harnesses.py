@@ -23,7 +23,9 @@ import pytest
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 SRC = Path(__file__).resolve().parents[1] / "src"
-SIBLING = Path("/Users/ak/Documents/tensrview/lm-resiliency")
+# An lm-resiliency checkout, named by this variable; the tests that read one are skipped without it.
+_SIBLING_DIR = os.environ.get("TENSORQUILL_LM_RESILIENCY")
+SIBLING = Path(_SIBLING_DIR) if _SIBLING_DIR else None
 sys.path.insert(0, str(EXAMPLES))
 
 import fault_injection_check as fic  # noqa: E402
@@ -285,14 +287,15 @@ def test_what_cannot_be_ground_truth_is_not_proven(tmp_path, stub_run):
 def test_the_entry_stops_with_one_line_without_the_campaign_s_requirements(tmp_path, capsys):
     assert entry.main(["--lm-resiliency", str(tmp_path), "--artifact-dir", str(tmp_path / "a")]) == entry.USAGE
     assert "is not an lm-resiliency checkout" in capsys.readouterr().out
-    if SIBLING.is_dir():
+    if SIBLING is not None and SIBLING.is_dir():
         assert entry.main(["--lm-resiliency", str(SIBLING), "--artifact-dir", str(tmp_path / "a")]) == entry.USAGE
         line = capsys.readouterr().out.strip()
         assert line.count("\n") == 0 and ("lm_resiliency is not installed" in line or "PyTorch 2.10 to 2.13" in line
                                           or "eight ranks" in line)
 
 
-@pytest.mark.skipif(not SIBLING.is_dir(), reason="the lm-resiliency checkout is not beside this one")
+@pytest.mark.skipif(SIBLING is None or not SIBLING.is_dir(),
+                    reason="TENSORQUILL_LM_RESILIENCY does not name an lm-resiliency checkout")
 def test_the_campaign_still_defines_the_names_the_wrapper_replaces():
     text = (SIBLING / "tests/validation/fault_injection/pytorch.py").read_text()
     assert "\ndef main(" in text and "\ndef _teardown(" in text
