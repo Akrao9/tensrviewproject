@@ -3913,8 +3913,8 @@ fn batch_bytes(batch: &RecordBatch) -> Result<usize, Status> {
 
 /// How a `DoPut` stream ends whose request ended without error and whose response the transport dropped before its
 /// end (`AckResponse`): as a stream whose connection closed.
-const CONNECTION_GONE: &str = "the connection closed before the call ended: its sender did not answer the server's \
-     keepalive pings, or reset the call";
+const CONNECTION_GONE: &str = "the response was dropped before the call ended: its connection closed (a sender gone \
+     that did not answer the keepalive pings, or one that left early) or the call was reset (a deadline that passed)";
 
 /// A `DoPut` stream's response as the transport polls it. It says once whether it was polled to its end (`true`)
 /// or dropped before (`false`), and keeps whether it is still held, for the stream's line.

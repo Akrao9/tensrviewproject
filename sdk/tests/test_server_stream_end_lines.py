@@ -239,7 +239,7 @@ def test_a_call_whose_deadline_passed_is_timed_out_for_the_sender_and_gets_one_l
     # The request ended with no error, which is how hyper reads the reset (200 of 200 under load), and the
     # response was dropped before its end.
     assert (line["code"], line["half"]) == ("Unavailable", "had"), lines
-    assert "the connection closed before the call ended" in line["how"], lines
+    assert "the response was dropped before the call ended" in line["how"], lines
 
 
 def test_each_rank_has_its_own_limit_and_a_ranks_clean_ends_do_not_hold_back_its_error(tmp_path):
