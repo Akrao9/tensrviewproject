@@ -708,6 +708,16 @@ def _explicit_step(step: Any, what: str = "session.log(..., step=...): step", le
     return value
 
 
+def _counted_step(step: Any) -> int | None:
+    """The step a stopped session counts for `Session.step(step=...)`: the step by `_explicit_step`'s
+    rule, or None (counted as a step given none) for one that is no valid step. Never raises. Kept out
+    of `step` itself, whose first `try:` begins the code a cut takes the step back in."""
+    try:
+        return None if step is None else _explicit_step(step)
+    except (TypeError, ValueError):
+        return None
+
+
 def _warn(message: str, stacklevel: int = 2) -> None:
     """`warnings.warn(message, RuntimeWarning)` for code the training thread reaches, which must
     never raise into training. Under `python -W error` (or any filter that makes a
@@ -4223,11 +4233,7 @@ class Session:
             if self._stopped and not self._closed and not self.auto_step:
                 # The drift check's schedule goes on (`_count_stopped`). A step that is no valid step
                 # counts as one given none: it raised TypeError here ("3" + 1), or left a float counter.
-                try:
-                    counted = None if step is None else _explicit_step(step)
-                except (TypeError, ValueError):
-                    counted = None
-                self._count_stopped(counted)
+                self._count_stopped(_counted_step(step))
             return
         if self.auto_step:
             raise RuntimeError("step() is called automatically; pass auto_step=False to call it yourself")
