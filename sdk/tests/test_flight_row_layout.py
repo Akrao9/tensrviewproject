@@ -370,3 +370,69 @@ def test_a_parquet_part_keeps_every_case_record_and_its_order(tmp_path):
         assert loaded == records, case["name"]
         for back, record in zip(loaded, records):
             _orders_kept(back, record)
+
+
+# ---- The typed identity columns win over extra_json ------------------------------------------------
+#
+# A row whose extra_json held step, rank or attempt came back with extra_json's values (typed step 5
+# with {"step": 99, "rank": 7, "attempt": 3} read back as 99, 7 and 3), and so reached the judge and
+# every reader of a store. record_to_row never puts those keys there.
+
+_FORGED = {"step": 99, "rank": 7, "attempt": 3, "run_id": "other", "schema_version": 9}
+
+
+def _protocol_4(row: dict) -> dict:
+    """The same row in protocol 4's layout as far as identity goes: the record's version in the
+    schema_version column, and no record_version column."""
+    row = dict(row)
+    row["schema_version"] = row.pop("record_version")
+    return row
+
+
+@pytest.mark.parametrize("layout", ["protocol-5", "protocol-4"])
+def test_extra_json_does_not_replace_the_typed_identity_columns(layout):
+    record = {"schema_version": 1, "run_id": "r", "rank": 2, "attempt": 1, "step": 5, "loss_like": "text"}
+    row = record_to_row(record)
+    assert json.loads(row["extra_json"]) == {"loss_like": "text"}
+    row["extra_json"] = json.dumps({**_FORGED, "loss_like": "text"})
+    if layout == "protocol-4":
+        row = _protocol_4(row)
+    back = row_to_record(row)
+    assert (back["run_id"], back["rank"], back["attempt"], back["step"]) == ("r", 2, 1, 5)
+    assert back.get("schema_version") == 1 and back["loss_like"] == "text"
+
+
+def test_an_attempt_the_typed_column_leaves_out_stays_out():
+    row = record_to_row({"schema_version": 1, "run_id": "r", "rank": 0, "step": 5, "grad_norm": 1.0})
+    row["extra_json"] = json.dumps({"attempt": 3})
+    assert "attempt" not in row_to_record(row)
+
+
+def test_a_scalar_rows_seq_and_record_come_from_its_seq_column():
+    record = {"schema_version": 2, "record": "scalars", "run_id": "r", "rank": 0, "attempt": 0, "step": 4,
+              "seq": 1, "ts": 1.0, "scalars": {"a": 1.0}}
+    row = record_to_row(record)
+    row["extra_json"] = json.dumps({"seq": 40, "record": "other", "step": 99})
+    back = row_to_record(row)
+    assert (back["record"], back["seq"], back["step"]) == ("scalars", 1, 4)
+
+
+def test_record_to_row_puts_no_identity_key_in_extra_json_for_any_golden_record_set():
+    """So the rule changes nothing a real row reads back: every record of every golden record set
+    round-trips as before."""
+    from _cases import CASES
+    from test_golden import records
+
+    identity = {"schema_version", "run_id", "rank", "attempt", "step"}
+    seen = 0
+    for name in CASES:
+        for record in records(name):
+            if "run_id" not in record:
+                continue  # a record the sender cannot send (no run ID): no row is made of it
+            row = record_to_row(record)
+            extra = json.loads(row["extra_json"]) if row.get("extra_json") else {}
+            assert not identity & set(extra), (name, record.get("step"))
+            if row.get("seq") is not None:
+                assert not {"seq", "record"} & set(extra), (name, record.get("step"))
+            seen += 1
+    assert seen > 1000

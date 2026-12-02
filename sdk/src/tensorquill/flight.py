@@ -723,7 +723,11 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
 
     A row with a non-null `seq` is a scalar-only record's (section 4.4): `record: "scalars"` comes back
     from it, with the keys in the capture's order, and a null column reads back absent. A row with no
-    `seq` column (step 1's schema, protocol 4's) or a null one is a step row, read as before."""
+    `seq` column (step 1's schema, protocol 4's) or a null one is a step row, read as before.
+
+    The typed identity columns (`schema_version` or `record_version`, `run_id`, `rank`, `attempt`,
+    `step`, and a non-null `seq` with its `record`) are the row's identity: the same key in
+    `extra_json` is not read (Dec 2, 2026; before, `extra_json` replaced them)."""
     record: dict[str, Any] = {}
     seq = row.get("seq")
     if "record_version" in row:  # protocol 5's layout: the record's own version, null for none
@@ -776,6 +780,11 @@ def row_to_record(row: Mapping[str, Any]) -> dict[str, Any]:
             record[key] = {k: _plain(v) for k, v in value}  # an empty map stays a dict
         else:
             record[key] = _plain(value)
+    # The typed identity columns win: a key of theirs in `extra_json` (which `record_to_row` never puts
+    # there) is dropped, where it replaced the row's step, rank, attempt or run ID, and a scalar-only
+    # row's `seq` and `record` come from its `seq` column alone.
+    for key in (*_KEY_COLUMNS, *(_SCALAR_KEYS if seq is not None else ())):
+        extra.pop(key, None)
     if extra:
         for key in (*_SPLIT, "scalars"):
             # The entries the column could not hold, beside those it did (wave AJ, A3; `scalars`
