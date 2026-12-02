@@ -1,6 +1,8 @@
 # GPU run sheet for step 5 of the v1 plan
 
-Written Nov 22, 2026 against the harness wave's code commit `3490c42` (wave AI's harnesses at `5f6c11b`, and wave AJ's detector fixes on top, gated on `3490c42`: the bug list's section 15; wave AI; the bug list's section 14), with the author's terms of that day for the run: smoke the first-use branches first; measure the loader delay with capture off and on before any fix; the fault-injection pass rule; the DDP wrapper's graph breaks shown in a control run and an instrumented one; the Granite gate scored by its original criteria. **Nothing here has run on a GPU.** Every command was read from the scripts on that commit, and the three lanes that wrote the new harnesses gave their own lines (`lane-ai1.md`, `lane-ai2.md`, `lane-ai3.md` in the side-session notes).
+Written Nov 22, 2026 against the harness wave's code commit `3490c42` (wave AI's harnesses at `5f6c11b`, and wave AJ's detector fixes on top, gated on `3490c42`: the bug list's section 15; wave AI; the bug list's section 14), with the author's terms of that day for the run: smoke the first-use branches first; measure the loader delay with capture off and on before any fix; the fault-injection pass rule; the DDP wrapper's graph breaks shown in a control run and an instrumented one; the Granite gate scored by its original criteria. **Nothing here had run on a GPU when it was written.** Every command was read from the scripts on that commit, and the three lanes that wrote the new harnesses gave their own lines (`lane-ai1.md`, `lane-ai2.md`, `lane-ai3.md` in the side-session notes).
+
+**The single-GPU part was revised on Dec 2, 2026, against `aef6c34`** (every option named below was compared with its script's `--help`; the two- and eight-GPU sections were not revised, apart from the protocol number). Since the first writing the single-GPU set ran once on an A100; "What has already run on one GPU" below has the results. **Pin the session to one commit:** a result counts for the commit it ran on, so fixes to the capture or the judge land first.
 
 The "CPU" column says what was done on this Mac (macOS, CPU, PyTorch 2.15, offline): *dry-run* means the same script ran to its stated exit status with `--toy`, `--cpu` or a stand-in in place of the real model, router or NCCL; *refused* means the script stopped as it should without a GPU; *never run* means that branch of the script has executed nowhere. A CPU dry run shows that a harness starts, makes its checks and writes its files. Only the GPU run establishes the claim.
 
@@ -12,10 +14,13 @@ The GPU proofs run on the revision that passes Linux CI, not on this one if a fi
 
 | Needed | From | For |
 |---|---|---|
-| The repository at the CI-green revision | the private remote | everything |
-| At least 2 CUDA GPUs; 8 on one node for sections 3 and 6 | | |
+| The repository at the CI-green revision | the remote (public since Nov 24, 2026) | everything |
+| 1 CUDA GPU for the single-GPU set; at least 2 for the two-GPU set; 8 on one node for sections 3 and 6 | | |
 | Rust toolchain, to build `tensorquill-server` | rustup, or a server wheel from CI | section 3 |
 | `torch` with CUDA and NCCL, `pyarrow`, `transformers`, `accelerate`, `huggingface_hub` | pip, per `sdk/pyproject.toml` extras | sections 1 to 4 |
+| **`transformers` 5.21 or later** in the main environment (5.22.1 on the A100): `moe_dogfood.py` reads Granite's chosen experts at `out[2]`, which is refused on 5.13 to 5.20 | pip | sections 1 and 2, the Granite lines |
+| **A second environment with `transformers` 5.12 or earlier**, the same PyTorch: from 5.13 on Granite computes its router logits inside the router's forward, where `token_entropy=True` cannot read them | pip | section 2, the token-entropy lines only |
+| nanochat: the clone at `../nanochat`, with its own data and tokenizer steps | sibling clone | section 2b |
 | `lightning` (2.6.6 was used here) | pip, the `lightning` extra | section 4 |
 | `ibm-granite/granite-3.0-1b-a400m-base` | Hugging Face | sections 1 and 2 |
 | `HuggingFaceTB/SmolLM2-360M` | Hugging Face | sections 1 and 4 |
@@ -26,7 +31,7 @@ The GPU proofs run on the revision that passes Linux CI, not on this one if a fi
 | `megatron-core` (needs `triton`, which comes with CUDA torch), or a Megatron-LM clone | pip or `../Megatron-LM` | section 4, Megatron |
 | **A second environment with PyTorch 2.10 to 2.13**, `pip install -e <lm-resiliency>`, TensorQuill installed in it | `../lm-resiliency` | section 6 only: it pins `torch>=2.10,<2.14` |
 
-Neither model is in this Mac's cache, so no real-model line was dry-run. Installing and downloading on the GPU machine is the author's step. A missing package, model or dataset makes each new script print one line saying what to install and exit 2.
+Neither model is in this Mac's cache, so no real-model line was dry-run on it. Installing and downloading on the GPU machine is the author's step. A missing package, model or dataset makes each new script print one line saying what to install and exit 2.
 
 ## Where each part runs
 
@@ -34,7 +39,7 @@ The author, Nov 22: "Run the single-GPU checks in Colab. Reserve the two- and ei
 
 | Set | Lines | Runtime |
 |---|---|---|
-| **Single GPU** | Section 0: `smoke-wandb-toy`, `smoke-gate-granite`, `smoke-load-granite`, `smoke-load-smollm2`, the `nvidia-smi` and NVML lines, `smoke-megatron`, `smoke-loader-delay`. Section 1, all of it, with `loader-delay`. Section 2. Section 4: the two `megatron-*` lines only | Colab, one GPU |
+| **Single GPU** | Section 0: `smoke-wandb-toy`, `smoke-gate-granite`, `smoke-load-granite`, `smoke-load-smollm2`, the `nvidia-smi` and NVML lines, `smoke-megatron`, `smoke-loader-delay`. `smoke-overhead`, `smoke-pinned-flush`. Section 1, all of it, with `loader-delay`. Section 2 and 2b. Section 4: the two `megatron-*` lines only | Colab, one GPU |
 | **Two GPUs, one node** | Section 0: `smoke-nccl-2`, `smoke-fr-nccl`, `smoke-lightning-fsdp`, `smoke-trainer-ddp`, `smoke-trainer-ddp-control`. Section 3's `replica-2-files`. Section 4: Lightning and the `Trainer` under DDP, with the control lines. Section 5 | reserved: not Colab |
 | **Eight GPUs, one node** | Section 3's eight-rank lines, through files and a live server. Section 6, with its second environment and its smoke lines | reserved: not Colab |
 
@@ -42,20 +47,27 @@ Nothing in the single-GPU set starts a process group or needs the server binary 
 
 ## Colab, one GPU: the cells
 
-Nothing can run in Colab until the candidate is on the private remote, and that push is the author's. The order is: the author approves the exact SHA; it is pushed; Linux CI runs on it; **the smoke cells may run while CI runs, the scored cells only once CI is green on that SHA.** Cloning a private repository, installing packages and downloading the two models and WikiText-2 are the author's steps in the notebook.
+Nothing can run in Colab until the candidate is on the remote. The order is: the author approves the exact SHA; it is pushed; Linux CI runs on it; **the smoke cells may run while CI runs, the scored cells only once CI is green on that SHA.** Cloning the repository, installing packages and downloading the two models and WikiText-2 are the author's steps in the notebook.
 
-**The runtime is the author's choice of Nov 22: an RTX PRO 6000**, the GPU of the earlier Granite and SmolLM2 runs, which has the BF16 autocast the Granite lines need. On the A100 (compute capability 8.0) Granite under `reduce-overhead` cannot be recorded with capture off either: `torch._grouped_mm` takes PyTorch's fallback path there, which copies the group offsets to the host (read in the PyTorch source at `v2.14.0` and at its head). Granite's CUDA-graph recording failed on the RTX PRO 6000 too, which no record explains. The gate stops after capture off fails in round 1 and reads not proven, exit 3; the `granite-gate-4arm-nocg` line then gives the other criteria. A shell function does not last from one cell to the next, so the `run` wrapper is a file, and each cell calls it.
+**The runtime is the author's choice.** On Nov 22 it was an RTX PRO 6000, the GPU of the earlier Granite and SmolLM2 runs; on Nov 23 the author ran the set on an A100-SXM4-80GB, so an A100 is what the recorded results compare with. Either has the BF16 autocast the Granite lines need. On the A100 (compute capability 8.0) Granite under `reduce-overhead` cannot be recorded with capture off either: `torch._grouped_mm` takes PyTorch's fallback path there, which copies the group offsets to the host (read in the PyTorch source at `v2.14.0` and at its head). Granite's CUDA-graph recording failed on the RTX PRO 6000 too, which no record explains. The gate stops after capture off fails in round 1 and reads not proven, exit 3; the `granite-gate-4arm-nocg` line then gives the other criteria. A shell function does not last from one cell to the next, so the `run` wrapper is a file, and each cell calls it.
 
 ```python
-# cell 1: the revision. Clone with your own credentials, then:
+# cell 1: the revision. Clone the repository to /content/tensrviewproject, then:
 %cd /content/tensrviewproject
-!git checkout <the CI-green SHA> && git rev-parse HEAD
+!git checkout <the CI-green SHA> && git rev-parse HEAD && git status --porcelain   # no line after the SHA
 ```
 
 ```python
 # cell 2: packages. --no-deps because the SDK names tensorquill-server, which is not on PyPI yet and is not needed here
 !pip install --no-deps -e sdk
-!pip install pyarrow transformers accelerate huggingface_hub nvidia-ml-py wandb neuraldbg megatron-core
+!pip install pyarrow "transformers>=5.21" accelerate huggingface_hub nvidia-ml-py wandb neuraldbg megatron-core
+```
+
+```python
+# cell 2b: the second environment, for the token-entropy lines only (transformers 5.12 or earlier; everything else shared)
+!pip install virtualenv && python -m virtualenv --system-site-packages /content/te-env
+!/content/te-env/bin/pip install "transformers<5.13"
+!/content/te-env/bin/python -c "import torch, transformers, tensorquill; print(torch.__version__, transformers.__version__, tensorquill.__file__)"
 ```
 
 ```python
@@ -85,11 +97,14 @@ tail -n 15 $OUT/$name.log
 !bash /content/run.sh smoke-wandb-toy python examples/granite_compiler_gate.py --out $OUT/smoke/wandb-toy --toy --arms off,tensorquill,wandb --rounds 1 --warmup 50 --steps 50
 !bash /content/run.sh smoke-load-smollm2 python examples/gpu_probe_coverage.py --out $OUT/smoke/load-smollm2 --steps 50 --probe-every 50
 !bash /content/run.sh smoke-load-granite python examples/gpu_probe_coverage.py --out $OUT/smoke/load-granite --model ibm-granite/granite-3.0-1b-a400m-base --steps 50 --probe-every 50
-!bash /content/run.sh smoke-gate-granite python examples/granite_compiler_gate.py --out $OUT/smoke/gate-granite --arms off,tensorquill,wandb,neuraldbg --rounds 1 --warmup 50 --steps 50
+!bash /content/run.sh smoke-gate-granite python examples/granite_compiler_gate.py --out $OUT/smoke/gate-granite --arms off,tensorquill,wandb,neuraldbg --rounds 1 --warmup 50 --steps 50 --mode default
+!bash /content/run.sh smoke-overhead python examples/overhead_harness.py --out $OUT/smoke/overhead --model toy --rounds 2 --warmup 50 --steps 50
+!bash /content/run.sh smoke-pinned-flush python examples/pinned_flush_check.py --out $OUT/smoke/pinned-flush --rounds 1
+!bash /content/run.sh smoke-token-entropy /content/te-env/bin/python examples/overhead_harness.py --out $OUT/smoke/token-entropy --model granite --arm-set token_entropy --rounds 1 --warmup 50 --steps 50
 ```
 
 ```python
-# cell 5: scored, only on the CI-green SHA. The loader measurement first: it is short and it is the open question.
+# cell 5: scored, only on the CI-green SHA
 !bash /content/run.sh loader-delay python examples/loader_delay_check.py --out $OUT/loader-delay
 !bash /content/run.sh system-check python examples/gpu_system_check.py --out $OUT/system-check
 !bash /content/run.sh seeded-both python examples/seeded_failures.py --case both --out $OUT/seeded
@@ -98,7 +113,10 @@ tail -n 15 $OUT/$name.log
 !bash /content/run.sh seeded-healthy python examples/seeded_failures.py --case healthy --out $OUT/seeded-healthy
 !bash /content/run.sh update-spike python examples/seeded_failures.py --case update_spike --out $OUT/update-spike
 !bash /content/run.sh paired-dtype python examples/seeded_failures.py --case paired_dtype --out $OUT/paired-dtype
-!TORCH_LOGS="graph_breaks,recompiles,cudagraphs" bash /content/run.sh compile-gate-toy python examples/gpu_check.py
+!bash /content/run.sh routing-entropy python examples/seeded_failures.py --case routing_entropy_collapse --out $OUT/routing-entropy
+!bash /content/run.sh pinned-flush python examples/pinned_flush_check.py --out $OUT/pinned-flush
+!bash /content/run.sh pinned-flush-large python examples/pinned_flush_check.py --out $OUT/pinned-flush-large --dim 2048 --blocks 12 --batch 8192
+!TORCH_LOGS="graph_breaks,recompiles,cudagraphs" bash /content/run.sh compile-gate-toy python examples/gpu_check.py --auto-routers
 !bash /content/run.sh data-checkpoint python examples/data_checkpoint_check.py --out $OUT/data-check
 !bash /content/run.sh probe-coverage python examples/gpu_probe_coverage.py --out $OUT/probe-coverage
 !bash /content/run.sh probe-coverage-granite python examples/gpu_probe_coverage.py --out $OUT/probe-coverage-granite --model ibm-granite/granite-3.0-1b-a400m-base
@@ -122,11 +140,28 @@ tail -n 15 $OUT/$name.log
 ```
 
 ```python
+# cell 6b: the overhead verdicts (section 2). Pilots first; N comes from each pilot's result, is written in ENVIRONMENT.txt, then is not changed
+!bash /content/run.sh overhead-pilot python examples/overhead_harness.py --out $OUT/overhead-pilot --model granite --rounds 6
+!bash /content/run.sh entropy-pilot /content/te-env/bin/python examples/overhead_harness.py --out $OUT/entropy-pilot --model granite --arm-set token_entropy --rounds 6
+```
+
+```python
+# cell 6c: after the pilots: put the rounds they give in N and N_TE
+N, N_TE = 0, 0
+assert N and N_TE
+!echo "overhead rounds $N, token-entropy rounds $N_TE" >> $OUT/ENVIRONMENT.txt
+!bash /content/run.sh overhead-routers python examples/overhead_harness.py --out $OUT/overhead-routers --model granite --rounds $N
+!bash /content/run.sh overhead-entropy /content/te-env/bin/python examples/overhead_harness.py --out $OUT/overhead-entropy --model granite --arm-set token_entropy --rounds $N_TE
+!bash /content/run.sh overhead-grads python examples/overhead_harness.py --out $OUT/overhead-grads --model granite --arm-set grads --rounds 6
+```
+
+```python
 # cell 7: after every cell that matters, pack the results; the session's disk goes with the session
 !cd /content/tensrviewproject && tar czf /content/v1-gpu-results.tgz tensorquill-out && ls -la /content/v1-gpu-results.tgz
 ```
 
-- **Never run:** these cells themselves. They are the section 0 to 2 lines with the wrapper as a file; the option names are the scripts'. `--collapse-layer 12` is the layer of the earlier Colab runs.
+- **Run once, in an earlier form:** the cells pinned to `a2e652d` (Nov 23). **Never run:** cells 2b, 6b and 6c, the `smoke-overhead`, `smoke-pinned-flush` and `smoke-token-entropy` lines, and `routing-entropy` and the `pinned-flush` lines of cell 5. They are the lines of sections 0 to 2 with the wrapper as a file. `--collapse-layer 12` is the layer of the earlier Colab runs.
+- **`smoke-gate-granite` takes `--mode default`** because at `a2e652d` it exited 1 on this model's CUDA-graph recording, capture off included; the scored `granite-gate-4arm` line keeps `reduce-overhead`.
 - **The compile modes.** `granite-gate-4arm` (`reduce-overhead`, CUDA graphs) is the preregistered gate: all four criteria. `granite-gate-default` and `granite-gate-autotune-nocg` (Inductor without CUDA graphs) are judged on overhead, graph breaks and recompiles, with the CUDA-graph line "not checked", so their status is `not_proven` at best, never `pass`. `granite-gate-eager` has no compiler: its overhead is measured and written, and its status is `dry_run`. Each mode's result names its mode; a figure from one mode is never quoted as another's. **Not run: `max-autotune` with CUDA graphs.** The harness counts CUDA-graph skips for `reduce-overhead` only, so that mode would need a change to the script and another gate. `max-autotune-no-cudagraphs` can take long to compile: raise `--arm-timeout` if an arm passes an hour.
 - **NeuralDBG:** the cells take it from pip; with a clone instead, add `--neuraldbg-path <clone>` to the two gate lines. If neither is there the arm reads `not_run`, which is recorded and never passed.
 - **`pip install` and the downloads are the author's steps.** A missing package makes each new script print one line and exit 2.
@@ -139,7 +174,7 @@ git rev-parse HEAD                      # must be the CI-green revision
 python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.device_count(), torch.cuda.get_device_name(0))"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 (cd server && cargo build --release) && export TENSORQUILL_SERVER_BIN=$PWD/server/target/release/tensorquill-server
-$TENSORQUILL_SERVER_BIN protocol        # must print 4
+$TENSORQUILL_SERVER_BIN protocol        # must print 7
 export OUT=$PWD/tensorquill-out/v1-gpu-$(git rev-parse --short HEAD) && mkdir -p $OUT
 cd sdk
 ```
@@ -156,13 +191,13 @@ run() { name=$1; shift; echo "$ $*" > $OUT/$name.log; "$@" >> $OUT/$name.log 2>&
 
 ## 0. Smoke first: the branches that have never run
 
-Before anything expensive. Results go to `$OUT/smoke/` and are **never scored**: a smoke line shows only that a branch starts, loads what it needs and writes its files on this machine. If one stops, fix the environment (or report the harness) before the scored runs; do not read a result from it. None of these branches could run on the Mac without installing, downloading or CUDA, so **every line here is never run** (one option combination, `gpu_probe_coverage.py --steps 50 --probe-every 50`, was dry-run with `--toy`: exit 0).
+Before anything expensive. Results go to `$OUT/smoke/` and are **never scored**: a smoke line shows only that a branch starts, loads what it needs and writes its files on this machine. If one stops, fix the environment (or report the harness) before the scored runs; do not read a result from it. None of these branches could run on the Mac without installing, downloading or CUDA. On the A100 at `a2e652d`, five of the six single-GPU smoke lines that ran exited 0; `smoke-gate-granite` exited 1 (every arm, capture off too, stopped in CUDA-graph recording). The multi-GPU lines of groups 3, 5 and 6 have their own records or none (the bug list's section 18 for the two-GPU set).
 
 ```bash
 mkdir -p $OUT/smoke
-# 1. the wandb.watch arm, never executed anywhere: first on the toy, then on Granite (one round, 50 + 50 steps)
+# 1. the wandb.watch arm: first on the toy, then on Granite (one round, 50 + 50 steps)
 run smoke-wandb-toy     python examples/granite_compiler_gate.py --out $OUT/smoke/wandb-toy --toy --arms off,tensorquill,wandb --rounds 1 --warmup 50 --steps 50
-run smoke-gate-granite  python examples/granite_compiler_gate.py --out $OUT/smoke/gate-granite --arms off,tensorquill,wandb,neuraldbg --rounds 1 --warmup 50 --steps 50 --neuraldbg-path ../../NeuralDBG
+run smoke-gate-granite  python examples/granite_compiler_gate.py --out $OUT/smoke/gate-granite --arms off,tensorquill,wandb,neuraldbg --rounds 1 --warmup 50 --steps 50 --mode default --neuraldbg-path ../../NeuralDBG
 # 2. both real models and the dataset load (Granite and WikiText-2 are loaded by the line above too)
 run smoke-load-granite  python examples/gpu_probe_coverage.py --out $OUT/smoke/load-granite --model ibm-granite/granite-3.0-1b-a400m-base --steps 50 --probe-every 50
 run smoke-load-smollm2  python examples/gpu_probe_coverage.py --out $OUT/smoke/load-smollm2 --steps 50 --probe-every 50
@@ -182,36 +217,55 @@ run smoke-trainer-ddp    torchrun --nproc-per-node 2 --master-port 29551 example
 run smoke-trainer-ddp-control torchrun --nproc-per-node 2 --master-port 29552 examples/trainer_ddp_check.py --out $OUT/smoke/trainer-ddp-control --steps 120 --seed-step 60 --log-every 10 --probe-every 40 --control
 run smoke-megatron       python examples/megatron_routing_check.py --out $OUT/smoke/megatron
 run smoke-loader-delay   python examples/loader_delay_check.py --out $OUT/smoke/loader-delay --rounds 1
+# 7. one GPU, new since Nov 22 (never run on a GPU); the last in the second environment of section 2
+run smoke-overhead       python examples/overhead_harness.py --out $OUT/smoke/overhead --model toy --rounds 2 --warmup 50 --steps 50
+run smoke-pinned-flush   python examples/pinned_flush_check.py --out $OUT/smoke/pinned-flush --rounds 1
+run smoke-token-entropy  python examples/overhead_harness.py --out $OUT/smoke/token-entropy --model granite --arm-set token_entropy --rounds 1 --warmup 50 --steps 50
 ```
 
 - **What to look for:** `smoke-wandb-toy` and `smoke-gate-granite`: the `wandb` arm's state is `measured` (offline mode: no account, no network), not `not_run` or `error`; NeuralDBG on Granite finishes inside the arm timeout. The two load lines: exit 0, which needs the checkpoints and WikiText-2 in the cache. `smoke-nccl-2`: exit 0. `smoke-fr-nccl`: **a dump from every rank, the sleeping one too**; exit 3 with "no dump" here means the scored Flight Recorder run will be not proven, so settle the NCCL variables first. The `nvidia-smi` line: a row of values, no "Field ... is not a valid field". `smoke-fi-seeded`, run in the second environment: TensorQuill's seeded cases pass on that PyTorch, which has never been tried. The `environment()` line prints the versions the campaign will record; it runs at the campaign's start on rank 0, so an error here would stop the eight-GPU campaign. Group 6: Lightning FSDP records steps and gradients at all; the `Trainer` under DDP gets through fp16 and Inductor, with and without TensorQuill; Megatron's own `TopKRouter` imports and routes; the loader measurement's loop runs with the device synchronized. The short step counts are the CPU tests' (the `Trainer` lines) or untried (Lightning): a failed spike check in a smoke is not a result.
 - A smoke that fails is entered in `RESULTS.txt` like any line and reported; it is not rerun silently.
+- Group 7: `smoke-overhead` and `smoke-token-entropy` exit 3 ("cannot tell") when the GPU cannot be shown to be unshared or the interval is too short for two rounds; that is expected. `smoke-token-entropy` must not exit 1 or say that no record carries a router's token entropy.
 
 ## 1. One GPU
+
+**What has already run on one GPU** (A100-SXM4-80GB, PyTorch 2.14.1+cu130, transformers 5.22.1; the bug list's section 17 and its archive; `tensorquill-out/v1-gpu-a2e652d/`, `v1-gpu-ec089de/`). At `a2e652d`, 19 of 24 scored lines exited 0.
+
+| Result at `a2e652d` (and Granite again at `ec089de`) | State now |
+|---|---|
+| Passed: the seeded cases but `seeded-healthy`, `paired-dtype`, `compile-gate-toy`, `data-checkpoint`, `probe-coverage` (SmolLM2 and Granite), the two `megatron-*` lines (Megatron's own router), `dense-outlier`, the three `trainer-*` lines, `granite-collapse`, `granite-gate-eager`, `profile-routers`, `loader-delay` | Evidence for that commit only. Run them again on the pinned commit |
+| `seeded-healthy` failed: 28 layer-norm weights' stalls under BF16 | The rule changed (Dec 1, 2026): a stall of a 16-bit weight an optimizer holds is shown under `below_precision` and is no incident. Expected to pass; not run on a GPU since |
+| `system-check` failed 3 of 74 checks (two power readings, the data wait) | The script's two tolerances changed on Nov 27; not run on a GPU since |
+| `granite-gate-4arm` (`reduce-overhead`) not measurable: capture off fails in CUDA-graph recording | Reads not proven, exit 3, since the Nov 26 amendment |
+| `granite-gate-default` and `granite-gate-autotune-nocg` failed on overhead: +4.84% and +5.34% at `a2e652d`; +2.06% and +2.90% at `ec089de` (router counts in int32) | The overhead line is now scored by `overhead_harness.py` (section 2). No breaks or recompiles of TensorQuill's in either run |
+
+Never run on a GPU: everything after `ec089de` (the one-engine change, K2, K3, the 16-bit rule, the keepalive and the other Dec 1 and 2 fixes), so rerun the whole set on the pinned commit.
 
 | Name | Command | Expected | CPU |
 |---|---|---|---|
 | seeded-both | `run seeded-both python examples/seeded_failures.py --case both --out $OUT/seeded` | "All cases passed": the gradient spike and the stalled weights each found at the seeded step on the seeded parameter | dry-run |
 | seeded-fp32 | `run seeded-fp32 python examples/seeded_failures.py --case stalled_weights --dtype float32 --out $OUT/seeded-fp32` | the stall found without BF16 | dry-run |
 | seeded-spike | `run seeded-spike python examples/seeded_failures.py --case grad_spike --factor 100 --out $OUT/seeded-spike` | exit 0 | dry-run |
-| seeded-healthy | `run seeded-healthy python examples/seeded_failures.py --case healthy --out $OUT/seeded-healthy` | no incident | dry-run |
+| seeded-healthy | `run seeded-healthy python examples/seeded_failures.py --case healthy --out $OUT/seeded-healthy` | no incident; under BF16, stalls of 16-bit weights may be listed under `below_precision` and are not incidents | dry-run |
 | update-spike | `run update-spike python examples/seeded_failures.py --case update_spike --out $OUT/update-spike` | the incident at the seeded step on the seeded parameter | dry-run |
 | paired-dtype | `run paired-dtype python examples/seeded_failures.py --case paired_dtype --out $OUT/paired-dtype` | BF16 and FP32 from one float32 model and the same batches: each capture complete, TensorQuill's loss and gradient norm equal the script's own on every step, first losses within 2%. Where the two arms differ is reported, not judged | dry-run (7 of 7 checks) |
-| compile-gate-toy | `TORCH_LOGS="graph_breaks,recompiles,cudagraphs" run compile-gate-toy python examples/gpu_check.py` | zero graph breaks, zero recompiles after warm-up, zero CUDA-graph skips; routing totals verified | dry-run (`aot_eager`) |
+| compile-gate-toy | `TORCH_LOGS="graph_breaks,recompiles,cudagraphs" run compile-gate-toy python examples/gpu_check.py --auto-routers` | zero graph breaks, zero recompiles after warm-up, zero CUDA-graph skips; routing totals verified; the same with `token_entropy=True` (entropy equal to a direct calculation within 1e-5, the collapse at step 16); `routers="auto"` on a tiny random Granite, compiled without CUDA graphs, finds and counts every router with no break or recompile. Exit 3 if that model breaks the graph with no capture | dry-run (`aot_eager`, and Inductor with `--mode default`; Dec 2, exit 0). The last two checks were added on Dec 2 and have not run on a GPU |
+| routing-entropy | `run routing-entropy python examples/seeded_failures.py --case routing_entropy_collapse --out $OUT/routing-entropy` | the incident names the gate and is dated at the seeded step; a toy router the script builds, read with `token_entropy=True` | dry-run with `--toy` (Dec 2, exit 0) |
+| pinned-flush, pinned-flush-large | `run pinned-flush python examples/pinned_flush_check.py --out $OUT/pinned-flush` and `run pinned-flush-large python examples/pinned_flush_check.py --out $OUT/pinned-flush-large --dim 2048 --blocks 12 --batch 8192` | in every round the two arms' records are the same, the pinned path was used to the end, and it made no synchronising call on the training thread at a flush step, the step after it or `close()`; step times are reported, not judged. `inconclusive` fails. The pinned flush stays off by default until this passes **and** `overhead_harness.py` shows its flush steps faster (not a line here) | `--dry-run` (Dec 2, exit 0): says nothing about the pinned path |
 | dense-outlier | `run dense-outlier python examples/dense_outlier_check.py --out $OUT/dense-outlier` | the SmolLM2 activation outlier found at the seeded step; "Graph breaks: 0" | dry-run |
 | trainer-fp16, -bf16, -fp32 | `run trainer-fp16 python examples/trainer_check.py --out $OUT/trainer-fp16 --precision fp16`, then `bf16`, then `fp32` | "All checks passed" under the Hugging Face `Trainer`; under `fp16` the count of real scaler skips is reported, whatever it is | dry-run (`fp32` only) |
 | data-checkpoint | `run data-checkpoint python examples/data_checkpoint_check.py --out $OUT/data-check` | "PASS" for the bad and the good case | dry-run |
 | probe-coverage | `run probe-coverage python examples/gpu_probe_coverage.py --out $OUT/probe-coverage` and `run probe-coverage-granite python examples/gpu_probe_coverage.py --out $OUT/probe-coverage-granite --model ibm-granite/granite-3.0-1b-a400m-base` | every block has a histogram, every attention call the script itself counted has an entry with one value per head, and the head's positions add up to batch × sequence, at each probe pass | dry-run on the toy (15 of 15) and on a tiny random Granite MoE config; the real checkpoints never loaded |
-| system-check | `run system-check python examples/gpu_system_check.py --out $OUT/system-check` | TensorQuill's data wait is at most 15 ms over a known injected sleep plus the loader's own delay, measured with capture off in the same run, on 98% of steps, and equals the script's own timer; its CUDA memory equals `torch.cuda` and `nvidia-smi`; its NVML readings equal `nvidia-smi` sampled alongside, power as medians over a steady window, within stated tolerances | dry-run: exit 3, data wait checked, CUDA and NVML not proven. The `nvidia-smi` field names have never run: a rejected field gives exit 3 with the error |
+| system-check | `run system-check python examples/gpu_system_check.py --out $OUT/system-check` | TensorQuill's data wait is at most 15 ms over a known injected sleep plus the loader's own delay, measured with capture off in the same run, on 98% of steps, and equals the script's own timer; its CUDA memory equals `torch.cuda` and `nvidia-smi`; its NVML readings equal `nvidia-smi` sampled alongside, power as medians over a steady window, within stated tolerances | dry-run: exit 3, data wait checked, CUDA and NVML not proven. On the A100 at `a2e652d` the `nvidia-smi` fields ran and 71 of 74 checks held, under the tolerances before Nov 27 |
 | granite-collapse | `run granite-collapse python examples/moe_dogfood.py --out $OUT/granite-collapse --collapse-layer <N>` | routing collapse reported on layer N in the final round; N is chosen and written in `ENVIRONMENT.txt` before the run | refused (needs CUDA with BF16) |
 
-### The loader delay: measured with capture off and on, before any fix
+### The loader delay: measured with capture off and on
 
 ```bash
 run loader-delay python examples/loader_delay_check.py --out $OUT/loader-delay
 ```
 
-- **Open, and to be measured here before a fix lane starts (the author, Nov 22).** On CPU, with TensorQuill on and a 50-step flush, one step of a run spends tens of milliseconds longer in the loader's `next()` than the loader's sleep; with TensorQuill off none does.
+- **Measured on the A100 at `a2e652d` (Nov 23): the machine's, not TensorQuill's.** Time in `next()` over the sleep at step 100 was +24.42 ms with capture on and +24.37 ms with it off (medians), and no collection of 1 ms or more ran in either arm. The pause seen on the Mac is documented and left (Nov 24). The line stays, to repeat on the pinned commit. What was seen on CPU before that: on CPU, with TensorQuill on and a 50-step flush, one step of a run spends tens of milliseconds longer in the loader's `next()` than the loader's sleep; with TensorQuill off none does.
 - **What the line keeps:** three rounds, capture off and capture on in fresh processes, the same loop as `system-check`. For every step of every arm and round: the injected sleep, the time in `next()`, the step's whole time, and for the `on` arm TensorQuill's own `data_wait` and `step_time` (`loader_delay.json`, `arm-<arm>-r<round>.json`). The flush-boundary steps are reported by name, **step 100 among them**, for both arms; so are the worst delay per arm with its step and round, every step over 15 ms, the slowest rest of a step, and each garbage collection of 1 ms or more with the thread it ran on.
 - **Nothing is judged:** exit 0 means both arms were measured.
 - **What CPU showed (PyTorch 2.15, macOS; not a GPU result):** in 5 of 5 `on` rounds one generation-2 garbage collection of 78 to 92 ms ran on TensorQuill's writer thread at a flush boundary (step 150 in this loop), while the training thread was in `next()`, which was 60 to 74 ms over its sleep. The `off` arm had no collection at all. `system-check`'s own loop shows its delay at step 100 (36 and 62 ms in two runs); with a collection callback around it the delay moved to step 150, beside a 92.5 ms collection. Where the pause lands moves with what is watching, so read every step, not step 100 alone. That is evidence of a cause, on one machine. It is not a fix and not a GPU measurement.
@@ -219,7 +273,7 @@ run loader-delay python examples/loader_delay_check.py --out $OUT/loader-delay
 - **The link between the original step-100 delay and garbage collection is an inference**, and stays labelled so: the collection was seen beside a delay at step 150, never beside the delay at step 100. The run records the interpreter's version, CPU count and collection thresholds, since Colab's interpreter is not this Mac's.
 - `system-check` still lists every step over its slack with both timers in `system.json`.
 
-## 2. The Granite compiler gate, four arms
+## 2. The Granite compiler gate, four arms, and the overhead verdicts
 
 ```bash
 TORCH_LOGS="graph_breaks,recompiles,cudagraphs" run granite-gate-4arm python examples/granite_compiler_gate.py --out $OUT/granite-gate-4arm --neuraldbg-path ../../NeuralDBG
@@ -227,6 +281,14 @@ TORCH_LOGS="graph_breaks,recompiles,cudagraphs" run granite-gate-4arm python exa
 run granite-gate-4arm-nocg python examples/granite_compiler_gate.py --out $OUT/granite-gate-4arm-nocg --mode default --neuraldbg-path ../../NeuralDBG
 run profile-routers python examples/profile_overhead.py --out $OUT/profile --capture routers --steps 200 --warmup 50 --rounds 3
 run profile-full python examples/profile_overhead.py --out $OUT/profile-full --capture full --trace
+
+# the overhead verdicts (Gate 2's overhead criterion). A pilot first; N is taken from it, written down, then fixed
+run overhead-pilot   python examples/overhead_harness.py --out $OUT/overhead-pilot --model granite --rounds 6
+run overhead-routers python examples/overhead_harness.py --out $OUT/overhead-routers --model granite --rounds <N>
+run overhead-grads   python examples/overhead_harness.py --out $OUT/overhead-grads --model granite --arm-set grads --rounds 6
+# in the second environment (transformers 5.12 or earlier): K3's 0.5% over the same capture without it
+run entropy-pilot    python examples/overhead_harness.py --out $OUT/entropy-pilot --model granite --arm-set token_entropy --rounds 6
+run overhead-entropy python examples/overhead_harness.py --out $OUT/overhead-entropy --model granite --arm-set token_entropy --rounds <N>
 ```
 
 - **The arms:** capture off, TensorQuill router-only, NeuralDBG, `wandb.watch`. Each runs in a fresh process with the same model, the same batches, 50 warm-up and 200 timed steps, three paired rounds, the order rotating by round. `gate.json` holds every arm and round, the failing and absent ones too, with what each tool observes and how often it samples.
@@ -236,11 +298,16 @@ run profile-full python examples/profile_overhead.py --out $OUT/profile-full --c
   - *The CUDA-graph line.* On the A100 (compute capability 8.0) CUDA graphs cannot record Granite's experts with no tool attached: `torch._grouped_mm` takes PyTorch's fallback path there, which copies the group offsets to the host (read in the PyTorch source at `v2.14.0` and at its head). Granite's recording failed on the RTX PRO 6000 too, which no record explains. Zero CUDA-graph skips is judged only where capture off itself can be recorded; elsewhere the scored mode is Inductor without CUDA graphs and the CUDA-graph line is recorded as not established. A gate whose capture off fails in round 1 stops there and reads not proven, exit 3.
   - *The overhead line.* Gate 2's overhead is scored by `examples/overhead_harness.py`'s verdict, not by this gate's median of three paired rounds: met when the top of the 95% distribution-free interval for the median paired overhead is at most the limit, not met when its bottom is above it, cannot tell otherwise; on a GPU shown to be unshared (a GPU whose process list cannot be seen measures and reports but scores nothing), with the round count fixed in advance from a pilot run. This replaces the instruction of Nov 22 above. The gate still measures and reports `overhead_median` and `overhead_of_median_rounds`; its overhead line reads "not judged here".
   - *A detector or switch* (`K3`'s 0.5%, a pinned flush) is judged over the same capture without it, not over capture off: in the harness, its arm's `"baseline"` is that capture's arm (`"routers"`).
+- **The harness lines** (written Dec 2; the arms are as in the script's help). `overhead-routers` scores router-only capture at 1% against capture off; `overhead-entropy` scores `token_entropy=True` at 0.5% against the same routers read without it; `overhead-grads` measures `grads=1`, `10` and `50` and judges nothing (the owed `grads=N` spike-recall half has no script). **N:** `result.json` of the pilot gives the rounds needed to tell each limit, from the paired SD of the two identical capture-off arms; six rounds is the smallest that has an interval at all, so the pilot never scores. `python examples/overhead_harness.py plan --sd <SD> --limit 0.01` gives the same by simulation: at the recorded SD of 1.1% it gives 80 rounds by the formula and 110 for 90% power (the 0.5% limit takes more, 61 to 825 in the earlier simulation). **Expect "cannot tell" on Colab:** a container may not show which processes hold the GPU, and then no limit is scored, only measured; also `K3` stays off unless the verdict is "met". **On CPU** (Dec 2, `--model toy --device cpu --rounds 2 --warmup 50 --steps 50`): the three arm sets `routers`, `token_entropy` and `grads` each ran to status `dry_run`, exit 0; that says nothing about a GPU. A run of many rounds is long: use `--resume` after a stop.
 - **Also reported, never scored:** the slowest timed step of every arm and round with how far it is over that round's median step (`worst_step_by_round`; every step's time is `step_ms` in `arm-<arm>-r<round>.json`), for capture off and on alike.
 - **This loop has no data loader** (the batches are made before timing), so it cannot show a delay in `next()`. A pause of the training thread would show here as a slow step. The loader delay is section 1's `loader-delay`.
 - **Statuses to expect:** an arm whose package is absent is `not_run`, never passed. A run without CUDA graphs is `not_proven` (exit 3). Granite under `reduce-overhead` may skip CUDA graphs in every arm, capture off included (`moe_dogfood.py` notes it on an RTX PRO 6000 with PyTorch 2.14.1): then the cause is the model, and the second line gives the other criteria with skips "not checked".
-- **CPU:** dry-run with `--toy` (12 arm processes; off, TensorQuill and NeuralDBG measured; `wandb` `not_run`). **The `wandb` arm has never run:** it is written from wandb's documented calls. NeuralDBG has never run on Granite and will be slow (hooks with several host reads on every leaf module); raise `--arm-timeout` if an arm passes an hour.
+- **CPU:** dry-run with `--toy` (12 arm processes; off, TensorQuill and NeuralDBG measured; `wandb` `not_run`). **On the A100 (`ec089de`) all four arms were measured** under `default`, `max-autotune-no-cudagraphs` and eager: NeuralDBG added 285% and 297% and `wandb` 231% and 241% to the step in the two compiled modes (19 and 40 graph breaks), and 118% and 197% eager. Raise `--arm-timeout` if an arm passes an hour.
 - `moe_dogfood.py` (two arms, in one process) is kept for `granite-collapse`; the gate is the new script.
+
+## 2b. nanochat, the first stranger's script (SR1)
+
+Not a script of this repository and never run. In a nanochat clone (its own data and tokenizer steps first), add `tensorquill.init(model, run_id="nanochat", updates=True)` in `scripts/base_train.py` just before `model = torch.compile(model, ...)` (line 246 at `92d63d4`) and train at least 100 steps, for example `python -m scripts.base_train --num-iterations 120 --run dummy`, with the sizes that fit the GPU. **Two checks:** the records' steps equal the optimizer steps taken (the global hooks fire for `MuonAdamW`), and the record says that Muon's parameters were not read by `updates=True` and never writes zeros for them. Recorded: the steps counted, the state of `update_rms`, any crash. A failure of either check is a bug in the one-line promise, fixed before 0.1.0.
 
 ## 3. Distributed, over NCCL
 
@@ -289,7 +356,7 @@ run megatron-position    python examples/megatron_routing_check.py --out $OUT/me
 - **Lightning checks:** one capture per rank, closed cleanly; each rank's recorded steps and `train/loss` equal the `global_step` and loss its own module logged; the ranks' losses differ; the planted activation spike is at the planted step in the planted block on every rank. Under mixed precision the loss comparison may need `--loss-tolerance 1e-3` (default 1e-5).
 - **`Trainer` checks:** one capture per rank; steps equal the `Trainer`'s `global_step`; the mean over ranks of the recorded loss equals the loss the `Trainer` logged; each rank's clip norm equals its logged `grad_norm`; under `fp16`, each rank's recorded skip equals Accelerate's own flag step by step; spike and probe as in `trainer_check.py`.
 - **Megatron check:** the top-k map before dropping is read from Megatron's own `apply_router_token_dropping` and the map after from what the router returned; TensorQuill's per-expert counts must equal kept, padding, and their sum equal what the dispatcher sends, with dropping off, on, and on with padding. Guards make each arm fail if nothing was dropped or padded where it must be.
-- **CPU:** Lightning DDP dry-run on two CPU processes (exit 0); FSDP refused by Lightning 2.6.6 itself without CUDA (exit 2), so **both FSDP lines have never run**; the `Trainer` under DDP dry-run on two processes, eager and `aot_eager` (exit 0); the Megatron check dry-run against **a stand-in router with Megatron's own dropping code**, read from the clone. **Megatron's `TopKRouter` itself has never run**: its package needs `triton` and its gating needs CUDA.
+- **CPU:** Lightning DDP dry-run on two CPU processes (exit 0); FSDP refused by Lightning 2.6.6 itself without CUDA (exit 2), so **both FSDP lines have never run**; the `Trainer` under DDP dry-run on two processes, eager and `aot_eager` (exit 0); the Megatron check dry-run against **a stand-in router with Megatron's own dropping code**, read from the clone. **Megatron's own `TopKRouter`** (megatron-core 0.20.1) passed both lines on the A100 at `a2e652d`, world size 1; its package needs `triton` and its gating needs CUDA. Under tensor parallel it has not run.
 - **The DDP wrapper's graph breaks (the author, Nov 22: documented as observed in both control and instrumented runs).** Under DDP, Dynamo breaks inside `DistributedDataParallel.forward` itself: three times on CPU with PyTorch 2.15 and `aot_eager`, the same reasons and counts with and without TensorQuill (a test holds the two equal). On the GPU the `-control` lines give the count without TensorQuill and the checked lines the count with it, per rank, in each `result.json` (`ddp_wrapper_breaks`, `other_breaks`). The checked run fails on any break outside the wrapper; the wrapper's are reported, not failed. **If the two runs' counts differ, report it: the difference would be TensorQuill's.** Inductor under DDP has never run. The Granite gate (section 2) keeps its zero-break line.
 - **If Lightning FSDP records no steps or no gradients:** stop and report. That would be the SDK's to fix, not the harness's.
 - TensorQuill records per-expert counts only, so "dropped" in the Megatron check is derived from Megatron's pre-drop map. Reporting drops itself would be an SDK change, not asked for.
@@ -343,8 +410,10 @@ After the runs, on the same revision: the audit's fifth pass over the captures i
 
 ## What is ready, and what is not
 
-- **Order:** the single-GPU set in Colab first (its smoke cells, then its scored cells on the CI-green SHA); the two- and eight-GPU sets when that runtime exists.
+- **Order:** the single-GPU set first (its smoke cells, then its scored cells on the pinned CI-green SHA); the two- and eight-GPU sets when that runtime exists.
 - **Ready to execute as written:** sections 0 to 6.
-- **Written and never executed anywhere, so the first GPU run is also the harness's first run (section 0 smokes each):** the `wandb` arm; NeuralDBG on Granite; Lightning FSDP; fp16 and Inductor under DDP, with and without TensorQuill (`--control`); Megatron's own router; NCCL's dump on timeout; the real fault-injection campaign and the entry script's `environment()` on CUDA; `loader_delay_check.py` on CUDA; every real-model load.
-- **Needs the author first:** the job of section 8; which of section 7's cases need a GPU.
-- Nothing from the earlier sheet's list is left without a script.
+- **Written and never executed anywhere, so the first GPU run is also the harness's first run (section 0 smokes each):** `overhead_harness.py`, `pinned_flush_check.py` and the routing-entropy case on CUDA; the second environment; nanochat; the real fault-injection campaign and the entry script's `environment()` on CUDA. (Lightning FSDP, the `Trainer` under DDP and NCCL's dump on timeout ran on two L40S at `ec089de`: the bug list's section 18.)
+- **Owed on one GPU, with no line here:** Spike recall of `grads=N`. Flush steps of `pinned_flush=True` against the blocking flush in `overhead_harness.py`. The GPU cost of the head probe (K4) and of `system=True` and `data_wait=True` (Group C). The `lr` tensor on CUDA. Real FlashAttention (SDK-16). Linux cost of syncing local parts to disk (a server measurement, not a GPU one).
+- **Not possible on one GPU:** the activation compare across ranks, SyncBatchNorm, `nn.DataParallel`, FSDP2, a model split across GPUs, Megatron under tensor parallel, anything over NCCL. The plan puts step 1's session on a two-GPU machine for these.
+- **Needs the author first:** the pinned commit; the GPU; the rounds N, from the pilots; the job of section 8; which of section 7's cases need a GPU.
+- Nothing from the Nov 22 sheet's list is left without a script; the owed lines above are later additions.
