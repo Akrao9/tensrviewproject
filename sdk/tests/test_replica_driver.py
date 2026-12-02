@@ -31,6 +31,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
+import conftest  # noqa: E402
 import replica_proof as proof  # noqa: E402
 from _ports import run_with_a_port  # noqa: E402
 from tensorquill.flight import offset_path, write_offset  # noqa: E402
@@ -956,12 +957,8 @@ def _passed(verdict: dict) -> bool:
 
 
 def _server_binary() -> Path | None:
-    named = os.environ.get("TENSORQUILL_SERVER_BIN")
-    if named:
-        return Path(named)
-    target = SDK.parent / "server" / "target"
-    built = [p for p in (target / "debug" / "tensorquill-server", target / "release" / "tensorquill-server") if p.exists()]
-    return max(built, key=lambda p: p.stat().st_mtime) if built else None
+    named = os.environ.get(conftest.SERVER_BIN_ENV)
+    return Path(named) if named else conftest.built_server_binary()
 
 
 def _serve(store: Path) -> subprocess.Popen:

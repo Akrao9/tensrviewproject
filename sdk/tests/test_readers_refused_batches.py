@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+import conftest
 import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import mcp_server
@@ -326,16 +327,8 @@ def test_the_mcp_module_says_no_dropped_row_had_only_a_null_key():
 # --- 3. The store path of `compare`, end to end against a real server --------------------------
 
 
-def _server_binary() -> Path | None:
-    named = os.environ.get("TENSORQUILL_SERVER_BIN")
-    if named:
-        return Path(named)
-    target = Path(__file__).resolve().parents[2] / "server" / "target"
-    built = [p for p in (target / "debug" / "tensorquill-server", target / "release" / "tensorquill-server") if p.exists()]
-    return max(built, key=lambda p: p.stat().st_mtime) if built else None
-
-
-BINARY = _server_binary()
+_named = os.environ.get(conftest.SERVER_BIN_ENV)
+BINARY = Path(_named) if _named else conftest.built_server_binary()
 
 
 def _put(endpoint: str, run: str, rank: int, schema: Any, rows: list[dict[str, Any]], end: int) -> Any:

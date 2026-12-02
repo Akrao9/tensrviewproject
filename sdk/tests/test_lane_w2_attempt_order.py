@@ -28,22 +28,15 @@ from typing import Any, Callable
 
 import pytest
 
+import conftest
 from tensorquill.evidence import resolve_attempts
 
 RUN = "w2-attempts"
 A, B = 900, 2  # A starts first; B is the replacement, with a smaller number (a clock behind)
 
 
-def _server_binary() -> Path | None:
-    named = os.environ.get("TENSORQUILL_SERVER_BIN")
-    if named:
-        return Path(named)
-    target = Path(__file__).resolve().parents[2] / "server" / "target"
-    built = [p for p in (target / "debug" / "tensorquill-server", target / "release" / "tensorquill-server") if p.exists()]
-    return max(built, key=lambda p: p.stat().st_mtime) if built else None
-
-
-BINARY = _server_binary()
+_named = os.environ.get(conftest.SERVER_BIN_ENV)
+BINARY = Path(_named) if _named else conftest.built_server_binary()
 needs_server = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
 
 

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+import conftest
+
 pytest.importorskip("pyarrow.flight")
 import pyarrow.parquet as pq  # noqa: E402
 import torch  # noqa: E402
@@ -24,12 +26,8 @@ from tensorquill.flight import offset_path, read_offset, row_to_record  # noqa: 
 
 
 def _server_binary() -> Path | None:
-    named = os.environ.get("TENSORQUILL_SERVER_BIN")
-    if named:
-        return Path(named)
-    target = Path(__file__).resolve().parents[2] / "server" / "target"
-    built = [p for p in (target / "debug" / "tensorquill-server", target / "release" / "tensorquill-server") if p.exists()]
-    return max(built, key=lambda p: p.stat().st_mtime) if built else None
+    named = os.environ.get(conftest.SERVER_BIN_ENV)
+    return Path(named) if named else conftest.built_server_binary()
 
 
 BINARY = _server_binary()
