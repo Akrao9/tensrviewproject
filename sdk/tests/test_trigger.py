@@ -1493,6 +1493,9 @@ if os.environ.get("TQ_OLD_SENDER"):  # a sender from before Nov 17, 2026: no att
     _flight.Heartbeat._take_attempt = staticmethod(lambda: None)
 
 model = nn.Linear(8, 1)
+if os.environ.get("TQ_INIT_AT"):  # this host's wall clock just before init, for the start window's test
+    with open(os.environ["TQ_INIT_AT"], "w") as written:
+        written.write(repr(time.time()))
 session = tensorquill.init(model, run_id=os.environ["TQ_RUN_ID"], every=10, heartbeat_seconds=0.5, stack_seconds=1.0)
 session._sink.sender._batch_seconds, session._sink.sender._backoff_cap = 0.25, 0.5
 optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
@@ -1855,7 +1858,8 @@ def _restarted_job(tmp_path, command, calls, *, old_sender=False, view="all"):
         first.kill()
         first.wait(20)
         started = time.time()
-        second = job.rank(0, 1, TQ_STEPS="0", **old)  # a new session that never steps
+        init_at = tmp_path / "init_at"
+        second = job.rank(0, 1, TQ_STEPS="0", TQ_INIT_AT=str(init_at), **old)  # a new session that never steps
         seen = []
         deadline = started + (25.0 if old_sender else 60.0)
         while time.time() < deadline and len(stalls()) < 2:
@@ -1865,7 +1869,7 @@ def _restarted_job(tmp_path, command, calls, *, old_sender=False, view="all"):
         time.sleep(1.0)
         assert second.poll() is None  # never touched
         return {"old_attempt": old_attempt, "seen": seen, "stalls": stalls(), "started": started,
-                "status": job.status(), "printed": log.read_text()}
+                "init_at": float(init_at.read_text()), "status": job.status(), "printed": log.read_text()}
     finally:
         job.close()
 
@@ -1889,11 +1893,11 @@ def test_a_job_started_again_that_hangs_before_its_first_stored_step_fires_after
     first_seen, rank = new[0]
     # Contract 1, amendment 1 (Nov 19, 2026): no step of its own yet, so `last_step` is null, not the earlier attempt's 99.
     assert rank["attempt_without_steps"] is True and rank["last_step"] is None
-    # From the new session's start, not from the launch of its process (which under load took seconds
-    # before its first line ran): its attempt is the time `init` began, in ms, and its first beat is
-    # sent as the session starts.
-    since_its_start = found["started"] + first_seen - rank["attempt"] / 1000.0
-    assert since_its_start < 4.0, (since_its_start, first_seen)
+    # From the moment the new process calls init (the time it wrote just before the call), not from
+    # its launch: interpreter start and imports under load took seconds before its first line ran and
+    # stay outside the window, while all of init, up to its first beat, is inside it.
+    since_init = found["started"] + first_seen - found["init_at"]
+    assert since_init < 4.0, (since_init, first_seen)
     # Not called stopped inside its start window: starting (or reconnecting) until it has passed.
     assert all(r["state"] in ("starting", "reconnecting", "active") for t, r in new if t < first_seen + 3.5), new
     assert not [n for t, r, n in found["seen"] if n > 1 and t < first_seen + 9.0], "fired inside the window"
