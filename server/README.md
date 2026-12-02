@@ -259,12 +259,19 @@ to a file.
 sends a request, so before that, and while a message is on its way, these limits are all that bound what a
 connection holds:
 
-- At most `--max-connections` Flight connections are open at once (1,024); one more is closed as soon as it is
-  accepted and its sender tries again at its backoff, and the server says so at most once a minute. A rank of the
-  SDK holds two (its stream and its heartbeat; 64 ranks held 128), so raise it for more than about 500 ranks on one
-  server. The cap is taken down to what the process may open less 256 descriptors, and said, and at start the
-  server raises its own soft limit on open descriptors to its hard limit (on macOS at most 10,240): with a soft
-  limit of 256, 400 connections that sent nothing took every descriptor and a sender's put failed.
+- At most `--max-connections` Flight connections are open at once. At start the server raises its own soft limit on
+  open descriptors to its hard limit (on macOS at most 10,240; with a soft limit of 256, 400 connections that sent
+  nothing took every descriptor and a sender's put failed), and by default the cap is that limit less 256 kept back
+  for the store, the catalog and the read API, at least 16 and at most 65,536: 9,984 on a Mac whose soft limit is the
+  usual 256 (raised to 10,240), 65,536 on a Linux host whose hard limit is 524,288 or 1,048,576, 3,840 under a limit of 4,096. The
+  server says the cap, and the limit it comes from, on standard error at start; `--max-connections` sets another
+  (taken down to the limit less what is kept back). A rank of the SDK holds two connections, its stream and its
+  heartbeat (64 ranks held 128), so the cap serves half as many ranks. One connection past it is closed as soon as
+  it is accepted and its sender tries again at its backoff; the server says so at once, and then at most once a
+  minute with how many it has closed since the start. Nothing else shows it: a rank none of whose connections is
+  taken is in no status (`watchdog.json` does not name it until one is), and a heartbeat closed there fails with no
+  word on the sender's side. (Earlier on Dec 2, 2026 the default was 1,024 whatever the limit, which closed
+  connections at about 512 ranks; before that there was no cap.)
 - A connection that has not started HTTP/2 (its preface and first frame) within `--handshake-seconds` (10) is
   closed; under TLS the TLS handshake has that long, and what follows it inside TLS is not timed.
 - A connection has at most `--max-streams-per-connection` streams (100; none was set before); a client with more
@@ -284,9 +291,10 @@ with the debug binary on an Apple M1 Pro (Dec 2, 2026), each stream stopped 60 M
 connections of one stream held 145 MB above the start (two messages read under the budget, the others waiting), and 4
 connections of 4 streams 128 MB once the streams waiting had been refused, where those 4 connections held 967 MB
 before; 1,000 connections of one stream held 882 MB, about 0.75 MB a
-connection; 50 connections of 100 streams held 123 MB. At the defaults that bounds it near 1 GB for connections of
-one stream, and about 2.5 GB if every connection opens 100 streams that each stop in a message; lower
-`--max-connections` or `--max-streams-per-connection` to lower it. A client without the token, sending the same to a
+connection; 50 connections of 100 streams held 123 MB. So the cap is what bounds it, at about 0.75 MB a connection
+of one stream and up to about 2.5 MB one of 100 streams that each stop in a message: under 8 GB at a Mac's default
+cap of 9,984, and at a cap of 65,536 up to about 50 GB were every connection taken that way; lower
+`--max-connections` or `--max-streams-per-connection` to bound it lower. A client without the token, sending the same to a
 server that has one, made it hold 2 MB. Only a client allowed to send (on loopback with no token, or one with the
 token) can take the budget: one that declares messages and sends them slowly makes the others wait, and be refused
 after 10 s, while it does. The quota of decoded rows (`--quota-mib`) is apart from it.

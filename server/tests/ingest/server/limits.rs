@@ -13,8 +13,8 @@ use tonic::codegen::http;
 
 use super::*;
 
-/// The binary, killed when dropped.
-struct Child(std::process::Child, #[allow(dead_code)] tempfile::TempDir);
+/// The binary, killed when dropped, and the folder that holds its state and what it said on standard error.
+struct Child(std::process::Child, tempfile::TempDir);
 
 impl Drop for Child {
     fn drop(&mut self) {
@@ -24,6 +24,11 @@ impl Drop for Child {
 }
 
 impl Child {
+    /// What the server has said on standard error so far.
+    fn said(&self) -> String {
+        std::fs::read_to_string(self.1.path().join("stderr")).unwrap_or_default()
+    }
+
     /// Resident memory in MB, as `ps` gives it.
     fn resident_mb(&self) -> f64 {
         let out = Command::new("ps")
@@ -37,8 +42,18 @@ impl Child {
 /// The binary on `store` with `args`, its soft limit on open descriptors set to `files` first when given, and the
 /// address it listens on.
 fn spawn(store: &Path, args: &[&str], token: Option<&str>, files: Option<u64>) -> (Child, SocketAddr) {
+    spawn_under(
+        store,
+        args,
+        token,
+        &files.map_or(String::new(), |files| format!("ulimit -Sn {files}; ")),
+    )
+}
+
+/// [`spawn`] after the shell commands `limit` (a `ulimit`), its standard error kept in a file ([`Child::said`]).
+fn spawn_under(store: &Path, args: &[&str], token: Option<&str>, limit: &str) -> (Child, SocketAddr) {
     let state = tempfile::tempdir().unwrap();
-    let limit = files.map_or(String::new(), |files| format!("ulimit -Sn {files}; "));
+    let stderr = std::fs::File::create(state.path().join("stderr")).unwrap();
     let mut command = Command::new("sh");
     command
         .arg("-c")
@@ -50,7 +65,7 @@ fn spawn(store: &Path, args: &[&str], token: Option<&str>, files: Option<u64>) -
         .env("XDG_STATE_HOME", state.path())
         .env_remove("TENSORQUILL_TOKEN")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     if let Some(token) = token {
         command.env("TENSORQUILL_TOKEN", token);
     }
@@ -239,7 +254,7 @@ async fn four_hundred_silent_connections_do_not_stop_a_put() {
 async fn connections_past_the_cap_are_closed_and_silent_ones_go_after_the_handshake_time() {
     use tokio::io::AsyncReadExt;
     let dir = tempfile::tempdir().unwrap();
-    let (_child, address) = spawn(
+    let (child, address) = spawn(
         dir.path(),
         &["--max-connections", "8", "--handshake-seconds", "1"],
         None,
@@ -254,6 +269,18 @@ async fn connections_past_the_cap_are_closed_and_silent_ones_go_after_the_handsh
     let mut ninth = tokio::net::TcpStream::connect(address).await.unwrap();
     let read = tokio::time::timeout(Duration::from_millis(500), ninth.read(&mut [0u8; 8])).await;
     assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "{read:?}");
+    // Said at once, with the count: nothing else shows a connection closed at the cap.
+    until("the line of the first closed", || {
+        child.said().contains("closed at once: 8 are open") && child.said().contains("1 closed so far")
+    })
+    .await;
+    let _ = tokio::net::TcpStream::connect(address)
+        .await
+        .unwrap()
+        .read(&mut [0u8; 8])
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(child.said().matches("closed at once").count(), 1, "{}", child.said());
     // The silent ones are closed once the handshake time has passed (the server's own HTTP/2 settings are read
     // first: it sends them at once).
     for stream in &mut silent {
@@ -407,5 +434,42 @@ async fn a_message_that_waits_too_long_for_the_budget_is_refused_as_resource_exh
         "{:?}",
         started.elapsed()
     );
+    drop(held);
+}
+
+/// By default the cap follows the descriptor limit the server ends up with: under a limit of 2,000 (soft and hard) it
+/// is 2,000 less the 256 kept back, 1,744, and the server says so at start. Until Dec 2, 2026 (from earlier that day) it was
+/// 1,024 whatever the limit, so the 513th rank of the SDK (two connections a rank) found its connections closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_cap_follows_the_descriptor_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (child, _address) = spawn_under(dir.path(), &[], None, "ulimit -n 2000; ");
+    until("the line of the cap", || child.said().contains("Flight connections")).await;
+    let said = child.said();
+    assert!(
+        said.contains("at most 1744 Flight connections") && said.contains("2000 descriptors, 256 of them kept back"),
+        "{said}"
+    );
+}
+
+/// 600 ranks' worth of connections (two a rank, 1,200) under a limit of 4,096 are all taken: none is closed at the
+/// cap (which would be said at once), and a put goes through beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twelve_hundred_connections_are_taken_under_a_limit_of_4096() {
+    allow_files(4096);
+    let dir = tempfile::tempdir().unwrap();
+    let (child, address) = spawn_under(dir.path(), &["--handshake-seconds", "120"], None, "ulimit -n 4096; ");
+    until("the line of the cap", || {
+        child.said().contains("at most 3840 Flight connections")
+    })
+    .await;
+    let mut held = Vec::new();
+    for _ in 0..1_200 {
+        held.push(tokio::net::TcpStream::connect(address).await.unwrap());
+    }
+    let mut put = open_at(&format!("http://{address}"), RUN, 0, None).await;
+    put.send(batch(0, 0..5), 5).await;
+    assert_eq!(put.finish().await, vec![5]);
+    assert!(!child.said().contains("closed at once"), "{}", child.said());
     drop(held);
 }

@@ -1,8 +1,9 @@
 //! What Flight connections may hold, whoever opens them: a client without the token is refused only once it sends a
 //! request, so before that, and while a message is on its way, the limits here are all that bound it (Dec 2, 2026).
 //!
-//! - At most `connections` are open at once (`--max-connections`): one more is closed as soon as it is accepted, and
-//!   the server says so on standard error at most once a minute. An error accepting one (out of descriptors) waits
+//! - At most `connections` are open at once (`--max-connections`, by default what the process may open less what is
+//!   kept back for the store): one more is closed as soon as it is accepted, and the server says so on standard error
+//!   at once and then at most once a minute, with how many it has closed. An error accepting one (out of descriptors) waits
 //!   50 ms before the next accept, so the loop does not spin.
 //! - A connection that has not sent the HTTP/2 preface and the header of its first frame (33 bytes) within
 //!   `handshake` is closed (`--handshake-seconds`); under TLS the TLS handshake is given the same time, and what
@@ -80,6 +81,10 @@ pub(super) struct Capped {
     handshake: Duration,
     pause: Option<Pin<Box<tokio::time::Sleep>>>,
     said: Option<Instant>,
+    /// The cap, and the connections closed at it since the server started, and when that was last said.
+    cap: usize,
+    closed: u64,
+    closed_said: Option<Instant>,
 }
 
 impl Capped {
@@ -90,6 +95,28 @@ impl Capped {
             handshake: limits.handshake,
             pause: None,
             said: None,
+            cap: limits.connections.max(1),
+            closed: 0,
+            closed_said: None,
+        }
+    }
+
+    /// A connection closed at the cap: counted, and said at once the first time, then at most once a minute with the
+    /// count. Nothing else shows it: a rank whose connections are all closed here is in no status until one is taken.
+    fn closed_at_the_cap(&mut self) {
+        self.closed += 1;
+        if self
+            .closed_said
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            self.closed_said = Some(Instant::now());
+            crate::say_err!(
+                "tensorquill-server: a Flight connection was closed at once: {} are open, the most --max-connections \
+                 takes; {} closed so far since the start. Its sender tries again later; a rank none of whose \
+                 connections is taken is in no status (said at once, then at most once a minute)",
+                self.cap,
+                self.closed
+            );
         }
     }
 
@@ -121,7 +148,7 @@ impl Stream for Capped {
                     Ok(open) => return Poll::Ready(Some(Ok(FlightIo::new(stream, open, this.handshake)))),
                     Err(_) => {
                         drop(stream);
-                        this.say("a Flight connection was closed at once: --max-connections are open");
+                        this.closed_at_the_cap();
                     }
                 },
             }

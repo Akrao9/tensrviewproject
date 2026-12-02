@@ -160,11 +160,12 @@ struct Args {
     #[arg(long)]
     no_fsync: bool,
     /// Flight connections open at once; one more is closed as soon as it is accepted, and its sender tries again at its
-    /// backoff. A rank of the SDK holds two (its stream and its heartbeat), so raise it for more than about 500 ranks
-    /// on one server: a connection of one stream can hold about 0.75 MB the server has not taken yet
-    /// (server/README.md). Taken as at most what the process may open less 256 descriptors kept for the store.
-    #[arg(long, default_value_t = 1024)]
-    max_connections: usize,
+    /// backoff. A rank of the SDK holds two (its stream and its heartbeat). By default, what the process may open (its
+    /// soft limit on descriptors, raised to the hard one at start) less 256 kept back for the store, the catalog and
+    /// the read API, at least 16 and at most 65,536; the number is said at start. A connection of one stream can hold
+    /// about 0.75 MB the server has not taken yet (server/README.md). Taken as at most that number when given more.
+    #[arg(long)]
+    max_connections: Option<usize>,
     /// Streams one Flight connection may have open at once (a sender of the SDK opens one; none was set before, so any
     /// number). A client with more long-lived streams on one connection waits for a place.
     #[arg(long, default_value_t = 100)]
@@ -282,46 +283,99 @@ fn keepalive(interval: f64, timeout: f64) -> Result<Keepalive, String> {
 
 /// The flags of [`flight_limits`].
 struct FlightFlags {
-    max_connections: usize,
+    max_connections: Option<usize>,
     max_streams_per_connection: u32,
     receive_mib: u32,
     handshake_seconds: f64,
 }
 
-/// Descriptors kept for the store, the catalog and the read API when the connection cap is set from the limit.
+/// Descriptors kept back for the store, the catalog and the read API when the connection cap is set from the limit.
 const DESCRIPTORS_KEPT: u64 = 256;
+/// The fewest connections the cap takes, whatever the limit, and the most it takes by default, where the limit is
+/// unlimited or very large.
+const FEWEST_CONNECTIONS: u64 = 16;
+const MOST_CONNECTIONS: u64 = 65_536;
+/// The cap by default where the descriptor limit cannot be read (not Unix).
+const CONNECTIONS_UNREAD: usize = 1024;
 
-/// The Flight connections' limits from their flags (`server::Limits`), the cap on connections taken down to what
-/// this process may open less [`DESCRIPTORS_KEPT`] once its soft limit was raised (`raise_open_files`), and said.
-fn flight_limits(args: &FlightFlags) -> Result<Limits, String> {
+/// The cap on Flight connections, from `--max-connections` (`given`) and the descriptor limit this process ends up
+/// with (`open`): by default the limit less [`DESCRIPTORS_KEPT`], between [`FEWEST_CONNECTIONS`] and
+/// [`MOST_CONNECTIONS`]; a number given is taken down to the limit less what is kept back. With the line the server
+/// says at start. Until Dec 2, 2026 (from earlier that day) the default was 1,024 whatever the limit, which closed
+/// connections at about 512 ranks of the SDK.
+fn connection_cap(given: Option<usize>, open: Option<u64>) -> (usize, String) {
+    let room = |open: u64| open.saturating_sub(DESCRIPTORS_KEPT).max(FEWEST_CONNECTIONS.min(open));
+    let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    match (given, open) {
+        (Some(given), Some(open)) if given as u64 > room(open) => {
+            let cap = room(open);
+            (
+                count(cap),
+                format!(
+                    "tensorquill-server: at most {cap} Flight connections: --max-connections {given} is more than this \
+                     process may open ({open} descriptors, {} of them kept back for the store, the catalog and the \
+                     read API)",
+                    open - cap
+                ),
+            )
+        }
+        (Some(given), _) => (
+            given,
+            format!("tensorquill-server: at most {given} Flight connections (--max-connections)"),
+        ),
+        (None, Some(open)) if room(open) > MOST_CONNECTIONS => (
+            count(MOST_CONNECTIONS),
+            format!(
+                "tensorquill-server: at most {MOST_CONNECTIONS} Flight connections, two a rank of the SDK: the most \
+                 taken by default (this process may open {open} descriptors; --max-connections sets another number)"
+            ),
+        ),
+        (None, Some(open)) => {
+            let cap = room(open);
+            (
+                count(cap),
+                format!(
+                    "tensorquill-server: at most {cap} Flight connections, two a rank of the SDK: this process may open \
+                     {open} descriptors, {} of them kept back for the store, the catalog and the read API \
+                     (--max-connections sets another number)",
+                    open.saturating_sub(cap)
+                ),
+            )
+        }
+        (None, None) => (
+            CONNECTIONS_UNREAD,
+            format!(
+                "tensorquill-server: at most {CONNECTIONS_UNREAD} Flight connections, two a rank of the SDK: the \
+                 descriptor limit cannot be read here (--max-connections sets another number)"
+            ),
+        ),
+    }
+}
+
+/// The Flight connections' limits from their flags (`server::Limits`), the cap on connections set by
+/// [`connection_cap`] once the soft descriptor limit was raised (`raise_open_files`), and the line saying the cap.
+fn flight_limits(args: &FlightFlags) -> Result<(Limits, String), String> {
     if !(1..=4095).contains(&args.receive_mib) {
         return Err(format!("--receive-mib {}: give 1 to 4095", args.receive_mib));
     }
-    if args.max_connections == 0 || args.max_streams_per_connection == 0 {
+    if args.max_connections == Some(0) || args.max_streams_per_connection == 0 {
         return Err("--max-connections and --max-streams-per-connection take 1 or more".into());
     }
     let handshake = flag("--handshake-seconds", args.handshake_seconds)?;
     if handshake.is_zero() {
         return Err("--handshake-seconds 0 would close every connection: give a number of seconds above 0".into());
     }
-    let mut connections = args.max_connections;
-    if let Some(open) = raise_open_files() {
-        let most = usize::try_from(open.saturating_sub(DESCRIPTORS_KEPT).max(16)).unwrap_or(usize::MAX);
-        if connections > most {
-            say_err!(
-                "tensorquill-server: --max-connections {connections} is taken as {most}: this process may open {open} \
-                 descriptors, {DESCRIPTORS_KEPT} of them kept for the store"
-            );
-            connections = most;
-        }
-    }
-    Ok(Limits {
-        connections,
-        streams: args.max_streams_per_connection,
-        receive_bytes: args.receive_mib * 1024 * 1024,
-        handshake,
-        ..Limits::default()
-    })
+    let (connections, said) = connection_cap(args.max_connections, raise_open_files());
+    Ok((
+        Limits {
+            connections,
+            streams: args.max_streams_per_connection,
+            receive_bytes: args.receive_mib * 1024 * 1024,
+            handshake,
+            ..Limits::default()
+        },
+        said,
+    ))
 }
 
 /// Raises this process's soft limit on open descriptors to its hard limit (on macOS at most `OPEN_MAX`, 10,240,
@@ -634,7 +688,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         fsync: !args.no_fsync,
     };
     let keepalive = keepalive(args.keepalive_seconds, args.keepalive_timeout_seconds)?;
-    let limits = flight_limits(&FlightFlags {
+    let (limits, cap_line) = flight_limits(&FlightFlags {
         max_connections: args.max_connections,
         max_streams_per_connection: args.max_streams_per_connection,
         receive_mib: args.receive_mib,
@@ -904,6 +958,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         let serving = async {
             match listener {
                 Some(listener) => {
+                    say_err!("{cap_line}");
                     let budget = ReceiveBudget::new(&limits);
                     serve_limited(
                         listener,
@@ -1431,6 +1486,31 @@ mod tests {
         assert!(keepalive(30.0, 1e19)
             .unwrap_err()
             .starts_with("--keepalive-timeout-seconds"));
+    }
+
+    /// The cap on connections follows the descriptor limit by default (Dec 2, 2026; a fixed 1,024 before, about 512
+    /// ranks of the SDK): the limit less 256 kept back, at least 16, at most 65,536; a number given is taken down to
+    /// the limit less what is kept back. The line says what is true of each.
+    #[test]
+    fn the_connection_cap_follows_the_descriptor_limit() {
+        let cap = |given, open| connection_cap(given, open).0;
+        assert_eq!(cap(None, Some(10_240)), 9_984); // macOS, raised to OPEN_MAX
+        assert_eq!(cap(None, Some(1_048_576)), 65_536); // Linux, raised to a hard limit of 1,048,576
+        assert_eq!(cap(None, Some(524_288)), 65_536);
+        assert_eq!(cap(None, Some(4_096)), 3_840);
+        assert_eq!(cap(None, Some(256)), 16);
+        assert_eq!(cap(None, Some(8)), 8);
+        assert_eq!(cap(None, None), 1_024);
+        assert_eq!(cap(Some(100), Some(4_096)), 100);
+        assert_eq!(cap(Some(5_000), Some(4_096)), 3_840);
+        assert_eq!(cap(Some(5_000), None), 5_000);
+        let (_, said) = connection_cap(None, Some(256));
+        assert!(
+            said.contains("at most 16 Flight connections") && said.contains("256 descriptors, 240 of them kept back"),
+            "{said}"
+        );
+        let (_, said) = connection_cap(None, Some(1_048_576));
+        assert!(said.contains("at most 65536") && !said.contains("kept back"), "{said}");
     }
 
     #[test]
