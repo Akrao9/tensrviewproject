@@ -73,9 +73,10 @@ pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// closed does (`ingest::IngestService::do_put`), so the rank reads `reconnecting` and then `lost`. A sender that
 /// is there answers from its gRPC library's own threads, whatever its training thread is doing.
 ///
-/// TCP keepalive is set as well, idle for `interval` and then probes for about `timeout`, for a connection that is
-/// not yet speaking HTTP/2 (the PINGs start once its handshake is done) and as a second check; while a PING is
-/// unanswered, TCP sends no probes of its own.
+/// TCP keepalive is set as well, idle for `interval` and then probes for about `timeout`, meant for a connection that
+/// is not yet speaking HTTP/2 (the PINGs start once its handshake is done) and as a second check; while a PING is
+/// unanswered, TCP sends no probes of its own. It was seen set on the server's sockets (`ss` in a Linux container,
+/// Dec 1, 2026); a peer found gone by it alone was not run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Keepalive {
     /// None: no PING and no TCP keepalive, as before Dec 1, 2026 (`--keepalive-seconds 0`).

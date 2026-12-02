@@ -102,9 +102,10 @@ after that. A stream drops when its sender closes or resets its connection (a ki
 sender went away and closed nothing (a host cut off from the network or powered off, a process stopped whole):
 the server sends an HTTP/2 PING on a connection that has had nothing from its sender for
 `--keepalive-seconds` (30 by default) and closes it when the PING is not answered within
-`--keepalive-timeout-seconds` (20), so such a rank reads `reconnecting` within 50 s of the last thing its
-sender sent. TCP keepalive probes, idle for the same time and then about as long, back the PING up, and find
-a connection gone before its HTTP/2 handshake is done. A sender that is there answers from its gRPC library's
+`--keepalive-timeout-seconds` (20), so such a rank reads `reconnecting` about 50 s after the last thing its
+sender sent (50.4 s after a cut across Docker hosts, Apple M1 Pro, Dec 1, 2026). TCP keepalive is set beside
+the PING, idle for the same time and then probes for about as long, meant for a connection not yet speaking
+HTTP/2; it was seen set on the sockets, and a peer found gone by it alone was not run. A sender that is there answers from its gRPC library's
 own threads, so a quiet, paused or slow one keeps its stream; one stopped whole for longer is called gone, and
 sends again from its offset when it goes on. `--keepalive-seconds 0` turns both off, which leaves such a
 stream open for as long as one waits, as before Dec 1, 2026. A request that ends while its response is dropped

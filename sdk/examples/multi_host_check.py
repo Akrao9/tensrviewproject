@@ -13,7 +13,7 @@ fails (rows marked MEASURED only measure).
     python sdk/examples/multi_host_check.py --list          # the rows, without Docker
 
 It needs Docker with Linux containers (checked with Colima on an Apple M1 Pro, a VM of 6 CPUs and 8 GB,
-Dec 1 and 2, 2026), and the repository on a path the Docker daemon can mount (the server is built in a
+Dec 1, 2026, local time), and the repository on a path the Docker daemon can mount (the server is built in a
 `rust` container from `server/`). The host side uses the standard library only; the image holds
 Python 3.10, PyTorch 2.6 (CPU), pyarrow 17, the SDK from this checkout and a release build of the
 server without the S3 and GCS features. Nothing is pushed anywhere. Every container, network and
