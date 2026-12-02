@@ -900,7 +900,6 @@ def _median(values: list[float]) -> float:
 # description only: no rule reads it.
 SCORE_MIN_HISTORY = 10  # earlier finite values a score needs
 SCORE_SCALE = 1.4826  # the median absolute deviation to a standard deviation, for normal data
-SCORE_NOTES = ("short_history", "no_dispersion")
 _SCORE_WORDS = {
     "short_history": f"no score: fewer than {SCORE_MIN_HISTORY} earlier values",
     # Not "the earlier values did not vary": six equal values and four others have a zero MAD.
@@ -2196,7 +2195,6 @@ def stuck_at(rank: Mapping[str, Any]) -> dict[str, Any] | None:
 # deeper than the kept depth is compared on what was kept. Other threads are left out: their
 # frames are cut to four and they differ by timing (the NCCL watchdog, pin-memory threads).
 STACK_ODD_SHARE = 0.25  # an odd group: one rank, or at most this share of the ranks with a stack
-STACK_GROUPS_SHOWN = 8
 _STOPPED_STATES = ("silent", "lost", "unresponsive")
 
 

@@ -521,12 +521,6 @@ def records_lines(path: str | Path) -> Iterator[bytes]:
             at = found.end
 
 
-def records_size(path: str | Path) -> int:
-    """The size of a records file on disk (for the gzip form, its compressed bytes): what an end marker
-    and a stop notice record as `records_bytes`. Raises OSError."""
-    return Path(path).stat().st_size
-
-
 def resolve_records_path(path: str | Path, compress: str | None) -> tuple[Path, str | None]:
     """The records file a session writes for `path` (a name in the plain form) and `compress`, and what
     to say once when it is not the form asked for: the form a rank's file already has is kept (a
@@ -944,8 +938,6 @@ def _write_beside(path: Path, document: dict[str, Any], *, turn: tuple[Any, Any]
 
 STOP_SUFFIX = ".stop.json"
 STOP_MARKER = "tensorquill_capture_stopped"
-# The stop's short words (`Session._stop`), as the heartbeat and the beat file say them.
-STOP_REASONS = ("sink_error", "writer_behind", "close_timeout", "flush_error", "disk_reserve")
 
 
 def _stem(path: Path) -> str:

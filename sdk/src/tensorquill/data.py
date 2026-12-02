@@ -104,11 +104,6 @@ def _item_bytes(value: Any) -> bytes:
     return kind + len(raw).to_bytes(8, "little") + raw
 
 
-def identity_bytes(values: Any) -> bytes | None:
-    """The bytes a batch's sample indices (or ids) are hashed from; None when there are none."""
-    return _identity(values)[0]
-
-
 def _mixed(values: list[Any]) -> bool:
     """Whether a batch holds a bool and another integer: the batches whose bytes `v2` got wrong."""
     return any(isinstance(v, bool) for v in values) and any(
@@ -117,7 +112,8 @@ def _mixed(values: list[Any]) -> bool:
 
 
 def _identity(values: Any) -> tuple[bytes | None, bool]:
-    """`identity_bytes`, and whether the batch is mixed (`_mixed`)."""
+    """The bytes a batch's sample indices (or ids) are hashed from (None when there are none), and
+    whether the batch is mixed (`_mixed`)."""
     if values is None:
         return None, False
     if isinstance(values, list) and values and set(map(type, values)) == {int}:

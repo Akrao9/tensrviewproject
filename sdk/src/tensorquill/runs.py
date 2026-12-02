@@ -163,7 +163,6 @@ from .sink import (
 )
 
 DEFAULT_SOURCE = "tensorquill-out"  # where `tensorquill.init` writes without a sink
-VERBS = ("runs", "compare")
 _TAIL_BYTES = 1 << 20  # the most of a `.jsonl` file's end read for its last step
 _HEAD_BYTES = 1 << 20
 
