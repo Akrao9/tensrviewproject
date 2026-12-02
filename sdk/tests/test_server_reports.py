@@ -289,6 +289,12 @@ def _rewritten(status_file: Path, since: int | None) -> int:
     return now
 
 
+def _stop(server) -> None:
+    """Stop `server` if it still runs (one already killed is left as it is)."""
+    if server.process.poll() is None:
+        server.terminate()
+
+
 def test_after_a_kill_the_report_stands_and_the_status_is_called_old(tmp_path, monkeypatch):
     """Held under load without a timing (lane AS-2; the gate of Nov 27, 2026 on 348ec47 saw "last
     written 3 s ago" where a fresh status was due, and it passed alone). The look right after the kill
@@ -327,18 +333,25 @@ def test_after_a_kill_the_report_stands_and_the_status_is_called_old(tmp_path, m
         evidence, summary = look(stream, tmp_path)
         assert evidence["detection"]["state"] == "current" and "The server's status was last written" not in summary
         assert evidence["watchdog"]["summary"] == "active"
+    except BaseException:
+        _stop(stream.server)  # the server started above, so a failure leaves no serve running
+        raise
     finally:
         sender.close(0.0)
 
-    # The rank reconnects: the judge judges the rank from the store and reports on.
-    stream.send(records[200:])
-    deadline = time.monotonic() + 10
-    while json.loads(status_file.read_text())["summary"] != "finished":  # the new server's first status
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
-    evidence, summary = look(stream, tmp_path)
-    assert evidence["detection"]["report_last_step"] == 299 and "status was last written" not in summary
-    assert differences(reference(records), evidence["incidents"]) == []
+    try:
+        # The rank reconnects: the judge judges the rank from the store and reports on.
+        stream.send(records[200:])
+        deadline = time.monotonic() + 10
+        while json.loads(status_file.read_text())["summary"] != "finished":  # the new server's first status
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        evidence, summary = look(stream, tmp_path)
+        assert evidence["detection"]["report_last_step"] == 299 and "status was last written" not in summary
+        assert differences(reference(records), evidence["incidents"]) == []
+    except BaseException:
+        _stop(stream.server)
+        raise
     assert stream.server.terminate() == 0
 
 

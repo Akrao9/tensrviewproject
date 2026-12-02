@@ -18,6 +18,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import warnings
 from pathlib import Path
 
@@ -106,11 +107,17 @@ def test_a_reserve_reached_during_the_run_keeps_the_steps_before_it(tmp_path, mo
         session = tensorquill.init(model, run_id="mid", every=2, heartbeat_seconds=None)
         _steps(model, 6)
         session.flush()
+        # flush() hands the steps to the writer without waiting: the free space is lowered once they
+        # are in the file, or the writer could find the reserve reached before writing them.
+        path = tmp_path / "tensorquill-out" / "mid.rank0.jsonl"
+        deadline = time.monotonic() + 30
+        while len(path.read_bytes().splitlines()) < 6:
+            assert time.monotonic() < deadline, "the flushed steps never reached the file"
+            time.sleep(0.01)
         free.free = 1
         _steps(model, 6)
         session.close()
     assert len([w for w in said if "stopped capturing" in str(w.message)]) == 1
-    path = tmp_path / "tensorquill-out" / "mid.rank0.jsonl"
     records, _ = evidence.read_jsonl(path)
     steps = [r["step"] for r in records]
     assert steps and steps == list(range(len(steps))) and len(steps) < 12

@@ -1870,7 +1870,11 @@ def test_a_job_started_again_that_hangs_before_its_first_stored_step_fires_after
     first_seen, rank = new[0]
     # Contract 1, amendment 1 (Nov 19, 2026): no step of its own yet, so `last_step` is null, not the earlier attempt's 99.
     assert rank["attempt_without_steps"] is True and rank["last_step"] is None
-    assert first_seen < 4.0, first_seen  # from its first beat, sent as the session starts
+    # From the new session's start, not from the launch of its process (which under load took seconds
+    # before its first line ran): its attempt is the time `init` began, in ms, and its first beat is
+    # sent as the session starts.
+    since_its_start = found["started"] + first_seen - rank["attempt"] / 1000.0
+    assert since_its_start < 4.0, (since_its_start, first_seen)
     # Not called stopped inside its start window: starting (or reconnecting) until it has passed.
     assert all(r["state"] in ("starting", "reconnecting", "active") for t, r in new if t < first_seen + 3.5), new
     assert not [n for t, r, n in found["seen"] if n > 1 and t < first_seen + 9.0], "fired inside the window"
