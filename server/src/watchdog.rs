@@ -2753,19 +2753,6 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
                 && entry.get("capture_stopped").is_none_or(Value::is_null)
         })
     };
-    // Ranks whose owner attempt stopped capturing (contract 3): never judged, whatever state they read.
-    let capture_stopped: Vec<i32> = entries
-        .iter()
-        .filter(|entry| entry.get("capture_stopped").is_some_and(Value::is_object))
-        .filter_map(|entry| entry["rank"].as_i64().and_then(|rank| i32::try_from(rank).ok()))
-        .collect();
-    if !capture_stopped.is_empty() {
-        reasons.push(json!({
-            "state": "unknown", "code": "capture_stopped", "ranks": capture_stopped,
-            "detail": format!("capture stopped on {} rank{}: training there is not watched",
-                capture_stopped.len(), if capture_stopped.len() == 1 { "" } else { "s" }),
-        }));
-    }
     let stream = status["incidents"].as_array().map_or(&[][..], Vec::as_slice);
     let mut listed: Vec<String> = Vec::new();
     for rank in &ranks {
@@ -2873,6 +2860,9 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
         }
         reasons.push(reason);
     }
+    if let Some(reason) = capture_stopped_reason(entries) {
+        reasons.push(reason);
+    }
     let summary = status["summary"].as_str().unwrap_or_default();
     if summary == "server_stopped" {
         reasons.push(json!({"state": "unknown", "code": "server_stopped",
@@ -2947,6 +2937,57 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
         .max()
         .map_or("healthy", |at| RUN_STATES[at]);
     json!({"state": state, "reasons": reasons})
+}
+
+/// The run state's `capture_stopped` reason (contract 3): the ranks whose owner attempt stopped capturing, never
+/// judged whatever state they read, each with its reason and the step its capture stopped at where the status says
+/// it. Placed after `ranks_unknown` and worded as Python's `run_state` places and words it (`evidence.py`), the
+/// ranks in its order (by their text), from Dec 2, 2026; until then the server put it first and said only how many
+/// ranks. Its keys are as before (`ranks` and `detail`): Python's `reasons` and `steps` are not added here.
+fn capture_stopped_reason(entries: &[Value]) -> Option<Value> {
+    let mut stopped: Vec<(i64, &Value)> = Vec::new();
+    for entry in entries {
+        let (Some(rank), Some(stop)) = (
+            entry["rank"].as_i64(),
+            entry.get("capture_stopped").filter(|stop| !stop.is_null()),
+        ) else {
+            continue;
+        };
+        if !stopped.iter().any(|(held, _)| *held == rank) {
+            stopped.push((rank, stop));
+        }
+    }
+    if stopped.is_empty() {
+        return None;
+    }
+    stopped.sort_by_key(|(rank, _)| rank.to_string());
+    let said: Vec<String> = stopped
+        .iter()
+        .map(|(rank, stop)| {
+            let why = stop["reason"]
+                .as_str()
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("unknown");
+            // `capture_stopped_step_words`: a step the status names, or none before any step; nothing for a status
+            // without the key.
+            let at = match stop.get("step") {
+                Some(Value::Null) => Some("before committing any step".to_string()),
+                Some(step) => step.as_i64().map(|step| format!("after committing step {step}")),
+                None => None,
+            };
+            match at {
+                Some(at) => format!("rank {rank}: {why}, {at}"),
+                None => format!("rank {rank}: {why}"),
+            }
+        })
+        .collect();
+    let count = stopped.len();
+    Some(json!({
+        "state": "unknown", "code": "capture_stopped",
+        "ranks": stopped.iter().map(|(rank, _)| *rank).collect::<Vec<_>>(),
+        "detail": format!("capture stopped on {count} rank{} while training went on ({}): nothing is judged there since",
+            if count == 1 { "" } else { "s" }, said.join(", ")),
+    }))
 }
 
 /// A status as incidents: Python's `detect_watchdog_incidents`. `job_stalled` when no rank

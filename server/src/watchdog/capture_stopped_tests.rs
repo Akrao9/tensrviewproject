@@ -111,3 +111,32 @@ fn a_beats_step_is_read_in_three_states() {
     let none = crate::ingest::heartbeat_stop(br#"{"run_id": "run", "rank": 0, "capture_stopped_step": 3}"#);
     assert_eq!(none, None);
 }
+
+/// The run state's `capture_stopped` reason comes after `ranks_unknown` and is worded as Python's `run_state` words it
+/// for the same status (the detail below is what `evidence.run_state` gave on Dec 2, 2026): each rank's reason, and
+/// its step where the status names one or names none, the ranks in Python's order. Until then the server put it first
+/// and said only "capture stopped on 3 ranks: training there is not watched".
+#[test]
+fn the_capture_stopped_reason_is_placed_and_worded_as_python_s() {
+    let status = json!({"summary": "active", "world_size": 12, "ranks": [
+        {"rank": 2, "state": "capture_stopped", "capture_stopped": {"reason": "sink_error", "seconds": 2, "step": 7}},
+        {"rank": 10, "state": "unresponsive", "capture_stopped": {"reason": "queue_full", "seconds": 3, "step": null}},
+        {"rank": 3, "state": "capture_stopped", "capture_stopped": {"reason": "", "seconds": 1}},
+    ]});
+    let state = run_state(&status, &BTreeMap::new());
+    let codes: Vec<&str> = state["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reason| reason["code"].as_str().unwrap())
+        .collect();
+    let at = |code: &str| codes.iter().position(|held| *held == code).unwrap();
+    assert!(at("ranks_unknown") < at("capture_stopped"), "{state}");
+    let reason = &state["reasons"][at("capture_stopped")];
+    assert_eq!(reason["ranks"], json!([10, 2, 3]), "{reason}");
+    assert_eq!(
+        reason["detail"],
+        "capture stopped on 3 ranks while training went on (rank 10: queue_full, before committing any step, \
+         rank 2: sink_error, after committing step 7, rank 3: unknown): nothing is judged there since"
+    );
+}

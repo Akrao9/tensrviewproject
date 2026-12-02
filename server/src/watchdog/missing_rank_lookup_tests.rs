@@ -247,10 +247,15 @@ fn held_for_status(dog: &Watchdog, now: Instant) -> usize {
 /// `ranks_unknown` reason's detail ends with `watchdog::NO_JUDGE` now, where it ended with nothing for a server
 /// with detectors. Checked when they were retaken: each grew by that text's 147 bytes and no more, the
 /// seventeenth (a world of 1 with no rank seen) has no such reason and is unchanged, and no status changed.
+///
+/// Eleven run states were taken again on Dec 2, 2026: the `capture_stopped` reason moved after `ranks_unknown` and
+/// says each rank's reason, as Python's does, its ranks in Python's order. Checked when they were retaken: the
+/// eleven are the cases with a capture stopped, each grew (by 47 to 3,109 bytes, about 24 a rank stopped), the six
+/// without one are unchanged, and no status changed.
 const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
     (1, true, 1, true, 400, "1223:e003d7fce7c72736", "518:66648ae466f72eb6"),
     (1, false, 0, true, 400, "331:15179483c82d6405", "108:3f785a961528264b"),
-    (8, true, 7, true, 400, "5085:82608f7e9bb17c6b", "926:6bca31acfea4d17a"),
+    (8, true, 7, true, 400, "5085:82608f7e9bb17c6b", "973:ba8f385760ce6a85"),
     (8, false, 1, true, 400, "1347:b7233eb92b17e04b", "676:39d32c32491a424d"),
     (
         64,
@@ -259,7 +264,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "34349:30b96943cd940a9a",
-        "1038:3ef61c6028a5daca",
+        "1133:82910d07a11cc26e",
     ),
     (64, false, 8, true, 400, "5831:bead73de2da542c8", "754:0a9685a4d2ab79c3"),
     (
@@ -269,7 +274,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "269766:956dfbd746d7ec46",
-        "2130:ff74a0e47740bc6d",
+        "2524:8893919fb6d477fb",
     ),
     (
         512,
@@ -278,7 +283,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "42416:ad27fe6f54849a6f",
-        "2638:8af1f9455f93fc0e",
+        "2712:72be298614c522e1",
     ),
     (
         4096,
@@ -287,7 +292,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "2164038:1bbe9d6b7460e2e0",
-        "5846:6f6f6a64c68198fc",
+        "8955:7b40da8bcd27efee",
     ),
     (
         4096,
@@ -296,7 +301,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "317288:355b8e288a420fab",
-        "4884:8f2bc0212229ad1c",
+        "5346:d38e94a89762326e",
     ),
     (
         64,
@@ -305,7 +310,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         400,
         "35045:b91077196cdc8d8c",
-        "1059:5642568524b59490",
+        "1154:2518d66ae16d361e",
     ),
     (
         64,
@@ -324,7 +329,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         200,
         "30153:65f4a90c5e0c07bf",
-        "902:0c0393f754d897ee",
+        "997:ac6f18fdee8babea",
     ),
     (
         4096,
@@ -333,7 +338,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         false,
         400,
         "317288:9f2846b3511a0607",
-        "4884:009c80b44c050588",
+        "5346:9cd647b2b631673a",
     ),
     (
         4096,
@@ -342,7 +347,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         200,
         "303791:02a67843428ed4d9",
-        "4884:8f2bc0212229ad1c",
+        "5346:d38e94a89762326e",
     ),
     (
         4096,
@@ -351,7 +356,7 @@ const AT_BASE: &[(i32, bool, usize, bool, u64, &str, &str)] = &[
         true,
         200,
         "2123513:2742447490cf087d",
-        "5846:6f6f6a64c68198fc",
+        "8955:7b40da8bcd27efee",
     ),
 ];
 
