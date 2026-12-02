@@ -181,6 +181,17 @@ def _unread_reason(code: float) -> str:
     return _UNREAD[index] if 0 <= index < len(_UNREAD) else _UNREAD[_RAISED - 1]
 
 
+def _reason_code(why: str) -> int:
+    """The code of one of this rank's own reasons, as `_fingerprint_table` and `_spread_and_unread`
+    word them: the inverse of `_unread_reason`, the raised error's and the skipped gather's own words
+    included. On the host, from the text alone."""
+    if why.startswith("the drift check's gather cannot run"):
+        return _NOT_GATHERED
+    if why in _UNREAD:
+        return _UNREAD.index(why) + 1
+    return _RAISED
+
+
 @torch.no_grad()
 def _fingerprint_table(
     params: Iterable[torch.Tensor],

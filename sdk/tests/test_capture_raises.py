@@ -178,6 +178,54 @@ def test_a_parameter_only_another_replica_cannot_read_is_left_out_here_too(monke
     ]
 
 
+def test_a_parameter_left_out_for_a_second_reason_is_said_again_in_that_reasons_words(monkeypatch):
+    """Said once per parameter and reason (code), where it was once per parameter: here `bias` is first
+    left out because this rank's reading raised, then because another replica holds it on meta. Each is
+    said once, the first in this rank's own words, the second in the other replica's code's, not again
+    in the first's."""
+    model = nn.Linear(4, 2)
+    calls = {"n": 0}
+    real = D._projection_f64
+
+    def projection(p, seed):
+        if seed == 1 and calls["n"] < 2:
+            raise RuntimeError("no memory for the float64 chunk")
+        return real(p, seed)
+
+    def peer(table):
+        calls["n"] += 1
+        theirs = table.clone()
+        if calls["n"] > 2:
+            theirs[1] = 0.0
+            theirs[1, -1] = 1.0  # `bias` is on meta on the other rank from the third check on
+        return theirs
+
+    monkeypatch.setattr(D, "_projection_f64", projection)
+    _fake_two_ranks(monkeypatch, peer)
+    sink = tensorquill.MemorySink()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session = tensorquill.init(model, sink=sink, auto_step=False, every=2, replica_group=object(), replica_every=1)
+        _train(model, session, 6, gather=True)
+        session.close()
+    assert [set(r["replica_spread"]) for r in sink.records] == [{"weight"}] * 6
+    assert _replica_warnings(caught) == [
+        "TensorQuill is not comparing the parameter 'bias' across replicas: reading it raised RuntimeError: no "
+        "memory for the float64 chunk. It is left out of replica_spread, so the cross-GPU drift check does not "
+        "cover it.",
+        f"TensorQuill is not comparing the parameter 'bias' across replicas: on another replica in the group, "
+        f"{META_WHY}. It is left out of replica_spread, so the cross-GPU drift check does not cover it.",
+    ]
+
+
+def test_each_reason_maps_back_to_its_code():
+    assert [D._reason_code(D._unread_reason(code)) for code in range(1, len(D._UNREAD) + 1)] == list(
+        range(1, len(D._UNREAD) + 1))
+    assert D._reason_code("reading it raised RuntimeError: out of memory") == D._RAISED
+    assert D._reason_code("the drift check's gather cannot run: ranks 1 and 2 pass tensors on cuda") == \
+        D._NOT_GATHERED
+
+
 def test_a_nan_weight_that_was_read_still_reads_as_drift_beside_one_left_out(monkeypatch):
     model, other = _replica_model(), _replica_model()
     with torch.no_grad():

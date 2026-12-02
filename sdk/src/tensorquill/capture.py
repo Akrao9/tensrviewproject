@@ -56,6 +56,7 @@ from .distributed import (
     SIGNATURE_NAME,
     _observation_table,
     _spread_and_unread,
+    _reason_code,
     _unread_reason,
     fold64_finish,
     group_ranks,
@@ -2219,8 +2220,8 @@ class Session:
         self._spread: torch.Tensor | None = None
         # Replicated parameters the cross-GPU check could not read on this rank, with why
         # (`record_replica_spread`), and those already named in a warning (`_say_replica_unread`).
-        self._replica_unread_here: dict[str, str] = {}
-        self._replica_unread_said: set[str] = set()
+        self._replica_unread_here: dict[tuple[str, int], str] = {}  # by name and code
+        self._replica_unread_said: set[tuple[str, int]] = set()  # by name and code
         self._spread_shape_said = False  # a precomputed table of the wrong shape was warned of
         self._lr_on_device_said = False  # a step(lr=...) on a device was warned of (`_given_rates`)
         self._counts = {
@@ -3987,7 +3988,7 @@ class Session:
             )
             for name, why in zip(self.replica_names, reasons):
                 if why is not None:
-                    self._replica_unread_here.setdefault(name, why)
+                    self._replica_unread_here.setdefault((name, _reason_code(why)), why)
         width = spread.shape[-1]
         spread_buf.zero_()
         spread_buf[:, :width].copy_(spread)
@@ -4013,19 +4014,22 @@ class Session:
 
     def _say_replica_unread(self, spreads: torch.Tensor, seen: Sequence[int],
                             say: Callable[[str], None] | None = None) -> None:
-        """Name once each replicated parameter left out of the cross-GPU check, from the block's
-        spreads, already on the CPU: no transfer and no sync is added. The same on every rank,
-        since every rank leaves out the same rows; the reason is this rank's own when it could
-        not read the parameter, else what another replica said."""
+        """Name each replicated parameter left out of the cross-GPU check, once for each reason it is
+        left out for (its code), from the block's spreads, already on the CPU: no transfer and no sync
+        is added. The same on every rank, since every rank leaves out the same rows; the reason is
+        this rank's own words when this rank could not read the parameter for that code, else what
+        another replica said. Keyed by the name alone, a parameter left out later for another reason
+        was not said again, and the words were this rank's first reason whatever the code."""
         codes = spreads[..., -1]
         for row, width in enumerate(seen):
             if not width or not bool(codes[row].any()):
                 continue
             for name, code in zip(self.replica_names, codes[row].tolist()):
-                if not code or name in self._replica_unread_said:
+                key = (name, int(code))
+                if not code or key in self._replica_unread_said:
                     continue
-                self._replica_unread_said.add(name)
-                why = self._replica_unread_here.get(name) or f"on another replica in the group, {_unread_reason(code)}"
+                self._replica_unread_said.add(key)
+                why = self._replica_unread_here.get(key) or f"on another replica in the group, {_unread_reason(code)}"
                 message = (f"TensorQuill is not comparing the parameter {name!r} across replicas: {why}. It is left "
                            "out of replica_spread, so the cross-GPU drift check does not cover it.")
                 if say is None:
