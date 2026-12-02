@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 import tensorquill
+from tensorquill import capture
 from tensorquill import evidence as ev
 
 NEEDS = "update_rms with grad_norm or clip_grad_norm (updates=True)"
@@ -389,6 +390,48 @@ def test_a_subclass_that_leaves_the_step_alone_is_read():
         model(torch.randn(2, 4)).sum().backward()
         opt.step()
     assert set(sink.records[0]["update_rms"]) == {"weight", "bias"}
+
+
+def _wrapped_by_pytorch(cls):
+    """`cls` with the profiling wrapper PyTorch puts in its `__dict__` when its first instance is built
+    before one of the class it inherits from (`Optimizer._patch_step_function`), whatever this process
+    built before, so the test does not depend on the order the tests run in."""
+    inherited = cls.step
+    while getattr(inherited, "hooked", False):
+        inherited = inherited.__wrapped__
+    cls.step = torch.optim.Optimizer.profile_hook_step(inherited)
+    cls.step.hooked = True
+    return cls
+
+
+def test_a_subclass_whose_step_is_only_pytorchs_profiling_wrapper_is_read():
+    """It was refused, as a class with a step of its own, when no plain AdamW had been built before it
+    in the process (the test above failed when run alone)."""
+
+    @_wrapped_by_pytorch
+    class Mine(torch.optim.AdamW):
+        pass
+
+    assert "step" in vars(Mine)
+    model = nn.Linear(4, 1)
+    opt = Mine(model.parameters(), lr=0.01)
+    assert capture._not_adam(opt) is None
+    sink = tensorquill.MemorySink()
+    with tensorquill.init(model, sink=sink, updates=True):
+        opt.zero_grad()
+        model(torch.randn(2, 4)).sum().backward()
+        opt.step()
+    assert set(sink.records[0]["update_rms"]) == {"weight", "bias"}
+
+
+def test_a_subclass_with_a_step_of_its_own_is_still_refused_when_pytorch_wraps_it():
+    class Mine(torch.optim.AdamW):
+        def step(self, closure=None):
+            return super().step(closure)
+
+    _wrapped_by_pytorch(Mine)
+    model = nn.Linear(4, 1)
+    assert capture._not_adam(Mine(model.parameters(), lr=0.01)) == "Mine changes Adam's step, so its update is not known to be Adam's"
 
 
 def test_a_parameter_adam_left_alone_this_step_is_left_out():

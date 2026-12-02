@@ -6779,6 +6779,26 @@ def _router_stats(counts: list[int]) -> dict[str, Any]:
     }
 
 
+def _bare_step(step: Any) -> Any:
+    """`step` without PyTorch's profiling wrappers around it: `Optimizer._patch_step_function` wraps a
+    class's step with `profile_hook_step` (`functools.wraps`, so `__wrapped__`) and marks the wrapper
+    `hooked = True`, the same in PyTorch 2.6 and 2.15 (read in `torch/optim/optimizer.py` of both)."""
+    while getattr(step, "hooked", False) is True and hasattr(step, "__wrapped__"):
+        step = step.__wrapped__
+    return step
+
+
+def _own_step(cls: type) -> bool:
+    """Whether `cls` defines a step of its own. PyTorch puts its profiling wrapper in a subclass's
+    `__dict__` around the step it inherits when the class it inherits from was not built first (its
+    first instance patches the instance's own class), so such a wrapper is not a step of its own."""
+    step = vars(cls).get("step")
+    if step is None:
+        return False
+    inherited = next((vars(base)["step"] for base in cls.__mro__[1:] if "step" in vars(base)), None)
+    return inherited is None or _bare_step(step) is not _bare_step(inherited)
+
+
 def _not_adam(optimizer: Any) -> str | None:
     """Why `optimizer`'s update size cannot be read from its state, or None for Adam and AdamW.
 
@@ -6794,7 +6814,7 @@ def _not_adam(optimizer: Any) -> str | None:
     for cls in type(optimizer).__mro__:
         if cls in own:
             return None
-        if any(method in vars(cls) for method in ("step", "_init_group")):
+        if "_init_group" in vars(cls) or _own_step(cls):
             break
     if isinstance(optimizer, own):
         return f"{name} changes Adam's step, so its update is not known to be Adam's"
