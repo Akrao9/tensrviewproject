@@ -19,15 +19,12 @@ and the two engines agreed on each; the Python values held here are the ones the
 from __future__ import annotations
 
 import copy
-import json
 import math
-from pathlib import Path
 
 import pytest
 
 from tensorquill import evidence
 
-REPLICA_CASES = Path(__file__).parent / "fixtures" / "replica" / "incident_cases.json"
 COLLAPSED = [100, 0, 0, 0]
 
 
@@ -169,30 +166,6 @@ def test_a_non_finite_spread_is_still_reported_as_non_finite(value):
 
 # --- A4, cross-rank: an unreadable entry is no coverage -----------------------------------------
 
-def _scoped_case(bad):
-    document = json.loads(REPLICA_CASES.read_text())
-    records = copy.deepcopy(document["cases"]["explicit_spread_and_observations_on_one_step"]["records"])
-    for record in records:  # the gathered spread says nothing readable of w; the observations show w drift
-        record["replica_spread"]["w"] = bad
-    return records, document["tolerance"]
-
-
-EXPECTED_UNCOVERED = {
-    "gathered": ["b"],
-    "replica_drift": [{"step": 99, "parameters": ["w"], "source": "replica",
-                       "launch": "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47", "group": [0, 1]}],
-}
-
-
-@pytest.mark.parametrize("bad", ["invalid", []], ids=_short)
-def test_an_unreadable_spread_entry_does_not_cover_drift_seen_by_the_observations(bad):
-    records, tolerance = _scoped_case(bad)
-    result = evidence.compare_replicas(records, tolerance=tolerance)
-    assert result["steps"][0]["gathered"] == EXPECTED_UNCOVERED["gathered"]
-    assert result["steps"][0]["drift_parameters"] == ["w"]
-    assert result["replica_drift"] == EXPECTED_UNCOVERED["replica_drift"]
-
-
 def test_a_spread_map_with_no_held_entry_reads_as_no_spread():
     """WAVE_AJ_CONTRACT.md, section 2: the column is null, so no spread is read there."""
     refused = [rec(0, replica_spread={"w": "invalid"})]
@@ -248,15 +221,6 @@ A9_RECORDS = [
     {"run_id": "r", "rank": 0, "attempt": 1, "step": 50, "weight_norms": {"w": 2.0}},
     {"run_id": "r", "rank": 0, "attempt": 1, "step": 100, "weight_norms": {"w": "not_a_number"}},
 ]
-A9_EXPECTED = {"checks": 2, "parameters": 1, "largest": [{"name": "w", "ratio": 2.0, "step": 50, "previous_step": 0,
-                                                          "before": 1.0, "after": 2.0}]}
-
-
-def test_a_weight_map_with_no_entry_the_column_carries_is_no_check():
-    assert evidence.weight_jumps(copy.deepcopy(A9_RECORDS)) == A9_EXPECTED
-    assert evidence.build_evidence(copy.deepcopy(A9_RECORDS), detectors="python")["weight_jumps"] == A9_EXPECTED
-
-
 def test_a_weight_map_of_nulls_is_still_a_check_as_in_rust():
     records = copy.deepcopy(A9_RECORDS)
     records[2]["weight_norms"] = {"w": None}

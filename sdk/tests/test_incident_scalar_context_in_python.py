@@ -212,7 +212,7 @@ def _pairs(column: Any) -> Any:
     return None if column is None else {k: _plain(v) for k, v in column}
 
 
-# Copied unchanged from test_incident_scalar_context.py (Nov 30, 2026).
+# First written in test_incident_scalar_context.py; held here alone since the copy there was removed.
 @pytest.mark.parametrize("scalars", [
     {"loss": 2.0, "acc": "nan"},
     {"loss": 2.0, "flag": True},

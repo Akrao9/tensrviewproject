@@ -6,10 +6,9 @@ records were held only by comparing the engines until then: `test_unreadable_map
 `test_layers_and_moe_fields.py::test_row_s5_reads_as_rust_reads_it` (row S5). The values are what
 `build_evidence(detectors="python")` gave on Nov 30, 2026 at commit 9cf4507, where both engines agreed.
 
-Also copied here, unchanged: three Python tests of `test_unreadable_map_entries.py` that hold these rules in
-Python (the A9 weight checks, an unreadable spread entry that covers no drift, and a router
-entry out of range beside a valid router). That module imports `test_flight_e2e`, which skips the whole module
-without pyarrow, so CI's plain jobs never run them; with pyarrow they run there as well.
+Also here: three Python tests first written in `test_unreadable_map_entries.py` (the A9 weight checks, an
+unreadable spread entry that covers no drift, and a router entry out of range beside a valid router). The first
+two are held here alone; the third, with one local name changed, is also still in that file.
 
 Needs neither pyarrow nor the server binary.
 """
@@ -176,7 +175,7 @@ def test_row_s5_layers_not_read_beside_entries_that_are_not_objects():
     assert built["incidents"] == [] and built["run_state"]["state"] == "degraded"
 
 
-# --- copied unchanged from test_unreadable_map_entries.py (Nov 30, 2026), to run without pyarrow ----------------
+# --- first written in test_unreadable_map_entries.py ------------------------------------------------------------
 
 BAD_ENTRIES = ["x", {"a": 1}, 7, None, True, [1.0, 2.0], [True, 3], ["1", "2"], (100, 0, 0, 0), [2**63, 1], [-(2**63) - 1]]
 
