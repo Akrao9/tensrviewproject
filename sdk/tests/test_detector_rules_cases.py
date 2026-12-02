@@ -246,8 +246,9 @@ def test_a_measurement_case_gives_its_block_or_none(name, body):
 def test_a_measurement_changes_nothing_judged_and_is_worded_nowhere(name, monkeypatch):
     body = CASES[name]
     with_blocks = build(body["records"])
-    monkeypatch.setattr(ev, "measurement_blocks", lambda records: {})
+    monkeypatch.setattr(ev._Measurements, "blocks", lambda self: {})
     without = build(body["records"])
+    assert not any(key in without for key in ev.MEASUREMENT_BLOCKS)  # the patch reached the build
     for key in ("incidents", "kind_checks", "run_state", "not_checked"):
         assert with_blocks.get(key) == without.get(key), key
     assert ev.incident_summary(with_blocks) == ev.incident_summary(without)

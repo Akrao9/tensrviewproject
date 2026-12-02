@@ -1792,12 +1792,6 @@ def weight_jumps(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     return _Measurements(_gradient_key(rows)).feed(rows).weight_jumps()
 
 
-def measurement_blocks(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """The four measurements of one rank's records, each only where the records hold what it reads."""
-    rows = sorted(records, key=lambda r: r["step"])
-    return _Measurements(_gradient_key(rows)).feed(rows).blocks()
-
-
 class _TrendSeries:
     """One series of `robust_trend` fed point by point in step order, with its two thirds kept
     sorted (lane 1 of the one-engine work; as the server's `trend_computations` counts it): the trend
@@ -1879,7 +1873,7 @@ def _sorted_median(ordered: list[Any], start: int, end: int, as_number: Any = No
 
 
 class _Measurements:
-    """The four measurements of `measurement_blocks` and the two trends of `weight_norm_trends` and
+    """The four measurements (`blocks`) and the two trends of `weight_norm_trends` and
     `head_logit_trends`, fed records in step order with the run's gradient key (`_gradient_key`).
 
     Kept: the total gradient norm of each step that has one and each attention module's largest
@@ -2001,7 +1995,8 @@ class _Measurements:
             overflow[4] = step
 
     def blocks(self) -> dict[str, dict[str, Any]]:
-        """`measurement_blocks`."""
+        """The four measurements of one rank's records (`MEASUREMENT_BLOCKS`), each only where the records hold
+        what it reads."""
         found = {"gradient_trend": self.gradient_trend(), "attention_trends": self.attention_trends(),
                  "update_trends": self.update_trends(), "weight_jumps": self.weight_jumps()}
         return {name: block for name, block in found.items() if block is not None}
