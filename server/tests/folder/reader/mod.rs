@@ -849,6 +849,36 @@ fn homes() -> tempfile::TempDir {
         .unwrap()
 }
 
+/// A folder for a test whose server makes a default store: [`homes`], unless cargo's folder is under a temporary
+/// folder the server never makes a default store under (`/tmp` or `/var/tmp`, as in a checkout under `/private/tmp`
+/// on a Mac); then a folder in this process's own temporary folder (`TMPDIR`, `/var/folders/...` on a Mac), which
+/// the server does not count as one, since a child of these tests is given a `TMPDIR` of its own. None when that is
+/// under one too (a checkout under `/tmp` on Linux): the test says so on standard error and passes over its body.
+/// CI's checkouts are under neither, so there these tests run as before.
+fn default_store_homes() -> Option<tempfile::TempDir> {
+    let under_tmp = |path: &Path| {
+        let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        ["/tmp", "/var/tmp"]
+            .iter()
+            .filter_map(|tmp| Path::new(tmp).canonicalize().ok())
+            .any(|tmp| real.starts_with(tmp))
+    };
+    if !under_tmp(Path::new(env!("CARGO_TARGET_TMPDIR"))) {
+        return Some(homes());
+    }
+    let own = std::env::temp_dir();
+    if !under_tmp(&own) {
+        return Some(tempfile::Builder::new().prefix("fr2-").tempdir_in(own).unwrap());
+    }
+    eprintln!(
+        "not run: cargo's folder {} and the temporary folder {} are both under /tmp or /var/tmp, where the server \
+         makes no default store",
+        env!("CARGO_TARGET_TMPDIR"),
+        own.display()
+    );
+    None
+}
+
 /// [`server_process`] with more of the environment set (or a variable removed, given as `""`).
 fn server_process_with(args: &[&str], homes: &Path, env: &[(&str, &str)]) -> ServerProcess {
     use std::io::BufRead;

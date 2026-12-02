@@ -351,7 +351,9 @@ fn user_caches() -> Vec<String> {
 #[test]
 fn seam_records_with_the_default_store_and_a_second_server_read_only() {
     let before = user_caches();
-    let dir = homes();
+    let Some(dir) = default_store_homes() else {
+        return;
+    };
     let records = dir.path().join("exp1");
     std::fs::create_dir_all(&records).unwrap();
     let path = records.join("fr-seam.rank0.jsonl");
@@ -438,7 +440,9 @@ fn r4_a_records_folder_inside_the_store_is_refused() {
 /// a restart finds the same store, two records folders of one name get two stores, a refusal leaves nothing.
 #[test]
 fn r4_the_default_store_route_through_the_binary() {
-    let dir = homes();
+    let Some(dir) = default_store_homes() else {
+        return;
+    };
     let (one, two) = (dir.path().join("a/exp"), dir.path().join("b/exp"));
     for folder in [&one, &two] {
         std::fs::create_dir_all(folder).unwrap();

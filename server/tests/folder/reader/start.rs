@@ -39,7 +39,9 @@ fn seam_refusals_at_start() {
 /// Review findings 4 and 7: refusals at start leave no file or folder behind, and a port in use is named.
 #[test]
 fn r3_refusals_at_start_leave_nothing_behind() {
-    let dir = homes();
+    let Some(dir) = default_store_homes() else {
+        return;
+    };
     let records = dir.path().join("records");
     std::fs::create_dir_all(&records).unwrap();
     std::fs::create_dir_all(dir.path().join("state")).unwrap();
