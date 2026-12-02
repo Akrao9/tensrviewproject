@@ -1818,7 +1818,8 @@ def rows_not_newer_note(rows: int, late: int) -> str:
     """The page's words for the rows the server did not store because their step was not above
     one it had kept for their attempt (WAVE_AE_CONTRACT.md, section 6, L30), with `rows` the
     server's `rows_not_newer` and `late` its `late_steps_confirmed` (0 when the status has none),
-    "(s)" kept as the page writes it. The same words as lane AE6's `evidence.rows_not_newer_note`."""
+    "(s)" kept as the page writes it. Every reader says these words: evidence.py imports them from
+    here."""
     head = (f"The server received {rows} row(s) whose step was not above a step it had already kept for their"
             f" attempt, and did not store them. A row sent again is counted again, so {rows} is not a number of"
             " steps lost.")

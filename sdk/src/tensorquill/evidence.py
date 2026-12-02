@@ -36,7 +36,7 @@ from . import manifest as _manifest
 # A record's identity fields (WAVE_AF_CONTRACT.md, section 1): checked where records are loaded,
 # before either engine is chosen, by lane F's one check (`identity.check`).
 from .jsontext import loads as _json_loads
-from .flight import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead
+from .flight import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead, _encodable
 from .identity import (
     MAX_EXPECTED_RANKS, MalformedRecordError, check as check_identity, in_file, in_list, in_part, is_scalar_record,
 )
@@ -73,7 +73,10 @@ from .evidence_system import (
     SystemIncidents,
     _LatestMemory,
     _median,
+    _number as _finite,
 )
+# runs.py imports from this module only inside its functions, so this import makes no cycle.
+from .runs import rows_not_newer_note
 
 OVERLOAD_THRESHOLD = 0.35
 DRIFT_TOLERANCE = 1e-6
@@ -842,20 +845,6 @@ def _newest_stamp(records: Iterable[Mapping[str, Any]]) -> float | None:
     return max(stamps) if stamps else None
 
 
-def _finite(value: Any) -> float | None:
-    """A finite number, else None. A bool is not a number (DET-16): an imported `true` is not a
-    measurement of 1. Flags such as `step_skipped` are read as flags, not through here. An integer
-    too large for a float is None too, as `_recorded_diversity` reads it: unreadable where a float
-    is wanted, as the Rust detectors read it (wave AO, BUG-25)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if math.isfinite(number) else None
-
-
 SKIPPED_BY = ("caller", "scaler", "both")
 
 
@@ -1055,17 +1044,6 @@ class _ScalarContext:
                         before.append(number)
             context[name] = {"value": self._value(start + offset), "median_before": _median(before) if before else None}
         return context
-
-def _encodable(name: Any) -> bool:
-    """Whether a map's name is text Arrow can hold as a key: a string without a lone surrogate."""
-    if not isinstance(name, str):
-        return False
-    try:
-        name.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
 
 class _Baseline:
     """A parameter's last `window` gradient norms that were not part of an excursion, with
@@ -8464,23 +8442,6 @@ def _all_ranks_evidence(
     if not_checked:
         evidence["not_checked"] = not_checked
     return evidence
-
-
-def rows_not_newer_note(rows: int, late: int) -> str:
-    """The reader's words for the rows the server did not store because their step was not above
-    one it had kept for their attempt (WAVE_AE_CONTRACT.md, section 6), with `rows` the server's
-    `rows_not_newer` and `late` its `late_steps_confirmed` (0 when the status has none)."""
-    head = (f"The server received {rows} row(s) whose step was not above a step it had already kept for their"
-            f" attempt, and did not store them. A row sent again is counted again, so {rows} is not a number of"
-            " steps lost.")
-    if late:
-        middle = (f" {late} distinct step(s) among them are confirmed to have arrived out of order inside one stored"
-                  f" part, and are not stored. {late} is a lower bound: a late step that crosses a part boundary is"
-                  f" not in it, so the same rows can give another {late} when the parts are cut elsewhere.")
-    else:
-        middle = " None is confirmed as a step that arrived out of order."
-    # With every discarded row confirmed there are no other rows, and the sentence on them is left out.
-    return head + middle + ("" if late >= rows else " The other rows are not told apart from rows sent again.")
 
 
 def _rows_not_newer(entries: Iterable[Any]) -> dict[str, Any] | None:

@@ -55,17 +55,19 @@ _METRIC_KINDS = {"ecc_uncorrected": ["hardware_errors"], "xid": ["hardware_error
 
 
 def _count(value: Any) -> int | None:
-    """A count, as Rust's `system::count` takes one: an integer that is an `i64` (`is_i64`). A bool
-    is not a count, and an integer outside `i64` (such as 10**400) is none either, so no rule does
-    float arithmetic on a number no float holds (wave AO)."""
+    """A count: an integer within int64. A bool is not a count, and an integer outside int64 (such
+    as 10**400 or 2**64) is none either, so no rule does float arithmetic on a number no float
+    holds. `data_checks` reads its whole numbers through this function as `_int`."""
     if isinstance(value, int) and not isinstance(value, bool) and -(2**63) <= value < 2**63:
         return value
     return None
 
 
 def _number(value: Any) -> float | None:
-    """A finite number, else None; a bool is not a number (DET-16), as Rust's `system::number`. An
-    integer too large for a float is None too, as `evidence._finite` reads it."""
+    """A finite number, else None. A bool is not a number: an imported `true` is not a measurement
+    of 1, and flags such as `step_skipped` are read as flags, not through here. An integer too
+    large for a float is None too: unreadable where a float is wanted. `evidence` reads its
+    numbers through this function as `_finite`."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:

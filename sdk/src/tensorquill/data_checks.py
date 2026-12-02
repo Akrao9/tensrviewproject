@@ -32,6 +32,10 @@ import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+# A whole number is read as a count is: an integer within int64, never a bool (bounded at int64
+# since Nov 27, 2026; before that any integer was kept).
+from .evidence_system import _count as _int
+
 DATA_STALL_STEPS = 3  # recorded steps in a row with no new batch
 ORDER_MIN_BATCHES = 3  # an epoch's first batches that must match the previous epoch's
 ORDER_COMPARE = 64  # positions of each epoch kept for the comparison
@@ -43,17 +47,6 @@ CHANGES_LISTED = 5
 def _data(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
     data = record.get("data")
     return data if isinstance(data, Mapping) else None
-
-
-def _int(value: Any) -> int | None:
-    """A whole number, as Rust's `int` (`detect/data.rs`) reads one: an integer that is an `i64`. A
-    bool is none, and so is an integer outside `i64` (such as 10**400 or 2**64), as `_count` in
-    `evidence_system.py` reads a count. The author (Nov 27, 2026): "bound Python's
-    `data_checks._int` at int64, as its sibling `_count` already is. No capture writes such a
-    number." Until then Python kept any integer, and the engines differed on one past `i64`."""
-    if isinstance(value, int) and not isinstance(value, bool) and -(2**63) <= value < 2**63:
-        return value
-    return None
 
 
 def _hash(data: Mapping[str, Any]) -> str | None:
