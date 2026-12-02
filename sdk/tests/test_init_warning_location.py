@@ -93,7 +93,8 @@ def test_the_sinks_second_file_cannot_be_opened(here, monkeypatch):
     monkeypatch.setattr(_sink.JsonlSink, "_open", refuse)
     two, caught = _init_here(run_id="noopen")
     _close(two, one)
-    _held_to_the_call(caught, "or open a file of its own")
+    # The lock was busy: the warning says another writer holds the file and that none of its own could be opened.
+    _held_to_the_call(caught, "held by another writer", "could not open a file of its own")
 
 
 def test_a_second_writer_with_an_endpoint_and_its_two_statements(here):
