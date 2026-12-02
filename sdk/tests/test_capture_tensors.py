@@ -36,12 +36,14 @@ def _records(path):
 
 
 def _hook_problems(model):
-    """Each watched module's list of reasons its statistics were not read (`_stats_hook`)."""
+    """Each watched module's list of reasons its statistics were not read (`_stats_hook`): the eager
+    hook's list, or the one reason a compiled hook stored (`hook.traced`), read after training."""
     out = {}
     for name, module in model.named_modules():
         for hook in module._forward_hooks.values():
             if isinstance(getattr(hook, "problems", None), list):
-                out[name] = hook.problems
+                traced = getattr(hook, "traced", None)
+                out[name] = list(hook.problems) or ([traced.why] if traced is not None and traced.why else [])
     return out
 
 
@@ -50,7 +52,6 @@ def _train(tmp_path, model, *, steps=3, compile_backend=None, make_input=None, *
     tmp_path.mkdir(parents=True, exist_ok=True)
     path = tmp_path / "r1.jsonl"
     session = tensorquill.init(model, run_id="r1", sink=tensorquill.JsonlSink(path), every=steps, **options)
-    problems = _hook_problems(model)
     stepped = torch.compile(model, backend=compile_backend) if compile_backend else model
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     generator = torch.Generator().manual_seed(1)
@@ -60,7 +61,7 @@ def _train(tmp_path, model, *, steps=3, compile_backend=None, make_input=None, *
         stepped(x).backward()
         optimizer.step()
     session.close()
-    return _records(path), problems
+    return _records(path), _hook_problems(model)
 
 
 # ---- SDK-08: a block's output on another device, or a DTensor ---------------------------------

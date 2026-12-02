@@ -324,6 +324,16 @@ def _output_unread(x: torch.Tensor, device: torch.device) -> str | None:
     )
 
 
+class _Traced:
+    """The reason a compiled watched-block hook found it could not read its output (`_stats_hook`):
+    written by the traced hook and read only on the host, so the trace holds no guard on it."""
+
+    __slots__ = ("why",)
+
+    def __init__(self) -> None:
+        self.why: str | None = None
+
+
 def _stats_hook(
     buf: torch.Tensor,
     stat_idx: torch.Tensor,
@@ -331,6 +341,7 @@ def _stats_hook(
     phase: _Evaluating | None = None,
     problems: list[str] | None = None,
     held: _Held | None = None,
+    traced: _Traced | None = None,
 ) -> Callable[..., None]:
     """The forward hook that writes a watched block's output statistics into row `row` of `buf`.
     Nothing in it raises into training. An output it cannot read leaves no entry for the block
@@ -349,8 +360,15 @@ def _stats_hook(
     block whose output was never read on any step before it (`Session._layers_not_read`)."""
     phase = phase or _Evaluating()
     problems = [] if problems is None else problems
+    traced = _Traced() if traced is None else traced
 
     def refuse(why: Callable[[], str]) -> None:
+        if torch.compiler.is_compiling():
+            # Stored, never read, in a traced hook: reading `problems` there guarded the graph on the
+            # list's length, so the first refusal recompiled it once. The reason is a constant of the
+            # trace, decided from types and shapes alone.
+            traced.why = why()
+            return
         # Built only the first time; the hook still runs on every forward.
         if not problems:
             problems.append(why())
@@ -358,6 +376,11 @@ def _stats_hook(
     def read(output: Any) -> None:
         x = _first_tensor(output, integer=False)
         if x is None:
+            # Decided from types alone: an integer, bool or complex tensor, None, or no tensor at all.
+            refuse(lambda: (
+                "its output holds no real floating-point tensor at its top level (a tensor, or a tuple, list or "
+                "dict of them)"
+            ))
             return
         if _DTensor is not None and isinstance(x, _DTensor):
             if any(placement.is_partial() for placement in x.placements):
@@ -378,6 +401,7 @@ def _stats_hook(
             refuse(lambda: wrong)
             return
         if x.numel() == 0:
+            refuse(lambda: "its output is an empty tensor")
             return
         x = x.detach()
         xf = x.float()
@@ -431,6 +455,7 @@ def _stats_hook(
             refuse(lambda: f"reading its output raised {_short(error)}")
 
     hook.problems = problems  # type: ignore[attr-defined]
+    hook.traced = traced  # type: ignore[attr-defined]
     return hook
 
 
@@ -2173,6 +2198,7 @@ class Session:
         # What each watched block's hook found it could not read (`_stats_hook`), the blocks read on any
         # step so far, and those already named under `layers_not_read` (`_layers_not_read`).
         self._layer_problems: list[list[str]] = [[] for _ in range(n_layers)]
+        self._layer_traced: list[_Traced] = [_Traced() for _ in range(n_layers)]  # the same, found under compile
         self._layers_ever_read: set[int] = set()
         self._layers_not_read_written: set[str] = set()
         f32 = {"dtype": torch.float32, "device": self.device}
@@ -2565,7 +2591,7 @@ class Session:
         self._handles += [
             module.register_forward_hook(
                 _stats_hook(self._act, self._stat_idx, row, self._evaluating, self._layer_problems[row],
-                            self._held_forwards[row])
+                            self._held_forwards[row], self._layer_traced[row])
             )
             for row, (_, module) in enumerate(plan.selected)
         ]
@@ -4279,6 +4305,11 @@ class Session:
             offset += size
         return out
 
+    def _layer_firsts(self) -> list[str | None]:
+        """Each watched block's first reason its output was not read: found eagerly, or by a compiled hook."""
+        return [problems[0] if problems else traced.why
+                for problems, traced in zip(self._layer_problems, self._layer_traced)]
+
     def _layers_not_read(self, floats: torch.Tensor | None, n: int,
                          firsts: Sequence[str | None] | None = None) -> dict[str, str]:
         """`layers_not_read` for this block (contract part 7, the author's word: a once-per-run note of
@@ -4293,7 +4324,7 @@ class Session:
                 seen = floats[:size].reshape(n, len(self.layer_names), _SEEN + 1)[:, :, _SEEN]
                 self._layers_ever_read.update(int(row) for row in seen.amax(0).nonzero().reshape(-1).tolist())
             if firsts is None:  # the hooks' first problems as they are now; the pinned path passes its snapshot
-                firsts = [problems[0] if problems else None for problems in self._layer_problems]
+                firsts = self._layer_firsts()
             found = {
                 name: first
                 for row, (name, first) in enumerate(zip(self.layer_names, firsts))
@@ -5195,7 +5226,7 @@ class Session:
             "grad_why": self._new_grad_why(),
             "system": self._system.flush() if self._system is not None else None,
             "hook_refusals": {name: found[0] for name, found in self._router_problems.items() if found},
-            "layer_firsts": [problems[0] if problems else None for problems in self._layer_problems],
+            "layer_firsts": self._layer_firsts(),
         }
         item = _Pending("block", data, transfer)
         self._clear_ring_lists()

@@ -245,6 +245,116 @@ def test_layers_not_read_travels_in_extra_json_as_moe_refused_does():
     assert flight.row_to_record(row)["layers_not_read"] == {"blocks.1": SPARSE}
 
 
+# --- A watched block whose output holds no floating-point tensor -----------------------------------
+# It was never read and nothing said so: no `layers_not_read`, and the activation kinds read
+# `not_configured` where a block that cannot be read makes them `unavailable`. It is refused by name
+# now, from the output's types and shape alone, eager and compiled.
+
+NO_FLOAT = ("its output holds no real floating-point tensor at its top level (a tensor, or a tuple, list or dict "
+            "of them)")
+EMPTY = "its output is an empty tensor"
+
+OUTPUTS = {
+    "integer": (lambda y: (y > 0).long(), NO_FLOAT),
+    "bool": (lambda y: y > 0, NO_FLOAT),
+    "complex": (lambda y: torch.complex(y, y), NO_FLOAT),
+    "none": (lambda y: None, NO_FLOAT),
+    "integers-in-a-tuple": (lambda y: ((y > 0).long(), "text"), NO_FLOAT),
+    "empty": (lambda y: y[:0], EMPTY),
+}
+
+
+class _Odd(nn.Module):
+    """A watched block whose output is `make(y)` while `odd(call)` (always when `odd` is None, with
+    no counter, which a compiled module would guard on), else its plain output."""
+
+    def __init__(self, make, odd) -> None:
+        super().__init__()
+        self.lin = nn.Linear(4, 4)
+        self.make, self.odd, self.calls = make, odd, 0
+
+    def forward(self, x):
+        y = self.lin(x)
+        if self.odd is None:
+            return self.make(y)
+        odd = self.odd(self.calls)
+        self.calls += 1
+        return self.make(y) if odd else y
+
+
+class _OddModel(nn.Module):
+    def __init__(self, make, odd) -> None:
+        super().__init__()
+        self.q = _Odd(make, odd)
+        self.out = nn.Linear(4, 1)
+
+    def forward(self, x):
+        self.q(x)
+        return self.out(x).sum()
+
+
+def _odd_records(make, odd=None, steps=4, every=2, backend=None):
+    torch._dynamo.reset()
+    model = _OddModel(make, odd)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, every=every, layers=["q"])
+    forward = model if backend is None else torch.compile(model, backend=backend, fullgraph=True)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    try:
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            for _ in range(steps):
+                forward(torch.randn(3, 4)).backward()
+                opt.step()
+                opt.zero_grad()
+        session.close()
+    finally:
+        torch._dynamo.reset()
+    return sink.records
+
+
+@pytest.mark.parametrize(("output", "backend"), [
+    pytest.param(output, backend, id=f"{output}-{'compiled' if backend else 'eager'}")
+    for output in OUTPUTS for backend in (None, "eager")
+    if not (backend and output == "integers-in-a-tuple")  # a string in a compiled output is another subject
+])
+def test_a_block_whose_output_holds_no_floating_point_tensor_is_named(output, backend):
+    make, why = OUTPUTS[output]
+    records = _odd_records(make, backend=backend)  # compiled: fullgraph, and a recompile raises
+    assert records[0]["layers_not_read"] == {"q": why}
+    assert all("layers_not_read" not in r for r in records[1:])
+    assert all(r["layers"] == {} for r in records)
+    checks = evidence.build_evidence(records)["kind_checks"]
+    assert {checks[kind]["value"] for kind in ("activation_spike", "dead_activations")} == {"unavailable"}
+
+
+@pytest.mark.parametrize("output", ["integer", "empty"])
+def test_a_block_read_on_a_step_of_its_block_is_not_named(output):
+    # Integer (or empty) on the first step, read on the second of the same block: not named.
+    records = _odd_records(OUTPUTS[output][0], odd=lambda step: step == 0, steps=4, every=2)
+    assert all("layers_not_read" not in r for r in records)
+    assert "q" not in records[0]["layers"] and all("q" in r["layers"] for r in records[1:])
+
+
+class _Sub(torch.Tensor):
+    """A plain tensor subclass, which the hooks refuse under `torch.compile`."""
+
+
+def test_a_refused_tensor_subclass_under_compile_does_not_recompile():
+    """The traced hook stores its reason and never reads it, so its first refusal no longer recompiles
+    the graph (it read the reasons' list, which guarded the graph on its length)."""
+    make = lambda y: y.detach().as_subclass(_Sub)  # noqa: E731
+    try:  # the same model compiled without TensorQuill: PyTorch 2.6 cannot trace this subclass
+        torch._dynamo.reset()
+        torch.compile(_OddModel(make, None), backend="eager", fullgraph=True)(torch.randn(3, 4))
+    except Exception as error:  # noqa: BLE001
+        pytest.skip(f"this PyTorch cannot compile the model without TensorQuill: {type(error).__name__}")
+    finally:
+        torch._dynamo.reset()
+    records = _odd_records(make, backend="eager")
+    assert records[0]["layers_not_read"] == {
+        "q": "its output is a _Sub, a tensor subclass, which TensorQuill does not read under torch.compile"}
+
+
 SOURCES = {
     "logits": {"form": "scores", "point": "requested"},
     "integer ids": {"form": "indices", "point": "unknown"},
