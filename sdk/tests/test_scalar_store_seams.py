@@ -61,8 +61,8 @@ def test_the_scalars_bullet_gives_the_explicit_step_as_the_capture_has_it():
                   '(schema version 2, `"record": "scalars"`), never a training step',
                   # The owner's turns of lane AL-5's decisions 1, 4 and 9 (Nov 24), each beside `step=`.
                   "`step=None` is the same as leaving `step=` out",
-                  "a bool, a float, a string or a negative integer raises (`TypeError`, or `ValueError` for a negative "
-                  "step) before anything is recorded",
+                  "a bool, a float, a string, a negative integer or one past 2**63 - 1 raises (`TypeError`, or "
+                  "`ValueError` for a negative step or one past 2**63 - 1) before anything is recorded",
                   "numbered `seq` 0, 1, 2… per session, in call order",
                   "at an explicit `flush()` (also with no step in memory)",
                   "inside a function compiled with `torch.compile(fullgraph=True)`, `step=` raises Dynamo's `Unsupported`",
