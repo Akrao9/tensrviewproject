@@ -6788,11 +6788,25 @@ def _router_stats(counts: list[int]) -> dict[str, Any]:
     }
 
 
+def _profile_wrapper_code() -> Any:
+    """The code of the wrapper `Optimizer.profile_hook_step` makes, or None where PyTorch has none."""
+    try:
+        return torch.optim.Optimizer.profile_hook_step(lambda *args, **kwargs: None).__code__
+    except Exception:  # noqa: BLE001  another PyTorch: no step is taken for its wrapper
+        return None
+
+
+_PROFILE_WRAPPER_CODE = _profile_wrapper_code()
+
+
 def _bare_step(step: Any) -> Any:
     """`step` without PyTorch's profiling wrappers around it: `Optimizer._patch_step_function` wraps a
     class's step with `profile_hook_step` (`functools.wraps`, so `__wrapped__`) and marks the wrapper
-    `hooked = True`, the same in PyTorch 2.6 and 2.15 (read in `torch/optim/optimizer.py` of both)."""
-    while getattr(step, "hooked", False) is True and hasattr(step, "__wrapped__"):
+    `hooked = True`, the same in PyTorch 2.6 and 2.15 (read in `torch/optim/optimizer.py` of both). A
+    wrapper is known by its code, which `functools.wraps` does not copy: a step of the caller's made with
+    `functools.wraps(AdamW.step)` carries `hooked` and `__wrapped__` too, and is a step of its own."""
+    while (_PROFILE_WRAPPER_CODE is not None and getattr(step, "__code__", None) is _PROFILE_WRAPPER_CODE
+           and getattr(step, "hooked", False) is True and hasattr(step, "__wrapped__")):
         step = step.__wrapped__
     return step
 

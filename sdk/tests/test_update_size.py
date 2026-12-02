@@ -434,6 +434,23 @@ def test_a_subclass_with_a_step_of_its_own_is_still_refused_when_pytorch_wraps_i
     assert capture._not_adam(Mine(model.parameters(), lr=0.01)) == "Mine changes Adam's step, so its update is not known to be Adam's"
 
 
+def test_a_step_of_its_own_made_with_functools_wraps_is_not_taken_for_pytorchs_wrapper():
+    """functools.wraps copies the inherited step's attributes, PyTorch's hooked mark among them once a
+    plain AdamW was built, and its __wrapped__: only the wrapper's code tells PyTorch's own apart."""
+    import functools
+
+    torch.optim.AdamW(nn.Linear(1, 1).parameters())  # the inherited step is PyTorch's wrapper now
+
+    class Mine(torch.optim.AdamW):
+        @functools.wraps(torch.optim.AdamW.step)
+        def step(self, closure=None):
+            return super().step(closure)
+
+    assert getattr(vars(Mine)["step"], "hooked", False) is True
+    model = nn.Linear(4, 1)
+    assert capture._not_adam(Mine(model.parameters(), lr=0.01)) == "Mine changes Adam's step, so its update is not known to be Adam's"
+
+
 def test_a_parameter_adam_left_alone_this_step_is_left_out():
     model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 1))
     opt = ADAMW(model.parameters(), lr=0.01)
