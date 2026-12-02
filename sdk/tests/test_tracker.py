@@ -19,6 +19,25 @@ def test_explicit_run_id_wins(monkeypatch):
     assert resolve_run("mine") == tensorquill.RunInfo("mine", "explicit", 0)
 
 
+def test_a_path_run_id_comes_back_as_its_text(monkeypatch):
+    """The public resolve_run checks its run_id as init does (manifest.check_run_id): a Path came back
+    unchanged as the run ID, where init takes its text."""
+    from pathlib import Path
+
+    clear(monkeypatch)
+    info = resolve_run(Path("abc"))
+    assert info.run_id == "abc" and type(info.run_id) is str and info.source == "explicit"
+
+
+def test_a_run_id_init_refuses_is_refused_here_too(monkeypatch):
+    import pytest
+
+    clear(monkeypatch)
+    for bad in (5, b"abc", "../outside"):
+        with pytest.raises(ValueError, match="run_id"):
+            resolve_run(bad)
+
+
 def test_env_then_active_mlflow_run_then_wandb(monkeypatch):
     clear(monkeypatch)
     assert resolve_run().source == "generated"

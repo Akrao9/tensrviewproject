@@ -350,7 +350,14 @@ def resolve_run(run_id: str | None = None) -> RunInfo:
     `mlflow.active_run()` is thread-local and is None when the run was created through
     `MlflowClient` (PyTorch Lightning's `MLFlowLogger` does that, and only on rank 0), so
     those setups must pass `run_id` explicitly.
+
+    `run_id` is checked first as `init` checks it (`manifest.check_run_id`): a `Path` is taken as its
+    text, and anything else that is not a string, or a string that could name a file outside the
+    output folder, raises `ValueError`. Before, a `Path` came back unchanged as the run ID.
     """
+    from .manifest import check_run_id  # this module imports nothing of the package at its top
+
+    run_id = check_run_id(run_id)
     rank = _rank()
     dist = sys.modules.get("torch.distributed")
     if dist is not None and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
