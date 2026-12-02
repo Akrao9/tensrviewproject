@@ -392,6 +392,40 @@ async fn a_scan_returns_every_row_past_a_row_wider_than_a_page() {
     assert_eq!(steps, (0..10).collect::<Vec<i64>>());
 }
 
+/// A part from step 0 to i64::MAX, and a `to_step` of i64::MIN: the rows a page can hold are counted without
+/// overflow. Until Dec 2, 2026 a debug build panicked on each (the read's connection dropped with no answer) and a
+/// release build counted the part as holding no row, so the page's memory was reserved too small.
+#[tokio::test(flavor = "multi_thread")]
+async fn steps_at_the_ends_of_i64_are_counted_without_overflow() {
+    let store = store();
+    let storage = Storage::new(store.store.clone(), "".into());
+    storage
+        .write_part(RUN, 0, 1, &[wide_batch(&[0, i64::MAX])], 0, i64::MAX)
+        .await
+        .unwrap();
+    let address = listen_on(quick(), store.store.clone());
+    let steps = |body: &str| -> Vec<i64> {
+        let page: Value = serde_json::from_str(body).unwrap();
+        page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["step"].as_i64().unwrap())
+            .collect()
+    };
+    for (query, expected) in [
+        ("page_size=10".to_string(), vec![0, i64::MAX]),
+        ("page_size=10&from_step=1".to_string(), vec![i64::MAX]),
+        (format!("page_size=10&to_step={}", i64::MIN), vec![]),
+        (format!("page_size=10&from_step={}&to_step=1", i64::MIN), vec![0]),
+    ] {
+        let path = format!("/v1/runs/an-run/ranks/0/rows?columns=step&{query}");
+        let (status, body) = get(address, &path, Duration::from_secs(60)).await.expect(&query);
+        assert_eq!(status, 200, "{query}: {body}");
+        assert_eq!(steps(&body), expected, "{query}");
+    }
+}
+
 /// One part whose single row, at `step`, holds a string of `bytes` bytes.
 async fn a_row_of_at(store: &Store, bytes: usize, step: i64) {
     let storage = Storage::new(store.store.clone(), "".into());

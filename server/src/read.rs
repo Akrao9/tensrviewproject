@@ -3903,7 +3903,8 @@ impl StoreReader {
                 }
             }
             let last = query.to_step.map_or(part.last, |to| part.last.min(to - 1));
-            let in_part = (last - first + 1).max(0) as u64;
+            // In i128: a part from step 0 to i64::MAX holds more steps than i64 counts.
+            let in_part = u64::try_from((i128::from(last) - i128::from(first) + 1).max(0)).unwrap_or(u64::MAX);
             largest = PartShape {
                 width: largest.width.max(shape.width),
                 fetch: largest.fetch.max(shape.fetch),
