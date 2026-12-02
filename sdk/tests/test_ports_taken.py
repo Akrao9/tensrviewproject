@@ -51,6 +51,12 @@ def chosen(monkeypatch, taken):
     return given
 
 
+def _chose_again(chosen: list[int]) -> bool:
+    """The taken port, then one more; or two more, when another process really took the second (once in CI, Dec 2,
+    2026, under torchrun: three ports chosen and the job ended as on a free one, which is what the helper is for)."""
+    return len(chosen) in (2, 3)
+
+
 def test_with_a_port_retries_only_a_taken_port(monkeypatch):
     ports = iter(range(1001, 1100))
     monkeypatch.setattr(_ports, "free_port", lambda: next(ports))
@@ -96,7 +102,7 @@ def test_rank_zeros_tcp_store_in_the_run_id_exchange(tmp_path, chosen):
 
     found = r._two_ranks(tmp_path, {"tcp": True}, {})
     assert found[0]["runs"][0]["run_id"] == found[1]["runs"][0]["run_id"], found
-    assert len(chosen) == 2
+    assert _chose_again(chosen)
 
 
 @needs_dist
@@ -105,7 +111,7 @@ def test_a_store_the_test_holds(chosen):
 
     store, port = x._agent_store()
     store.set("k", "v")
-    assert store.get("k") == b"v" and port == chosen[-1] and len(chosen) == 2
+    assert store.get("k") == b"v" and port == chosen[-1] and _chose_again(chosen)
     del store
 
 
@@ -128,7 +134,7 @@ def test_torchruns_agent(tmp_path, chosen):
         timeout=240, cwd=tmp_path)
     # The two ranks' lines can interleave in torchrun's output.
     assert done.returncode == 0 and done.stdout.count("done") == 2, done.stdout[-3000:] + done.stderr[-3000:]
-    assert len(chosen) == 2
+    assert _chose_again(chosen)
 
 
 @needs_dist
