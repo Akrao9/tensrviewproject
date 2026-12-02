@@ -46,7 +46,10 @@ def test_under_w_error_it_is_logged_and_nothing_raises():
     code = ("from tensorquill import flight\n"
             "flight._say_cleartext_token('grpc://192.0.2.7:1', 'x')\n"
             "flight._say_cleartext_token('grpc://192.0.2.7:1', 'x')\n")
-    done = subprocess.run([sys.executable, "-W", "error", "-c", code], capture_output=True, text=True, timeout=60)
+    # Without NumPy, importing PyTorch itself warns ("Failed to initialize NumPy"), which `-W error` would turn
+    # into an import error before the code under test runs: that one warning is let through.
+    done = subprocess.run([sys.executable, "-W", "error", "-W", "ignore:Failed to initialize NumPy", "-c", code],
+                          capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     assert done.stderr.count("in cleartext") == 1, done.stderr
 
