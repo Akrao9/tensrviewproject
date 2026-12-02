@@ -60,10 +60,6 @@ DOCUMENT = json.loads((Path(__file__).parent / "fixtures" / "wave_an" / "cases.j
 CASES = DOCUMENT["cases"]
 BY_NAME = {case["name"]: case for case in CASES}
 
-LANE_API = "lane AN-2 (http.rs, read.rs), in 0.1.0: the read API of contract sections 2 and 3"
-LANE_LISTEN = "lane AN-2 (http.rs) with main.rs's owner at the seam, in 0.1.0: the listener of contract section 2.1"
-LANE_ALLOW = "lane AN-2 (http.rs), in 0.1.0: the Host and Origin allowlist and framing of contract section 6.2.1"
-LANE_SCALARS = "lane AN-2 (read.rs), in 0.1.0: the scalar series of contract section 5"
 LANE_RETIRED = "0.2.0, lanes AN-4 and AN-2 (manifest.rs, http.rs): the retired listing of contract section 9"
 LANE_SNAPSHOT = "0.2.0, lanes AN-3 and AN-5 (snapshot.rs, ingest.rs): the restart of contract section 7.4"
 LANE_FILES = "0.2.0, lanes AN-4 and AN-2 (storage.rs, manifest.rs, http.rs): the manifest-first listing of contract sections 2.2 and 8.4"
@@ -290,10 +286,6 @@ def snapshot_key(attempt: int, through_step: int) -> str:
 
 def part_key(attempt: int, first: int, last: int) -> str:
     return f"attempt={attempt}/part-{first:08}-{last:08}.parquet"
-
-
-def scalars_key(attempt: int, first_seq: int, last_seq: int) -> str:
-    return f"attempt={attempt}/scalars-{first_seq:08}-{last_seq:08}.parquet"
 
 
 def names(given: list[dict]) -> list[str]:

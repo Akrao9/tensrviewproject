@@ -337,8 +337,6 @@ def test_a_scalar_record_on_a_live_server_is_stored_apart_and_never_judged(case,
 
 # --- The owner's decisions on lane AL-5's step 2 (Nov 24; contract rows S9 and S10) ---------------------
 
-LANE_STEP_NONE = ("lane AL-5 (capture.py), after step 2: step=None is no step, the same as leaving step= out "
-                  "(the owner, Nov 24; contract row S10, section 4.2)")
 LANE_FLUSH = ("lane AL-5 (capture.py), after step 2: flush() writes the pending scalar-only records, also with no "
               "step in memory (the owner, Nov 24; contract row S9, section 4.2)")
 CASE = {c["name"]: c for c in SCALAR}
@@ -465,11 +463,6 @@ def test_flush_writes_the_pending_scalar_only_records(setup):
 
 
 # --- The owner's turn of lane AL-1′'s decision 6 (Nov 24; contract row S13) -----------------------------
-
-LANE_METADATA = ("lane AL-1' (flight.py), after its seam: a batch's min_step and max_step are its training rows' "
-                 "range, and a batch of scalar-only rows alone carries what a batch with no steps does (the "
-                 "owner, Nov 24; contract row S13)")
-
 
 def _sent_batches(tmp_path: Path, first: list[dict], then: list[dict]) -> list[dict]:
     """`first` sent by a `FlightSender` to the repository's stand-in server, then `then` appended and

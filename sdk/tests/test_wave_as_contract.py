@@ -57,15 +57,6 @@ NAMES = DOCUMENT["names"]
 RULES = DOCUMENT["rules"]
 DEADLINE = 20.0  # seconds: a wait for something that never comes ends here
 
-LANE_CONVERT = ("lanes FR-1 (the converter, WAVE_AS_CONTRACT.md section 2) and FR-2 (the folder reader, section 1): "
-                "tensorquill-server --records is not built")
-LANE_FOLDER = "lane FR-2 (the folder reader, WAVE_AS_CONTRACT.md sections 1, 4 and 10): tensorquill-server --records is not built"
-LANE_SDK_STOP = "lane FR-3 (the SDK, WAVE_AS_CONTRACT.md section 5.1): no stop notice is written at close"
-LANE_SDK_BEAT = "lane FR-3 (the SDK, WAVE_AS_CONTRACT.md section 5.2): no beat file is written"
-LANE_SDK_END = "lane FR-3 (the SDK, WAVE_AS_CONTRACT.md section 9): no end batch is sent on the stream"
-LANE_SDK_EXIT = "lane FR-3 (the SDK, WAVE_AS_CONTRACT.md section 9, Q3 b): no atexit close"
-LANE_READER = "lane FR-3 (sink.read_end_marker, WAVE_AS_CONTRACT.md sections 5.1 and 11): the stop notice is not read"
-
 
 def of(kind):
     return [c for c in CASES if c["kind"] == kind]

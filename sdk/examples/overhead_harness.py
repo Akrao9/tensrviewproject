@@ -97,7 +97,6 @@ IDLE_UTILIZATION_LIMIT = 5.0  # percent: the GPU busier than this while no arm r
 SETTLE_SECONDS = 1.0
 BASELINE, TWIN = "off", "off-again"
 TOY_SHAPE = (2, 32)  # batch size and sequence length of the toy model's batches
-GRANITE = "ibm-granite/granite-3.0-1b-a400m-base"
 COMPILE_MODES = ("none", "default", "reduce-overhead", "max-autotune-no-cudagraphs", "max-autotune")
 CUDA_GRAPH_MODES = ("reduce-overhead", "max-autotune")
 ARM_KEYS = {"name", "init", "env", "limit", "baseline", "log_loss"}
