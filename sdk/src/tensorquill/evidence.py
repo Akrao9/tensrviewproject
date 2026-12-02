@@ -1432,9 +1432,8 @@ def _split_totals(
     None when the whole totals are used: when both records name the same parameters (so no
     record set whose parameters never change is judged otherwise), and when they cannot be
     split: a record without `grad_norms`, a norm there that is not a finite number, no shared
-    parameter, or a record whose norms are all 0. The server's rule is the same
-    (`shared_totals`, detect.rs). A split is a split whatever its factor, 1 included (a
-    parameter whose norm is 0): whether the pair needs one is read from the records'
+    parameter, or a record whose norms are all 0. A split is a split whatever its factor, 1
+    included (a parameter whose norm is 0): whether the pair needs one is read from the records'
     `grad_norms`, not from the numbers it gives."""
     if grads is None or grads_before is None or grads.keys() == grads_before.keys():
         return None
@@ -1461,8 +1460,7 @@ def update_not_read_entry(said: "_Said") -> dict[str, Any] | None:
     steps copies of the weights, or a loop whose optimizer hooks are off and that never calls
     `session.record_updates`, leaves no `update_rms`, and the capture says why once, under
     `update_not_read` on the first record it wrote after it knew. Without this entry such a
-    run would read "no update spike", which is not "update size checked". The server writes
-    the same entry (detect.rs).
+    run would read "no update spike", which is not "update size checked".
     """
     first = said.first
     if not first:
@@ -4033,8 +4031,7 @@ def resolve_attempts_across(files: Iterable[Iterable[Mapping[str, Any]]]) -> lis
 def check_one_run(records: Iterable[Mapping[str, Any]]) -> None:
     """Raise `ValueError` when `records` are of more than one run. Checked before attempts are
     resolved or any rule runs (lane U7, Nov 19, 2026): two jobs appending to one file gave evidence
-    for the first run showing the second's incidents. The Rust detectors refuse the same rows
-    (`detect_rows` in detect.rs)."""
+    for the first run showing the second's incidents."""
     runs = sorted({_run_of(r) for r in records})
     if len(runs) > 1:
         raise ValueError(
@@ -4600,8 +4597,8 @@ SERVER_KINDS = (
     *SYSTEM_KINDS, "routing_entropy_collapse",
 )
 # What each incident kind claims, on every incident as `class` (in `evidence.json`, and in the
-# server's `incidents.json` and `watchdog.json`, whose table in `server/src/detect.rs` must be
-# this one):
+# server's `incidents.json` and `watchdog.json`, whose table, `INCIDENT_CLASSES` in
+# `server/src/watchdog.rs`, must be this one; test_incident_classes.py holds the two identical):
 #   invariant    something that should never happen in a healthy run, by a fixed rule
 #   anomaly      a statistical judgement against a baseline (the run's own history)
 #   observation  context that does not claim a failure, such as an intended change at a resume
@@ -4713,8 +4710,8 @@ INPUT_NEEDS: dict[str, str] = {
     "data_wait": "data_wait with step_time (data_wait=True)",
     "token_entropy": "token_entropy (token_entropy=True on a router read from its logits)",
 }
-# The input each of the server's kinds is judged from. `KIND_INPUTS` in server/src/detect.rs
-# must be this table, and test_kind_checks.py holds the two identical.
+# The input each of the server's kinds is judged from; test_kind_checks.py holds its keys to
+# `SERVER_KINDS`.
 KIND_INPUTS: dict[str, str] = {
     "moe_imbalance": "moe", "starved_experts": "moe", "grad_spike": "grad_total",
     "update_spike": "update", "stalled_weights": "weight_check", "repeated_steps": "steps", "loss_scale_trouble": "loss_scale", "resume_lr_change": "lr",
@@ -4774,8 +4771,8 @@ KIND_INPUTS: dict[str, str] = {
 # before the next can be compared with it; and a starved expert also needs enough tokens in
 # the window. So `enough_history` false means the kind's slowest rule cannot have fired, and
 # true means the count has reached what that rule needs. A kind can report before it has
-# enough history, through one of its rules that needs less. `server/src/detect.rs` has the
-# same table (`RECORDS_NEEDED`) and the parity tests hold the two equal.
+# enough history, through one of its rules that needs less. test_kind_checks.py holds this table
+# to counts worked out by hand from the rules.
 RECORDS_NEEDED: dict[str, int] = {
     "moe_imbalance": OVERLOAD_MIN_HISTORY + 1,
     "starved_experts": STARVE_WINDOW,
@@ -5240,7 +5237,7 @@ def records_needed(starve_window: int = STARVE_WINDOW, update_window: int = UPDA
 
 
 # What a kind's clean check does not show, said in its `kind_checks` entry as `note` when the
-# kind is `checked`. `KIND_NOTES` in server/src/detect.rs must be this table.
+# kind is `checked`.
 KIND_NOTES: dict[str, str] = {
     "replica_drift": (
         "equal replicas do not rule out silent data corruption: a corrupted gradient is reduced with the others"
@@ -8924,12 +8921,12 @@ def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
     or raised) and leaves no entry in `moe`, so the MoE rules never see it. The capture says
     so once, under `moe_refused` on the first record it wrote after the refusal. Without this
     entry a run whose only router was refused would read "no MoE incident", which is not "MoE
-    checked". The server writes the same entry (detect.rs).
+    checked".
 
     The capture writes the whole reason after "router NAME is not counted: ": why, and the
     two ways to have it counted for how that router was named, which only the capture knows.
-    It is printed as written, so this entry, the server's and the session's warning say the
-    same. Records from before that carry the why alone and read as before.
+    It is printed as written, so this entry and the session's warning say the same. Records
+    from before that carry the why alone and read as before.
     """
     first = said.first
     if not first:
@@ -10518,9 +10515,8 @@ class RankJudge:
     whether the run clips: `_router_sizes`, `_gradient_key`), resolves the attempts
     (`resolve_attempts`), puts the steps in order and feeds the rules.
 
-    **Every later feed** is judged forward only, as the server's detectors append (`continues` in
-    `detect.rs`). It answers `"start_over"`, and judges none of the records it was handed, when
-    one of them cannot be judged that way:
+    **Every later feed** is judged forward only. It answers `"start_over"`, and judges none of
+    the records it was handed, when one of them cannot be judged that way:
 
     - a row of an attempt that is not the newest (a late row of a replaced attempt);
     - a row at or before the newest step judged: a later attempt that replaces steps judged, a row

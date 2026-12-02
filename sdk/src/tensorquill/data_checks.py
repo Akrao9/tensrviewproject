@@ -1,5 +1,4 @@
-"""Detectors over the `data` and `checkpoint` fields (see `data.py`): the reference for the
-Rust ones in `server/src/detect.rs`.
+"""Detectors over the `data` and `checkpoint` fields (see `data.py`).
 
 Each per-rank detector is one forward pass over the records in step order, holding only
 what the server's stream holds, so any prefix of a run gives the incidents the whole run
@@ -69,8 +68,7 @@ def hash_kind(digest: str) -> str:
     return kind if colon else ""
 
 
-# A resume whose two sides hold hashes of different kinds, as `not_checked` gives it: the same
-# words in the Rust reader (server/src/detect/data.rs).
+# A resume whose two sides hold hashes of different kinds, as `not_checked` gives it.
 KINDS_DIFFER = "the batch hashes before and after the resume are of different kinds"
 
 
@@ -80,7 +78,7 @@ def _bool(value: Any) -> bool | None:
 
 def _number(value: Any) -> float | None:
     """A finite number, else None; a bool is not a number. An integer too large for a float is None
-    too, as `evidence._finite` reads it (and as the retired Rust detectors read it)."""
+    too, as `evidence._finite` reads it."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:

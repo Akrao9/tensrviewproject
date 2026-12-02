@@ -210,9 +210,8 @@ def test_the_copy_is_found_after_the_folder_is_moved(tmp_path, name):
 # and `trigger.py` where the audit of the code found no report, a wrong report, or a report an
 # agent cannot parse. Each test failed on `main` at 1767a4a and passes with the lane's fix.
 #
-# Only the tests marked with `RUST` need the server binary (`TENSORQUILL_SERVER_BIN`); the
-# others run without it. Nothing here sends to a webhook or starts any command but a shell
-# `printf` into a file in the test's own temporary folder.
+# None of these tests needs the server binary. Nothing here sends to a webhook or starts any
+# command but a shell `printf` into a file in the test's own temporary folder.
 # --------------------------------------------------------------------------------------------------
 
 

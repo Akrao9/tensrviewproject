@@ -191,8 +191,8 @@ PART_READS_ENV = "TENSORQUILL_JUDGE_READS"
 
 def report_thresholds(options: Mapping[str, Any]) -> dict[str, Any]:
     """The thresholds a report lists as applied: the detector options (`THRESHOLD_NAMES`, `below_precision` among
-    them; `top_k` as a report gives it, None for "what the run recorded") and every fixed constant the Rust report listed
-    (`Thresholds::applied` in detect.rs), by the same names. `read_server_report` reads `spike_sustain`."""
+    them; `top_k` as a report gives it, None for "what the run recorded") and every fixed constant the retired Rust
+    detectors' report listed, by the same names. `read_server_report` reads `spike_sustain`."""
     six = {**_ev.THRESHOLD_DEFAULTS, **{k: v for k, v in options.items() if k in _ev.THRESHOLD_NAMES}}
     six["top_k"] = _ev._top_k_option(six["top_k"])
     fixed = {
@@ -899,7 +899,7 @@ def _object_body(document: Mapping[str, Any]) -> bytes:
         return report_body(document)
 
 
-# The two entries the Rust report always listed in `not_checked` (`detect.rs`), in its words: the server never has
+# The two entries the retired Rust detectors' report always listed in `not_checked`, in its words: the server never has
 # these files. Readers leave them out (`_report_evidence`, the server's run state); a report keeps the format.
 _SERVER_NOT_CHECKED = (
     {"check": "flight_recorder", "kinds": ["collective_hang", "collective_desync"],

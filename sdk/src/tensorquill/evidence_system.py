@@ -1,11 +1,11 @@
 """Detectors over the GPU memory, NVML and data-wait readings (`system.py`, `datawait.py`).
 
 Each kind is reported once, at the first record that meets its rule, and every rule reads
-the records forward only, so the server's Rust twins (`server/src/detect/system.rs`) give
-the same incidents after any prefix of a rank's records. The readings belong to one
-process, so every rule starts again when the attempt changes (a resume).
+the records forward only, so any prefix of a rank's records gives the incidents the whole
+run gives up to there. The readings belong to one process, so every rule starts again when
+the attempt changes (a resume).
 
-Per rank, in Python and Rust:
+Per rank:
 
 - `memory_growth`: allocated memory rose at each of `MEMORY_GROWTH_READINGS` flush readings
   in a row, by at least `MEMORY_GROWTH_FRACTION` of the first and `MEMORY_GROWTH_BYTES`:
