@@ -443,6 +443,10 @@ pub struct Progress {
     created: Instant,
     attempt: i64,
     last_step: Option<i64>,
+    /// `last_step` was read from the store (`Watchdog::stored_step`), not taken from a batch this server
+    /// stored: the rank has made no progress here yet, and is judged as a rank with no batch (`no_batch`)
+    /// until a batch of its own brings a new step.
+    stored_only: bool,
     last_progress: Instant,
     last_change: Instant,
     gaps: VecDeque<f64>,
@@ -678,6 +682,7 @@ impl Progress {
             created: now,
             attempt: 0,
             last_step: None,
+            stored_only: false,
             last_progress: now,
             last_change: now,
             gaps: VecDeque::new(),
@@ -724,6 +729,7 @@ impl Progress {
         if known || reopened {
             self.attempt_since = Some(now);
             self.last_step = None;
+            self.stored_only = false;
             // Its time since progress is its own, from now, as its verdicts are: the earlier
             // attempt's last batch is not its progress (RS08's open part; until Nov 19, 2026 the
             // status counted from that batch, over the whole downtime). Only the status shows it
@@ -780,9 +786,10 @@ impl Progress {
         reopened
     }
 
-    /// No batch stored to judge the rank by: none at all, or none of its current attempt.
+    /// No batch stored to judge the rank by: none at all, none of its current attempt, or none this server took
+    /// (a `last_step` read from the store).
     fn no_batch(&self) -> bool {
-        self.last_step.is_none() || self.attempt_since.is_some()
+        self.last_step.is_none() || self.attempt_since.is_some() || self.stored_only
     }
 
     /// `at`, or the restart if that is later: the start of every verdict clock.
@@ -1222,6 +1229,7 @@ impl Progress {
             created: ago(now, seconds(&carry["age_seconds"])?),
             attempt: entry["attempt"].as_i64()?,
             last_step: entry["last_step"].as_i64(),
+            stored_only: false,
             last_progress: ago(now, since_progress),
             last_change: ago(now, change_age),
             gaps,
@@ -1941,10 +1949,42 @@ impl Watchdog {
                     Some(last) if !new_attempt => last.max(step),
                     _ => step,
                 });
+                p.stored_only = false;
                 p.last_progress = now;
                 p.held = None;
             }
         });
+    }
+
+    /// The highest step the store holds for `attempt`, read when the rank's step watermark is first read from the
+    /// store (at a restart, or when a run the server let go of comes back). For the owner attempt it is the rank's
+    /// `last_step` where that is null or lower, so a stream that only sends rows the store holds (a replay after a
+    /// lost acknowledgement) or scalar-only rows shows the step stored, not none. No clock moves and nothing counts
+    /// as progress: a `last_step` filled here is judged as no batch (`no_batch`) until a batch brings a new step.
+    /// A rank this watchdog does not hold is left alone (a folder's rows of a run let go of tell it nothing), and so
+    /// is a newer attempt that has stored no batch (`attempt_without_steps`).
+    pub fn stored_step(&self, key: &Key, attempt: i64, step: i64) {
+        let mut ranks = locked(&self.ranks);
+        let Some(p) = ranks.get_mut(key) else {
+            return;
+        };
+        if attempt != p.owner() || p.attempt_since.is_some() {
+            return;
+        }
+        if p.attempt != attempt {
+            if p.attempt != 0 || p.last_step.is_some() {
+                return;
+            }
+            p.attempt = attempt;
+        }
+        match p.last_step {
+            None => {
+                p.last_step = Some(step);
+                p.stored_only = true;
+            }
+            Some(last) if last < step => p.last_step = Some(step),
+            Some(_) => {}
+        }
     }
 
     /// Lets go of every rank of `run_id` if the run is settled as of `now`: no stream of it open,

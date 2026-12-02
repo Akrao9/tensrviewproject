@@ -161,6 +161,13 @@ attempt is never news, nor is an ended rank's first beat of the attempt that end
 naming an attempt the store's order places before the rank's; only a beat of a newer attempt brings
 the run back.
 
+A rank that comes back on a stream is watched afresh. Its `last_step` is the highest step the store holds for the
+rank's attempt, read when the server first reads that attempt's step watermark, also when the stream brings no
+newer step (a sender replaying after a lost acknowledgement, or sending scalar-only rows), as after a restart (from
+Dec 2, 2026; before, it read null, or the older step of the status it was let go of with). That step is not
+progress: no clock moves, and the rank is judged as one that has stored no batch since it came back (`starting`
+on an open stream, then `silent`) until a batch brings a newer step.
+
 Its limits:
 
 - On a store with no `attempts.json` for the rank there is no order to place an attempt by, so an

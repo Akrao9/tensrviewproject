@@ -980,3 +980,123 @@ async fn the_timed_flush_tries_a_failed_scalars_write_again() {
     assert_eq!(server.ingest.buffered_bytes(), 0, "nothing is held once it is stored");
     server.ingest.shutdown().await.unwrap();
 }
+
+// --- a rank's last step when a run the server let go of comes back ---------------------------------------
+//
+// A stream that opens on a run the server let go of (at a restart, or an hour after it settled) is watched
+// afresh, and rows that are all not newer (a replay after a lost acknowledgement) or scalar-only rows store no
+// new step. Since Dec 2, 2026 the step the store holds for the owner attempt is the rank's `last_step` from the
+// first read of the store's watermark, with no clock moved and no progress counted; until then the status read
+// `last_step` null (or the older step its status had), and a run whose every rank had only replayed read
+// `no_steps`.
+
+/// The rank's state, `last_step` and `rows_not_newer` as the server holds them now.
+fn last_step_of(ingest: &Ingest, run: &str) -> (Value, Value, Value) {
+    let entry = rank_entry(ingest, run);
+    (
+        entry["state"].clone(),
+        entry["last_step"].clone(),
+        entry["rows_not_newer"].clone(),
+    )
+}
+
+fn steps(run: &str, steps: std::ops::RangeInclusive<i64>) -> RecordBatch {
+    batch(&steps.map(|step| step_record(run, step)).collect::<Vec<_>>())
+}
+
+/// Steps 1 to 3 stored and a status written (finished at 3), then steps 4 and 5 stored and acknowledged, and the
+/// server stopped before it wrote a status again (killed). The restarted server lets the finished run go; the
+/// sender, whose acknowledgement was lost, sends 4 and 5 again.
+#[tokio::test]
+async fn a_replay_after_a_crash_that_followed_a_status_shows_the_step_stored() {
+    let run = "last-step-after-status";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    {
+        let server = start(root).await;
+        assert_eq!(send_one(&server.address, run, steps(run, 1..=3), 3).await.unwrap(), 3);
+        server.ingest.write_watchdog().await;
+        assert_eq!(last_step_of(&server.ingest, run).1, 3);
+        assert_eq!(send_one(&server.address, run, steps(run, 4..=5), 5).await.unwrap(), 5);
+    }
+    let server = start(root).await;
+    server.ingest.restore_watchdog().await.unwrap();
+    assert_eq!(send_one(&server.address, run, steps(run, 4..=5), 5).await.unwrap(), 5);
+    assert_eq!(
+        last_step_of(&server.ingest, run),
+        (json!("finished"), json!(5), json!(2))
+    );
+    assert_eq!(server.ingest.watchdog_statuses()[run]["summary"], "finished");
+}
+
+/// As above with no status ever written before the kill: the restarted server knows nothing of the run.
+#[tokio::test]
+async fn a_replay_after_a_crash_before_any_status_shows_the_step_stored() {
+    let run = "last-step-no-status";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    {
+        let server = start(root).await;
+        assert_eq!(send_one(&server.address, run, steps(run, 1..=5), 5).await.unwrap(), 5);
+    }
+    let server = start(root).await;
+    server.ingest.restore_watchdog().await.unwrap();
+    assert_eq!(send_one(&server.address, run, steps(run, 4..=5), 5).await.unwrap(), 5);
+    assert_eq!(
+        last_step_of(&server.ingest, run),
+        (json!("finished"), json!(5), json!(2))
+    );
+    let status = &server.ingest.watchdog_statuses()[run];
+    assert_eq!(status["summary"], "finished", "{status}");
+}
+
+/// Steps 1 to 3, a clean stop, and after the restart only scalar-only rows of the same attempt.
+#[tokio::test]
+async fn scalar_rows_after_a_clean_restart_show_the_step_stored() {
+    let run = "last-step-scalars";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    {
+        let server = start(root).await;
+        assert_eq!(send_one(&server.address, run, steps(run, 1..=3), 3).await.unwrap(), 3);
+        server.ingest.write_watchdog().await;
+        server.ingest.shutdown().await.unwrap();
+    }
+    let server = start(root).await;
+    server.ingest.restore_watchdog().await.unwrap();
+    let scalars = batch(&[scalar_record(run, 3, 0)]);
+    assert_eq!(send_one(&server.address, run, scalars, 4).await.unwrap(), 4);
+    let entry = rank_entry(&server.ingest, run);
+    assert_eq!(
+        (&entry["state"], &entry["last_step"]),
+        (&json!("finished"), &json!(3)),
+        "{entry}"
+    );
+}
+
+/// A replay is not progress: a stream still open that has only sent rows the store holds is judged as a rank
+/// with no batch, `starting`, as it was before its `last_step` was shown; a new step then makes it `active`.
+#[tokio::test]
+async fn a_rank_that_only_replayed_reads_as_one_with_no_batch() {
+    let run = "last-step-open";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    {
+        let server = start(root).await;
+        assert_eq!(send_one(&server.address, run, steps(run, 1..=5), 5).await.unwrap(), 5);
+    }
+    let server = start(root).await;
+    server.ingest.restore_watchdog().await.unwrap();
+    let mut put = open(&server.address, run, schema()).await;
+    put.send(steps(run, 4..=5), 2, 5).await;
+    assert_eq!(put.reply().await.unwrap(), 5);
+    assert_eq!(
+        last_step_of(&server.ingest, run),
+        (json!("starting"), json!(5), json!(2))
+    );
+    put.send(steps(run, 6..=6), 2, 6).await;
+    assert_eq!(put.reply().await.unwrap(), 6);
+    assert_eq!(last_step_of(&server.ingest, run).0, json!("active"));
+    assert_eq!(last_step_of(&server.ingest, run).1, json!(6));
+    put.finish().await;
+}

@@ -1493,6 +1493,26 @@ impl Ingest {
         Ok(())
     }
 
+    /// The attempt's step watermark: the highest step kept for it, read from the store the first time and kept in
+    /// the buffer after. The first read tells the watchdog the step stored (`Watchdog::stored_step`), so that a rank
+    /// watched afresh (a restart, a run let go of and brought back) shows it as its `last_step` though its stream
+    /// brings no newer step.
+    async fn step_watermark(&self, key: &Key, attempt: i64, buffer: &mut RankBuffer) -> Result<Option<i64>, Status> {
+        if let Some(watermark) = buffer.watermarks.get(&attempt) {
+            return Ok(*watermark);
+        }
+        let stored = self
+            .storage
+            .max_step(&key.0, key.1, attempt)
+            .await
+            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+        buffer.watermarks.insert(attempt, stored);
+        if let Some(step) = stored {
+            self.watchdog.stored_step(key, attempt, step);
+        }
+        Ok(stored)
+    }
+
     /// Buffers the new rows of a batch whose rows all belong to one attempt. Returns the last step
     /// and the rows kept, if any, and how many rows were not kept because their step was not newer.
     ///
@@ -1512,18 +1532,7 @@ impl Ingest {
         batch: RecordBatch,
         buffer: &mut RankBuffer,
     ) -> Result<(Option<(i64, usize)>, u64), Status> {
-        let watermark = match buffer.watermarks.get(&attempt) {
-            Some(watermark) => *watermark,
-            None => {
-                let stored = self
-                    .storage
-                    .max_step(&key.0, key.1, attempt)
-                    .await
-                    .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
-                buffer.watermarks.insert(attempt, stored);
-                stored
-            }
-        };
+        let watermark = self.step_watermark(key, attempt, buffer).await?;
         let (batch, first, last, discarded) = keep_new_rows(key, batch, watermark)?;
         // Where the part these rows go into began: the buffered part, when it is of this attempt, or
         // a part this batch begins.
@@ -1606,7 +1615,10 @@ impl Ingest {
             None => {
                 // The attempt's first scalar rows since this server took the rank up: its watermark
                 // is read from the names of its `scalars-*` objects (footers only for a name that
-                // does not parse), so a replay after a restart stores nothing twice.
+                // does not parse), so a replay after a restart stores nothing twice. Its step watermark
+                // is read with it, for the rank's `last_step` (`step_watermark`): scalar-only rows bring
+                // no step of their own.
+                self.step_watermark(key, attempt, buffer).await?;
                 let stored = self
                     .storage
                     .max_seq(&key.0, key.1, attempt)
