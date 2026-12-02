@@ -7,7 +7,6 @@ ways is listed once.
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 from pathlib import Path
@@ -18,6 +17,8 @@ from tensorquill import compare as cmp
 from tensorquill import evidence as ev
 from tensorquill import runs as runs_module
 from tensorquill.sink import write_end_marker
+
+from _dense_run_records import manifest, records, store_rank
 
 
 # --------------------------------------------------------------------------------------------------
@@ -195,53 +196,9 @@ def test_det17_a_store_with_a_stray_rank_folder_is_not_listed_as_a_run(tmp_path)
 # - CLI-13: two files of one run and rank are both kept, read and named.
 # - CLI-21: a run kept as local files and in a store under one folder is listed once.
 #
-# The records are built here, so nothing depends on another lane's test file.
+# The records are built here and in _dense_run_records.py, a helper module, so nothing depends on another test
+# file.
 # --------------------------------------------------------------------------------------------------
-
-
-SPIKED = "blocks.1.weight"
-
-
-def records(steps: int | range, *, run: str, rank: int = 0, attempt: int = 1, spike: int | None = None,
-            drift_from: int | None = None) -> list[dict]:
-    """Step records of a small dense model. `spike` multiplies one parameter's gradient norm by
-    60 at that step; `drift_from` moves the loss away from step on, for part 4."""
-    out = []
-    for step in (range(steps) if isinstance(steps, int) else steps):
-        wobble = 1.0 + 0.05 * math.sin(step * 0.7)
-        grads = {f"blocks.{block}.weight": 0.2 * wobble * (block + 1) for block in range(3)}
-        if spike is not None and step == spike:
-            grads[SPIKED] *= 60.0
-        loss = 2.0 * wobble + (5.0 + step if drift_from is not None and step >= drift_from else 0.0)
-        out.append({
-            "schema_version": 1, "run_id": run, "rank": rank, "attempt": attempt, "step": step,
-            "ts": 1.7e9 + attempt * 1e5 + step,
-            "layers": {f"blocks.{block}": {"mean": wobble, "std": 2 * wobble} for block in range(3)},
-            "grad_norm": math.sqrt(sum(v * v for v in grads.values())), "grad_norms": grads,
-            "lr": [1e-3], "scalars": {"loss": loss},
-        })
-    return out
-
-
-def manifest(folder: Path, run_id: str, **fields) -> None:
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"{run_id}.run.json").write_text(json.dumps({
-        "schema_version": 1, "run_id": run_id, "project": "p", "name": run_id, "created_at": "2026-11-17T10:00:00Z",
-        **fields}))
-
-
-def store_rank(root: Path, run_id: str, ranks: tuple[int, ...]) -> Path:
-    """A run folder of a store whose ranks have no report: their parts are read and judged."""
-    folder = root / "runs" / run_id
-    for rank in ranks:
-        parts = folder / f"rank={rank}" / "attempt=1"
-        parts.mkdir(parents=True)
-        (parts / "part-0-299.parquet").write_bytes(b"read through load_records, which the test stands in for")
-    (folder / "watchdog.json").write_text(json.dumps({
-        "schema_version": 1, "summary": "finished", "world_size": len(ranks),
-        "ranks": [{"rank": rank, "state": "finished", "last_step": 199} for rank in ranks]}))
-    (folder / "run.json").write_text(json.dumps({"run_id": run_id, "project": "p", "name": run_id}))
-    return folder
 
 
 # --- E4 ---------------------------------------------------------------------------------------
