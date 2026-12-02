@@ -238,6 +238,48 @@ def test_a_sink_made_by_hand_with_a_pid_files_name_is_streamed(tmp_path):
         streamed.close()
 
 
+def test_a_second_writer_that_cannot_open_a_file_of_its_own_writes_the_first_unlocked_and_does_not_stream(
+        here, monkeypatch):
+    """Fail-before: a second writer whose own file could not be opened wrote the first writer's file
+    unlocked with `other_writer` None, so `attach` started a second sender of that one file under the
+    same run ID and rank. The sink is marked `shared_with_another` now, and nothing of it is streamed."""
+    one, said_one, model_one, _ = _init("same")  # the first writer holds the lock; it does not stream
+    real = _sink.JsonlSink._open
+
+    def no_file_of_its_own(self, path):
+        if path.name != "same.rank0.jsonl":
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real(self, path)
+
+    monkeypatch.setattr(_sink.JsonlSink, "_open", no_file_of_its_own)
+    before = _stream_threads()
+    two, said_two, model_two, _ = _init("same", endpoint=NOWHERE)
+    try:
+        assert two._sink.path == Path("tensorquill-out") / "same.rank0.jsonl"
+        assert type(two._sink) is tensorquill.JsonlSink, type(two._sink)
+        assert two._sink.shared_with_another is True and two._sink.other_writer is None
+        assert not two._sink.locked
+        assert not _streams(two)
+        assert _stream_threads() == before == {"flight": 0, "heartbeat": 0}
+        assert said_one == [] and len(said_two) == 2, said_two
+        assert "held by another writer" in said_two[0] and "could not open a file of its own" in said_two[0]
+        assert "nothing of it is streamed" in said_two[1] and "same.rank0.jsonl" in said_two[1]
+        _train(model_two, 2)
+    finally:
+        two.close()
+        one.close()
+    assert not offset_path(here / "tensorquill-out" / "same.rank0.jsonl").exists()
+
+
+def test_a_sink_that_found_the_file_free_is_never_marked_shared(tmp_path):
+    """A guard: only a busy lock marks the sink, not an open that fails for another reason."""
+    sink = tensorquill.JsonlSink(tmp_path / "free.rank0.jsonl", lock=True)
+    try:
+        assert sink.locked and sink.shared_with_another is False and sink.other_writer is None
+    finally:
+        sink.close()
+
+
 def test_where_there_is_no_fcntl_nothing_changes(here, monkeypatch):
     """Where Python has no `fcntl` (Windows) the lock is quiet: no second writer is detected, both
     sessions write the same file and both stream it, as before this lane. A guard."""

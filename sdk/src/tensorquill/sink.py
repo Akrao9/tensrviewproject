@@ -616,6 +616,10 @@ class JsonlSink:
         self.path = Path(path)
         self.locked = False
         self.other_writer: Path | None = None  # set when another writer holds `path` (`_take_lock`)
+        # Set when another writer holds `path` and no file of this sink's own could be opened beside it,
+        # so this sink writes `path` unlocked beside that writer (`_take_lock`); `flight.attach` then
+        # streams nothing, as for `other_writer`.
+        self.shared_with_another: bool = False
         self.compress = "gzip" if is_gzip_records(self.path) else None
         if self.compress is not None and not (isinstance(level, int) and not isinstance(level, bool)
                                               and 1 <= level <= 9):
@@ -655,7 +659,9 @@ class JsonlSink:
         """Lock the file, or move to a second writer's file of its own (`<name>.<pid>.jsonl`) when
         another writer holds it, and say what was done when it is not the plain case. Whether the
         torn-line repair may be made on the file now open: not on one another writer holds.
-        Never raises: a failure here leaves the file open unlocked."""
+        Never raises: a failure here leaves the file open unlocked. One while another writer holds the
+        file (opening a file of its own failed) also marks the sink `shared_with_another`."""
+        busy = False
         try:
             state, error = _try_lock(self._file)
             if state == "held":
@@ -668,6 +674,7 @@ class JsonlSink:
                      "support locks, so this session writes it unlocked, and another process writing the same run "
                      "ID and rank into it would not be noticed.", stacklevel=5)
                 return True
+            busy = True
             first = self.path
             suffix = records_suffix(first)
             second = first.with_name(records_stem(first) + f".{os.getpid()}{suffix}"
@@ -675,6 +682,14 @@ class JsonlSink:
             created = not second.exists()
             file = self._open(second)
         except Exception as failure:  # noqa: BLE001  nothing here may stop a run
+            if busy:
+                # The first writer's file, written unlocked beside it: it must not be streamed a second time.
+                self.shared_with_another = True
+                _say(f"tensorquill.init found {self.path} held by another writer of the same run ID and rank and "
+                     f"could not open a file of its own beside it ({_brief(failure)}), so this session writes "
+                     f"{self.path.name} unlocked, beside that writer: two processes are writing one rank's file. "
+                     "Give each process its own rank or its own run_id=.", stacklevel=5)
+                return False
             _say(f"tensorquill.init could not take {self.path}'s lock or open a file of its own beside it "
                  f"({_brief(failure)}), so this session writes {self.path.name} unlocked.", stacklevel=5)
             return False

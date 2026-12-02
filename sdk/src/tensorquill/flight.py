@@ -2576,12 +2576,22 @@ def attach(
     (`sink.JsonlSink.other_writer`) is returned unchanged, with no sender and no heartbeat started,
     and that is said once. Its records carry the same run ID and rank as the first writer's, so a
     stream of them would put a second writer's rows into the first's rank on the server. The
-    session then behaves as one with no endpoint. Where the lock is quiet (no `fcntl`, or a lock
-    that fails) no second writer is found and the file is streamed as before."""
+    session then behaves as one with no endpoint. A sink that found the file held and could not open a
+    file of its own writes the first writer's file unlocked (`sink.JsonlSink.shared_with_another`): it
+    is not streamed either, said once, since a second sender of one file would send its rows twice. Where
+    the lock is quiet (no `fcntl`, or a lock that fails) no second writer is found and the file is
+    streamed as before."""
     endpoint = endpoint or os.environ.get(ENDPOINT_ENV)
     if not endpoint:
         return sink
     _location(endpoint)
+    if getattr(sink, "shared_with_another", False) is True:
+        name = Path(getattr(sink, "path", "")).name
+        _say(f"tensorquill.init: another writer holds rank {rank} of run {run_id!r}, and this session writes its "
+             f"file, {name}, beside it, unlocked, having found no file of its own: nothing of it is streamed to "
+             f"{endpoint} from this session, no sender and no heartbeat are started, so the rank's rows are not "
+             "sent twice. The file is written here as usual.", stacklevel=3)
+        return sink
     other = getattr(sink, "other_writer", None)
     if other is not None:
         name = Path(getattr(sink, "path", "")).name
