@@ -186,6 +186,26 @@ def test_a_bad_value_with_a_good_step_is_refused_before_anything_is_recorded(tmp
     assert [(r["seq"], r["scalars"]) for r in _scalar_records(path)] == [(0, {"after": 1.0})]
 
 
+@pytest.mark.parametrize("step", [None, 3], ids=["no-step", "step"])
+def test_a_number_too_large_for_a_float_that_is_not_an_integer_is_refused_by_name(tmp_path, step):
+    """A Fraction past float64's range raised OverflowError out of `float()` into the caller. It is
+    refused as log refuses any value a record cannot hold, with ValueError naming the key, before
+    anything is recorded; an integer that large is kept exactly, as before."""
+    from fractions import Fraction
+
+    path = tmp_path / "fraction.jsonl"
+    session, opt = _open(_model(), path)
+    with pytest.raises(ValueError, match=r"^big: a Fraction too large for a float"):
+        session.log({"ok": 1.0, "big": Fraction(10**400, 3)}, step=step)
+    with pytest.raises(ValueError, match=r"^big: a Fraction too large for a float"):
+        session.log(big=Fraction(10**400), step=step)
+    assert session._scalar_records == []
+    session.log({"third": Fraction(1, 4), "huge": 10**400}, step=3)
+    session.close()
+    (record,) = _scalar_records(path)
+    assert record["scalars"] == {"third": 0.25, "huge": 10**400}
+
+
 def test_a_numpy_integer_step_is_taken(tmp_path):
     np = pytest.importorskip("numpy")
     path = tmp_path / "numpy.jsonl"

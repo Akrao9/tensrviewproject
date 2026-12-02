@@ -3648,8 +3648,17 @@ class Session:
                 # A copy, so the value neither keeps a larger tensor alive nor changes later.
                 dtype = torch.float32 if tensor.device.type == "mps" else torch.float64
                 out[name] = tensor.reshape(()).to(dtype, copy=True)
+            elif isinstance(value, numbers.Integral):
+                out[name] = int(value)  # kept exactly, however large: a reader counts one past a float
             elif isinstance(value, numbers.Real):
-                out[name] = int(value) if isinstance(value, numbers.Integral) else float(value)
+                try:
+                    out[name] = float(value)
+                except OverflowError:
+                    # A Fraction past float64's range: it raised OverflowError out of `float()` into the caller.
+                    raise ValueError(
+                        f"{name}: a {type(value).__name__} too large for a float (past about 1.8e308), which a "
+                        "record cannot hold; an integer that large is kept exactly when logged as an int"
+                    ) from None
             else:
                 raise TypeError(f"{name}: expected a number or one-element tensor, got {type(value).__name__}")
         return out
