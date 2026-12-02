@@ -153,6 +153,12 @@ struct Args {
     /// a write in progress, then the last parts, then the stopped status.
     #[arg(long, default_value_t = 30.0, value_parser = seconds)]
     store_retry_seconds: f64,
+    /// Do not sync what is written to a store on local disk before its rows are acknowledged. By default every part,
+    /// scalars object, status and report is synced to the disk with its folder before the write returns, so a row
+    /// acknowledged survives a power loss; on an Apple M1 Pro's SSD that cost 2.5 to 6 times the ingest rate
+    /// (server/README.md). S3 and GCS are not affected.
+    #[arg(long)]
+    no_fsync: bool,
     /// A sender's connection that has sent nothing for this long is sent an HTTP/2 PING (and TCP keepalive probes
     /// start after it), so that a sender whose host was cut off or lost power, which closes nothing, is found gone:
     /// its stream is then dropped, the rank `reconnecting` and then `lost`. 0 turns both off.
@@ -524,6 +530,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     };
     let options = StoreOptions {
         retry_timeout: flag("--store-retry-seconds", args.store_retry_seconds)?,
+        fsync: !args.no_fsync,
     };
     let keepalive = keepalive(args.keepalive_seconds, args.keepalive_timeout_seconds)?;
     let catalog_config = CatalogConfig {
@@ -1187,10 +1194,10 @@ fn main() -> ExitCode {
 /// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token,
 /// --keepalive-seconds, --keepalive-timeout-seconds), the
 /// ingest's (--quota-mib, --flush-steps, --flush-seconds, --abandon-hours), the watchdog's (--silent-seconds,
-/// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds) and --no-detect, which
-/// changes nothing since Nov 30, 2026 and is still an ingest server's flag. --listen and --records make a server no
-/// viewer at all.
-const INGEST_ONLY: [&str; 17] = [
+/// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds), --no-fsync (a viewer
+/// writes nothing) and --no-detect, which changes nothing since Nov 30, 2026 and is still an ingest server's flag.
+/// --listen and --records make a server no viewer at all.
+const INGEST_ONLY: [&str; 18] = [
     "tls_cert",
     "tls_key",
     "allow_unauthenticated",
@@ -1207,6 +1214,7 @@ const INGEST_ONLY: [&str; 17] = [
     "watchdog_seconds",
     "keepalive_seconds",
     "keepalive_timeout_seconds",
+    "no_fsync",
     "no_detect",
 ];
 

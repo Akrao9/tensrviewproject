@@ -333,12 +333,20 @@ pub struct StoreOptions {
     /// `UNAVAILABLE` (the sender keeps its rows and retries) and keeps SIGTERM bounded. A
     /// request that is refused outright (403, 404) is never retried.
     pub retry_timeout: Duration,
+    /// A store on local disk syncs every object it writes, and the folder that holds it, to the disk before the
+    /// write returns, so an acknowledgement follows a part a power loss keeps (`object_store`'s `with_fsync`, which
+    /// is off by default). On by default since Dec 2, 2026; `--no-fsync` turns it off. Its cost was measured with
+    /// `examples/live_streams.rs` on an Apple M1 Pro's SSD (APFS, where a sync is a full flush of the drive's cache):
+    /// 64 ranks of 2,000 steps went from 49,000 to 52,500 steps/s to 8,500 to 9,300, and one rank's acknowledgement
+    /// from 3.8 to 11.5 to 12.3 ms at the median. Not measured on Linux. A cloud store ignores it.
+    pub fsync: bool,
 }
 
 impl Default for StoreOptions {
     fn default() -> Self {
         Self {
             retry_timeout: Duration::from_secs(30),
+            fsync: true,
         }
     }
 }
@@ -442,7 +450,7 @@ impl Storage {
         let store: Arc<dyn ObjectStore> = match scheme {
             object_store::ObjectStoreScheme::Local => {
                 std::fs::create_dir_all(url.to_file_path().map_err(|_| format!("bad store URL {location}"))?)?;
-                Arc::new(object_store::local::LocalFileSystem::new())
+                Arc::new(object_store::local::LocalFileSystem::new().with_fsync(options.fsync))
             }
             #[cfg(feature = "s3")]
             object_store::ObjectStoreScheme::AmazonS3 => {
@@ -1662,6 +1670,24 @@ mod tests {
         for location in ["az://container/p", "memory:///", "https://example.com/p"] {
             assert!(Storage::open(location, env(&[]), &options).is_err(), "{location}");
         }
+    }
+
+    /// A store on local disk syncs what it writes unless told not to (`--no-fsync`). Read from `object_store`'s own
+    /// `LocalFileSystem`, whose debug form names its setting.
+    #[test]
+    fn a_local_store_syncs_what_it_writes_unless_told_not_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let opened = |options: &StoreOptions| {
+            let storage = Storage::open(dir.path().to_str().unwrap(), Vec::new(), options).unwrap();
+            format!("{:?}", storage.object_store())
+        };
+        let default = opened(&StoreOptions::default());
+        assert!(default.contains("fsync: true"), "{default}");
+        let off = opened(&StoreOptions {
+            fsync: false,
+            ..StoreOptions::default()
+        });
+        assert!(off.contains("fsync: false"), "{off}");
     }
 
     #[cfg(not(any(feature = "s3", feature = "gcs")))]

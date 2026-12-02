@@ -78,6 +78,18 @@ behind the same address from the one its saved offset belongs to; a restarted se
 other address that reaches the same store, return the same ID. Do not copy `store.json` from one
 store to another.
 
+**Durability on local disk.** An acknowledgement follows the part that holds its rows. On a local
+store the server syncs every object it writes, and the folder that holds it, to the disk before the
+write returns (from Dec 2, 2026; until then a part was renamed into place unsynced, so a power loss
+after the acknowledgement could lose rows the sender had moved its offset past). `--no-fsync` turns
+it off. Its cost, measured with `examples/live_streams.rs` and `--flush-steps 50` on an Apple M1 Pro
+SSD (APFS, where a sync flushes the drive's cache), three runs of each interleaved on Dec 2, 2026 at
+a load average of 14 to 30 from other work: 64 ranks of 2,000 steps went from 49,400 to 52,500
+steps/s to 8,500 to 9,300 (acknowledgements 44 to 51 ms at the median and 125 to 160 ms at p99
+before, 110 to 118 ms and 2.0 to 2.9 s after), and one rank alone from 8,900 to 9,500 steps/s (3.8
+ms an acknowledgement) to 3,500 to 3,800 (11.5 to 12.3 ms). Linux was not measured. S3 and GCS are
+not affected.
+
 The ID is written with a create that fails if the file already exists, so servers that start at
 once on an empty store agree on one. Local disk and GCS always support that, and so does S3 unless
 `AWS_CONDITIONAL_PUT=disabled` is set. On a backend that cannot, the server will not write
