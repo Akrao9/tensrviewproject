@@ -15,6 +15,9 @@ use tonic::{Request, Status};
 use crate::ingest::{Ingest, IngestService};
 use crate::storage::Error;
 
+mod limits;
+pub use limits::{FlightIo, Limits, ReceiveBudget, SMALL, WINDOW};
+
 /// A batch is at most 4 MiB of JSON lines on the sender; leave room for wide rows.
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -128,16 +131,38 @@ pub async fn serve_with(
     keepalive: Keepalive,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
+    let limits = Limits::default();
+    let budget = ReceiveBudget::new(&limits);
+    serve_limited(listener, ingest, token, tls, keepalive, limits, budget, shutdown).await
+}
+
+/// [`serve_with`] under `limits` (`server::limits`), reading messages under `budget` (made of `limits`; given apart
+/// so that a caller can watch it).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_limited(
+    listener: TcpListener,
+    ingest: Arc<Ingest>,
+    token: Option<String>,
+    tls: Option<Tls>,
+    keepalive: Keepalive,
+    limits: Limits,
+    budget: ReceiveBudget,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Error> {
     let service = FlightServiceServer::new(IngestService::new(ingest)).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let service = InterceptedService::new(service, move |request| check_token(request, token.as_deref()));
+    let service = limits::Budgeted { inner: service, budget };
     let mut builder = Server::builder()
         .tcp_nodelay(true)
-        .http2_adaptive_window(Some(true))
+        .http2_adaptive_window(Some(false))
+        .initial_connection_window_size(WINDOW)
+        .initial_stream_window_size(WINDOW)
+        .max_concurrent_streams(limits.streams)
         .http2_keepalive_interval(keepalive.interval)
         .http2_keepalive_timeout(Some(keepalive.timeout));
     if let Some(tls) = tls {
         let identity = Identity::from_pem(tls.certificate_pem, tls.key_pem);
-        builder = builder.tls_config(ServerTlsConfig::new().identity(identity))?;
+        builder = builder.tls_config(ServerTlsConfig::new().identity(identity).timeout(limits.handshake))?;
     }
     // The builder's TCP options are not applied to connections from an incoming stream given to it (tonic 0.14's
     // `serve_with_incoming_shutdown`): the keepalive is set on the incoming stream itself. Its TCP_NODELAY is left
@@ -147,6 +172,7 @@ pub async fn serve_with(
         .with_keepalive(idle)
         .with_keepalive_interval(between)
         .with_keepalive_retries(probes);
+    let incoming = limits::Capped::new(incoming, &limits);
     builder
         .add_service(service)
         .serve_with_incoming_shutdown(incoming, shutdown)

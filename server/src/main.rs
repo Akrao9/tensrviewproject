@@ -19,7 +19,7 @@ use tensorquill_server::ingest::{Ingest, IngestConfig, DEFAULT_FLUSH_STEPS, DEFA
 use tensorquill_server::judge::{self, JudgeToken};
 use tensorquill_server::read::{CatalogIndex, Index, NoIndex};
 use tensorquill_server::say_err;
-use tensorquill_server::server::{check_bind, serve_with, Keepalive, Tls};
+use tensorquill_server::server::{check_bind, serve_limited, Keepalive, Limits, ReceiveBudget, Tls};
 use tensorquill_server::storage::{Error, Storage, StoreOptions};
 use tensorquill_server::store_lock::{self, Chosen, Mode};
 use tensorquill_server::watchdog::check_silent_factor;
@@ -159,6 +159,24 @@ struct Args {
     /// (server/README.md). S3 and GCS are not affected.
     #[arg(long)]
     no_fsync: bool,
+    /// Flight connections open at once; one more is closed as soon as it is accepted, and its sender tries again at its
+    /// backoff. A rank of the SDK holds two (its stream and its heartbeat), so raise it for more than about 500 ranks
+    /// on one server: a connection of one stream can hold about 0.75 MB the server has not taken yet
+    /// (server/README.md). Taken as at most what the process may open less 256 descriptors kept for the store.
+    #[arg(long, default_value_t = 1024)]
+    max_connections: usize,
+    /// Streams one Flight connection may have open at once (a sender of the SDK opens one; none was set before, so any
+    /// number). A client with more long-lived streams on one connection waits for a place.
+    #[arg(long, default_value_t = 100)]
+    max_streams_per_connection: u32,
+    /// Bytes of Flight messages being received at once, across every stream, in MiB (1 to 4095). A message of 16 KiB
+    /// or more is read once its length fits; past this a new message waits until one before it has been taken, and
+    /// is refused with RESOURCE_EXHAUSTED (which a sender retries) after waiting 10 s.
+    #[arg(long, default_value_t = 128)]
+    receive_mib: u32,
+    /// A Flight connection that has not started HTTP/2 within this long (or finished its TLS handshake) is closed.
+    #[arg(long, default_value_t = 10.0, value_parser = seconds)]
+    handshake_seconds: f64,
     /// A sender's connection that has sent nothing for this long is sent an HTTP/2 PING (and TCP keepalive probes
     /// start after it), so that a sender whose host was cut off or lost power, which closes nothing, is found gone:
     /// its stream is then dropped, the rank `reconnecting` and then `lost`. 0 turns both off.
@@ -260,6 +278,89 @@ fn keepalive(interval: f64, timeout: f64) -> Result<Keepalive, String> {
         interval: Some(interval),
         timeout,
     })
+}
+
+/// The flags of [`flight_limits`].
+struct FlightFlags {
+    max_connections: usize,
+    max_streams_per_connection: u32,
+    receive_mib: u32,
+    handshake_seconds: f64,
+}
+
+/// Descriptors kept for the store, the catalog and the read API when the connection cap is set from the limit.
+const DESCRIPTORS_KEPT: u64 = 256;
+
+/// The Flight connections' limits from their flags (`server::Limits`), the cap on connections taken down to what
+/// this process may open less [`DESCRIPTORS_KEPT`] once its soft limit was raised (`raise_open_files`), and said.
+fn flight_limits(args: &FlightFlags) -> Result<Limits, String> {
+    if !(1..=4095).contains(&args.receive_mib) {
+        return Err(format!("--receive-mib {}: give 1 to 4095", args.receive_mib));
+    }
+    if args.max_connections == 0 || args.max_streams_per_connection == 0 {
+        return Err("--max-connections and --max-streams-per-connection take 1 or more".into());
+    }
+    let handshake = flag("--handshake-seconds", args.handshake_seconds)?;
+    if handshake.is_zero() {
+        return Err("--handshake-seconds 0 would close every connection: give a number of seconds above 0".into());
+    }
+    let mut connections = args.max_connections;
+    if let Some(open) = raise_open_files() {
+        let most = usize::try_from(open.saturating_sub(DESCRIPTORS_KEPT).max(16)).unwrap_or(usize::MAX);
+        if connections > most {
+            say_err!(
+                "tensorquill-server: --max-connections {connections} is taken as {most}: this process may open {open} \
+                 descriptors, {DESCRIPTORS_KEPT} of them kept for the store"
+            );
+            connections = most;
+        }
+    }
+    Ok(Limits {
+        connections,
+        streams: args.max_streams_per_connection,
+        receive_bytes: args.receive_mib * 1024 * 1024,
+        handshake,
+        ..Limits::default()
+    })
+}
+
+/// Raises this process's soft limit on open descriptors to its hard limit (on macOS at most `OPEN_MAX`, 10,240,
+/// above which the call fails), and returns the soft limit then; none where it cannot be read. A soft limit of 256
+/// (macOS's usual) let 400 silent connections take every descriptor before Dec 2, 2026.
+fn raise_open_files() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes the struct given, which lives for the call.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return None;
+        }
+        const OPEN_MAX: libc::rlim_t = 10_240; // <sys/syslimits.h>
+        let wanted = if cfg!(target_os = "macos") {
+            limit.rlim_max.min(OPEN_MAX)
+        } else {
+            limit.rlim_max
+        };
+        if wanted > limit.rlim_cur {
+            let raised = libc::rlimit {
+                rlim_cur: wanted,
+                rlim_max: limit.rlim_max,
+            };
+            // SAFETY: `setrlimit` reads the struct given, which lives for the call.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+                limit.rlim_cur = wanted;
+            }
+        }
+        #[allow(clippy::useless_conversion)] // `rlim_t` is u64 where this was built, not on every Unix
+        Some(u64::try_from(limit.rlim_cur).unwrap_or(u64::MAX))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// A flag's value as a duration, named in the error. The parsers above have checked each flag;
@@ -533,6 +634,12 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         fsync: !args.no_fsync,
     };
     let keepalive = keepalive(args.keepalive_seconds, args.keepalive_timeout_seconds)?;
+    let limits = flight_limits(&FlightFlags {
+        max_connections: args.max_connections,
+        max_streams_per_connection: args.max_streams_per_connection,
+        receive_mib: args.receive_mib,
+        handshake_seconds: args.handshake_seconds,
+    })?;
     let catalog_config = CatalogConfig {
         setting: args
             .catalog
@@ -791,7 +898,18 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         let serving = async {
             match listener {
                 Some(listener) => {
-                    serve_with(listener, ingest.clone(), token, tls, keepalive, std::future::pending()).await
+                    let budget = ReceiveBudget::new(&limits);
+                    serve_limited(
+                        listener,
+                        ingest.clone(),
+                        token,
+                        tls,
+                        keepalive,
+                        limits,
+                        budget,
+                        std::future::pending(),
+                    )
+                    .await
                 }
                 None => std::future::pending().await,
             }
@@ -1192,12 +1310,13 @@ fn main() -> ExitCode {
 
 /// The flags an ingest server reads and a viewer never does (its own are --store, --http-listen, --allow-host,
 /// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token,
-/// --keepalive-seconds, --keepalive-timeout-seconds), the
+/// --keepalive-seconds, --keepalive-timeout-seconds, --max-connections, --max-streams-per-connection, --receive-mib,
+/// --handshake-seconds), the
 /// ingest's (--quota-mib, --flush-steps, --flush-seconds, --abandon-hours), the watchdog's (--silent-seconds,
 /// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds), --no-fsync (a viewer
 /// writes nothing) and --no-detect, which changes nothing since Nov 30, 2026 and is still an ingest server's flag.
 /// --listen and --records make a server no viewer at all.
-const INGEST_ONLY: [&str; 18] = [
+const INGEST_ONLY: [&str; 22] = [
     "tls_cert",
     "tls_key",
     "allow_unauthenticated",
@@ -1214,6 +1333,10 @@ const INGEST_ONLY: [&str; 18] = [
     "watchdog_seconds",
     "keepalive_seconds",
     "keepalive_timeout_seconds",
+    "max_connections",
+    "max_streams_per_connection",
+    "receive_mib",
+    "handshake_seconds",
     "no_fsync",
     "no_detect",
 ];

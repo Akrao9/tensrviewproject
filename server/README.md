@@ -255,6 +255,42 @@ A pipe that is open and that nobody reads is not that:
 once it is full, a write to it waits, and the server's work waits with it. Read both, or send them
 to a file.
 
+**What senders' connections may hold** (from Dec 2, 2026). A client that has no token is refused only once it
+sends a request, so before that, and while a message is on its way, these limits are all that bound what a
+connection holds:
+
+- At most `--max-connections` Flight connections are open at once (1,024); one more is closed as soon as it is
+  accepted and its sender tries again at its backoff, and the server says so at most once a minute. A rank of the
+  SDK holds two (its stream and its heartbeat; 64 ranks held 128), so raise it for more than about 500 ranks on one
+  server. The cap is taken down to what the process may open less 256 descriptors, and said, and at start the
+  server raises its own soft limit on open descriptors to its hard limit (on macOS at most 10,240): with a soft
+  limit of 256, 400 connections that sent nothing took every descriptor and a sender's put failed.
+- A connection that has not started HTTP/2 (its preface and first frame) within `--handshake-seconds` (10) is
+  closed; under TLS the TLS handshake has that long, and what follows it inside TLS is not timed.
+- A connection has at most `--max-streams-per-connection` streams (100; none was set before); a client with more
+  long-lived streams on one connection waits for a place. HTTP/2's flow-control windows are fixed at 1 MiB, for a
+  connection and for each stream (the adaptive window grew them to 16 MiB).
+- A message of 16 KiB or more is read only once its whole length fits in one budget across every stream,
+  `--receive-mib` (128, the size of the default quota); past it a new message waits until one before it has been
+  taken by its stream, and one that has waited 10 s is refused with `RESOURCE_EXHAUSTED`, which the SDK's sender
+  retries from its offset as it retries a full quota. A stream that waits holds its connection's window, so on a
+  connection of several streams the one holding the budget may finish only once the one waiting is refused; the
+  SDK's sender has one stream a connection. 64 ranks streaming at once under a budget of 2 MiB were each
+  acknowledged, none refused, and 64 senders of the SDK on 128 connections confirmed every file.
+
+So messages being received hold at most the budget, plus, per connection, its window and the first frame (16 KiB)
+of each stream's message waiting for the budget, plus what the server keeps of each connection and stream. Measured
+with the debug binary on an Apple M1 Pro (Dec 2, 2026), each stream stopped 60 MiB into a message of 63 MiB: 16
+connections of one stream held 145 MB above the start (two messages read under the budget, the others waiting), and 4
+connections of 4 streams 128 MB once the streams waiting had been refused, where those 4 connections held 967 MB
+before; 1,000 connections of one stream held 882 MB, about 0.75 MB a
+connection; 50 connections of 100 streams held 123 MB. At the defaults that bounds it near 1 GB for connections of
+one stream, and about 2.5 GB if every connection opens 100 streams that each stop in a message; lower
+`--max-connections` or `--max-streams-per-connection` to lower it. A client without the token, sending the same to a
+server that has one, made it hold 2 MB. Only a client allowed to send (on loopback with no token, or one with the
+token) can take the budget: one that declares messages and sends them slowly makes the others wait, and be refused
+after 10 s, while it does. The quota of decoded rows (`--quota-mib`) is apart from it.
+
 **Stopping with its parent.** `--exit-with-parent` (Unix) makes the server stop as at SIGTERM (its last flush
 stored, every status saying it stopped, the store's lock freed) within about a second of the process that
 started it ending: the server reads its parent's pid at start and again every 250 ms, and a change (it was
