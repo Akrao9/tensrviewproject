@@ -74,7 +74,9 @@ HEARTBEAT_SECONDS = 1.0
 ROWS = (
     ("1", "streams", "4 ranks on 2 hosts stream to one server: one run, every rank, the store's rows equal to "
                      "each host's file by attempt and step (none lost, none doubled)"),
-    ("2", "netem", "row 1 under tc netem on both rank hosts: 100 ms +- 20 ms delay and 5% packet loss"),
+    ("2", "netem", "row 1 under tc netem on both rank hosts: 100 ms +- 20 ms delay and 5% packet loss, with an 8 s "
+                   "pause that sends nothing on every rank: the server's keepalive pings are answered, no stream "
+                   "dropped"),
     ("3", "cut", "one host's network disconnected for 50 s and connected again: while cut its ranks read stopped, "
                  "then reconnecting and lost once the server's keepalive closes their connections, the run "
                  "rank_silent with lost_connection; active after, the run finished, nothing lost or doubled"),
@@ -403,7 +405,11 @@ def row_streams(cluster: Cluster, netem: str | None = None) -> tuple:
     layout = {"host-a": [0, 1], "host-b": [2, 3]}
     cluster.start_server()
     for host, ranks in layout.items():
-        cluster.start_host(host, {"ranks": ranks, "world": 4, "steps": 200, "show_qdisc": bool(netem)}, netem=netem)
+        # Under netem every rank also pauses for 8 s at step 100 (an evaluation that sends nothing): its stream is
+        # quiet, so the server pings it every 2 s and each answer crosses netem's delay and loss.
+        pauses = [[rank, 100, 8] for rank in ranks] if netem else []
+        cluster.start_host(host, {"ranks": ranks, "world": 4, "steps": 200, "show_qdisc": bool(netem),
+                                  "pauses": pauses}, netem=netem)
     sampler = Sampler(cluster, streams=True)
     try:
         started = time.time()
@@ -552,11 +558,13 @@ def _kill_independent(cluster: Cluster) -> tuple[list[str], str, dict]:
                                            and (e.get("last_step") or 0) >= 20]) == 4, 120, "4 ranks active")
         killed = time.time()
         docker("kill", f"{PREFIX}-host-b")
+        steps_at_kill = {r: e.get("last_step") or 0 for r, e in cluster.states(cluster.read_status()).items()}
         named = cluster.wait_status(lambda s: any(i.get("kind") == "rank_silent" and set(i.get("lost_ranks") or []) == {2, 3}
                                                   for i in s.get("incidents") or []), 60, "rank_silent naming 2 and 3")
         named_after = round(time.time() - killed, 1)
         time.sleep(5)  # the survivors go on stepping beside the lost ranks
         watched = time.time()
+        steps_at_watch = {r: e.get("last_step") or 0 for r, e in cluster.states(cluster.read_status()).items()}
         cluster.stop_hosts(["host-a"])
         codes = cluster.wait_hosts(["host-a"], 120)
         found = cluster.check({"wait": 60, "summaries": None})
@@ -568,9 +576,14 @@ def _kill_independent(cluster: Cluster) -> tuple[list[str], str, dict]:
     problems = []
     if any(_label_state(s) != "active" for r in (0, 1) for _, s in lines[r]):
         problems.append(f"the survivors did not stay active: {lines[0]}, {lines[1]}")
+    # Stepped on: the survivors' stored steps went on from the kill to the end of the watch (about 7 s at a step
+    # every 0.1 s).
+    if not all(steps_at_watch.get(r, 0) > steps_at_kill.get(r, 0) + 20 for r in (0, 1)):
+        problems.append(f"the survivors did not step on: {steps_at_kill} -> {steps_at_watch}")
     if incident.get("assessment") != "lost_connection":
         problems.append(f"rank_silent assessed {incident.get('assessment')}")
-    if not all(rows[str(r)]["missing"] == rows[str(r)]["extra"] == rows[str(r)]["doubled"] == 0 for r in (0, 1)):
+    if not all(rows[str(r)]["local"] > 0 and rows[str(r)]["store"] == rows[str(r)]["local"]
+               and rows[str(r)]["missing"] == rows[str(r)]["extra"] == rows[str(r)]["doubled"] == 0 for r in (0, 1)):
         problems.append(f"the survivors' captures not whole: {[rows[str(r)] for r in (0, 1)]}")
     if any(rows[str(r)]["extra"] or rows[str(r)]["doubled"] for r in (2, 3)):
         problems.append(f"the killed host's rows stored that it never wrote or twice: {[rows[str(r)] for r in (2, 3)]}")
@@ -579,9 +592,11 @@ def _kill_independent(cluster: Cluster) -> tuple[list[str], str, dict]:
     say = lambda r: " -> ".join(f"{s}@{t:g}s" for t, s in lines[r])  # noqa: E731
     line = (f"independent ranks, host-b killed: rank 2 read {say(2)}; rank 0 read {say(0)}; rank_silent "
             f"({incident.get('assessment')}) naming lost ranks {incident.get('lost_ranks')} {named_after} s after the "
-            f"kill while ranks 0 and 1 stepped on; their captures whole; host-b's rows stored "
+            f"kill while ranks 0 and 1 stepped on ({steps_at_kill.get(0)} -> {steps_at_watch.get(0)}); their captures "
+            f"whole ({rows['0']['local'] + rows['1']['local']} rows); host-b's rows stored "
             f"{rows['2']['store'] + rows['3']['store']} of {rows['2']['local'] + rows['3']['local']} written")
-    return problems, line, {"timelines": lines, "rank_silent": incident, "rows": rows, "codes": codes}
+    return problems, line, {"timelines": lines, "rank_silent": incident, "rows": rows, "codes": codes,
+                            "steps": {"at_kill": steps_at_kill, "at_watch": steps_at_watch}}
 
 
 def row_kill(cluster: Cluster, cut_first: bool = False) -> tuple:
@@ -608,14 +623,15 @@ def row_kill(cluster: Cluster, cut_first: bool = False) -> tuple:
         watched = time.time()
         codes = cluster.wait_hosts(["host-a"], 180)
         found = cluster.check({"wait": 60, "summaries": None})
+        final_status = cluster.read_status()
     finally:
         sampler.stop()
     lines = {r: sampler.timeline(r, killed, watched) for r in range(4)}
     incidents = sampler.incidents(killed, watched)
-    final_status = cluster.status() or {}
     final = {r: (e.get("state"), e.get("severity")) for r, e in cluster.states(final_status).items()}
     rows = found["rows"]
-    whole = all(rows[str(r)]["missing"] == 0 and rows[str(r)]["extra"] == 0 and rows[str(r)]["doubled"] == 0
+    whole = all(rows[str(r)]["local"] > 0 and rows[str(r)]["store"] == rows[str(r)]["local"]
+                and rows[str(r)]["missing"] == 0 and rows[str(r)]["extra"] == 0 and rows[str(r)]["doubled"] == 0
                 for r in (0, 1))
     killed_rows = {r: {"stored": rows[str(r)]["store"], "written": rows[str(r)]["local"],
                        "not_stored": rows[str(r)]["missing"], "doubled": rows[str(r)]["doubled"]} for r in (2, 3)}
@@ -626,28 +642,31 @@ def row_kill(cluster: Cluster, cut_first: bool = False) -> tuple:
     if any(rows[str(r)]["extra"] or rows[str(r)]["doubled"] for r in (2, 3)):
         problems.append(f"host-b's rows stored that it never wrote or twice: {killed_rows}")
     named = [i for i in final_status.get("incidents") or [] if i.get("kind") in ("rank_silent", "job_stalled")]
-    if not cut_first:
-        if not all(final.get(r, ("",))[0] == "lost" for r in (2, 3)):
-            problems.append(f"host-b's ranks not lost: {final}")
-        if not any(set(i.get("lost_ranks") or []) == {2, 3} for i in named):
-            problems.append(f"no incident names ranks 2 and 3 as lost: {named}")
-    else:
-        # Cut first, nothing is closed: the server's keepalive closes host-b's connections, its ranks are lost.
-        if not all(final.get(r, ("",))[0] == "lost" for r in (2, 3)):
-            problems.append(f"host-b's ranks not lost: {final}")
-        if not any(set(i.get("lost_ranks") or []) == {2, 3} and i.get("assessment") == "lost_connection"
-                   for i in named):
-            problems.append(f"no incident names ranks 2 and 3 as lost with lost_connection: {named}")
+    # Killed, or cut off first (nothing closed: the server's keepalive closes host-b's connections), host-b's ranks
+    # are lost. The survivors raise in their collective (at once when host-b's connections close, at Gloo's 60 s
+    # timeout when they were cut first) and close their sessions with the error, so no rank is active and the run
+    # reads job_stalled with lost_connection naming the lost ranks.
+    if not all(final.get(r, ("",))[0] == "lost" for r in (2, 3)):
+        problems.append(f"host-b's ranks not lost: {final}")
+    verdict_named = [(i.get("kind"), i.get("assessment"), sorted(i.get("lost_ranks") or [])) for i in named]
+    if verdict_named != [("job_stalled", "lost_connection", [2, 3])]:
+        problems.append(f"the run's verdict {verdict_named}, not job_stalled with lost_connection naming ranks 2 and 3")
     done = cluster.done_files().get("host-a") or {}
     raised = {r: json.loads(done[str(r)]).get("error") if str(r) in done else None for r in (0, 1)}
     ended = {r: cluster.states(final_status).get(r, {}).get("ended") for r in (0, 1)}
+    if not all((ended[r] or {}).get("state") == "closed" and (ended[r] or {}).get("outcome") == "raised"
+               and raised[r] for r in (0, 1)):
+        problems.append(f"the survivors did not raise and close their sessions so: ended {ended}, raised {raised}")
+    if codes.get("host-a") != 1:
+        problems.append(f"host-a exit {codes.get('host-a')}, not 1 (its ranks raised)")
     problems = first[0] + problems
     verdict = not problems
     say = lambda r: " -> ".join(f"{s}@{t:g}s" for t, s in lines[r])  # noqa: E731
     line = ((f"{first[1]}; then " if first[1] else "") + f"a Gloo job, {'cut, then ' if cut_first else ''}killed "
             f"host-b; rank 2 read {say(2)}; rank 0 read {say(0)} (its training raised "
-            f"{(raised[0] or 'nothing').split('] ')[-1][:60]!r}); "
-            f"incidents {' -> '.join(kinds)}; host-a's captures {'whole' if whole else 'NOT whole'}; host-b's rows "
+            f"{(raised[0] or 'nothing').split('] ')[-1][:60]!r}, its session ended {(ended[0] or {}).get('outcome')}); "
+            f"incidents {' -> '.join(kinds)}; at the end {verdict_named}; host-a's captures "
+            f"{'whole' if whole else 'NOT whole'}; host-b's rows "
             f"stored {sum(v['stored'] for v in killed_rows.values())} of {sum(v['written'] for v in killed_rows.values())} "
             f"written; host-a exit {codes.get('host-a')}"
             + (f"; {'; '.join(problems)}" if problems else ""))
@@ -675,7 +694,7 @@ def row_server_restart(cluster: Cluster) -> tuple:
                                        and (e.get("last_step") or 0) >= 20]) == 4, 120, "4 ranks active")
     for count, how in enumerate(("sigterm", "sigkill"), 2):
         before = {r: e.get("last_step") or 0 for r, e in cluster.states().items()}
-        written = (cluster.status() or {}).get("written_at_ms")
+        written = cluster.read_status().get("written_at_ms")
         at = time.time()
         if how == "sigterm":
             docker("restart", "-t", "60", SERVER, timeout=120)
@@ -741,7 +760,7 @@ def row_clocks(cluster: Cluster) -> tuple:
     done = cluster.done_files()
     first = json.loads(done["host-a"]["3"])["attempt"]
     second = json.loads(done["host-d"]["3"])["attempt"]
-    status = cluster.status() or {}
+    status = cluster.read_status()
     entry3 = cluster.states(status).get(3, {})
     timelines = {r: sampler.timeline(r, t0) for r in range(4)}
 
@@ -834,7 +853,9 @@ def row_judge_elsewhere(cluster: Cluster) -> tuple:
     verdict = ok and not problems
     line = (f"incidents by rank {evidence['kinds']}; every rank's report, the all-ranks view (kind checks, run state "
             f"{evidence['run_state']}) and the cross-rank object equal build_evidence and the Python functions on "
-            f"the hosts' files ({evidence['compared']} values compared); {rows}"
+            f"the hosts' files ({evidence['compared']} values compared"
+            + (f"; none expected and none read: {', '.join(evidence['not_compared'])}" if evidence['not_compared'] else "")
+            + f"); {rows}"
             + (f"; {'; '.join(problems)}" if problems else ""))
     return verdict, line, {"evidence": evidence, "rows": found["rows"], "codes": codes}
 
@@ -848,7 +869,7 @@ def row_replica_and_duplicates(cluster: Cluster) -> tuple:
         cluster.start_host(host, {"ranks": ranks, **spec})
     codes = cluster.wait_hosts(layout, 300)
     found = cluster.check({"wait": 120, "evidence": True})
-    status = cluster.status() or {}
+    status = cluster.read_status()
     replica = status.get("replica") or {}
     drifts = [i for i in replica.get("replica_drift") or [] if i.get("step") == 12]
     other_drifts = [i.get("step") for i in replica.get("replica_drift") or [] if i.get("step") != 12]
@@ -862,8 +883,12 @@ def row_replica_and_duplicates(cluster: Cluster) -> tuple:
         problems.append(f"replica_drift at step 12: {drifts}")
     if other_drifts:
         problems.append(f"replica_drift at steps {other_drifts} where none was planted")
-    if not any(a.get("outliers") == [2] for a in attribution):
-        problems.append(f"attribution at step 12: {attribution}")
+    if not attribution or not all(a.get("outliers") == [2] for a in attribution):
+        problems.append(f"attribution at step 12 not rank 2 in every entry: {attribution}")
+    if not found["settled"]:
+        problems.append(f"reports {found['looks']}")
+    if not found["acked"]:
+        problems.append(f"senders not acknowledged to the end: {found['offsets']}")
     if duplicates.get("step") != 15 or sorted(duplicates.get("ranks") or []) != [0, 3]:
         problems.append(f"duplicate_batches: {duplicates}")
     if found["evidence"]["differences"]:
@@ -1462,17 +1487,24 @@ def _evidence_compare(run_dir: Path, local: dict[int, list[Path]], status) -> di
             if (key in want) != (key in got):
                 found.append(f"rank {rank} {key}: in build_evidence {key in want}, read back {key in got}")
             elif key in want:
+                if want[key] is None and got[key] is None:
+                    continue  # nothing on either side: not a comparison
                 compared += 1
                 found += _differences(ev.json_safe(want[key]), _nulled(got[key]), f"rank {rank} {key}")
         kinds[rank] = sorted({i["kind"] for i in want["incidents"]})
     # The all-ranks view of the store (reports and status) against the same view of the files' evidence.
     view = ev.all_ranks_evidence(run_dir)
     combined = ev.combine_rank_evidence(per_rank, status=status, status_expected=True)
-    found += _differences(combined["kind_checks"], view["kind_checks"], "all ranks kind_checks")
-    found += _differences(combined["run_state"]["state"], view["run_state"]["state"], "all ranks run_state")
-    if view.get("judged_ranks") != sorted(local):
-        found.append(f"all ranks judged_ranks {view.get('judged_ranks')} != {sorted(local)}")
-    compared += 3
+    # Each value is expected on both sides: one missing is a difference, not a match of two nulls.
+    for name, want_value, got_value in (
+            ("kind_checks", combined.get("kind_checks"), view.get("kind_checks")),
+            ("run_state", (combined.get("run_state") or {}).get("state"), (view.get("run_state") or {}).get("state")),
+            ("judged_ranks", sorted(local), view.get("judged_ranks"))):
+        if not want_value or not got_value:
+            found.append(f"all ranks {name}: no value (from the files {want_value!r}, from the store {got_value!r})")
+            continue
+        compared += 1
+        found += _differences(want_value, got_value, f"all ranks {name}")
     # The cross-rank object in the status against the Python functions on every host's files.
     records = [r for rank, paths in sorted(local.items()) for r in
                (tensorquill.load_records(paths[0], all_attempts=True) if len(paths) == 1
@@ -1492,9 +1524,22 @@ def _evidence_compare(run_dir: Path, local: dict[int, list[Path]], status) -> di
     if isinstance(stated["replica"], dict):
         for key in ("covers", "made_with", "waiting"):
             stated["replica"].pop(key, None)
-    found += _differences(expected, stated, "watchdog.json")
-    compared += 3
-    return {"differences": found, "compared": compared, "kinds": kinds,
+    # ranks_compared and replica are expected in every run here (each rank hashes its batches and the judge
+    # always writes the cross-rank object); duplicate_batches only where a batch was drawn twice, and its
+    # absence on both sides is no comparison.
+    not_compared = []
+    for key, want_value in expected.items():
+        if want_value is None and key == "duplicate_batches":
+            if stated[key] is not None:
+                found.append(f"watchdog.json.{key}: none expected, the status has {stated[key]!r}")
+            not_compared.append(key)
+            continue
+        if want_value is None or stated[key] is None:
+            found.append(f"watchdog.json.{key}: no value (from the files {want_value!r}, in the status {stated[key]!r})")
+            continue
+        compared += 1
+        found += _differences(want_value, stated[key], f"watchdog.json.{key}")
+    return {"differences": found, "compared": compared, "not_compared": not_compared, "kinds": kinds,
             "run_state": view["run_state"]["state"], "view_reasons": (view["run_state"] or {}).get("reasons"),
             "files_reasons": (combined["run_state"] or {}).get("reasons")}
 
