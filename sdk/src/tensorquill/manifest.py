@@ -47,8 +47,9 @@ PROJECT_FORBIDDEN = "/\\#?%:"
 # so it may hold no path separator, no drive mark (`C:x` is a path of its own on Windows) and no
 # control character, and may not be `.` or `..` (BUG-06: `../../escaped` wrote outside the output
 # folder, `sweep1/trial2` into a subfolder whose manifest landed in a doubled one). Narrower than the
-# server's rule for the folder it makes of the ID (`plain_run_id` in `server/src/ingest.rs`: letters,
-# digits, `-`, `_` and `.` only): an ID such as `exp 1` stays in the folder and is still taken here.
+# server's rule for the folder it makes of the ID (`possible_run_id` in `server/src/read.rs`: letters,
+# digits, `-`, `_` and `.` only, at most 255 bytes): an ID such as `exp 1` stays in the folder and is still
+# taken here.
 RUN_ID_FORBIDDEN = "/\\:"
 MANIFEST_SUFFIX = ".run.json"  # local: <run_id>.run.json
 STORE_MANIFEST = "run.json"  # a server's store: runs/<run_id>/run.json
