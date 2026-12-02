@@ -169,7 +169,9 @@ async fn rows_from_a_folder_are_stored_and_acknowledged_with_a_stream_s_checks_a
     assert_eq!(server.ingest.held(run, 0), None);
     assert_eq!(stored_steps(dir.path(), run), (0..121).collect::<Vec<_>>());
     assert_eq!(entry(&server, run)["last_step"], 120);
-    assert_eq!(entry(&server, run)["rows_not_newer"], 31);
+    // The ten stored rows 90 to 99 sent again; the 21 held rows, kept by the batch of the same end offset before, are
+    // not counted again (from Dec 2, 2026; until then the count was 31).
+    assert_eq!(entry(&server, run)["rows_not_newer"], 10);
     // A batch of another run is refused as a stream's is, and nothing of it is stored.
     let refused = rows
         .put(

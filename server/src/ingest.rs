@@ -706,6 +706,9 @@ struct RankBuffer {
     /// server holds no acknowledged offset for the rank either, and takes the claim by RS10's
     /// restart rule.
     refused_end: Option<i64>,
+    /// What the batches whose counts (rows dropped, of another attempt, not newer) were told and that are not
+    /// acknowledged yet kept: not counted again when they come again (`accept`).
+    unacknowledged: Option<Unacknowledged>,
     /// The highest step kept for the buffered attempt when the buffered part began (L30): a row not
     /// stored for a step above it, and not one the part kept, arrived out of order inside the part.
     part_base: Option<i64>,
@@ -788,6 +791,19 @@ struct Taken {
     not_newer: u64,
     scalars_not_newer: u64,
     kept: bool,
+    /// Rows kept, step rows of any attempt and scalar-only rows (`RankBuffer::counted`).
+    kept_rows: u64,
+    kept_scalars: u64,
+}
+
+/// What the batches told and not acknowledged yet kept (`RankBuffer::unacknowledged`): the highest end offset told,
+/// and the rows they kept, of each kind, and dropped for their keys, less what batches sent again have taken back.
+#[derive(Default)]
+struct Unacknowledged {
+    through: i64,
+    kept_rows: u64,
+    kept_scalars: u64,
+    dropped: Dropped,
 }
 
 /// What one batch tells the watchdog (`Ingest::tell`), once it is taken.
@@ -1390,10 +1406,46 @@ impl Ingest {
         let Taken {
             progressed,
             superseded,
-            not_newer,
-            scalars_not_newer,
+            mut not_newer,
+            mut scalars_not_newer,
             kept,
+            kept_rows,
+            kept_scalars,
         } = taken;
+        let mut dropped = dropped;
+        // Counted once, as a refused batch is: batches whose counts were told and whose rows were not acknowledged
+        // (the flush that would store them failed, or their stream ended first) come again from the offset last
+        // acknowledged, and the rows they kept the first time are not newer now. A batch that ends at or below the
+        // highest end told and not acknowledged takes its rows not newer, and its rows dropped for their keys, out
+        // of what those batches kept and dropped before, and counts only the rest (a sender that read again from
+        // further back than they began). Its progress is told as before. Until Dec 2, 2026 the batches sent again
+        // counted every row they had kept as not newer.
+        if !question {
+            let told = buffer.unacknowledged.get_or_insert_with(Unacknowledged::default);
+            if end_byte_offset <= told.through {
+                let again = not_newer.min(told.kept_rows);
+                (not_newer, told.kept_rows) = (not_newer - again, told.kept_rows - again);
+                let again = scalars_not_newer.min(told.kept_scalars);
+                (scalars_not_newer, told.kept_scalars) = (scalars_not_newer - again, told.kept_scalars - again);
+                for (column, rows) in &mut dropped {
+                    if let Some((_, before)) = told.dropped.iter_mut().find(|(held, _)| held == column) {
+                        let again = (*rows).min(*before);
+                        (*rows, *before) = (*rows - again, *before - again);
+                    }
+                }
+                dropped.retain(|(_, rows)| *rows > 0);
+            } else {
+                told.through = end_byte_offset;
+            }
+            told.kept_rows += kept_rows;
+            told.kept_scalars += kept_scalars;
+            for (column, rows) in &dropped {
+                match told.dropped.iter_mut().find(|(held, _)| held == column) {
+                    Some((_, before)) => *before += rows,
+                    None => told.dropped.push((column, *rows)),
+                }
+            }
+        }
         // Counted once the rest of the batch is taken: a batch refused before (the store could not
         // be read) is sent again, and its rows would be counted twice.
         if !dropped.is_empty() {
@@ -1451,8 +1503,9 @@ impl Ingest {
             self.watchdog.dropped(key, &news.dropped, now);
         }
         self.watchdog.superseded(key, news.superseded, now);
-        // L30: every row not stored for a step that was not newer, on arrival. A row sent again is
-        // counted again; which of them arrived late is counted apart, when their part is stored.
+        // L30: every row not stored for a step that was not newer, on arrival. A row sent again after it was
+        // acknowledged is counted again, a row kept by a batch not acknowledged yet is not (`accept`); which of
+        // them arrived late is counted apart, when their part is stored.
         self.watchdog.not_newer(key, news.not_newer, now);
         // Section 4.5: every scalar row not stored for a `seq` that was not newer, on arrival.
         self.watchdog.scalars_not_newer(key, news.scalars_not_newer, now);
@@ -1475,6 +1528,7 @@ impl Ingest {
             let (kept, discarded) = self.accept_attempt(key, attempt, batch, buffer).await?;
             taken.not_newer += discarded;
             taken.kept |= kept.is_some();
+            taken.kept_rows += kept.map_or(0, |(_, rows)| rows as u64);
             if let Some((last, rows)) = kept {
                 if owner.is_none_or(|owner| owner == attempt) {
                     taken.progressed = Some((attempt, last));
@@ -1486,9 +1540,11 @@ impl Ingest {
         // The scalar-only rows never meet the step watermark and are never progress: not the rank's
         // `last_step`, not the step given to the watchdog, never in a part.
         for (attempt, batch) in scalar_pieces {
+            let rows = batch.num_rows() as u64;
             let (discarded, kept) = self.accept_scalars(key, attempt, batch, buffer).await?;
             taken.scalars_not_newer += discarded;
             taken.kept |= kept;
+            taken.kept_scalars += rows.saturating_sub(discarded);
         }
         Ok(())
     }
@@ -1737,6 +1793,13 @@ impl Ingest {
             };
             ack.acknowledge(offset, result);
             buffer.acknowledged = Some(offset);
+            if buffer
+                .unacknowledged
+                .as_ref()
+                .is_some_and(|told| told.through <= offset)
+            {
+                buffer.unacknowledged = None;
+            }
         }
         // An idle folder's rows let go of the buffer once nothing they sent waits (round 3 of lane FR-4):
         // a field cleared under the lock already held, so the acknowledgement path holds it no longer.
