@@ -1262,7 +1262,7 @@ def detect_update_spikes(
     the largest update over the parameters both of them name, on each side (a parameter recorded
     from a later step on is not a jump, L13): `change` is how far `R` moved (either way) and
     `rise` how far the total gradient norm rose (0 when it fell), the totals taken over the
-    parameters both records name where their `grad_norms` differ (`_shared_totals`). Two
+    parameters both records name where their `grad_norms` differ (`_split_totals`). Two
     records that share no parameter are not compared. The first `window` changes are not judged. After that
     `baseline` is the mean of the last `window` changes that were not flagged, and a record is
     flagged when `rise > 0` and `change > baseline / (alpha * sqrt(rise))` (Altenbernd et al.,
@@ -1384,7 +1384,7 @@ class _UpdateSpikes:
             # 2026): a parameter recorded from a later step on (unfrozen after `init`), or one that is
             # left out of this record, is not a jump. Records that share no parameter are not compared,
             # and their change joins no baseline. The gradient totals are taken over the parameters
-            # both name too (`_shared_totals`).
+            # both name too (`_split_totals`).
             shared = [name for name in own if name in before[2]] if before is not None and before[0] == attempt else []
             calls = _clip_calls(record)
             split = _split_totals(total, grads, before[1], before[3]) if shared else None  # type: ignore[index]
@@ -1446,9 +1446,9 @@ def _lr_list(record: Mapping[str, Any]) -> list[float] | None:
     return None if any(v is None for v in values) else values  # type: ignore[return-value]
 
 
-def _shared_totals(
+def _split_totals(
     total: float, grads: Mapping[str, Any] | None, before: float, grads_before: Mapping[str, Any] | None
-) -> tuple[float, float]:
+) -> tuple[float, float] | None:
     """The gradient totals of two records compared by `update_spike`, over the parameters both
     name (L13): each record's total times the share of its gradient those parameters carry,
     `total * sqrt(shared² / all²)` over its `grad_norms`. For a total that is `grad_norm`, the
@@ -1456,20 +1456,13 @@ def _shared_totals(
     pre-clipping `clip_grad_norm` it is theirs before clipping, since clipping scales every
     gradient by one factor and the per-parameter norms are read after it.
 
-    The whole totals when both records name the same parameters (so no record set whose
-    parameters never change is judged otherwise), and when they cannot be split: a record
-    without `grad_norms`, a norm there that is not a finite number, no shared parameter, or a
-    record whose norms are all 0. The server's rule is the same (`shared_totals`, detect.rs)."""
-    split = _split_totals(total, grads, before, grads_before)
-    return (total, before) if split is None else split
-
-
-def _split_totals(
-    total: float, grads: Mapping[str, Any] | None, before: float, grads_before: Mapping[str, Any] | None
-) -> tuple[float, float] | None:
-    """`_shared_totals` when it splits the totals by parameter, and None when it uses them whole.
-    A split is a split whatever its factor, 1 included (a parameter whose norm is 0): whether the
-    pair needs one is read from the records' `grad_norms`, not from the numbers it gives."""
+    None when the whole totals are used: when both records name the same parameters (so no
+    record set whose parameters never change is judged otherwise), and when they cannot be
+    split: a record without `grad_norms`, a norm there that is not a finite number, no shared
+    parameter, or a record whose norms are all 0. The server's rule is the same
+    (`shared_totals`, detect.rs). A split is a split whatever its factor, 1 included (a
+    parameter whose norm is 0): whether the pair needs one is read from the records'
+    `grad_norms`, not from the numbers it gives."""
     if grads is None or grads_before is None or grads.keys() == grads_before.keys():
         return None
     shared = [name for name in grads if name in grads_before]
@@ -1486,8 +1479,9 @@ def _split_totals(
     return sides[0], sides[1]
 
 
-def update_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
-    """The `update_size` entry of `not_checked`: optimizers whose update size was asked for
+def update_not_read_entry(said: "_Said") -> dict[str, Any] | None:
+    """The `update_size` entry of `not_checked`, from the state of `update_not_read` read so far:
+    optimizers whose update size was asked for
     (`init(..., updates=True)`) and could not be read.
 
     The update size is read from Adam's and AdamW's own state. Any other optimizer, one that
@@ -1497,11 +1491,6 @@ def update_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     run would read "no update spike", which is not "update size checked". The server writes
     the same entry (detect.rs).
     """
-    return update_not_read_entry(_Said("update_not_read").feed(records))
-
-
-def update_not_read_entry(said: "_Said") -> dict[str, Any] | None:
-    """`update_not_read_not_checked`'s entry from its state."""
     first = said.first
     if not first:
         return None
@@ -8970,8 +8959,9 @@ def _router_sizes(records: list[dict[str, Any]]) -> dict[str, int]:
 MOE_KINDS = ("moe_imbalance", "starved_experts")
 
 
-def refused_routers_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
-    """The `router` entry of `not_checked`: routers the capture refused to count.
+def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
+    """The `router` entry of `not_checked`, from the state of `moe_refused` read so far: routers
+    the capture refused to count.
 
     A router whose output cannot be read as expert indices is not counted (capture.py's
     router guard: the first integer tensor's shape, or what an `indices=` function returned
@@ -8985,11 +8975,6 @@ def refused_routers_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[st
     It is printed as written, so this entry, the server's and the session's warning say the
     same. Records from before that carry the why alone and read as before.
     """
-    return refused_routers_entry(_Said("moe_refused").feed(records))
-
-
-def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
-    """`refused_routers_not_checked`'s entry from its state."""
     first = said.first
     if not first:
         return None
@@ -11789,17 +11774,12 @@ def first_incident(evidence: Mapping[str, Any]) -> dict[str, Any] | None:
     return min(found, key=lambda item: (item[0], item[1]))[2]
 
 
-def name_starting_state(checks: dict[str, dict[str, Any]], samples: Iterable[Mapping[str, Any]]) -> None:
-    """Name the routers still in their starting state (`moe_starting_state`) on the
-    `moe_imbalance` entry of `checks`, as `starting_state`, with `enough_history` false: a
-    short capture of a router flagged since step 0 reads as checked without enough history, not
-    as checked and clean (rules contract, part 3). Not on an entry that is `unavailable`, as
-    `parameters_not_judged` is not."""
-    _name_starting_state(checks, moe_starting_state(samples))
-
-
 def _name_starting_state(checks: dict[str, dict[str, Any]], starting: list[dict[str, Any]]) -> None:
-    """`name_starting_state` with the routers still in their starting state already found."""
+    """Name the routers still in their starting state (`starting`, as `moe_starting_state`
+    finds them) on the `moe_imbalance` entry of `checks`, as `starting_state`, with
+    `enough_history` false: a short capture of a router flagged since step 0 reads as checked
+    without enough history, not as checked and clean (rules contract, part 3). Not on an entry
+    that is `unavailable`, as `parameters_not_judged` is not."""
     check = checks.get("moe_imbalance")
     if starting and isinstance(check, dict) and check.get("value") != "unavailable":
         check["starting_state"] = starting
