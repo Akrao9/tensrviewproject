@@ -248,11 +248,11 @@ def test_layers_not_read_travels_in_extra_json_as_moe_refused_does():
 # --- A watched block whose output holds no floating-point tensor -----------------------------------
 # It was never read and nothing said so: no `layers_not_read`, and the activation kinds read
 # `not_configured` where a block that cannot be read makes them `unavailable`. It is refused by name
-# now, from the output's types and shape alone, eager and compiled.
+# now, from the output's types alone, eager and compiled. An empty output is not refused: an expert
+# given no tokens has no values on that forward, and is read when it has some.
 
 NO_FLOAT = ("its output holds no real floating-point tensor at its top level (a tensor, or a tuple, list or dict "
             "of them)")
-EMPTY = "its output is an empty tensor"
 
 OUTPUTS = {
     "integer": (lambda y: (y > 0).long(), NO_FLOAT),
@@ -260,7 +260,6 @@ OUTPUTS = {
     "complex": (lambda y: torch.complex(y, y), NO_FLOAT),
     "none": (lambda y: None, NO_FLOAT),
     "integers-in-a-tuple": (lambda y: ((y > 0).long(), "text"), NO_FLOAT),
-    "empty": (lambda y: y[:0], EMPTY),
 }
 
 
@@ -327,12 +326,93 @@ def test_a_block_whose_output_holds_no_floating_point_tensor_is_named(output, ba
     assert {checks[kind]["value"] for kind in ("activation_spike", "dead_activations")} == {"unavailable"}
 
 
-@pytest.mark.parametrize("output", ["integer", "empty"])
-def test_a_block_read_on_a_step_of_its_block_is_not_named(output):
+@pytest.mark.parametrize("make", [OUTPUTS["integer"][0], lambda y: y[:0]], ids=["integer", "empty"])
+def test_a_block_read_on_a_step_of_its_block_is_not_named(make):
     # Integer (or empty) on the first step, read on the second of the same block: not named.
-    records = _odd_records(OUTPUTS[output][0], odd=lambda step: step == 0, steps=4, every=2)
+    records = _odd_records(make, odd=lambda step: step == 0, steps=4, every=2)
     assert all("layers_not_read" not in r for r in records)
     assert "q" not in records[0]["layers"] and all("q" in r["layers"] for r in records[1:])
+
+
+class _Expert(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(4, 4)
+
+    def forward(self, tokens):
+        return self.lin(tokens)
+
+
+class _Routed(nn.Module):
+    """A watched expert called on the tokens routed to it, none on the first steps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.expert = _Expert()
+        self.out = nn.Linear(4, 1)
+
+    def forward(self, x, tokens):
+        return self.out(x).sum() + self.expert(tokens).sum()
+
+
+def _expert_run(hooked, backend, empty_steps=8, steps=16):
+    """Records (or None when not hooked) and how many graphs Dynamo compiled. Compiled: fullgraph,
+    with recompiles raising inside each phase; the one recompile between the phases is the model's own
+    (its expert's input goes from 0 rows to 3), made the same without TensorQuill."""
+    from torch._dynamo.utils import counters
+
+    torch._dynamo.reset()
+    counters.clear()
+    torch.manual_seed(0)
+    model = _Routed()
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, every=4, layers=["expert"]) if hooked else None
+    forward = model if backend is None else torch.compile(model, backend=backend, fullgraph=True)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    def step(i):
+        x = torch.randn(3, 4)
+        forward(x, x[:0] if i < empty_steps else x).backward()
+        opt.step()
+        opt.zero_grad()
+
+    try:
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            for i in range(empty_steps):
+                step(i)
+        step(empty_steps)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            for i in range(empty_steps + 1, steps):
+                step(i)
+        if session is not None:
+            session.close()
+        graphs = counters["stats"]["unique_graphs"]
+    finally:
+        torch._dynamo.reset()
+    return (sink.records if hooked else None), graphs
+
+
+@pytest.mark.parametrize("backend", [None, "eager"], ids=["eager", "compiled"])
+def test_an_expert_with_no_tokens_on_its_first_steps_and_read_after_is_never_named(backend):
+    """An empty output is no values on that forward, not a block that cannot be read: an expert given
+    no tokens for its first 8 steps (two whole blocks of steps) and read after is not named, and the
+    run reads healthy, as it did before the refusals of non-float outputs. Compiled, TensorQuill adds no
+    graph and no recompile."""
+    records, graphs = _expert_run(True, backend)
+    assert all("layers_not_read" not in r for r in records)
+    assert [("expert" in r["layers"]) for r in records] == [False] * 8 + [True] * 8
+    assert evidence.build_evidence(records)["run_state"]["state"] == "healthy"
+    if backend is not None:
+        assert graphs == _expert_run(False, backend)[1]
+
+
+def test_a_block_refused_for_a_whole_block_of_steps_stays_named_when_read_later():
+    """The stated limit: the note is written with the steps, so a block whose output held no float
+    tensor on every step of its first block and is read later stays named (and the run degraded)."""
+    records = _odd_records(OUTPUTS["integer"][0], odd=lambda step: step < 2, steps=6, every=2)
+    assert records[0]["layers_not_read"] == {"q": NO_FLOAT}
+    assert all("layers_not_read" not in r for r in records[1:])
+    assert [("q" in r["layers"]) for r in records] == [False, False, True, True, True, True]
 
 
 class _Sub(torch.Tensor):

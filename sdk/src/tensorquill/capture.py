@@ -358,7 +358,11 @@ def _stats_hook(
     holds an addend of the output, so no statistic of it would be true, and it is not read.
 
     The session says `problems` under `layers_not_read` (contract, part 7; lane AD3), once, for a
-    block whose output was never read on any step before it (`Session._layers_not_read`)."""
+    block whose output was never read on any step before it (`Session._layers_not_read`). An output
+    with no real floating-point tensor is refused; an empty one is not (an expert given no tokens has
+    no values on that forward and is read when it has some). A block refused on every step of the
+    first block of steps written after its refusal stays named when it is read later: the note is
+    written with those steps, and a later read cannot take it back (a stated limit)."""
     phase = phase or _Evaluating()
     problems = [] if problems is None else problems
     traced = _Traced() if traced is None else traced
@@ -402,8 +406,7 @@ def _stats_hook(
             refuse(lambda: wrong)
             return
         if x.numel() == 0:
-            refuse(lambda: "its output is an empty tensor")
-            return
+            return  # no values this forward, as an expert given no tokens has: not a block that cannot be read
         x = x.detach()
         xf = x.float()
         if x.numel() > 1:
