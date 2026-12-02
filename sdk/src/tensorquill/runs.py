@@ -1493,6 +1493,10 @@ def _read_evidence_file(records: Path) -> tuple[dict[str, Any] | None, dict[str,
         return None, {"state": "unreadable", "path": str(path), "detail": str(error)}
     if not isinstance(evidence, dict):
         return None, {"state": "unreadable", "path": str(path), "detail": "not a JSON object"}
+    if not isinstance(evidence.get("run_state"), (dict, type(None))):
+        # Every reader of the row takes the run state as an object (its state, its reasons).
+        return None, {"state": "unreadable", "path": str(path),
+                      "detail": f"its run_state is not a JSON object ({type(evidence['run_state']).__name__})"}
     try:
         stale = written < records.stat().st_mtime
     except OSError:

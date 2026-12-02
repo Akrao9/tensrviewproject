@@ -911,6 +911,14 @@ def test_list_runs_gives_the_runs_beside_this_one_by_project(start, kept):
     assert "takes no argument named 'path'" in client.error("list_runs", path=str(kept))
 
 
+def test_list_runs_reads_an_evidence_file_whose_run_state_is_not_an_object_as_unreadable(start, kept):
+    """One such file beside a run stopped the whole tool with AttributeError until Dec 2, 2026."""
+    (kept / "old-run.rank0.evidence.json").write_text(json.dumps({"run_state": "healthy", "incidents": []}))
+    client = start(kept / "run-2.rank0.jsonl")
+    rows = {row["run_id"]: row for row in client.call("list_runs")["runs"]}
+    assert rows["old-run"]["evidence"]["state"] == "unreadable" and rows["run-2"]["run_state"] == "unhealthy"
+
+
 def test_list_runs_does_not_count_a_file_of_several_ranks_as_one(start, tmp_path):
     folder = tmp_path / "tensorquill-out"
     labelled(folder, "run-1", dense(60, run="run-1"), project="granite", name="baseline")
