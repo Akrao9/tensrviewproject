@@ -566,9 +566,15 @@ def test_a_stopped_server_qualifies_the_headline(tmp_path):
         for sender in senders:
             sender.close(0.0)
     assert evidence["watchdog"]["summary"] == "server_stopped"
+    # The stall kinds were not judged after the server stopped (checked until Dec 2, 2026). The run
+    # state is unknown for the stop alone, as before.
+    for kind in ("job_stalled", "rank_silent"):
+        assert (evidence["kind_checks"][kind]["value"], evidence["kind_checks"][kind]["check"]) == ("unavailable", "status")
+    assert (evidence["run_state"]["state"], [r["code"] for r in evidence["run_state"]["reasons"]]) == (
+        "unknown", ["server_stopped"])
     assert summary.splitlines() == [
         "No incidents detected on any of the 2 ranks: every rank's report from tensorquill-server is current through step 59.",
-        "6 of 35 kinds checked on both ranks, 29 not configured",
+        "4 of 35 kinds checked on both ranks, 29 not configured, 2 unavailable (job_stalled, rank_silent)",
         "The server has stopped: nothing is watching this run for stalls, and no new steps are stored.",
     ]
 

@@ -5166,6 +5166,20 @@ def _partial_check(item: Mapping[str, Any]) -> bool:
     return not (type(compared) is int and compared == 0)
 _STATUS_NEEDS = "the server's progress status (watchdog.json)"
 _NO_STATUS = "no progress status (the server's watchdog.json): whether the job is still making progress is not checked"
+_SERVER_STOPPED = ("the server has stopped (its status's summary is server_stopped) before every rank finished: a stall"
+                   " or a silent rank after it stopped is not seen")
+
+
+def _stopped_before_the_end(status: Mapping[str, Any]) -> bool:
+    """Whether a server's status says its server stopped while a rank of the run had not finished: its
+    summary is `server_stopped` (which a stop writes over `finished` too, for a run the server still held),
+    and a rank's entry is not `finished`, or a rank is missing, or no rank is listed."""
+    if status.get("summary") != "server_stopped":
+        return False
+    ranks = status.get("ranks")
+    ended = (isinstance(ranks, list) and bool(ranks)
+             and all(isinstance(entry, Mapping) and entry.get("state") == "finished" for entry in ranks))
+    return not ended or bool(status.get("missing_ranks"))
 
 
 def input_counts(records: Iterable[Mapping[str, Any]]) -> dict[str, int]:
@@ -5371,8 +5385,11 @@ def other_kind_checks(
     """The value of each kind that is not read from one rank's step records.
 
     - `job_stalled` and `rank_silent` come from the server's progress status: `checked`
-      when one was read; `unavailable` when one was expected (`status_expected`: the run is
-      in a server's store, or a status was named) and there is none; `not_configured` for a
+      when one was read; `unavailable` (`check` `status`) when it says its server stopped before
+      every rank finished (`_stopped_before_the_end`), since nothing judged the run's progress after
+      that, and the incidents read from such a status list no stall (until Dec 2, 2026 they read
+      `checked`); `unavailable` when one was expected (`status_expected`:
+      the run is in a server's store, or a status was named) and there is none; `not_configured` for a
       local file no server was watching. Also `unavailable` when the status read names a rank
       whose liveness the server cannot judge (`_liveness_not_checked`, WAVE_AS_CONTRACT.md 5.4),
       with `check` `liveness` and the ranks' reasons, joined with "; ", as `reason`.
@@ -5395,6 +5412,8 @@ def other_kind_checks(
     for kind in ("job_stalled", "rank_silent"):
         if status is not None and unjudged:
             checks[kind] = _unavailable({"check": "liveness", "reason": "; ".join(why)}, needs=_STATUS_NEEDS)
+        elif status is not None and _stopped_before_the_end(status):
+            checks[kind] = _unavailable({"check": "status", "reason": _SERVER_STOPPED}, needs=_STATUS_NEEDS)
         elif status is not None:
             checks[kind] = {"value": "checked", "needs": _STATUS_NEEDS}
         elif status_expected:

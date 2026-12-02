@@ -36,6 +36,48 @@ def test_healthy_only_with_steps_a_status_and_nothing_against_it():
     assert state(status={**ACTIVE, "summary": "finished"}) == ("healthy", [])
 
 
+def _stall_checks(status):
+    found = ev.other_kind_checks(status=status, status_expected=True, not_checked=(), flight_recorder=False,
+                                 traincheck=False)
+    return {kind: found[kind] for kind in ("job_stalled", "rank_silent")}
+
+
+FINISHED = [{"rank": 0, "state": "finished"}, {"rank": 1, "state": "finished"}]
+
+
+@pytest.mark.parametrize("extra", [{}, {"server_running": False}, {"ranks": []},
+                                   {"ranks": [{"rank": 0, "state": "finished"}, {"rank": 1, "state": "silent"}]},
+                                   {"ranks": FINISHED, "missing_ranks": [2]}])
+def test_a_server_stopped_before_the_run_ended_gives_its_stall_kinds_unavailable(extra):
+    """Nothing judged the run's progress after its server stopped: they read `checked` until Dec 2, 2026.
+    A stopped status lists no stall incident either (`detect_watchdog_incidents`)."""
+    status = {**ACTIVE, **extra, "summary": "server_stopped"}
+    for entry in _stall_checks(status).values():
+        assert (entry["value"], entry["enough_history"], entry["check"]) == ("unavailable", False, "status")
+        assert entry["reason"].startswith("the server has stopped")
+    assert ev.detect_watchdog_incidents(status) == []
+    # The run state says the stop, as before.
+    assert "server_stopped" in state(status=status)[1]
+
+
+def test_a_server_stopped_after_every_rank_finished_gives_its_stall_kinds_checked():
+    """A stop writes `server_stopped` over `finished` for a run the server still held: its progress was
+    judged to the end."""
+    found = _stall_checks({**ACTIVE, "ranks": FINISHED, "summary": "server_stopped"})
+    assert {e["value"] for e in found.values()} == {"checked"}
+
+
+def test_a_rank_whose_liveness_is_not_checked_keeps_that_reason_when_its_server_stopped():
+    ranks = [{"rank": 0, "state": "active", "liveness": "not_checked", "liveness_reason": "no beat file"}]
+    for entry in _stall_checks({**ACTIVE, "ranks": ranks, "summary": "server_stopped"}).values():
+        assert (entry["value"], entry["check"], entry["reason"]) == ("unavailable", "liveness", "no beat file")
+
+
+@pytest.mark.parametrize("summary", ["active", "finished", "stalled"])
+def test_a_running_or_finished_server_s_stall_kinds_are_checked(summary):
+    assert {e["value"] for e in _stall_checks({**ACTIVE, "summary": summary}).values()} == {"checked"}
+
+
 def test_an_incident_is_unhealthy_and_wins_over_everything_else():
     assert state(incidents=[{"kind": "grad_spike", "step": 3}]) == ("unhealthy", ["incidents"])
     found = ev.run_state(incidents=[{"kind": "grad_spike"}, {"kind": "grad_spike"}, {"kind": "non_finite"}],
