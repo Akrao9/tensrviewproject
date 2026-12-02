@@ -1512,8 +1512,8 @@ def _local_all_ranks_row(files: Mapping[int, Path], row: dict[str, Any], known: 
     that has no file (`known["missing"]`).
 
     A file that holds several ranks (`known["several"]`) has an evidence file of one rank, which
-    does not say which, as for a lone such file (`_local_shared_file_row`): it is given to no
-    rank. Its ranks are unknown unless a file of their own judges them; its incidents are
+    the row names when the evidence names a rank the file holds, as for a lone such file
+    (`_local_shared_file_row`): it is given to no rank. Its ranks are unknown unless a file of their own judges them; its incidents are
     listed with no rank (one that is the same, by the view's identity, as a judged rank's is
     counted once), and the run is `unhealthy` by its incidents as the run-state classifier reads
     them (an observation is not a failure). Its ranks' last steps count toward the run's, each
@@ -1566,7 +1566,12 @@ def _local_all_ranks_row(files: Mapping[int, Path], row: dict[str, Any], known: 
     in_shared: dict[int, str] = {}
     notes = []
     for records, evidence, look in shared:
-        said = ("its evidence file is one rank's, without saying which" if evidence is not None
+        # The rank the evidence names, when the file holds it, as for a lone such file
+        # (`_local_shared_file_row`). Its incidents are still listed with no rank.
+        named = evidence.get("rank") if evidence is not None else None
+        named = named if type(named) is int and named in known["held"][records] else None
+        said = (f"its evidence file is rank {named}'s" if named is not None
+                else "its evidence file is one rank's, without saying which" if evidence is not None
                 else "no evidence file is beside it" if look["state"] == "missing"
                 else f"its evidence file cannot be read ({look['detail']})")
         why = f"its file {records.name} {_holds(records, known)}, and {said}"

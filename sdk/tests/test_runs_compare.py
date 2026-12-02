@@ -1424,7 +1424,7 @@ def test_in_a_run_of_several_files_a_file_of_several_ranks_is_not_read_as_one_ra
     folder = tmp_path / "out"
     named = local_run(folder, "w", project="p", name="w", world_size=3, evidence=True)
     # A file of its own name holding ranks 1 and 2, with a spike on rank 2. Its evidence file is
-    # rank 2's (written with --rank 2) and does not say so.
+    # rank 2's (written with --rank 2) and says so, which the row says.
     extra = shared_file(folder, "extra.jsonl", (1, 2), run="w", spike_on=2)
     judged(extra, rank=2)
     with monkeypatch.context() as patched:
@@ -1435,7 +1435,14 @@ def test_in_a_run_of_several_files_a_file_of_several_ranks_is_not_read_as_one_ra
     assert (row["run_state"], row["incidents"], row["first_incident"]) == ("unhealthy", {"anomaly": 1}, {"kind": "grad_spike", "step": 40})
     assert row["ranks_with_incidents"] == []
     assert (row["evidence"]["state"], row["evidence"]["judged_ranks"], row["evidence"]["unknown_ranks"]) == ("ranks_unknown", 1, 2)
-    assert "extra.jsonl holds ranks 1, 2, and its evidence file is one rank's, without saying which" in row["evidence"]["detail"]
+    assert "extra.jsonl holds ranks 1, 2, and its evidence file is rank 2's: its incidents are listed with no rank" in row["evidence"]["detail"]
+    # Evidence that names no rank, or one the file does not hold, does not say which.
+    for rank in (None, 7, True):
+        document = json.loads(extra.with_suffix(".evidence.json").read_text())
+        document["rank"] = rank
+        extra.with_suffix(".evidence.json").write_text(json.dumps(document))
+        (row,) = tensorquill.list_runs(folder)
+        assert "its evidence file is one rank's, without saying which" in row["evidence"]["detail"], rank
     # Its evidence written for rank 1, which has no incident: the run is unknown, never healthy.
     judged(extra, rank=1)
     (row,) = tensorquill.list_runs(folder)
