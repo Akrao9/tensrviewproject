@@ -135,26 +135,47 @@ async fn sent_in_part(
     held
 }
 
-/// The resident memory of `child` once it has stopped growing (or after 20 s), in MB, looked at from 2 s on.
-async fn settled_mb(child: &Child) -> f64 {
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let mut last = child.resident_mb();
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+/// The resident memory of `child` in MB, looked at every 250 ms until `ready` holds of it; fails after `within`.
+/// What a load moves is how long the server takes to get there, so this waits on what is to be reached, not a time.
+async fn resident_when(child: &Child, what: &str, within: Duration, ready: impl Fn(f64) -> bool) -> f64 {
+    let started = std::time::Instant::now();
+    loop {
         let now = child.resident_mb();
-        if (now - last).abs() < 2.0 {
+        if ready(now) {
             return now;
         }
-        last = now;
+        assert!(started.elapsed() < within, "{what}: {now:.0} MB after {within:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    last
+}
+
+/// The largest resident memory of `child` in MB once it has grown by less than 2 MB over 2 s (looked at every
+/// 500 ms), or after 120 s.
+async fn settled_mb(child: &Child) -> f64 {
+    let started = std::time::Instant::now();
+    let mut seen: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+    loop {
+        seen.push_back(child.resident_mb());
+        if seen.len() > 5 {
+            seen.pop_front();
+        }
+        let (low, high) = seen
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(low, high), mb| (low.min(*mb), high.max(*mb)));
+        if (seen.len() == 5 && high - low < 2.0) || started.elapsed() > Duration::from_secs(120) {
+            return high;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// 16 streams each sending 60 MiB of a 63 MiB message and stopping there hold about the budget, not the messages:
 /// the budget of 128 MiB takes two such messages, which are read, and the others wait unread. Measured on an Apple
 /// M1 Pro with the debug binary (Dec 2, 2026): about 143 MB resident above the start, where 4 connections of 4 such
 /// streams held 967 MB before. A client without the token, against a server that has one, is refused before any
-/// message of it is read and makes the server hold about nothing.
+/// message of it is read and makes the server hold about nothing. Under a heavy load (a load average above 100) the
+/// server read the two messages more slowly than a fixed look at its memory allowed for: the test waits for them to be
+/// read (up to 180 s), and then for the memory to stop growing, before it bounds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn messages_sent_in_part_hold_the_budget_at_most_and_nothing_without_the_token() {
     let dir = tempfile::tempdir().unwrap();
@@ -165,12 +186,15 @@ async fn messages_sent_in_part_hold_the_budget_at_most_and_nothing_without_the_t
     let without_token = settled_mb(&child).await;
     drop(refused);
     let held = sent_in_part(address, 16, 1, 63 * 1024 * 1024, &sent, Some("s3cret")).await;
+    // Two messages of the budget read (2 x 60 MiB), however long the server takes to read them; and no more.
+    resident_when(&child, "two messages read", Duration::from_secs(180), |mb| {
+        mb > before + 100.0
+    })
+    .await;
     let with_token = settled_mb(&child).await;
     drop(held);
     eprintln!("resident: {before:.0} MB at start, {without_token:.0} MB without the token, {with_token:.0} MB with it");
     assert!(without_token < before + 40.0, "{before} {without_token}");
-    // Two messages of the budget read, and no more.
-    assert!(with_token > before + 100.0, "{before} {with_token}");
     assert!(with_token < before + 128.0 + 100.0, "{before} {with_token}");
 }
 
