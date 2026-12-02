@@ -508,10 +508,10 @@ def test_an_mcp_tool_answers_the_error_and_the_next_call_and_the_listing_does_no
     assert row["run_state"] is None and row["evidence"]["state"] == "missing"
 
 
-def test_the_capture_writes_a_negative_step_as_given_and_the_file_is_then_refused(tmp_path):
+def test_a_negative_step_is_refused_at_the_call_and_the_file_stays_readable(tmp_path):
     path = tmp_path / "n.rank0.jsonl"
-    # Wave AO (BUG-05, lane AO-1, accepted Nov 26): `init` refuses a negative `start_step` before
-    # anything is opened; `session.step(step=...)` below 0 is still written as given.
+    # `init` refuses a negative `start_step` before anything is opened (Nov 26), and
+    # `session.step(step=...)` refuses one at the call, where it wrote it as given (Dec 2, 2026).
     with pytest.raises(ValueError, match="start_step must be an integer of 0 or more, not -2"):
         tensorquill.init(nn.Linear(2, 2), run_id="n", sink=JsonlSink(path), heartbeat_seconds=None,
                          auto_step=False, start_step=-2)
@@ -519,14 +519,14 @@ def test_the_capture_writes_a_negative_step_as_given_and_the_file_is_then_refuse
     session = tensorquill.init(nn.Linear(2, 2), run_id="n", sink=JsonlSink(path), heartbeat_seconds=None,
                                auto_step=False, start_step=0)
     session.step()
-    session.step(step=-5)
+    with pytest.raises(ValueError, match=r"session\.step\(step=\.\.\.\): step must be an integer of 0 or more, not -5"):
+        session.step(step=-5)
+    session.step()
     session.close()
-    assert [json.loads(line)["step"] for line in path.read_text().splitlines()] == [0, -5]
-    with pytest.raises(identity.MalformedRecordError):
-        ev.load_records(path)
+    assert [json.loads(line)["step"] for line in path.read_text().splitlines()] == [0, 1]
+    assert [r["step"] for r in ev.load_records(path)] == [0, 1]
     for text in (NEW, flat(GUIDE)):
-        # Wave AO (BUG-05): `init` refuses a negative `start_step`, so the page names `session.step(step=...)`.
-        assert "writes a `session.step(step=...)` below 0 as given" in text
+        assert "writes a `session.step(step=...)` below 0 as given" not in text
 
 
 def test_the_sender_skips_and_counts_what_it_does_not_send_and_sends_an_unread_version():

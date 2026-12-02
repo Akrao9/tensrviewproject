@@ -580,10 +580,12 @@ def test_the_streaming_section_says_what_the_sender_leaves_out_and_returns():
 
 def test_the_placed_section_says_what_the_sender_leaves_out_and_what_init_refuses():
     text = _readme(*PLACED)
-    for words in ("- The capture writes a `session.step(step=...)` below 0 as given; such a file is then refused, so give "
-                  "steps of 0 or more. `init` refuses a `start_step` that is not an integer of 0 or more and an `every` "
-                  "that is not an integer of 1 or more, before anything is written: `TypeError` for a bool, a float or "
-                  "another type, `ValueError` for one too small (Nov 26, 2026).",
+    for words in ("- `init` refuses a `start_step` that is not an integer of 0 or more and an `every` that is not an "
+                  "integer of 1 or more, before anything is written: `TypeError` for a bool, a float or another type, "
+                  "`ValueError` for one too small (Nov 26, 2026). `session.step(step=...)` takes the step as "
+                  "`session.log(..., step=...)` does, a NumPy integer included, and refuses the rest at the call, before "
+                  "anything of the step is recorded, as `TypeError` or `ValueError`;",
+                  "Each of the four takes at most 2**63 - 1, the most Int64 holds, and raises `ValueError` past it",
                   "nor one whose key the stream cannot hold, nor a line of `schema_version` 2 that is not a whole "
                   'scalar-only record (no `"record": "scalars"`).',
                   "`close()` and `send_file` then return False, and `close()` says so in one line on stderr: "
@@ -592,6 +594,7 @@ def test_the_placed_section_says_what_the_sender_leaves_out_and_what_init_refuse
                   "JSON, or is another run's, is counted in `skipped_lines` alone and changes neither (Nov 26, 2026)."):
         assert words in text, words
     assert "writes a `step=` or `start_step=` below 0 as given" not in text
+    assert "The capture writes a `session.step(step=...)` below 0 as given" not in text
 
 
 def test_init_refuses_those_steps_as_the_page_says(tmp_path):
@@ -699,8 +702,9 @@ def test_the_mcp_section_says_what_bounds_an_answer_and_a_value_too_large_for_a_
 
 def test_the_guide_says_init_refuses_a_negative_start_step():
     text = _flat(_page("sdk/RUN_ON_YOUR_JOB.md"))
-    assert ("The capture writes a `session.step(step=...)` below 0 as given, and the file is then refused this way, so "
-            "give steps of 0 or more; `init` refuses a `start_step` below 0 before anything is written.") in text
+    assert ("`session.step(step=...)`, `session.log(..., step=...)` and `init`'s `start_step` refuse a step below 0 "
+            "or past 2**63 - 1 at the call, before anything is written.") in text
+    assert "The capture writes a `session.step(step=...)` below 0 as given" not in text
     assert "writes a `step=` or `start_step=` below 0 as given" not in text
 
 

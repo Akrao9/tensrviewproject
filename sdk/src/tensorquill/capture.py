@@ -89,6 +89,7 @@ from .sink import (
 from .system import SystemPart, SystemReadings
 from . import manifest as _manifest
 from . import router_registry as _router_registry
+from .identity import BOUNDS as _BOUNDS
 from .tracker import LaunchRead, RunInfo, _world_size, resolve_run, tracker_labels
 
 STATS = ("mean", "std", "abs_max", "zero_frac")
@@ -659,13 +660,22 @@ def _explicit_step(step: Any, what: str = "session.log(..., step=...): step", le
     it is no step, the same as leaving `step=` out (the owner's decision, Nov 24).
 
     The same rule for `init`'s `start_step` and `every` (BUG-05: a bool is an `int`, so
-    `start_step=True` was written as `"step": true`, which every reader refuses): `what` names the
-    argument in the message, and `least` is the smallest value taken."""
+    `start_step=True` was written as `"step": true`, which every reader refuses), and for
+    `Session.step`'s `step=`: `what` names the argument in the message, and `least` is the smallest
+    value taken. The largest is 2**63 - 1, the most the step column's Int64 holds (`identity.BOUNDS`):
+    a step past it was written, and every reader then refused the whole file, so it raises
+    `ValueError` here. A tensor is named by its type alone, since its repr would read its values
+    (a device sync for one on a GPU)."""
     if isinstance(step, bool) or not isinstance(step, numbers.Integral):
-        raise TypeError(f"{what} must be an integer of {least} or more, not {type(step).__name__} {step!r}")
+        shown = "" if isinstance(step, torch.Tensor) else f" {step!r}"
+        raise TypeError(f"{what} must be an integer of {least} or more, not {type(step).__name__}{shown}")
     value = int(step)
     if value < least:
         raise ValueError(f"{what} must be an integer of {least} or more, not {value}")
+    most = _BOUNDS["step"][0]
+    if value > most:
+        raise ValueError(f"{what} must be at most {most}, the most an Int64 holds, which is the largest step "
+                         f"every reader takes; not {value}")
     return value
 
 
@@ -4145,6 +4155,12 @@ class Session:
         step ends at `scaler.update()`. Pass `lr` (one value per parameter group, or a single
         value) to record the learning rate.
 
+        `step` numbers this step as `log`'s `step=` does: an integer of 0 to 2**63 - 1 (a NumPy
+        integer is taken as one). A bool, a float, a tensor or anything else that is not an integer
+        raises `TypeError`, and a negative number or one past 2**63 - 1 `ValueError`, here, after a
+        wrong `skipped` and before a wrong `lr` is refused and before anything of the step is
+        recorded; a closed session, or one whose capture has stopped, returns without raising.
+
         Call it once per optimizer update that was due, not at an accumulation microstep: a
         microstep is not a step. Pass `skipped=True` when the update was due and did not happen
         (Megatron-LM's `skipped=not update_successful`), `skipped=False` when it was applied.
@@ -4170,6 +4186,12 @@ class Session:
             # the step is recorded. A bool only: not 1 or 0, and not a tensor, whose truth would be a
             # device sync (and so is its repr: the message names the type alone).
             raise TypeError(f"skipped must be True, False or None, not {type(skipped).__name__}")
+        if step is not None:
+            # By `log`'s rule for `step=` (`_explicit_step`), here, before anything of the step is recorded:
+            # a NumPy integer is taken as an `int` (it stopped capture at the write, as JSON cannot hold
+            # it), and a bool, a float, a negative number or one past Int64 raises (each was written,
+            # and every reader then refused the whole file).
+            step = _explicit_step(step, "session.step(step=...): step")
         rates = None if lr is None else [float(lr)] if isinstance(lr, (int, float)) else [float(v) for v in lr]
         try:
             if not self._grads_recorded and self._should_record_grads():
