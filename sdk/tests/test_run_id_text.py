@@ -176,7 +176,9 @@ def test_a_path_run_id_gives_the_same_files_manifest_and_records_as_its_text(tmp
     assert session.manifest["run_id"] == "myrun"
 
 
-_TIMES = ("ts", "attempt", "closed_at", "created_at")  # the time fields of a record, the end marker and the manifest
+# The time fields of a record, the end marker and the manifest (read_at_utc: when the numerical settings were read,
+# the manifest's created_at again; without it two captures either side of a second's turn compared unequal, once in CI).
+_TIMES = ("ts", "attempt", "closed_at", "created_at", "read_at_utc")
 
 
 def _untimed(value):
