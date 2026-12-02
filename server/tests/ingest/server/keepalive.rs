@@ -209,3 +209,40 @@ async fn without_keepalive_a_sender_that_stops_answering_keeps_its_stream_open()
     assert_eq!(entry(&server, 0)["stream"], "open");
     drop(put);
 }
+
+/// A stream that carried the rank's end ends the rank there even when its response is dropped before its end: the
+/// end is sent only by the sender, at its own close, and counts once its rows are stored, whatever then becomes of
+/// the connection. Here the sender's connection stops passing anything after the end was taken and before the
+/// half-close, so the server's keepalive closes it: the rank reads `finished` with its end, not `reconnecting`.
+/// The end rides on a batch with a row here (the SDK's is empty), so that its acknowledgement says it was taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_that_carried_the_rank_s_end_ends_the_rank_though_its_response_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with(dir.path(), acked_at_once(60_000), KEEPALIVE).await;
+    let proxy = proxy(&server).await;
+    let mut put = open_at(&proxy.address, RUN, 0, None).await;
+    let declares = |end: i64| world_metadata(0, 1, end).replace('}', ",\"end_version\":1}");
+    put.send_with_metadata(batch(0, 0..10), declares(100)).await;
+    assert_eq!(put.ack().await, Ok(100));
+    let closed = serde_json::json!({"state": "closed", "outcome": "closed"});
+    put.send_with_metadata(
+        batch(0, 10..11),
+        declares(110).replace('}', &format!(",\"rank_end\":{closed}}}")),
+    )
+    .await;
+    assert_eq!(put.ack().await, Ok(110));
+    proxy.frozen.store(true, Ordering::SeqCst);
+    until_within("the stream ended", Duration::from_secs(10), || {
+        entry(&server, 0)["stream"] != "open"
+    })
+    .await;
+    let entry = entry(&server, 0);
+    assert_eq!(
+        (&entry["state"], &entry["stream"], &entry["ended"]),
+        (&serde_json::json!("finished"), &serde_json::json!("finished"), &closed),
+        "{entry}"
+    );
+    let steps = stored_steps(dir.path());
+    assert_eq!(steps.get(&0), Some(&(0..11).collect::<Vec<_>>()));
+    drop(put);
+}
