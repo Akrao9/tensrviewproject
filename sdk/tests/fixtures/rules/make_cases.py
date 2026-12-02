@@ -471,7 +471,11 @@ def evidence_cases():
     with_lr = [{**r, "lr": [3e-3, 3e-4] if r["step"] >= today["step"] else [1e-3, 1e-4]} for r in rows]
     without = [{k: v for k, v in r.items() if k != "lr"} for r in rows]
     assert rows[at - 1]["step"] == today["step"] - 1  # the record it was compared with is the one before
-    assert ev.detect_update_spikes(with_lr) == today == ev.detect_update_spikes(without)  # the rule does not read `lr`
+    # The rule does not read `lr`: it only carries the rate at the flagged step and the one before (`lr`,
+    # `lr_before`), so the incidents are the same without those two keys.
+    def judged(found):
+        return {k: v for k, v in found.items() if k not in ("lr", "lr_before")}
+    assert judged(ev.detect_update_spikes(with_lr)) == judged(today) == judged(ev.detect_update_spikes(without))
     unread = [{"step": i, "grad_norm": 1.0, "grad_norms": {"a": 1.0}, "weight_norms": {"a": 2.0 + 0.01 * i},
                **({"grads_not_read": {"c": "a nested tensor", "b": "on the meta device"}} if i == 0 else {})} for i in range(40)]
     entry = ev.build_evidence(unread, detectors="python")["kind_checks"]["stalled_weights"]
