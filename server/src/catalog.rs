@@ -329,11 +329,6 @@ impl Catalog {
         }))
     }
 
-    /// The catalog's file.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// What was done with the file at start (section 1.5).
     pub fn action(&self) -> StartAction {
         self.action

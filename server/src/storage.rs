@@ -618,12 +618,6 @@ impl Storage {
         }
     }
 
-    /// `runs/<run_id>/run.json` as it was last written, or none if it was never written or is not
-    /// JSON. Read by the catalog's build (`WAVE_AN_CONTRACT.md` section 1.5).
-    pub async fn read_manifest(&self, run_id: &str) -> Result<Option<serde_json::Value>, Error> {
-        self.read_json(&self.manifest_path(run_id)).await
-    }
-
     /// The rank's `incidents.json` as it was last written, or none if it was never written or is not
     /// JSON. Read by the catalog's build.
     pub async fn read_incidents(&self, run_id: &str, rank: i32) -> Result<Option<serde_json::Value>, Error> {

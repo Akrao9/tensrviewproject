@@ -71,15 +71,6 @@ pub struct CatalogStatus {
 }
 
 impl CatalogStatus {
-    /// A server with no catalog.
-    pub fn off() -> Self {
-        Self {
-            state: CatalogState::Off,
-            stale: 0,
-            built_at_ms: None,
-        }
-    }
-
     pub(crate) fn of(shared: &Shared) -> Self {
         use std::sync::atomic::Ordering;
         let built = shared.built_at_ms.load(Ordering::Acquire);

@@ -492,7 +492,7 @@ impl<'de> Deserialize<'de> for Json {
 
 // --- what a read will hold ----------------------------------------------------------------------
 
-/// The least a read reserves of the budget (`http::RESERVE_FLOOR`).
+/// The least a read reserves of the budget: a listing's or a status's body and buffers.
 const RESERVE_FLOOR_BYTES: usize = 64 * 1024;
 
 /// What a page of rows reserves beyond its rows: brackets, token, `stored_through` and `held`.

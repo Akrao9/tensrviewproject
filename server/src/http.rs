@@ -409,9 +409,6 @@ struct HealthSeen {
     said: Option<String>,
 }
 
-/// The least a read reserves of the budget: a listing's or a status's body and buffers.
-pub const RESERVE_FLOOR: usize = 64 * 1024;
-
 /// What a request holds while it is answered: the invariant of the module's "Bounded memory" is that it
 /// waits for the budget holding neither a share of it nor a read permit, so no two requests can each hold
 /// what the other waits for.

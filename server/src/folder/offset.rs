@@ -94,11 +94,6 @@ impl Fingerprint {
         self.length += data.len() as u64;
     }
 
-    /// The bytes fed.
-    pub fn length(&self) -> u64 {
-        self.length
-    }
-
     pub fn identity(&self) -> Identity {
         Identity {
             head: sha256::to_hex(&self.head.clone().finish()),
@@ -174,22 +169,8 @@ impl Resume {
     }
 }
 
-/// Where to read `path` from, given its saved offset object: the saved offset when the file's bytes there
-/// still have the saved identity, else byte 0.
-pub fn resume(path: &FsPath, saved: Option<&Saved>) -> Resume {
-    match std::fs::File::open(path) {
-        Ok(mut file) => resume_on(&mut file, saved),
-        Err(error) => match saved {
-            None => Resume::start(),
-            Some(_) => Resume {
-                not_taken: Some(format!("the file cannot be read at its saved offset: {error}")),
-                ..Resume::start()
-            },
-        },
-    }
-}
-
-/// [`resume`] on an open file, read through its handle.
+/// Where to read an open file from, read through its handle, given its saved offset object: the saved offset
+/// when the file's bytes there still have the saved identity, else byte 0.
 pub fn resume_on(file: &mut std::fs::File, saved: Option<&Saved>) -> Resume {
     let Some(saved) = saved else {
         return Resume::start();

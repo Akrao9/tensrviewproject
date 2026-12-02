@@ -176,8 +176,6 @@ pub enum Step {
     Read(u64),
     /// Every complete line is sent; nothing more to read now.
     CaughtUp,
-    /// The budget of bytes read and not acknowledged is spent: waiting for acknowledgements.
-    Waiting,
     /// The folder says the rank ended; its rows are closed.
     Ended,
     /// The file is not there, or not a regular file.
@@ -726,11 +724,6 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     /// Whether rows are open.
     pub fn has_stream(&self) -> bool {
         self.rows.is_some()
-    }
-
-    /// The open rows, given up (at shutdown, kept until ingest has stopped).
-    pub fn into_stream(self) -> Option<S::Rows> {
-        self.rows
     }
 
     fn say(&mut self, kind: &str, line: String) {
@@ -1780,7 +1773,8 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         !self.pending.is_empty() || self.looking.is_some() || self.suspect.is_some() || self.wait.is_some() || look_owed
     }
 
-    /// Follows the file until `stop` is set, and gives back the rows still open (see [`Self::into_stream`]).
+    /// Follows the file until `stop` is set, and gives back the rows still open (at shutdown, kept until ingest has
+    /// stopped).
     pub async fn run(mut self) -> Option<S::Rows> {
         let mut backoff = self.config.poll;
         let mut stop = self.stop.clone();
