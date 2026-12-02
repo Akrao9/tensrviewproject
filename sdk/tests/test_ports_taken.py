@@ -140,3 +140,27 @@ def test_a_failure_that_is_not_the_port_is_not_retried(tmp_path, monkeypatch):
     script.write_text("import sys\nsys.exit('not the port')\n")
     done = _ports.run_with_a_port(lambda port: [sys.executable, str(script), str(port)], timeout=60)
     assert done.returncode != 0 and len(calls) == 1
+
+
+def test_a_retry_starts_from_what_was_there_before_the_failed_attempt(tmp_path, monkeypatch):
+    """What the failed attempt made under the folders given is removed before the next; what was there before stays."""
+    ports = iter(range(2001, 2100))
+    monkeypatch.setattr(_ports, "free_port", lambda: next(ports))
+    (tmp_path / "keep.txt").write_text("before")
+    (tmp_path / "old").mkdir()
+    out = tmp_path / "out"
+    seen: list[list[str]] = []
+
+    def attempt(port: int) -> int:
+        seen.append(sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")))
+        if len(seen) == 1:
+            (out / "rank0").mkdir(parents=True)
+            (out / "rank0" / "result.json").write_text("{}")
+            (tmp_path / "old" / "new.txt").write_text("made")
+            (tmp_path / "keep.txt").write_text("changed")
+            raise _ports.PortTaken("EADDRINUSE")
+        return port
+
+    assert _ports.with_a_port(attempt, folders=[tmp_path]) == 2002
+    assert seen[1] == seen[0] == ["keep.txt", "old"]
+    assert (tmp_path / "keep.txt").read_text() == "changed"  # a file that was there is left as the attempt left it

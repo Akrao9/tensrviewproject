@@ -75,7 +75,8 @@ def _ranks(tmp_path: Path, world: int, body: str, plan: dict | None = None) -> l
     plan = plan or {}
     if not plan.get("port"):
         return _ranks_once(tmp_path, world, body, plan)
-    return with_a_port(lambda port: _ranks_once(tmp_path, world, body, {**plan, "port": port}), first=plan["port"])
+    return with_a_port(lambda port: _ranks_once(tmp_path, world, body, {**plan, "port": port}), first=plan["port"],
+                       folders=[tmp_path])
 
 
 def _ranks_once(tmp_path: Path, world: int, body: str, plan: dict) -> list[dict]:

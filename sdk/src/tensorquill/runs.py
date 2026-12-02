@@ -1902,9 +1902,10 @@ def _dropped_text(dropped: Mapping[str, Any]) -> str:
 
 def _status_clock_cell(view: Mapping[str, Any]) -> dict[str, Any] | None:
     """What the view found of a status whose time disagreed with this reader's clock (`evidence.read_status_once`):
-    the reason's `clock` with its `detail`, from `clocks_disagree` or `status_old`; None when it found nothing."""
+    the reason's `clock` with its `detail`, from `clocks_disagree`, `status_rewritten` or `status_old`; None when it
+    found nothing."""
     for reason in (view.get("run_state") or {}).get("reasons") or ():
-        if isinstance(reason, Mapping) and reason.get("code") in ("clocks_disagree", "status_old") \
+        if isinstance(reason, Mapping) and reason.get("code") in ("clocks_disagree", "status_rewritten", "status_old") \
                 and isinstance(reason.get("clock"), Mapping):
             return {**reason["clock"], "code": reason["code"], "detail": reason.get("detail")}
     return None

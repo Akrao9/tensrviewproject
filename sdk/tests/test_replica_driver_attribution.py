@@ -524,7 +524,7 @@ def _run(world: int, *argv: str, extra_path: Path | None = None,
         lambda port: [sys.executable, "-m", "torch.distributed.run", f"--nproc-per-node={world}", "--master-addr",
                       "127.0.0.1", "--master-port", str(port), str(SDK / "examples" / "replica_check.py"), "--cpu",
                       *argv],
-        timeout=300, env=env, cwd=SDK,
+        timeout=300, env=env, cwd=SDK, folders=[out],
     )
     found = [json.loads(p.read_text()) for p in out.glob("*/verdict.json")]
     assert len(found) == 1, done.stdout + done.stderr

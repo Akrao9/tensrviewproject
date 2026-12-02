@@ -408,3 +408,62 @@ def test_a_real_server_read_by_a_reader_ten_minutes_ahead(tmp_path, monkeypatch)
         assert old["clock"]["found"] == "not_rewritten" and view["run_state"]["state"] == "unknown"
     finally:
         sender.close()
+
+
+# --- what a rewrite says when there is no offset to say, and a stop while watched -------------------------------------
+
+
+def _write(run: Path, **change):
+    def write() -> None:
+        path = run / "watchdog.json"
+        status = json.loads(path.read_text())
+        status.update(change)
+        path.write_text(json.dumps(status))
+    return write
+
+
+def test_a_status_merely_late_and_written_again_says_so_and_not_that_the_clocks_disagree(tmp_path, monkeypatch):
+    """The clocks agree; the status was 10 s old (past twice its 3 s refresh period) and is written again 1.2 s into
+    the look: late, not a clock 0 s off."""
+    clock = _Clock(0.0)
+    run = _run_folder(tmp_path, clock, refresh=3.0, age=10.0)
+    clock.writes = [(1.2, _rewrite(run, clock))]
+    monkeypatch.setattr(ev, "time", clock)
+    view = ev.all_ranks_evidence(run)
+    assert not {"clocks_disagree", "status_old"} & set(_codes(view)), view["run_state"]
+    said = _reason(view, "status_rewritten")
+    assert said["state"] == "healthy" and said["clock"]["how"] == "late"
+    assert "was late" in said["detail"] and "writing it again" in said["detail"] and "ahead" not in said["detail"]
+    assert "about 0 s" not in json.dumps(view)
+    assert "was late" in ev.run_state_line(view)
+
+
+def test_a_server_that_stops_cleanly_while_watched_reads_stopped_and_nothing_of_the_clocks(tmp_path, monkeypatch):
+    clock = _Clock(TEN_MINUTES)
+    run = _run_folder(tmp_path, clock, refresh=1.0)
+    clock.writes = [(0.4, lambda: _write(run, summary="server_stopped", server_running=False,
+                                         written_at_ms=int(clock.server() * 1000))())]
+    monkeypatch.setattr(ev, "time", clock)
+    view = ev.all_ranks_evidence(run)
+    assert "server_stopped" in _codes(view) and view["run_state"]["state"] == "unknown"
+    assert not {"clocks_disagree", "status_rewritten", "status_old"} & set(_codes(view)), view["run_state"]
+    assert "writing it" not in json.dumps(view) and "status_clock" not in view["watchdog"]
+    assert sum(clock.slept) < 0.6  # it stopped watching at the write
+
+
+def test_a_rewrite_whose_time_went_back_says_that_and_no_offset(tmp_path, monkeypatch):
+    clock = _Clock(TEN_MINUTES)
+    run = _run_folder(tmp_path, clock, refresh=1.0)
+    before = json.loads((run / "watchdog.json").read_text())["written_at_ms"]
+    clock.writes = [(0.4, _write(run, written_at_ms=before - 60_000))]
+    monkeypatch.setattr(ev, "time", clock)
+    view = ev.all_ranks_evidence(run)
+    assert not {"clocks_disagree", "status_old"} & set(_codes(view)), view["run_state"]
+    said = _reason(view, "status_rewritten")
+    assert said["clock"]["how"] == "time_went_back" and said["clock"]["reader_ahead_seconds"] is None
+    assert said["clock"]["written_at_ms_before"] == before
+    assert "went back" in said["detail"] and "about" not in said["detail"]
+    # The same through a second look that saw the change, with no new wait.
+    slept = sum(clock.slept)
+    again = ev.all_ranks_evidence(run)
+    assert _reason(again, "status_rewritten")["clock"]["how"] == "time_went_back" and sum(clock.slept) == slept

@@ -241,7 +241,7 @@ def test_an_interrupted_trainer_on_two_ranks_under_torchrun(tmp_path, how, who):
     done = run_with_a_port(  # run again on a new port when torchrun's agent found it taken (`_ports`)
         lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
                       "--master-port", str(port), str(script), how, who],
-        cwd=tmp_path, env=env, timeout=300,
+        cwd=tmp_path, env=env, timeout=300, folders=[tmp_path],
     )
     said = done.stdout + done.stderr
     run = f"run-{how}"

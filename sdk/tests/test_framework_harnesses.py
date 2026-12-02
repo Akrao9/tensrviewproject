@@ -145,7 +145,7 @@ def _torchrun(tmp_path, *args):
         lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node", "2", "--master-addr",
                       "127.0.0.1", "--master-port", str(port), str(EXAMPLES / "trainer_ddp_check.py"), "--toy",
                       "--steps", "120", "--seed-step", "60", "--log-every", "10", "--probe-every", "40", *args],
-        cwd=tmp_path, env=_env(), timeout=300)
+        cwd=tmp_path, env=_env(), timeout=300, folders=[tmp_path])
 
 
 @needs_distributed

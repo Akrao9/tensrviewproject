@@ -991,7 +991,7 @@ def _torchrun(world: int, *argv: str, timeout: float = 240) -> subprocess.Comple
         lambda port: [sys.executable, "-m", "torch.distributed.run", f"--nproc-per-node={world}", "--master-addr",
                       "127.0.0.1", "--master-port", str(port), str(SDK / "examples" / "replica_check.py"), "--cpu",
                       *argv],
-        timeout=timeout, env=env, cwd=SDK,
+        timeout=timeout, env=env, cwd=SDK, folders=[argv[argv.index("--out") + 1]] if "--out" in argv else [],
     )
 
 
@@ -1030,7 +1030,7 @@ def test_the_driver_needs_no_numpy(tmp_path):
         lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
                       "--master-port", str(port), str(SDK / "examples" / "replica_check.py"), "--cpu",
                       "--out", str(out), "--steps", "16", "--step-seconds", "0.2", "--hold-rank", "1"],
-        timeout=240, env=env, cwd=SDK,
+        timeout=240, env=env, cwd=SDK, folders=[out],
     )
     assert "Numpy is not available" not in done.stdout + done.stderr, done.stdout + done.stderr
     [verdict] = [json.loads(q.read_text()) for q in out.glob("*/verdict.json")]

@@ -15,9 +15,11 @@ their own copy of the same rule.
 
 from __future__ import annotations
 
+import shutil
 import socket
 import subprocess
-from typing import Any, Callable, Sequence, TypeVar
+from pathlib import Path
+from typing import Any, Callable, Iterable, Sequence, TypeVar
 
 import pytest
 
@@ -44,16 +46,42 @@ def port_taken(said: str) -> bool:
     return any(words in said for words in PORT_TAKEN)
 
 
-def with_a_port(attempt: Callable[[int], T], *, first: int | None = None, tries: int = TRIES) -> T:
+def _paths(folders: Sequence[Path]) -> set[Path]:
+    """Every path under `folders`, the folders among them, that exists now."""
+    found: set[Path] = set()
+    for folder in folders:
+        if folder.exists() or folder.is_symlink():
+            found.add(folder)
+            if folder.is_dir() and not folder.is_symlink():
+                found.update(folder.rglob("*"))
+    return found
+
+
+def _clear_new(before: set[Path], folders: Sequence[Path]) -> None:
+    """Remove what was made under `folders` since `before` was taken, deepest first. A file that was there before and
+    was changed is left as it is."""
+    for path in sorted(_paths(folders) - before, key=lambda p: len(p.parts), reverse=True):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+
+
+def with_a_port(attempt: Callable[[int], T], *, first: int | None = None, tries: int = TRIES,
+                folders: Iterable[str | Path] = ()) -> T:
     """`attempt(port)`, made again with a new port while it raises `PortTaken`, `tries` attempts in all; the first
-    attempt takes `first` when given. Any other outcome, a failure among them, is the attempt's own. Fails the test
-    when the port was taken every time."""
+    attempt takes `first` when given. Before an attempt is made again, what the failed one made under `folders`
+    (its work folder, its output folder) is removed, so the next attempt starts as the first did. Any other outcome,
+    a failure among them, is the attempt's own. Fails the test when the port was taken every time."""
     said = ""
+    watched = [Path(folder) for folder in folders]
     for n in range(tries):
+        before = _paths(watched)
         try:
             return attempt(first if n == 0 and first is not None else free_port())
         except PortTaken as taken:
             said = str(taken)
+            _clear_new(before, watched)
     pytest.fail(f"the store's port was taken {tries} times in a row (another process took each between its choice and"
                 f" the listen); the last said: {said[-2000:]}")
 
@@ -71,12 +99,14 @@ def communicate(procs: Sequence[subprocess.Popen], timeout: float) -> list[str]:
     return [first] + [(proc.communicate(timeout=timeout)[0] or "") for proc in procs[1:]]
 
 
-def run_with_a_port(argv: Callable[[int], list[str]], **run: Any) -> subprocess.CompletedProcess:
+def run_with_a_port(argv: Callable[[int], list[str]], *, folders: Iterable[str | Path] = (),
+                    **run: Any) -> subprocess.CompletedProcess:
     """`subprocess.run(argv(port), **run)` with `capture_output` (a torchrun command whose `--master-port` is
-    `port`), run again on a new port when it failed because the port was taken."""
+    `port`), run again on a new port when it failed because the port was taken, after what it made under `folders`
+    was removed (`with_a_port`)."""
     def attempt(port: int) -> subprocess.CompletedProcess:
         done = subprocess.run(argv(port), capture_output=True, text=True, **run)
         if done.returncode != 0 and port_taken((done.stdout or "") + (done.stderr or "")):
             raise PortTaken((done.stdout or "")[-2000:] + (done.stderr or "")[-2000:])
         return done
-    return with_a_port(attempt)
+    return with_a_port(attempt, folders=folders)

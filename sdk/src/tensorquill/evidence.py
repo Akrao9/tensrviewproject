@@ -5873,6 +5873,8 @@ def _written(status: Mapping[str, Any]) -> str:
     nothing when it gives no time (`status_time_ms`)."""
     clock = _status_clock(status)
     ahead = clock.get("reader_ahead_seconds") if clock is not None else None
+    if clock is not None and clock.get("found") == "rewritten" and clock.get("how", "offset") != "offset":
+        return " (written again while this reader watched it)"
     if clock is not None and clock.get("found") == "rewritten" and isinstance(ahead, (int, float)):
         return (f" (written again while this reader watched it; this reader's clock is about {abs(ahead):.0f} s"
                 f" {'ahead of' if ahead >= 0 else 'behind'} the server's)")
@@ -6311,8 +6313,9 @@ def run_state(
     version does not know among them, to `incidents`. Codes are stable: `incidents`;
     `no_steps`, `report_not_current`, `ranks_unknown`, `status_old`, `server_stopped`,
     `status_summary`, `capture_stopped`, `rank_state_unknown`; `no_status`, `liveness_not_checked`,
-    `not_checked`, `clocks_disagree`; `observations`. `status_old` and `clocks_disagree` carry `clock` when the status was
-    read by a single look (`read_status_once`); `clocks_disagree` is `healthy` (listed) or `degraded`. `ranks_unknown` lists the lowest `LISTED_RANKS` (1,000) of its ranks and counts
+    `not_checked`, `clocks_disagree`, `status_rewritten`; `observations`. `status_old`, `clocks_disagree` and
+    `status_rewritten` carry `clock` when the status was read by a single look (`read_status_once`); `clocks_disagree` is
+    `healthy` (listed) or `degraded`, `status_rewritten` (late, or its time went back) `healthy`. `ranks_unknown` lists the lowest `LISTED_RANKS` (1,000) of its ranks and counts
     the others in `ranks_omitted`, written only when some are left out; its `detail` gives the whole
     count, as the server's (lane AS-1).
 
@@ -6445,7 +6448,7 @@ def run_state_line(evidence: Mapping[str, Any]) -> str | None:
     state = found.get("state")
     deciding = [r["detail"] for r in found.get("reasons") or () if r.get("state") == state]
     # The clocks' disagreement is said whatever decides the state (`read_status_once`).
-    deciding += [r["detail"] for r in found.get("reasons") or () if r.get("code") == "clocks_disagree"
+    deciding += [r["detail"] for r in found.get("reasons") or () if r.get("code") in ("clocks_disagree", "status_rewritten")
                  and r.get("state") != state]
     fresh = freshness_text(evidence.get("freshness"))
     return f"Run state: {state}" + (f" ({'; '.join(deciding)})" if deciding else "") + (f"; {fresh}" if fresh else "")
@@ -6686,7 +6689,8 @@ class _StatusLooks:
             entry = self._seen.get(path)
             if entry is None or entry["key"] != key:
                 after = entry["last"] if entry is not None and at - entry["last"] <= window else None
-                entry = {"key": key, "first": at, "last": at, "after": after}
+                entry = {"key": key, "first": at, "last": at, "after": after,
+                         "before": entry["key"] if entry is not None else None}
                 self._seen.pop(path, None)
                 if len(self._seen) >= self.LIMIT:
                     self._seen.pop(next(iter(self._seen)))
@@ -6758,8 +6762,28 @@ def _looked(path: Path, status: dict[str, Any]) -> dict[str, Any]:
                         "refresh_seconds": refresh, "watched_seconds": round(watched, 1), **({"why": why} if why else {})}
         return looked
 
+    def rewritten(latest: dict[str, Any], before: Any, watched: float) -> dict[str, Any]:
+        """A status seen to change, said by what is true of its time: `how` is `offset` (written near now by a clock
+        off this reader's by about `reader_ahead_seconds`), `late` (written again within the refresh period of
+        this reader's now, at least 1 s: it was late, and the clocks agree as far as this look can tell),
+        `time_went_back` (its new time is before the one it replaced: no offset is said) or `no_time`."""
+        stamp = status_time_ms(latest.get("written_at_ms"))
+        earlier = None if before is _StatusLooks._NAN else status_time_ms(before)
+        if stamp is None:
+            how, ahead = "no_time", None
+        elif earlier is not None and stamp < earlier:
+            how, ahead = "time_went_back", None
+        else:
+            ahead = time.time() - stamp / 1000.0
+            how = "late" if abs(ahead) < max(refresh, 1.0) else "offset"
+        looked = found("rewritten", latest, ahead, watched)
+        looked.clock["how"] = how  # type: ignore[index]
+        if how == "time_went_back":
+            looked.clock["written_at_ms_before"] = before  # type: ignore[index]
+        return looked
+
     if entry["after"] is not None and now - entry["after"] <= window:
-        return found("rewritten", status, off, now - entry["after"])  # seen to change by an earlier look
+        return rewritten(status, entry["before"], now - entry["after"])  # seen to change by an earlier look
     if now - entry["first"] >= bound:
         return found("not_rewritten", status, off, now - entry["first"])  # seen unchanged for long enough already
     left = _STATUS_WAIT_LEFT.get()
@@ -6783,8 +6807,9 @@ def _looked(path: Path, status: dict[str, Any]) -> dict[str, Any]:
                 continue
             seen = time.monotonic()
             _STATUS_LOOKS.note(name, latest, seen, window)
-            stamp = status_time_ms(latest.get("written_at_ms"))
-            return found("rewritten", latest, None if stamp is None else time.time() - stamp / 1000.0, seen - started)
+            if latest.get("server_running") is not True or latest.get("summary") in ("finished", "server_stopped"):
+                return latest  # the server stopped, or the run finished, while watched: that status says it all
+            return rewritten(latest, entry["key"], seen - started)
         _STATUS_LOOKS.note(name, status, time.monotonic(), window)
         return found("not_rewritten", status, off, time.monotonic() - entry["first"])
     finally:
@@ -6815,12 +6840,26 @@ def _status_old_words(age: float, clock: Mapping[str, Any] | None) -> str:
 
 
 def _clock_reason(clock: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """The `clocks_disagree` reason of a status read by a single look: listed (`healthy`) when it was written again
-    while watched, `degraded` when it was written ahead of this reader's clock and not watched (whether its server
+    """The `clocks_disagree` or `status_rewritten` reason of a status read by a single look: `status_rewritten`
+    (listed) when it was written again with no offset of the clocks to say (late, its time gone back, no time);
+    `clocks_disagree` listed (`healthy`) when it was written again near now by a clock off this reader's, `degraded` when it was written ahead of this reader's clock and not watched (whether its server
     still runs cannot be told from its time); None otherwise (an old status says it in `status_old`)."""
     if clock is None:
         return None
     ahead = clock.get("reader_ahead_seconds")
+    if clock.get("found") == "rewritten" and clock.get("how", "offset") != "offset":
+        # Written again, and no offset of the clocks to say (`_looked`): listed, deciding nothing.
+        watched, refresh = clock.get("watched_seconds"), clock.get("refresh_seconds")
+        said = {
+            "late": f"the server's status was late (older than twice its refresh period of {refresh:g} s) and was"
+                    f" written again {watched:g} s into this look: its server is writing it again",
+            "time_went_back": f"the server's status changed {watched:g} s into this look, but the time it gives went"
+                              f" back (written_at_ms {clock.get('written_at_ms_before')} before): something is writing it,"
+                              " and its time says nothing of how this reader's clock and the server's compare",
+            "no_time": f"the server's status changed {watched:g} s into this look and gives no time: something is"
+                       " writing it",
+        }.get(str(clock.get("how")))
+        return None if said is None else _reason("healthy", "status_rewritten", said, clock=dict(clock))
     if clock.get("found") == "rewritten":
         if not isinstance(ahead, (int, float)):
             return None

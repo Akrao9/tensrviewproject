@@ -48,7 +48,8 @@ def test_the_hang_is_real_bounded_and_every_process_is_gone(tmp_path):
     out = tmp_path / "fr"
     # Run again on a new port when its torchrun found the port taken (`_ports`).
     done = run_with_a_port(lambda port: [sys.executable, str(EXAMPLES / "flight_recorder_hang_check.py"), "--cpu",
-                                         "--out", str(out), "--master-port", str(port)], env=_env(), timeout=240)
+                                         "--out", str(out), "--master-port", str(port)], env=_env(), timeout=240,
+                           folders=[out])
     result = json.loads((out / "result.json").read_text())
     assert result["backend"] == "gloo" and result["dump"] == "on-request"
     assert result["hang_established"] is True, done.stdout
@@ -153,7 +154,7 @@ def stub_run(tmp_path_factory):
         lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=3", "--master-addr", "127.0.0.1",
                       "--master-port", str(port), str(EXAMPLES / "fault_injection_check_entry.py"),
                       "--lm-resiliency", str(root), "--cpu-stub", "--artifact-dir", str(artifacts)],
-        env=_env(), timeout=240)
+        env=_env(), timeout=240, folders=[artifacts])
     assert done.returncode == 0, done.stdout + done.stderr
     return artifacts
 

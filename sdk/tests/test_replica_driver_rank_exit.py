@@ -72,7 +72,7 @@ def _run(tmp_path: Path, case: str) -> tuple[subprocess.CompletedProcess, Path]:
         lambda port: [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node=2", "--master-addr", "127.0.0.1",
                       "--master-port", str(port), str(wrapper), "--cpu", "--out", str(out), "--steps", "16",
                       "--step-seconds", "0.2", "--hold-rank", "1"],
-        timeout=300, env=env, cwd=SDK,
+        timeout=300, env=env, cwd=SDK, folders=[out],
     )
     return done, out
 

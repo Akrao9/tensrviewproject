@@ -127,7 +127,7 @@ def _two_ranks(tmp_path: Path, plan: dict, launcher: dict[str, str]) -> list[dic
     """Both ranks' results. Through a TCPStore (`tcp` in `plan`), the ranks are started again on a new port when
     another process took it between its choice and rank 0's listen (`_ports`)."""
     if plan.get("tcp"):
-        return with_a_port(lambda port: _two_ranks_once(tmp_path, plan, launcher, f"tcp:{port}"))
+        return with_a_port(lambda port: _two_ranks_once(tmp_path, plan, launcher, f"tcp:{port}"), folders=[tmp_path])
     return _two_ranks_once(tmp_path, plan, launcher, str(tmp_path / "store"))
 
 
