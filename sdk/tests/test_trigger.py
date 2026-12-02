@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 import tensorquill
-from tensorquill.evidence import detect_watchdog_incidents, main, watch
+from tensorquill.evidence import detect_watchdog_incidents, main, watch, write_evidence
 from tensorquill.trigger import STALL_KINDS, Trigger, state_path_for
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -94,6 +94,25 @@ def _settle(trigger, done, seconds=20.0):
 
 
 # --- The done test, and once per incident ------------------------------------------------------
+
+
+def test_a_nul_in_a_record_s_run_id_does_not_stop_the_command(tmp_path, hook):
+    """No environment value can hold a NUL: one in the run ID kept the command from starting at every try
+    (until Dec 2, 2026, "embedded null byte"). It is left out of the environment; the payload keeps it."""
+    command, calls = hook
+    capture = tmp_path / "nul.rank0.jsonl"
+    _write(capture, [{**r, "run_id": "a\x00b"} for r in _with(_records(range(8)), 5, **NAN)])
+    said = []
+    trigger = Trigger(command(), log=said.append)
+    out = tmp_path / "nul.evidence.json"
+    evidence = tensorquill.build_evidence(capture)
+    trigger.look(evidence, write_evidence(evidence, out), rank=0)
+    assert _settle(trigger, lambda: len(calls()) == 1), said
+    trigger.close(wait=10)
+    [call] = calls()
+    assert call["env"]["TENSORQUILL_RUN_ID"] == "ab" and call["payload"]["run_id"] == "a\x00b"
+    assert "\x00" not in "".join(call["env"].values())
+    assert not any("could not be started" in line for line in said), said
 
 
 def test_a_planted_failure_in_a_growing_file_starts_the_command_once(tmp_path, hook, capsys):

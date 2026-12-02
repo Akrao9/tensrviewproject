@@ -835,8 +835,7 @@ class Trigger:
         entry = delivery["command"]
         entry["attempts"] += 1
         payload = self._payload(delivery, unit, "command")
-        environment = {
-            **os.environ,
+        given = {
             "TENSORQUILL_EVIDENCE": payload["evidence"],
             "TENSORQUILL_RUN_ID": payload["run_id"],
             "TENSORQUILL_INCIDENT_ID": payload["id"],
@@ -845,9 +844,12 @@ class Trigger:
             "TENSORQUILL_INCIDENT_CLASS": str(payload["class"] or ""),
             "TENSORQUILL_INCIDENT_STEP": "" if payload["step"] is None else str(payload["step"]),
             "TENSORQUILL_INCIDENT_RANKS": _rank_ranges(payload["ranks"]),
-            "TENSORQUILL_INCIDENT_SUMMARY": str(payload["summary"]).replace("\x00", ""),
+            "TENSORQUILL_INCIDENT_SUMMARY": str(payload["summary"]),
             "TENSORQUILL_INCIDENT_ASSESSMENT": str(payload["assessment"] or ""),
         }
+        # No environment value can hold a NUL (the command would not start at all): one in a record's run ID,
+        # a kind or a path is left out here. The payload on standard input keeps every value as it is.
+        environment = {**os.environ, **{name: str(value).replace("\x00", "") for name, value in given.items()}}
         try:
             # From a file, not a pipe: a command that never reads its input must not block the watcher.
             with tempfile.TemporaryFile() as stdin:
