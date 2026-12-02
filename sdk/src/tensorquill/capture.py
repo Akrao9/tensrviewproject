@@ -2196,6 +2196,7 @@ class Session:
         self._replica_unread_here: dict[str, str] = {}
         self._replica_unread_said: set[str] = set()
         self._spread_shape_said = False  # a precomputed table of the wrong shape was warned of
+        self._lr_on_device_said = False  # a step(lr=...) on a device was warned of (`_given_rates`)
         self._counts = {
             name: torch.zeros(_count_width(spec), dtype=torch.int64, device=self.device)
             for name, spec in self._routers.items()
@@ -4153,7 +4154,9 @@ class Session:
         of the weights (DeepSpeed ZeRO, Megatron-LM). A `torch.amp.GradScaler`, which skips
         `optimizer.step()` on overflow, needs neither: pass it to `init` as `scaler=` and the
         step ends at `scaler.update()`. Pass `lr` (one value per parameter group, or a single
-        value) to record the learning rate.
+        value: a number, a NumPy float or a 0-d tensor on the CPU) to record the learning rate. A
+        tensor that is not on the CPU, alone or in the sequence, is not read, since reading it would
+        wait for the device: the step's record has no `lr`, and that is said once.
 
         `step` numbers this step as `log`'s `step=` does: an integer of 0 to 2**63 - 1 (a NumPy
         integer is taken as one). A bool, a float, a tensor or anything else that is not an integer
@@ -4192,7 +4195,15 @@ class Session:
             # it), and a bool, a float, a negative number or one past Int64 raises (each was written,
             # and every reader then refused the whole file).
             step = _explicit_step(step, "session.step(step=...): step")
-        rates = None if lr is None else [float(lr)] if isinstance(lr, (int, float)) else [float(v) for v in lr]
+        rates = _given_rates(lr)
+        if rates is _ON_A_DEVICE:
+            rates = None
+            if not self._lr_on_device_said:
+                self._lr_on_device_said = True
+                _warn("TensorQuill does not record a learning rate passed to session.step(lr=...) as a tensor that "
+                      "is not on the CPU: reading it would make this thread wait for the device. The steps given one "
+                      "have no lr in their record. Pass it as a Python float, or as a tensor on the CPU.",
+                      stacklevel=3)
         try:
             if not self._grads_recorded and self._should_record_grads():
                 self.record_grads()
@@ -6756,6 +6767,31 @@ def _not_adam(optimizer: Any) -> str | None:
         f"{name} is not Adam or AdamW: the update size is worked out from the two moments Adam keeps "
         "(exp_avg and exp_avg_sq), which this optimizer does not have"
     )
+
+
+# What `_given_rates` returns for a learning rate that is a tensor on a device: left out, never read.
+_ON_A_DEVICE: Any = object()
+
+
+def _given_rates(lr: Any) -> Any:
+    """`Session.step`'s `lr=` as a list of floats, on the training thread, decided from types and
+    devices before any value is read. None for None. One value for a single number (any
+    `numbers.Real`, so a NumPy float32 too, and a bool as it was) or anything of no dimension (a CPU
+    0-d tensor, a 0-d NumPy array); one value an entry for a sequence or a CPU tensor of one dimension.
+    `_ON_A_DEVICE` when the tensor, or any entry, is a tensor not on the CPU: reading it would wait
+    for the device (a sync), so the step's learning rate is left out, as `_learning_rates` leaves out a
+    capturable optimizer's. What is not a number raises the `TypeError` or `ValueError` of
+    `float()` or iteration, as before."""
+    if lr is None:
+        return None
+    if isinstance(lr, torch.Tensor) and lr.device.type != "cpu":
+        return _ON_A_DEVICE
+    if isinstance(lr, numbers.Real) or getattr(lr, "ndim", None) == 0:
+        return [float(lr)]
+    values = list(lr)
+    if any(isinstance(v, torch.Tensor) and v.device.type != "cpu" for v in values):
+        return _ON_A_DEVICE
+    return [float(v) for v in values]
 
 
 def _learning_rates(optimizer: Any) -> list[float] | None:

@@ -4,11 +4,13 @@
 written as it came and JSON could not hold it, so capture stopped and the file had no line; a float,
 a bool, a negative number or one past Int64 was written, and every reader then refused the whole
 file. `log(step=)`, `init(start_step=)` and `step(step=)` take at most 2**63 - 1, the most the step
-column's Int64 holds.
+column's Int64 holds. `step(lr=...)` takes a single NumPy float or a CPU 0-d tensor as one value,
+where it raised `TypeError` into training, and leaves a tensor that is not on the CPU unread.
 """
 
 from __future__ import annotations
 
+import logging
 import numbers
 import warnings
 
@@ -36,7 +38,18 @@ class _Index:
     __index__ = __int__
 
 
+class _Real:
+    """A number that is not a `float`, as a NumPy float32 is: `numbers.Real`, and not iterable."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __float__(self):
+        return self.value
+
+
 numbers.Integral.register(_Index)
+numbers.Real.register(_Real)
 
 
 def _session(sink):
@@ -154,3 +167,56 @@ def test_init_refuses_a_start_step_past_int64_before_anything_is_opened(tmp_path
     with pytest.raises(ValueError, match=r"^start_step must be at most " + str(MOST)):
         tensorquill.init(nn.Linear(2, 2), run_id="r", heartbeat_seconds=None, start_step=MOST + 1)
     assert list(tmp_path.iterdir()) == []
+
+
+# ---- step(lr=...) --------------------------------------------------------------------------------
+
+
+def _lr_of(**step):
+    sink = MemorySink()
+    model, session = _session(sink)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing raises into training under `python -W error`
+        _train(model, session, **step)
+        _train(model, session, **step)
+    session.close()
+    return [r.get("lr") for r in sink.records]
+
+
+@pytest.mark.parametrize("given", [_Real(0.25), torch.tensor(0.25), [torch.tensor(0.25)], 0.25, [0.25]],
+                         ids=["real", "cpu-0d", "list-of-cpu-0d", "float", "list"])
+def test_a_single_learning_rate_is_one_value(given):
+    assert _lr_of(lr=given) == [[0.25], [0.25]]
+
+
+def test_a_numpy_float32_learning_rate_is_one_value():
+    np = pytest.importorskip("numpy")
+    assert _lr_of(lr=np.float32(0.5)) == [[0.5], [0.5]]
+    assert _lr_of(lr=np.array(0.5)) == [[0.5], [0.5]]
+
+
+@pytest.mark.parametrize("given", [torch.tensor(0.25, device="meta"), [0.5, torch.tensor(0.25, device="meta")]],
+                         ids=["alone", "in-a-list"])
+def test_a_learning_rate_on_a_device_is_not_read_and_said_once(given, caplog):
+    """A tensor that is not on the CPU is never read (that would be a device sync; meta stands in for a
+    GPU here, as reading it raises): the records have no `lr`, and it is said once, logged under the
+    error filter as every capture warning is."""
+    with caplog.at_level(logging.WARNING, logger="tensorquill"):
+        assert _lr_of(lr=given) == [None, None]
+    said = [r.getMessage() for r in caplog.records if "session.step(lr=...)" in r.getMessage()]
+    assert len(said) == 1 and "not on the CPU" in said[0]
+
+
+def test_a_learning_rate_that_is_no_number_is_still_refused_at_the_call():
+    sink = MemorySink()
+    model, session = _session(sink)
+    try:
+        model(torch.ones(1, 2)).sum().backward()
+        with pytest.raises(ValueError):
+            session.step(lr="not a number")
+        with pytest.raises(TypeError):
+            session.step(lr=object())
+        session.step(lr=0.1)
+    finally:
+        session.close()
+    assert [r["lr"] for r in sink.records] == [[0.1]]
