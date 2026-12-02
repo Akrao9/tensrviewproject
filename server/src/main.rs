@@ -160,7 +160,8 @@ struct Args {
     keepalive_seconds: f64,
     /// A PING not answered within this long closes the sender's connection (and TCP probes take about as long).
     /// A sender stopped whole for longer (SIGSTOP, a debugger that stops every thread) is found gone and sends again
-    /// from its offset when it goes on.
+    /// from its offset when it goes on. A timeout longer than --keepalive-seconds is taken as it is: one PING is
+    /// outstanding at a time, so a sender gone is found the interval and then the timeout after it last sent.
     #[arg(long, default_value_t = 20.0, value_parser = seconds)]
     keepalive_timeout_seconds: f64,
     /// A run with no stream open, whose ranks have all been disconnected or finished for this many hours,
@@ -184,8 +185,8 @@ enum Command {
     Protocol,
 }
 
-/// A number of seconds the server can hold as a duration: finite, zero or more, and not more
-/// than `Duration` holds. A flag that is not one is refused with its name, where it panicked
+/// A number of seconds the server can hold as a duration: finite, zero or more, and at most ten
+/// years (`MAX_FLAG_SECONDS`). A flag that is not one is refused with its name, where it panicked
 /// with exit code 101 (RS15).
 fn seconds(text: &str) -> Result<f64, String> {
     let value: f64 = text
@@ -211,10 +212,21 @@ fn hours(text: &str) -> Result<f64, String> {
     duration(value * 3600.0).map(|_| value)
 }
 
+/// The longest duration any flag takes, ten years of 365 days (315,360,000 s; 87,600 for `--abandon-hours`), and so
+/// also what is derived from one (three times `--watchdog-seconds`). Longer values passed the checks before Dec 2, 2026
+/// and could not be added to the clock: `--keepalive-seconds 1e19` made every connection panic inside hyper, and a
+/// window that large read as one that had already passed.
+const MAX_FLAG_SECONDS: f64 = 10.0 * 365.0 * 24.0 * 3600.0;
+
 fn duration(seconds: f64) -> Result<Duration, String> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(format!(
             "{seconds} is not a duration: give a finite number, zero or more"
+        ));
+    }
+    if seconds > MAX_FLAG_SECONDS {
+        return Err(format!(
+            "{seconds} seconds is longer than the server takes: at most ten years ({MAX_FLAG_SECONDS} s)"
         ));
     }
     Duration::try_from_secs_f64(seconds).map_err(|_| format!("{seconds} seconds is longer than the server can hold"))
@@ -1265,11 +1277,23 @@ mod tests {
         for bad in ["NaN", "-1", "1e300", "1e16"] {
             assert!(hours(bad).is_err(), "{bad}");
         }
+        // Ten years and no more, for every flag: a longer duration cannot always be added to the clock.
+        assert_eq!(seconds("315360000"), Ok(315_360_000.0));
+        assert_eq!(hours("87600"), Ok(87_600.0));
+        for bad in ["315360000.5", "1e12", "1e19"] {
+            assert!(seconds(bad).unwrap_err().contains("at most ten years"), "{bad}");
+        }
+        assert!(hours("87600.1").is_err());
         // Valid alone, too long once three times it is taken (the status refresh).
-        assert_eq!(seconds("1e19"), Ok(1e19));
-        assert!(flag("--watchdog-seconds", 1e19 * 3.0)
+        assert_eq!(seconds("2e8"), Ok(2e8));
+        assert!(flag("--watchdog-seconds", 2e8 * 3.0)
             .unwrap_err()
             .starts_with("--watchdog-seconds"));
+        // Each made every Flight connection panic in hyper (its PING deadline overflowed the clock).
+        assert!(keepalive(1e19, 20.0).unwrap_err().starts_with("--keepalive-seconds"));
+        assert!(keepalive(30.0, 1e19)
+            .unwrap_err()
+            .starts_with("--keepalive-timeout-seconds"));
     }
 
     #[test]

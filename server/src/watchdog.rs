@@ -732,8 +732,7 @@ impl Progress {
             self.restarted = Some(now);
             // Only a stream that is not open yet waits for this window; one already open is
             // judged by the rules for an open stream, and a later drop by those for a drop.
-            self.fresh =
-                (self.stream == Stream::Dropped).then(|| (now.checked_add(window).unwrap_or(now), RankState::Lost));
+            self.fresh = (self.stream == Stream::Dropped).then(|| (later(now, window), RankState::Lost));
             self.stepped = false;
             self.step_seconds.clear();
             self.work = None;
@@ -775,7 +774,7 @@ impl Progress {
                 self.fresh = None;
             } else {
                 self.stream = Stream::Dropped;
-                self.fresh = Some((now.checked_add(window).unwrap_or(now), RankState::Lost));
+                self.fresh = Some((later(now, window), RankState::Lost));
             }
         }
         reopened
@@ -1306,15 +1305,21 @@ impl Progress {
                     RankState::Lost
                 };
                 progress.restarted = Some(now);
-                progress.fresh = Some((
-                    now.checked_add(window)
-                        .unwrap_or(now + Duration::from_secs(10 * 365 * 24 * 3600)),
-                    was,
-                ));
+                progress.fresh = Some((later(now, window), was));
             }
             progress
         })
     }
+}
+
+/// `window` after `now`, or ten years after it when the clock cannot hold that: a window too long for the clock is one
+/// that has not passed. Until Dec 2, 2026 three of the four places that set a rank's fresh window fell back to `now`,
+/// so a `--start-seconds` too long for the clock read a rank `lost` where it was to wait.
+fn later(now: Instant, window: Duration) -> Instant {
+    const TEN_YEARS: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+    now.checked_add(window)
+        .or_else(|| now.checked_add(TEN_YEARS))
+        .unwrap_or(now)
 }
 
 /// The middle of a few times (the upper of two), none of none.
@@ -1716,7 +1721,7 @@ impl Watchdog {
                 p.stream = Stream::Dropped;
                 p.last_change = now;
                 if p.attempt_since.is_some() {
-                    p.fresh = Some((now.checked_add(window).unwrap_or(now), RankState::Lost));
+                    p.fresh = Some((later(now, window), RankState::Lost));
                 }
             }
         });
@@ -3113,6 +3118,8 @@ fn progress_incidents(status: &Value) -> Vec<Value> {
 
 #[cfg(test)]
 mod capture_stopped_tests;
+#[cfg(test)]
+mod far_window_tests;
 #[cfg(test)]
 mod missing_rank_lookup_tests;
 #[cfg(test)]

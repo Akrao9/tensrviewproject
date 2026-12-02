@@ -81,6 +81,8 @@ pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Keepalive {
     /// None: no PING and no TCP keepalive, as before Dec 1, 2026 (`--keepalive-seconds 0`).
     pub interval: Option<Duration>,
+    /// How long a PING's answer is waited for. It may be longer than `interval`: hyper sends no second PING while
+    /// one is outstanding, so a sender gone is found `interval` and then `timeout` after it last sent.
     pub timeout: Duration,
 }
 
