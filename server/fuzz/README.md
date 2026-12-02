@@ -23,7 +23,7 @@ and the decode under test is the one the server runs. From `server/`:
     rustup toolchain install nightly
     cp Cargo.lock fuzz/Cargo.lock
     cargo +nightly fuzz build
-    cargo run --manifest-path fuzz/Cargo.toml --example seeds -- fuzz/corpus
+    cargo +nightly run --manifest-path fuzz/Cargo.toml --example seeds -- fuzz/corpus
     cargo +nightly fuzz run decode_put fuzz/corpus/decode_put -- -max_total_time=600 -timeout=30
 
 `examples/seeds.rs` writes five seeds, each checked before it is written: four valid runs as the SDK
