@@ -509,8 +509,9 @@ fn apply_event(
     event: &CatalogEvent,
     stamp: Stamp,
 ) -> rusqlite::Result<()> {
-    // A run whose ID the read API takes for none (`read::possible_run_id`: longer than a folder's name,
-    // which ingest alone does not refuse) is not a run here either, as a build passes its folder over.
+    // A run whose ID the read API takes for none (`read::possible_run_id`, the rule ingest also takes a run ID
+    // by since Dec 2, 2026; an object store written before then can hold one longer than a folder's name) is not
+    // a run here either, as a build passes its folder over.
     if event
         .run_id()
         .is_some_and(|run_id| !crate::read::possible_run_id(run_id))

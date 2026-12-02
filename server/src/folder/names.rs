@@ -101,13 +101,3 @@ pub fn records_name(name: &str) -> Option<RecordsName> {
 pub fn beside(records: &RecordsName, suffix: &str) -> String {
     format!("{}{suffix}", records.stem())
 }
-
-/// A run ID the server takes as a store folder's name (`ingest.rs`'s `plain_run_id`): letters, digits,
-/// `-`, `_` and `.`, not empty and not `.` or `..`. A records file of any other run ID is listed with
-/// the reason and not read, since ingest refuses its stream.
-pub fn plain_run_id(run_id: &str) -> bool {
-    !run_id.is_empty()
-        && run_id != "."
-        && run_id != ".."
-        && run_id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-}

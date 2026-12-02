@@ -40,6 +40,48 @@ async fn bad_requests_are_invalid_argument() {
     assert!(part_files(dir.path()).is_empty());
 }
 
+/// A run ID becomes a folder's name in the store, and a folder's name holds at most 255 bytes (on Linux and
+/// macOS): a longer one is refused at the descriptor with INVALID_ARGUMENT and the reason, as the read API
+/// already takes no such run ID. Until Dec 2, 2026 it was taken there and, on this local-disk store, failed at
+/// the write as UNAVAILABLE, which reads as an outage. One of 255 bytes is stored.
+#[tokio::test]
+async fn a_run_id_longer_than_a_folder_name_is_invalid_argument() {
+    async fn put_of(server: &TestServer, run_id: &str) -> Put {
+        let mut put = open_as(server, run_id, 0, None).await;
+        let rows = RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(Int32Array::from(vec![1; 5])),
+                Arc::new(StringArray::from(vec![run_id; 5])),
+                Arc::new(Int32Array::from(vec![0; 5])),
+                Arc::new(Int64Array::from((0..5).collect::<Vec<i64>>())),
+                Arc::new(Float64Array::from(vec![0.5; 5])),
+                Arc::new(StringArray::from(vec!["{}"; 5])),
+            ],
+        )
+        .unwrap();
+        let metadata = format!(
+            "{{\"schema_version\":1,\"run_id\":\"{run_id}\",\"rank\":0,\"min_step\":null,\"max_step\":null,\"end_byte_offset\":5}}"
+        );
+        put.send_with_metadata(rows, metadata).await;
+        put
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), manual(), None).await;
+    for length in [256, 300] {
+        let mut put = put_of(&server, &"r".repeat(length)).await;
+        assert_eq!(
+            put.ack().await,
+            Err(Code::InvalidArgument),
+            "a run ID of {length} bytes"
+        );
+    }
+    assert!(part_files(dir.path()).is_empty());
+    let put = put_of(&server, &"r".repeat(255)).await;
+    assert_eq!(put.finish().await, vec![5]);
+    assert_eq!(part_files(dir.path()).len(), 1);
+}
+
 /// The real binary: `SIGTERM` must write what is buffered before the process exits, and only
 /// then the last status, so the last `watchdog.json` covers the last part stored. (Until Nov 18, 2026 the
 /// stopped status was written before the buffers were. Until Nov 30, 2026 the server's own detectors also

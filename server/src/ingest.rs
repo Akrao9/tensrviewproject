@@ -3222,14 +3222,6 @@ fn folder_key(run_id: &str, rank: i32) -> Result<Key, Status> {
     ]))
 }
 
-/// A run ID becomes a directory name in the store, so it may hold only these characters.
-fn plain_run_id(run_id: &str) -> bool {
-    !run_id.is_empty()
-        && run_id != "."
-        && run_id != ".."
-        && run_id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-}
-
 /// `["runs", "<run_id>", "rank=<rank>"]` -> `(run_id, rank)`.
 fn parse_descriptor(descriptor: &FlightDescriptor) -> Result<Key, Status> {
     let bad = || Status::invalid_argument("the descriptor path must be [\"runs\", \"<run_id>\", \"rank=<rank>\"]");
@@ -3241,15 +3233,18 @@ fn parse_descriptor(descriptor: &FlightDescriptor) -> Result<Key, Status> {
         .strip_prefix("rank=")
         .and_then(|rank| rank.parse().ok())
         .ok_or_else(bad)?;
-    let plain = plain_run_id(run_id);
+    let plain = crate::read::possible_run_id(run_id);
     if runs != "runs" || rank < 0 {
         return Err(bad());
     }
     if !plain {
-        // The run ID becomes a directory name in the store.
-        return Err(Status::invalid_argument(
-            "run_id may hold only letters, digits, '-', '_' and '.'",
-        ));
+        // The run ID becomes a directory name in the store. Refused here with the reason; on a local-disk store
+        // one longer than a folder's name would otherwise fail at the write, as UNAVAILABLE, which reads as an
+        // outage.
+        return Err(Status::invalid_argument(format!(
+            "run_id may hold only letters, digits, '-', '_' and '.', and at most {} bytes",
+            crate::read::MAX_RUN_ID_BYTES
+        )));
     }
     if !crate::watchdog::rank_taken(rank) {
         return Err(Status::invalid_argument(over_the_limit(
@@ -4169,7 +4164,7 @@ impl FlightService for IngestService {
                 None => Status::invalid_argument(format!("bad heartbeat: {error}")),
             }
         })?;
-        if !plain_run_id(&beat.run_id) || beat.rank < 0 {
+        if !crate::read::possible_run_id(&beat.run_id) || beat.rank < 0 {
             return Err(Status::invalid_argument("bad run_id or rank in the heartbeat"));
         }
         if !crate::watchdog::rank_taken(i64::from(beat.rank)) {

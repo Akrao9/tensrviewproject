@@ -114,8 +114,8 @@ impl Ingest {
 
     /// I3 to I5, I7: `report`, the judge's text, read and checked, stored as the rank's `incidents.json` with
     /// `attempt_order` added, and held for the run state when the watchdog holds the rank. A run ID no run can
-    /// have (`read::possible_run_id`, the read API's rule: the characters a stream's run ID may hold, and no
-    /// longer than a folder's name) is `404` before the store is asked.
+    /// have (`read::possible_run_id`, the rule a stream's run ID is taken by: its characters, and no longer
+    /// than a folder's name) is `404` before the store is asked.
     async fn take_report(&self, run_id: &str, rank: i32, report: Vec<u8>) -> Result<(), Refusal> {
         if let Some(refusal) = self.intake_refusal() {
             return Err(refusal);

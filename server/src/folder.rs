@@ -67,7 +67,7 @@ use tokio::sync::watch;
 
 use crate::catalog::place::{filesystem_kind, FsKind};
 use follow::{Follower, ReadConfig, Shared};
-use names::{plain_run_id, records_name, RecordsName};
+use names::{records_name, RecordsName};
 use offset::Offsets;
 use sink::{FolderSink, RankKey};
 
@@ -402,7 +402,10 @@ pub fn list_following(folder: &Path, followed: &BTreeMap<RankKey, String>) -> st
             listed(&mut listing, &name, reason);
             continue;
         }
-        if !plain_run_id(&records.run_id) {
+        // The rule ingest takes a stream's run ID by (`read::possible_run_id`): a records file of any other run ID is
+        // listed with the reason and not read, since ingest refuses its stream. Its length cannot pass the bound
+        // here: the ID is part of the file's name.
+        if !crate::read::possible_run_id(&records.run_id) {
             let reason =
                 "its run ID holds a character other than letters, digits, '-', '_' and '.'; nothing of it is stored";
             listed(&mut listing, &name, reason.to_string());

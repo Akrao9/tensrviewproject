@@ -1399,8 +1399,10 @@ pub fn parse_rank(text: &str) -> Result<i32, ReadError> {
     Ok(rank as i32)
 }
 
-/// Whether `run_id` is one a run can have: the characters `ingest.rs` takes for a run ID (ASCII letters,
-/// digits, `-`, `_` and `.`, not `.` or `..`), and no longer than a folder's name. Any other is
+/// Whether `run_id` is one a run can have, the one rule of the server: ASCII letters, digits, `-`, `_` and
+/// `.`, not empty, not `.` or `..`, and no longer than a folder's name (`MAX_RUN_ID_BYTES`), since a run ID
+/// becomes a folder's name in the store. Ingest refuses a stream or a beat of any other run ID with
+/// INVALID_ARGUMENT, the folder reader lists its records file as not read, and the read API answers
 /// `run_not_found` before the store is asked.
 pub fn possible_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
