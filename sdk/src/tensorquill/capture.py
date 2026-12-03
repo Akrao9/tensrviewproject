@@ -2295,6 +2295,10 @@ class Session:
         self._clip = torch.zeros(2, **f32)
         self._ring_clip = torch.zeros(every, 2, **f32)
         self._clip_recorded = False
+        # Why a norm given this step was not read (`record_grad_norm`), and whether that was said: the step then has no
+        # `clip_grad_norm`, since its total would leave that norm out.
+        self._clip_unread: str | None = None
+        self._clip_unread_said = False
         self._foreign_steps = 0
         # Lets an outer wrapper see that an inner one already recorded: a count, or a `_ClipCall` written
         # under `torch.compile`; compared for equality only.
@@ -3573,7 +3577,10 @@ class Session:
 
         Called automatically with the value `torch.nn.utils.clip_grad_norm_` returns.
         Call it yourself with a norm computed elsewhere, such as the `grad_norm` that
-        Megatron's `optimizer.step()` returns. A tensor stays on its device; no sync.
+        Megatron's `optimizer.step()` returns. A tensor stays on its device; no sync. A tensor that
+        holds no values to read, judged from its device and layout alone (on `meta`, nested, sparse),
+        is not read and never raises: the step it was given in has no `clip_grad_norm`, and the
+        session says why once.
         """
         if self._closed_call("record_grad_norm()"):
             return
@@ -3581,6 +3588,13 @@ class Session:
             value = norm.detach()
             if type(value) is not torch.Tensor:
                 value = unwrap_local(value)
+            unread = _value_unread(value)
+            if unread is not None:
+                # Judged from its device and layout alone, as `log` judges a value, so no sync and the same under
+                # `torch.compile`, where it is written and never read; said once at the step's end. Reading it raised
+                # into training before (a norm on `meta` has no data to copy).
+                self._clip_unread = unread
+                return
             if value.numel() != 1:
                 return
             _add_square(self._clip, value.reshape(()))
@@ -4544,6 +4558,17 @@ class Session:
             {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit}
             if weights_checked else False
         )
+        if self._clip_unread is not None:
+            # A norm given this step held no values (`record_grad_norm`): a total without it would be wrong, so the
+            # step has no `clip_grad_norm`.
+            unread, self._clip_unread = self._clip_unread, None
+            self._clip_recorded = False
+            self._clip.zero_()
+            if not self._clip_unread_said:
+                self._clip_unread_said = True
+                _warn(f"TensorQuill did not record a total gradient norm (from clip_grad_norm_ or record_grad_norm): "
+                      f"{unread}, so the step it was given in has no clip_grad_norm. Said once per session.",
+                      stacklevel=4)
         if self._clip_recorded:
             self._ring_clip[row].copy_(self._clip)
             self._clip.zero_()
@@ -4689,6 +4714,7 @@ class Session:
             self._next_step, self._steps_committed, self._probe_off_written = current, steps_committed, probe_off_written
         # The host's pending values first: plain stores, which cannot fail.
         self._grads_recorded = self._clip_recorded = self._update_recorded = False
+        self._clip_unread = None
         self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
         self._stepped = self._foreign_stepped = False
         lost = sorted(self._pending_scalars) + [f"the checkpoint note ({', '.join(sorted(self._pending_checkpoint))})"

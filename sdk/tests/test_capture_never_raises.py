@@ -716,3 +716,43 @@ def test_an_exception_raised_while_a_step_restores_versions_comes_out(monkeypatc
         came_out = True
     assert came_out or not raised, "a SystemExit raised during the restore was lost"
     assert raised == [] and tensor._version == 0
+
+
+# --- A total gradient norm that holds no values ---------------------------------------------------
+
+UNREAD_NORMS = {
+    "meta": (lambda: torch.empty((), device="meta"), "the tensor is on meta, which holds no values"),
+    "sparse": (lambda: torch.tensor([2.0]).to_sparse(), "the tensor is a sparse_coo tensor, not a dense one"),
+    "nested": (lambda: torch.nested.nested_tensor([torch.tensor([2.0])]), "the tensor is a nested tensor"),
+}
+
+
+@pytest.mark.parametrize("kind", list(UNREAD_NORMS))
+def test_a_norm_given_that_holds_no_values_leaves_its_step_without_one_and_never_raises(kind, caplog):
+    """`record_grad_norm` judges a tensor from its device and layout, as `log` does, and never raises into training:
+    a norm on `meta` raised NotImplementedError into the caller before. The step it was given in has no
+    `clip_grad_norm` (a total without it would be wrong), the steps around it keep theirs, and the reason is said
+    once, also under warnings as errors."""
+    make, why = UNREAD_NORMS[kind]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # PyTorch's own note that nested tensors are a prototype
+        bad = make()
+    model = nn.Linear(2, 2)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, every=1)
+    with warnings.catch_warnings(), caplog.at_level(logging.WARNING, logger="tensorquill"):
+        warnings.simplefilter("error")
+        for i in range(4):
+            opt.zero_grad()
+            model(torch.ones(1, 2)).sum().backward()
+            session.record_grad_norm(torch.tensor(3.0))
+            if i in (1, 2):
+                session.record_grad_norm(bad)
+            opt.step()
+        session.close()
+    assert session.writer_error is None
+    assert [r.get("clip_grad_norm") for r in sink.records] == [3.0, None, None, 3.0]
+    said = [r.getMessage() for r in caplog.records if "did not record a total gradient norm" in r.getMessage()]
+    assert said == [f"TensorQuill did not record a total gradient norm (from clip_grad_norm_ or record_grad_norm): "
+                    f"{why}, so the step it was given in has no clip_grad_norm. Said once per session."]
