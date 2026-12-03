@@ -37,7 +37,10 @@ defaults:
 # What runs when (Dec 3, 2026). The changes job decides, for every trigger alike: a push, a pull request, a run
 # started by hand (`gh workflow run ci.yml --ref <branch>`, where a `paths:` filter would not apply) and the nightly
 # schedule.
-# - A change of documents only (every file the tip changes ends in .md): only the docs job runs, the tests that read
+# - A push to main always counts as code: the commit before it may never have been tested (its run cancelled by
+#   this one, or failed).
+# - A change of documents only, in a pull request or a run started by hand (every file the tip changes ends in .md,
+#   and none is under experiments/ or is server/README.md, which other jobs' tests read): only the docs job runs, the tests that read
 #   the pages, on one Python. The tip is compared with the pull request's base, with the commit before a push, or,
 #   for a run started by hand, with where the branch left origin/main. Where that cannot be told (a new branch
 #   pushed, a run on main itself, a base not in the clone) the change counts as code.
@@ -156,7 +159,10 @@ jobs:
               if event == "pull_request":
                   base = os.environ.get("PR_BASE", "")
               elif event == "push":
-                  base = os.environ.get("BEFORE", "")
+                  # A push to main counts as code whatever it holds. The commit before it may never have been tested:
+                  # its run is cancelled by this one (the concurrency group), or failed. Judged by its own commits
+                  # alone, a README fix pushed after a code commit would leave main's tip green and the code untested.
+                  return None
               elif event == "workflow_dispatch":
                   found = git("merge-base", "origin/main", "HEAD")
                   base = found.stdout.strip() if found.returncode == 0 else ""
@@ -164,12 +170,20 @@ jobs:
                   return None
               if not base.strip("0") or git("cat-file", "-e", base + "^{commit}").returncode != 0:
                   return None
-              done = git("diff", "--name-only", base, "HEAD")
+              # --no-renames: a file renamed to a .md name is listed under both names, so the old one counts.
+              done = git("diff", "--name-only", "--no-renames", base, "HEAD")
               return done.stdout.splitlines() if done.returncode == 0 else None
 
 
+          def is_page(name):
+              """A document the docs job's tests hold. A .md file that other jobs' tests read counts as code:
+              the experiments' result pages (their tests compare them with regenerated tables) and server/README.md
+              (a Rust test reads its protocol sentence)."""
+              return name.endswith(".md") and not name.startswith("experiments/") and name != "server/README.md"
+
+
           files = None if full else changed()
-          docs_only = bool(files) and all(name.endswith(".md") for name in files)
+          docs_only = bool(files) and all(is_page(name) for name in files)
           cells = FULL_CELLS if full else SHORT_CELLS
           print(f"event {event}; full run: {full}; files changed: {'not told' if files is None else len(files)}; "
                 f"documents only: {docs_only}; SDK cells: {len(cells)}")
@@ -200,7 +214,8 @@ jobs:
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev > "$RUNNER_TEMP/requirements.txt"
+          # The flight extra too: a page test that needs pyarrow would otherwise be skipped here and run nowhere.
+          python packaging/requirements.py dev flight > "$RUNNER_TEMP/requirements.txt"
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
       - name: The tests that read the pages

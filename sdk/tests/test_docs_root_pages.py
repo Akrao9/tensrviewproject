@@ -47,7 +47,8 @@ def test_no_page_promises_a_release_a_web_page_or_a_contact(name):
     text = page(name)
     assert not re.search(r"https?://", text), name
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text), name
-    assert not re.search(r"pip install (?!-r |--no-deps )", text.replace("python -m pip", "pip")), name
+    # tomli is the one package named: on Python 3.10 requirements.py needs it, as CI's install step does.
+    assert not re.search(r"pip install (?!-r |--no-deps |tomli\b)", text.replace("python -m pip", "pip")), name
     assert not re.search(r"(?<!not )on PyPI", text.replace("Neither package is on PyPI", "")), name
     assert not re.search(r"--ui\b|\bweb (page|UI|interface)|dashboard|\bbrowser\b", text, re.I), name
 

@@ -9,6 +9,7 @@ TensorQuill only records and reports: it does not stop your training. A call you
 From a clone of this repository, in the training job's Python environment:
 
 ```bash
+python -c "import tomllib" 2>/dev/null || python -m pip install tomli   # Python 3.10 only
 python -m pip install -r <(python sdk/packaging/requirements.py rerun)
 ```
 

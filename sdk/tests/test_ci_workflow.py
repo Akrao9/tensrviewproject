@@ -311,7 +311,7 @@ def ci() -> str:
 
 def test_x11_ci_runs_python_310_at_the_torch_floor_and_torch_29(tmp_path):
     """The floor runs on every change that is not documents only; PyTorch 2.9 in the full matrix."""
-    short = decided(tmp_path / "short", "push", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"]["include"]
+    short = decided(tmp_path / "short", "pull_request", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"]["include"]
     full = decided(tmp_path / "full", "schedule", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"]["include"]
     assert {"python": "3.10", "torch": "2.6"} in short and {"python": "3.10", "torch": "2.6"} in full
     assert any(cell["torch"] == "2.9" for cell in full)
@@ -385,7 +385,8 @@ def _git(repo: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
-def decided(repo: Path, event: str, change: dict[str, str], full: str = "", on_main: bool = False) -> dict:
+def decided(repo: Path, event: str, change: dict[str, str], full: str = "", on_main: bool = False,
+            rename: "tuple[str, str] | None" = None) -> dict:
     """The changes job's outputs for `event` in a repository whose tip makes `change` (path -> text) over a
     base that origin/main names; with `on_main`, the tip is origin/main itself."""
     if GIT is None:
@@ -401,6 +402,8 @@ def decided(repo: Path, event: str, change: dict[str, str], full: str = "", on_m
     for path, text in change.items():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_text(text)
+    if rename is not None:
+        _git(repo, "mv", *rename)
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "tip")
     _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD" if on_main else base)
@@ -421,7 +424,37 @@ CODE = {"sdk/README.md": "b\n", "sdk/src/x.py": "x = 2\n"}
 
 
 @needs_git
-@pytest.mark.parametrize("event", ["pull_request", "push", "workflow_dispatch"])
+def test_a_push_to_main_counts_as_code_whatever_it_holds(tmp_path):
+    """The commit before a push may never have been tested: its run is cancelled by the push's own, or failed. Judged
+    by its own commits, a page fix pushed after a code commit left main's tip green with the code untested."""
+    assert decided(tmp_path / "docs", "push", DOCS)["docs_only"] == "false"
+
+
+@needs_git
+@pytest.mark.parametrize("change", [
+    {"experiments/traincheck-bugs/RESULTS.md": "a table\n"},   # its test compares it with the regenerated table
+    {"server/README.md": "protocol\n"},                        # a Rust test reads its protocol sentence
+    {"sdk/README.md": "b\n", "server/README.md": "protocol\n"},
+], ids=["an-experiments-page", "the-server-page", "with-another-page"])
+def test_a_page_that_another_jobs_tests_read_counts_as_code(tmp_path, change):
+    assert decided(tmp_path / "repo", "pull_request", change)["docs_only"] == "false"
+
+
+@needs_git
+def test_a_file_renamed_to_a_page_name_counts_as_code(tmp_path):
+    """git diff follows a rename and lists the new name alone; with --no-renames the old name is listed too."""
+    repo = tmp_path / "repo"
+    found = decided(repo, "pull_request", {"sdk/README.md": "b\n"}, rename=("sdk/src/x.py", "sdk/src/x.md"))
+    assert found["docs_only"] == "false"
+
+
+def test_the_docs_job_installs_pyarrow_so_no_page_test_is_skipped_there():
+    docs = WORKFLOW.read_text(encoding="utf-8").split("\n  docs:\n", 1)[1].split("\n  cpu:\n", 1)[0]
+    assert "python packaging/requirements.py dev flight >" in docs
+
+
+@needs_git
+@pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
 def test_a_change_of_documents_only_is_told_on_every_trigger_that_has_a_base(tmp_path, event):
     assert decided(tmp_path / "docs", event, DOCS)["docs_only"] == "true"
     assert decided(tmp_path / "code", event, CODE)["docs_only"] == "false"

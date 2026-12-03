@@ -14,6 +14,7 @@ The two speak one protocol number (7): `serve` refuses a server binary that repo
 Neither package is on PyPI. From a clone, in the training job's environment (Python 3.10 or later, PyTorch 2.6 or later), as CI installs it:
 
 ```bash
+python -c "import tomllib" 2>/dev/null || python -m pip install tomli   # Python 3.10 only
 python -m pip install -r <(python sdk/packaging/requirements.py flight)
 python -m pip install --no-deps -e sdk
 ```
