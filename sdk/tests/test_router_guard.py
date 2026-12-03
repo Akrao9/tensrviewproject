@@ -757,3 +757,53 @@ def test_under_torch_compile_an_indices_function_that_does_not_detach_records_wh
     compiled = _losses_and_grads(checkpointing, NOT_DETACHED["topk"], compile_backend=compile_backend)
     eager = _losses_and_grads(checkpointing, NOT_DETACHED["topk"])
     assert compiled[3] == eager[3] == [120 * TOP_K] * 3
+
+
+# Refusals a compiled router hook finds from types and shapes alone, one on each path of the counting.
+REFUSED_WHEN_COMPILED = {
+    "integer-counts-first": (lambda: CountsFirstRouter(16), Router(EXPERTS, TOP_K)),
+    "logits-too-wide": (lambda: Emits(lambda logits: torch.cat([logits, logits], dim=-1)), Router(EXPERTS, TOP_K)),
+    "logits-top-k-above-experts": (lambda: Emits(lambda logits: logits), Router(EXPERTS, 10)),
+    "logits-on-meta": (lambda: Emits(lambda logits: logits.to("meta")), Router(EXPERTS, TOP_K)),
+    "map-on-meta": (lambda: Emits(lambda logits: (logits, (logits > 0).to("meta"))), Router(EXPERTS, TOP_K)),
+    "indices-not-integer": (lambda: Emits(lambda logits: logits),
+                            Router(EXPERTS, TOP_K, indices=lambda out: out.softmax(-1))),
+}
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+@pytest.mark.parametrize("case", list(REFUSED_WHEN_COMPILED), ids=list(REFUSED_WHEN_COMPILED))
+def test_a_router_refused_under_torch_compile_compiles_once_and_is_said_as_in_eager_mode(tmp_path, case, backend):
+    """A compiled router hook stores its refusal where the session takes it on the host and never reads its list
+    of problems in the trace: reading that list guarded the graph on its length, so the first refusal compiled the
+    model again on the next call. Compiled once, with no graph break, over several steps and blocks, the refusal
+    is said once and written with the reason and fix eager mode gives."""
+    make, spec = REFUSED_WHEN_COMPILED[case]
+    eager = _refused(tmp_path / "eager", make(), "router", spec)
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+    torch.manual_seed(0)
+    model = Model(make())
+    path = tmp_path / "compiled.jsonl"
+    with pytest.warns(RuntimeWarning, match="not counting the router 'router'") as caught:
+        session = tensorquill.init(model, run_id="guard", sink=tensorquill.JsonlSink(path), routers={"router": spec},
+                                   every=2)
+        compiled = torch.compile(model, backend=backend, fullgraph=True)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        try:
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                for _ in range(5):
+                    optimizer.zero_grad()
+                    compiled(torch.randn(6, 20, 4)).backward()
+                    optimizer.step()
+        finally:
+            session.close()
+            breaks = dict(torch._dynamo.utils.counters["graph_break"])
+            torch._dynamo.reset()
+    assert breaks == {}
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    said = [str(w.message) for w in caught if "not counting the router" in str(w.message)]
+    assert len(records) == 5 and _no_entry(records)
+    assert [r["step"] for r in records if "moe_refused" in r] == [0]
+    assert records[0]["moe_refused"]["router"] == eager
+    assert said == [f"TensorQuill is not counting the router 'router': {eager}. Its expert loads are not recorded."]

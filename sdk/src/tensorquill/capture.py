@@ -326,13 +326,15 @@ def _output_unread(x: torch.Tensor, device: torch.device) -> str | None:
 
 
 class _Traced:
-    """The reason a compiled watched-block hook found it could not read its output (`_stats_hook`):
-    written by the traced hook and read only on the host, so the trace holds no guard on it."""
+    """The reason a compiled hook found it could not read its output (`_stats_hook`), or could not count a
+    router's (`_router_hook`, with the fix `_refusal` names in `fix`): written by the traced hook and read
+    only on the host, so the trace holds no guard on it."""
 
-    __slots__ = ("why",)
+    __slots__ = ("why", "fix")
 
     def __init__(self) -> None:
         self.why: str | None = None
+        self.fix: str | None = None
 
 
 def _stats_hook(
@@ -939,6 +941,7 @@ def _router_hook(
     phase: _Evaluating | None = None,
     held: _Held | None = None,
     entropy: torch.Tensor | None = None,
+    traced: _Traced | None = None,
 ) -> Callable[..., None]:
     """The forward hook that adds a router's chosen experts to `counts`. Nothing in it raises
     into training: what cannot be counted refuses the router for the session (`problems`,
@@ -952,6 +955,7 @@ def _router_hook(
     logits (`_token_entropy`). Without it the hook is the one it was: the choice is made here, before
     any trace, not inside the hook."""
     phase = phase or _Evaluating()
+    traced = _Traced() if traced is None else traced
     experts = spec.n_experts
     # What one forward adds to `counts` before its assignments (`_count_width`), made once on the
     # counts' device: for expert ids, the slot that says they were checked; for the top-k of
@@ -969,6 +973,13 @@ def _router_hook(
     unchecked_map[experts + 4] = 1  # a routing map with no paired float: counted from a map, nothing left out
 
     def refuse(why: Callable[[], str], fix: str | None = None) -> None:
+        if torch.compiler.is_compiling():
+            # Stored, never read, in a traced hook, as `_stats_hook` does: reading `problems` there guarded
+            # the graph on the list's length, so the first refusal recompiled it once. The reason is a constant
+            # of the trace, decided from types and shapes alone; the session takes it on the host
+            # (`Session._take_router_traced`).
+            traced.why, traced.fix = why(), fix
+            return
         # Built only the first time: a refused router's hook still runs on every forward, and
         # the text may format a user's exception or a shape. `fix` picks the fix `_refusal` names.
         if problems is not None and not problems:
@@ -1168,6 +1179,7 @@ def _router_hook(
             # router as they do, and training goes on.
             refuse(lambda: f"counting its output raised {_short(error)}")
 
+    hook.traced = traced  # type: ignore[attr-defined]
     return hook
 
 
@@ -2191,6 +2203,8 @@ class Session:
         # be the same misread.
         # Each problem is (why, which fix `_refusal` names, None for the usual two).
         self._router_problems: dict[str, list[tuple[str, str | None]]] = {name: [] for name in self._routers}
+        # The same, found by a compiled hook (`_router_hook`), taken into `_router_problems` on the host.
+        self._router_traced: dict[str, _Traced] = {name: _Traced() for name in self._routers}
         self._router_problems_said: set[str] = set()
         self._said_lock = threading.Lock()  # the said set is read and added to by the writer too (pinned path)
         # On the pinned path only: each router's first reason, kept by the writer, which judges the index
@@ -2613,7 +2627,8 @@ class Session:
             modules[name].register_forward_hook(
                 _router_hook(
                     self._counts[name], spec, self._router_problems[name], self._evaluating,
-                    self._held_forwards[len(plan.selected) + i], self._entropy.get(name)
+                    self._held_forwards[len(plan.selected) + i], self._entropy.get(name),
+                    self._router_traced[name],
                 )
             )
             for i, (name, spec) in enumerate(self._routers.items())
@@ -4279,6 +4294,7 @@ class Session:
     def _router_refusals(self) -> dict[str, str]:
         """Each refused router's reason: why, and the fixes for how it was named (`_refusal`). On the
         pinned path a router's first reason may be one the writer found (`_router_first`)."""
+        self._take_router_traced()
         out: dict[str, str] = dict(self._auto_refused)
         for name, found in self._router_problems.items():
             first = self._router_first.get(name) or (found[0] if found else None)
@@ -4333,6 +4349,16 @@ class Session:
             offset += size
         return out
 
+    def _take_router_traced(self) -> dict[str, list[tuple[str, str | None]]]:
+        """Each router's refusal found by a compiled hook (`_router_hook`), taken into `_router_problems` as its
+        first reason when the eager hook found none; `_router_problems` is returned. On the host only: the traced
+        hook writes its reason and never reads the list, so taking it adds no guard."""
+        for name, traced in self._router_traced.items():
+            found = self._router_problems[name]
+            if not found and traced.why is not None:
+                found.append((traced.why, traced.fix))
+        return self._router_problems
+
     def _layer_firsts(self) -> list[str | None]:
         """Each watched block's first reason its output was not read: found eagerly, or by a compiled hook."""
         return [problems[0] if problems else traced.why
@@ -4382,6 +4408,7 @@ class Session:
         Ids below 0 are no assignment and are only counted (`moe_unassigned`). Read from the counts'
         slot for them (`_count_width`), already on the CPU: the check adds no transfer and no sync.
         Ids from `topk`/`argmax` of logits are always in range."""
+        self._take_router_traced()  # a compiled hook's refusal came first, as an eager one's would
         offset = 0
         for name, spec in self._routers.items():
             width = _count_width(spec)
@@ -5253,7 +5280,7 @@ class Session:
             "update_why": dict(self._update_why),
             "grad_why": self._new_grad_why(),
             "system": self._system.flush() if self._system is not None else None,
-            "hook_refusals": {name: found[0] for name, found in self._router_problems.items() if found},
+            "hook_refusals": {name: found[0] for name, found in self._take_router_traced().items() if found},
             "layer_firsts": self._layer_firsts(),
         }
         item = _Pending("block", data, transfer)
