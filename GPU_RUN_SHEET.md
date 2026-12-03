@@ -4,6 +4,8 @@ Written Nov 22, 2026 against the harness wave's code commit `3490c42` (wave AI's
 
 **The single-GPU part was revised on Dec 2, 2026, against `aef6c34`** (every option named below was compared with its script's `--help`; the two- and eight-GPU sections were not revised, apart from the protocol number). Since the first writing the single-GPU set ran once on an A100; "What has already run on one GPU" below has the results. **Pin the session to one commit:** a result counts for the commit it ran on, so fixes to the capture or the judge land first.
 
+**Section 10, written Dec 3, 2026 against `d14380b`, is the sheet for a session on one machine with two GPUs and then one machine with eight.** It takes again, checked against each script's `--help` and run in its CPU form where one exists, the lines of sections 0 and 3 to 5 that such a session needs, adds the scripts those sections did not name, and lists what has no script yet. Sections 0 to 9 are left as they were written.
+
 The "CPU" column says what was done on this Mac (macOS, CPU, PyTorch 2.15, offline): *dry-run* means the same script ran to its stated exit status with `--toy`, `--cpu` or a stand-in in place of the real model, router or NCCL; *refused* means the script stopped as it should without a GPU; *never run* means that branch of the script has executed nowhere. A CPU dry run shows that a harness starts, makes its checks and writes its files. Only the GPU run establishes the claim.
 
 The GPU proofs run on the revision that passes Linux CI, not on this one if a fix moves it. Write that revision at the top of the results.
@@ -414,6 +416,226 @@ A disposition for B5, B7, B11, B12, B13, B15, B16 and B20 from `experiments/trai
 ## 9. Correctness audit, pass 5
 
 After the runs, on the same revision: the audit's fifth pass over the captures in `$OUT`.
+
+## 10. One machine with two GPUs, then one with eight: the session sheet
+
+Written Dec 3, 2026 against `d14380b`. Nothing in it has run on a GPU. Each line's script was read on that commit, its options compared with the script's `--help`, and where the script has a CPU form (`--cpu`, `--toy`, `--dry-run`, `--devices cpu,cpu`) that form was run on this Mac (macOS, 8 CPU cores, PyTorch 2.15, Transformers 5.23.0) with the same other options; "How the lines were checked" at the end says which. The single-GPU results of Dec 2 and 3 (section 1) are not repeated here: they count for `89a1884` and `87dbd39` only.
+
+**Order.** The two-GPU machine first, cells M0 to M9; the eight-GPU machine after, cells E0 to E6. The re-check of cell M1 comes first because the router hook's compiled path changed after the last GPU run (`2193048b` and `4f534dc4`, Dec 3: a router refused inside a compiled forward no longer compiles the model again, and the hook's list of problems is no longer held in its closure, which PyTorch 2.6 guards on). **Pin the session to one commit** that is green on Linux CI, as for the single-GPU set.
+
+**Times.** The "CPU" column gives the wall time of the CPU form on this Mac. It says how long the script's own machinery takes (process start, the process group, the judge), not how long the GPU run takes. Where a script bounds itself, that bound is the most a line can take: `fsdp_check.py` and `megatron_tp_check.py` wait at most 900 s for their ranks (`--timeout`), the Flight Recorder check 150 s with NCCL, and each `replica-*-server` line sleeps 0.3 s in each of its 24 steps (about 7 s) before its last status. No time is estimated for a line that loads SmolLM2 or Granite.
+
+**Exit statuses** are the sheet's: 0 PASS, 1 FAIL, 2 bad arguments or a missing requirement, 3 NOT PROVEN. Every line goes through `run`, which prints `<name>: exit <N>` and adds it to `$OUT/RESULTS.txt`; a line that fails is recorded and reported, not run again silently.
+
+### Two GPUs, one machine
+
+```bash
+# cell M0: the revision, packages, the server, the environment record, the wrapper. From the repository root.
+git checkout <the CI-green SHA> && git rev-parse HEAD && git status --porcelain      # no line after the SHA
+pip install --no-deps -e sdk
+pip install pyarrow "transformers>=5.21" accelerate huggingface_hub nvidia-ml-py wandb neuraldbg megatron-core lightning pytest
+(cd server && cargo build --release) && export TENSORQUILL_SERVER_BIN=$PWD/server/target/release/tensorquill-server
+$TENSORQUILL_SERVER_BIN protocol                                                    # must print 7
+export OUT=$PWD/tensorquill-out/v1-multigpu-$(git rev-parse --short HEAD) && mkdir -p $OUT/recheck
+(git rev-parse HEAD; python -c "import sys, torch; print(sys.version); print(torch.__version__, torch.version.cuda, torch.cuda.device_count(), [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])"; python -c "import torch; print('nccl', torch.cuda.nccl.version())"; nvidia-smi --query-gpu=index,uuid,name,memory.total,driver_version --format=csv; nvidia-smi topo -m; pip freeze | grep -i -E "^(torch|transformers|accelerate|lightning|wandb|neuraldbg|megatron|nvidia-ml-py|pyarrow)") | tee $OUT/ENVIRONMENT.txt
+cd sdk
+run() { name=$1; shift; echo "$ $*" > $OUT/$name.log; "$@" >> $OUT/$name.log 2>&1; echo "$name: exit $?" | tee -a $OUT/RESULTS.txt; tail -n 15 $OUT/$name.log; }
+T="python -m torch.distributed.run"
+```
+
+```bash
+# cell M1: the single-GPU re-check on the pinned commit, on GPU 0 only. The router lines first, then cell 4's smoke lines
+CUDA_VISIBLE_DEVICES=0 run recheck-router-guard python -m pytest tests/test_router_guard.py -ra
+CUDA_VISIBLE_DEVICES=0 TORCH_LOGS="graph_breaks,recompiles,cudagraphs" run recheck-compile-gate python examples/gpu_check.py --auto-routers
+CUDA_VISIBLE_DEVICES=0 run recheck-routing-entropy python examples/seeded_failures.py --case routing_entropy_collapse --out $OUT/recheck/routing-entropy
+CUDA_VISIBLE_DEVICES=0 run recheck-loader-delay python examples/loader_delay_check.py --out $OUT/recheck/loader-delay --rounds 1
+CUDA_VISIBLE_DEVICES=0 run recheck-megatron python examples/megatron_routing_check.py --out $OUT/recheck/megatron
+CUDA_VISIBLE_DEVICES=0 run recheck-wandb-toy python examples/granite_compiler_gate.py --out $OUT/recheck/wandb-toy --toy --arms off,tensorquill,wandb --rounds 1 --warmup 50 --steps 50
+CUDA_VISIBLE_DEVICES=0 run recheck-load-smollm2 python examples/gpu_probe_coverage.py --out $OUT/recheck/load-smollm2 --steps 50 --probe-every 50
+CUDA_VISIBLE_DEVICES=0 run recheck-load-granite python examples/gpu_probe_coverage.py --out $OUT/recheck/load-granite --model ibm-granite/granite-3.0-1b-a400m-base --steps 50 --probe-every 50
+CUDA_VISIBLE_DEVICES=0 run recheck-gate-granite python examples/granite_compiler_gate.py --out $OUT/recheck/gate-granite --arms off,tensorquill,wandb,neuraldbg --rounds 1 --warmup 50 --steps 50 --mode default
+CUDA_VISIBLE_DEVICES=0 run recheck-overhead python examples/overhead_harness.py --out $OUT/recheck/overhead --model toy --rounds 2 --warmup 50 --steps 50
+CUDA_VISIBLE_DEVICES=0 run recheck-pinned-flush python examples/pinned_flush_check.py --out $OUT/recheck/pinned-flush --rounds 1
+```
+
+```bash
+# cell M2: the replica comparison on 2 ranks (one per GPU, NCCL), through the rank files
+run replica-2-files     $T --nproc-per-node=2 examples/replica_check.py --out $OUT/replica-2-files
+run replica-2-learning  $T --nproc-per-node=2 examples/replica_check.py --out $OUT/replica-2-learning --arm learning --steps 40
+run replica-2-clean     $T --nproc-per-node=2 examples/replica_check.py --out $OUT/replica-2-clean --no-plants
+run replica-2-bits      $T --nproc-per-node=2 examples/replica_check.py --out $OUT/replica-2-bits --plant 1:2:0.weight:negzero --plant 1:4:1.weight:ulp
+run replica-2-late      $T --nproc-per-node=2 examples/replica_check.py --out $OUT/replica-2-late --hold-rank 1 --release after-verdict
+run replica-2-missing   $T --nproc-per-node=2 examples/replica_check.py --out $OUT/replica-2-missing --hold-rank 1 --release never
+```
+
+```bash
+# cell M2b: the same through a live server and its judge. First, in a second shell, from sdk/, with OUT and
+# TENSORQUILL_SERVER_BIN exported as in cell M0 (stopped with Ctrl-C after the two lines below):
+python -m tensorquill serve --listen 127.0.0.1:50051 --store $OUT/store --watchdog-seconds 0.5 --flush-seconds 0.3 --judge-interval 0.2 2>&1 | tee $OUT/serve-2.log
+# then, in the first shell:
+run replica-2-server          $T --nproc-per-node=2 examples/replica_check.py --mode server --endpoint grpc://127.0.0.1:50051 --store $OUT/store --status-interval 0.5 --out $OUT/replica-2-server --steps 24 --step-seconds 0.3
+run replica-2-server-learning $T --nproc-per-node=2 examples/replica_check.py --mode server --endpoint grpc://127.0.0.1:50051 --store $OUT/store --status-interval 0.5 --out $OUT/replica-2-server-learning --arm learning --steps 24 --step-seconds 0.3
+```
+
+```bash
+# cell M3: DDP and FSDP. A plain loop under FSDP2 and FSDP1; then the frameworks of section 4
+run fsdp2-2 python examples/fsdp_check.py --nproc 2 --arm fsdp2 --out $OUT/fsdp2-2
+run fsdp1-2 python examples/fsdp_check.py --nproc 2 --arm fsdp1 --out $OUT/fsdp1-2
+run trainer-ddp-bf16         torchrun --nproc-per-node 2 --master-port 29542 examples/trainer_ddp_check.py --out $OUT/trainer-ddp-bf16 --precision bf16
+run trainer-ddp-bf16-control torchrun --nproc-per-node 2 --master-port 29544 examples/trainer_ddp_check.py --out $OUT/trainer-ddp-bf16-control --precision bf16 --control
+run trainer-ddp-fp16         torchrun --nproc-per-node 2 --master-port 29541 examples/trainer_ddp_check.py --out $OUT/trainer-ddp-fp16
+run trainer-ddp-fp16-control torchrun --nproc-per-node 2 --master-port 29543 examples/trainer_ddp_check.py --out $OUT/trainer-ddp-fp16-control --control
+run lightning-ddp       python examples/lightning_check.py --out $OUT/lightning-ddp --devices 2
+run lightning-fsdp      python examples/lightning_check.py --out $OUT/lightning-fsdp --devices 2 --strategy fsdp --fsdp-wrap blocks
+run lightning-fsdp-flat python examples/lightning_check.py --out $OUT/lightning-fsdp-flat --devices 2 --strategy fsdp --fsdp-wrap none
+```
+
+```bash
+# cell M4: one model split by layer over the two GPUs, in one process (default --devices cuda:0,cuda:1)
+run split-device-map python examples/split_model_check.py --out $OUT/split-device-map --arm device-map
+run split-manual     python examples/split_model_check.py --out $OUT/split-manual --arm manual
+run split-moe        python examples/split_model_check.py --out $OUT/split-moe --arm moe
+run split-offload    python examples/split_model_check.py --out $OUT/split-offload --arm offload
+```
+
+```bash
+# cell M5: Megatron-core under tensor and sequence parallelism, 2 ranks
+run megatron-tp2 python examples/megatron_tp_check.py --nproc 2 --tp 2 --out $OUT/megatron-tp2
+```
+
+```bash
+# cell M6: nn.DataParallel, through the Trainer, which wraps the model in it when it sees two GPUs and no torchrun.
+# The expected record is written BEFORE the run and is not edited after it.
+cat > $OUT/dp-smoke.EXPECTED.txt <<'EOF'
+nn.DataParallel (several GPUs in one process) is not supported by TensorQuill; sdk/RUN_ON_YOUR_JOB.md lists it as not tested.
+This line is a smoke, never scored. Expected in smoke.json: "cuda_device_count": 2, "n_gpu": 2, "data_parallel": true, "torchrun": false.
+TensorQuill's numbers from this run are not trusted, whichever way its checks read; a failed check is recorded, not fixed in this session.
+Exit 0 (training finished) and exit 3 (training raised, the error in "train_error") are both results.
+One outcome would be a bug in TensorQuill: a "train_error" whose traceback runs through tensorquill (capture never raises into training).
+EOF
+CUDA_VISIBLE_DEVICES=0,1 run dp-smoke python examples/trainer_check.py --out $OUT/dp-smoke --precision bf16 --smoke
+```
+
+```bash
+# cell M7: the second GPU on its own, while GPU 0 is idle: system readings, the compile gate, an activation kind
+nvidia-smi --query-gpu=index,uuid,utilization.gpu,power.draw,temperature.gpu,memory.used --format=csv | tee $OUT/gpu1-before.txt
+CUDA_VISIBLE_DEVICES=1 run gpu1-system python examples/gpu_system_check.py --out $OUT/gpu1-system
+CUDA_VISIBLE_DEVICES=1 TORCH_LOGS="graph_breaks,recompiles,cudagraphs" run gpu1-compile-gate python examples/gpu_check.py --auto-routers
+CUDA_VISIBLE_DEVICES=1 run gpu1-dense-outlier python examples/dense_outlier_check.py --out $OUT/gpu1-dense-outlier
+nvidia-smi --query-gpu=index,uuid,utilization.gpu,power.draw,temperature.gpu,memory.used --format=csv | tee $OUT/gpu1-after.txt
+```
+
+```bash
+# cell M8: a real NCCL hang, read from PyTorch's Flight Recorder dumps (section 5)
+run fr-hang python examples/flight_recorder_hang_check.py --out $OUT/fr-hang --nproc 2 --skip-rank 1
+```
+
+```bash
+# cell M9: after every cell that matters, pack the results (from sdk/); copy the archive off the machine before it is released
+(cd .. && tar czf v1-multigpu-results-$(git rev-parse --short HEAD).tgz tensorquill-out && ls -la v1-multigpu-results-*.tgz)
+```
+
+| Name | What it proves | Expected | CPU (Dec 3, `d14380b`) |
+|---|---|---|---|
+| recheck-router-guard | The refused-router cases compiled with the `eager` and `aot_eager` backends (one compile, no graph break, the refusal said once in eager mode's words), on this machine's PyTorch. It runs on the CPU: it is the PyTorch version that is new here, not the device | every test passes; with `TENSORQUILL_SERVER_BIN` exported none is skipped | 88 passed with the binary built, 85 passed and 3 skipped without it; 20 s |
+| recheck-compile-gate | The router hook's changed compiled path under Inductor and `reduce-overhead` on CUDA, with every router counted (no router is refused in this script) | exit 0, as at `89a1884`: no graph break, recompile or CUDA-graph skip; router counts exact; token entropy within 1e-5 and `routing_entropy_collapse` at step 16; `routers="auto"` counts every router of a tiny Granite. Exit 3 only if that model breaks the graph with no capture | `aot_eager` with `--skip-overhead`, exit 0, 6 s |
+| recheck-routing-entropy | `routing_entropy_collapse` on CUDA on the pinned commit | exit 0, the incident names the gate and is dated at the seeded step (step 250 at `89a1884`) | `--toy`, exit 0, 2 s |
+| recheck-loader-delay, -megatron, -wandb-toy, -load-smollm2, -load-granite, -gate-granite, -overhead, -pinned-flush | Cell 4's smoke lines (all but the token-entropy one, which needs the second environment), never scored: each branch starts, loads and writes its files on this commit | as in section 0: exit 0; `recheck-overhead` may exit 3 ("cannot tell") when the GPU cannot be shown to be unshared; `recheck-gate-granite` takes `--mode default` (section 0) | loader `--rounds 1` exit 0, 26 s; wandb toy exit 0, 10 s (`wandb` not installed here: that arm `not_run`); overhead `--model toy --device cpu` exit 0, 24 s; pinned `--dry-run` exit 0, 5 s; probe coverage `--toy` exit 0, 3 s. The Megatron line and the two real-model lines: `--help` only |
+| replica-2-files | Drift found on two GPU ranks, and two ranks never named | exit 0: `replica_drift` at steps 1, 3 and 5 on the planted parameter; every attribution entry of a planted parameter `inconclusive`, why `two_ranks`. `verdict.json`'s `healthy_signatures` counts the unplanted steps whose signatures differ: reported, not failed | exit 0, 5 s (0 of 3 healthy steps differed) |
+| replica-2-learning | Whether two GPU replicas that really train keep bitwise equal weights (the weights' signatures, not the activations) | exit 0; weights changed on both ranks; `learning_signatures` gives how many of 40 steps' signatures differed: recorded whatever it is | exit 0, 11 s (0 of 40) |
+| replica-2-clean, replica-2-bits | No false drift; a change of bits alone is evidence and raises nothing | exit 0; `-bits`: fingerprints agree and signatures differ on the planted parameter, no `replica_drift`, attribution `inconclusive` (`two_ranks`) | exit 0, 5 s each |
+| replica-2-late, replica-2-missing | A held rank reads `insufficient` and training never waits | exit 0; `-late`: steps read `insufficient` naming rank 1, then are judged once released; `-missing`: they stay `insufficient` and training ends on both ranks | exit 0, 4 s each |
+| replica-2-server, -server-learning | The same verdict from the judge's `replica` object in `watchdog.json` | exit 0, within one status interval plus the margin | 2 and 3 Gloo ranks against a debug build of the server, exit 0, 11 to 12 s each |
+| fsdp2-2, fsdp1-2 | FSDP2 and FSDP1 on NCCL: shard norms combine to the whole parameters' (gradients, weights, update RMS), the activation spike found, and the probe off on a sharded model (`probe: {"not_run": ...}` on every rank's first record, the probe callback never entered) | exit 0; exit 3 if a rank's shard of the planted parameter is empty or the plant makes no spike | `--cpu`, exit 0, 6 s and 5 s |
+| trainer-ddp-*, lightning-* | As section 4 (ran once on two L40S at `ec089de`) | as section 4; the `-control` lines give the DDP wrapper's graph breaks without TensorQuill | on 2 Gloo ranks with `--toy`: trainer `--eager` exit 0, 9 s; trainer `--backend aot_eager` exit 0, 10 s, and with `--control` exit 0, 9 s (3 breaks in `DistributedDataParallel.forward` per rank, 0 elsewhere); Lightning DDP exit 0, 10 s; Lightning FSDP exit 2, Lightning's own refusal without CUDA. `--precision` was `--help` only |
+| split-device-map, -manual, -moe, -offload | One model across two GPUs in one process: statistics copied across devices, grad and weight norms equal to the script's own, no added synchronising call outside flush steps. `-moe`: a router on the second GPU **refused** with the `indices=` fix named (a real refusal on CUDA, eager: this script does not compile), then counted with the fix | exit 0 each on two GPUs | `--toy --devices cpu,cpu`, exit 3 each (both halves on one device, no sync count without CUDA), every other check PASS; 3 to 4 s |
+| megatron-tp2 | Router counts on each rank equal the column sums of Megatron's own `routing_map` under tensor and sequence parallelism; the `replica_params` filter | exit 0: `filtered` raises no drift; `unfiltered` names only the sharded weights. Exit 2 if `megatron.core` cannot be imported | `--cpu` (stand-in router), exit 0, 4 s |
+| dp-smoke | What happens under `nn.DataParallel`: the expected record is written first, in the cell | as `dp-smoke.EXPECTED.txt` says | `--toy --smoke --eager`, exit 0, 6 s: no GPU, so `n_gpu` 0 and no wrap; says nothing of `nn.DataParallel` |
+| gpu1-system | The system readings when the process's GPU is not the machine's first: TensorQuill finds the NVML device by UUID (`system.py`), the script's `nvidia-smi` by UUID too. A reading taken from the idle GPU 0 would most likely show as a power or temperature mismatch, not surely; `gpu1-before.txt` and `gpu1-after.txt` keep both GPUs' rows | exit 0, every check holding as on one GPU at `89a1884` (70 of 70) | exit 3 on CPU (data wait checked, CUDA and NVML not proven), 15 s |
+| gpu1-compile-gate | `recheck-compile-gate` on the second GPU: the routing checks (the first incident dated at a seeded router collapse, and `routing_entropy_collapse`). This script holds no activation kind | as `recheck-compile-gate` | as above |
+| gpu1-dense-outlier | An activation kind on the second GPU: the SmolLM2 outlier | exit 0, found at the seeded step; "Graph breaks: 0" | `--toy --backend aot_eager`, exit 0, 14 s |
+| fr-hang | As section 5 | PASS (exit 0); NOT PROVEN (exit 3) if a rank writes no dump. With NCCL the dump comes on PyTorch's timeout: process-group timeout 60 s, dump wait 30 s, and the driver ends every process by its bound, 150 s by default | `--cpu`, exit 3 as expected (PyTorch 2.15's analyzer cannot read Gloo dumps), 9 s; on Gloo the script asks for the dumps itself, so that time says nothing of the NCCL wait |
+
+Archive: `$OUT` whole (each line's log, `RESULTS.txt`, `ENVIRONMENT.txt`, every `--out` folder with its `verdict.json`, `result.json`, `smoke.json` or `system.json`, the store of cell M2b with `serve-2.log`, `dp-smoke.EXPECTED.txt`, the two `nvidia-smi` files), packed by cell M9.
+
+### Eight GPUs, one machine
+
+```bash
+# cell E0: as cell M0, with OUT=$PWD/tensorquill-out/v1-multigpu8-$(git rev-parse --short HEAD); then cd sdk, run() and T as there
+```
+
+```bash
+# cell E1: the replica comparison on 3 ranks (GPUs 0 to 2), then on 8
+CUDA_VISIBLE_DEVICES=0,1,2 run replica-3-files $T --nproc-per-node=3 examples/replica_check.py --out $OUT/replica-3-files
+CUDA_VISIBLE_DEVICES=0,1,2 run replica-3-bits  $T --nproc-per-node=3 examples/replica_check.py --out $OUT/replica-3-bits --plant 2:2:0.weight:negzero --plant 2:4:1.weight:ulp
+run replica-8-files     $T --nproc-per-node=8 examples/replica_check.py --out $OUT/replica-8-files
+run replica-8-learning  $T --nproc-per-node=8 examples/replica_check.py --out $OUT/replica-8-learning --arm learning --steps 40
+run replica-8-clean     $T --nproc-per-node=8 examples/replica_check.py --out $OUT/replica-8-clean --no-plants
+run replica-8-bits      $T --nproc-per-node=8 examples/replica_check.py --out $OUT/replica-8-bits --plant 1:2:0.weight:negzero --plant 7:4:1.weight:ulp
+run replica-8-late      $T --nproc-per-node=8 examples/replica_check.py --out $OUT/replica-8-late --hold-rank 7 --release after-verdict
+run replica-8-missing   $T --nproc-per-node=8 examples/replica_check.py --out $OUT/replica-8-missing --hold-rank 7 --release never
+```
+
+```bash
+# cell E2: through a live server, started in a second shell as in cell M2b (its log to $OUT/serve-8.log)
+run replica-8-server          $T --nproc-per-node=8 examples/replica_check.py --mode server --endpoint grpc://127.0.0.1:50051 --store $OUT/store --status-interval 0.5 --out $OUT/replica-8-server --steps 24 --step-seconds 0.3
+run replica-8-server-learning $T --nproc-per-node=8 examples/replica_check.py --mode server --endpoint grpc://127.0.0.1:50051 --store $OUT/store --status-interval 0.5 --out $OUT/replica-8-server-learning --arm learning --steps 24 --step-seconds 0.3
+```
+
+```bash
+# cell E3: FSDP on 8 ranks; Megatron at tensor-parallel 2 (data-parallel 4) and 8
+run fsdp2-8 python examples/fsdp_check.py --nproc 8 --arm fsdp2 --out $OUT/fsdp2-8
+run fsdp1-8 python examples/fsdp_check.py --nproc 8 --arm fsdp1 --out $OUT/fsdp1-8
+run megatron-tp2-dp4 python examples/megatron_tp_check.py --nproc 8 --tp 2 --out $OUT/megatron-tp2-dp4
+run megatron-tp8     python examples/megatron_tp_check.py --nproc 8 --tp 8 --out $OUT/megatron-tp8
+```
+
+```bash
+# cell E4: the Flight Recorder hang with more than one rank waiting (section 5)
+run fr-hang-4 python examples/flight_recorder_hang_check.py --out $OUT/fr-hang-4 --nproc 4 --skip-rank 2
+```
+
+```bash
+# cell E5: section 6 (lm-resiliency) only if its second environment is ready; its own lines, unchanged
+```
+
+```bash
+# cell E6: pack (from sdk/)
+(cd .. && tar czf v1-multigpu8-results-$(git rev-parse --short HEAD).tgz tensorquill-out && ls -la v1-multigpu8-results-*.tgz)
+```
+
+| Name | What it proves | Expected | CPU (Dec 3, `d14380b`) |
+|---|---|---|---|
+| replica-3-files | The rank at fault named with three GPU ranks | exit 0: the default plants at 3 ranks are rank 2 (steps 1 and 5) and rank 1 (step 3); each planted parameter's entry by fingerprints `attributed`, `outliers` exactly that rank | exit 0, 5 s: `attributed`, outliers [2], [1], [2] |
+| replica-3-bits | A bits-only change named by signatures, raising nothing | exit 0: no `replica_drift`; by signatures `attributed`, outliers [2] | exit 0, 5 s |
+| replica-8-files | The same with eight | exit 0: the default plants at 8 ranks are rank 7 (steps 1 and 5) and rank 1 (step 3), named so | exit 0, 6 s: outliers [7], [1], [7] |
+| replica-8-learning | How often eight training replicas' weight signatures differ (the measurement the signature-only rule waits for) | exit 0; `learning_signatures` recorded whatever it is | exit 0, 14 s |
+| replica-8-clean, -bits, -late, -missing | As their two-rank lines, with rank 7 held | exit 0; `-bits`: by signatures outliers [1] at step 2 and [7] at step 4 | exit 0, 6 s each |
+| replica-8-server, -server-learning | As section 3 | exit 0 | `--help` only at 8 ranks; run at 2 and 3 (cell M2b) |
+| fsdp2-8, fsdp1-8 | As `fsdp2-2`, `fsdp1-2` with shards of eight | exit 0 (or 3, as there) | `--cpu --nproc 8`, exit 0, 15 s and 13 s |
+| megatron-tp2-dp4, megatron-tp8 | As `megatron-tp2`: four groups of two, and one group of eight | exit 0 | `--cpu --nproc 8`, exit 0, 8 s and 7 s |
+| fr-hang-4 | As section 5 | PASS; NOT PROVEN if a rank writes no dump; bounded at 150 s as `fr-hang` | `--cpu`, exit 3 as expected, 11 s (Gloo: dumps asked for by the script) |
+
+Archive: `$OUT` whole, packed by cell E6.
+
+### Needs a script first
+
+Nothing below has a script that can run it today; no command is written for it.
+
+- **A refused router compiled with Inductor on CUDA.** `gpu_check.py` fails if any router is refused, so it never takes the refused path; `test_router_guard.py` takes it only with the `eager` and `aot_eager` backends on the CPU; `split_model_check.py --arm moe` refuses a router on CUDA without compiling. The script must compile a model holding one refused router (logits wider than `n_experts`, a `top_k` above the experts, indices that are not integers) beside counted ones, under Inductor with `mode="default"` and `"reduce-overhead"`, with `error_on_recompile` and `fullgraph`, and fail unless: one compile, no graph break, no CUDA-graph skip, the refusal said once in eager mode's words, `moe_refused` on the first record only, and the other routers' counts exact on every step. An option of `gpu_check.py` would do.
+- **The cross-rank activation compare (`replica_probe=True`) on GPU ranks, and whether healthy replicas' activations agree bit for bit.** No example sets `replica_probe`; `sdk/tests/replica_probe_ranks_worker.py` and `replica_probe_ddp_worker.py` run on Gloo and the CPU only. The script must train a model with no BatchNorm running statistics under DDP on 2, 3 and 8 GPUs with `probe=` a fixed batch, a replica group and `replica_probe=True`; in a healthy arm, count the probe steps and blocks whose output signatures differ between ranks, with `torch.use_deterministic_algorithms` on and off and the records' `numerical_settings` and `device_name` kept; in a corrupt arm (one rank's block output moved by a small amount in forwards made without gradients, as the worker's `--corrupt` does) check that the difference is kept as `evidence_only`, nothing is raised, the kind reads `unavailable` and the run `degraded` (the README's rule for GPUs), and with three ranks or more that the rank apart is named; and time the signing on a probe step. That measurement is what the README names as owed before the kind can raise on a GPU.
+- **SyncBatchNorm.** The script must run the same DDP model on NCCL with plain `BatchNorm` and with `nn.SyncBatchNorm.convert_sync_batchnorm`, `replica_probe=True` in both: plain BatchNorm must read `not_compared` (`buffers_differ`) on every probe step and raise nothing; SyncBatchNorm's buffers must sign equal on every rank and its steps be compared, which the README states and nothing has shown.
+- **The FSDP probe guard's failure path on NCCL.** `fsdp_check.py` holds the healthy path on NCCL (the probe off, its callback never entered). The case `test_fsdp_probe_guard.py` holds on Gloo, a rank whose sink fails from step 5 with `probe=` set and nothing left waiting, runs only through `sdk/tests/fsdp_probe_worker.py` (Gloo, the CPU). The script must run that worker's flavours (`fsdp2`, `fsdp1`, `fsdp1-inner`, `none`) on NCCL under a bound that ends every process and fails if one is left, and add `replica_probe=True` on a sharded model, which must read `unavailable` with `replica_probe.not_run` naming the sharding.
+- **A plain `nn.DataParallel` loop.** Only the `Trainer` wraps one today (cell M6). Only if cell M6's record is unclear: a loop of the toy MoE in `nn.DataParallel` on two GPUs, with the same expected record written first.
+- **torchtitan.** The script must run torchtitan's own trainer on its debug model (FSDP2 on 2 GPUs; FSDP2 with tensor parallel on 8) with `tensorquill.init` placed before its `torch.compile`, beside a control run without it, and fail unless every rank records one record per optimizer step, no graph break or recompile is added over the control, the probe is off on the sharded model with the reason recorded, and `replica_params=` leaves the tensor-parallel shards out of `replica_drift`.
+- **A small Megatron or Nemotron training run.** `megatron_tp_check.py` builds one `MoELayer` by hand; pipeline and expert parallelism are not in it. The script must train a tiny MoE GPT through Megatron's own training loop with expert parallelism (and a pipeline arm), `routers=` naming each layer's router, and compare TensorQuill's per-expert counts per layer, rank and step with Megatron's own count of the tokens it routed. `--moe-per-layer-logging` does not give that count: by Megatron's config (`moe_per_layer_logging`, read in a Megatron-LM clone on Dec 3, 2026) it "currently supports auxiliary loss and z loss", so the counts must be read from the router's `routing_map` or the dispatcher's tokens per expert, as `megatron_tp_check.py` reads the map for one layer.
+
+### How the lines were checked (Dec 3, 2026, `d14380b`, this Mac)
+
+- **Run in their CPU form**, with the same options apart from the CPU switch (`--cpu`, `--toy`, `--device cpu`, `--dry-run`, `--devices cpu,cpu`, `--backend aot_eager` or `--eager`, `--skip-overhead`), through `python -m torch.distributed.run --master-addr 127.0.0.1` with `GLOO_SOCKET_IFNAME=lo0`: every `replica-*` line at its rank count (the server lines at 2 and 3 ranks, against `python -m tensorquill serve` and a debug build of the server, on other ports), `fsdp*`, `split-*`, `megatron-tp*`, `fr-hang` and `fr-hang-4`, `dp-smoke`, `recheck-router-guard`, `recheck-compile-gate` and `gpu1-compile-gate`, `recheck-routing-entropy`, `gpu1-system`, `gpu1-dense-outlier`, the trainer DDP lines in `--toy` form (`--eager`, and `--backend aot_eager` with and without `--control`), Lightning DDP and FSDP in `--toy` form, and of the smoke lines `recheck-loader-delay`, `-wandb-toy`, `-overhead`, `-pinned-flush` and the probe coverage. Each exit status is in the tables.
+- **`--help` only** (each option and choice compared with the script's help; the line needs a GPU, a download or a package this Mac lacks): `recheck-megatron`, `megatron-tp*` with real Megatron, `recheck-load-smollm2`, `recheck-load-granite`, `recheck-gate-granite`, the `trainer-ddp-*` and `lightning-*` lines on real models, the Lightning FSDP lines, the server lines at 8 ranks, and `python -m tensorquill serve`'s flags (read from its help with the binary built).
+- **Run in bash with stand-ins:** the `run` wrapper (it passes `CUDA_VISIBLE_DEVICES` and `TORCH_LOGS` given before it to its command, and prints the exit status), cell M6's expected record and the `tar` line of cell M9, and cell M0's first `python -c` (on the CPU).
+- **Not checked:** anything of CUDA or NCCL; `CUDA_VISIBLE_DEVICES` as a GPU sees it; `torch.cuda.nccl.version()` (it raises on this CPU build), `nvidia-smi` and `nvidia-smi topo -m`; the `pip install` and `cargo build --release` lines.
 
 ## What the report of the run carries
 
