@@ -775,3 +775,152 @@ async fn no_sequence_of_replays_with_nothing_new_changes_a_settled_run() {
     }
     assert_eq!(states[0], "healthy", "{}", texts[0]);
 }
+
+// --- scalar-only rows of a run let go of --------------------------------------------------------------
+
+/// A scalar-only row of `run`'s rank 0, attempt `ATTEMPT`, logged at `step` with `seq`.
+fn scalar_batch(run: &str, step: i64, seq: i64) -> RecordBatch {
+    let row = json!({"schema_version": 2, "run_id": run, "rank": 0, "attempt": ATTEMPT, "step": step,
+                     "ts": 1000.0 + seq as f64, "scalars": {"eval_loss": 2.0}, "seq": seq, "record_version": 2});
+    let mut reader = arrow::json::ReaderBuilder::new(schema())
+        .with_batch_size(1)
+        .build(Cursor::new(format!("{row}\n")))
+        .unwrap();
+    reader.next().unwrap().unwrap()
+}
+
+/// A scalar-only row never moves or erases a rank's step watermark: new scalar-only rows of the attempt a
+/// settled run was let go of with bring the run back as news of that same attempt, so the rank keeps its
+/// settled state and its `last_step`, on the folder's rows and on a stream, after the server's own letting
+/// go and over a restart. (Until Dec 3, 2026 a folder's scalar-only rows brought the run back as a resume of
+/// attempt 0, and the rank, watched afresh, read `last_step` null for good, in memory and in the status
+/// written.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scalar_only_rows_of_a_run_let_go_of_keep_its_last_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, stream) = ("let-go-scalars-folder", "let-go-scalars-stream");
+    let end = json!({"state": "closed", "outcome": "closed"});
+    let streamed = |batch: RecordBatch, steps: std::ops::Range<i64>, end_at: i64| {
+        let mut all = messages(stream, batch, &metadata(stream, &steps, end_at, true, None), true);
+        all.extend(messages(
+            stream,
+            RecordBatch::new_empty(schema()),
+            &metadata(stream, &(0..0), end_at, true, Some(&end)),
+            false,
+        ));
+        all
+    };
+    let mut seq = 0;
+    for restarted in [false, true] {
+        let server = start(dir.path(), let_go_config()).await;
+        let ingest = &server.ingest;
+        if restarted {
+            assert_eq!(ingest.restore_watchdog().await.unwrap(), 0);
+        } else {
+            let mut rows = ingest.folder_rows(folder, 0).unwrap();
+            rows.put(batch(folder, 0..5), folder_metadata(folder, &(0..5), 50).as_bytes())
+                .await
+                .unwrap();
+            rows.close().await.unwrap();
+            assert!(ingest
+                .folder_beat(folder, 0, &beat_of(folder, 0, ATTEMPT, 5))
+                .await
+                .unwrap());
+            ingest
+                .folder_end(folder, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+                .await
+                .unwrap();
+            let (_, ended) = put(&server.address, streamed(batch(stream, 0..5), 0..5, 50)).await;
+            assert!(ended.is_none(), "{ended:?}");
+        }
+        ingest.write_watchdog().await;
+        for run in [folder, stream] {
+            assert!(!ingest.watchdog_statuses().contains_key(run), "{run} was not let go of");
+            let status: Value = serde_json::from_str(&status_text(dir.path(), run)).unwrap();
+            assert_eq!(status["ranks"][0]["last_step"], 4, "{run}: {status}");
+        }
+        seq += 1;
+        let at = 50 + seq * 10;
+        let mut rows = ingest.folder_rows(folder, 0).unwrap();
+        rows.put(
+            scalar_batch(folder, 4, seq),
+            folder_metadata(folder, &(4..5), at).as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.close().await.unwrap(), Some(at));
+        let (acks, ended) = put(&server.address, streamed(scalar_batch(stream, 4, seq), 4..5, at)).await;
+        assert!(ended.is_none(), "{ended:?}");
+        assert_eq!(acks.last(), Some(&at));
+        for run in [folder, stream] {
+            let got = entry(&server, run);
+            assert_eq!(
+                (&got["attempt"], &got["last_step"], &got["state"]),
+                (&json!(ATTEMPT), &json!(4), &json!("finished")),
+                "{run} (restarted {restarted}): {got}"
+            );
+        }
+        ingest.write_watchdog().await;
+        for run in [folder, stream] {
+            let status: Value = serde_json::from_str(&status_text(dir.path(), run)).unwrap();
+            assert_eq!(
+                status["ranks"][0]["last_step"], 4,
+                "{run} (restarted {restarted}): {status}"
+            );
+        }
+    }
+}
+
+/// A scalar-only row of an attempt the store's order places before the one a settled run was let go of with
+/// (a late row of the earlier attempt) is not a resume: the run comes back with its rank in its settled state,
+/// its attempt and its `last_step` unchanged. (Until Dec 3, 2026 it was taken as a resume, and the rank,
+/// watched afresh, read `last_step` null and `starting`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scalar_only_row_of_an_earlier_attempt_of_a_run_let_go_of_keeps_its_last_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = "let-go-earlier-scalars";
+    let earlier = ATTEMPT - 1_000;
+    let server = start(dir.path(), let_go_config()).await;
+    let ingest = &server.ingest;
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    rows.put(
+        batch_of(run, 0, earlier, 0..3),
+        folder_metadata(run, &(0..3), 30).as_bytes(),
+    )
+    .await
+    .unwrap();
+    rows.put(batch(run, 0..5), folder_metadata(run, &(0..5), 80).as_bytes())
+        .await
+        .unwrap();
+    rows.close().await.unwrap();
+    assert!(ingest.folder_beat(run, 0, &beat_of(run, 0, ATTEMPT, 5)).await.unwrap());
+    ingest
+        .folder_end(run, 0, Some(RankEnd::closed("closed", None)), Some(ATTEMPT))
+        .await
+        .unwrap();
+    ingest.write_watchdog().await;
+    assert!(
+        !ingest.watchdog_statuses().contains_key(run),
+        "the run was not let go of"
+    );
+    let row = json!({"schema_version": 2, "run_id": run, "rank": 0, "attempt": earlier, "step": 2,
+                     "ts": 1000.0, "scalars": {"eval_loss": 2.0}, "seq": 0, "record_version": 2});
+    let late = arrow::json::ReaderBuilder::new(schema())
+        .with_batch_size(1)
+        .build(Cursor::new(format!("{row}\n")))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut rows = ingest.folder_rows(run, 0).unwrap();
+    rows.put(late, folder_metadata(run, &(2..3), 90).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(rows.close().await.unwrap(), Some(90));
+    let got = entry(&server, run);
+    assert_eq!(
+        (&got["attempt"], &got["last_step"], &got["state"]),
+        (&json!(ATTEMPT), &json!(4), &json!("finished")),
+        "{got}"
+    );
+}

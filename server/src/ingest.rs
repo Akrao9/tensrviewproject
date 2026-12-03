@@ -794,6 +794,26 @@ struct Taken {
     /// Rows kept, step rows of any attempt and scalar-only rows (`RankBuffer::counted`).
     kept_rows: u64,
     kept_scalars: u64,
+    /// The attempt of the last piece that kept a row, of either kind: what the batch is news of when no step
+    /// row of it is progress (scalar-only rows), so that it brings a run let go of back as news of that
+    /// attempt, never of attempt 0.
+    kept_attempt: Option<i64>,
+}
+
+impl Taken {
+    /// The attempt the batch is told for: the owner attempt's progress, else the owner, else the attempt of
+    /// the rows it kept, else the buffered attempt. A rank of a run let go of has no owner here (the watchdog
+    /// does not hold it), and scalar-only rows bring no progress: they are news of their own attempt, which
+    /// `come_back` compares with the one the rank settled with. (Until Dec 3, 2026 such rows were told as
+    /// news of the buffered attempt, 0 in a buffer made afresh, and brought the run back as a resume: the
+    /// rank was watched afresh and read `last_step` null for good.)
+    fn attempt(&self, owner: Option<i64>, buffered: i64) -> i64 {
+        self.progressed
+            .map(|(attempt, _)| attempt)
+            .or(owner)
+            .or(self.kept_attempt)
+            .unwrap_or(buffered)
+    }
 }
 
 /// What the batches told and not acknowledged yet kept (`RankBuffer::unacknowledged`): the highest end offset told,
@@ -1390,9 +1410,7 @@ impl Ingest {
             // would have. (A folder's rows of a run let go of tell it only when they kept something, and
             // bring the run back first, every rank with it, as every other news does.)
             if !let_go || taken.kept {
-                let attempt = taken
-                    .progressed
-                    .map_or(owner.unwrap_or(buffer.attempt), |(attempt, _)| attempt);
+                let attempt = taken.attempt(owner, buffer.attempt);
                 self.told(key, Comeback::Attempt(attempt), || {
                     let now = Instant::now();
                     self.watchdog.superseded(key, taken.superseded, now);
@@ -1403,6 +1421,7 @@ impl Ingest {
             }
             return Err(status);
         }
+        let attempt = taken.attempt(owner, buffer.attempt);
         let Taken {
             progressed,
             superseded,
@@ -1411,6 +1430,7 @@ impl Ingest {
             kept,
             kept_rows,
             kept_scalars,
+            ..
         } = taken;
         let mut dropped = dropped;
         // Counted once, as a refused batch is: batches whose counts were told and whose rows were not acknowledged
@@ -1456,7 +1476,7 @@ impl Ingest {
             superseded,
             not_newer,
             scalars_not_newer,
-            attempt: progressed.map_or(owner.unwrap_or(buffer.attempt), |(attempt, _)| attempt),
+            attempt,
             step: progressed.map(|(_, step)| step),
             world_size,
         };
@@ -1530,6 +1550,7 @@ impl Ingest {
             taken.kept |= kept.is_some();
             taken.kept_rows += kept.map_or(0, |(_, rows)| rows as u64);
             if let Some((last, rows)) = kept {
+                taken.kept_attempt = Some(attempt);
                 if owner.is_none_or(|owner| owner == attempt) {
                     taken.progressed = Some((attempt, last));
                 } else {
@@ -1544,6 +1565,9 @@ impl Ingest {
             let (discarded, kept) = self.accept_scalars(key, attempt, batch, buffer).await?;
             taken.scalars_not_newer += discarded;
             taken.kept |= kept;
+            if kept {
+                taken.kept_attempt = Some(attempt);
+            }
             taken.kept_scalars += rows.saturating_sub(discarded);
         }
         Ok(())
@@ -2443,10 +2467,16 @@ impl Ingest {
         let resume = match how {
             Comeback::Same => false,
             Comeback::Unknown => true,
-            Comeback::Attempt(attempt) => remembered
-                .ranks
-                .get(&key.1)
-                .is_none_or(|rank| rank.attempt() != attempt),
+            // News of an attempt the store's order places before the one the rank settled with (a late row of
+            // an earlier attempt) is not a resume: that attempt does not own the rank, and the rank keeps its
+            // settled state and its `last_step`. The order is the one the news placed its attempts in, read
+            // from the store before (`place`); none is known for news that placed nothing.
+            Comeback::Attempt(attempt) => remembered.ranks.get(&key.1).is_none_or(|rank| {
+                let settled = rank.attempt();
+                let order = self.watchdog.order(key);
+                settled != attempt
+                    && !matches!((order.position(attempt), order.position(settled)), (Some(older), Some(newer)) if older < newer)
+            }),
         };
         match serde_json::from_str::<serde_json::Value>(&remembered.status) {
             Ok(status) => {
