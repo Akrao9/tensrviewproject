@@ -91,6 +91,35 @@ fn a_world_size_over_the_limit_is_not_taken_and_its_ranks_are_not_walked() {
     }
 }
 
+/// A world size below 1 is stored with its batch and is not one the watchdog uses: the status writes
+/// none and reads the run as one with no world size, sent or restored. Until Dec 3, 2026 a world size
+/// of -5 was written into the status as it came.
+#[test]
+fn a_world_size_below_one_is_not_written_in_the_status() {
+    for world in [0, -5, i32::MIN] {
+        let (status, _) = settled(&[0, 1], Some(world));
+        assert_eq!(status["world_size"], Value::Null, "world size {world}");
+        assert_eq!(status["missing_ranks"], json!([]), "world size {world}");
+        assert_eq!(status["summary"], "active", "world size {world}");
+    }
+    let t0 = Instant::now();
+    let dog = watched(t0, &[0, 1], Some(2));
+    let mut before = dog.statuses(at(t0, 71), true).remove(RUN).unwrap();
+    before["world_size"] = json!(-5);
+    let fresh = Watchdog::new(config());
+    let now = Instant::now();
+    assert_eq!(fresh.restore(RUN, &before, now), Ok(true));
+    let status = fresh.statuses(now, true).remove(RUN).unwrap();
+    assert_eq!(status["world_size"], Value::Null, "{status}");
+    assert_eq!(ranks(&status), [0, 1], "{status}");
+    // One below 1 after one the watchdog uses does not replace it.
+    let t0 = Instant::now();
+    let dog = watched(t0, &[0], Some(2));
+    dog.batch(&key(0), 1, Some(20), Some(-5), at(t0, 70));
+    let status = dog.statuses(at(t0, 71), true).remove(RUN).unwrap();
+    assert_eq!(status["world_size"], json!(2), "{status}");
+}
+
 /// A rank over the limit, with no world size, names no rank below it as expected: the status lists
 /// it and walks nothing for it. On the base, 400,000 missing ranks.
 #[test]

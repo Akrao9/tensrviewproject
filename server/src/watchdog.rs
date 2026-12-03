@@ -268,9 +268,18 @@ pub const MAX_RANKS: i32 = 100_000;
 /// the lowest; the others are counted (`missing_ranks_omitted`, `ranks_omitted`).
 pub const LISTED_RANKS: usize = 1_000;
 
-/// A world size this server takes: at most [`MAX_RANKS`].
+/// A world size this server takes from a sender: at most [`MAX_RANKS`]. A batch that names a larger one is
+/// refused; one that names a world size below 1 is stored, and the watchdog uses that world size for nothing
+/// ([`world_size_used`]).
 pub fn world_size_taken(world_size: i64) -> bool {
     world_size <= i64::from(MAX_RANKS)
+}
+
+/// A world size the watchdog counts ranks by and writes in a status: 1 to [`MAX_RANKS`]. Any other (over the
+/// limit, zero or negative, from a sender or from a status a store already holds) is read as none: the status
+/// writes none, as for a rank that sent none.
+pub fn world_size_used(world_size: i64) -> bool {
+    (1..=i64::from(MAX_RANKS)).contains(&world_size)
 }
 
 /// A rank this server takes: 0 to [`MAX_RANKS`] - 1.
@@ -1425,7 +1434,7 @@ impl Watchdog {
         // over it, which this server takes as it would from a sender now: not at all.
         let world_size = status["world_size"]
             .as_i64()
-            .filter(|size| world_size_taken(*size))
+            .filter(|size| world_size_used(*size))
             .and_then(|size| i32::try_from(size).ok());
         // Each rank's first carry, found once: a search per entry is quadratic in the world size.
         let mut carries: HashMap<i64, &Value> = HashMap::new();
@@ -1903,7 +1912,8 @@ impl Watchdog {
     pub fn batch(&self, key: &Key, attempt: i64, new_last: Option<i64>, world_size: Option<i32>, now: Instant) {
         let window = self.config.start_limit;
         self.with(key, now, |p| {
-            if world_size.is_some() {
+            // A world size the watchdog does not use does not replace one it does.
+            if world_size.is_some_and(|size| world_size_used(i64::from(size))) {
                 p.world_size = world_size;
             }
             if new_last.is_some() {
@@ -2071,7 +2081,7 @@ impl Watchdog {
     pub fn take_up(&self, run_id: &str, status: &Value, resume: bool, except: Option<i32>, now: Instant) {
         let world_size = status["world_size"]
             .as_i64()
-            .filter(|size| world_size_taken(*size))
+            .filter(|size| world_size_used(*size))
             .and_then(|size| i32::try_from(size).ok());
         let mut carries: HashMap<i64, &Value> = HashMap::new();
         for carry in status["restart"].as_array().map_or(&[][..], Vec::as_slice) {
@@ -2361,7 +2371,7 @@ pub fn run_status(
     let world_size = members
         .iter()
         .filter_map(|(_, p)| p.world_size)
-        .filter(|size| world_size_taken(i64::from(*size)))
+        .filter(|size| world_size_used(i64::from(*size)))
         .max();
     let highest = members
         .iter()
@@ -2831,7 +2841,7 @@ pub fn run_state_with_intake(status: &Value, reports: &BTreeMap<i32, RankReport>
     let listed: std::collections::HashSet<i32> = ranks.iter().copied().collect();
     let mut below = status["world_size"]
         .as_i64()
-        .filter(|size| (1..=i64::from(MAX_RANKS)).contains(size))
+        .filter(|size| world_size_used(*size))
         .unwrap_or(0);
     if status.get("missing_ranks_omitted").is_some() {
         let after_highest = ranks
