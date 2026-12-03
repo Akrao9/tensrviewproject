@@ -394,8 +394,14 @@ def test_an_expert_count_or_top_k_that_is_not_a_whole_number_of_1_or_more_is_ref
 
 
 def test_an_expert_count_and_top_k_of_1_or_more_are_taken_as_before():
-    """Guard: the smallest valid router, one expert at top-1, and a bare count, are taken and counted."""
-    for spec in (tensorquill.Router(1, 1), 1):
+    """Guard: the smallest valid router, one expert at top-1, and a bare count, are taken and counted. So are the
+    numbers taken before the check was made: a bare count `int()` reads whole (1.0, "1"), and a `Router` whose
+    numbers are integers of another type (a NumPy integer is one; here a class with `__index__`)."""
+
+    class One(int):
+        """An integer that is not the built-in type, as a NumPy integer is not."""
+
+    for spec in (tensorquill.Router(1, 1), 1, 1.0, "1", One(1), tensorquill.Router(One(1), One(1))):
         model = OneRouter(nn.Linear(4, 1))
         sink = tensorquill.MemorySink()
         with warnings.catch_warnings():

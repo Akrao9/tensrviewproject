@@ -18,6 +18,7 @@ import contextlib
 import logging
 import math
 import numbers
+import operator
 import os
 import queue
 import shutil
@@ -2002,8 +2003,15 @@ def _check_router(name: Any, spec: Any) -> None:
     else:
         checked = (("its expert count", spec),)
     for what, value in checked:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            shown = repr(value) if isinstance(value, (bool, int, float)) else type(value).__name__
+        # A bare count is read with `int()` as before (a NumPy integer, 8.0, "8"), a fraction refused; a `Router`'s
+        # numbers are used as given, so they must be integers themselves (a NumPy integer is one). Never a bool.
+        try:
+            read = operator.index if isinstance(spec, Router) else int
+            whole = None if isinstance(value, bool) else read(value)
+        except (TypeError, ValueError, OverflowError):
+            whole = None
+        if whole is None or whole < 1 or (isinstance(value, float) and value != whole):
+            shown = repr(value) if isinstance(value, (bool, int, float, str)) else type(value).__name__
             raise ValueError(f"routers[{name!r}]: {what} must be an integer of 1 or more, not {shown}")
 
 

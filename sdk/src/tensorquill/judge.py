@@ -1206,6 +1206,9 @@ class Judge:
                 state.skipped, state.skipped_at = set(state.read), None
                 state.judge, state.cross, state.read = None, None, set()
                 released.add(rank)
+            elif state.judge is None and not state.pending and state.waits_at is None and not state.bad:
+                state.cross = None  # a rank left alone had only its share of the comparison, which a remake reads again
+                released.add(rank)
         for key in [key for key in self._said if isinstance(key, tuple) and len(key) >= 2 and key[1] == run
                     and (len(key) == 2 or key[2] in released)]:
             del self._said[key]
