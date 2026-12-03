@@ -1490,6 +1490,20 @@ impl Ingest {
                 locked(&self.residue).insert(key.0.clone());
             }
         }
+        // The query is answered at once, on its own stream, with offset 0 and the store's ID: it covers no
+        // bytes, so it waits for no row to be stored, and it changes nothing of the rank's acknowledgements.
+        // What the server last acknowledged for the rank stays as it was: a refusal that follows the query
+        // names it as where the refused bytes began, which is the offset the returning sender saved (RS10,
+        // wave AD's trial), and a server that has acknowledged nothing for the rank (one that started again
+        // since) still holds nothing after the query (wave AE). Nor does it take the rank's acknowledgements
+        // from another stream. (Until Dec 3, 2026 the query's 0 was held as the rank's pending offset: with
+        // rows of a stream that had ended in an error still buffered, its answer waited for the timed flush,
+        // and that flush kept 0 as the rank's last acknowledged offset, so a refusal that followed named its
+        // bytes from byte 0 and the sender could not confirm it.)
+        if question {
+            ack.acknowledge(0, self.acknowledgement(0));
+            return Ok(());
+        }
         // An offset is acknowledged only on the stream that sent it. One held for another stream
         // (one that ended before its rows were stored, or one of the same rank still open) is not
         // this stream's to be told: its rows are stored all the same, and that sender learns of
@@ -1499,20 +1513,22 @@ impl Ingest {
         }
         buffer.ack = Some(ack.clone());
         buffer.pending_offset = Some(end_byte_offset.max(buffer.pending_offset.unwrap_or(0)));
-        // The query's answer names offset 0 on its stream. That is not an offset the rank's rows were
-        // acknowledged to, so what the server last acknowledged for the rank stays as it was: a
-        // refusal that follows the query names it as where the refused bytes began, which is the
-        // offset the returning sender saved (RS10, wave AD's trial). A server that has acknowledged
-        // nothing for the rank (one that started again since) still holds nothing after the query
-        // (wave AE; until then the query's 0 was kept, and a refusal named its bytes from byte 0).
-        let held = buffer.acknowledged;
         if buffer.batches.is_empty() || buffer.rows >= self.config.flush_steps {
             self.flush(key, &mut buffer).await?;
         }
-        if question {
-            buffer.acknowledged = held;
-        }
         Ok(())
+    }
+
+    /// The acknowledgement of `offset`: `{"end_byte_offset": N, "store_id": "..."}` (L3). The ID is known:
+    /// `accept` read it before it took anything the offset covers.
+    fn acknowledgement(&self, offset: i64) -> PutResult {
+        let mut reply = serde_json::json!({"end_byte_offset": offset});
+        if let Some(id) = self.store_id.get() {
+            reply["store_id"] = serde_json::json!(id);
+        }
+        PutResult {
+            app_metadata: reply.to_string().into(),
+        }
     }
 
     /// Tells the watchdog what a batch of the rank was (`accept`): rows dropped, rows of an attempt that
@@ -1806,16 +1822,7 @@ impl Ingest {
         // stored, of both kinds; it waits for the next flush that stores the scalar rows.
         self.flush_scalars(key, buffer).await?;
         if let (Some(offset), Some(ack)) = (buffer.pending_offset.take(), &buffer.ack) {
-            // `{"end_byte_offset": N, "store_id": "..."}` (L3). The ID is known: `accept` read it
-            // before it took the rows the offset covers.
-            let mut reply = serde_json::json!({"end_byte_offset": offset});
-            if let Some(id) = self.store_id.get() {
-                reply["store_id"] = serde_json::json!(id);
-            }
-            let result = PutResult {
-                app_metadata: reply.to_string().into(),
-            };
-            ack.acknowledge(offset, result);
+            ack.acknowledge(offset, self.acknowledgement(offset));
             buffer.acknowledged = Some(offset);
             if buffer
                 .unacknowledged

@@ -249,6 +249,51 @@ async fn what_the_server_holds_comes_before_the_claim() {
     }
 }
 
+/// The query of a sender that comes back is answered at once and changes nothing of what the server last
+/// acknowledged for the rank, also while rows of an earlier stream that ended in an error wait in the rank's
+/// buffer: the refusal that follows names the refused bytes from the start the batch claimed. Until Dec 3,
+/// 2026 that query was answered only by the timed flush (an hour here), which then held its 0 as the
+/// rank's last acknowledged offset, and the refusal named the bytes from byte 0, which the sender could not
+/// confirm.
+#[tokio::test]
+async fn a_query_beside_rows_of_a_stream_that_ended_in_an_error_is_answered_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, _ingest, _stop) = start_with(dir.path(), 1000).await;
+    // Steps 0 to 2 wait in the rank's buffer (a part every 1,000 rows, the timer an hour away); the
+    // stream's next batch names another run, which ends the stream in an error before anything is stored.
+    let mut put = open(&address, schema(DataType::Int64)).await;
+    put.send(rows(&[0, 1, 2]), 100, Some(0)).await;
+    let other = RecordBatch::try_new(
+        schema(DataType::Int64),
+        vec![
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["another-run"])),
+            Arc::new(Int32Array::from(vec![0])),
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int64Array::from(vec![3])),
+        ],
+    )
+    .unwrap();
+    put.send(other, 150, Some(100)).await;
+    let ended = put.reply().await.expect_err("a row of another run ends the stream");
+    assert_eq!(ended.code(), Code::InvalidArgument, "{ended:?}");
+    // The sender comes back: its query, then a batch the server refuses, claiming to begin at 100.
+    let mut put = open(&address, schema(DataType::Utf8)).await;
+    tokio::time::timeout(Duration::from_secs(5), put.ask(DataType::Utf8))
+        .await
+        .expect("the query is answered at once");
+    put.send(text_steps(&[3, 4]), 200, Some(100)).await;
+    let refusal = put.reply().await.expect("the refusal before the status");
+    assert_eq!(
+        refusal["refused"],
+        serde_json::json!({"start_byte_offset": 100, "end_byte_offset": 200, "column": "step"}),
+        "{refusal}"
+    );
+    assert_eq!(refusal["end_byte_offset"], 0, "{refusal}");
+    assert_eq!(put.reply().await.expect_err("refused").code(), Code::InvalidArgument);
+    assert_eq!(stored_steps(dir.path(), RUN, 0), vec![0, 1, 2]);
+}
+
 /// The same run with the real binary killed (SIGKILL) between A and B: what was only in its memory is
 /// gone, and the new process names B from the start it claimed.
 #[tokio::test]
