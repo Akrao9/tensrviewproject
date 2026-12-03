@@ -1070,7 +1070,9 @@ def incident_identity(incident: Mapping[str, Any]) -> str:
     `replica_activation_mismatch` by the blocks whose outputs differ (its launch and group of ranks
     are each run's own); `duplicate_batches` and `memory_imbalance` by the kind alone. A
     `routing_entropy_collapse` is named by its routers, without the step it was confirmed at, as
-    the attention kinds are.
+    the attention kinds are. A `replica_drift` from the ranks' observations is named by its
+    parameters and its source: its launch is each launch's own and its group of ranks each run's,
+    shown in `where`.
     """
     from .evidence import ATTN_KINDS, _incident_identity
 
@@ -1083,6 +1085,8 @@ def incident_identity(incident: Mapping[str, Any]) -> str:
         parts = sorted({json.dumps(part[:2]) for part in parts if isinstance(part, list)})
     elif (kind in ATTN_KINDS or kind == "routing_entropy_collapse") and isinstance(parts, list) and len(parts) == 2:
         parts = parts[1]  # without the step the excursion was confirmed at
+    elif kind == "replica_drift" and incident.get("source") is not None and isinstance(parts, list):
+        parts = parts[:2]  # the parameters and the source, without the launch and the group
     elif isinstance(parts, dict):  # a kind this version does not know
         parts = {k: v for k, v in parts.items() if k not in ("step", "class")}
     return json.dumps([kind, parts], sort_keys=True, default=str)
@@ -1111,7 +1115,8 @@ def incident_where(incident: Mapping[str, Any]) -> dict[str, Any]:
     process group, how a stall stopped (`assessment`), the ranks, the ranks missing (never
     connected, or not in the stuck collective) and the invariants violated. For an activation
     mismatch the group of ranks compared and the blocks whose outputs differ; for a routing
-    entropy collapse of more than one router, every router besides the first. At most eight
+    entropy collapse of more than one router, every router besides the first; for a replica drift
+    from the ranks' observations the group of ranks compared. At most eight
     names of each list, with the count beyond."""
     kind = incident.get("kind")
     where: dict[str, Any] = {}
@@ -1125,7 +1130,8 @@ def incident_where(incident: Mapping[str, Any]) -> dict[str, Any]:
                 where[key] = value
     if kind in _STALL_KINDS and incident.get("assessment") is not None:
         where["assessment"] = incident["assessment"]
-    if kind == "replica_activation_mismatch" and isinstance(incident.get("group"), list):
+    group_shown = kind == "replica_activation_mismatch" or (kind == "replica_drift" and incident.get("source") is not None)
+    if group_shown and isinstance(incident.get("group"), list):
         where["group"] = list(incident["group"])
     for key in _WHERE_LISTS:
         if key == "routers" and not (isinstance(incident.get(key), list) and len(incident[key]) > 1):

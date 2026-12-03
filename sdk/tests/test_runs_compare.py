@@ -1238,6 +1238,34 @@ def test_an_activation_mismatch_and_a_routing_entropy_collapse_are_the_same_faul
     assert all(e["in"] == ["A", "B"] for e in compared["entries"]) and compared["only_in"] == {"A": [], "B": []}
 
 
+def test_a_replica_drift_from_the_ranks_observations_is_the_same_fault_in_two_launches():
+    """A `replica_drift` raised from the ranks' observations is named by its parameters and its source: its launch is
+    each launch's own and its group of ranks each run's, shown in `where`, so two runs that meet the same drift share
+    one entry. Before, the launch was in its identity and two runs never matched."""
+    def drift(launch, group, step, parameters=("w",)):
+        replica = {"tolerance": 0.0, "replica_drift": [{"source": "replica", "step": step, "launch": launch,
+                                                        "group": list(group), "parameters": list(parameters)}]}
+        return ev._replica_incident(replica)
+
+    one, two = drift("launch-a", [0, 1], 10), drift("launch-b", [2, 3], 40)
+    assert one["launch"] != two["launch"] and one["source"] == two["source"] == "replica"
+    same = lambda a, b: cmp.incident_identity(a) == cmp.incident_identity(b)  # noqa: E731
+    assert same(one, two) and not same(one, drift("launch-b", [2, 3], 40, ("v",)))
+    # A rank's own drift from its gathered spreads is another comparison, never merged with this one.
+    own = {"kind": "replica_drift", "step": 10, "tolerance": 0.0, "parameters": {"w": {"norm_spread": 1.0}}}
+    assert not same(one, own) and same(own, {**own, "step": 40})
+    assert cmp.incident_where(one) == {"group": [0, 1], "parameters": ["w"]}
+    assert cmp.incident_where(own) == {"parameters": ["w"]}
+
+    checked = {"replica_drift": {"value": "checked"}}
+    run_a = {"run_id": "A", "incidents": [], "run_incidents": [one], "incident_groups": [], "kind_checks": checked}
+    run_b = {**run_a, "run_id": "B", "run_incidents": [two]}
+    compared = cmp.compare_incidents([{"evidence": run_a, "read_from": {}}, {"evidence": run_b, "read_from": {}}],
+                                     ["A", "B"])
+    (entry,) = compared["entries"]
+    assert entry["kind"] == "replica_drift" and entry["in"] == ["A", "B"] and compared["only_in"] == {"A": [], "B": []}
+
+
 def test_two_runs_that_stalled_the_same_way_at_other_moments_are_one_entry_with_each_runs_ranks(tmp_path):
     store = ranked_store(tmp_path / "store", {run: {0: ([], checks()), 1: ([], checks())} for run in ("run-1", "run-2")})
     for run, seconds in (("run-1", 400.0), ("run-2", 2600.0)):
