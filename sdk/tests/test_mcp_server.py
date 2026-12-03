@@ -601,6 +601,25 @@ def test_fit_cuts_the_largest_part_and_leaves_the_original_alone():
         mcp_server.fit({"a": 1}, lambda _: False)
 
 
+def test_fit_cuts_an_answer_of_small_maps_and_short_strings_and_refuses_only_what_cannot_be_cut():
+    """An answer over the limit with no list, no string over 256 characters and no map of more than sixteen entries (15
+    maps of 16 strings of 250 characters, 62 KB) is cut all the same, its maps first, where it raised; one of nothing
+    but numbers at its top still raises."""
+    payload = {f"k{i}": {f"sub{j}": "x" * 250 for j in range(16)} for i in range(15)}
+    kept = json.loads(json.dumps(payload))
+
+    def fits(candidate):
+        return len(mcp_server._text(candidate)) <= mcp_server.MAX_ANSWER_BYTES
+
+    assert not fits(payload)
+    cut = mcp_server.fit(payload, fits)
+    assert payload == kept and fits(cut) and set(cut) == set(payload) | {"truncated"}
+    assert "k0: 12 of 16 entries shown" in cut["truncated"]
+    nested = {f"a{i}": {f"b{j}": {f"c{k}": "y" * 250 for k in range(8)} for j in range(8)} for i in range(8)}
+    assert fits(mcp_server.fit(nested, fits))
+    with pytest.raises(mcp_server.ToolError, match="could not be shortened further"):
+        mcp_server.fit({f"n{i}": i for i in range(10_000)}, fits)
+
 
 # --- A run folder with two ranks ------------------------------------------------------------
 

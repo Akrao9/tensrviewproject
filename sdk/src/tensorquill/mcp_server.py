@@ -2493,26 +2493,36 @@ def _text(payload: Any) -> str:
     return json.dumps(payload, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
 
 
-def _largest(value: Any, path: str, found: list[tuple[int, str, Any, Any]], parent: Any = None, key: Any = None) -> int:
+# What `fit` keeps at least of a part it cuts: a map's entries, a string's characters, a list's items. The second
+# pass, made only when the first finds nothing to cut, cuts smaller maps and strings down to the smaller floors.
+_KEEP = {"entries": 8, "characters": 128, "items": 4}
+_KEEP_LOOSE = {"entries": 1, "characters": 64, "items": 4}
+
+
+def _largest(value: Any, path: str, found: list[tuple[int, str, Any, Any]], parent: Any = None, key: Any = None,
+             loose: bool = False) -> int:
     """The length of `value` as JSON, noting in `found` every part that can be cut: a list of
     more than four items, a string of more than 256 characters, and a map of more than sixteen
-    entries unless one entry is most of it (then that entry is what to cut)."""
+    entries unless one entry is most of it (then that entry is what to cut). `loose`: also a
+    string longer than its loose floor and a map of two entries or more, so that an answer made
+    of many small maps and short strings can still be cut."""
     if isinstance(value, dict):
         sizes = [
-            len(json.dumps(k)) + 2 + _largest(v, f"{path}.{k}" if path else str(k), found, value, k)
+            len(json.dumps(k)) + 2 + _largest(v, f"{path}.{k}" if path else str(k), found, value, k, loose)
             for k, v in value.items()
         ]
         size = 2 + sum(sizes)
-        if parent is not None and len(value) > 16 and max(sizes) <= size / 2:
+        if parent is not None and len(value) > (1 if loose else 16) and max(sizes) <= size / 2:
             found.append((size, path, parent, key))
         return size
     if isinstance(value, list):
-        size = 2 + sum(1 + _largest(v, f"{path}[{i}]", found, value, i) for i, v in enumerate(value))
+        size = 2 + sum(1 + _largest(v, f"{path}[{i}]", found, value, i, loose) for i, v in enumerate(value))
         if len(value) > 4:
             found.append((size, path, parent, key))
         return size
     size = len(json.dumps(value))
-    if isinstance(value, str) and len(value) > 256:
+    # Over the floor and the two characters of " …" the cut adds, so that each cut makes it shorter.
+    if isinstance(value, str) and len(value) > (_KEEP_LOOSE["characters"] + 2 if loose else 256):
         found.append((size, path, parent, key))
     return size
 
@@ -2520,7 +2530,8 @@ def _largest(value: Any, path: str, found: list[tuple[int, str, Any, Any]], pare
 def fit(payload: dict[str, Any], fits: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
     """`payload`, cut until `fits` accepts it: the largest list, map or string loses its last
     quarter, again and again, and `truncated` says what is shown of each. The original is not
-    changed. A `ToolError` when nothing is left to cut."""
+    changed. When no list, long string or large map is left, smaller maps and shorter strings
+    are cut too (`_largest`'s `loose`). A `ToolError` when nothing is left to cut."""
     if fits(payload):
         return payload
     payload = copy.deepcopy(payload)
@@ -2532,18 +2543,22 @@ def fit(payload: dict[str, Any], fits: Callable[[dict[str, Any]], bool]) -> dict
             return trial
         found: list[tuple[int, str, Any, Any]] = []
         _largest(payload, "", found)
+        floors = _KEEP
+        if not found:
+            _largest(payload, "", found, loose=True)
+            floors = _KEEP_LOOSE
         if not found:
             break
         _, path, parent, key = max(found, key=lambda item: item[0])
         value = parent[key]
         if isinstance(value, str):
-            keep, unit = max(len(value) * 3 // 4, 128), "characters"
+            keep, unit = max(len(value) * 3 // 4, floors["characters"]), "characters"
             parent[key] = value[:keep] + " …"
         elif isinstance(value, dict):
-            keep, unit = max(len(value) * 3 // 4, 8), "entries"
+            keep, unit = max(len(value) * 3 // 4, floors["entries"]), "entries"
             parent[key] = dict(list(value.items())[:keep])
         else:
-            keep, unit = max(len(value) * 3 // 4, 4), "items"
+            keep, unit = max(len(value) * 3 // 4, floors["items"]), "items"
             parent[key] = value[:keep]
         cut[path] = (keep, cut[path][1] if path in cut else len(value), unit)
     raise ToolError(
