@@ -868,16 +868,21 @@ def table(result: dict) -> str:
              f"{facts.get('torch')} | model {result['settings']['model']} | compile {result['settings']['compile']} | "
              f"{result['rounds_done']} rounds | warm-up {result['settings']['warmup']}, timed {result['settings']['steps']} "
              f"steps in windows of {result['settings']['window']} | seed {result['seed']}", ""]
-    lines.append(f"{'arm':<14}{'baseline':<12}{'rounds':>7}{'median ms':>11}{'vs baseline':>13}"
+    # The two name columns are as wide as their longest name and two spaces (never narrower than 14 and 12), so a
+    # long arm or baseline name, from a ready-made set or from --arm, does not run into the next column.
+    arm_w = max([14] + [len(arm["name"]) + 2 for arm in result["arms"]])
+    base_w = max([12] + [len(str(analysis["arms"][arm["name"]]["baseline"])) + 2 for arm in result["arms"]
+                         if arm["name"] != BASELINE])
+    lines.append(f"{'arm':<{arm_w}}{'baseline':<{base_w}}{'rounds':>7}{'median ms':>11}{'vs baseline':>13}"
                  f"{f'{conf:.0%} interval':>24}{'limit':>9}  verdict")
     for arm in result["arms"]:
         e = analysis["arms"][arm["name"]]
         median_ms = "-" if e["median_ms"] is None else f"{e['median_ms']:.3f}"
         if arm["name"] == BASELINE:
-            lines.append(f"{arm['name']:<14}{'-':<12}{e['rounds']:>7}{median_ms:>11}{'':>13}{'':>24}{'':>9}  baseline")
+            lines.append(f"{arm['name']:<{arm_w}}{'-':<{base_w}}{e['rounds']:>7}{median_ms:>11}{'':>13}{'':>24}{'':>9}  baseline")
             continue
         interval = "none" if e["interval"] is None else f"[{_pct(e['interval'][0])}, {_pct(e['interval'][1])}]"
-        lines.append(f"{arm['name']:<14}{e['baseline']:<12}{e['rounds']:>7}{median_ms:>11}{_pct(e['median']):>13}"
+        lines.append(f"{arm['name']:<{arm_w}}{e['baseline']:<{base_w}}{e['rounds']:>7}{median_ms:>11}{_pct(e['median']):>13}"
                      f"{interval:>24}{_pct(e['limit'], False):>9}  {e['verdict']}")
     lines.append("")
     for arm in result["arms"][1:]:

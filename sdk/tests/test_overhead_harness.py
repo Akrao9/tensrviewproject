@@ -478,6 +478,41 @@ def test_status_and_exit_follow_the_run_sheet():
     assert oh.overall(few, errors={}, dry_run=False) == ("not_proven", 3)
 
 
+def table_of(arms: list[dict]) -> str:
+    """The result table of a finished run of these arms, every arm measured on two rounds."""
+    analysis = {"confidence": 0.95, "problems": [], "arms": {
+        a["name"]: {"median_ms": 1.234, "rounds": 2, "baseline": a["baseline"], "interval": None, "median": 0.0175,
+                    "limit": a["limit"], "verdict": "cannot tell", "why": "too few rounds"} for a in arms},
+        "noise": {"smallest_difference_told": None, "identical_arms_agree": True, "paired_sd": None,
+                  "rounds_needed": {}}}
+    return oh.table({"device": {}, "analysis": analysis, "arms": arms, "rounds_done": 2, "seed": 1,
+                     "settings": {"model": "toy", "compile": "none", "warmup": 50, "steps": 50, "window": 50},
+                     "gpu_check": {"status": "not applicable", "method": None, "reasons": []}, "errors": {},
+                     "status": "dry_run", "code": 0})
+
+
+LONG = [{"name": "routers-with-a-name-longer-than-the-column", "init": {"capture": "routers"}},
+        {"name": "grads-1", "init": {"capture": "routers", "grads": 1},
+         "baseline": "routers-with-a-name-longer-than-the-column"}]
+
+
+@pytest.mark.parametrize("arm_set,options", [*((s, []) for s in oh.ARM_SETS), ("none", LONG)])
+def test_every_column_of_the_table_lines_up_whatever_the_arm_names(arm_set, options):
+    """An arm or baseline name longer than its column (`routers-logits` in the token-entropy set) widens the
+    column: the name is followed by at least one space and every later column starts where its heading does."""
+    arms = oh.resolve_arms(arm_set, options, None, default_limit=0.01)
+    lines = table_of(arms).splitlines()
+    header = next(line for line in lines if line.startswith("arm "))
+    rows = lines[lines.index(header) + 1:lines.index(header) + 1 + len(arms)]
+    base_at, rounds_end = header.index("baseline"), header.index("rounds") + len("rounds")
+    median_end = header.index("median ms") + len("median ms")
+    for arm, row in zip(arms, rows):
+        assert row[:base_at].rstrip() == arm["name"] and row[base_at - 1] == " ", row
+        assert row[base_at:rounds_end].split() == [arm["baseline"] or "-", "2"], row
+        assert row[:median_end].endswith(" 1.234"), row
+        assert row.endswith("baseline" if arm["baseline"] is None else "cannot tell"), row
+
+
 # ---- the whole script on CPU: it runs, nothing more ------------------------------------------
 
 
