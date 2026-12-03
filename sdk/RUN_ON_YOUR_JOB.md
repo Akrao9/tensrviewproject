@@ -309,6 +309,23 @@ With `endpoint=` (or `TENSORQUILL_ENDPOINT`) set, such a second writer writes it
 - **The two checks you call yourself are collectives.** `tensorquill.distributed.replica_spread(params, group)` and `session.record_replica_spread(group)` gather from every rank of `group`, unlike the scheduled check. Every rank of the group must call them on the same step, and each call waits for the others as any collective does: a rank that never calls leaves the others waiting until the process group times out (by default 10 minutes on NCCL, where PyTorch then aborts the process, and 30 minutes on Gloo), and a gather that fails once issued raises into your code. Nothing else TensorQuill does on its own after `init` waits for another rank or raises into training.
 - **Where it was run.** Comparing the observations was run on 2, 3 and 8 CPU ranks over Gloo, through local files and through a live server. Not on a GPU, and its cost on a GPU is not measured; `replica_projection=False` turns the projection off.
 
+### Disk use
+
+Each rank's records file grows by one line a step. Measured on Dec 3, 2026 on records written on GPUs in November 2026, as file size over line count; the gzip column is the same lines compressed at gzip's level 6 in members of 50 lines, as `compress="gzip"` writes them (the whole file compressed at once gave the same within 0.02 KB a step):
+
+| Capture | Steps | Plain | gzip |
+| --- | --- | --- | --- |
+| SmolLM2-360M (dense), full capture with 4 probes | 400 | 39 KB a step | 11 KB a step |
+| Granite 3.0 1B-A400M (MoE, 24 layers of 32 experts), full capture | 650 | 26 KB a step | 5.8 KB a step |
+| Granite, routers only | 650 | 9 KB a step | 2.0 KB a step |
+
+Worked out from those, not measured: 100,000 steps of full capture is 2.6 to 3.9 GB a rank in the plain form and 0.6 to 1.1 GB with gzip; of router-only capture on Granite, 0.9 GB and 0.2 GB. A model with more layers, experts or watched modules writes more a step, and records of another SDK version can differ in size.
+
+- **What keeps it small.** `init(compress="gzip")`, or `TENSORQUILL_COMPRESS=gzip` in the job's environment, writes the gzip form ("A records file in the gzip form" in the README's "Things to know"). Router-only capture (`capture="routers"`, the default when `routers=` is given, section 2) writes about a third of what full capture writes on Granite.
+- **Nothing is deleted for you.** There is no cleanup or retention setting, for the records folder or for a server's store: remove a finished run's files yourself. The one guard is the free-space reserve: capture stops, and training goes on, when the filesystem that holds the records file has less free space than `init(min_free_bytes=...)`, 1 GiB by default ("The free-space reserve" in the README's "Things to know").
+- **A server's store can be made again.** A store fed from a records folder (`tensorquill-server --records DIR`, or `python -m tensorquill serve --records DIR --store STORE`) holds a copy: with its server stopped, it can be deleted and made again from the same folder, since the server keeps its place in each file in the store and never writes into the folder (server/README.md, "Following a records folder"). This is read from that page, not run here.
+- **Not measured:** the size of the server's Parquet copy of the same steps.
+
 ## 5. After the run
 
 ```bash
