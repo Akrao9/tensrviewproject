@@ -108,9 +108,10 @@ def test_every_gradient_moved_off_is_said_and_degrades_the_run(auto_step):
     assert sorted(said) == sorted(TRAINED)  # the unused layer is not named
     assert {step for step, _ in said.values()} == {7}  # the second weight check, the first that compares
     # With automatic steps the stepping optimizer is known to hold them; without, nothing says which it holds.
-    why = ("weight changed with no gradient read at steps 4 to 7 (cleared or moved first)" if auto_step else
-           "weight changed with no gradient read at steps 4 to 7; whether an optimizer holds it is not known "
-           "(optimizer hooks are off (auto_step=False)), so it may have been changed outside an optimizer")
+    why = "weight changed, but no gradient was there when gradients were read at steps 4 to 7"
+    if not auto_step:
+        why += ("; whether an optimizer holds it is not known (optimizer hooks are off (auto_step=False)), so it "
+                "may have been changed outside an optimizer")
     assert all(text == why for _, text in said.values())
     evidence = build_evidence(records)
     checks = evidence["kind_checks"]
@@ -351,6 +352,12 @@ def test_a_gan_generator_stepped_after_the_read_is_named(n_critic, iterations):
     records = _gan(n_critic, iterations)
     said = _said(records)
     assert sorted(said) == GENERATOR
+    # Nothing was cleared early: the reason says only what was there when gradients were read, and where.
+    # Each critic step ends a step, so with n_critic=5 too the second weight check is at step 7.
+    assert {why for _, why in said.values()} == {
+        "weight changed, but no gradient was there when gradients were read at steps 4 to 7 "
+        "(with several optimizers, at the step of the one that ends each step)"
+    }
     assert build_evidence(records)["kind_checks"]["grad_spike"]["value"] == "unavailable"
 
 

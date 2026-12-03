@@ -2853,7 +2853,8 @@ class Session:
 
     def _weight_seen_now(self) -> dict[str, Any]:
         """What a weight check keeps for the writer (`_decode`): the ownership and dtypes the record says, the
-        16-bit names, and, for `_moved_without_grad` (no record carries it), `read_at_step`: the names of the
+        16-bit names, and, for `_moved_without_grad` (no record carries them), `holders`, how many optimizers
+        that have stepped hold this model's parameters, and `read_at_step`: the names of the
         parameters only the optimizer whose step ends each step holds, when its step is PyTorch's own
         (`_torch_step`) and steps are counted from it (`auto_step`). Gradients are read at that optimizer's step, and a PyTorch optimizer leaves a
         parameter with no `.grad` as it was, so such a parameter that had no gradient there and changed was
@@ -2861,6 +2862,10 @@ class Session:
         optimizers' parameter lists, no device work."""
         lead = None
         read_at_step: frozenset[str] = frozenset()
+        try:
+            holders = sum(1 for owned, _ in list(self._owned.values()) if owned)
+        except Exception:  # noqa: BLE001
+            holders = 0
         try:
             lead = self._lead() if self._lead is not None else None
             if self.auto_step and lead is not None and _torch_step(type(lead)):
@@ -2875,7 +2880,7 @@ class Session:
         except Exception:  # noqa: BLE001
             read_at_step = frozenset()
         return {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit,
-                "read_at_step": read_at_step}
+                "holders": holders, "read_at_step": read_at_step}
 
     def _should_record_grads(self) -> bool:
         # Weight checks need the step's gradient norms, so they also turn gradients on. So does
@@ -3476,7 +3481,12 @@ class Session:
         `grads_not_read`. Where the later check knows which parameters an optimizer that has stepped holds
         (`optimizer_ownership` "known", under `auto_step`), only those are named: a weight no optimizer holds
         that changes is moved by the job's own code (an EMA target or codebook, an averaged copy, a decay by
-        hand, a state loaded mid-run), not by a step whose gradient went unread. Where it is not known
+        hand, a state loaded mid-run), not by a step whose gradient went unread. The reason says no gradient was
+        there when gradients were read: they are read once a step, at the step boundary, which with several
+        optimizers is the step of the one that ends each step (the lead), and the reason says so then. That
+        holds whether the loop cleared or moved the gradient first or another optimizer stepped on a
+        gradient made after the read (a GAN's generator, whose gradient its loop clears before the critic's
+        next step). Where it is not known
         (`auto_step=False`, or no stepping optimizer holds this model's parameters, as under DeepSpeed ZeRO),
         every such parameter is named, with a reason that says ownership was not known and the weight may
         have been changed outside an optimizer: the gradient check could not be made for it, and it is not
@@ -3515,12 +3525,16 @@ class Session:
                     seen = weight_seen[i] if isinstance(weight_seen[i], dict) else {}
                     ownership = seen.get("ownership") or {}
                     # Short: the evidence's reason joins one for each parameter named.
-                    why = f"weight changed with no gradient read at steps {since + 1} to {step}"
+                    # True whether the loop cleared or moved the gradient first or another optimizer stepped
+                    # on a gradient made after the read: gradients are read once a step, at the step of the
+                    # optimizer that ends it.
+                    why = f"weight changed, but no gradient was there when gradients were read at steps {since + 1} to {step}"
                     if ownership.get("state") == "known":
                         unheld = set(ownership.get("unheld") or ())
                         # Read at that step at both checks, so through the interval (`_weight_seen_now`).
                         unheld |= (seen.get("read_at_step") or frozenset()) & (state.get("read_at_step") or frozenset())
-                        why += " (cleared or moved first)"
+                        if seen.get("holders", 0) > 1:
+                            why += " (with several optimizers, at the step of the one that ends each step)"
                     else:
                         unheld = set()
                         why += (
