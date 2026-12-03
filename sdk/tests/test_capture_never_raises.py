@@ -756,3 +756,26 @@ def test_a_norm_given_that_holds_no_values_leaves_its_step_without_one_and_never
     said = [r.getMessage() for r in caplog.records if "did not record a total gradient norm" in r.getMessage()]
     assert said == [f"TensorQuill did not record a total gradient norm (from clip_grad_norm_ or record_grad_norm): "
                     f"{why}, so the step it was given in has no clip_grad_norm. Said once per session."]
+
+
+
+def test_with_updates_on_a_step_whose_norm_was_not_read_still_has_its_gradient_norms():
+    """With `updates=True` the gradient norms are read on a step only when clipping gave none: a step with one norm
+    read and one that holds no values ends with no `clip_grad_norm`, so its gradient norms are read instead, and
+    the update rule has the rise of the total norm it reads."""
+    model = nn.Linear(2, 2)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    sink = tensorquill.MemorySink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        session = tensorquill.init(model, sink=sink, every=1, grads=False, weights=False, updates=True)
+        for i in range(3):
+            opt.zero_grad()
+            model(torch.ones(1, 2)).sum().backward()
+            session.record_grad_norm(torch.tensor(3.0))
+            if i == 1:
+                session.record_grad_norm(torch.empty((), device="meta"))
+            opt.step()
+        session.close()
+    assert [r.get("clip_grad_norm") for r in sink.records] == [3.0, None, 3.0]
+    assert [r["grad_norm"] is not None for r in sink.records] == [False, True, False]

@@ -2791,10 +2791,11 @@ class Session:
     def _should_record_grads(self) -> bool:
         # Weight checks need the step's gradient norms, so they also turn gradients on. So does
         # the update size: its rule reads the rise of the total gradient norm before clipping,
-        # which the record has already when clipping was seen this step (`clip_grad_norm`).
+        # which the record has already when clipping was seen this step (`clip_grad_norm`), unless a norm given
+        # this step could not be read: the step then has none (`record_grad_norm`).
         return (
             self._cadence(self.grad_every) or self._should_check_weights()
-            or (self.updates and not self._clip_recorded)
+            or (self.updates and (not self._clip_recorded or self._clip_unread is not None))
         )
 
     def _should_check_weights(self) -> bool:
