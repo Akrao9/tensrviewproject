@@ -199,6 +199,9 @@ class Router:
     The function need not detach: it is called with grad off, on a detached view of the
     output, so it changes nothing in the model's autograd graph (activation checkpointing
     included). A router whose output holds no integer or floating-point tensor is refused.
+
+    `n_experts` and `top_k` are integers of 1 or more: `init` refuses any other value, a bool included,
+    with a ValueError before anything is made.
     """
 
     n_experts: int
@@ -1946,6 +1949,9 @@ def _plan_session(
             name: Router(n, k, indices=_AutoIndices(family) if form == _router_registry.INDICES else None)
             for name, (n, k, form) in auto.routers.items()
         }
+    if auto is None:
+        for name, spec in (routers or {}).items():
+            _check_router(name, spec)
     planned_routers = {
         name: spec if isinstance(spec, Router) else Router(int(spec))
         for name, spec in (routers or {}).items()
@@ -1980,6 +1986,22 @@ def _plan_session(
         entropy_routers=tuple(name for name in planned_routers if token_entropy and name not in entropy_refused),
         entropy_refused=entropy_refused,
     )
+
+
+def _check_router(name: Any, spec: Any) -> None:
+    """A router given by hand to `init(routers=...)`, checked before anything is made: its expert count (a bare
+    count, or a `Router`'s `n_experts`) and its `top_k` must each be an integer of 1 or more, not a bool. Raises
+    ValueError otherwise. Before, a count below 1 raised a torch error from deep inside `init` (the counts buffer has
+    `2 * n_experts + 7` slots), and a `top_k` of 0 was written into every record as `moe_top_k`, which no share
+    can be judged against. A `top_k` above the count is not refused here: the hook refuses that router by name."""
+    if isinstance(spec, Router):
+        checked = (("n_experts", spec.n_experts), ("top_k", spec.top_k))
+    else:
+        checked = (("its expert count", spec),)
+    for what, value in checked:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            shown = repr(value) if isinstance(value, (bool, int, float)) else type(value).__name__
+            raise ValueError(f"routers[{name!r}]: {what} must be an integer of 1 or more, not {shown}")
 
 
 def _entropy_fix(spec: Router) -> str:

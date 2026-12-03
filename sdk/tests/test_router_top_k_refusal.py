@@ -361,3 +361,49 @@ def test_l19_guard_the_same_routers_under_a_top_k_the_experts_allow_are_counted(
     assert all(r["moe_stats"]["router"]["routed_tokens"] == 240 for r in records)
     records = _run(tmp_path / "map", Emits(_routing_map), {"router": Router(EXPERTS, 2)})
     assert all(r["moe_stats"]["router"]["routed_tokens"] == 240 and r["moe_top_k"]["router"] == 2 for r in records)
+
+
+# --- An expert count or a top_k below 1 is refused at init ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        (tensorquill.Router(-4, 1), "routers['router']: n_experts must be an integer of 1 or more, not -4"),
+        (tensorquill.Router(0, 1), "routers['router']: n_experts must be an integer of 1 or more, not 0"),
+        (tensorquill.Router(N_EXPERTS, 0), "routers['router']: top_k must be an integer of 1 or more, not 0"),
+        (tensorquill.Router(N_EXPERTS, -1), "routers['router']: top_k must be an integer of 1 or more, not -1"),
+        (tensorquill.Router(True, 1), "routers['router']: n_experts must be an integer of 1 or more, not True"),
+        (tensorquill.Router(N_EXPERTS, True), "routers['router']: top_k must be an integer of 1 or more, not True"),
+        (tensorquill.Router(4.0, 1), "routers['router']: n_experts must be an integer of 1 or more, not 4.0"),
+        (0, "routers['router']: its expert count must be an integer of 1 or more, not 0"),
+        (True, "routers['router']: its expert count must be an integer of 1 or more, not True"),
+    ],
+    ids=["experts-negative", "experts-zero", "top-k-zero", "top-k-negative", "experts-bool", "top-k-bool",
+         "experts-float", "count-zero", "count-bool"],
+)
+def test_an_expert_count_or_top_k_that_is_not_a_whole_number_of_1_or_more_is_refused_at_init(spec, message):
+    """`init` refuses a router given by hand whose expert count or `top_k` is not an integer of 1 or more, a bool
+    included, with a one-line ValueError before anything is made. Before, a count below 1 raised a torch error from
+    inside `init`, and a `top_k` of 0 was written into every record as `moe_top_k`."""
+    model = OneRouter(IdsRouter(TWO_PER_TOKEN))
+    with pytest.raises(ValueError) as raised:
+        tensorquill.init(model, sink=tensorquill.MemorySink(), routers={"router": spec})
+    assert str(raised.value) == message
+    assert not any(m._forward_hooks for m in model.modules())
+
+
+def test_an_expert_count_and_top_k_of_1_or_more_are_taken_as_before():
+    """Guard: the smallest valid router, one expert at top-1, and a bare count, are taken and counted."""
+    for spec in (tensorquill.Router(1, 1), 1):
+        model = OneRouter(nn.Linear(4, 1))
+        sink = tensorquill.MemorySink()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            session = tensorquill.init(model, sink=sink, every=1, routers={"router": spec})
+            opt = torch.optim.SGD(model.parameters(), lr=0.01)
+            opt.zero_grad()
+            model(torch.ones(3, 4)).backward()
+            opt.step()
+            session.close()
+        assert sink.records[0]["moe_top_k"] == {"router": 1} and sink.records[0]["moe"]["router"] == [3]
