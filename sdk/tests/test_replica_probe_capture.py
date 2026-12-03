@@ -482,6 +482,73 @@ def test_a_buffer_that_cannot_be_read_leaves_the_signature_unread(world1) -> Non
 
 
 
+class _MetaBlock(nn.Module):
+    """A watched block whose output (the first item) is on `meta`, as an unmaterialized layer leaves it; the model
+    goes on with the second item."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = nn.Linear(8, 8)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.linear(x).to("meta"), x
+
+
+class _WithMetaBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inp = nn.Linear(4, 8)
+        self.blocks = nn.ModuleList([Block(), _MetaBlock()])
+        self.out = nn.Linear(8, 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.blocks[0](self.inp(x))
+        _, x = self.blocks[1](x)
+        return self.out(x)
+
+
+def test_a_block_output_that_holds_no_values_is_listed_unread_and_the_others_are_signed(world1) -> None:
+    """A watched block whose output is on `meta` is listed under `unread` with why, and every other block is signed:
+    before, its histogram raised out of the probe's forward, and once that was passed, its sums on `meta` failed the
+    host read of every block, so the whole probe was lost. It has no histogram."""
+    torch.manual_seed(0)
+    model = _WithMetaBlock()
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        session, _ = _session(model, world1)
+        got = session._probe()
+        session.close()
+    assert not [str(w.message) for w in said if "probe failed" in str(w.message)]
+    compare = got["replica_probe"]
+    assert set(compare["blocks"]) == {"blocks.0"}
+    assert compare["unread"] == {"blocks.1": "its output is on meta, which holds no values"}
+    assert set(got["histograms"]) == {"blocks.0"}
+
+
+@pytest.mark.parametrize(
+    ("make", "why"),
+    [
+        (lambda: torch.ones(2, 2, device="meta"), "its output is on meta, which holds no values"),
+        (lambda: torch.ones(2, 2).to_sparse(), "its output is a sparse_coo tensor, not a dense one"),
+        (lambda: torch.ones(2, 2).to_sparse_csr(), "its output is a sparse_csr tensor, not a dense one"),
+        (lambda: torch.nested.nested_tensor([torch.ones(2), torch.ones(3)]), "its output is a nested tensor"),
+    ],
+    ids=["meta", "sparse-coo", "sparse-csr", "nested"],
+)
+def test_a_block_output_the_compare_cannot_read_leaves_the_other_blocks_whole(make, why) -> None:
+    from tensorquill import probe as probe_mod
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # PyTorch's notes that sparse CSR and nested tensors are in beta
+        bad = make()
+    state = probe_mod.ProbeState()
+    probe_mod._note_block(state, "good", torch.ones(2, 2))
+    probe_mod._note_block(state, "bad", torch.ones(2, 2))  # called twice: the last call is the one kept
+    probe_mod._note_block(state, "bad", bad)
+    got = probe_mod._replica_probe_result(state, [torch.device("cpu")])
+    assert set(got["blocks"]) == {"good"} and got["unread"] == {"bad": why}
+
+
 @pytest.mark.parametrize("left_out", ["frozen", "replica_params"])
 def test_the_record_says_how_many_parameters_the_observation_leaves_out(left_out, world1) -> None:
     torch.manual_seed(0)

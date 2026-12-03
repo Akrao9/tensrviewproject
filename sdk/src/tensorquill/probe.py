@@ -82,7 +82,7 @@ def install_probe_hooks(blocks: list[tuple[str, nn.Module]], state: ProbeState) 
         def post(_module: nn.Module, _args: Any, output: Any, name: str = name) -> None:
             if state.active and state.thread == threading.get_ident():
                 tensor = _first_float(output)
-                if tensor is not None:
+                if tensor is not None and _output_unread(tensor) is None:
                     state.histograms[name] = _histogram(tensor, state.bins)
                 if state.compare:
                     _note_block(state, name, tensor)
@@ -118,6 +118,19 @@ def _first_float(output: Any) -> torch.Tensor | None:
 REPLICA_PROBE_SEED = 0
 
 
+def _output_unread(tensor: torch.Tensor) -> str | None:
+    """Why a block's output holds no values the probe can read, from its layout and device alone (no data read); None
+    when it can be read. Such an output has no histogram, and the cross-rank compare lists it with this reason
+    (`_note_block`): read, it raised out of the probe's forward, and the whole probe was lost."""
+    if tensor.is_nested:
+        return "its output is a nested tensor"
+    if tensor.layout != torch.strided:
+        return f"its output is a {str(tensor.layout).removeprefix('torch.')} tensor, not a dense one"
+    if tensor.device.type == "meta":
+        return "its output is on meta, which holds no values"
+    return None
+
+
 def _note_block(state: ProbeState, name: str, tensor: torch.Tensor | None) -> None:
     """One block's output for the cross-rank compare, kept on the device (the CPU for MPS, which has no float64):
     its `fold64_sum` and count of values that are not finite (int64), and its population standard deviation and
@@ -127,6 +140,12 @@ def _note_block(state: ProbeState, name: str, tensor: torch.Tensor | None) -> No
     try:
         if tensor is None:
             state.compare_unread[name] = "its output holds no floating-point tensor"
+            return
+        why = _output_unread(tensor)
+        if why is not None:
+            # Kept, its sums on `meta` would fail the host read of every block's (`_replica_probe_result`).
+            state.compare_blocks.pop(name, None)
+            state.compare_unread[name] = why
             return
         x = tensor.detach()
         if x.numel() == 0:
