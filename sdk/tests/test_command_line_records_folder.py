@@ -1,5 +1,5 @@
 """`python -m tensorquill <folder>` given the folder `tensorquill.init` writes its records files in
-(`tensorquill-out`): the newest run there is read, rank 0 unless `--rank N`, and one line on standard
+(`tensorquill-out`): the run written to last there is read, rank 0 unless `--rank N`, and one line on standard
 output says which file, run and rank, and what else the folder holds. A folder the command reads nothing
 from, and which is none of a store's folders, gets one line on standard error saying what was found and what
 to pass; its standard output and exit status are as before. A store's root, `runs/`, `runs/<run_id>` and
@@ -58,23 +58,40 @@ def _cli(*args, cwd):
                           cwd=cwd, env={**env, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=120)
 
 
-def test_the_newest_run_of_a_records_folder_is_read(folder):
-    _run("later", started="2026-12-03T10:00:00Z")
-    _run("earlier", started="2026-12-01T10:00:00Z")
+def test_the_run_written_to_last_is_read_also_after_a_resume(folder):
+    """Run A starts, run B starts later, then A is resumed: A is the newest here, though `runs` lists it first
+    (it orders by the first start, which A's manifest keeps)."""
+    _run("a-run", started="2026-12-03T10:00:00Z")
+    _run("b-run", started="2026-12-03T11:00:00Z")
+    _run("a-run", started="2026-12-03T10:00:00Z")  # resumed: a new attempt appended to A's file
+    assert [row["run_id"] for row in tensorquill.list_runs(folder / "tensorquill-out")] == ["a-run", "b-run"]
+    assert [run["run_id"] for run in records_folder_runs(folder / "tensorquill-out")] == ["a-run", "b-run"]
     done = _cli("tensorquill-out", cwd=folder)
     assert done.returncode == 0, done.stderr
     first = done.stdout.splitlines()[0]
-    assert first == (f"reading run later, rank 0: {Path('tensorquill-out') / 'later.rank0.jsonl'} (the newest of 2 runs "
-                     "in tensorquill-out; python -m tensorquill runs tensorquill-out lists them)")
-    assert "wrote evidence -> tensorquill-out/later.rank0.evidence.json" in done.stdout
-    assert json.loads((folder / "tensorquill-out" / "later.rank0.evidence.json").read_text())["run_id"] == "later"
+    assert first == (f"reading run a-run, rank 0: {Path('tensorquill-out') / 'a-run.rank0.jsonl'} (of 2 runs in "
+                     "tensorquill-out, the one written to last; python -m tensorquill runs tensorquill-out lists them)")
+    assert "wrote evidence -> tensorquill-out/a-run.rank0.evidence.json" in done.stdout
 
 
-def test_runs_that_started_in_the_same_second_are_told_apart_by_their_files(folder):
-    _run("first", started="2026-12-03T10:00:00Z")
-    _run("second", started="2026-12-03T10:00:00Z")
-    os.utime(folder / "tensorquill-out" / "first.rank0.jsonl", (1e9, 1e9))
-    assert [run["run_id"] for run in records_folder_runs(folder / "tensorquill-out")] == ["second", "first"]
+def test_the_run_whose_latest_attempt_started_last_is_newest_whatever_its_files_times(folder):
+    _run("one")
+    _run("two")
+    # A copy or a backup can change a file's time; the attempt on its last record still says when it was written.
+    os.utime(folder / "tensorquill-out" / "two.rank0.jsonl", (1e9, 1e9))
+    assert [run["run_id"] for run in records_folder_runs(folder / "tensorquill-out")] == ["two", "one"]
+
+
+def test_a_run_whose_last_line_gives_no_attempt_is_placed_by_its_files_time(folder):
+    _run("whole")
+    _run("torn")
+    out = folder / "tensorquill-out"
+    with open(out / "torn.rank0.jsonl", "a") as file:
+        file.write('{"torn\n')  # a last line that is not a record
+    os.utime(out / "torn.rank0.jsonl", (1e9, 1e9))  # written long before
+    assert [run["run_id"] for run in records_folder_runs(out)] == ["whole", "torn"]
+    os.utime(out / "torn.rank0.jsonl", (4e9, 4e9))  # written after the other run's last attempt started
+    assert [run["run_id"] for run in records_folder_runs(out)] == ["torn", "whole"]
 
 
 def test_a_run_of_several_ranks_reads_rank_zero_or_the_rank_given(folder, monkeypatch):
@@ -91,7 +108,7 @@ def test_a_run_of_several_ranks_reads_rank_zero_or_the_rank_given(folder, monkey
         f"reading run pair, rank 1: {Path('tensorquill-out') / 'pair.rank1.jsonl'} (the only run in tensorquill-out)")
     absent = _cli("tensorquill-out", "--rank", "5", cwd=folder)
     assert absent.returncode == 2
-    assert "the newest run in tensorquill-out, pair, has records of ranks 0-1, not of rank 5" in absent.stderr
+    assert "the run written to last in tensorquill-out, pair, has records of ranks 0-1, not of rank 5" in absent.stderr
 
 
 def test_watch_reads_the_newest_runs_file(folder):

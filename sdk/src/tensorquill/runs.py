@@ -808,9 +808,14 @@ def records_folder_runs(folder: str | Path) -> list[dict[str, Any]] | None:
     first, each as `discover_runs` gives a local run, with at least one records file; or None when `folder`
     is not such a folder: not a folder, a folder that holds a store's `runs/`, a store's `runs/` folder (one
     that holds a run folder), a run folder of a store or a `rank=<n>` folder in one, or a folder with no
-    records file of a run directly in it. The newest run is the
-    one that started last, by its manifest's `created_at` (the time `list_runs` orders by) or else its first
-    record's time, and among runs that started in the same second the one whose files were written last."""
+    records file of a run directly in it.
+
+    The newest run is the one written to last: the one whose latest attempt started last, read from the
+    `attempt` (its `init`'s start, in Unix milliseconds) on the last record of each of its files, and for a
+    run whose files' last records give none (a torn last line), the time its files were last changed; a tie
+    goes to the files changed last. It is not the order `list_runs` shows, which is by the time a run first
+    started (the manifest keeps the first start's `created_at` when a run is resumed): a run started early and
+    resumed after a later one is listed first there and is the newest here."""
     from .evidence import rank_number
 
     folder = Path(folder)
@@ -827,20 +832,20 @@ def records_folder_runs(folder: str | Path) -> list[dict[str, Any]] | None:
     if not runs:
         return None
 
-    def newest(run: dict[str, Any]) -> tuple[str, float]:
-        try:
-            started = (run["manifest"] or {}).get("created_at")
-            if not isinstance(started, str) or not started:
-                started = _iso((_first_record(run["files"][min(run["files"])]) or {}).get("ts")) or ""
-        except Exception:  # noqa: BLE001  a manifest or a first line that cannot be read: no start time
-            started = ""
-        written = 0.0
+    def newest(run: dict[str, Any]) -> tuple[float, float]:
+        written, attempt = 0.0, None
         for path in run["files"].values():
             try:
                 written = max(written, path.stat().st_mtime)
             except OSError:
                 pass
-        return started, written
+            try:
+                found = (_last_record(path) or {}).get("attempt")
+            except Exception:  # noqa: BLE001  a last line that cannot be read: the files' time decides
+                found = None
+            if isinstance(found, int) and not isinstance(found, bool) and found > 0:
+                attempt = found if attempt is None else max(attempt, found)
+        return (attempt / 1000.0 if attempt is not None else written), written
 
     return sorted(runs, key=newest, reverse=True)
 

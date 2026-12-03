@@ -13291,7 +13291,7 @@ def _main_all_ranks(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
 def _records_folder_file(source: Path, rank: int | None, parser: argparse.ArgumentParser) -> Path:
     """For a folder of records files as `tensorquill.init` writes them (`tensorquill-out`, `runs.records_folder_runs`):
-    the records file of its newest run that the command reads, said in one line on standard output with
+    the records file of its run written to last that the command reads, said in one line on standard output with
     the run, the rank and the other runs and ranks there. The rank is `rank` when given (a usage error
     when the run has no file of it), else rank 0, else the lowest the run has. Any other input, a store's
     folders among them, is returned as given."""
@@ -13304,10 +13304,10 @@ def _records_folder_file(source: Path, rank: int | None, parser: argparse.Argume
     ranks = sorted(files)
     held = f"rank{'s' if len(ranks) > 1 else ''} {_rank_ranges(ranks, 8)}"
     if rank is not None and rank not in files:
-        parser.error(f"the newest run in {source}, {run['run_id']}, has records of {held}, not of "
+        parser.error(f"the run written to last in {source}, {run['run_id']}, has records of {held}, not of "
                      f"rank {rank}: choose a rank it has with --rank N, or pass a records file")
     chosen = rank if rank is not None else 0 if 0 in files else ranks[0]
-    among = (f"the newest of {len(runs)} runs in {source}; python -m tensorquill runs {source} lists them"
+    among = (f"of {len(runs)} runs in {source}, the one written to last; python -m tensorquill runs {source} lists them"
              if len(runs) > 1 else f"the only run in {source}")
     other = (f"; it has records of {held}: choose another with --rank N"
              if rank is None and len(ranks) > 1 else "")
@@ -13374,7 +13374,7 @@ def _main() -> None:
         "input",
         type=Path,
         help="captured .jsonl (or .jsonl.gz) file from tensorquill.init, or the folder that holds them "
-        "(tensorquill-out: its newest run is read, rank 0 unless --rank N), or a directory of Parquet parts "
+        "(tensorquill-out: the run written to last is read, rank 0 unless --rank N), or a directory of Parquet parts "
         "written by tensorquill-server (runs/<run_id>, or a rank=<rank> directory in it; "
         "the run directory with --rank all)",
     )
