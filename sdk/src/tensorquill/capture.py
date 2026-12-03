@@ -2343,6 +2343,7 @@ class Session:
         self._ring_obs_sig: torch.Tensor | None = None
         self._ring_obs_seen: list[Any] = []  # None, or what the row's observation needs on the host
         self._obs_unread_said: set[str] = set()
+        self._probe_unread_said: set[str] = set()  # the probe's blocks with no histogram, said once each (`_probe`)
         self._obs_failed_said = False
         self._obs_device_name: dict[str, Any] | None = None  # `_observed_device_name`, read once
         if replica_group is not None and not isinstance(replica_group, torch.Tensor) and self._replica_params:
@@ -4795,6 +4796,11 @@ class Session:
                 result["replica_probe"] = {"group": list(self._obs_group or []), **{k: made[k] for k in (
                     "device", "device_name", "threads", "signature", "seed")}, "input": given,
                     "parameters": dict(self._compare_coverage), **{k: made[k] for k in ("buffers", "blocks", "unread")}}
+            for name, why in self._probe_state.histograms_unread.items():
+                if name not in self._probe_unread_said:
+                    self._probe_unread_said.add(name)
+                    _warn(f"TensorQuill's probe reads no histogram of the block {name!r}: {why}. The probe's other "
+                          "blocks are read; the record has no histogram for this one.", stacklevel=3)
             return result
         except Exception as error:  # noqa: BLE001
             # The failure is in the step's record (`probe.error`); the warning only points at it, and

@@ -1,4 +1,5 @@
 import math
+import warnings
 
 import pytest
 import torch
@@ -281,6 +282,73 @@ def test_a_probe_run_under_bf16_autocast_reads_the_attention_in_float32():
     assert found["invalid_rows"] == 0
     assert found["max_logit"] == pytest.approx(max_logit.tolist(), rel=1e-6)
     assert found["entropy"] == pytest.approx(entropy.tolist(), rel=1e-4, abs=1e-6)
+
+
+class _OddBlock(nn.Module):
+    """A watched block whose output the probe cannot read; the model goes on with its input."""
+
+    def __init__(self, make):
+        super().__init__()
+        self.linear = nn.Linear(8, 8)
+        self.make = make
+
+    def forward(self, x):
+        return self.make(self.linear(x))
+
+
+class _PlainBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(8, 8)
+
+    def forward(self, x):
+        return torch.tanh(self.linear(x))
+
+
+class _WithOddBlock(nn.Module):
+    def __init__(self, make):
+        super().__init__()
+        self.inp = nn.Linear(4, 8)
+        self.blocks = nn.ModuleList([_PlainBlock(), _OddBlock(make)])
+        self.out = nn.Linear(8, 2)
+
+    def forward(self, x):
+        x = self.blocks[0](self.inp(x))
+        self.blocks[1](x)
+        return self.out(x)
+
+
+@pytest.mark.parametrize(
+    ("make", "why"),
+    [
+        (lambda y: y.to("meta"), "its output is on meta, which holds no values"),
+        (lambda y: y.to_sparse(), "its output is a sparse_coo tensor, not a dense one"),
+        (lambda y: y.argmax(-1), "its output holds no floating-point tensor"),
+    ],
+    ids=["meta", "sparse", "no-float"],
+)
+def test_a_block_whose_output_cannot_be_read_is_said_once_by_name_with_why(make, why):
+    """Without `replica_probe`, a watched block whose output the probe cannot read has no histogram, and the session
+    says so once, naming the block and why, with a warning that never raises (also under `-W error`); the other
+    blocks are read and the probe is whole. Before, nothing said why the block had no histogram."""
+    probe = torch.randn(3, 4, generator=torch.Generator().manual_seed(1))
+    session = tensorquill.init(_WithOddBlock(make), sink=tensorquill.MemorySink(), every=4, probe=probe, probe_every=3)
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        first, second = session._probe(), session._probe()
+    session.close()
+    assert [str(w.message) for w in said if "histogram" in str(w.message)] == [
+        f"TensorQuill's probe reads no histogram of the block 'blocks.1': {why}. The probe's other blocks are read; "
+        "the record has no histogram for this one."]
+    for got in (first, second):
+        assert "error" not in got and set(got["histograms"]) == {"blocks.0"}
+
+    session = tensorquill.init(_WithOddBlock(make), sink=tensorquill.MemorySink(), every=4, probe=probe, probe_every=3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        got = session._probe()
+    session.close()
+    assert "error" not in got and set(got["histograms"]) == {"blocks.0"}
 
 
 def test_a_failing_probe_keeps_the_step_and_records_the_error():

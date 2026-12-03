@@ -48,6 +48,9 @@ class ProbeState:
         self.thread: int | None = None
         self.block: str | None = None
         self.histograms: dict[str, dict[str, Any]] = {}
+        # The watched blocks of the last probe whose output has no histogram, with why (`_output_unread`, or no
+        # floating-point tensor): the session says each once (`Session._probe`), since the record has no key for it.
+        self.histograms_unread: dict[str, str] = {}
         self.attention: dict[str, dict[str, Any]] = {}
         self.bins = HIST_BINS
         self.map_size = MAP_SIZE
@@ -82,8 +85,13 @@ def install_probe_hooks(blocks: list[tuple[str, nn.Module]], state: ProbeState) 
         def post(_module: nn.Module, _args: Any, output: Any, name: str = name) -> None:
             if state.active and state.thread == threading.get_ident():
                 tensor = _first_float(output)
-                if tensor is not None and _output_unread(tensor) is None:
+                why = "its output holds no floating-point tensor" if tensor is None else _output_unread(tensor)
+                if why is None:
                     state.histograms[name] = _histogram(tensor, state.bins)
+                    state.histograms_unread.pop(name, None)
+                else:  # a block called twice keeps its last call
+                    state.histograms.pop(name, None)
+                    state.histograms_unread[name] = why
                 if state.compare:
                     _note_block(state, name, tensor)
                 state.block = None
@@ -1065,6 +1073,7 @@ def run_probe(
     training = {module: module.training for module in model.modules()}
     cuda = [d for d in devices if d.type == "cuda"]
     state.histograms, state.attention, state.block = {}, {}, None
+    state.histograms_unread = {}  # left after the probe for the session to read
     state.head_calls, state.head_problem = [], None
     state.compare_blocks, state.compare_unread = {}, {}
     state.thread = threading.get_ident()
