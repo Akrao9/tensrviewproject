@@ -50,3 +50,17 @@ def test_the_states_and_the_scope_lines_are_said():
         assert words in text, words
     # The page the GPU rows point at is in the repository.
     assert "(../GPU_RUN_SHEET.md)" in SUPPORT and (SDK.parent / "GPU_RUN_SHEET.md").is_file()
+
+
+def test_both_pages_state_the_megatron_gradient_limit_as_read_from_its_code():
+    """Megatron-LM moves each gradient into `main_grad` and leaves a 16-bit weight's `.grad` None, where TensorQuill
+    reads `.grad`: a reading of Megatron's code, not a run, stated beside the support table and in the guide's
+    Megatron-LM section."""
+    guide = (SDK / "RUN_ON_YOUR_JOB.md").read_text(encoding="utf-8")
+    megatron = guide.split("### Megatron-LM", 1)[1].split("\n### ", 1)[0]
+    for text in (flat(SUPPORT), flat(megatron)):
+        for words in ("adds each parameter's gradient into `param.main_grad` and sets `param.grad` to None after backward",
+                      "a 16-bit weight's own `.grad` stays None", "TensorQuill reads `.grad`",
+                      "no per-parameter gradient norm is recorded", "`grad_norm` is the total over the other parameters alone",
+                      "Megatron-LM's code at `4b11b8168`", "not from a run"):
+            assert words in text, words
