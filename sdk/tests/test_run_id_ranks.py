@@ -86,6 +86,9 @@ WORKER = textwrap.dedent(
                     time.sleep(plan.get("rank0_delay", 0))
                 started = time.monotonic()
                 kwargs = {} if given is None else {"run_id": given}
+                enabled = plan.get("enabled", {}).get(str(rank))
+                if enabled is not None:
+                    kwargs["enabled"] = enabled[len(found["runs"])]
                 if plan.get("hf"):
                     callback = TensorQuillCallback(**kwargs)
                     callback.on_train_begin(types.SimpleNamespace(output_dir="."), types.SimpleNamespace(global_step=0),
@@ -94,7 +97,8 @@ WORKER = textwrap.dedent(
                 else:
                     session = tensorquill.init(torch.nn.Linear(4, 4), **kwargs)
                 found["runs"].append({"run_id": session.run.run_id, "source": session.run.source,
-                                      "seconds": time.monotonic() - started})
+                                      "seconds": time.monotonic() - started,
+                                      "disabled": type(session).__name__ == "DisabledSession"})
                 if plan.get("hf"):
                     callback.close()
                 else:
@@ -246,3 +250,43 @@ def test_a_rank_that_never_hears_from_rank_zero_falls_back_with_one_warning(tmp_
     [warning] = found[1]["warnings"]
     assert "rank 1 of 2 did not get rank 0's run ID" in warning and "it waits at most 3 s" in warning, warning
     assert "writes under 'run-abc123' (launcher)" in warning, warning
+
+
+# ---- Capture off on some ranks: the exchange still holds ------------------------------------------------
+
+
+def test_a_disabled_rank_zero_still_gives_the_other_ranks_its_run_id(tmp_path):
+    """`init(enabled=False)` on rank 0 of a process group of several ranks still sets the run ID in the group's
+    store, so rank 1, which captures, gets it at once. Before, rank 1 waited the whole bound (20 s here, well
+    inside the test's own 60 s) and wrote under an ID of its own, with a warning."""
+    found = _two_ranks(tmp_path, {"enabled": {"0": [False], "1": [True]}, "wait_seconds": 20,
+                                  "run_id": {"0": "given-0"}}, {})
+    assert found[0]["runs"][0]["disabled"] and not found[1]["runs"][0]["disabled"], found
+    run = found[1]["runs"][0]
+    assert run["run_id"] == "given-0" and run["source"] == "explicit" and run["seconds"] < 10, found
+    assert found[1]["warnings"] == [], found
+    out = tmp_path / "work" / "tensorquill-out"
+    # The disabled rank 0 wrote no records file and no manifest: the store's entries are all it wrote.
+    assert not (out / "given-0.rank0.jsonl").exists() and not (out / "given-0.run.json").exists(), found
+    assert (out / "given-0.rank1.jsonl").exists(), found
+
+
+@pytest.mark.parametrize(
+    "enabled",
+    [
+        # Rank 1 off at the first init and on at the second, rank 0 on at both.
+        {"0": [True, True], "1": [False, True]},
+        # Rank 0 off at the first init and on at the second, rank 1 on at both.
+        {"0": [False, True], "1": [True, True]},
+    ],
+)
+def test_a_disabled_init_keeps_every_ranks_count_of_exchanges(tmp_path, enabled):
+    """The exchange's keys follow each rank's count of `init` calls, so a disabled `init` counts as one: at the
+    second `init`, which captures on both ranks, both take the second run ID rank 0 generated. Without a run ID
+    from anywhere each start generates a new one, so a rank a count behind takes the first."""
+    found = _two_ranks(tmp_path, {"enabled": enabled, "inits": 2, "wait_seconds": 20}, {})
+    second = [found[rank]["runs"][1] for rank in (0, 1)]
+    assert not second[0]["disabled"] and not second[1]["disabled"], found
+    assert second[0]["run_id"] == second[1]["run_id"] and second[0]["source"] == "generated", found
+    assert all(run["seconds"] < 10 for f in found for run in f["runs"]), found
+    assert found[1]["warnings"] == [], found

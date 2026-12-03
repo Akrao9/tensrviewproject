@@ -7339,15 +7339,28 @@ def _min_free_bytes(value: Any) -> int | None:
     return int(value) or None
 
 
-def _disabled_session(model: Any, **given: Any) -> DisabledSession:
+def _disabled_session(model: Any, run_id: Any, **given: Any) -> DisabledSession:
     """The session `init` returns with capture off. Its rank is the process group's when one is
-    initialised, else the launcher's variables' (`tracker._placement`), read with no exchange with
-    other ranks; its device is the model's first parameter's, or None. Never raises."""
+    initialised, else the launcher's variables' (`tracker._placement`); its device is the model's first
+    parameter's, or None. Never raises.
+
+    Under a process group of several ranks it still takes its part in the run-ID exchange (`resolve_run`),
+    as an enabled rank's `init` does, and nothing else: rank 0 resolves the run ID and sets it in the group's
+    store, and another rank reads it there. So a rank that captures beside it gets rank 0's ID at once,
+    instead of waiting `RUN_ID_WAIT_SECONDS` for a rank 0 that never sets it and then writing under an ID of
+    its own, and every rank's count of `init` calls stays the same, which the exchange's keys follow. Only
+    the store's entries are written: no file. A `run_id` `init` would refuse is taken as not given."""
     rank, device = 0, None
     try:
         dist = sys.modules.get("torch.distributed")
         if dist is not None and dist.is_available() and dist.is_initialized():
             rank = int(dist.get_rank())
+            if dist.get_world_size() > 1:
+                try:
+                    run_id = _manifest.check_run_id(run_id)
+                except (TypeError, ValueError):
+                    run_id = None
+                rank = resolve_run(run_id).rank
         else:
             rank = _placement().rank
     except Exception:  # noqa: BLE001  a session that records nothing never stops a run
@@ -7683,12 +7696,16 @@ def init(
             `init` refuses `token_entropy=True` with a `ValueError`.
         enabled: False turns capture off for this session: `init` returns a `DisabledSession`, which has every
             public method and attribute of `Session` and does nothing, and it puts no hook on the model or the
-            optimizers, makes no file or folder, starts no thread and opens no stream. No other option but
-            `quiet` is checked then (a name `init` does not take still raises `TypeError`). Not given (None), it is read
-            from `TENSORQUILL_DISABLED`: a true value (`1`, `true`, `yes`, `on`) turns capture off, a false
-            one or none leaves it on; an explicit True or False wins over the variable, as every argument here
-            wins over its variable. Turn it off on every rank of a job or on none: a rank that captures waits at
-            `init` for rank 0's run ID. Anything but True, False or None raises `ValueError`.
+            optimizers, makes no file or folder, starts no thread and opens no stream. Under a process group of
+            several ranks it still takes its part in the run-ID exchange through the group's store (rank 0 sets
+            the run ID's entries there, another rank reads them), so ranks that capture beside it get rank 0's
+            run ID at once; nothing else is written. No other option but `quiet` is checked then (a name
+            `init` does not take still raises `TypeError`, and a `run_id` it would refuse is taken as not
+            given). Not given (None), it is read from `TENSORQUILL_DISABLED`: a true value (`1`, `true`, `yes`,
+            `on`) turns capture off, a false one or none leaves it on; an explicit True or False wins over the
+            variable, as every argument here wins over its variable. `record_replica_spread(group)` is a
+            collective on a capturing session and does nothing on a disabled one, so turn capture off on every
+            rank of a replica group or on none of them. Anything but True, False or None raises `ValueError`.
         quiet: True leaves out the two lines a session says on standard error on rank 0: as it starts, the
             records file and the command that reads it (`python -m tensorquill <file>`), and as it closes, the
             file again (not at a close an exception made, so a traceback stays last); and, with capture off, the
@@ -7707,7 +7724,7 @@ def init(
         raise ValueError(f"quiet must be True, False or None, not {quiet!r}")
     _environment.say_unknown()  # before `enabled` is read, so a misspelt TENSORQUILL_DISABLED is said
     if not _environment.capture_on(enabled):
-        session = _disabled_session(model, every=every, auto_step=auto_step, probe_every=probe_every,
+        session = _disabled_session(model, run_id, every=every, auto_step=auto_step, probe_every=probe_every,
                                     replica_every=replica_every, pinned_flush=pinned_flush, updates=updates)
         if session.run.rank == 0 and not _environment.quiet(quiet):
             why = "enabled=False" if enabled is False else f"{_environment.DISABLED_ENV} is set"

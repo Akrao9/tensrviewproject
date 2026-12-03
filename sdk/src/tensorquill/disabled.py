@@ -11,12 +11,17 @@ give back what they were given, `phase` is a context manager, `with session:` gi
 Its attributes say that nothing is recorded: `attempt`, `launch`, `manifest` and `writer_error` are None,
 the name lists are empty, `grad_every` and `weight_every` are 0 and `weights` is False. `run` has no run
 ID (`run_id` None, `source` "disabled") and this process's rank as the process group or the launcher's
-variables give it, read without any exchange with other ranks. `every`, `probe_every`, `replica_every`,
-`auto_step`, `pinned_flush` and `updates` are as given to `init`, which checks none of its options when
-capture is off.
+variables give it. `every`, `probe_every`, `replica_every`, `auto_step`, `pinned_flush` and `updates` are
+as given to `init`, which checks none of its options when capture is off.
 
-Turn capture off on every rank of a job or on none: a rank that captures exchanges its run ID with rank 0
-through the process group's store at `init`, and waits for it.
+Under a process group of several ranks, `init` with capture off still takes its part in the run-ID exchange
+(`tracker.resolve_run`) and does nothing else: on rank 0 it resolves the run ID and sets it in the group's
+store, on another rank it reads it there. A rank that captures beside a disabled rank 0 so gets the run ID at
+once, as beside one that captures. The store's entries are all it writes; no file is made.
+
+`record_replica_spread(group)` is a collective on a capturing session and does nothing here, so a rank that
+calls it on a capturing session waits for a disabled one in the same group: turn capture off on every rank of
+a replica group or on none of them.
 """
 
 from __future__ import annotations
@@ -84,7 +89,8 @@ class DisabledSession:
         return None
 
     def record_replica_spread(self, group_or_spread: Any = None) -> None:
-        """Nothing, and no collective: every rank of a job is off together (see the module)."""
+        """Nothing, and no collective: turn capture off on every rank of a replica group or none (see the
+        module)."""
         return None
 
     def step(self, step: int | None = None, lr: float | Sequence[float] | None = None,
