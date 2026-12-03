@@ -360,6 +360,7 @@ fn a_duration_flag_out_of_range_is_refused_with_its_name() {
         ("--pause-seconds=-0.5", "--pause-seconds"),
         ("--start-seconds=nan", "--start-seconds"),
         ("--watchdog-seconds=1e19", "--watchdog-seconds"), // three times it is too long
+        ("--watchdog-seconds=1e-10", "--watchdog-seconds"), // above 0 and shorter than 10 ms
         ("--abandon-hours=1e300", "--abandon-hours"),
         ("--quota-mib=18446744073709551615", "--quota-mib"),
     ] {

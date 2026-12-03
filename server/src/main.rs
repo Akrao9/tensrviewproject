@@ -140,7 +140,8 @@ struct Args {
     #[arg(long, default_value_t = 5.0, value_parser = factor)]
     silent_factor: f64,
     /// Look at each run's progress this often and rewrite runs/<run_id>/watchdog.json when its verdict
-    /// changed, and every third look while the run is unfinished; 0 turns the file off.
+    /// changed, and every third look while the run is unfinished; 0 turns the file off. Any other value is at
+    /// least 0.01 (10 ms).
     #[arg(long, default_value_t = 10.0, value_parser = seconds)]
     watchdog_seconds: f64,
     /// Accepted and changes nothing, so command lines written before keep working: the server has no detectors of
@@ -255,6 +256,24 @@ fn duration(seconds: f64) -> Result<Duration, String> {
         ));
     }
     Duration::try_from_secs_f64(seconds).map_err(|_| format!("{seconds} seconds is longer than the server can hold"))
+}
+
+/// The shortest look of the watchdog other than none, the timed flush's shortest tick.
+const SHORTEST_WATCHDOG: Duration = Duration::from_millis(10);
+
+/// `--watchdog-seconds` as the status writer's interval: zero turns the file off, and a value above zero is at least
+/// [`SHORTEST_WATCHDOG`]. A smaller one is refused: below a nanosecond it was held as zero, which turned the file off
+/// with nothing said, and just above it the writer looked at every run without a pause.
+fn watchdog_interval(seconds: f64) -> Result<Duration, String> {
+    let interval = flag("--watchdog-seconds", seconds)?;
+    if seconds > 0.0 && interval < SHORTEST_WATCHDOG {
+        return Err(format!(
+            "--watchdog-seconds: {seconds} is above 0 and shorter than {} s: give 0 to turn watchdog.json off, or {} or more",
+            SHORTEST_WATCHDOG.as_secs_f64(),
+            SHORTEST_WATCHDOG.as_secs_f64()
+        ));
+    }
+    Ok(interval)
 }
 
 /// The keepalive of Flight's connections (`server::Keepalive`): off at an interval of zero; a timeout of zero with
@@ -677,7 +696,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
         critical: flag("--critical-seconds", args.critical_seconds)?,
         pause_limit: flag("--pause-seconds", args.pause_seconds)?,
         start_limit: flag("--start-seconds", args.start_seconds)?,
-        watchdog_interval: flag("--watchdog-seconds", args.watchdog_seconds)?,
+        watchdog_interval: watchdog_interval(args.watchdog_seconds)?,
         status_refresh: flag("--watchdog-seconds (three times it)", args.watchdog_seconds * 3.0)?,
         judge_intake: judge_token.is_some(),
         abandon_after: flag("--abandon-hours", args.abandon_hours * 3600.0)?,
@@ -1511,6 +1530,25 @@ mod tests {
         );
         let (_, said) = connection_cap(None, Some(1_048_576));
         assert!(said.contains("at most 65536") && !said.contains("kept back"), "{said}");
+    }
+
+    /// `--watchdog-seconds` is 0 (the file off) or at least 10 ms: a smaller positive value is refused with the flag's
+    /// name. Until Dec 3, 2026, 1e-10 was taken as zero and turned the file off with nothing said.
+    #[test]
+    fn the_watchdog_interval_is_zero_or_at_least_ten_milliseconds() {
+        assert_eq!(watchdog_interval(0.0), Ok(Duration::ZERO));
+        assert_eq!(watchdog_interval(0.01), Ok(Duration::from_millis(10)));
+        assert_eq!(watchdog_interval(0.05), Ok(Duration::from_millis(50)));
+        assert_eq!(watchdog_interval(10.0), Ok(Duration::from_secs(10)));
+        for tiny in [1e-10, 1e-9, 1e-6, 0.009] {
+            let refused = watchdog_interval(tiny).unwrap_err();
+            assert!(
+                refused.starts_with("--watchdog-seconds: ") && refused.contains("give 0"),
+                "{tiny}: {refused}"
+            );
+            assert!(!refused.contains('\n'), "one line: {refused}");
+        }
+        assert!(watchdog_interval(-1.0).unwrap_err().starts_with("--watchdog-seconds"));
     }
 
     #[test]
