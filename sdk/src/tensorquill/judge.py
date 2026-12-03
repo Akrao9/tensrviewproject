@@ -1206,7 +1206,7 @@ class Judge:
             look = _ev.read_server_report(folder, **asked) if self.looks == 0 and parts else None
             applied = ((look or {}).get("report") or {}).get("thresholds") or {}
             if (look is not None and look["state"] == "current" and "top_k" in applied
-                    and applied["top_k"] == _ev._top_k_option(self.options["top_k"])):
+                    and _ev._same_threshold(_ev._top_k_option(self.options["top_k"]), applied["top_k"])):
                 state.skipped, state.skipped_at = set(names), tuple(look["stored"])
                 return False
         for name in [name for name in state.bad if name not in names]:
@@ -1538,7 +1538,7 @@ class Judge:
         again under its launch."""
         status = _ev.read_watchdog(run_folder / "watchdog.json") if self.statuses else None
         return {entry["rank"] for entry in (status or {}).get("ranks") or ()
-                if isinstance(entry, Mapping) and isinstance(entry.get("rank"), int)
+                if isinstance(entry, Mapping) and _ev._whole_attempt(entry.get("rank")) is not None
                 and entry.get("state") in ("finished", "capture_stopped")}
 
     def _give(self, held: _Run, crosses: Mapping[int, RankCross]) -> None:

@@ -5746,7 +5746,17 @@ def _same_threshold(asked: Any, applied: Any) -> bool:
     numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (asked, applied))
     if numbers and (isinstance(asked, float) or isinstance(applied, float)):
         return math.isclose(asked, applied, rel_tol=1e-12, abs_tol=0.0)
-    return bool(asked == applied)
+    return _same_value(asked, applied)
+
+
+def _same_value(one: Any, other: Any) -> bool:
+    """Equality where true and false are not the numbers 1 and 0 (a report's `top_k` of true is not a top-k of 1),
+    in a map's values too."""
+    if isinstance(one, bool) or isinstance(other, bool):
+        return type(one) is type(other) and one == other
+    if isinstance(one, Mapping) and isinstance(other, Mapping):
+        return one.keys() == other.keys() and all(_same_value(one[key], other[key]) for key in one)
+    return bool(one == other)
 
 
 def _threshold_text(value: Any) -> str:
@@ -5969,7 +5979,7 @@ def read_server_report(
         return result("unreadable", "incidents.json is not complete JSON")
     if (
         not isinstance(report, dict) or report.get("schema_version") != 1 or report.get("source") != "tensorquill-server"
-        or not isinstance(report.get("incidents"), list) or not isinstance(report.get("attempt"), int)
+        or not isinstance(report.get("incidents"), list) or _whole_attempt(report.get("attempt")) is None
     ):
         return result("unusable", "incidents.json is not a report this version can read")
     if f"rank={report.get('rank')}" != folder.resolve().name or str(report.get("run_id")) != folder.resolve().parent.name:
@@ -6000,8 +6010,8 @@ def read_server_report(
     if differing:
         what = ", ".join(f"{name} {applied.get(name)!r} where {asked[name]!r} was asked for" for name in differing)
         return result("other_thresholds", f"the server applied {what}", report)
-    last_step = report.get("last_step")
-    reported = (report["attempt"], last_step if isinstance(last_step, int) else -(2**63))
+    last_step = _whole_attempt(report.get("last_step"))  # a whole number, never true or false
+    reported = (report["attempt"], last_step if last_step is not None else -(2**63))
     where = f"step {last_step} of attempt {report['attempt']}"
     if reported == stored:
         return result("current", f"the server's report is current through {where}", report)
@@ -6065,7 +6075,7 @@ def _report_evidence(
         _, part, _ = _newest_part(folder)
         return _newest_stamp(_read_part(part) if part else ())
 
-    last_step = report["last_step"] if isinstance(report.get("last_step"), int) else 0
+    last_step = _whole_attempt(report.get("last_step")) or 0
     traincheck_summary, recorder_summary = _check_other_sources(
         incidents, stream_incidents, not_checked, last_step=last_step, newest_ts=newest_ts,
         traincheck=traincheck, flight_recorder=flight_recorder, flight_recorder_prefix=flight_recorder_prefix,
@@ -6076,7 +6086,7 @@ def _report_evidence(
     # values as they were, and `detection` only those it can read, so one that is not a threshold
     # the detectors take was on top and the default below).
     applied, assumed = _read_thresholds(report)
-    own_rank = report.get("rank") if isinstance(report.get("rank"), int) else _own_rank(folder)
+    own_rank = report.get("rank") if _whole_attempt(report.get("rank")) is not None else _own_rank(folder)
     evidence = {
         "schema_version": 1,
         "run_id": report.get("run_id"),
