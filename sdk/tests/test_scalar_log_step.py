@@ -206,6 +206,29 @@ def test_a_number_too_large_for_a_float_that_is_not_an_integer_is_refused_by_nam
     assert record["scalars"] == {"third": 0.25, "huge": 10**400}
 
 
+@pytest.mark.parametrize("step", [None, 3], ids=["no-step", "step"])
+def test_an_integer_longer_than_json_reads_is_refused_by_name_and_capture_goes_on(tmp_path, step):
+    """An integer of more than 4300 digits stopped capture: the writer's `json.dumps` raised ValueError past Python's
+    digit limit, and every reader's `json.loads` has the same one. It is refused as the Fraction above is, with
+    ValueError naming the key, before anything is recorded; the longest integer a reader takes is kept exactly."""
+    path = tmp_path / "digits.jsonl"
+    model = _model()
+    session, opt = _open(model, path)
+    for huge in (10**5000, -(10**5000), 2**14285):
+        with pytest.raises(ValueError, match=r"^huge: an integer of more than 4300 digits"):
+            session.log({"ok": 1.0, "huge": huge}, step=step)
+    assert session._scalar_records == [] and session._pending_scalars == {}
+    longest = int("9" * 4300)
+    session.log({"longest": longest, "lowest": -longest}, step=step)
+    _step(session, model, opt)
+    session.close()
+    assert session.writer_error is None and not session._stopped
+    found = _scalar_records(path) if step is not None else _step_records(path)
+    assert [{k: r["scalars"][k] for k in ("longest", "lowest")} for r in found] == [
+        {"longest": longest, "lowest": -longest}
+    ]
+
+
 def test_a_numpy_integer_step_is_taken(tmp_path):
     np = pytest.importorskip("numpy")
     path = tmp_path / "numpy.jsonl"

@@ -3716,7 +3716,16 @@ class Session:
                 dtype = torch.float32 if tensor.device.type == "mps" else torch.float64
                 out[name] = tensor.reshape(()).to(dtype, copy=True)
             elif isinstance(value, numbers.Integral):
-                out[name] = int(value)  # kept exactly, however large: a reader counts one past a float
+                number = int(value)  # kept exactly, however large: a reader counts one past a float
+                if type(number) is int and number.bit_length() > _MOST_INT_BITS and abs(number) >= _TOO_MANY_DIGITS:
+                    # It stopped capture: the writer's `json.dumps` raised ValueError past Python's limit of 4300
+                    # digits (`sys.get_int_max_str_digits`), and every reader's `json.loads` has the same limit. The
+                    # value itself is never shown: its text is what raises.
+                    raise ValueError(
+                        f"{name}: an integer of more than 4300 digits, which a record cannot hold (Python reads no "
+                        "longer integer from JSON); a float that large is not finite either"
+                    )
+                out[name] = number
             elif isinstance(value, numbers.Real):
                 try:
                     out[name] = float(value)
@@ -6798,6 +6807,14 @@ def _scalars_to_cpu(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for (i, name, _), value in zip(entries, values):
             out[i][name] = value
     return out
+
+
+# The integers `log` takes: those of at most 4300 decimal digits, the most Python's `json` writes or reads by default
+# (`sys.int_info`'s `default_max_str_digits`). Fixed, not read from `sys`: a reader in another process has the
+# default. An integer of 14,284 bits or fewer has at most 4300 digits (2**14284 is about 10**4299.98), so only a
+# longer one is compared with 10**4300.
+_MOST_INT_BITS = 14284
+_TOO_MANY_DIGITS = 10**4300
 
 
 def _value_unread(tensor: torch.Tensor) -> str | None:

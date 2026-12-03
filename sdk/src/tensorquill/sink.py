@@ -52,7 +52,8 @@ def _finite(value: Any) -> Any:
         return "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
     if isinstance(value, dict):
         return {key: _finite(item) for key, item in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
+        # A tuple is written as a list, as `json.dumps` writes it; a NaN in it raised before.
         return [_finite(item) for item in value]
     return value
 

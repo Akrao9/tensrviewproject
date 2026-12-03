@@ -338,3 +338,25 @@ def test_sink_the_next_write_after_one_that_failed_partway_is_read(tmp_path, pad
     expected = [0, 1, 2, 3, 4] if pad < _BUFFER else [0, 1, 3, 4]  # only the failed write's step can be lost
     assert found["read"] == expected and found["sent"] == expected
     assert found["left_out"] == found["skipped"] == (0 if pad < _BUFFER else 1)
+
+
+
+# ==== A value JSON has no form for, inside a tuple =================================================
+
+
+@pytest.mark.parametrize("compress", [False, True], ids=["plain", "gzip"])
+def test_a_non_finite_float_inside_a_tuple_is_written_as_text_as_in_a_list(tmp_path, compress):
+    """The sink writes NaN and the infinities as `"nan"`, `"inf"` and `"-inf"`, since JSON has none; inside a tuple
+    they raised ValueError out of `write`, which stops capture, because only dicts and lists were looked into. A tuple
+    is written as the list `json.dumps` makes of it."""
+    import gzip
+    import json
+
+    path = tmp_path / ("t.jsonl.gz" if compress else "t.jsonl")
+    sink = JsonlSink(path)
+    sink.write([{"step": 0, "t": (float("nan"), float("inf"), 1.0), "d": {"u": [(-float("inf"),)]}}])
+    sink.close()
+    text = gzip.decompress(path.read_bytes()).decode() if compress else path.read_text()
+    assert [json.loads(line) for line in text.splitlines()] == [
+        {"step": 0, "t": ["nan", "inf", 1.0], "d": {"u": [["-inf"]]}}
+    ]
