@@ -525,6 +525,27 @@ def test_without_auto_the_registry_is_never_read(monkeypatch, routers):
     assert len(sink.records) == 3
 
 
+@pytest.mark.parametrize("capture", [None, "routers", "full"])
+def test_auto_reads_the_registry_once_whatever_the_capture_mode(monkeypatch, capture):
+    """`init(routers="auto")` reads the registry once: with no `capture=` it chooses the mode from what the registry
+    found and plans the routers from that same reading. Before, it read the registry a second time to plan them."""
+    calls = []
+    resolve = router_registry.resolve
+
+    def counted(model):
+        calls.append(type(model).__name__)
+        return resolve(model)
+
+    monkeypatch.setattr(router_registry, "resolve", counted)
+    session = tensorquill.init(_mixtral_4x(), run_id="once", sink=tensorquill.MemorySink(), routers="auto",
+                               capture=capture)
+    try:
+        assert calls == ["MixtralForCausalLM"]
+        assert set(session._routers) == {f"model.layers.{i}.block_sparse_moe.gate" for i in range(LAYERS)}
+    finally:
+        session.close()
+
+
 def test_auto_is_resolved_before_any_hook_and_the_hooks_are_those_of_the_hand_given_map():
     names = [f"model.layers.{i}.block_sparse_moe.gate" for i in range(LAYERS)]
     auto, by_hand = _mixtral_4x(), _mixtral_4x()

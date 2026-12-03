@@ -1873,11 +1873,14 @@ def _plan_session(
     start_step: Any = 0,
     token_entropy: bool = False,
     replica_probe: Any = False,
+    resolved: Any = None,
 ) -> _Plan:
     """Every check `init` and `Session` make of the model and the options, and what they work
     out from them, with nothing changed: no hook, thread, file or global. `init` runs it before
     it resolves the run or opens anything, so an option it rejects leaves everything as it was.
-    A layer filter, a `replica_params` filter and `get_output_embeddings` are each called once."""
+    A layer filter, a `replica_params` filter and `get_output_embeddings` are each called once.
+    `resolved`: what the router registry found for `routers="auto"`, when the caller has read it already
+    (`init`, to choose the capture mode), so the registry is read once."""
     if hasattr(model, "_orig_mod"):
         raise ValueError("call tensorquill.init(model) before torch.compile(model)")
     # `log`'s rule for `step=` (BUG-05): a bool, a float or anything not an integer raises `TypeError`.
@@ -1943,7 +1946,7 @@ def _plan_session(
         # Lane SR2: the routers from the registry, an exact class and the model's configuration, here,
         # before any hook is registered; nothing is called in the model. Only this option reads the
         # registry, so a run that does not pass it plans what it planned before.
-        auto = _router_registry.resolve(model)
+        auto = resolved if resolved is not None else _router_registry.resolve(model)
         family = auto.entry.family if auto.entry is not None else auto.model_class
         routers = {
             name: Router(n, k, indices=_AutoIndices(family) if form == _router_registry.INDICES else None)
@@ -7483,13 +7486,15 @@ def init(
                          f"Router, not the string {routers!r}")
     compress = _compress_form(compress, sink)
     min_free_bytes = _min_free_bytes(min_free_bytes)
+    resolved = None  # the registry's routers for routers="auto", read once, here or by `_plan_session`
     if capture is not None:
         mode = capture
     elif isinstance(routers, str) and routers == "auto":
         # routers="auto" takes the router-only mode only when the registry finds a router to count (the
         # owner, Nov 27, 2026): a class not in it, or one none of whose routers fits, is captured as a
         # run with no routers= is, and the refusal is still written under `moe_refused`.
-        mode = "routers" if _router_registry.resolve(model).routers else "full"
+        resolved = _router_registry.resolve(model)
+        mode = "routers" if resolved.routers else "full"
     else:
         mode = "routers" if routers else "full"
     if mode not in CAPTURE_MODES:
@@ -7517,7 +7522,7 @@ def init(
         replica_every=replica_every, probe=probe, probe_every=probe_every, probe_head=probe_head,
         replica_params=replica_params, scaler=scaler, ends_step=ends_step, auto_step=auto_step,
         mirror_scalars=mirror_scalars, start_step=start_step, token_entropy=token_entropy,
-        replica_probe=replica_probe,
+        replica_probe=replica_probe, resolved=resolved,
     )
     # What `init` opens is undone if a later step fails (`_undo`): the default sink and its file,
     # the run manifest, a rank's settings file, the stream to a server. A sink the caller passed in
