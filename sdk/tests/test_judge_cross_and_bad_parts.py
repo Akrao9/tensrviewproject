@@ -846,3 +846,67 @@ def test_a_fifo_put_in_after_the_check_never_blocks_the_read(server, monkeypatch
     assert done.wait(20), "the read blocked on the FIFO"
     assert judge.ranks[(RUN, 0)].waits_at == f"{attempt.name}/part-00000060-00000069.parquet"
     assert len([line for line in said if "is not a regular file" in line]) == 1, said
+
+
+def test_a_run_let_go_keeps_no_judge_reads_nothing_more_and_is_judged_from_its_first_part_when_it_comes_back(tmp_path):
+    """A finished run let go (its ranks ended, its last object handed over) keeps no rank's judge or `RankCross` and
+    no line said for it, so that a long `serve` does not hold every finished run; the looks after read no part of it
+    and send nothing; and a part added later (a new attempt) has its rank judged from its first part and the run's
+    object made again from every rank, each the same as a judge that never let the run go makes them. A store written
+    here and the intake's answers made up: no server is needed."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from tensorquill.flight import records_to_batch
+
+    store = tmp_path / "store"
+    run_folder = store / "runs" / RUN
+    records = _plain(50)
+
+    def part(rank: int, attempt: int, rows: list[dict]) -> None:
+        folder = run_folder / f"rank={rank}" / f"attempt={attempt}"
+        folder.mkdir(parents=True, exist_ok=True)
+        name = f"part-{rows[0]['step']:08}-{rows[-1]['step']:08}.parquet"
+        pq.write_table(pa.Table.from_batches([records_to_batch(rows)]), folder / name)
+
+    for rank in (0, 1):
+        part(rank, 1, records[rank][:40])
+    (run_folder / "watchdog.json").write_text(json.dumps({
+        "schema_version": 1, "run_id": RUN, "summary": "finished", "missing_ranks": [],
+        "ranks": [{"rank": rank, "attempt": 1, "state": "finished", "last_step": 39} for rank in (0, 1)]}))
+
+    def made_up(said: list[str]) -> tuple[jd.Judge, list[tuple[str, dict]]]:
+        judge = jd.Judge(store, "127.0.0.1:1", "token", log=said.append)
+        puts: list[tuple[str, dict]] = []
+        judge.put = lambda path, body: (puts.append((path, json.loads(body))), (204, "", ""))[1]
+        return judge, puts
+
+    said: list[str] = []
+    judge, puts = made_up(said)
+    judge._say(("cross", RUN), "a line said for the run")
+    jd.PART_READS = []
+    try:
+        judge.look()
+        judge.look()
+        assert RUN not in judge.runs and len(puts) == 3  # two reports and the object, then let go
+        for rank in (0, 1):
+            state = judge.ranks[(RUN, rank)]
+            assert state.judge is None and state.cross is None and state.skipped == {"attempt=1/part-00000000-00000039.parquet"}
+        assert not [key for key in judge._said if isinstance(key, tuple) and RUN in key]
+        del puts[:], jd.PART_READS[:]
+        for _ in range(3):
+            judge.look()
+        assert puts == [] and jd.PART_READS == []
+
+        part(0, 2, [{**row, "attempt": 2} for row in records[0][40:]])
+        judge.look()
+        read = {(r["rank"], r["part"]) for r in jd.PART_READS}
+        assert read == {(0, "part-00000000-00000039.parquet"), (0, "part-00000040-00000049.parquet"),
+                        (1, "part-00000000-00000039.parquet")}
+        fresh, fresh_puts = made_up([])
+        fresh.look()
+        assert sorted(puts, key=lambda put: put[0]) == [p for p in sorted(fresh_puts, key=lambda put: put[0])
+                                                        if p[0] != f"/v1/judge/runs/{RUN}/ranks/1/report"]
+        assert puts and puts[0][1]["attempt"] == 2 and puts[0][1]["last_step"] == 49 and puts[0][1]["steps"] == 50
+    finally:
+        jd.PART_READS = None

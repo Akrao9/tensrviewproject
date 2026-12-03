@@ -1185,12 +1185,30 @@ class Judge:
     def _let_go(self, run: str) -> None:
         """A run whose every rank ended, its last object handed over: its comparison and the ranks' batch windows are
         let go, since nothing can come for them. Should a rank of it come back after all (a later attempt), its object
-        is made again from every rank's parts (`remake`): one read of each part of the run."""
+        is made again from every rank's parts (`remake`).
+
+        Each rank's judge and `RankCross` are let go too, so that a long `serve` does not hold every finished run's
+        rules: the rank keeps only the names of the parts it was fed, as a rank left alone at the start does (J4), so
+        the run is not read again while its parts stay as they are, and a part added later has the rank judged again
+        from its first part. That look reads each part of the run twice: once to judge the rank or to give a rank's
+        share, and once for the remake. A rank with a report still to hand over or a part it waits at keeps
+        everything, so that both are tried again as before. The lines said for the run and those ranks are forgotten
+        with them."""
         del self.runs[run]
-        for (named, _), state in self.ranks.items():
-            if named == run and state.cross is not None:
+        released: set[int] = set()
+        for (named, rank), state in self.ranks.items():
+            if named != run:
+                continue
+            if state.cross is not None:
                 state.cross.hashed.clear()
                 state.cross.pending = []
+            if state.judge is not None and not state.pending and state.waits_at is None and not state.bad:
+                state.skipped, state.skipped_at = set(state.read), None
+                state.judge, state.cross, state.read = None, None, set()
+                released.add(rank)
+        for key in [key for key in self._said if isinstance(key, tuple) and len(key) >= 2 and key[1] == run
+                    and (len(key) == 2 or key[2] in released)]:
+            del self._said[key]
         self.remake.add(run)
 
     def _rank(self, run: str, rank: int, folder: Path) -> bool:
