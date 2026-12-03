@@ -1914,12 +1914,14 @@ class _Measurements:
         self.checks += 1
         norms = dict(norms)  # its numbers, not the caller's map
         before = self.last_check
-        if self.first_check is None or (before is not None and before[1] != record.get("attempt")):
+        # A record without `attempt` is attempt 0, as everywhere else here (a store's row of attempt 0 carries none).
+        attempt = record.get("attempt", 0)
+        if self.first_check is None or (before is not None and before[1] != attempt):
             self.first_check = (step, norms)  # a reload: the trends' baseline starts again here
             self.attempt_checks = 0
         self.attempt_checks += 1
-        self.last_check = (step, record.get("attempt"), norms)
-        if before is None or before[1] != record.get("attempt"):
+        self.last_check = (step, attempt, norms)
+        if before is None or before[1] != attempt:
             return
         best = self.best
         for name, value in norms.items():

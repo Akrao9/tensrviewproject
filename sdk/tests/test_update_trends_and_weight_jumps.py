@@ -102,3 +102,15 @@ def test_weight_norm_trends_start_again_at_the_reload():
     plain = evidence.weight_norm_trends(copy.deepcopy(never))
     assert (plain["baseline_step"], plain["latest_step"]) == (0, 50)
 
+
+def test_a_record_without_an_attempt_is_attempt_0_and_no_reload():
+    """A record that carries no `attempt` is of attempt 0, as every other rule reads it (a store's row of attempt 0
+    carries none): next to one that says attempt 0 it is the same attempt, so the weights' jump is listed and the
+    trends keep their first check as the baseline."""
+    records = [{"run_id": "r", "rank": 0, "step": 0, "weight_norms": {"w": 1.0}},
+               {"run_id": "r", "rank": 0, "step": 1, "attempt": 0, "weight_norms": {"w": 5.0}}]
+    built = evidence.build_evidence(copy.deepcopy(records), detectors="python")
+    assert built["weight_jumps"] == {"checks": 2, "parameters": 1, "largest": [
+        {"name": "w", "ratio": 5.0, "step": 1, "previous_step": 0, "before": 1.0, "after": 5.0}]}
+    assert (built["weight_trends"]["baseline_step"], built["weight_trends"]["latest_step"]) == (0, 1)
+
