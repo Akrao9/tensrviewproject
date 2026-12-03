@@ -25,7 +25,7 @@ Add extras by naming them in the first command, for example `requirements.py rer
 - `huggingface`: Transformers and Accelerate.
 - `flight`: `pyarrow`, to stream to an ingest server and to run the judge beside it (`python -m tensorquill serve`).
 
-Keep the job's own PyTorch build. TensorQuill needs PyTorch 2.6 or later, and an installed 2.6 or later meets the requirement as it is. CI is set to run the tests on CPU builds of PyTorch 2.6, 2.9, 2.10, 2.14 and 2.15 (`.github/workflows/ci.yml`). NumPy is not required, except by the `rerun` extra.
+Keep the job's own PyTorch build. TensorQuill needs PyTorch 2.6 or later, and an installed 2.6 or later meets the requirement as it is. CI runs the tests on CPU builds of PyTorch 2.6 and 2.15 for every change, and on 2.6, 2.9, 2.10, 2.14 and 2.15 every night (`.github/workflows/ci.yml`). NumPy is not required, except by the `rerun` extra.
 
 **The detectors and the server.** The detectors are the rules that read the records and report incidents. They run in Python, and need nothing more on a local file. To stream a job to a server you need the `tensorquill-server` binary and `pyarrow`: `python -m tensorquill serve` starts the server and runs the detectors beside it (section 5). Until the package is on PyPI, build the binary from the clone (this needs a Rust toolchain) and say where it is:
 

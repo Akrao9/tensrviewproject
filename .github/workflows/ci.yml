@@ -13,6 +13,13 @@ on:
       gpu_runner:
         description: Runner labels for the GPU check, as a JSON list
         default: '["self-hosted", "gpu"]'
+      full:
+        description: Run the whole Python by PyTorch matrix (the nightly run's set), and every job even for a change of documents only
+        type: boolean
+        default: false
+  schedule:
+    # The nightly full run, on main (GitHub starts a scheduled run on the default branch only).
+    - cron: "17 3 * * *"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -24,6 +31,22 @@ permissions:
 defaults:
   run:
     working-directory: sdk
+
+# What runs when (Dec 3, 2026). The changes job decides, for every trigger alike: a push, a pull request, a run
+# started by hand (`gh workflow run ci.yml --ref <branch>`, where a `paths:` filter would not apply) and the nightly
+# schedule.
+# - A change of documents only (every file the tip changes ends in .md): only the docs job runs, the tests that read
+#   the pages, on one Python. The tip is compared with the pull request's base, with the commit before a push, or,
+#   for a run started by hand, with where the branch left origin/main. Where that cannot be told (a new branch
+#   pushed, a run on main itself, a base not in the clone) the change counts as code.
+# - Any other change: the short SDK matrix (cpu: the floor, Python 3.10 with PyTorch 2.6, and the newest pair,
+#   Python 3.14 with PyTorch 2.15), the extras shards, the server binary, the Rust tests and lints, the four server
+#   shards, shards-check and the packaging smoke.
+# - The nightly schedule, and a run started by hand with full=true: the same with the whole matrix (every cell in
+#   FULL_CELLS below), whatever changed. A fault that shows only on a middle version (Python 3.11 to 3.13, PyTorch
+#   2.9 to 2.14) is found there, so on main it waits for the next nightly run, and on a branch for a run asked for
+#   with full=true.
+# - The GPU job runs only when started by hand with gpu ticked, as before.
 
 # The actions below are at the major versions that run on Node 24 (checkout v7, setup-python v7, upload-artifact v7
 # and download-artifact v8, as in server-wheels.yml), set on Nov 27, 2026, and each is pinned to the commit its
@@ -76,29 +99,124 @@ env:
         out.write(f"addopts={ignored}\n")
 
 jobs:
+  changes:
+    name: What changed, and which jobs run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.decide.outputs.docs_only }}
+      full: ${{ steps.decide.outputs.full }}
+      cpu_matrix: ${{ steps.decide.outputs.cpu_matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and its history, so the pull request's base, the commit before a push and origin/main are here.
+          fetch-depth: 0
+      - name: Decide
+        id: decide
+        shell: python
+        env:
+          EVENT: ${{ github.event_name }}
+          FULL_INPUT: ${{ inputs.full }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          import json, os, subprocess
+
+          # The SDK matrix. SHORT_CELLS runs by default; FULL_CELLS on the nightly schedule and with full=true.
+          SHORT_CELLS = [
+              # The declared floor on both axes (`requires-python = ">=3.10"`, `torch>=2.6`).
+              {"python": "3.10", "torch": "2.6"},
+              # The newest pair: the newest PyTorch on the newest Python it ships wheels for.
+              {"python": "3.14", "torch": "2.15"},
+          ]
+          FULL_CELLS = SHORT_CELLS + [
+              {"python": python, "torch": torch} for python in ("3.11", "3.12") for torch in ("2.6", "2.10", "2.14", "2.15")
+          ] + [
+              # The newest PyTorch on Python 3.13 (2.15 has wheels for 3.11 to 3.15).
+              {"python": "3.13", "torch": "2.15"},
+              # PyTorch 2.9: capture.py (`_NotRecomputed`) names it as no longer saving for backward an input that
+              # backward does not use, the router hook's buffer in a checkpointed block among them, where 2.6 saves
+              # it. 2.7 and 2.8 have not been checked.
+              {"python": "3.12", "torch": "2.9"},
+          ]
+
+          event = os.environ.get("EVENT", "")
+          full = event == "schedule" or (event == "workflow_dispatch" and os.environ.get("FULL_INPUT") == "true")
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+          def changed():
+              """The files the tip changes, or None where that cannot be told (then the change counts as code)."""
+              if event == "pull_request":
+                  base = os.environ.get("PR_BASE", "")
+              elif event == "push":
+                  base = os.environ.get("BEFORE", "")
+              elif event == "workflow_dispatch":
+                  found = git("merge-base", "origin/main", "HEAD")
+                  base = found.stdout.strip() if found.returncode == 0 else ""
+              else:
+                  return None
+              if not base.strip("0") or git("cat-file", "-e", base + "^{commit}").returncode != 0:
+                  return None
+              done = git("diff", "--name-only", base, "HEAD")
+              return done.stdout.splitlines() if done.returncode == 0 else None
+
+
+          files = None if full else changed()
+          docs_only = bool(files) and all(name.endswith(".md") for name in files)
+          cells = FULL_CELLS if full else SHORT_CELLS
+          print(f"event {event}; full run: {full}; files changed: {'not told' if files is None else len(files)}; "
+                f"documents only: {docs_only}; SDK cells: {len(cells)}")
+          for name in (files or [])[:200]:
+              print("  " + name)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"docs_only={'true' if docs_only else 'false'}\n")
+              out.write(f"full={'true' if full else 'false'}\n")
+              out.write("cpu_matrix=" + json.dumps({"include": cells}) + "\n")
+
+  docs:
+    # A change of documents only: the tests that read the pages, and no other job. Every test file that names one
+    # of the pages runs, found by name at run time, so a page test added later is taken too.
+    name: Pages and packaging, for a change of documents only
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: sdk/pyproject.toml
+      - name: Install
+        run: |
+          pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
+          # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
+          # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
+          python packaging/requirements.py dev > "$RUNNER_TEMP/requirements.txt"
+          pip install -r "$RUNNER_TEMP/requirements.txt"
+          pip install --no-deps -e .
+      - name: The tests that read the pages
+        run: |
+          pages=$(grep -lE 'README\.md|RUN_ON_YOUR_JOB|AGENT_INSTRUCTIONS|GPU_RUN_SHEET|CHANGELOG|BREAKING' tests/test_*.py)
+          echo "$pages"
+          pytest -ra tests/test_docs_*.py tests/test_packaging.py tests/test_ci_workflow.py $pages
+
   cpu:
     name: CPU, Python ${{ matrix.python }}, PyTorch ${{ matrix.torch }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        python: ["3.11", "3.12"]
-        torch: ["2.6", "2.10", "2.14", "2.15"]
-        # The newest PyTorch on the newer Pythons it ships wheels for (2.15 has them for 3.11 to 3.15).
-        include:
-          - python: "3.13"
-            torch: "2.15"
-          - python: "3.14"
-            torch: "2.15"
-          # The declared floor on both axes (`requires-python = ">=3.10"`, `torch>=2.6`).
-          - python: "3.10"
-            torch: "2.6"
-          # PyTorch 2.9: capture.py (`_NotRecomputed`) names it as no longer saving for backward an input
-          # that backward does not use, the router hook's buffer in a checkpointed block among them,
-          # where 2.6 saves it. 2.7 and 2.8 have not been checked.
-          - python: "3.12"
-            torch: "2.9"
+      # SHORT_CELLS by default, FULL_CELLS nightly and with full=true (the changes job, above).
+      matrix: ${{ fromJSON(needs.changes.outputs.cpu_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -127,6 +245,8 @@ jobs:
   extras:
     # Lightning, Transformers and Rerun are optional, so their tests are skipped in the matrix above.
     name: CPU with Lightning, Hugging Face and Rerun, shard ${{ matrix.shard }} of 2
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     # On a2e652d the whole suite passed here in 27 minutes 52 seconds (4,531 tests), and in 29 minutes 56 seconds
     # (8,866 tests) on 8f1d9b4; each shard runs about half of it (SHARD_PLAN, at the top).
@@ -217,6 +337,8 @@ jobs:
     # It differs from the binary `cargo test` builds for the integration tests in one feature only, read with
     # `cargo tree` on Nov 29, 2026: there the dev-dependencies also turn on bitflags' `std`.
     name: Server binary for the end-to-end shards
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -242,6 +364,8 @@ jobs:
 
   server-rust:
     name: Server tests and lints
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -296,7 +420,8 @@ jobs:
 
   server:
     name: Ingest server and end-to-end streaming, shard ${{ matrix.shard }} of 4
-    needs: server-binary
+    needs: [changes, server-binary]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     # The whole SDK suite ran in this one job until Nov 29, 2026: 51 minutes on 8f1d9b4 (8,437 passed). Each of the
     # four shards runs about a quarter of it (SHARD_PLAN, at the top) against the binary server-binary built.
@@ -387,8 +512,9 @@ jobs:
     # module-level skips (passed, failed, skipped, xfailed and xpassed; a test with an error in its setup or teardown
     # may be counted as an error instead or as well, so that equality is exact only when no shard had an error).
     name: Every test of the sharded jobs in exactly one shard
-    needs: [extras, server]
-    if: ${{ !cancelled() }}
+    needs: [changes, extras, server]
+    # Not on a change of documents only, where the sharded jobs do not run.
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -487,6 +613,8 @@ jobs:
 
   package:
     name: Build, twine check, clean-venv smoke
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

@@ -4,6 +4,7 @@ PyTorch floors and the lint builds.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -40,6 +41,8 @@ needs_bash = pytest.mark.skipif(BASH is None, reason="no bash here")
 # How the runner calls bash for a `run:` step: with no `shell:` (this workflow names none) and
 # with `shell: bash` (GitHub's documentation, "Default shell").
 RUNNER_FLAGS = {"default": ["-e"], "shell-bash": ["--noprofile", "--norc", "-eo", "pipefail"]}
+# The jobs whose Install block runs requirements.py, in the workflow's order.
+BLOCKS = ["docs", "cpu", "extras", "server", "gpu"]
 
 FAKE_PYTHON = """#!/bin/sh
 case "$1" in
@@ -98,15 +101,15 @@ def run_block(script: str, flags: list[str], tmp_path: Path, fail: bool) -> tupl
 
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
-def test_the_workflow_has_the_four_install_blocks_that_run_requirements_py():
+def test_the_workflow_has_the_five_install_blocks_that_run_requirements_py():
     starts = [start for start, _ in install_blocks(WORKFLOW.read_text(encoding="utf-8"))]
-    assert len(starts) == 4, starts  # the cpu matrix, extras, server and gpu jobs
+    assert len(starts) == 5, starts  # the docs, cpu matrix, extras, server and gpu jobs
 
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
 @needs_bash
 @pytest.mark.parametrize("flags", list(RUNNER_FLAGS), ids=list(RUNNER_FLAGS))
-@pytest.mark.parametrize("block", range(4), ids=["cpu", "extras", "server", "gpu"])
+@pytest.mark.parametrize("block", range(5), ids=BLOCKS)
 def test_a_failing_requirements_py_fails_the_install_step(tmp_path, flags, block):
     start, script = install_blocks(WORKFLOW.read_text(encoding="utf-8"))[block]
     code, log, _ = run_block(script, RUNNER_FLAGS[flags], tmp_path, fail=True)
@@ -116,7 +119,7 @@ def test_a_failing_requirements_py_fails_the_install_step(tmp_path, flags, block
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
 @needs_bash
-@pytest.mark.parametrize("block", range(4), ids=["cpu", "extras", "server", "gpu"])
+@pytest.mark.parametrize("block", range(5), ids=BLOCKS)
 def test_pip_is_handed_what_requirements_py_printed(tmp_path, block):
     start, script = install_blocks(WORKFLOW.read_text(encoding="utf-8"))[block]
     code, log, work = run_block(script, RUNNER_FLAGS["default"], tmp_path, fail=False)
@@ -130,7 +133,7 @@ TOMLI = 'python -c "import tomllib" 2>/dev/null || pip install tomli'
 
 
 @pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
-@pytest.mark.parametrize("block", [0, 3], ids=["cpu", "gpu"])
+@pytest.mark.parametrize("block", [1, 4], ids=["cpu", "gpu"])
 def test_an_install_block_on_a_python_it_does_not_choose_installs_tomli_before_requirements_py(block):
     """The cpu matrix runs Python 3.10 and the GPU job runs the self-hosted runner's own Python, which may
     be 3.10: there packaging/requirements.py needs tomli to read pyproject.toml. The GPU job lacked the
@@ -287,7 +290,8 @@ def test_xc10_the_triggers_and_every_job_of_the_workflow_are_as_written_here():
     text = WORKFLOW.read_text(encoding="utf-8")
     assert text.split("\njobs:\n", 1)[0].startswith("name: CI\n\non:\n  push:\n    branches: [main]\n  pull_request:\n")
     jobs = text.split("\njobs:\n", 1)[1]
-    expected = ["cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package", "gpu"]
+    expected = ["changes", "docs", "cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package",
+                "gpu"]
     assert re.findall(r"^  ([\w-]+):", jobs, re.M) == expected
     assert [m.group(1) for m in re.finditer(r"^  ([\w-]+):\n    (?:#.*\n    )*name:", jobs, re.M)] == expected
 
@@ -305,12 +309,14 @@ def ci() -> str:
     return (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
 
-def test_x11_ci_runs_python_310_at_the_torch_floor_and_torch_29():
-    text = ci()
-    assert re.search(r'- python: "3\.10"\s*\n\s*torch: "2\.6"', text)
-    assert re.search(r'- python: "3\.\d+"\s*\n\s*torch: "2\.9"', text)
+def test_x11_ci_runs_python_310_at_the_torch_floor_and_torch_29(tmp_path):
+    """The floor runs on every change that is not documents only; PyTorch 2.9 in the full matrix."""
+    short = decided(tmp_path / "short", "push", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"]["include"]
+    full = decided(tmp_path / "full", "schedule", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"]["include"]
+    assert {"python": "3.10", "torch": "2.6"} in short and {"python": "3.10", "torch": "2.6"} in full
+    assert any(cell["torch"] == "2.9" for cell in full)
     pyproject = (SDK / "pyproject.toml").read_text(encoding="utf-8")
-    # The jobs test what `requires-python` already declares. No 3.10 classifier until a 3.10 job has passed.
+    # The jobs test what `requires-python` already declares, and its classifiers name 3.10 (test_packaging.py).
     assert 'requires-python = ">=3.10"' in pyproject
 
 
@@ -331,3 +337,138 @@ def test_the_server_job_checks_the_rust_formatting():
     step = job.split("- name: Formatting", 1)[1].split("\n      - ", 1)[0]
     assert "run: cargo fmt --manifest-path ../server/Cargo.toml --check" in step
     assert "if: ${{ !cancelled() }}" in step
+
+
+
+# --------------------------------------------------------------------------------------------------
+# What runs when (Dec 3, 2026). The changes job decides for every trigger, a run started by hand on a branch
+# included: a change of documents only runs the docs job alone; any other change runs the short SDK matrix (the
+# floor and the newest pair) with every other job; the nightly schedule and full=true run the whole matrix. Its
+# Python step is run here as the runner runs it, in a repository made for the test.
+# --------------------------------------------------------------------------------------------------
+
+
+GIT = shutil.which("git")
+needs_git = pytest.mark.skipif(GIT is None, reason="git is not installed here")
+
+# Every cell the matrix held before the short run was made the default: the full run keeps them all.
+EVERY_CELL = [{"python": p, "torch": t} for p in ("3.11", "3.12") for t in ("2.6", "2.10", "2.14", "2.15")] + [
+    {"python": "3.13", "torch": "2.15"}, {"python": "3.14", "torch": "2.15"}, {"python": "3.10", "torch": "2.6"},
+    {"python": "3.12", "torch": "2.9"}]
+
+
+def job(name: str) -> str:
+    """One job's text, from its line to the next job's."""
+    jobs = ci().split("\njobs:\n", 1)[1]
+    start = jobs.index(f"\n  {name}:\n") if not jobs.startswith(f"  {name}:\n") else 0
+    found = re.search(r"\n  [\w-]+:\n", jobs[start + 1:])
+    return jobs[start:start + 1 + found.start()] if found else jobs[start:]
+
+
+def decide_script() -> str:
+    step = job("changes").split("- name: Decide", 1)[1]
+    lines = step.split("run: |\n", 1)[1].splitlines()
+    body = []
+    for line in lines:
+        if line.strip() and len(line) - len(line.lstrip()) < 10:
+            break
+        body.append(line)
+    width = min(len(b) - len(b.lstrip()) for b in body if b.strip())
+    return "\n".join(b[width:] for b in body) + "\n"
+
+
+def _git(repo: Path, *args: str) -> str:
+    done = subprocess.run([GIT, *args], cwd=repo, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t", "GIT_COMMITTER_NAME": "t",
+                               "GIT_COMMITTER_EMAIL": "t", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def decided(repo: Path, event: str, change: dict[str, str], full: str = "", on_main: bool = False) -> dict:
+    """The changes job's outputs for `event` in a repository whose tip makes `change` (path -> text) over a
+    base that origin/main names; with `on_main`, the tip is origin/main itself."""
+    if GIT is None:
+        pytest.skip("git is not installed here")
+    (repo / "sdk").mkdir(parents=True)
+    _git(repo, "init", "-q")
+    for path, text in {"sdk/README.md": "a\n", "sdk/src/x.py": "x = 1\n"}.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    for path, text in change.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "tip")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD" if on_main else base)
+    script, output = repo.parent / f"{repo.name}-decide.py", repo.parent / f"{repo.name}-output"
+    script.write_text(decide_script())
+    output.write_text("")
+    env = {**os.environ, "EVENT": event, "FULL_INPUT": full, "GITHUB_OUTPUT": str(output),
+           "PR_BASE": base if event == "pull_request" else "", "BEFORE": base if event == "push" else ""}
+    done = subprocess.run([sys.executable, str(script)], cwd=repo / "sdk", env=env, capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 0, done.stderr
+    found = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    return {**found, "cpu_matrix": json.loads(found["cpu_matrix"])}
+
+
+DOCS = {"sdk/README.md": "b\n", "NEW.md": "c\n"}
+CODE = {"sdk/README.md": "b\n", "sdk/src/x.py": "x = 2\n"}
+
+
+@needs_git
+@pytest.mark.parametrize("event", ["pull_request", "push", "workflow_dispatch"])
+def test_a_change_of_documents_only_is_told_on_every_trigger_that_has_a_base(tmp_path, event):
+    assert decided(tmp_path / "docs", event, DOCS)["docs_only"] == "true"
+    assert decided(tmp_path / "code", event, CODE)["docs_only"] == "false"
+    # Asked for the full run, a change of documents only runs everything.
+    if event == "workflow_dispatch":
+        asked = decided(tmp_path / "asked", event, DOCS, full="true")
+        assert (asked["docs_only"], asked["full"]) == ("false", "true")
+
+
+@needs_git
+def test_where_the_base_cannot_be_told_the_change_counts_as_code(tmp_path):
+    assert decided(tmp_path / "main", "workflow_dispatch", DOCS, on_main=True)["docs_only"] == "false"
+    assert decided(tmp_path / "nightly", "schedule", DOCS)["docs_only"] == "false"
+
+
+@needs_git
+def test_the_short_run_is_the_floor_and_the_newest_pair_and_the_full_run_is_every_cell(tmp_path):
+    short = decided(tmp_path / "short", "pull_request", CODE)
+    assert short["full"] == "false"
+    assert short["cpu_matrix"] == {"include": [{"python": "3.10", "torch": "2.6"}, {"python": "3.14", "torch": "2.15"}]}
+    for name, event, full in (("nightly", "schedule", ""), ("asked", "workflow_dispatch", "true")):
+        found = decided(tmp_path / name, event, CODE, full=full)
+        assert found["full"] == "true"
+        cells = found["cpu_matrix"]["include"]
+        assert len(cells) == len({json.dumps(c, sort_keys=True) for c in cells})
+        assert sorted(cells, key=json.dumps) == sorted(EVERY_CELL, key=json.dumps)
+
+
+def test_the_workflow_runs_nightly_and_takes_full_by_hand_and_the_cpu_job_reads_the_decision():
+    header = ci().split("\njobs:\n", 1)[0]
+    assert re.search(r"\n  schedule:\n(?:    #.*\n)*    - cron: \"[^\"]+\"\n", header)
+    assert re.search(r"\n      full:\n(?:        .*\n)*?        type: boolean\n        default: false\n", header)
+    decide = job("changes")
+    for line in ("EVENT: ${{ github.event_name }}", "FULL_INPUT: ${{ inputs.full }}",
+                 "PR_BASE: ${{ github.event.pull_request.base.sha }}", "BEFORE: ${{ github.event.before }}",
+                 "fetch-depth: 0"):
+        assert line in decide, line
+    assert "matrix: ${{ fromJSON(needs.changes.outputs.cpu_matrix) }}" in job("cpu")
+
+
+def test_on_a_change_of_documents_only_the_docs_job_runs_the_page_tests_and_no_other_job_runs():
+    docs = job("docs")
+    assert "if: ${{ needs.changes.outputs.docs_only == 'true' }}" in docs
+    run = docs.split("- name: The tests that read the pages", 1)[1]
+    assert "pytest -ra tests/test_docs_*.py tests/test_packaging.py tests/test_ci_workflow.py $pages" in run
+    assert "README" in run and "RUN_ON_YOUR_JOB" in run
+    for name in ("cpu", "extras", "server-binary", "server-rust", "server", "shards-check", "package"):
+        text = job(name)
+        assert re.search(r"\n    needs: (?:changes|\[changes, [\w, -]+\])\n", text), name
+        assert "needs.changes.outputs.docs_only != 'true'" in text.split("\n    runs-on:", 1)[0], name
