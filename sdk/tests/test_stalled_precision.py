@@ -157,6 +157,28 @@ def test_the_summary_line_names_the_stalls_the_reason_and_the_option():
     assert "1 more held as 16-bit floats are shown apart, not in this incident" in ev._describe(stalled(later))
 
 
+def test_the_incident_names_the_weight_dtype_the_record_gives_and_none_it_does_not():
+    """Where an optimizer holds every stalled parameter, the line names the dtype the record's `weight_dtypes` gives
+    for every trainable parameter, and none when the record gives several or none. Before, it said bf16 whatever the
+    weights were, in a float32 run too."""
+    incident = stalled(tensorquill.build_evidence(records_of("all_fp32_incident")))
+    incident["optimizer"] = {"state": "known", "not_held": [], "not_held_count": 0, "held_count": incident["stalled"]}
+    assert incident["weight_dtypes"] == {"float32": 2}
+
+    def line(dtypes):
+        given = {key: value for key, value in incident.items() if key != "weight_dtypes"}
+        return ev._describe({**given, **({"weight_dtypes": dtypes} if dtypes is not None else {})})
+
+    assert "; an optimizer holds all of them, so check for updates too small for the weight dtype (float32) or a zero" \
+        " learning rate" in line({"float32": 2})
+    assert "the weights are bfloat16, so check for updates too small for that precision or a zero learning rate" \
+        in line({"bfloat16": 2})
+    for dtypes in ({"bfloat16": 1, "float32": 1}, None):
+        assert "so check for updates too small for the weight dtype or a zero learning rate" in line(dtypes)
+    for dtypes in ({"float32": 2}, {"bfloat16": 1, "float32": 1}, None):
+        assert "bf16" not in line(dtypes) and "bfloat16" not in line(dtypes)
+
+
 # --- the option ------------------------------------------------------------------------------
 
 

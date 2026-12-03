@@ -12227,7 +12227,14 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         optimizer = incident.get("optimizer") or {"state": "unknown", "reason": "not recorded by this capture"}
         dtypes = incident.get("weight_dtypes") or {}
         low = sorted(name for name in dtypes if name in ("bfloat16", "float16"))
-        precision = f"the weights are {' and '.join(low)}, so check" if low and len(low) == len(dtypes) else "so check"
+        # The dtype is named only where the record gives one for every trainable parameter: with mixed dtypes the
+        # record does not say which the stalled parameters have, and a capture that did not record it gives none.
+        if low and len(low) == len(dtypes):
+            precision = f"the weights are {' and '.join(low)}, so check for updates too small for that precision"
+        elif len(dtypes) == 1:
+            precision = f"so check for updates too small for the weight dtype ({next(iter(dtypes))})"
+        else:
+            precision = "so check for updates too small for the weight dtype"
         if optimizer["state"] != "known":
             held = f"; whether an optimizer holds them is unknown ({optimizer['reason']})"
         elif optimizer["not_held_count"] == incident["stalled"]:
@@ -12236,8 +12243,7 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
             held = f"; no optimizer holds {optimizer['not_held_count']} of them, the likely cause for those"
         else:
             held = (
-                f"; an optimizer holds all of them, {precision} for updates too small for the weight"
-                " dtype (bf16) or a zero learning rate"
+                f"; an optimizer holds all of them, {precision} or a zero learning rate"
             )
         onsets = incident.get("onsets") or []
         since = ""
