@@ -11,7 +11,7 @@ What a user of the SDK or the server sees change since protocol 5 (Nov 24, 2026)
 - **No detectors in the server** (Nov 30, 2026, protocol 6): its `detect` subcommand and `--thresholds` are gone, and each rank's report comes from the Python judge that `python -m tensorquill serve` runs beside it.
 - **The folder route** (Nov 28 and 29, 2026): `tensorquill-server --records DIR` reads the SDK's records folder itself, plain or gzip, with no `endpoint=` and no pyarrow in the job; `python -m tensorquill serve --records DIR` does the same with the judge.
 - **One ingest server a store** (Nov 28, 2026), held by a lock at a local store's root; a server given `--http-listen` alone serves the read API and writes nothing.
-- **The read API and the catalog** (Nov 27, 2026): `--http-listen` serves a read-only JSON API on loopback.
+- **The read API and the catalog** (Nov 28, 2026): `--http-listen` serves a read-only JSON API on loopback.
 
 ## SDK
 
