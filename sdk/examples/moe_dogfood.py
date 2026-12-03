@@ -62,12 +62,21 @@ def train_step(model, optimizer, batch, cuda_graphs, session=None):
 
 
 def build_model():
-    """One Granite model in BF16 on the GPU, in training mode."""
+    """One Granite model in BF16 on the GPU, in training mode, its experts through `grouped_mm` where this
+    transformers lets Granite choose. Where it does not (transformers 5.12 and earlier, the versions on which
+    `token_entropy=True` can read Granite's router: loading raised "GraniteMoeForCausalLM does not support setting
+    experts implementation" on an A100, Dec 2, 2026) the model is loaded with its own experts, and a line says so:
+    a figure from such a run is that implementation's, not `grouped_mm`'s."""
     from transformers import AutoModelForCausalLM
 
-    return AutoModelForCausalLM.from_pretrained(
-        MODEL, dtype=torch.bfloat16, experts_implementation="grouped_mm"
-    ).to("cuda").train()
+    try:
+        model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16, experts_implementation="grouped_mm")
+    except (ValueError, TypeError) as error:
+        if "experts" not in str(error):
+            raise
+        print(f"Granite is loaded with its own experts implementation, not grouped_mm: {error}", flush=True)
+        model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16)
+    return model.to("cuda").train()
 
 
 def granite_routers(model) -> dict[str, tensorquill.Router]:

@@ -263,3 +263,61 @@ def test_x10_an_explicit_step_zero_is_not_the_default():
     assert selected(evidence, 0, None) == (0, 50)
     assert selected(evidence, None, 0) == (30, 0)
     assert selected(evidence, 0, 0) == (0, 0)
+
+
+# ---- moe_dogfood.build_model on a transformers that cannot set Granite's experts implementation ----
+# On transformers 5.12 and earlier (the second environment of the GPU run sheet, for the token-entropy lines)
+# from_pretrained(..., experts_implementation="grouped_mm") raises ValueError, so every arm of the overhead harness
+# stopped before its first step on an A100 (Dec 2, 2026). The model is then loaded without the argument and a line
+# says so; any other error is the load's own.
+
+
+class _LoadedModel:
+    def to(self, device):
+        self.device = device
+        return self
+
+    def train(self):
+        return self
+
+
+def _fake_transformers(monkeypatch, refuses):
+    import types
+
+    calls = []
+
+    class AutoModelForCausalLM:
+        @staticmethod
+        def from_pretrained(name, **kwargs):
+            calls.append(kwargs)
+            if "experts_implementation" in kwargs and refuses is not None:
+                raise refuses
+            return _LoadedModel()
+
+    fake = types.ModuleType("transformers")
+    fake.AutoModelForCausalLM = AutoModelForCausalLM
+    monkeypatch.setitem(sys.modules, "transformers", fake)
+    return calls
+
+
+def test_granite_is_loaded_without_grouped_mm_where_transformers_cannot_set_it(monkeypatch, capsys):
+    import moe_dogfood
+
+    calls = _fake_transformers(monkeypatch, ValueError("GraniteMoeForCausalLM does not support setting experts implementation."))
+    model = moe_dogfood.build_model()
+    assert model.device == "cuda"
+    assert ["experts_implementation" in call for call in calls] == [True, False]
+    assert "not grouped_mm" in capsys.readouterr().out
+
+
+def test_granite_keeps_grouped_mm_where_it_can_and_another_error_is_raised(monkeypatch, capsys):
+    import moe_dogfood
+
+    calls = _fake_transformers(monkeypatch, None)
+    moe_dogfood.build_model()
+    assert len(calls) == 1 and calls[0]["experts_implementation"] == "grouped_mm"
+    assert capsys.readouterr().out == ""
+    calls = _fake_transformers(monkeypatch, ValueError("no such model"))
+    with pytest.raises(ValueError, match="no such model"):
+        moe_dogfood.build_model()
+    assert len(calls) == 1
