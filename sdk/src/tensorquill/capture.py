@@ -7355,6 +7355,9 @@ def init(
     Nothing is changed when it raises: every option is checked first, and what was opened before
     a later step failed is closed again.
 
+    A `TENSORQUILL_*` environment variable that no part of TensorQuill reads (`environment.KNOWN`) is said
+    once a process in a warning, with the known name closest to it, whether or not capture is on.
+
     Args:
         run_id: the tracker's run ID. Defaults to MLFLOW_RUN_ID, the active MLflow run or
             the active W&B run, in that order, then torchrun's or SLURM's job ID, then a
@@ -7646,6 +7649,7 @@ def init(
         raise ValueError(f"enabled must be True, False or None, not {enabled!r}")
     if quiet is not None and not isinstance(quiet, bool):
         raise ValueError(f"quiet must be True, False or None, not {quiet!r}")
+    _environment.say_unknown()  # before `enabled` is read, so a misspelt TENSORQUILL_DISABLED is said
     if not _environment.capture_on(enabled):
         session = _disabled_session(model, every=every, auto_step=auto_step, probe_every=probe_every,
                                     replica_every=replica_every, pinned_flush=pinned_flush, updates=updates)

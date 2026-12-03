@@ -1,0 +1,118 @@
+"""TensorQuill's environment variables: every `TENSORQUILL_*` name the SDK's or the server's code reads is in
+`environment.KNOWN`, and `init` warns once a process for a `TENSORQUILL_*` variable that is not, with the known
+name closest to it, through the warning that never raises into training. Known names, the tests' and CI's
+among them, are never said.
+"""
+
+from __future__ import annotations
+
+import re
+import warnings
+from pathlib import Path
+
+import pytest
+from torch import nn
+
+import tensorquill
+from _said import nothing_said
+from tensorquill import environment
+
+ROOT = Path(__file__).resolve().parents[2]
+NAME = re.compile(r"TENSORQUILL_[A-Z0-9_]*[A-Z0-9]")
+# Where a name the project reads is written: the SDK's and the server's code (the server's tests read two), the
+# example scripts, the experiments and CI. The SDK's tests are left out: they name variables nothing reads on
+# purpose (to clear them from a child's environment, or as an arm's setting).
+PLACES = [("sdk/src", "*.py"), ("server/src", "*.rs"), ("server/tests", "*.rs"), ("sdk/examples", "*.py"),
+          ("experiments", "*.py"), (".github", "*.yml")]
+
+
+def _named():
+    found: dict[str, set[str]] = {}
+    for folder, pattern in PLACES:
+        for path in sorted((ROOT / folder).rglob(pattern)):
+            for name in NAME.findall(path.read_text(encoding="utf-8", errors="replace")):
+                found.setdefault(name, set()).add(str(path.relative_to(ROOT)))
+    return found
+
+
+def test_every_name_the_code_reads_is_known():
+    if not (ROOT / "server" / "src").is_dir():
+        pytest.skip("the repository's server/src folder is not beside sdk/")
+    named = _named()
+    assert "TENSORQUILL_ENDPOINT" in named and "TENSORQUILL_JUDGE_TOKEN" in named  # the search finds names at all
+    missing = {name: sorted(where) for name, where in named.items() if name not in environment.KNOWN}
+    assert missing == {}, f"add these to tensorquill.environment.KNOWN: {missing}"
+
+
+def test_the_new_names_and_the_test_and_ci_names_are_known():
+    for name in ("TENSORQUILL_DISABLED", "TENSORQUILL_QUIET", "TENSORQUILL_SERVER_BIN", "TENSORQUILL_CONTRACT_PAGES",
+                 "TENSORQUILL_JUDGE_TOKEN", "TENSORQUILL_TEST_STORE_NO_LOCKS", "TENSORQUILL_S3_ENDPOINT"):
+        assert name in environment.KNOWN, name
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    for name in list(__import__("os").environ):
+        if name.startswith(environment.PREFIX):
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(environment, "_said_unknown", set())
+    monkeypatch.chdir(tmp_path)
+    return monkeypatch
+
+
+def _init_said(**options):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session = tensorquill.init(nn.Linear(2, 1), sink=tensorquill.MemorySink(), **options)
+    session.close()
+    return [w for w in caught if "reads no environment variable" in str(w.message)], session
+
+
+def test_an_unknown_name_is_said_once_with_the_closest_known_one(env):
+    env.setenv("TENSORQUILL_DISABLE", "1")
+    said, session = _init_said()
+    assert isinstance(session, tensorquill.Session)  # a misspelt name turns nothing off
+    assert [str(w.message) for w in said] == [
+        "TensorQuill reads no environment variable named TENSORQUILL_DISABLE (did you mean TENSORQUILL_DISABLED?): "
+        "it is ignored."]
+    assert said[0].filename == __file__ and said[0].category is RuntimeWarning  # at the line that called init
+    assert _init_said()[0] == []  # once a process
+
+
+def test_several_unknown_names_are_said_together_and_one_with_no_close_name_plainly(env):
+    env.setenv("TENSORQUILL_ENDPIONT", "grpc://x:1")
+    env.setenv("TENSORQUILL_XYZZY", "1")
+    said, _ = _init_said()
+    assert [str(w.message) for w in said] == [
+        "TensorQuill reads no environment variables named TENSORQUILL_ENDPIONT (did you mean TENSORQUILL_ENDPOINT?), "
+        "TENSORQUILL_XYZZY: they are ignored."]
+    env.setenv("TENSORQUILL_QUITE", "1")  # a new one later in the process is said then
+    assert [str(w.message) for w in _init_said()[0]] == [
+        "TensorQuill reads no environment variable named TENSORQUILL_QUITE (did you mean TENSORQUILL_QUIET?): "
+        "it is ignored."]
+
+
+def test_it_is_said_with_capture_off_too(env):
+    env.setenv("TENSORQUILL_RUN_NAEM", "x")
+    said, session = _init_said(enabled=False)
+    assert isinstance(session, tensorquill.DisabledSession) and len(said) == 1 and "TENSORQUILL_RUN_NAME" in str(
+        said[0].message)
+
+
+def test_known_names_are_never_said(env):
+    for name in environment.KNOWN:
+        if name not in ("TENSORQUILL_ENDPOINT", "TENSORQUILL_DISABLED", "TENSORQUILL_COMPRESS"):
+            env.setenv(name, "1")
+    with nothing_said():
+        environment.say_unknown()
+        tensorquill.init(nn.Linear(2, 1), sink=tensorquill.MemorySink(), quiet=True).close()
+
+
+def test_under_w_error_it_is_logged_and_init_goes_on(env, caplog):
+    env.setenv("TENSORQUILL_COMPRES", "gzip")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with caplog.at_level("WARNING", logger="tensorquill"):
+            session = tensorquill.init(nn.Linear(2, 1), sink=tensorquill.MemorySink(), quiet=True)
+            session.close()
+    assert any("TENSORQUILL_COMPRES (did you mean TENSORQUILL_COMPRESS?)" in r.getMessage() for r in caplog.records)
