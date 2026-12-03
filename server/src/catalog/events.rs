@@ -182,7 +182,9 @@ impl Shared {
         let mut runs = locked(&self.stale_runs);
         let entry = runs.entry(run_id.to_string()).or_insert((0, 0));
         entry.0 += 1;
-        entry.1 = number;
+        // The number is taken before the lock, so a drop numbered later may have taken it first: the entry keeps
+        // the highest, and a resync that read before any of them clears none.
+        entry.1 = entry.1.max(number);
     }
 
     /// Clears the drops of `run_id` numbered at or below `through`, which a resync read after.
@@ -321,6 +323,34 @@ mod tests {
         drop(inbox);
         events.offer(status("r-3"));
         assert_eq!(events.stale(), 1, "an inbox never started turns the offers off");
+    }
+
+    /// A run's entry holds the number of its last drop, whatever order threads that drop at once take the lock in: a
+    /// resync that read before that drop cannot clear it. Each thread takes its number before the lock, so the entry
+    /// keeps the highest it was given; until Dec 3, 2026 it kept the number of the thread that took the lock last.
+    #[test]
+    fn the_entry_keeps_the_number_of_the_last_drop_under_concurrent_drops() {
+        const THREADS: usize = 8;
+        for trial in 0..300 {
+            let shared = Arc::new(Shared::default());
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (shared, barrier) = (Arc::clone(&shared), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        shared.dropped("r");
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            let last = shared.drops.load(Ordering::Acquire);
+            assert_eq!(locked(&shared.stale_runs)["r"], (THREADS as u64, last), "trial {trial}");
+            shared.resynced("r", last - 1);
+            assert_eq!(shared.stale.load(Ordering::Acquire), THREADS as u64, "trial {trial}");
+        }
     }
 
     #[test]
