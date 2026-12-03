@@ -3624,7 +3624,7 @@ class Session:
         `session.log({"train/loss": loss})` or `session.log(loss=loss)`. Values are
         Python numbers or one-element tensors. A tensor that holds no values to read, judged from
         its device and layout alone (on `meta`, nested, sparse), raises `ValueError` before anything
-        is recorded. A tensor is copied on its device and moved
+        is recorded, as does an integer of more than 4300 digits, which no JSON reader takes. A tensor is copied on its device and moved
         to the CPU with the rest of the step data every `every` steps, so logging a CUDA
         loss does not stall training. Call it before `optimizer.step()`: with automatic
         step counting, the step ends there, and a value logged afterwards belongs to the
@@ -3719,7 +3719,7 @@ class Session:
                 dtype = torch.float32 if tensor.device.type == "mps" else torch.float64
                 out[name] = tensor.reshape(()).to(dtype, copy=True)
             elif isinstance(value, numbers.Integral):
-                number = int(value)  # kept exactly, however large: a reader counts one past a float
+                number = int(value)  # kept exactly up to 4300 digits: a reader counts one past a float
                 if type(number) is int and number.bit_length() > _MOST_INT_BITS and abs(number) >= _TOO_MANY_DIGITS:
                     # It stopped capture: the writer's `json.dumps` raised ValueError past Python's limit of 4300
                     # digits (`sys.get_int_max_str_digits`), and every reader's `json.loads` has the same limit. The
