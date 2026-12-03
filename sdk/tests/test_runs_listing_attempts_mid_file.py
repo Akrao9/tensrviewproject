@@ -210,7 +210,18 @@ def test_l21_a_torn_line_may_add_an_attempt_to_the_scan_and_never_hides_one(tmp_
 RECORDED = Path.home() / "Downloads" / "runs"
 
 
-@pytest.mark.skipif(not RECORDED.is_dir(), reason="the recorded GPU captures are not on this machine")
+def _recorded_here() -> bool:
+    """Whether the recorded captures are on this machine. A home folder that cannot be read (a sandbox, a locked
+    `Downloads`) has none to read here: `is_dir` raises `PermissionError` there (seen on Python 3.12), which would stop
+    the collection of this whole file."""
+    try:
+        return RECORDED.is_dir()
+    except OSError:
+        return False
+
+
+
+@pytest.mark.skipif(not _recorded_here(), reason="the recorded GPU captures are not on this machine")
 def test_l21_the_scan_agrees_with_a_full_parse_on_the_recorded_captures():
     files = sorted(RECORDED.glob("*/*.jsonl"))
     assert files

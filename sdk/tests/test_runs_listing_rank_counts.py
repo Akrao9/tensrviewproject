@@ -43,6 +43,16 @@ PAD = "x" * 20_000  # a row of about 20 KB, so a few dozen rows pass the listing
 RECORDED = Path.home() / "Downloads" / "runs"
 
 
+def _recorded_here() -> bool:
+    """Whether the recorded captures are on this machine. A home folder that cannot be read (a sandbox, a locked
+    `Downloads`) has none to read here: `is_dir` raises `PermissionError` there (seen on Python 3.12), which would stop
+    the collection of this whole file."""
+    try:
+        return RECORDED.is_dir()
+    except OSError:
+        return False
+
+
 def row(step: int, *, rank: int = 0, attempt: int = 1, run: str = RUN, pad: bool = False) -> dict[str, Any]:
     found: dict[str, Any] = {
         "schema_version": 1, "run_id": run, "rank": rank, "attempt": attempt, "step": step,
@@ -199,7 +209,7 @@ def test_l21_a_split_ranks_file_of_its_own_name_is_not_scanned(tmp_path, monkeyp
     assert found["ranks"] == [0]
 
 
-@pytest.mark.skipif(not RECORDED.is_dir(), reason="the recorded captures are not on this machine")
+@pytest.mark.skipif(not _recorded_here(), reason="the recorded captures are not on this machine")
 def test_l21_the_recorded_captures_named_for_a_rank_are_counted_as_one_rank(tmp_path):
     """Fail before: each listed as "1+" with no manifest. Each recorded capture (6 to 17 MB, one
     rank), linked here under a rank file's name: read, never written."""
