@@ -558,6 +558,22 @@ run fr-hang python examples/flight_recorder_hang_check.py --out $OUT/fr-hang --n
 
 Archive: `$OUT` whole (each line's log, `RESULTS.txt`, `ENVIRONMENT.txt`, every `--out` folder with its `verdict.json`, `result.json`, `smoke.json` or `system.json`, the store of cell M2b with `serve-2.log`, `dp-smoke.EXPECTED.txt`, the two `nvidia-smi` files), packed by cell M9.
 
+```bash
+# cell M10: the four checks written on Dec 3, 2026 (each launches its own ranks; none has run on a GPU). From sdk/.
+CUDA_VISIBLE_DEVICES=0 TORCH_LOGS="graph_breaks,recompiles,cudagraphs" run router-refusal python examples/compiled_router_refusal_check.py --out $OUT/router-refusal
+run activation-compare-2 python examples/activation_compare_check.py --nproc 2 --out $OUT/activation-compare-2
+run syncbn-2 python examples/sync_batchnorm_check.py --nproc 2 --out $OUT/syncbn-2
+run fsdp-sink-fsdp2 python examples/fsdp_sink_failure_check.py --nproc 2 --arm fsdp2 --out $OUT/fsdp-sink-fsdp2
+run fsdp-sink-fsdp1 python examples/fsdp_sink_failure_check.py --nproc 2 --arm fsdp1 --out $OUT/fsdp-sink-fsdp1
+```
+
+| Name | What it proves | Expected | CPU (Dec 3, 2026) |
+|---|---|---|---|
+| router-refusal | A refused router beside a counted one under Inductor and CUDA graphs: one compile, no graph break, no CUDA-graph skip, the refusal said once with eager mode's reason | exit 0 | `--cpu` (`aot_eager`), exit 0; the CUDA-graph line reads NOT RUN there |
+| activation-compare-2 | The cross-rank activation compare on GPU ranks: healthy ranks compared at every probe step, a difference planted in one rank's forward seen from its block on, training bitwise that of a run with no probe | exit 0 or 3. Whether healthy ranks' signatures are bitwise equal is printed as a FINDING, not judged; with two ranks the planted verdict is `inconclusive`. 3 (NOT PROVEN) when two runs with no probe differ, or healthy ranks already differ | `--cpu --nproc 2`, exit 0 |
+| syncbn-2 | Plain BatchNorm reads `buffers_differ` by name and raises nothing; SyncBatchNorm is compared at every probe step, as the README states and nothing has shown | exit 0 (3 as above). A FAIL of "every probe step compared" under SyncBatchNorm means the README's sentence is wrong | `--cpu --nproc 2`, exit 3 as expected: PyTorch refuses SyncBatchNorm on the CPU, so only the BatchNorm side ran |
+| fsdp-sink-fsdp2, -fsdp1 | A rank whose sink fails part way on a sharded model with `probe=` set: the probe never entered, every rank trains to the end, the failed rank alone without its end marker | exit 0 | `--cpu --nproc 2`, exit 0 each (`fsdp2` on the CPU needs PyTorch 2.7 or later) |
+
 ### Eight GPUs, one machine
 
 ```bash
@@ -618,14 +634,21 @@ run fr-hang-4 python examples/flight_recorder_hang_check.py --out $OUT/fr-hang-4
 
 Archive: `$OUT` whole, packed by cell E6.
 
+```bash
+# cell E7: cell M10's rank checks with three and eight ranks (three or more name the planted rank)
+CUDA_VISIBLE_DEVICES=0,1,2 run activation-compare-3 python examples/activation_compare_check.py --nproc 3 --out $OUT/activation-compare-3
+run activation-compare-8 python examples/activation_compare_check.py --nproc 8 --out $OUT/activation-compare-8
+run syncbn-8 python examples/sync_batchnorm_check.py --nproc 8 --out $OUT/syncbn-8
+run fsdp-sink-8 python examples/fsdp_sink_failure_check.py --nproc 8 --arm fsdp1 --fail-rank 5 --out $OUT/fsdp-sink-8
+```
+
+Expected as cell M10's rows, with the planted rank named at three and eight ranks. On the CPU (Dec 3, 2026): `activation_compare_check.py --cpu --nproc 3`, exit 0. Run cell E7 before cell E6, which packs.
+
 ### Needs a script first
 
 Nothing below has a script that can run it today; no command is written for it.
 
-- **A refused router compiled with Inductor on CUDA.** `gpu_check.py` fails if any router is refused, so it never takes the refused path; `test_router_guard.py` takes it only with the `eager` and `aot_eager` backends on the CPU; `split_model_check.py --arm moe` refuses a router on CUDA without compiling. The script must compile a model holding one refused router (logits wider than `n_experts`, a `top_k` above the experts, indices that are not integers) beside counted ones, under Inductor with `mode="default"` and `"reduce-overhead"`, with `error_on_recompile` and `fullgraph`, and fail unless: one compile, no graph break, no CUDA-graph skip, the refusal said once in eager mode's words, `moe_refused` on the first record only, and the other routers' counts exact on every step. An option of `gpu_check.py` would do.
-- **The cross-rank activation compare (`replica_probe=True`) on GPU ranks, and whether healthy replicas' activations agree bit for bit.** No example sets `replica_probe`; `sdk/tests/replica_probe_ranks_worker.py` and `replica_probe_ddp_worker.py` run on Gloo and the CPU only. The script must train a model with no BatchNorm running statistics under DDP on 2, 3 and 8 GPUs with `probe=` a fixed batch, a replica group and `replica_probe=True`; in a healthy arm, count the probe steps and blocks whose output signatures differ between ranks, with `torch.use_deterministic_algorithms` on and off and the records' `numerical_settings` and `device_name` kept; in a corrupt arm (one rank's block output moved by a small amount in forwards made without gradients, as the worker's `--corrupt` does) check that the difference is kept as `evidence_only`, nothing is raised, the kind reads `unavailable` and the run `degraded` (the README's rule for GPUs), and with three ranks or more that the rank apart is named; and time the signing on a probe step. That measurement is what the README names as owed before the kind can raise on a GPU.
-- **SyncBatchNorm.** The script must run the same DDP model on NCCL with plain `BatchNorm` and with `nn.SyncBatchNorm.convert_sync_batchnorm`, `replica_probe=True` in both: plain BatchNorm must read `not_compared` (`buffers_differ`) on every probe step and raise nothing; SyncBatchNorm's buffers must sign equal on every rank and its steps be compared, which the README states and nothing has shown.
-- **The FSDP probe guard's failure path on NCCL.** `fsdp_check.py` holds the healthy path on NCCL (the probe off, its callback never entered). The case `test_fsdp_probe_guard.py` holds on Gloo, a rank whose sink fails from step 5 with `probe=` set and nothing left waiting, runs only through `sdk/tests/fsdp_probe_worker.py` (Gloo, the CPU). The script must run that worker's flavours (`fsdp2`, `fsdp1`, `fsdp1-inner`, `none`) on NCCL under a bound that ends every process and fails if one is left, and add `replica_probe=True` on a sharded model, which must read `unavailable` with `replica_probe.not_run` naming the sharding.
+- **The FSDP probe guard's other flavours on NCCL.** `fsdp_sink_failure_check.py` (cell M10) runs the failing sink on `fsdp2` and `fsdp1` ranks. Not in it: the worker's `fsdp1-inner` flavour of `sdk/tests/fsdp_probe_worker.py` (Gloo, the CPU), and `replica_probe=True` on a sharded model, which must read `unavailable` with `replica_probe.not_run` naming the sharding.
 - **A run with FP8 matrix multiplies.** TensorQuill has not run on one; only a test that a `float8_e4m3fn` tensor does not stop capture. The script must train a small model whose linear layers are converted to FP8 (torchao's float8 conversion or Transformer Engine) on a GPU with FP8 support (an H100; an A100 has none) with full capture, and fail unless capture ends with its end file, no layer or parameter is named as not read without a reason, and the record's weight dtypes say what the weights are held as. NVFP4 needs a Blackwell GPU and is listed as not run.
 - **A plain `nn.DataParallel` loop.** Only the `Trainer` wraps one today (cell M6). Only if cell M6's record is unclear: a loop of the toy MoE in `nn.DataParallel` on two GPUs, with the same expected record written first.
 - **torchtitan.** The script must run torchtitan's own trainer on its debug model (FSDP2 on 2 GPUs; FSDP2 with tensor parallel on 8) with `tensorquill.init` placed before its `torch.compile`, beside a control run without it, and fail unless every rank records one record per optimizer step, no graph break or recompile is added over the control, the probe is off on the sharded model with the reason recorded, and `replica_params=` leaves the tensor-parallel shards out of `replica_drift`.
