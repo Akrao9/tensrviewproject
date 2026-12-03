@@ -332,13 +332,16 @@ def _output_unread(x: torch.Tensor, device: torch.device) -> str | None:
 class _Traced:
     """The reason a compiled hook found it could not read its output (`_stats_hook`), or could not count a
     router's (`_router_hook`, with the fix `_refusal` names in `fix`): written by the traced hook and read
-    only on the host, so the trace holds no guard on it."""
+    only on the host, so the trace holds no guard on it. `problems` is the router hook's own list of problems,
+    held here and not in the hook's closure: PyTorch 2.6 guards a compiled graph on the length of a list its
+    closure holds, read or not, and the session adds the traced reason to that list on the host."""
 
-    __slots__ = ("why", "fix")
+    __slots__ = ("why", "fix", "problems")
 
     def __init__(self) -> None:
         self.why: str | None = None
         self.fix: str | None = None
+        self.problems: list[tuple[str, str | None]] | None = None
 
 
 def _stats_hook(
@@ -960,6 +963,7 @@ def _router_hook(
     any trace, not inside the hook."""
     phase = phase or _Evaluating()
     traced = _Traced() if traced is None else traced
+    traced.problems = problems
     experts = spec.n_experts
     # What one forward adds to `counts` before its assignments (`_count_width`), made once on the
     # counts' device: for expert ids, the slot that says they were checked; for the top-k of
@@ -986,8 +990,9 @@ def _router_hook(
             return
         # Built only the first time: a refused router's hook still runs on every forward, and
         # the text may format a user's exception or a shape. `fix` picks the fix `_refusal` names.
-        if problems is not None and not problems:
-            problems.append((why(), fix))
+        found = traced.problems
+        if found is not None and not found:
+            found.append((why(), fix))
 
     def count(args: Any, output: Any) -> None:
         logits = None  # set only on the top-k-of-logits path
