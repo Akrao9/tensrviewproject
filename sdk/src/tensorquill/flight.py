@@ -2678,7 +2678,20 @@ def attach(
     except ImportError as error:
         if heartbeat is not None:
             heartbeat.close()
-        raise ImportError(
-            'endpoint= needs pyarrow: pip install pyarrow'
-        ) from error
+        raise ImportError(_flight_import_words(error)) from error
     return StreamingSink(sink, sender, heartbeat)
+
+
+def _flight_import_words(error: ImportError) -> str:
+    """What `endpoint=` says when `import pyarrow.flight` failed. Two cases are told apart by the module
+    the import could not find (`error.name`): pyarrow itself is not installed, which `pip install pyarrow`
+    mends; or pyarrow is installed and its Flight part cannot be imported (a pyarrow built without Flight,
+    or a Flight library that does not load), where `pip install pyarrow` finds pyarrow already there and
+    changes nothing."""
+    if getattr(error, "name", None) == "pyarrow":
+        return "endpoint= needs pyarrow: pip install pyarrow"
+    installed = sys.modules.get("pyarrow")
+    version = getattr(installed, "__version__", None)
+    which = f"pyarrow {version}" if isinstance(version, str) else "the pyarrow installed here"
+    return (f"endpoint= needs pyarrow's Flight module (pyarrow.flight), which {which} cannot import ({error}): "
+            "install a pyarrow that includes Flight, as the pyarrow wheels on PyPI do")

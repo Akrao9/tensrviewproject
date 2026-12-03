@@ -1,9 +1,13 @@
 """`flight.attach` and `init(endpoint=...)` with a sink that has no records file: refused by name with a
-`ValueError`, never a `TypeError`, and the next `init` works.
+`ValueError`, never a `TypeError`, and the next `init` works. And what `endpoint=` says when pyarrow's Flight
+cannot be imported: pyarrow missing is told apart from a pyarrow without Flight.
 """
 
 from __future__ import annotations
 
+import importlib.abc
+import sys
+import types
 import warnings
 
 import pytest
@@ -12,7 +16,7 @@ from torch import nn
 
 import tensorquill
 from tensorquill import flight
-from tensorquill.sink import MemorySink
+from tensorquill.sink import JsonlSink, MemorySink
 
 
 # --------------------------------------------------------------------------------------------------
@@ -85,3 +89,66 @@ def test_init_with_an_endpoint_refuses_such_a_sink_by_name_and_the_next_init_wor
         optimizer.step()
         session.close()
     assert [record["step"] for record in kept.records] == [0]
+
+
+# --- What endpoint= says when pyarrow's Flight cannot be imported ----------------------------------
+#
+# `attach` said "endpoint= needs pyarrow: pip install pyarrow" for any failed `import pyarrow.flight`. With
+# pyarrow installed and its Flight part missing, pip finds pyarrow already there and changes nothing, so
+# that case now names the Flight module and the installed version. Neither test needs a real pyarrow: the
+# first hides any pyarrow there is, the second puts a stand-in pyarrow with no Flight in its place.
+
+
+class _NoPyarrow(importlib.abc.MetaPathFinder):
+    """Finds pyarrow nowhere, as in an environment without it."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name == "pyarrow" or name.startswith("pyarrow."):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+def _forget_pyarrow(monkeypatch):
+    for name in [n for n in sys.modules if n == "pyarrow" or n.startswith("pyarrow.")]:
+        monkeypatch.delitem(sys.modules, name)
+
+
+def _attach_error(tmp_path) -> str:
+    sink = JsonlSink(tmp_path / "pa.rank0.jsonl")
+    try:
+        with pytest.raises(ImportError) as raised:
+            flight.attach(sink, "pa", 0, NOWHERE)
+    finally:
+        sink.close()
+    return str(raised.value)
+
+
+def test_attach_without_pyarrow_says_to_install_it(tmp_path, monkeypatch):
+    _forget_pyarrow(monkeypatch)
+    monkeypatch.setattr(sys, "meta_path", [_NoPyarrow(), *sys.meta_path])
+    assert _attach_error(tmp_path) == "endpoint= needs pyarrow: pip install pyarrow"
+
+
+def test_attach_with_a_pyarrow_that_has_no_flight_names_flight_and_the_version(tmp_path, monkeypatch):
+    _forget_pyarrow(monkeypatch)
+    stand_in = types.ModuleType("pyarrow")
+    stand_in.__path__ = []  # a package whose folder holds no flight module
+    stand_in.__version__ = "17.0.0"
+    monkeypatch.setitem(sys.modules, "pyarrow", stand_in)
+    said = _attach_error(tmp_path)
+    assert said.startswith("endpoint= needs pyarrow's Flight module (pyarrow.flight), which pyarrow 17.0.0 cannot "
+                           "import (No module named 'pyarrow.flight'): install a pyarrow that includes Flight"), said
+    assert "pip install pyarrow" not in said
+
+
+def test_init_passes_the_flight_words_on_unchanged(tmp_path, monkeypatch):
+    _forget_pyarrow(monkeypatch)
+    stand_in = types.ModuleType("pyarrow")
+    stand_in.__path__ = []
+    monkeypatch.setitem(sys.modules, "pyarrow", stand_in)
+    monkeypatch.chdir(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ImportError, match=r"^endpoint= needs pyarrow's Flight module \(pyarrow\.flight\), which "
+                                              r"the pyarrow installed here cannot import"):
+            tensorquill.init(nn.Linear(2, 2), endpoint=NOWHERE, run_id="pa", every=1, stack_seconds=None)
