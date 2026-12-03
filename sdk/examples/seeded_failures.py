@@ -303,12 +303,18 @@ def judge_grad_spike(
     )
 
 
+def check_said(check: dict[str, Any]) -> str:
+    """A kind check in words: its value, the records that carried the kind's input and the records its rule
+    needs, each named as such ("checked, 350 records with its input, 13 needed")."""
+    return f"{check.get('value')}, {check.get('records')} records with its input, {check.get('records_needed')} needed"
+
+
 def judge_update_spike(evidence: dict[str, Any], seeded: str, seed_step: int, factor: float) -> Verdict:
     """PASS when the `update_spike` incident is at `seed_step` and the parameter whose own update
     moved most is `seeded`."""
     incident = next((i for i in evidence["incidents"] if i["kind"] == UPDATE), None)
     check = evidence["kind_checks"][UPDATE]
-    notes = [f"update_spike: {check['value']}, {check['records']} of {check['records_needed']} records"
+    notes = [f"update_spike: {check_said(check)}"
              + (f" ({check['reason']})" if check.get("reason") else "")]
     if incident is None:
         return Verdict(UPDATE, False, f"no update_spike incident (gradient of {seeded} x{factor:g} from step {seed_step})", notes)
@@ -356,7 +362,7 @@ def judge_routing_collapse(evidence: dict[str, Any], seed_step: int, factor: flo
     the ENTROPY_SUSTAIN records in a row it needs, all after the seed)."""
     incident = next((i for i in evidence["incidents"] if i["kind"] == ROUTING), None)
     check = evidence["kind_checks"][ROUTING]
-    notes = [f"{ROUTING}: {check['value']}, {check['records']} of {check['records_needed']} records"
+    notes = [f"{ROUTING}: {check_said(check)}"
              + (f" ({check['reason']})" if check.get("reason") else "")]
     if incident is None:
         return Verdict(ROUTING, False, f"no {ROUTING} incident (gate weights x{factor:g} at step {seed_step})", notes)
@@ -447,7 +453,7 @@ def judge_healthy(
         check = checks.get(kind)
         if not isinstance(check, dict) or check.get("value") != "checked" or check.get("enough_history") is False:
             if isinstance(check, dict):
-                said = f"{check.get('value')}, {check.get('records')} of {check.get('records_needed')} records"
+                said = check_said(check)
                 said += f": {check['reason']}" if check.get("reason") else ""
             else:
                 said = "no kind check in the evidence"

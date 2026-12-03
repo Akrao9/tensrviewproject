@@ -123,6 +123,20 @@ def test_xc1_a_seeded_kind_that_was_not_checked_fails(kind, check):
     assert f"{kind} was not checked" in verdict.summary
 
 
+def test_a_kind_check_names_the_records_it_had_and_the_records_it_needs():
+    """The records a kind had and the records its rule needs are each named, not written "350 of 13 records",
+    which reads as a fraction backwards: in the healthy verdict and in the update and routing notes."""
+    short = {"value": "checked", "records": 2, "records_needed": 3, "enough_history": False}
+    verdict = sf.judge_healthy(healthy_evidence(**{sf.CASES[0]: short}), rows(range(350)), 350, CLOSED)
+    assert "checked, 2 records with its input, 3 needed" in verdict.summary
+    evidence = {"incidents": [], "kind_checks": {sf.UPDATE: checked(350, 13), sf.ROUTING: checked(350, 102)}}
+    update = sf.judge_update_spike(evidence, PARAM, 100, 10.0)
+    routing = sf.judge_routing_collapse(evidence, 100, 10.0)
+    assert update.notes[0] == "update_spike: checked, 350 records with its input, 13 needed"
+    assert routing.notes[0] == f"{sf.ROUTING}: checked, 350 records with its input, 102 needed"
+    assert not any(" of 13 records" in n or " of 102 records" in n for n in update.notes + routing.notes)
+
+
 def test_xc1_an_incident_still_fails_a_whole_capture():
     evidence = healthy_evidence()
     evidence["incidents"] = [{"kind": "nan_inf", "step": 3}]
