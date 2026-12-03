@@ -1401,7 +1401,9 @@ def freshness(looked: Iterable[tuple[Mapping[str, Any] | None, Mapping[str, Any]
     the step it names is below its records' (`records_newer`), or when it names none and the
     file is older than the records (`records_newer`, `judged_to_step` null: the file does not say
     how far it got). `nothing_judged` only when every rank's evidence judged nothing; otherwise
-    `records_newer`, as of the lowest judged step when every rank names one."""
+    `records_newer`, as of the lowest judged step when every rank names one. A rank whose evidence
+    judged nothing while its records have a step names none, so beside it `judged_to_step` is null:
+    another rank's judged step is not the run's."""
     listed = [(evidence, look, step) for evidence, look, step in looked if evidence is not None]
     if not listed:
         return None
@@ -1423,8 +1425,8 @@ def freshness(looked: Iterable[tuple[Mapping[str, Any] | None, Mapping[str, Any]
     if all(nothing):
         return {"current": False, "judged_to_step": None, "records_to_step": records_to_step, "why": "nothing_judged"}
     named = [step for step, empty in zip(judged, nothing) if not empty]
-    return {"current": False, "judged_to_step": min(named) if named and all(s is not None for s in named) else None,
-            "records_to_step": records_to_step, "why": "records_newer"}
+    lowest = min(named) if named and not any(nothing) and all(s is not None for s in named) else None
+    return {"current": False, "judged_to_step": lowest, "records_to_step": records_to_step, "why": "records_newer"}
 
 
 def _with_freshness(row: dict[str, Any], block: Mapping[str, Any] | None) -> dict[str, Any]:

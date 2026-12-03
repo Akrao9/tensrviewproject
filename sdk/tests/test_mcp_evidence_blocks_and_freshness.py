@@ -352,6 +352,20 @@ def test_freshness_is_absent_whenever_the_judgment_covers_the_newest_step():
                                        "why": "records_newer"}) == "as of step 40; records reach step 55"
 
 
+def test_a_rank_that_judged_nothing_beside_a_current_one_leaves_the_judged_step_unnamed():
+    """One rank's evidence judged through step 10, the run's newest, and another rank's judged nothing though its
+    records reach step 5: the row is not current (`records_newer`, the judged rank's result kept), and the step it is
+    judged to is not named, since one rank is judged to no step. It read "as of step 10; records reach step 10"."""
+    judged = {"schema_version": 1, "incidents": [], "detection": {"source": "server", "report_last_step": 10}}
+    nothing = {"schema_version": 1, "incidents": [], "run_state": {"state": "unknown", "reasons": [{"code": "no_steps"}]}}
+    current = {"state": "current"}
+    assert runs_module.freshness([(judged, current, 10)], 10) is None
+    assert runs_module.freshness([(judged, current, 10), (nothing, current, 5)], 10) == {
+        "current": False, "judged_to_step": None, "records_to_step": 10, "why": "records_newer"}
+    behind = {**judged, "detection": {"source": "server", "report_last_step": 8}}
+    assert runs_module.freshness([(judged, current, 10), (behind, current, 10)], 10)["judged_to_step"] == 8
+
+
 # --- 4. `first_divergence(..., resolved=True)` ---------------------------------------------------
 
 
