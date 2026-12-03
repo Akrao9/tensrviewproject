@@ -154,3 +154,36 @@ def test_a_run_id_given_on_rank_zero_only_reaches_every_rank(tmp_path, monkeypat
     assert sorted(p.name for p in out.glob("*.jsonl")) == ["given-0.rank0.jsonl", "given-0.rank1.jsonl"]
     for path in out.glob("*.jsonl"):
         assert [r["step"] for r in tensorquill.load_records(path)] == [0, 1, 2]
+
+
+# ---- Capture off: the callback takes a DisabledSession --------------------------------------------------
+
+
+def test_callback_with_capture_off_fits_and_records_nothing(tmp_path, monkeypatch):
+    """`TensorQuillCallback(enabled=False)`: the fit runs, validation and a checkpoint included, and no hook,
+    file or loss is kept."""
+    from tensorquill.disabled import DisabledSession
+
+    monkeypatch.chdir(tmp_path)
+    module = Module()
+    module.val_dataloader = module.train_dataloader
+    module.validation_step = lambda batch, batch_idx: None
+    callback = TensorQuillCallback(enabled=False)
+    trainer = L.Trainer(
+        default_root_dir=tmp_path / "fit", max_steps=4, callbacks=[callback], enable_checkpointing=True,
+        enable_progress_bar=False, enable_model_summary=False, accelerator="cpu", devices=1, logger=False,
+        val_check_interval=2, limit_val_batches=1,
+    )
+    seen = []
+    original = TensorQuillCallback.on_fit_start
+
+    def keep(self, trainer, pl_module):
+        original(self, trainer, pl_module)
+        seen.append(self.session)
+
+    monkeypatch.setattr(TensorQuillCallback, "on_fit_start", keep)
+    trainer.fit(module)
+    assert trainer.global_step == 4 and isinstance(seen[0], DisabledSession)
+    assert callback.session is None and callback._loss is None
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m in module.modules())
+    assert not (tmp_path / "tensorquill-out").exists()

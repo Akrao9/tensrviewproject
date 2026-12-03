@@ -122,3 +122,40 @@ def test_the_callback_leaves_the_run_id_to_init(tmp_path, monkeypatch):
         assert (callback.session.run.run_id, callback.session.run.source) == ("wandb-run-3", "wandb")
     finally:
         callback.close()
+
+
+# ---- Capture off: the callback takes a DisabledSession --------------------------------------------------
+
+
+def test_callback_with_capture_off_trains_evaluates_and_records_nothing(tmp_path, monkeypatch):
+    """`TensorQuillCallback(enabled=False)`: training and evaluation run, `Accelerator` is left as it is, and
+    no hook or file is made."""
+    from tensorquill.disabled import DisabledSession
+
+    monkeypatch.chdir(tmp_path)
+    model = Model()
+    callback = TensorQuillCallback(enabled=False)
+    originals = (Accelerator.clip_grad_norm_, Accelerator.backward)
+    args = transformers.TrainingArguments(
+        output_dir=str(tmp_path / "out"), max_steps=4, per_device_train_batch_size=8, report_to="none",
+        save_strategy="no", disable_tqdm=True, use_cpu=True, learning_rate=0.01, eval_strategy="steps",
+        eval_steps=2, eval_on_start=True,
+    )
+    trainer = transformers.Trainer(model=model, args=args, train_dataset=_data(), eval_dataset=_data(8),
+                                   callbacks=[callback])
+    seen = []
+    original = TensorQuillCallback.on_train_begin
+
+    def keep(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        seen.append((self.session, (Accelerator.clip_grad_norm_, Accelerator.backward), self._watch, self._pid))
+
+    monkeypatch.setattr(TensorQuillCallback, "on_train_begin", keep)
+    trainer.train()
+    assert trainer.state.global_step == 4
+    assert isinstance(seen[0][0], DisabledSession) and seen[0][1] == originals
+    assert seen[0][2:] == (None, None)  # no watch and no exit hook while capture is off
+    assert callback.session is None and callback._watch is None
+    assert (Accelerator.clip_grad_norm_, Accelerator.backward) == originals
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m in model.modules())
+    assert not (tmp_path / "tensorquill-out").exists()

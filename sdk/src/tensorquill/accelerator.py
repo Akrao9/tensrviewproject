@@ -15,6 +15,7 @@ from accelerate import Accelerator
 
 from . import datawait
 from .capture import Session, _clip_is_l2, _clips_session
+from .disabled import DisabledSession
 
 _active: list["Watch"] = []
 _originals: tuple[Any, Any, Any, Any] | None = None
@@ -103,9 +104,12 @@ def watch_accelerator(
 
     It wraps `Accelerator.clip_grad_norm_`, `backward`, `save_state` and `load_state` for the whole
     process while something is watched, and restores them afterwards. Call it before or after `accelerator.prepare`.
+    Given a `DisabledSession` (capture off), it wraps nothing and returns a `Watch` whose `close()` does nothing.
     """
     global _originals
     watch = Watch(session, loss_name, checkpoints)
+    if isinstance(session, DisabledSession):
+        return watch  # capture is off: `Accelerator` is left as it is, and the watch's close() does nothing
     if _originals is None:
         _originals = (Accelerator.clip_grad_norm_, Accelerator.backward, Accelerator.save_state, Accelerator.load_state)
         Accelerator.clip_grad_norm_ = _clip_grad_norm  # type: ignore[method-assign]

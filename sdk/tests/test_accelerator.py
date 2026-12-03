@@ -109,3 +109,17 @@ def test_a_single_tensor_is_clipped_as_accelerate_does_but_not_recorded():
     optimizer.zero_grad()
     assert len(sink.records) == 1
     assert sink.records[0].get("clip_grad_norm") is None
+
+
+def test_a_disabled_session_is_watched_without_touching_accelerate():
+    """With capture off (`init(enabled=False)`), `watch_accelerator` wraps nothing, and the loop and the
+    watch's and session's closes run as with a real session."""
+    originals = _patched()
+    accelerator, model, optimizer = _setup(accumulate=2)
+    session = tensorquill.init(model, enabled=False)
+    watch = watch_accelerator(session)
+    assert _patched() == originals
+    _loop(accelerator, model, optimizer, torch.randn(4, 8, 4))
+    watch.close()
+    session.close()
+    assert _patched() == originals

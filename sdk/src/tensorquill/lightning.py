@@ -11,6 +11,7 @@ import lightning.pytorch as L
 import torch
 
 from .capture import Session, init
+from .disabled import DisabledSession
 from .tracker import _brief, _say
 
 
@@ -70,12 +71,17 @@ class TensorQuillCallback(L.Callback):
         kwargs.setdefault("data_wait", True)
         self._loss = None  # a loss left by a fit that stopped before its optimizer step is not this fit's
         self.session = init(pl_module, **kwargs)
+        if isinstance(self.session, DisabledSession):
+            # Capture is off (`enabled=False` or `TENSORQUILL_DISABLED`): the session does nothing, and the
+            # hooks below keep no loss and read nothing of it.
+            self._loaded, self._loaded_step = None, 0
+            return
         if self._loaded is not None:
             loaded, self._loaded, self._loaded_step = self._loaded, None, 0
             self.session._record_manifest(loaded, "load")
 
     def on_before_backward(self, trainer: L.Trainer, pl_module: L.LightningModule, loss: Any) -> None:
-        if self.session is not None and self.loss_name is not None:
+        if self.session is not None and self.loss_name is not None and not isinstance(self.session, DisabledSession):
             loss = _unscaled(trainer, loss.detach())
             self._loss = loss if self._loss is None else self._loss + loss
 
@@ -93,7 +99,7 @@ class TensorQuillCallback(L.Callback):
 
     # Validation is a stretch with no training steps: say so, so the server does not call it a hang.
     def on_validation_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
-        if self.session is not None:
+        if self.session is not None and not isinstance(self.session, DisabledSession):
             self._outer_phase = self.session._phase
             self.session.set_phase("eval")
 

@@ -8,6 +8,7 @@
 """
 
 from .capture import Router, Session, init
+from .disabled import DisabledSession
 from .data import batch_hash, checkpoint_manifest
 from .data_checks import (
     detect_data_stalled,
@@ -51,6 +52,7 @@ from .tracker import RunInfo, resolve_run
 
 __all__ = [
     "DEAD_COLOR",
+    "DisabledSession",
     "IDLE_COLOR",
     "STARVED_COLOR",
     "JsonlSink",

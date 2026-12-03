@@ -20,6 +20,7 @@ from transformers.trainer_callback import CallbackHandler
 
 from .accelerator import Watch, watch_accelerator
 from .capture import Session, init
+from .disabled import DisabledSession
 
 
 class TensorQuillCallback(TrainerCallback):
@@ -104,6 +105,8 @@ class TensorQuillCallback(TrainerCallback):
         kwargs.setdefault("start_step", state.global_step)
         kwargs.setdefault("data_wait", True)
         self.session = init(model, **kwargs)
+        if isinstance(self.session, DisabledSession):
+            return  # capture is off: nothing to watch, no exit hook, and the events below read nothing of it
         self._watch = watch_accelerator(self.session, loss_name=self.loss_name, checkpoints=False, data_wait=False)
         self._training, self._trainer, given = _training_frame(self)
         self._pid = os.getpid()
@@ -150,11 +153,12 @@ class TensorQuillCallback(TrainerCallback):
     def on_step_begin(self, args: Any, state: Any, control: Any, **_: Any) -> None:
         # An "eval" phase still set when a training step begins (announced and not followed by an
         # evaluation) would send this step's loss to the step before (`Session.log`).
-        if self.session is not None and self.session._phase in ("eval", _BASELINE):
+        if (self.session is not None and not isinstance(self.session, DisabledSession)
+                and self.session._phase in ("eval", _BASELINE)):
             self.session.set_phase("train")
 
     def on_evaluate(self, args: Any, state: Any, control: Any, metrics: Any = None, **_: Any) -> None:
-        if self.session is None:
+        if self.session is None or isinstance(self.session, DisabledSession):
             return
         paused = self.session._phase  # the pause this evaluation runs in: "eval", or `_BASELINE`
         # The `Trainer` logs these through `on_log` just before, which a W&B logger the mirror

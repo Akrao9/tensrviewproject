@@ -92,7 +92,9 @@ from .system import SystemPart, SystemReadings
 from . import manifest as _manifest
 from . import router_registry as _router_registry
 from .identity import BOUNDS as _BOUNDS
-from .tracker import LaunchRead, RunInfo, _world_size, resolve_run, tracker_labels
+from .tracker import LaunchRead, RunInfo, _placement, _world_size, resolve_run, tracker_labels
+from . import environment as _environment
+from .disabled import DisabledSession
 
 STATS = ("mean", "std", "abs_max", "zero_frac")
 _SEEN = len(STATS)  # last column: 1.0 when the hook ran this step
@@ -7228,6 +7230,26 @@ def _min_free_bytes(value: Any) -> int | None:
     return int(value) or None
 
 
+def _disabled_session(model: Any, **given: Any) -> DisabledSession:
+    """The session `init` returns with capture off. Its rank is the process group's when one is
+    initialised, else the launcher's variables' (`tracker._placement`), read with no exchange with
+    other ranks; its device is the model's first parameter's, or None. Never raises."""
+    rank, device = 0, None
+    try:
+        dist = sys.modules.get("torch.distributed")
+        if dist is not None and dist.is_available() and dist.is_initialized():
+            rank = int(dist.get_rank())
+        else:
+            rank = _placement().rank
+    except Exception:  # noqa: BLE001  a session that records nothing never stops a run
+        pass
+    try:
+        device = next(iter(model.parameters())).device
+    except Exception:  # noqa: BLE001  a model with no parameters, or not a module
+        pass
+    return DisabledSession(run=RunInfo(run_id=None, source="disabled", rank=rank), device=device, **given)
+
+
 @torch.compiler.disable
 @_manifest.at_the_caller  # every warning `init` gives names the line that called it (lane AR-7)
 def init(
@@ -7270,7 +7292,8 @@ def init(
     compress: str | None = None,
     min_free_bytes: int | None = DEFAULT_MIN_FREE_BYTES,
     token_entropy: bool = False,
-) -> Session:
+    enabled: bool | None = None,
+) -> Session | DisabledSession:
     """Start capturing `model`. Call after `model.to(device)` and before `torch.compile`.
 
     Called inside a function that `torch.compile` traces, it runs eagerly
@@ -7545,7 +7568,20 @@ def init(
             one the registry refused, or the model's class when it found none). Each refusal is said once and
             written under `token_entropy_refused`, and the kind reads it as not checked. With no router named,
             `init` refuses `token_entropy=True` with a `ValueError`.
+        enabled: False turns capture off for this session: `init` returns a `DisabledSession`, which has every
+            public method and attribute of `Session` and does nothing, and it puts no hook on the model or the
+            optimizers, makes no file or folder, starts no thread and opens no stream. No other option is
+            checked then (a name `init` does not take still raises `TypeError`). Not given (None), it is read
+            from `TENSORQUILL_DISABLED`: a true value (`1`, `true`, `yes`, `on`) turns capture off, a false
+            one or none leaves it on; an explicit True or False wins over the variable, as every argument here
+            wins over its variable. Turn it off on every rank of a job or on none: a rank that captures waits at
+            `init` for rank 0's run ID. Anything but True, False or None raises `ValueError`.
     """
+    if enabled is not None and not isinstance(enabled, bool):
+        raise ValueError(f"enabled must be True, False or None, not {enabled!r}")
+    if not _environment.capture_on(enabled):
+        return _disabled_session(model, every=every, auto_step=auto_step, probe_every=probe_every,
+                                 replica_every=replica_every, pinned_flush=pinned_flush, updates=updates)
     if not isinstance(pinned_flush, bool):
         raise ValueError(f"pinned_flush must be True or False, not {pinned_flush!r}")
     if isinstance(routers, str) and routers != "auto":
