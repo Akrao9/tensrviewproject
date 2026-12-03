@@ -318,3 +318,16 @@ def test_cli17_clippy_runs_with_the_default_features_too():
     lines = [line for line in ci().splitlines() if "cargo clippy" in line]
     assert any("--no-default-features" in line for line in lines)
     assert any("--no-default-features" not in line and "-D warnings" in line for line in lines), lines
+
+
+def server_rust_job() -> str:
+    return ci().split("\n  server-rust:\n", 1)[1].split("\n  server:\n", 1)[0]
+
+
+def test_the_server_job_checks_the_rust_formatting():
+    """`cargo fmt --check` ran in no job, so code that rustfmt would change could reach main with every job green.
+    It runs in the job that lints the server, after the tests, and even when a step before it failed."""
+    job = server_rust_job()
+    step = job.split("- name: Formatting", 1)[1].split("\n      - ", 1)[0]
+    assert "run: cargo fmt --manifest-path ../server/Cargo.toml --check" in step
+    assert "if: ${{ !cancelled() }}" in step

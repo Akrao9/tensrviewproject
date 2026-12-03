@@ -288,6 +288,11 @@ jobs:
         run: |
           cargo clippy --manifest-path ../server/Cargo.toml --all-targets --no-default-features -- -D warnings
           cargo test --manifest-path ../server/Cargo.toml --no-default-features --lib
+      - name: Formatting, as server/rustfmt.toml sets it
+        # rustfmt comes with the toolchain rust-toolchain.toml pins (its components list names it). Run from sdk/,
+        # cargo finds that file in the parent folder and rustfmt finds server/rustfmt.toml beside the code.
+        if: ${{ !cancelled() }}
+        run: cargo fmt --manifest-path ../server/Cargo.toml --check
 
   server:
     name: Ingest server and end-to-end streaming, shard ${{ matrix.shard }} of 4
