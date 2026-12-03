@@ -15,7 +15,8 @@ every run's files from the folder). With `--api` (a server of wave AN): a server
 `--http-listen`, then the first page of `GET /v1/runs` and every page to the end, each timed, and the
 `list` count of `/metrics` before and after the first page (the figure says no store listing is made by
 the request); and `python -m tensorquill runs --endpoint <url> --json`. A server before wave AN refuses
-`--http-listen`, and the script says so and records only today's path.
+`--http-listen`, and the script says so and records only today's path. This tree's `runs` has no `--endpoint`:
+`cli_endpoint` then records its usage error, exit status 2 (see the README).
 
 `--smoke`: 200 runs, one round; not a measurement.
 """

@@ -92,6 +92,16 @@ def test_sdk_has_no_license_classifier():
     assert not [c for c in _project().get("classifiers", []) if c.startswith("License ::")]
 
 
+def test_sdk_names_every_python_version_from_its_floor_in_its_classifiers():
+    """Each minor version from `requires-python`'s floor to the newest one named is a classifier: 3.10 is the floor
+    CI runs, and it was left out."""
+    project = _project()
+    low = int(re.fullmatch(r">=3\.(\d+)", project["requires-python"]).group(1))
+    named = {int(m.group(1)) for c in project["classifiers"]
+             if (m := re.fullmatch(r"Programming Language :: Python :: 3\.(\d+)", c))}
+    assert named and min(named) == low and named == set(range(low, max(named) + 1)), sorted(named)
+
+
 def test_sdk_build_backend_understands_pep_639():
     requires = _toml(SDK / "pyproject.toml")["build-system"]["requires"]
     versions = [int(m.group(1)) for r in requires if (m := re.fullmatch(r"setuptools\s*>=\s*(\d+)(?:\.\S*)?", r.strip()))]

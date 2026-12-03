@@ -29,3 +29,5 @@ The stores are built once and kept (`--store`): about 3 GB for 64 ranks of 10,00
 ## The wave's figures, beside today's
 
 Run the same commands with the wave's binary, adding the arms the contract names: `restart.py --arm replay="--snapshot-every-parts 0" --arm snapshot=`; `ack_path.py --arm off="--catalog off" --arm on= --arm snapshots="--snapshot-every-parts 1"`; `runs_listing.py --api`; `binary_size.py base=<a6c1e2c's> wave=<the wave's>`. The option names are the contract's proposals (sections 1.2, 7.3 and 13.3); the lanes may name them otherwise, and these arms change with them.
+
+Neither option exists in this tree. `tensorquill-server` has no `--snapshot-every-parts`: a server given it stops with "unexpected argument", so `common.Server` raises and the `replay` and `snapshots` arms above cannot run (`restart.py` and `ack_path.py` with only today's options can). `python -m tensorquill runs` has no `--endpoint` (it reads a folder or a store only): `runs_listing.py --api` records `cli_endpoint` as that command's usage error, exit status 2, and its other timings as before. Both lines measure something only against a server and an SDK that have the options.

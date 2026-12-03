@@ -19,7 +19,8 @@ first is acknowledged, holding the rank), and the time from the first acknowledg
 the next 100 steps. The figure is the second batch's wait.
 
 Arms: `--arm NAME=ARGS`, repeatable; the default is one arm, `today=` (no extra arguments). For the
-wave's server, for example `--arm replay="--snapshot-every-parts 0" --arm snapshot=` (section 7.3).
+wave's server, for example `--arm replay="--snapshot-every-parts 0" --arm snapshot=` (section 7.3); this tree's
+server has no such option and refuses to start with it (see the README).
 Each round runs every arm, in turn. Also printed: the bytes of the rank 0 copy's parts and snapshots
 after the last round (the 10% figure at 100,000 steps).
 

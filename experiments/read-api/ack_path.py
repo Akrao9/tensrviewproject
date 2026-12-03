@@ -14,7 +14,8 @@ those acknowledgements over each round, and the median of the rounds.
 
 The figure: with the catalog on, the median and p99 are each at most 1.05 times the same server's with
 `--catalog off`; the same for a snapshot after every part. A server before wave AN has neither option:
-run it with the default arm (`today=`) for the base's figures.
+run it with the default arm (`today=`) for the base's figures. This tree's server has `--catalog` and no
+`--snapshot-every-parts`, so the `snapshots` arm cannot run on it (see the README).
 
 `--smoke`: one round of 6 batches; not a measurement.
 """
