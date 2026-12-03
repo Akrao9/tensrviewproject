@@ -86,27 +86,43 @@ Two different things. The first table is what TensorQuill records for each kind 
 | Dense transformer | Full capture is the default: block activation statistics, gradient norms, weight norms on a schedule; logged scalars | (the default) | The same probe pass |
 | Either, on several ranks | Each rank's own file; the per-rank replica observation when `replica_group=` is given | | |
 
+**Scope**
+
+- **PyTorch only.** TensorQuill hooks PyTorch modules and optimizers. JAX, TensorFlow and other frameworks are not supported.
+- **Reinforcement learning is untested.** No RL loop (PPO, GRPO and the like) has been run with TensorQuill. Generation inside such a loop (the rollouts) belongs in `with session.phase("eval"):` with gradients off or the model in eval mode, so that its forwards are left out of the step's record, by the rule the first section gives.
+- **`nn.DataParallel` is not supported** (several GPUs driven from one process). Use one process a GPU (DDP, FSDP), each rank writing its own file.
+- **Sending across machines has not been run.** Streaming has run from processes on one machine and across Docker containers on one VM ("Ranks on several hosts"), never from a training job to a server on another machine.
+
 **What has been verified, and on what**
 
-"Run on a GPU" means a dated run recorded in this file. "CPU only" means tests or a check script on CPU processes, which say nothing about CUDA, NCCL or GPU timing. "Not run" means the code path has not executed.
+Each row is in one of four states. "Run on a GPU" means a dated run recorded in this file or in the results tables of [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md), named with its commit and date; a result counts for the commit it ran on. "Tested on CPU only" means tests or a check script on CPU processes, which say nothing about CUDA, NCCL or GPU timing. "Not run" means the code path has not executed for that setup, or ran without a result. "Not supported" means TensorQuill does not handle that setup.
 
 | Model | Framework or loop | Hardware | State | Where |
 | --- | --- | --- | --- | --- |
-| Granite 3.0 1B-A400M (MoE), BF16 | Plain PyTorch loop, `torch.compile` with Inductor, CUDA graphs off | One GPU: RTX PRO 6000; A100 | Run on a GPU: router-only and full capture, the overhead rounds, seeded routing collapse | "Granite MoE GPU benchmark" and the run sections after it |
-| Granite, CUDA graphs on (`reduce-overhead`) | Plain loop | One GPU | Not verified: CUDA-graph recording fails in the model's expert path on PyTorch 2.14.1; verified on a toy MoE only | "What is not built or not verified" |
-| SmolLM2-360M (dense), BF16 | Plain PyTorch loop, Inductor | One GPU: A100; RTX PRO 6000 | Run on a GPU: full capture with the probe, the seeded activation outlier | "Dense model with a seeded activation outlier" |
-| SmolLM2-360M, seeded gradient spike and stalled weights | Plain loop | CPU toy | CPU only | "Seeded gradient spike and stalled weights" |
-| Dense or MoE | Hugging Face `Trainer` (and a plain Accelerate loop), one process | CPU | CPU only. One row above notes an A100 comparison of the logged loss; it has no dated run section here, so it is not counted as verified | `examples/trainer_check.py` |
-| Dense | Hugging Face `Trainer` under DDP, two processes | CPU, Gloo | CPU only; fp16 and Inductor under DDP not run | `examples/trainer_ddp_check.py` |
-| Dense | PyTorch Lightning, one process and DDP on two | CPU | CPU only | `examples/lightning_check.py` |
-| Dense | PyTorch Lightning with FSDP | | Not run (Lightning refuses FSDP without CUDA) | |
-| MoE | Megatron-LM's `TopKRouter`, capacity dropping off and on | | Not run; a stand-in router with Megatron's own dropping code runs on CPU | `examples/megatron_routing_check.py` |
-| Any | DeepSpeed ZeRO stages 1 and 2 | CPU | CPU only, and only the warning that automatic step counting records nothing there | |
-| Any, replicas across ranks | DDP-style ranks, `replica_group=` | CPU, Gloo, 2, 3 and 8 processes | CPU only; not run over NCCL on any number of GPUs | `examples/replica_check.py` |
-| Any | Streaming to the ingest server from training processes | CPU, two ranks | CPU only | "Streaming to an ingest server" |
-| Any | GPU memory, NVML and data wait (`system=True`, `data_wait=True`) | | Not run on a GPU: mocked CUDA and NVML, and the data wait on CPU | "GPU memory, NVML and data wait" |
+| Granite 3.0 1B-A400M (MoE), BF16 | Plain PyTorch loop, `torch.compile` with Inductor, CUDA graphs off | One GPU: RTX PRO 6000; A100 | Run on a GPU: router-only and full capture, the overhead measurements, seeded routing collapse. Again on an A100 at `87dbd39` (Dec 3, 2026): `granite-collapse` exited 0, and the overhead harness measured router-only capture at +1.53% of a step, over the 1% target | "Granite MoE GPU benchmark" and the run sections after it; [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md), "Run again on Dec 2 and 3, 2026" |
+| Granite, CUDA graphs on (`reduce-overhead`) | Plain loop | One GPU | Not run to a result: CUDA-graph recording fails in the model's expert path with capture off too (PyTorch 2.14.1), so the gate reads not proven (exit 3, A100, `87dbd39`, Dec 3, 2026). On a toy MoE under `reduce-overhead`, `compile-gate-toy` exited 0 on an A100 at `89a1884` (Dec 2, 2026) | "What is not built or not verified"; [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| Granite, the probe | Plain loop | One GPU: A100 | Run on a GPU: `probe-coverage-granite` exited 0 at `89a1884` (Dec 2, 2026) | [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| SmolLM2-360M (dense), BF16 | Plain PyTorch loop, Inductor | One GPU: A100; RTX PRO 6000 | Run on a GPU: full capture with the probe, the seeded activation outlier; `dense-outlier` exited 0 again on an A100 at `87dbd39` (Dec 3, 2026) | "Dense model with a seeded activation outlier"; [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| SmolLM2-360M, seeded gradient spike, stalled weights, update spike, a BF16 and FP32 pair, a healthy run | Plain loop (`examples/seeded_failures.py`) | One GPU: A100 | Run on a GPU: the six `seeded_failures.py` lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026) | "Seeded gradient spike and stalled weights"; [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| Toy MoE router, `token_entropy=True` and `routers="auto"` | Plain loop | One GPU: A100 | Run on a GPU: `routing-entropy` found the seeded collapse at step 250, and `compile-gate-toy` showed no graph break, recompile or CUDA-graph skip with both on, at `89a1884` (Dec 2, 2026). Its cost on Granite: not run (the pilot needs 2,435 paired measurements for the 0.5% limit) | "A router's token entropy"; [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| Any | `pinned_flush=True` | One GPU: A100 | Run on a GPU: both `pinned-flush` lines exited 0 at `89a1884` (Dec 2, 2026), flush steps 116 ms pinned against 195 ms blocking, records equal | [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| Dense or MoE | Hugging Face `Trainer`, one process | One GPU: A100 | Run on a GPU: `trainer-fp16`, `trainer-bf16` and `trainer-fp32` exited 0 at `87dbd39` (Dec 3, 2026) | `examples/trainer_check.py`; [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| Dense or MoE | A plain Accelerate loop, one process | CPU | Tested on CPU only | "What is built" |
+| Dense | Hugging Face `Trainer` under DDP, two processes | Two L40S on one node; CPU, Gloo | Run on a GPU on Nov 24, 2026 (`ec089de`), not since; fp16 and Inductor under DDP not run | `examples/trainer_ddp_check.py`; the paragraph below |
+| Dense | PyTorch Lightning, DDP on two processes, and FSDP1 | Two L40S on one node; CPU | Run on a GPU on Nov 24, 2026 (`ec089de`), not since, with no probe configured under FSDP; one process tested on CPU only | `examples/lightning_check.py`; the paragraph below |
+| Dense | FSDP2 (`fully_shard`) | | Not run on a GPU; tested on CPU only where PyTorch can train it there | "Things to know" |
+| MoE | Megatron-LM's `TopKRouter`, capacity dropping off and on | One GPU: A100 | Run on a GPU: `megatron-routing` and `megatron-position`, Megatron's own router, exited 0 at `89a1884` (Dec 2, 2026); a stand-in with Megatron's dropping code runs on CPU | `examples/megatron_routing_check.py`; [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| Any | Megatron-LM's training loop (`auto_step=False`, the recipe in [RUN_ON_YOUR_JOB.md](RUN_ON_YOUR_JOB.md)) | | Not run: the recipe is run with a stand-in optimizer on CPU | `tests/test_example_scripts.py` |
+| Any | DeepSpeed ZeRO stages 1 and 2 | CPU | Tested on CPU only, and only the warning that automatic step counting records nothing there | |
+| Any, replicas across ranks | DDP-style ranks, `replica_group=` | CPU, Gloo, 2, 3 and 8 processes | Tested on CPU only; not run over NCCL on more than two GPUs | `examples/replica_check.py`; the paragraph below |
+| Any | Streaming to the ingest server from training processes | CPU, two ranks | Tested on CPU only; not run from a GPU job or to a server on another machine | "Streaming to an ingest server" |
+| Any | GPU memory, NVML and data wait (`system=True`, `data_wait=True`) | One GPU: A100 | Run on a GPU: `system-check` passed 70 of 70 checks and `loader-delay` exited 0 at `89a1884` (Dec 2, 2026) | "GPU memory, NVML and data wait"; [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) |
+| Any | Several nodes, or more than two GPUs | | Not run | |
+| Any | A reinforcement-learning loop | | Not run | Scope, above |
+| Any | `nn.DataParallel` | | Not supported | Scope, above |
+| Any | JAX, TensorFlow or another framework than PyTorch | | Not supported | Scope, above |
 
-Every GPU run in the tables above used one GPU, PyTorch 2.14.1 with CUDA 13.0, in Colab. One run on two GPUs exists (Nov 24, 2026: two L40S on one node, PyTorch 2.11.0 with CUDA 12.8, NCCL 2.28.9): the replica check on two ranks through files and a live server, Lightning under DDP and FSDP1, the Hugging Face `Trainer` under DDP, and the Flight Recorder hang check each passed their own checks, with no probe configured under FSDP and no overhead measured. Nothing has been verified on more than two GPUs, on several nodes, with FSDP2 on a GPU, on any other architecture family, or on Apple MPS beyond the logged scalars.
+The single-GPU runs were in Colab with PyTorch 2.14.1 and CUDA 13.0: those of Dec 2 and 3, 2026 on an A100-SXM4-80GB with transformers 5.23.0 (the overhead measurement on an A100-SXM4-40GB), as [GPU_RUN_SHEET.md](../GPU_RUN_SHEET.md) records them. One run on two GPUs exists (Nov 24, 2026: two L40S on one node, PyTorch 2.11.0 with CUDA 12.8, NCCL 2.28.9): the replica check on two ranks through files and a live server, Lightning under DDP and FSDP1, the Hugging Face `Trainer` under DDP, and the Flight Recorder hang check each passed their own checks, with no probe configured under FSDP and no overhead measured. Nothing has run on more than one GPU since then, and nothing has been verified on more than two GPUs, on several nodes, with FSDP2 on a GPU, on any other architecture family, or on Apple MPS beyond the logged scalars.
 
 ## What is not built or not verified
 
