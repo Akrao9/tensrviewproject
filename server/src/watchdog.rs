@@ -305,6 +305,15 @@ pub const TRAIN: &str = "train";
 const HEARTBEAT_STALE_INTERVALS: f64 = 3.0;
 const HEARTBEAT_MIN_STALE: f64 = 30.0;
 const GAPS_KEPT: usize = 8;
+
+/// The most phases a rank's pauses, and the run's, are kept under their own names: a sender names its phase, and
+/// a sender that names a new one at every beat would otherwise grow the status without bound. The pauses of any
+/// further phase are added under [`OTHER_PHASES`].
+pub const PHASES_KEPT: usize = 16;
+
+/// The name the pauses of the phases past [`PHASES_KEPT`] are added under, counted, summed and the longest kept
+/// as for any phase. A phase a sender names so is added to them.
+pub const OTHER_PHASES: &str = "(other phases)";
 /// The longest reason a capture-stopped heartbeat keeps, as `phase`.
 const CAPTURE_REASON_CHARS: usize = 40;
 
@@ -428,6 +437,31 @@ pub struct Pauses {
     pub ended: Option<Instant>,
 }
 
+impl Pauses {
+    /// Adds `other`'s pauses: counts and totals added, the longest kept, and the last the one that ended last.
+    fn add(&mut self, other: &Pauses) {
+        self.count += other.count;
+        self.total += other.total;
+        self.max = self.max.max(other.max);
+        if other.ended >= self.ended {
+            self.last = other.last;
+            self.ended = other.ended;
+        }
+    }
+}
+
+/// The entry of `pauses` that `phase`'s pauses are added to: its own, while fewer than [`PHASES_KEPT`] phases
+/// have one or it already has one, and [`OTHER_PHASES`] otherwise.
+fn pauses_of<'a>(pauses: &'a mut BTreeMap<String, Pauses>, phase: &str) -> &'a mut Pauses {
+    let named = pauses.len() - usize::from(pauses.contains_key(OTHER_PHASES));
+    let phase = if phase == OTHER_PHASES || pauses.contains_key(phase) || named < PHASES_KEPT {
+        phase
+    } else {
+        OTHER_PHASES
+    };
+    pauses.entry(phase.to_string()).or_default()
+}
+
 #[derive(Clone, Debug)]
 pub struct Progress {
     phase: String,
@@ -448,7 +482,7 @@ pub struct Progress {
     /// Where the process's threads were at its last heartbeat, when its work had stood still
     /// long enough for it to say (see `Heartbeat` in the SDK). Kept after the heartbeats stop.
     stack: Option<Value>,
-    pauses: HashMap<String, Pauses>,
+    pauses: BTreeMap<String, Pauses>,
     created: Instant,
     attempt: i64,
     last_step: Option<i64>,
@@ -687,7 +721,7 @@ impl Progress {
             stepped: false,
             step_seconds: VecDeque::new(),
             stack: None,
-            pauses: HashMap::new(),
+            pauses: BTreeMap::new(),
             created: now,
             attempt: 0,
             last_step: None,
@@ -1052,12 +1086,13 @@ impl Progress {
         if self.phase != phase {
             if self.phase != TRAIN {
                 let seconds = now.saturating_duration_since(self.phase_since).as_secs_f64();
-                let stats = self.pauses.entry(self.phase.clone()).or_default();
-                stats.count += 1;
-                stats.total += seconds;
-                stats.max = stats.max.max(seconds);
-                stats.last = seconds;
-                stats.ended = Some(now);
+                pauses_of(&mut self.pauses, &self.phase).add(&Pauses {
+                    count: 1,
+                    total: seconds,
+                    max: seconds,
+                    last: seconds,
+                    ended: Some(now),
+                });
             }
             self.phase = phase.to_string();
             self.phase_since = now;
@@ -1193,20 +1228,19 @@ impl Progress {
         } else {
             ago(now, work_still)
         };
-        let mut pauses = HashMap::new();
+        // A status written before the phases were bounded may name more than `PHASES_KEPT`: the others are
+        // added under `OTHER_PHASES`, as a sender's are now.
+        let mut pauses = BTreeMap::new();
         for (phase, stats) in carry["pauses"].as_object()? {
-            pauses.insert(
-                phase.clone(),
-                Pauses {
-                    count: stats["count"].as_u64()?,
-                    total: seconds(&stats["total_seconds"])?,
-                    max: seconds(&stats["max_seconds"])?,
-                    last: seconds(&stats["last_seconds"])?,
-                    // Absent or null from a status written before it was carried: the pause ended
-                    // before any this server sees end, as it did then.
-                    ended: seconds(&stats["ended_seconds"]).map(|age| ago(now, age)),
-                },
-            );
+            pauses_of(&mut pauses, phase).add(&Pauses {
+                count: stats["count"].as_u64()?,
+                total: seconds(&stats["total_seconds"])?,
+                max: seconds(&stats["max_seconds"])?,
+                last: seconds(&stats["last_seconds"])?,
+                // Absent or null from a status written before it was carried: the pause ended
+                // before any this server sees end, as it did then.
+                ended: seconds(&stats["ended_seconds"]).map(|age| ago(now, age)),
+            });
         }
         let mut gaps = VecDeque::new();
         for gap in carry["gaps_seconds"].as_array()? {
@@ -2536,19 +2570,13 @@ pub fn run_status(
             entry
         })
         .collect();
-    // Pauses the ranks reported, merged: the longest of each phase, for sizing the threshold.
-    let mut pauses: BTreeMap<&str, Pauses> = BTreeMap::new();
+    // Pauses the ranks reported, merged: the longest of each phase, for sizing the threshold; the last, the pause
+    // that ended last of any rank (until Nov 19, 2026, the highest rank's). At most `PHASES_KEPT` phases by name, the
+    // first met in rank order and, within a rank, in the order of their names, so every pass keeps the same ones.
+    let mut pauses: BTreeMap<String, Pauses> = BTreeMap::new();
     for (_, p) in members {
         for (phase, stats) in &p.pauses {
-            let merged = pauses.entry(phase.as_str()).or_default();
-            merged.count += stats.count;
-            merged.total += stats.total;
-            merged.max = merged.max.max(stats.max);
-            // The pause that ended last, of any rank (until Nov 19, 2026, the highest rank's).
-            if stats.ended >= merged.ended {
-                merged.last = stats.last;
-                merged.ended = stats.ended;
-            }
+            pauses_of(&mut pauses, phase).add(stats);
         }
     }
     let longest = pauses.values().map(|stats| stats.max).fold(0.0_f64, f64::max);
@@ -5519,6 +5547,69 @@ mod tests {
             let fresh = restarted(&older, 60, now);
             assert_eq!(fresh.statuses(now, true)["run"]["pauses"]["eval"]["count"], json!(2));
         }
+    }
+
+    /// A sender that names a new phase at every pause keeps at most `PHASES_KEPT` phases by name, in its rank's carry
+    /// and in the run's pauses; the pauses of the others are added under `OTHER_PHASES`, every one counted, and the
+    /// longest still sizes `recommended_silent_seconds`. A status that names more, written before the bound, is
+    /// restored within it. Until Dec 3, 2026 every phase named was kept, and the status grew with each.
+    #[test]
+    fn the_phases_a_rank_names_are_bounded_and_the_rest_counted_under_one_name() {
+        let t0 = Instant::now();
+        let dog = Watchdog::new(config(60));
+        for rank in [0, 1] {
+            dog.stream_opened(&key(rank), t0);
+            dog.heartbeat(&key(rank), "train", 15.0, None, None, t0);
+            for i in 0..40u64 {
+                let start = 10 + i * 3;
+                // Every pause lasts 1 s but the last, of 50 s, in a phase past the bound.
+                let end = if i == 39 { start + 50 } else { start + 1 };
+                dog.heartbeat(&key(rank), &format!("r{rank}p{i:02}"), 15.0, None, None, at(t0, start));
+                dog.heartbeat(&key(rank), "train", 15.0, None, None, at(t0, end));
+            }
+        }
+        let status = dog.statuses(at(t0, 300), true).remove("run").unwrap();
+        let counted = |pauses: &Value| -> u64 {
+            pauses
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|stats| stats["count"].as_u64().unwrap())
+                .sum()
+        };
+        let run = &status["pauses"];
+        assert_eq!(run.as_object().unwrap().len(), PHASES_KEPT + 1, "{run}");
+        assert_eq!(counted(run), 80, "{run}");
+        assert_eq!(run[OTHER_PHASES]["max_seconds"], json!(50.0), "{run}");
+        // Rank 0's first phases by name, in rank order, then none of rank 1's.
+        assert_eq!(run["r0p00"]["count"], json!(1), "{run}");
+        assert!(run.get("r1p00").is_none(), "{run}");
+        assert_eq!(status["recommended_silent_seconds"], json!(100.0));
+        for carry in status["restart"].as_array().unwrap() {
+            assert_eq!(carry["pauses"].as_object().unwrap().len(), PHASES_KEPT + 1, "{carry}");
+            assert_eq!(counted(&carry["pauses"]), 40, "{carry}");
+        }
+        // A status written before the bound, naming 40 phases for rank 0: restored within it, every pause counted.
+        let mut before = as_file(&status);
+        for carry in before["restart"].as_array_mut().unwrap() {
+            if carry["rank"] == 0 {
+                let stats = carry["pauses"]["r0p00"].clone();
+                carry["pauses"] = Value::Object((0..40).map(|i| (format!("old{i:02}"), stats.clone())).collect());
+            }
+        }
+        let now = Instant::now();
+        let fresh = restarted(&before, 60, now);
+        let status = fresh.statuses(now, true).remove("run").unwrap();
+        let rank0 = status["restart"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|carry| carry["rank"] == 0)
+            .unwrap()
+            .clone();
+        assert_eq!(rank0["pauses"].as_object().unwrap().len(), PHASES_KEPT + 1, "{rank0}");
+        assert_eq!(counted(&rank0["pauses"]), 40, "{rank0}");
+        assert_eq!(status["pauses"].as_object().unwrap().len(), PHASES_KEPT + 1);
     }
 
     // Contract 3 (C03, decided Nov 19, 2026): capture stopped, on a streaming run.
