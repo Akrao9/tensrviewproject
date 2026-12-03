@@ -20,16 +20,26 @@ from tensorquill import environment
 ROOT = Path(__file__).resolve().parents[2]
 NAME = re.compile(r"TENSORQUILL_[A-Z0-9_]*[A-Z0-9]")
 # Where a name the project reads is written: the SDK's and the server's code (the server's tests read two), the
-# example scripts, the experiments and CI. The SDK's tests are left out: they name variables nothing reads on
-# purpose (to clear them from a child's environment, or as an arm's setting).
-PLACES = [("sdk/src", "*.py"), ("server/src", "*.rs"), ("server/tests", "*.rs"), ("sdk/examples", "*.py"),
-          ("experiments", "*.py"), (".github", "*.yml")]
+# SDK's tests, the example scripts, the experiments and CI.
+PLACES = [("sdk/src", "*.py"), ("server/src", "*.rs"), ("server/tests", "*.rs"), ("sdk/tests", "*.py"),
+          ("sdk/examples", "*.py"), ("experiments", "*.py"), (".github", "*.yml")]
+# Names in the SDK's tests that nothing reads, each left out of KNOWN on purpose, so that a user who sets one is
+# warned, and why the test names it. This file's own misspelt names are the warning's cases.
+NOT_READ = {
+    "TENSORQUILL_PINNED": "tests/test_overhead_harness.py quotes it as an overhead arm's setting, data the harness "
+                          "hands to a child's environment",
+    "TENSORQUILL_SERVER": "tests/test_example_scripts.py clears it from a child's environment",
+    "TENSORQUILL_NAME": "tests/test_docs_pages.py clears it from the environment",
+}
+CASES_FILE = "sdk/tests/test_environment_variables.py"
 
 
 def _named():
     found: dict[str, set[str]] = {}
     for folder, pattern in PLACES:
         for path in sorted((ROOT / folder).rglob(pattern)):
+            if str(path.relative_to(ROOT)) == CASES_FILE:
+                continue
             for name in NAME.findall(path.read_text(encoding="utf-8", errors="replace")):
                 found.setdefault(name, set()).add(str(path.relative_to(ROOT)))
     return found
@@ -40,8 +50,16 @@ def test_every_name_the_code_reads_is_known():
         pytest.skip("the repository's server/src folder is not beside sdk/")
     named = _named()
     assert "TENSORQUILL_ENDPOINT" in named and "TENSORQUILL_JUDGE_TOKEN" in named  # the search finds names at all
-    missing = {name: sorted(where) for name, where in named.items() if name not in environment.KNOWN}
-    assert missing == {}, f"add these to tensorquill.environment.KNOWN: {missing}"
+    missing = {name: sorted(where) for name, where in named.items()
+               if name not in environment.KNOWN and name not in NOT_READ}
+    assert missing == {}, f"add these to tensorquill.environment.KNOWN, or to NOT_READ with a reason: {missing}"
+    # Each name left out is still named somewhere, is not read, and is said to a user who sets it.
+    for name in NOT_READ:
+        assert name not in environment.KNOWN, name
+        assert any(where.startswith("sdk/tests/") for where in named.get(name, ())), (name, named.get(name))
+        read_by = [where for where in named[name] if where.startswith(("sdk/src", "server/src"))
+                   and where != "sdk/src/tensorquill/environment.py"]  # the list's own comment names them
+        assert read_by == [], (name, read_by)
 
 
 def test_the_new_names_and_the_test_and_ci_names_are_known():
@@ -126,3 +144,9 @@ def test_a_known_name_in_another_case_is_said_with_its_upper_case_name(env, name
     assert isinstance(session, tensorquill.Session)  # not turned off, nor quiet: the name is not read
     assert [str(w.message) for w in said] == [
         f"TensorQuill reads no environment variable named {name} (did you mean {name.upper()}?): it is ignored."]
+
+
+@pytest.mark.parametrize("name", sorted(NOT_READ))
+def test_a_name_only_the_tests_use_is_said(env, name):
+    env.setenv(name, "1")
+    assert len(_init_said()[0]) == 1
