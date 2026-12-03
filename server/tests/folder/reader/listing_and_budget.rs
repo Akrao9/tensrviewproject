@@ -189,6 +189,66 @@ async fn the_folder_of_records_is_never_written_into() {
     }
 }
 
+/// What the reader shows as listed and not read is what the latest full listing found: a second writer's file
+/// removed from the folder is no longer shown. Until Dec 3, 2026 every file once listed stayed listed until the
+/// server stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_listed_and_then_removed_is_no_longer_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (records, store) = (dir.path().join("records"), dir.path().join("store"));
+    std::fs::create_dir_all(&records).unwrap();
+    write_records(&records.join("fr-relisted.rank0.jsonl"), "fr-relisted", 0..5);
+    let second = records.join("fr-relisted.rank0.4242.jsonl");
+    write_records(&second, "fr-relisted", 100..105);
+    let ingest = ingest_on(&store, 10);
+    let flusher = ingest.spawn_flusher();
+    let progress = Progress::default();
+    let mut config = FolderConfig::new(&records);
+    config.list_interval = Duration::from_millis(50);
+    config.poll_interval = Duration::from_millis(50);
+    config.cores = Some(2);
+    config.filesystem = Some(FsKind::Local);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let reader = tokio::spawn(run(
+        config,
+        Arc::new(Fr4Sink::new(ingest.clone())),
+        Arc::new(OffsetStore::local(&store).unwrap()),
+        progress.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let listed = |progress: &Progress| -> Vec<String> {
+        progress
+            .snapshot()
+            .listed
+            .into_iter()
+            .map(|listed| listed.file)
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while listed(&progress).is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(listed(&progress), ["fr-relisted.rank0.4242.jsonl"]);
+    assert_eq!(progress.summary(10).listed, 1);
+    std::fs::remove_file(&second).unwrap();
+    let removed_at = progress.snapshot().listings;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !(listed(&progress).is_empty() && progress.snapshot().listings > removed_at + 1)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(listed(&progress), Vec::<String>::new());
+    let summary = progress.summary(10);
+    assert_eq!((summary.listed, summary.listed_first.len()), (0, 0));
+    stop.send(()).unwrap();
+    let left = reader.await.unwrap().unwrap();
+    ingest.stop([flusher]).await.unwrap();
+    drop(left);
+}
+
 // --- Section 8: the first open, measured (run by hand, in release) ------------------------------------------
 
 /// The first open of a folder at the library level (F1, section 8), measured by hand: the reader over the real

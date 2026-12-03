@@ -267,14 +267,14 @@ impl Progress {
         change(rank);
     }
 
-    fn listed(&self, file: &str, reason: String) {
-        self.inner().listed.insert(
-            file.to_string(),
-            Listed {
-                file: file.to_string(),
-                reason,
-            },
-        );
+    /// The files a full listing found and does not read, in place of those of the listing before: a file removed
+    /// since, or read since, is no longer shown.
+    fn set_listed(&self, listed: &[Listed]) {
+        let listed = listed
+            .iter()
+            .map(|listed| (listed.file.clone(), listed.clone()))
+            .collect();
+        self.inner().listed = listed;
     }
 
     fn listing_done(&self) {
@@ -722,9 +722,7 @@ pub async fn run<S: FolderSink, O: Offsets>(
                     tasks: &mut tokio::task::JoinSet<Option<S::Rows>>,
                     followed: &mut BTreeMap<RankKey, watch::Sender<u64>>,
                     followed_files: &mut BTreeMap<RankKey, String>| {
-        for listed in &listing.listed {
-            progress.listed(&listed.file, listed.reason.clone());
-        }
+        progress.set_listed(&listing.listed);
         for (key, name) in listing.ranks {
             let sig = listing.sigs.get(&key).copied().unwrap_or(0);
             if let Some(changes) = followed.get(&key) {
