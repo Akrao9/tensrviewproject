@@ -787,6 +787,11 @@ fn put_status(
             last_step,
             written
         ])?;
+    // The status's ranks replace the run's: a rank a later status no longer lists is not kept from an earlier one,
+    // as the store, which holds only the latest status, does not keep it.
+    transaction
+        .prepare_cached("DELETE FROM ranks WHERE run_id = ?1")?
+        .execute([run_id])?;
     let mut statement = transaction.prepare_cached(
         "INSERT OR REPLACE INTO ranks (run_id, rank, state, severity, owner_attempt, last_step, end_state, host, status_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",

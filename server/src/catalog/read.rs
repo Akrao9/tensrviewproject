@@ -539,6 +539,8 @@ fn run_summary(transaction: &rusqlite::Transaction<'_>, run_id: &str) -> Result<
                                    UNION SELECT rank FROM files WHERE run_id = ?1)",
         )?
         .query_row([run_id], |row| row.get(0))?;
+    // A missing value (NULL) and the empty string are one key, the empty string: their groups' counts are added,
+    // not the one read last kept.
     let counts = |sql: &str| -> rusqlite::Result<BTreeMap<String, u64>> {
         let mut statement = transaction.prepare_cached(sql)?;
         let rows = statement.query_map([run_id], |row| {
@@ -547,7 +549,12 @@ fn run_summary(transaction: &rusqlite::Transaction<'_>, run_id: &str) -> Result<
                 row.get::<_, i64>(1)? as u64,
             ))
         })?;
-        rows.collect()
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let (key, count) = row?;
+            *counts.entry(key).or_insert(0) += count;
+        }
+        Ok(counts)
     };
     let incidents_by_class = counts("SELECT class, count(*) FROM incidents WHERE run_id = ?1 GROUP BY class")?;
     let kind_checks = counts("SELECT state, count(*) FROM kind_checks WHERE run_id = ?1 GROUP BY state")?;

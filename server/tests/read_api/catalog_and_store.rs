@@ -1016,6 +1016,90 @@ async fn a_store_that_refuses_every_runs_status_is_unavailable_from_the_store() 
     after.stop().await;
 }
 
+/// The catalog counts what the store counts: an incident with no class and one whose class is the empty string are
+/// both `unknown`, and so are kind checks with no value and an empty one (until Dec 3, 2026 the catalog kept one of
+/// the two counts and dropped the other); and a rank a later status no longer lists is gone from the catalog as from
+/// the store (it was kept from the earlier status).
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_and_empty_classes_count_together_and_a_rank_a_later_status_drops_is_gone_on_both_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("store.json"), br#"{"store_id": "0123abcd"}"#).unwrap();
+    let status = |written: i64, ranks: &[i64]| {
+        json!({
+            "schema_version": 1, "run_id": "mixed", "written_at_ms": written, "summary": "active", "world_size": ranks.len(),
+            "ranks": ranks.iter().map(|rank| json!({"rank": rank, "state": "active", "severity": null, "attempt": 1, "last_step": 2}))
+                .collect::<Vec<_>>()})
+    };
+    put(&store_dir, "runs/mixed/watchdog.json", &status(2000, &[0, 1]));
+    put(
+        &store_dir,
+        "runs/mixed/rank=0/incidents.json",
+        &json!({
+        "schema_version": 1, "run_id": "mixed", "rank": 0, "attempt": 1, "last_step": 2, "steps": 3, "rebuilds": 0,
+        "incidents": [{"kind": "k1", "class": null, "step": 1}, {"kind": "k2", "class": "", "step": 2},
+                      {"kind": "k3", "class": "invariant", "step": 2}],
+        "kind_checks": {"c1": {"value": null}, "c2": {"value": ""}, "c3": {"value": "checked"}}}),
+    );
+    let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&store_dir).unwrap());
+    let storage = Storage::new(local.clone(), "".into());
+    let settings = CatalogConfig {
+        setting: CatalogSetting::Path(dir.path().join("catalog.sqlite3")),
+        ..CatalogConfig::default()
+    };
+    let (events, inbox) = catalog::channel(settings.queue);
+    let fed = storage.clone().with_events(events);
+    let CatalogStart::On(catalog) = Catalog::start(&settings, inbox, storage.clone(), "0123abcd", Some(&store_dir))
+        .await
+        .unwrap()
+    else {
+        panic!("the catalog is off")
+    };
+    level(&catalog).await;
+    let indexed =
+        listen(Api::new(config(), local.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
+            .await;
+    let plain = listen(Api::new(config(), local.clone(), "".into())).await;
+    let paths = ["/v1/runs", "/v1/runs/mixed", "/v1/runs/mixed/ranks"];
+    for path in paths {
+        let (from_catalog, from_store) = (get(indexed, path).await, get(plain, path).await);
+        assert_eq!(from_catalog.0, 200, "{path}: {}", from_catalog.1);
+        assert_eq!(from_catalog, from_store, "{path}");
+    }
+    let (_, page) = get(plain, "/v1/runs").await;
+    assert_eq!(
+        page["runs"][0]["incidents"],
+        json!({"invariant": 1, "unknown": 2}),
+        "{page}"
+    );
+    assert_eq!(
+        page["runs"][0]["kind_checks"],
+        json!({"checked": 1, "unknown": 2}),
+        "{page}"
+    );
+    // A later status lists rank 0 only, written through the server's storage so the catalog takes its event.
+    fed.write_status("mixed", &status(3000, &[0])).await.unwrap();
+    let (_, from_store) = get(plain, "/v1/runs/mixed/ranks").await;
+    assert_eq!(from_store["ranks"].as_array().map(Vec::len), Some(1), "{from_store}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, run) = get(indexed, "/v1/runs/mixed").await;
+        if run.to_string().contains("3000") || Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for path in paths {
+        assert_eq!(
+            get(indexed, path).await,
+            get(plain, path).await,
+            "{path}, after the later status"
+        );
+    }
+    catalog.stop().await;
+}
+
 /// A status and a body as text, whatever the status.
 async fn raw_status_body(address: SocketAddr, path: &str) -> (u16, String) {
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
