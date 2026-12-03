@@ -22,7 +22,9 @@ on:
     - cron: "17 3 * * *"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # The nightly run has a group of its own: a scheduled run's ref is main's, so in one group with the pushes to main
+  # a push would cancel the nightly full run, or the nightly run the push's.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'change' }}
   cancel-in-progress: true
 
 permissions:

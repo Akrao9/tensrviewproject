@@ -472,3 +472,11 @@ def test_on_a_change_of_documents_only_the_docs_job_runs_the_page_tests_and_no_o
         text = job(name)
         assert re.search(r"\n    needs: (?:changes|\[changes, [\w, -]+\])\n", text), name
         assert "needs.changes.outputs.docs_only != 'true'" in text.split("\n    runs-on:", 1)[0], name
+
+
+def test_the_nightly_run_is_not_cancelled_by_a_push_to_main():
+    """A scheduled run's ref is main's, so with the ref alone as the group a push to main cancelled the nightly full
+    run (cancel-in-progress), and the nightly run cancelled a push's."""
+    header = ci().split("\njobs:\n", 1)[0]
+    group = re.search(r"\nconcurrency:\n(?:  #.*\n)*  group: (.+)\n  cancel-in-progress: true\n", header).group(1)
+    assert "github.ref" in group and "github.event_name == 'schedule'" in group, group
