@@ -3720,10 +3720,13 @@ class Session:
                 out[name] = tensor.reshape(()).to(dtype, copy=True)
             elif isinstance(value, numbers.Integral):
                 number = int(value)  # kept exactly up to 4300 digits: a reader counts one past a float
-                if type(number) is int and number.bit_length() > _MOST_INT_BITS and abs(number) >= _TOO_MANY_DIGITS:
+                if (not torch.compiler.is_compiling() and number.bit_length() > _MOST_INT_BITS
+                        and abs(number) >= _TOO_MANY_DIGITS):
                     # It stopped capture: the writer's `json.dumps` raised ValueError past Python's limit of 4300
                     # digits (`sys.get_int_max_str_digits`), and every reader's `json.loads` has the same limit. The
-                    # value itself is never shown: its text is what raises.
+                    # value itself is never shown: its text is what raises. Not judged while traced: reading the integer
+                    # there specialized it, and a count that changes at every call compiled the function again each
+                    # time; an integer this long can only be a constant there, which is not judged (a stated limit).
                     raise ValueError(
                         f"{name}: an integer of more than 4300 digits, which a record cannot hold (Python reads no "
                         "longer integer from JSON); a float that large is not finite either"

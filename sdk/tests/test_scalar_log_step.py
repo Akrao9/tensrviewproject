@@ -229,6 +229,35 @@ def test_an_integer_longer_than_json_reads_is_refused_by_name_and_capture_goes_o
     ]
 
 
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_a_count_logged_inside_a_compiled_function_is_not_read_there(backend):
+    """The digit check is made eagerly only: inside a compiled function, reading a logged integer specialized it, so a
+    count that changes at every call compiled the function again each time. An integer that long cannot be a traced
+    value there, only a constant in the code."""
+    torch._dynamo.reset()
+    model = nn.Linear(4, 1)
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    sink = MemorySink()
+    session = tensorquill.init(model, sink=sink, every=2, heartbeat_seconds=None, stack_seconds=None)
+
+    def forward(x, tokens):
+        loss = model(x).pow(2).mean()
+        session.log({"train/loss": loss, "tokens": tokens})
+        return loss
+
+    compiled = torch.compile(forward, backend=backend, dynamic=True, fullgraph=True)
+    try:
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            for i in range(5):
+                compiled(torch.randn(3, 4), 100 + i).backward()
+                opt.step()
+                opt.zero_grad()
+    finally:
+        session.close()
+        torch._dynamo.reset()
+    assert [r["scalars"]["tokens"] for r in sink.records] == [100, 101, 102, 103, 104]
+
+
 def test_a_numpy_integer_step_is_taken(tmp_path):
     np = pytest.importorskip("numpy")
     path = tmp_path / "numpy.jsonl"
