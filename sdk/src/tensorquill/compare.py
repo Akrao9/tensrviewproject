@@ -1026,7 +1026,7 @@ def compare_checked(opened: list[Mapping[str, Any]], labels: list[str]) -> dict[
 # beside the records. The all-ranks view never groups them across ranks, so
 # `evidence._incident_identity` does not know them; their identity here is `_run_level_parts`.
 RUN_LEVEL_KINDS = ("job_stalled", "rank_silent", "duplicate_batches", "memory_imbalance", "collective_hang",
-                   "collective_desync", "traincheck_violation")
+                   "collective_desync", "traincheck_violation", "replica_activation_mismatch")
 _STALL_KINDS = ("job_stalled", "rank_silent")
 _COLLECTIVE_KINDS = ("collective_hang", "collective_desync")
 # A hang is suspected from the status alone and confirmed when Flight Recorder dumps given beside
@@ -1045,6 +1045,9 @@ def _run_level_parts(incident: Mapping[str, Any]) -> list[Any]:
         return [incident.get("collective"), group.get("id"), group.get("desc"), group.get("size")]
     if kind == "traincheck_violation":
         return sorted({str(v.get("display_name")) for v in incident.get("violations") or () if isinstance(v, Mapping)})
+    if kind == "replica_activation_mismatch":
+        # The blocks whose outputs differ, in the model's order; the launch and the group of ranks are each run's own.
+        return [str(block) for block in incident.get("blocks") or ()] if isinstance(incident.get("blocks"), list) else []
     return []  # duplicate_batches, memory_imbalance: the ranks are each run's own, in `where`
 
 
@@ -1064,7 +1067,10 @@ def incident_identity(incident: Mapping[str, Any]) -> str:
     incident is: a stall (`job_stalled`, `rank_silent`) by how it stopped, a hang (suspected or
     confirmed) or a lost connection; a stuck collective (`collective_hang`, `collective_desync`)
     by the collective and its process group; `traincheck_violation` by the invariants violated;
-    `duplicate_batches` and `memory_imbalance` by the kind alone.
+    `replica_activation_mismatch` by the blocks whose outputs differ (its launch and group of ranks
+    are each run's own); `duplicate_batches` and `memory_imbalance` by the kind alone. A
+    `routing_entropy_collapse` is named by its routers, without the step it was confirmed at, as
+    the attention kinds are.
     """
     from .evidence import ATTN_KINDS, _incident_identity
 
@@ -1075,7 +1081,7 @@ def incident_identity(incident: Mapping[str, Any]) -> str:
         parts = parts[:2]
     elif kind == "starved_experts" and isinstance(parts, list):
         parts = sorted({json.dumps(part[:2]) for part in parts if isinstance(part, list)})
-    elif kind in ATTN_KINDS and isinstance(parts, list) and len(parts) == 2:
+    elif (kind in ATTN_KINDS or kind == "routing_entropy_collapse") and isinstance(parts, list) and len(parts) == 2:
         parts = parts[1]  # without the step the excursion was confirmed at
     elif isinstance(parts, dict):  # a kind this version does not know
         parts = {k: v for k, v in parts.items() if k not in ("step", "class")}
@@ -1090,18 +1096,22 @@ def _name(item: Any) -> Any:
             return item[key]
     if "expert" in item:
         return {key: item[key] for key in ("layer", "router", "expert") if key in item}
+    if "router" in item:  # a router of a routing entropy collapse: its name, not its numbers
+        return item["router"]
     return dict(item)
 
 
 _WHERE_LISTS = ("overloaded", "dead", "parameters", "modules", "layers", "gradients", "experts", "ranks", "missing_ranks",
-                "violations")
+                "violations", "blocks", "routers")
 
 
 def incident_where(incident: Mapping[str, Any]) -> dict[str, Any]:
     """What an incident names: the MoE layer and router with its experts, and the parameters,
     modules, layers, gradients or experts. For the run's own kinds: the collective and its
     process group, how a stall stopped (`assessment`), the ranks, the ranks missing (never
-    connected, or not in the stuck collective) and the invariants violated. At most eight
+    connected, or not in the stuck collective) and the invariants violated. For an activation
+    mismatch the group of ranks compared and the blocks whose outputs differ; for a routing
+    entropy collapse of more than one router, every router besides the first. At most eight
     names of each list, with the count beyond."""
     kind = incident.get("kind")
     where: dict[str, Any] = {}
@@ -1115,7 +1125,11 @@ def incident_where(incident: Mapping[str, Any]) -> dict[str, Any]:
                 where[key] = value
     if kind in _STALL_KINDS and incident.get("assessment") is not None:
         where["assessment"] = incident["assessment"]
+    if kind == "replica_activation_mismatch" and isinstance(incident.get("group"), list):
+        where["group"] = list(incident["group"])
     for key in _WHERE_LISTS:
+        if key == "routers" and not (isinstance(incident.get(key), list) and len(incident[key]) > 1):
+            continue  # one router is `router` above
         value = incident.get(key)
         names = list(value) if isinstance(value, Mapping) else [_name(i) for i in value] if isinstance(value, list) else None
         if names is None or not (names or key in ("overloaded", "dead")):
@@ -1597,7 +1611,8 @@ def _where_text(where: Mapping[str, Any]) -> str:
                                                f"router {where['router']}" if "router" in where else None) if x))
     for key in ("collective", "group", "assessment"):
         if where.get(key) is not None:
-            parts.append(f"{key} {where[key]}")
+            value = where[key]
+            parts.append(f"{key} {', '.join(map(str, value)) if isinstance(value, list) else value}")
     for key in _WHERE_LISTS:
         if where.get(key):
             more = where.get(f"{key}_count")

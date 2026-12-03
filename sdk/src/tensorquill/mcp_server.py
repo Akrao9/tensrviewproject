@@ -615,18 +615,27 @@ def _name(item: Any) -> Any:
             return item[key]
     if "expert" in item:
         return {key: item[key] for key in ("layer", "router", "expert") if key in item}
+    if "router" in item:  # a router of a routing entropy collapse: its name, not its numbers
+        return item["router"]
     return dict(item)
 
 
 def _where(incident: Mapping[str, Any]) -> dict[str, Any]:
     """What an incident names, in one shape for every kind: the MoE layer and router with its
-    expert numbers (from 1), and the parameters, modules, layers, gradients, experts or ranks.
+    expert numbers (from 1), and the parameters, modules, layers, gradients, experts or ranks; for an
+    activation mismatch the group of ranks compared and the blocks whose outputs differ, and for a
+    routing entropy collapse of more than one router every router besides the first.
     At most `WHERE_NAMES` of each, with the count when there are more."""
     where: dict[str, Any] = {}
     for key in ("layer", "router"):
         if incident.get(key) is not None:
             where[key] = incident[key]
-    for key in ("overloaded", "dead", "parameters", "modules", "layers", "gradients", "experts", "ranks"):
+    if incident.get("kind") == "replica_activation_mismatch" and isinstance(incident.get("group"), list):
+        where["group"] = list(incident["group"])
+    for key in ("overloaded", "dead", "parameters", "modules", "layers", "gradients", "experts", "ranks", "blocks",
+                "routers"):
+        if key == "routers" and not (isinstance(incident.get(key), list) and len(incident[key]) > 1):
+            continue  # one router is `router` above
         value = incident.get(key)
         if isinstance(value, Mapping):
             names = list(value)

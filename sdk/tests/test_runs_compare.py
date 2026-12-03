@@ -1205,6 +1205,39 @@ def test_run_level_incidents_are_the_same_fault_whatever_their_readings_and_wher
     assert cmp._where_text(cmp.incident_where(early)) == "assessment suspected_hang; ranks 0, 1"
 
 
+def test_an_activation_mismatch_and_a_routing_entropy_collapse_are_the_same_fault_at_other_steps_in_two_runs():
+    """`replica_activation_mismatch` is named by the blocks whose outputs differ (its launch, steps, numbers and group of
+    ranks are each run's own, the group in `where`), and `routing_entropy_collapse` by its routers without the step it
+    was confirmed at, so two runs that meet either at other steps share one entry."""
+    mismatch = {"kind": "replica_activation_mismatch", "class": "invariant", "step": 10, "last_step": 12, "steps": 2,
+                "launch": "launch-a", "group": [0, 1], "blocks": ["layer.0", "layer.1"], "blocks_total": 2,
+                "attribution": {"verdict": "inconclusive", "why": "two_ranks"},
+                "numbers": {"layer.0": {"0": {"std": 1.0}}}, "source": "replica_probe"}
+    later = {**mismatch, "step": 50, "last_step": 52, "launch": "launch-b", "group": [2, 3],
+             "numbers": {"layer.0": {"2": {"std": 2.0}}}}
+    collapse = {"kind": "routing_entropy_collapse", "class": "anomaly", "step": 40, "confirmed_step": 44, "router": "r0",
+                "share": 0.2, "routers": [{"router": "r0", "share": 0.2}, {"router": "r1", "share": 0.3}],
+                "routers_total": 2}
+    same = lambda one, two: cmp.incident_identity(one) == cmp.incident_identity(two)  # noqa: E731
+    assert same(mismatch, later) and not same(mismatch, {**later, "blocks": ["layer.1"]})
+    assert same(collapse, {**collapse, "step": 80, "confirmed_step": 84})
+    assert not same(collapse, {**collapse, "routers": [{"router": "r0", "share": 0.2}]})
+    assert cmp.incident_where(mismatch) == {"group": [0, 1], "blocks": ["layer.0", "layer.1"]}
+    assert cmp._where_text(cmp.incident_where(mismatch)) == "group 0, 1; blocks layer.0, layer.1"
+    assert cmp.incident_where(collapse) == {"router": "r0", "routers": ["r0", "r1"]}
+    assert cmp.incident_where({**collapse, "routers": collapse["routers"][:1]}) == {"router": "r0"}
+
+    checked = {"replica_activation_mismatch": {"value": "checked"}, "routing_entropy_collapse": {"value": "checked"}}
+    run_a = {"run_id": "A", "incidents": [collapse], "run_incidents": [mismatch], "incident_groups": [
+        {"incident": collapse, "ranks": [0]}], "kind_checks": checked}
+    run_b = {**run_a, "run_id": "B", "run_incidents": [later], "incident_groups": [
+        {"incident": {**collapse, "step": 80, "confirmed_step": 84}, "ranks": [1]}]}
+    compared = cmp.compare_incidents([{"evidence": run_a, "read_from": {}}, {"evidence": run_b, "read_from": {}}],
+                                     ["A", "B"])
+    assert sorted(e["kind"] for e in compared["entries"]) == ["replica_activation_mismatch", "routing_entropy_collapse"]
+    assert all(e["in"] == ["A", "B"] for e in compared["entries"]) and compared["only_in"] == {"A": [], "B": []}
+
+
 def test_two_runs_that_stalled_the_same_way_at_other_moments_are_one_entry_with_each_runs_ranks(tmp_path):
     store = ranked_store(tmp_path / "store", {run: {0: ([], checks()), 1: ([], checks())} for run in ("run-1", "run-2")})
     for run, seconds in (("run-1", 400.0), ("run-2", 2600.0)):

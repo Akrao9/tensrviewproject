@@ -601,6 +601,7 @@ def test_fit_cuts_the_largest_part_and_leaves_the_original_alone():
         mcp_server.fit({"a": 1}, lambda _: False)
 
 
+
 # --- A run folder with two ranks ------------------------------------------------------------
 
 
@@ -1147,3 +1148,18 @@ def test_a_routing_entropy_collapse_reads_through_the_tools_with_the_routers_sha
     rows = dict(mcp_server._rows("router", "r", records, None))
     assert rows[12]["token_entropy_share"] == pytest.approx(0.3, rel=1e-12) and rows[0]["token_entropy"] == pytest.approx(
         0.8 * math.log(8), rel=1e-12)
+
+
+def test_where_names_an_activation_mismatchs_group_and_blocks_and_every_router_of_an_entropy_collapse():
+    """`where` for the two kinds added last: an activation mismatch names the group of ranks compared and the blocks
+    whose outputs differ (it named nothing), and an entropy collapse of more than one router lists every router beside
+    the first (one router is `router` alone, as before), by name and never with its numbers."""
+    from tensorquill import mcp_server
+
+    mismatch = {"kind": "replica_activation_mismatch", "step": 10, "launch": "l", "group": [0, 1],
+                "blocks": ["layer.0", "layer.1"], "numbers": {"layer.0": {"0": {"std": 1.0}}}}
+    assert mcp_server._where(mismatch) == {"group": [0, 1], "blocks": ["layer.0", "layer.1"]}
+    collapse = {"kind": "routing_entropy_collapse", "step": 40, "router": "r0",
+                "routers": [{"router": "r0", "share": 0.2}, {"router": "r1", "share": 0.3}]}
+    assert mcp_server._where(collapse) == {"router": "r0", "routers": ["r0", "r1"]}
+    assert mcp_server._where({**collapse, "routers": collapse["routers"][:1]}) == {"router": "r0"}
