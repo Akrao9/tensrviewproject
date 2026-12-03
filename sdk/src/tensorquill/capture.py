@@ -3329,8 +3329,11 @@ class Session:
         theirs: one on `meta`, which holds no values, or nested, judged from its device and
         layout alone; or one whose norm raised (float8 on the CPU, say), found by reading the
         rest of its group one at a time. Which parameters, and why, is said once per parameter
-        under `grads_not_read` on the first record written after it was found. A sparse
-        gradient is read from its stored values, as the weight check reads a sparse weight.
+        under `grads_not_read` on the first record written after it was found. A gradient that is
+        not there (None) is passed over here; one cleared or moved before this read, found later
+        from a weight that changed with no gradient (`_moved_without_grad`), goes under
+        `grads_not_read` too. A sparse gradient is read from its stored values, as the weight check
+        reads a sparse weight.
 
         The parameters read are those trainable at `init`, and, unless the session is in the
         router-only mode, one frozen at `init` from its first trainable step. In the router-only
@@ -3411,6 +3414,55 @@ class Session:
         found = {name: why for name, why in self._grad_why.items() if name not in self._grad_why_written}
         self._grad_why_written.update(found)
         return found
+
+    def _moved_without_grad(
+        self, names: Sequence[str], steps: list[int], grad: list[Any] | None, grad_seen: list[bool],
+        weight_seen: list[Any],
+    ) -> dict[int, dict[str, str]]:
+        """Parameters whose weight changed between two weight checks while no gradient was there at any
+        step between them that read gradients, by the index of the record of the later check, for
+        `grads_not_read`. Such a gradient was cleared or moved before it was read: a loop that calls
+        `session.step()` after `zero_grad()`, or a framework that adds `param.grad` into another tensor
+        and sets it to None after backward (Megatron-LM's data-parallel wrapper and its `main_grad`, read
+        from its code, not run). A parameter that gets no gradient for a normal reason (unused in the
+        forward, frozen) is not named: a torch optimizer leaves its weight as it was. Judged only over
+        an interval whose every step read gradients (not with `grads=N` above 1), from the second weight
+        check on, and said once per parameter. A weight changed outside the optimizer with no gradient
+        is named too. A 16-bit weight whose update rounds away does not change, and is not named.
+
+        Called by the writer thread alone (`_decode`), from the block's rows already on the host: no
+        device work and nothing on the training thread. Never raises: on an error it says nothing."""
+        try:
+            state = self.__dict__.get("_unread_moves")
+            if state is None:
+                # Names with a gradient since the last check; whether every step since read gradients;
+                # the last check's step; the names said.
+                state = self._unread_moves = {"had": set(), "every": True, "since": None, "said": set()}
+            found: dict[int, dict[str, str]] = {}
+            for i, step in enumerate(steps):
+                rows = grad[i] if grad is not None and grad_seen[i] else None
+                if rows is None:
+                    state["every"] = False
+                    continue
+                state["had"].update(name for name, row in zip(names, rows) if row[1])
+                if not weight_seen[i] or not rows or len(rows[0]) < 4:
+                    continue
+                since, said = state["since"], state["said"]
+                if state["every"] and since is not None:
+                    # Short: the evidence's reason joins one for each parameter named.
+                    why = f"weight changed with no gradient read at steps {since + 1} to {step} (cleared or moved first)"
+                    moved = {
+                        name: why for name, row in zip(names, rows)
+                        if row[3] == 0 and name not in state["had"] and name not in said
+                        and name not in self._grad_why_written
+                    }
+                    if moved:
+                        said.update(moved)
+                        found[i] = moved
+                state["had"], state["every"], state["since"] = set(), True, step
+            return found
+        except Exception:  # noqa: BLE001
+            return {}
 
     def _index(self, key: tuple[int, ...]) -> torch.Tensor:
         """The positions `key` as an index tensor on the session's device. The `INDEX_CACHE_SIZE`
@@ -6639,6 +6691,10 @@ class Session:
         if grad_why and records:
             # Once for each parameter: why its gradient has no norm in `grad_norms` (`record_grads`).
             records[0]["grads_not_read"] = dict(grad_why)
+        for i, moved in self._moved_without_grad(names, steps, grad, grad_seen, weight_seen).items():
+            # Once for each parameter, on the weight check that found it: a weight that changed with no
+            # gradient read since the check before (`_moved_without_grad`).
+            records[i]["grads_not_read"] = {**records[i].get("grads_not_read", {}), **moved}
         if system and records:
             records[-1]["system"] = system
         if scalar_records:
