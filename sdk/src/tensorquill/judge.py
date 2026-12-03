@@ -12,7 +12,8 @@ child's environment only, passes the server's own lines through unchanged, and r
 this process.
 
 What a report holds (`report_from_evidence`) is what the retired Rust detectors' report held, made from
-`RankJudge.evidence()`, with one key more, `"engine": "python"`. Read back through `read_server_report` and `_report_evidence` it gives the evidence `build_evidence` gives on the same
+`RankJudge.evidence()`, with `"engine": "python"` more, and each incident's `sentence`, which readers of the
+evidence leave out. Read back through `read_server_report` and `_report_evidence` it gives the evidence `build_evidence` gives on the same
 records, but for the keys a report never carried (the per-step samples, the weight trends, the router names
 and sizes and `top_k`, `superseded_rows`, one rank's own `replica`, `memory` in one rank's view) and three
 values a report cannot carry as they are: a NaN or an infinity is `null` (as in the Rust report), a string
@@ -233,6 +234,35 @@ def _context_nulls(incident: dict[str, Any]) -> dict[str, Any]:
     return incident
 
 
+# The longest `sentence` an incident of a report carries, in characters: a longer one is cut to this length, its
+# last character an ellipsis. The summaries' sentences list at most a few names each; this only bounds what a name
+# that is itself very long could make of one.
+SENTENCE_CAP = 1000
+
+
+def incident_sentence(incident: Mapping[str, Any]) -> str | None:
+    """The words a summary gives `incident` (`evidence.incident_line`), at most `SENTENCE_CAP` characters, or None
+    when they cannot be made from it (an incident the describing function cannot read): the report then carries the
+    incident without a sentence, as a report from before the key did, and the rank's report is still made."""
+    try:
+        text = _ev.incident_line(incident)
+    except Exception:  # a sentence that cannot be made must not cost the rank its report
+        return None
+    if not isinstance(text, str):
+        return None
+    return text if len(text) <= SENTENCE_CAP else text[:SENTENCE_CAP - 1] + "…"
+
+
+def _with_sentence(incident: Mapping[str, Any]) -> dict[str, Any]:
+    """The incident as a report carries it: its scalar context made safe (`_context_nulls`) and its `sentence`, made
+    from the evidence's own incident, before any value is made safe for the wire."""
+    out = _context_nulls(dict(incident))
+    sentence = incident_sentence(incident)
+    if sentence is not None:
+        out["sentence"] = sentence
+    return out
+
+
 def report_from_evidence(
     evidence: Mapping[str, Any],
     *,
@@ -253,11 +283,15 @@ def report_from_evidence(
     an overloaded or dead expert (`RankJudge.moe_flagged`).
 
     The incidents are the evidence's own (with `class`, and `scalars` where a step had them), less any read
-    from a status, which a report never holds. `kind_checks` is the evidence's entry for each kind the report
+    from a status, which a report never holds. Each carries `sentence`: the line a summary prints for it
+    (`incident_sentence`), for a reader of the server, which serves the report as it is stored. A reader of the
+    evidence leaves it out (`evidence.read_server_report`): it is made from the incident, so the evidence read back
+    is what `build_evidence` gives and a summary of it makes its lines from the incident (the same words, but for
+    `moe_imbalance` and `starved_experts`, which one rank's summary tells over several lines). `kind_checks` is the evidence's entry for each kind the report
     covers (`SERVER_KINDS`, listed under `checked`), `replica_drift`'s as `build_evidence` gives it for one
     rank; the other kinds are the reader's to work out from the status (`other_kind_checks`). The value is not
     made safe for the wire here: `report_body` does that."""
-    incidents = [_context_nulls(dict(i)) for i in evidence.get("incidents") or ()
+    incidents = [_with_sentence(i) for i in evidence.get("incidents") or ()
                  if isinstance(i, Mapping) and i.get("kind") not in _ev._STATUS_INCIDENT_KINDS]
     checks = evidence.get("kind_checks") or {}
     options: dict[str, Any] = {name: evidence[name] for name in ("overload_threshold", "starve_window", "starve_ratio")

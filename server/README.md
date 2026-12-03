@@ -482,7 +482,9 @@ detectors' report until they were taken out (Nov 30, 2026):
   with `attempt_order` added, so the catalog, `GET .../report` and `/incidents` read it, and the run
   state in `watchdog.json` judges the rank by it. A report behind the rank's newest part is taken and
   reads behind; one before the report held (an earlier attempt, or a lower
-  `last_step`) is `409`.
+  `last_step`) is `409`. Keys the intake does not read are kept as given: each incident of a judge's report
+  carries `sentence`, the line `python -m tensorquill` prints for it (at most 1,000 characters), which
+  `GET .../report` and `/incidents` serve as stored.
 - `PUT /v1/judge/runs/{run_id}/cross-rank`: `{"duplicate_batches", "ranks_compared", "replica"}`,
   written into every status of the run. The run state counts, beside a `replica_drift` from observations,
   each incident under `replica.probe.incidents` (the activation compare's `replica_activation_mismatch`),

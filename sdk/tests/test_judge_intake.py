@@ -353,7 +353,7 @@ class Harness:
             assert status == expect["status"], (status, body)
             if status == 200:
                 found = json.loads(body)
-                for key in ("last_step", "engine", "attempt_order"):
+                for key in ("last_step", "engine", "attempt_order", "incidents"):
                     if key in expect:
                         assert found.get(key) == expect[key], (key, found)
                 if "behind" in expect:
@@ -364,8 +364,12 @@ class Harness:
             deadline = time.monotonic() + WAIT
             while True:
                 status, _, body = self.send("GET", f"/v1/runs/{self.run}/incidents", auth="none")
-                found = sorted([i["rank"], i["kind"]] for i in json.loads(body)["incidents"]) if status == 200 else None
+                entries = json.loads(body)["incidents"] if status == 200 else None
+                found = sorted([i["rank"], i["kind"]] for i in entries) if entries is not None else None
                 if found == step["expect"]["kinds"]:
+                    if "sentences" in step["expect"]:
+                        said = sorted(([i["rank"], i["kind"], i.get("sentence")] for i in entries), key=json.dumps)
+                        assert said == step["expect"]["sentences"], said
                     break
                 assert time.monotonic() < deadline, (status, body)
                 time.sleep(0.1)

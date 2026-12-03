@@ -8,7 +8,8 @@ would store it, beside empty files named as the rank's parts.
 The keys a report does not carry, as the Rust report did not (`NOT_CARRIED`), and the values it cannot carry as
 they are (a NaN or an infinity is null, as in the Rust report, which `differences` allows; a lone surrogate is
 U+FFFD; an integer a double cannot hold is null) are pinned here too, with the cross-rank object (J6) against the
-Python functions it is made with.
+Python functions it is made with, and each incident's `sentence`: the line the summaries print for it, which a report
+carries for readers of the server and readers of the evidence leave out.
 """
 
 from __future__ import annotations
@@ -496,3 +497,103 @@ def test_an_incidents_file_that_is_not_utf8_reads_unreadable(tmp_path):
     (folder / "incidents.json").write_bytes(b'{"schema_version": 1, "source": "\xff\xfe"}')
     look = ev.read_server_report(folder)
     assert (look["state"], look["reason"]) == ("unreadable", "incidents.json is not UTF-8 text")
+
+
+# --- each incident's sentence ----------------------------------------------------------------------
+# A report gives each incident the line a summary prints for it (`sentence`), for readers of the server, which serves
+# the report as stored; readers of the evidence leave it out (the read-back tests above hold that, since each report
+# there carries sentences).
+
+_MOE_KINDS = ("moe_imbalance", "starved_experts")
+
+
+def _every_rank_set() -> list[tuple[str, list[dict]]]:
+    sets = [(where, own) for where, records in sorted(RECORD_LISTS.items()) for own in _by_rank(records).values()]
+    sets += [(name, own) for name in _golden_names() for own in _by_rank(_golden(name)).values()]
+    return [(where, own) for where, own in sets if _usable(own)]
+
+
+def test_each_incident_of_a_report_carries_the_line_the_summaries_print_for_it():
+    """Over every golden record set and fixture list, each incident a report holds has `sentence`: the line one rank's
+    summary prints for it, and for every kind the line the all-ranks summary prints for its group (one rank, so no
+    rank's numbers are named). `moe_imbalance` and `starved_experts` have the all-ranks line, which is one line
+    made from the incident: one rank's summary tells them over several lines with the routers' samples."""
+    kinds, wrong = set(), []
+    for where, records in _every_rank_set():
+        judge = ev.RankJudge(samples=False)
+        judge.feed(records)
+        evidence = judge.evidence()
+        report = jd.report_from_evidence(evidence, attempt=1, last_step=0, steps=judge.count)
+        rank_lines = set(ev.incident_summary(evidence).splitlines())
+        combined = ev.combine_rank_evidence({evidence.get("rank") or 0: evidence})
+        group_lines = set(ev.incident_summary({**combined, "view": ev.ALL_RANKS_VIEW}).splitlines())
+        for incident in report["incidents"]:
+            kinds.add(incident["kind"])
+            sentence = incident.get("sentence")
+            if not isinstance(sentence, str) or f"  - {sentence}" not in group_lines:
+                wrong.append((where, incident["kind"], sentence))
+            elif incident["kind"] not in _MOE_KINDS and sentence not in rank_lines:
+                wrong.append((where, incident["kind"], sentence))
+    assert wrong == []
+    # The fixture lists alone hold no starved_experts or memory_growth; the golden record sets (read through pyarrow) do.
+    assert {"grad_spike", "moe_imbalance", "replica_drift", "non_finite"} <= kinds
+    assert not HAS_PYARROW or {"starved_experts", "memory_growth"} <= kinds
+
+
+def test_a_sentence_is_made_from_the_incident_before_its_values_are_made_safe():
+    """A NaN in an incident is null on the wire, and its sentence keeps the words made from the evidence's value."""
+    incident = {"kind": "non_finite", "step": 3, "layers": ["a"], "gradients": [], "scalars": {"loss": {"value": math.nan}}}
+    report = jd.report_from_evidence({"run_id": "r", "rank": 0, "incidents": [incident]}, attempt=1, last_step=3, steps=4)
+    back = json.loads(jd.report_body(report))["incidents"][0]
+    assert back["sentence"] == ev.incident_line(incident) == "NaN or Inf at step 3 in a"
+    assert back["scalars"] == {"loss": {"value": None}}
+
+
+def test_a_sentence_is_cut_at_its_cap_with_an_ellipsis_and_is_safe_for_the_wire():
+    """A sentence longer than `SENTENCE_CAP` characters is cut to that length, its last character an ellipsis; one at
+    the cap is whole; a lone surrogate in it is U+FFFD on the wire."""
+    cap = jd.SENTENCE_CAP
+    assert cap == 1000
+    head = "NaN or Inf at step 3 in "
+    long = {"kind": "non_finite", "step": 3, "layers": ["x" * 5000], "gradients": []}
+    exact = {"kind": "non_finite", "step": 3, "layers": ["y" * (cap - len(head))], "gradients": []}
+    odd = {"kind": "non_finite", "step": 3, "layers": ["a" + chr(0xDC80)], "gradients": []}
+    report = jd.report_from_evidence({"run_id": "r", "rank": 0, "incidents": [long, exact, odd]}, attempt=1,
+                                     last_step=3, steps=4)
+    back = json.loads(jd.report_body(report))["incidents"]
+    assert len(back[0]["sentence"]) == cap and back[0]["sentence"] == (head + "x" * 5000)[:cap - 1] + "…"
+    assert back[1]["sentence"] == head + "y" * (cap - len(head)) and len(back[1]["sentence"]) == cap
+    assert back[2]["sentence"] == head + "a" + chr(0xFFFD)
+
+
+def test_an_incident_the_describing_function_cannot_read_is_reported_without_a_sentence():
+    """A sentence that cannot be made (here an incident without the keys its line reads) leaves the key out of that
+    incident only; the rank's report is still made."""
+    broken = {"kind": "grad_spike", "step": 3}
+    good = {"kind": "non_finite", "step": 4, "layers": ["a"], "gradients": []}
+    report = jd.report_from_evidence({"run_id": "r", "rank": 0, "incidents": [broken, good]}, attempt=1, last_step=4,
+                                     steps=5)
+    assert [("sentence" in i) for i in report["incidents"]] == [False, True]
+    assert report["incidents"][0] == broken
+
+
+def test_a_report_with_or_without_sentences_reads_back_the_same(tmp_path):
+    """A reader of the evidence leaves each `sentence` out, so a report from a judge without the key (an older one)
+    and one with it read back to the same report and evidence."""
+    records = next(own for _, own in _every_rank_set() if len(_judged(own)[0]["incidents"]) >= 2)
+    report, attempt, last, order = _judged(records)
+    assert all("sentence" in i for i in report["incidents"])
+    older = {**report, "incidents": [{k: v for k, v in i.items() if k != "sentence"} for i in report["incidents"]]}
+    looks = []
+    for name, made in (("with", report), ("without", older)):
+        folder = tmp_path / name / "runs" / str(report["run_id"]) / f"rank={report['rank']}"
+        (folder / f"attempt={attempt}").mkdir(parents=True)
+        (folder / f"attempt={attempt}" / f"part-{0:08}-{last:08}.parquet").write_bytes(b"")
+        (folder / "attempts.json").write_text(json.dumps({"attempts": [{"attempt": a} for a in order]}), encoding="utf-8")
+        (folder / "incidents.json").write_bytes(jd.report_body(made))
+        look = ev.read_server_report(folder)
+        assert look["state"] == "current"
+        looks.append((look["report"], ev._report_evidence(folder, look, None)))
+    assert looks[0][0] == looks[1][0]
+    assert looks[0][1]["incidents"] == looks[1][1]["incidents"]
+    assert not any("sentence" in i for i in looks[0][1]["incidents"])

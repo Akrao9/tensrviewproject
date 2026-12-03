@@ -687,7 +687,7 @@ impl Harness {
                 assert_eq!(i64::from(answer.status), expect["status"].as_i64().unwrap(), "{what}");
                 if answer.status == 200 {
                     let found = answer.json();
-                    for key in ["last_step", "engine", "attempt_order"] {
+                    for key in ["last_step", "engine", "attempt_order", "incidents"] {
                         if expect.get(key).is_some() {
                             assert_eq!(found[key], expect[key], "{key}: {found}");
                         }
@@ -713,6 +713,16 @@ impl Harness {
                         Value::Array(pairs)
                     });
                     if found.as_ref() == Some(&step["expect"]["kinds"]) {
+                        if let Some(sentences) = step["expect"].get("sentences") {
+                            let mut said: Vec<Value> = answer.json()["incidents"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|incident| json!([incident["rank"], incident["kind"], incident["sentence"]]))
+                                .collect();
+                            said.sort_by_key(|entry| entry.to_string());
+                            assert_eq!(&Value::Array(said), sentences, "{what}");
+                        }
                         break;
                     }
                     assert!(began.elapsed() < WAIT, "{what}: {found:?}");

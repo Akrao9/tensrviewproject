@@ -171,6 +171,13 @@ SETTINGS_OBJECT = {
 }
 DUPLICATES = {"step": 3, "ranks": [0, 1], "duplicated_steps": 1, "ranks_compared": [0, 1]}
 JUDGE_WORDS = "its reports come from the judge"
+# What a judge's report gives each incident as `sentence` (`judge.report_from_evidence`): the line a summary prints for
+# it, here as long as the judge lets one be (1,000 characters, the last an ellipsis), with text that is not ASCII.
+SENTENCE = ("Gradient spike at step 3: the total norm, 41.2, was 37.5× its median, most in "
+            + "layers.0.weight, " * 80)[:999] + "…"
+SENTENCES = [{"kind": "grad_spike", "step": 3, "sentence": SENTENCE},
+             {"kind": "grad_spike", "step": 5, "sentence": "Gradient spike at step 5"},
+             {"kind": "non_finite", "step": 4}]
 
 CASES = [
     # --- I1: on only with a token ---------------------------------------------------------------------------------
@@ -262,6 +269,23 @@ CASES = [
                watchdog(state="unhealthy", unknown_ranks=[1], reason_has=JUDGE_WORDS),
                put(rank=1),
                watchdog(state="unhealthy", unknown_ranks=[])]},
+    {"name": "incident_sentences_are_taken_and_served_as_given", "rules": ["I3"],
+     "why": "An incident's `sentence` is a key the intake does not read: a report that gives it to some incidents and"
+            " not to others is taken, served by GET .../report as given, and by /incidents with the first incident of"
+            " each kind as it is, also after a restart; a report from a judge without the key reads as before.",
+     "server": {"token": "ok", "no_detect": True},
+     "steps": [put(report=report(incidents=SENTENCES)),
+               {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "incidents": SENTENCES}},
+               {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"], [0, "non_finite"]],
+                                              "sentences": [[0, "grad_spike", SENTENCE], [0, "non_finite", None]]}},
+               {"do": "restart", "token": "ok"},
+               {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "incidents": SENTENCES}},
+               {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"], [0, "non_finite"]],
+                                              "sentences": [[0, "grad_spike", SENTENCE], [0, "non_finite", None]]}},
+               put(rank=1, report=report(incidents=[{"kind": "non_finite", "step": 4}])),
+               {"do": "incidents", "expect": {"kinds": [[0, "grad_spike"], [0, "non_finite"], [1, "non_finite"]],
+                                              "sentences": [[0, "grad_spike", SENTENCE], [0, "non_finite", None],
+                                                            [1, "non_finite", None]]}}]},
     {"name": "same_report_again_replaces", "rules": ["I5"],
      "why": "The same (attempt, last_step) again replaces what is held.",
      "server": {"token": "ok", "no_detect": True},
@@ -528,7 +552,8 @@ def main() -> None:
             " the status, the error's `code`, and text its message `names`. `request` sends `method` to `path`"
             " ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`,"
             " `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`,"
-            " `attempt_order` when given) and `incidents` (GET /v1/runs/{run}/incidents: [rank, kind] pairs, sorted)"
+            " `attempt_order`, `incidents` when given) and `incidents` (GET /v1/runs/{run}/incidents: `kinds`, [rank,"
+            " kind] pairs, sorted; with `sentences`, also [rank, kind, the entry's `sentence` or null], sorted)"
             " read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`,"
             " run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`:"
             " text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there,"

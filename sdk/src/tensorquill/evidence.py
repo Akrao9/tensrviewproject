@@ -5992,6 +5992,11 @@ def read_server_report(
         or not isinstance(report.get("incidents"), list) or _whole_attempt(report.get("attempt")) is None
     ):
         return result("unusable", "incidents.json is not a report this version can read")
+    # An incident's `sentence` (a judge's report gives each one, `judge.report_from_evidence`) is the line a summary
+    # prints for it (`incident_line`), for readers of the server: left out here, so every reader of the report has
+    # the incident as `build_evidence` gives it and makes its words from it. A report without the key reads the same.
+    report["incidents"] = [{k: v for k, v in i.items() if k != "sentence"} if isinstance(i, dict) else i
+                           for i in report["incidents"]]
     if f"rank={report.get('rank')}" != folder.resolve().name or str(report.get("run_id")) != folder.resolve().parent.name:
         return result("unusable", f"incidents.json is for run {report.get('run_id')!r} rank {report.get('rank')!r}, not this folder")
     absent = [kind for kind in SERVER_KINDS if kind not in (report.get("checked") or ())]
@@ -12628,24 +12633,32 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
     return "\n".join([*lines, *notes])
 
 
-def _group_line(group: Mapping[str, Any]) -> str:
-    """One incident group as a sentence, from the first rank's incident."""
-    incident = group["incident"]
-    kind = group["kind"]
+def incident_line(incident: Mapping[str, Any]) -> str:
+    """The line a summary gives one incident: `_describe`'s sentence, or "Incident at step N: kind" for a kind it has
+    no sentence for, as in every summary; for `moe_imbalance` and `starved_experts`, which one rank's summary tells
+    with the routers' samples over several lines, the one line the all-ranks summary gives them. Made from the
+    incident alone. Each incident of a judge's report carries it as `sentence` (`judge.report_from_evidence`)."""
+    kind = incident["kind"]
     if kind == "moe_imbalance":
         overloaded = ", ".join(str(e) for e in incident.get("overloaded", ())[:6]) or "none"
         dead = ", ".join(str(e) for e in incident.get("dead", ())[:6]) or "none"
-        when = (f"collapsed since step {group['step']}, reportable at step {incident['reportable_step']}"
+        when = (f"collapsed since step {incident.get('step')}, reportable at step {incident['reportable_step']}"
                 if incident.get("since_start") and incident.get("reportable_step") is not None
-                else f"at step {group['step']}")
+                else f"at step {incident.get('step')}")
         text = (f"MoE imbalance {when}, layer {incident.get('layer', 0):02}:"
                 f" overloaded experts {overloaded}; dead experts {dead}")
     elif kind == "starved_experts":
         experts = incident.get("experts", ())
-        text = (f"Starved experts from step {group['step']}: {len(experts)} in all, first "
+        text = (f"Starved experts from step {incident.get('step')}: {len(experts)} in all, first "
                 + ", ".join(f"layer {e['layer']:02} expert {e['expert']}" for e in experts[:3]))
     else:
-        text = _describe(incident) or f"Incident at step {group['step']}: {kind}"
+        text = _describe(incident) or f"Incident at step {incident.get('step')}: {kind}"
+    return text
+
+
+def _group_line(group: Mapping[str, Any]) -> str:
+    """One incident group as a sentence, from the first rank's incident."""
+    text = incident_line(group["incident"])
     if group["numbers_differ"] and len(group["ranks"]) > 1:
         text += f" (rank {group['incident_rank']}'s numbers)"
     return text

@@ -1,6 +1,7 @@
 """The judge worker against a real server (one-engine contract J2 to J8): `python -m tensorquill serve` over a
 records folder (the folder route), the server as its child and the judge in the command's process. What the server then shows of each rank, through `GET .../report`, `GET .../incidents` and the Python
-store readers, is `build_evidence` on the rank's file; the run's cross-rank object in `watchdog.json` is what the
+store readers, is `build_evidence` on the rank's file, each incident through the read API with the line a summary
+prints for it as `sentence`; the run's cross-rank object in `watchdog.json` is what the
 Python functions give on the files; a resume is one rebuild; a run judged before a restart is not judged again;
 and a kill of the command, its server or both, while the run keeps writing, loses nothing and stores no step
 twice. Each test starts its own command, and is skipped without the binary or pyarrow.
@@ -144,7 +145,21 @@ def _rank_differences(served: Served, run: str, rank: int, file: Path) -> list[s
     if code != 200 or served_report != stored:
         found.append(f"{run} rank {rank}: GET .../report gave {code}, not the stored incidents.json")
     own = [i for i in want["incidents"] if i["kind"] not in ev._STATUS_INCIDENT_KINDS]
-    found += differences(ev.json_safe(own), _nulled(stored["incidents"]), f"{run} rank {rank} GET .../report incidents")
+    # Each incident's `sentence` is the line a summary prints for the incident build_evidence gives; the rest of the
+    # incident is build_evidence's.
+    said = [i.get("sentence") for i in stored["incidents"]]
+    if len(said) != len(own) or said != [ev.incident_line(i) for i in own]:
+        found.append(f"{run} rank {rank} GET .../report sentences {said}")
+    bare = [{k: v for k, v in i.items() if k != "sentence"} for i in stored["incidents"]]
+    found += differences(ev.json_safe(own), _nulled(bare), f"{run} rank {rank} GET .../report incidents")
+    # GET .../incidents: the first incident of each kind, with its sentence as stored.
+    code, listed = served.get(f"/v1/runs/{run}/incidents")
+    firsts = {}
+    for incident in stored["incidents"]:
+        firsts.setdefault(incident["kind"], incident.get("sentence"))
+    served_said = {e["kind"]: e.get("sentence") for e in listed.get("incidents", ()) if e.get("rank") == rank}
+    if code != 200 or served_said != firsts:
+        found.append(f"{run} rank {rank}: GET .../incidents sentences {served_said}, not {firsts}")
     found += differences({k: want["kind_checks"][k] for k in ev.SERVER_KINDS}, stored["kind_checks"],
                          f"{run} rank {rank} GET .../report kind_checks")
     return found

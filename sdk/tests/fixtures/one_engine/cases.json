@@ -1,6 +1,6 @@
 {
  "contract": "ONE_ENGINE_CONTRACT.md, section 3 (I1 to I8)",
- "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order` when given) and `incidents` (GET /v1/runs/{run}/incidents: [rank, kind] pairs, sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped. A `put_report` with `within` expects its answer within that many seconds. `raw` sends `method` to `path` with no Authorization and no Connection header, reads the answer by its Content-Length, and expects its `status`, `Allow` header (`allow`, null for none), error `code` (null for none) and `Connection` header (null for none). `pipelined` sends `first` (with the token when its `auth` is \"token\") and `GET /v1/status` in one write and expects both statuses. `cut_body` starts a report PUT of the usual body's length and sends its first 50 bytes (`chunked_*`: as one chunk of the whole length), then closes (`close`), half-closes and reads the answer (`half_close`), waits a second and closes (`wait_close`), or reads the answer (`silent`); `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored; `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds, having written `line` once. `raw_hex` is a body given as hex (its `fault` or `neighbour` says what it holds); a `report` step with `strict` also reads the body with a strict JSON parser (no NaN or infinity, no number a double does not hold, every string valid UTF-8). `split_half_close` sends, `repeat` times on fresh connections, a rank 0 report PUT's head, then (20 ms later) its body holding \"n\": the try's number, then a half-close, and expects every answer to be `expect`; with `stored`, the stored incidents.json holds that try's \"n\" after each.",
+ "how_to_read": "Each case starts the built tensorquill-server on a records folder of its own (`--records`, `--store`, `--http-listen 127.0.0.1:0`, `--watchdog-seconds 0.3`, `--flush-seconds 0.2`, `--no-detect` when `server.no_detect`, no `--http-listen` when `server.http` is false, a viewer's flags when `server.viewer`), with TENSORQUILL_JUDGE_TOKEN set to `token` (`server.token` \"ok\"), to its first 31 characters (\"short\"), or not set (null). The folder holds `run`'s ranks 0 and 1 as `<run>.rank<rank>.jsonl`, `steps` lines each from `record` ({rank} and {step} the numbers), with `end_marker` as `<run>.rank<rank>.end.json` when `server.finished` ({records_bytes} the file's size), and the case begins once both ranks' parts are stored. A case with `refused` expects the start to fail with a line holding that text. `steps` run in order: `put_report` PUTs `report` (rank `rank`, attempt 1, last_step the last stored step, no incidents, empty not_checked and kind_checks, `engine` \"python\") with the step's `report` changes over it (\"$drop\" leaves a key out), or `raw` as the body, to the path of `path_run` (default `run`) and `path_rank` (default `rank`); `put_cross_rank` PUTs `object`; `auth` is \"token\" (default), \"none\", \"wrong\" (`wrong_token`), \"basic\" (the token under Basic) or \"lower_bearer\" (scheme \"bearer\"); `host` and `origin` set those headers. `expect`: the status, the error's `code`, and text its message `names`. `request` sends `method` to `path` ({run} is `run`); `declared_length` sends a PUT head with that Content-Length and no body. `v1_status`, `report` (GET .../ranks/{rank}/report: status, and `last_step`, `behind` (absent reads false), `engine`, `attempt_order`, `incidents` when given) and `incidents` (GET /v1/runs/{run}/incidents: `kinds`, [rank, kind] pairs, sorted; with `sentences`, also [rank, kind, the entry's `sentence` or null], sorted) read the API; `watchdog` reads runs/{run}/watchdog.json until it holds what is expected (`summary`, run_state's `state`, `unknown_ranks`: the ranks of its `ranks_unknown` reason or [], `reason_has`: text of that reason, `ranks_compared`, `replica` and `duplicate_batches`: whether the key is there, `incident_kinds`: the status's incidents as [kind, class]), for at most 15 s. `restart` stops the server with SIGTERM and starts it again with `token`, keeping watchdog.json's bytes as the stop left them, and `watchdog_kept` waits `seconds` and expects those bytes unchanged; `stop` and `start` do the two halves; `block_report` puts a folder where the rank's incidents.json goes (its write then fails) and `unblock_report` removes it; `edit_stored_report` sets keys of the stored incidents.json while the server is stopped. A `put_report` with `within` expects its answer within that many seconds. `raw` sends `method` to `path` with no Authorization and no Connection header, reads the answer by its Content-Length, and expects its `status`, `Allow` header (`allow`, null for none), error `code` (null for none) and `Connection` header (null for none). `pipelined` sends `first` (with the token when its `auth` is \"token\") and `GET /v1/status` in one write and expects both statuses. `cut_body` starts a report PUT of the usual body's length and sends its first 50 bytes (`chunked_*`: as one chunk of the whole length), then closes (`close`), half-closes and reads the answer (`half_close`), waits a second and closes (`wait_close`), or reads the answer (`silent`); `expect` then gives the answer's status and how soon it must come. `stall` leaves `count` such PUTs stalled and open; `append` adds `steps` lines to the rank's records and waits until they are stored; `stop_while_stalled` stops the server with SIGTERM and expects it to exit 0 within `within` seconds, having written `line` once. `raw_hex` is a body given as hex (its `fault` or `neighbour` says what it holds); a `report` step with `strict` also reads the body with a strict JSON parser (no NaN or infinity, no number a double does not hold, every string valid UTF-8). `split_half_close` sends, `repeat` times on fresh connections, a rank 0 report PUT's head, then (20 ms later) its body holding \"n\": the try's number, then a half-close, and expects every answer to be `expect`; with `stored`, the stored incidents.json holds that try's \"n\" after each.",
  "run": "judge-run",
  "steps": 10,
  "record": {
@@ -592,6 +592,201 @@
      "expect": {
       "state": "unhealthy",
       "unknown_ranks": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "incident_sentences_are_taken_and_served_as_given",
+   "rules": [
+    "I3"
+   ],
+   "why": "An incident's `sentence` is a key the intake does not read: a report that gives it to some incidents and not to others is taken, served by GET .../report as given, and by /incidents with the first incident of each kind as it is, also after a restart; a report from a judge without the key reads as before.",
+   "server": {
+    "token": "ok",
+    "no_detect": true
+   },
+   "steps": [
+    {
+     "do": "put_report",
+     "rank": 0,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "incidents": [
+       {
+        "kind": "grad_spike",
+        "step": 3,
+        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+       },
+       {
+        "kind": "grad_spike",
+        "step": 5,
+        "sentence": "Gradient spike at step 5"
+       },
+       {
+        "kind": "non_finite",
+        "step": 4
+       }
+      ]
+     }
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "grad_spike",
+        "step": 3,
+        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+       },
+       {
+        "kind": "grad_spike",
+        "step": 5,
+        "sentence": "Gradient spike at step 5"
+       },
+       {
+        "kind": "non_finite",
+        "step": 4
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ],
+       [
+        0,
+        "non_finite"
+       ]
+      ],
+      "sentences": [
+       [
+        0,
+        "grad_spike",
+        "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+       ],
+       [
+        0,
+        "non_finite",
+        null
+       ]
+      ]
+     }
+    },
+    {
+     "do": "restart",
+     "token": "ok"
+    },
+    {
+     "do": "report",
+     "rank": 0,
+     "expect": {
+      "status": 200,
+      "last_step": 9,
+      "incidents": [
+       {
+        "kind": "grad_spike",
+        "step": 3,
+        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+       },
+       {
+        "kind": "grad_spike",
+        "step": 5,
+        "sentence": "Gradient spike at step 5"
+       },
+       {
+        "kind": "non_finite",
+        "step": 4
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ],
+       [
+        0,
+        "non_finite"
+       ]
+      ],
+      "sentences": [
+       [
+        0,
+        "grad_spike",
+        "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+       ],
+       [
+        0,
+        "non_finite",
+        null
+       ]
+      ]
+     }
+    },
+    {
+     "do": "put_report",
+     "rank": 1,
+     "expect": {
+      "status": 204
+     },
+     "report": {
+      "incidents": [
+       {
+        "kind": "non_finite",
+        "step": 4
+       }
+      ]
+     }
+    },
+    {
+     "do": "incidents",
+     "expect": {
+      "kinds": [
+       [
+        0,
+        "grad_spike"
+       ],
+       [
+        0,
+        "non_finite"
+       ],
+       [
+        1,
+        "non_finite"
+       ]
+      ],
+      "sentences": [
+       [
+        0,
+        "grad_spike",
+        "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+       ],
+       [
+        0,
+        "non_finite",
+        null
+       ],
+       [
+        1,
+        "non_finite",
+        null
+       ]
+      ]
      }
     }
    ]
