@@ -146,9 +146,13 @@ tail -n 15 $OUT/$name.log
 ```
 
 ```python
-# cell 6c: after the pilots: put the rounds they give in N and N_TE
+# cell 6c: after the pilots: put the rounds they give in N and N_TE. They are put in the environment: a `!` line that
+# names $OUT, which Python does not hold, reaches the shell with no Python variable filled in, so `$N` set only in
+# Python arrives empty (Dec 3, 2026, on Colab: `--rounds` got no number and overhead-routers exited 2 before any round)
+import os
 N, N_TE = 0, 0
 assert N and N_TE
+os.environ["N"], os.environ["N_TE"] = str(N), str(N_TE)
 !echo "overhead rounds $N, token-entropy rounds $N_TE" >> $OUT/ENVIRONMENT.txt
 !bash /content/run.sh overhead-routers python examples/overhead_harness.py --out $OUT/overhead-routers --model granite --rounds $N
 !bash /content/run.sh overhead-entropy /content/te-env/bin/python examples/overhead_harness.py --out $OUT/overhead-entropy --model granite --arm-set token_entropy --rounds $N_TE
@@ -160,7 +164,7 @@ assert N and N_TE
 !cd /content/tensrviewproject && tar czf /content/v1-gpu-results.tgz tensorquill-out && ls -la /content/v1-gpu-results.tgz
 ```
 
-- **Run once, in an earlier form:** the cells pinned to `a2e652d` (Nov 23). **Never run:** cells 2b, 6b and 6c, the `smoke-overhead`, `smoke-pinned-flush` and `smoke-token-entropy` lines, and `routing-entropy` and the `pinned-flush` lines of cell 5. They are the lines of sections 0 to 2 with the wrapper as a file. `--collapse-layer 12` is the layer of the earlier Colab runs.
+- **Run once, in an earlier form:** the cells pinned to `a2e652d` (Nov 23). **Run for the first time on Dec 2 and 3, 2026** (section 1 has the results): cells 2b, 6b and 6c, the `smoke-overhead`, `smoke-pinned-flush` and `smoke-token-entropy` lines, and `routing-entropy` and the `pinned-flush` lines of cell 5. **Of cell 6c, `overhead-entropy` was not run:** its pilot needs 2,435 rounds. They are the lines of sections 0 to 2 with the wrapper as a file. `--collapse-layer 12` is the layer of the earlier Colab runs.
 - **`smoke-gate-granite` takes `--mode default`** because at `a2e652d` it exited 1 on this model's CUDA-graph recording, capture off included; the scored `granite-gate-4arm` line keeps `reduce-overhead`.
 - **The compile modes.** `granite-gate-4arm` (`reduce-overhead`, CUDA graphs) is the preregistered gate: all four criteria. `granite-gate-default` and `granite-gate-autotune-nocg` (Inductor without CUDA graphs) are judged on overhead, graph breaks and recompiles, with the CUDA-graph line "not checked", so their status is `not_proven` at best, never `pass`. `granite-gate-eager` has no compiler: its overhead is measured and written, and its status is `dry_run`. Each mode's result names its mode; a figure from one mode is never quoted as another's. **Not run: `max-autotune` with CUDA graphs.** The harness counts CUDA-graph skips for `reduce-overhead` only, so that mode would need a change to the script and another gate. `max-autotune-no-cudagraphs` can take long to compile: raise `--arm-timeout` if an arm passes an hour.
 - **NeuralDBG:** the cells take it from pip; with a clone instead, add `--neuraldbg-path <clone>` to the two gate lines. If neither is there the arm reads `not_run`, which is recorded and never passed.
@@ -239,7 +243,18 @@ run smoke-token-entropy  python examples/overhead_harness.py --out $OUT/smoke/to
 | `granite-gate-4arm` (`reduce-overhead`) not measurable: capture off fails in CUDA-graph recording | Reads not proven, exit 3, since the Nov 26 amendment |
 | `granite-gate-default` and `granite-gate-autotune-nocg` failed on overhead: +4.84% and +5.34% at `a2e652d`; +2.06% and +2.90% at `ec089de` (router counts in int32) | The overhead line is now scored by `overhead_harness.py` (section 2). No breaks or recompiles of TensorQuill's in either run |
 
-Never run on a GPU: everything after `ec089de` (the one-engine change, K2, K3, the 16-bit rule, the keepalive and the other Dec 1 and 2 fixes), so rerun the whole set on the pinned commit.
+**Run again on Dec 2 and 3, 2026** (the bug list's section 48; `tensorquill-out/v1-gpu-89a1884/`, `v1-gpu-87dbd39/`; A100-SXM4-80GB, PyTorch 2.14.1+cu130, transformers 5.23.0, and 5.12.1 in the second environment; the 83 rounds on an A100-SXM4-40GB). Evidence for those two commits only.
+
+| Cells | Result |
+|---|---|
+| Cell 5 at `89a1884` | 17 of 17 lines exit 0. `seeded-healthy` and `system-check` (70 of 70 checks) pass now. First GPU runs: `routing-entropy` (collapse found at step 250, where it was seeded), the two `pinned-flush` lines (flush steps 116 ms pinned against 195 ms blocking; 1,191 against 1,894 ms on the large model; records equal), and in `compile-gate-toy` the token entropy and `routers="auto"` checks under `reduce-overhead` with no break, recompile or CUDA-graph skip |
+| Cell 6 at `87dbd39` | 7 lines exit 0. `granite-gate-4arm` exit 3 as before (capture off fails in CUDA-graph recording); `granite-gate-default` and `granite-gate-autotune-nocg` exit 3, `not_proven`, with 0 graph breaks and 0 recompiles; `granite-collapse` full capture +3.80% |
+| `overhead-pilot` (6 rounds) | routers +1.95% [-0.36%, +3.00%], cannot tell; paired SD 1.12%; **N = 83** |
+| **`overhead-routers` (83 rounds, A100 40GB)** | **Exit 1: routers +1.53% [+1.29%, +1.87%] against the 1% limit, not met.** The two capture-off arms agree (-0.13% [-0.32%, +0.01%]); GPU exclusive |
+| `overhead-grads` (6 rounds) | Exit 3: `grads-50` +2.13% [+0.21%, +2.69%]; this noise needs 43 rounds |
+| `entropy-pilot` (6 rounds, second environment) | Cannot tell; paired SD 3.04%, so 2,435 rounds for the 0.5% limit. **`overhead-entropy` was not run and cannot be as written.** On transformers 5.12.1 Granite's own code breaks the graph 6 times in every arm, capture off included |
+
+Never run on a GPU: nanochat, `overhead-entropy`, and everything after `87dbd39`.
 
 | Name | Command | Expected | CPU |
 |---|---|---|---|
@@ -412,7 +427,7 @@ After the runs, on the same revision: the audit's fifth pass over the captures i
 
 - **Order:** the single-GPU set first (its smoke cells, then its scored cells on the pinned CI-green SHA); the two- and eight-GPU sets when that runtime exists.
 - **Ready to execute as written:** sections 0 to 6.
-- **Written and never executed anywhere, so the first GPU run is also the harness's first run (section 0 smokes each):** `overhead_harness.py`, `pinned_flush_check.py` and the routing-entropy case on CUDA; the second environment; nanochat; the real fault-injection campaign and the entry script's `environment()` on CUDA. (Lightning FSDP, the `Trainer` under DDP and NCCL's dump on timeout ran on two L40S at `ec089de`: the bug list's section 18.)
+- **First run on a GPU on Dec 2 and 3, 2026:** `overhead_harness.py`, `pinned_flush_check.py` and the routing-entropy case on CUDA; the second environment. **Written and never executed anywhere, so the first GPU run is also the harness's first run (section 0 smokes each):** nanochat; the real fault-injection campaign and the entry script's `environment()` on CUDA. (Lightning FSDP, the `Trainer` under DDP and NCCL's dump on timeout ran on two L40S at `ec089de`: the bug list's section 18.)
 - **Owed on one GPU, with no line here:** Spike recall of `grads=N`. Flush steps of `pinned_flush=True` against the blocking flush in `overhead_harness.py`. The GPU cost of the head probe (K4) and of `system=True` and `data_wait=True` (Group C). The `lr` tensor on CUDA. Real FlashAttention (SDK-16). Linux cost of syncing local parts to disk (a server measurement, not a GPU one).
 - **Not possible on one GPU:** the activation compare across ranks, SyncBatchNorm, `nn.DataParallel`, FSDP2, a model split across GPUs, Megatron under tensor parallel, anything over NCCL. The plan puts step 1's session on a two-GPU machine for these.
 - **Needs the author first:** the pinned commit; the GPU; the rounds N, from the pilots; the job of section 8; which of section 7's cases need a GPU.
