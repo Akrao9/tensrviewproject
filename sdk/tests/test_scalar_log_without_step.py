@@ -221,6 +221,43 @@ def test_a_value_the_session_logs_itself_gets_no_mirror_sentence(monkeypatch):
     assert "mirror_scalars" not in said and "'eval/own'" in said
 
 
+def test_a_value_another_thread_logs_while_the_mirror_logs_one_gets_no_mirror_sentence(monkeypatch):
+    """The mirror's mark is the logging thread's own: it was the session's, so a value the training thread logged
+    while a tracker call on another thread was being mirrored was said to be the mirror's. Here the tracker's call
+    is held inside `session.log` with the mark set while the training thread logs its own value, which is the one
+    left out first, and is said with no mirror sentence."""
+    import threading
+
+    wandb = wandb_stand_in(lambda name, module: monkeypatch.setitem(sys.modules, name, module))
+    wandb.module.init()
+    inside, go_on = threading.Event(), threading.Event()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session, sink, model, opt = _open(0)
+        own_log = session.log
+
+        def held(*args, **kwargs):
+            if threading.current_thread().name == "tracker":
+                inside.set()
+                assert go_on.wait(10)
+            return own_log(*args, **kwargs)
+
+        session.log = held
+        with session.phase("eval"):
+            tracker = threading.Thread(target=wandb.module.log, args=({"eval/acc": 0.5},), name="tracker")
+            tracker.start()
+            try:
+                assert inside.wait(10)
+                own_log({"eval/own": 1.0})
+            finally:
+                go_on.set()
+                tracker.join(10)
+        session.close()
+    (said,) = [str(w.message) for w in caught if LEFT_OUT in str(w.message)]
+    assert "'eval/own'" in said and "mirror_scalars" not in said
+    assert wandb.values() == [{"eval/acc": 0.5}]
+
+
 def test_a_mirrored_value_pending_at_close_after_a_flush_gets_the_mirror_sentence(monkeypatch):
     wandb = wandb_stand_in(lambda name, module: monkeypatch.setitem(sys.modules, name, module))
     wandb.module.init()

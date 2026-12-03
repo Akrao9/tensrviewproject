@@ -2455,8 +2455,10 @@ class Session:
         # only if capture did not stop (lane AR-5). None at any other time.
         self._close_said: list[str] | None = None
         # The mirror's mark (`mirror._log_into`, section Q5): set while it logs a value it brought, and
-        # the names it left pending, with the count of steps ended when it did.
-        self._mirroring = False
+        # the names it left pending, with the count of steps ended when it did. The mark is the thread's own
+        # (`on`, absent for False): on the session, a value another thread logged while the mirror logged one was
+        # said to be the mirror's.
+        self._mirroring = threading.local()
         self._mirrored_pending: tuple[int, set[str]] = (0, set())
         self._late_traced: dict[str, Any] = {}  # logged late inside a compiled function (`_log_late`)
         # Scalar-only records (`log(..., step=N)`) not yet handed to the writer, their values as
@@ -3808,11 +3810,11 @@ class Session:
         """`log(values)` for a value the mirror brought from a tracker's call (`mirror._log_into`): the
         mark `_no_step_for` reads, so its warning says the mirror cannot pass a step (section Q5, Q7).
         Through `self.log` itself, so what replaces `log` on the session sees the mirror's call too."""
-        self._mirroring = True
+        self._mirroring.on = True
         try:
             self.log(values)
         finally:
-            self._mirroring = False
+            self._mirroring.on = False
         if not self._evaluating.on:  # pending: left out at `close()` if no step takes it
             committed, names = self._mirrored_pending
             if committed != self._steps_committed:
@@ -3858,7 +3860,7 @@ class Session:
             case = "it was logged after flush() with no training step since (an evaluation after flush())"
             which = "the last step training finished"
         committed, pending = self._mirrored_pending
-        mirrored = self._mirroring or (at == "close" and committed == self._steps_committed
+        mirrored = getattr(self._mirroring, "on", False) or (at == "close" and committed == self._steps_committed
                                        and any(name in pending for name in names))
         mirror = (" It came from your tracker's log call through mirror_scalars, which cannot pass a step (the "
                   "tracker's own step is ignored): call session.log(..., step=...) yourself for it.") if mirrored else ""
