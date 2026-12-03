@@ -223,9 +223,10 @@
 //! again or a newer attempt owns the rank, and is kept over a restart. A rank that never had one has no
 //! key.
 //!
-//! Every way a newer attempt comes to own a rank (its claim in a beat, a folder's end or the store's order
-//! at a restart, or its rows arriving first) goes through one place, `Progress::leave_earlier_attempt`:
-//! the earlier attempt's capture stop, stall and end go, and a rank that had finished is open again.
+//! Every way a newer attempt comes to own a rank (its claim in a beat or a stream's first batch, a folder's end
+//! or the store's order at a restart, or its rows arriving first) goes through one place,
+//! `Progress::leave_earlier_attempt`: the earlier attempt's capture stop, stall and end go, and a rank that had
+//! finished is open again.
 //!
 //! # A rank read from a records folder (the folder route's page, sections 2.2, 5.3, 5.4 and 6)
 //!
@@ -1596,8 +1597,8 @@ impl Watchdog {
         });
     }
 
-    /// The attempt a heartbeat names (a sender from before Nov 17, 2026 names none): a claim, under
-    /// contract 1 (decided Nov 19, 2026). An attempt not known yet is placed after every attempt
+    /// The attempt a heartbeat names (a sender from before Nov 17, 2026 names none), or a stream's first
+    /// batch (`sender_attempt`): a claim, under contract 1 (decided Nov 19, 2026). An attempt not known yet is placed after every attempt
     /// known and owns the rank from now (`take_attempt`): the status shows it at once with no step,
     /// and the rank gets the start window of a new rank (`start_limit`, then a warning, critical
     /// `critical` later) until the attempt stores a batch, instead of reading silent and critical

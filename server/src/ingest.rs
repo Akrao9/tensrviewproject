@@ -2089,8 +2089,16 @@ impl Ingest {
     ) -> Result<(bool, Option<RankEnd>), Status> {
         let mut metadata = batch_metadata(key, app_metadata)?;
         if let (false, Some(sender)) = (*named, metadata.sender_attempt) {
-            // The first batch names the attempt whose process sends the stream: a claim.
+            // The first batch names the attempt whose process sends the stream: a claim, placed in the rank's
+            // order and then told to the watchdog as a heartbeat's attempt is (`attempt_seen`), so a newer
+            // attempt owns the rank from its stream's first batch, a store query or a batch of an earlier
+            // attempt's rows alike, as the order stored says and a restart reads. (Until Dec 3, 2026 the claim
+            // was only placed: `attempts.json` named the newer attempt while the status went on showing the
+            // earlier one and its `last_step` until a row of the newer attempt came, or the server started again.)
             self.place(key, Some(sender), &[]).await?;
+            self.told(key, Comeback::Attempt(sender), || {
+                self.watchdog.attempt_seen(key, sender, Instant::now())
+            });
             if let Some(stream_id) = stream_id {
                 if let Some(open) = locked(&self.streams)
                     .get_mut(key)

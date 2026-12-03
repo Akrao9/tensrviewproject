@@ -642,3 +642,80 @@ fn bug30_the_readme_names_the_protocol_the_binary_prints() {
     assert!(readme.contains(&said), "the README does not say {said:?}");
     assert!(!readme.contains("streaming still works across the two"));
 }
+
+// --- a stream's claim -------------------------------------------------------------------------------
+
+/// The attempt a stream's first batch names (`sender_attempt`) is a claim, as a heartbeat's attempt is: a newer
+/// attempt owns the rank from that batch, and the status shows it at once with `last_step` null and
+/// `attempt_without_steps`, as `attempts.json` says and a server started again on the store reads it. A
+/// stream that then names the earlier attempt does not take the rank back. With `question` the first batch is
+/// the store query of a sender that comes back (no rows, end offset 0); without, it holds a row of the earlier
+/// attempt. (Until Dec 3, 2026 the claim was placed in `attempts.json` only, and the status showed the earlier
+/// attempt and its `last_step` until the newer attempt's first row, or a restart.)
+async fn a_streams_claim_owns_the_rank(question: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = if question { "claim-by-question" } else { "claim-by-rows" };
+    let server = start(root).await;
+    assert_eq!(
+        send(&server, run, Some(1), vec![batch(&[step_row(run, 1, 100)])]).await,
+        vec![1]
+    );
+    let mut put = open(&server.address, run, schema(), Some(2)).await;
+    if question {
+        // The store query: no rows, end offset 0 (`FlightDataEncoder` sends nothing for a batch of no rows).
+        let empty = RecordBatch::new_empty(schema());
+        let metadata = json!({"schema_version": 2, "run_id": run, "rank": 0, "min_step": null, "max_step": null,
+                              "end_byte_offset": 0, "sender_attempt": 2})
+        .to_string();
+        for mut message in arrow_flight::utils::batches_to_flight_data(&empty.schema(), [&empty])
+            .unwrap()
+            .into_iter()
+            .skip(1)
+        {
+            message.app_metadata = metadata.clone().into();
+            put.messages.send(Ok(message)).unwrap();
+        }
+        assert_eq!(put.reply().await.unwrap(), 0);
+    } else {
+        put.send(batch(&[step_row(run, 1, 101)]), 2).await;
+        assert_eq!(put.reply().await.unwrap(), 2);
+    }
+    assert_eq!(attempts_json(root, run), [1, 2]);
+    let live = rank_entry(&server.ingest, run);
+    assert_eq!(
+        (&live["attempt"], &live["last_step"], &live["attempt_without_steps"]),
+        (&json!(2), &Value::Null, &json!(true)),
+        "{live}"
+    );
+    put.finish().await;
+    // A stream of the earlier attempt does not take the rank back.
+    assert_eq!(
+        send(&server, run, Some(1), vec![batch(&[step_row(run, 1, 102)])]).await,
+        vec![1]
+    );
+    assert_eq!(rank_entry(&server.ingest, run)["attempt"], 2);
+    server.ingest.write_watchdog().await;
+    drop(server);
+    let again = start(root).await;
+    again.ingest.restore_watchdog().await.unwrap();
+    let restarted = rank_entry(&again.ingest, run);
+    assert_eq!(
+        (&restarted["attempt"], &restarted["last_step"]),
+        (&live["attempt"], &live["last_step"]),
+        "{restarted}"
+    );
+}
+
+/// A sender that comes back as a newer attempt owns the rank from its store query, before it sends a row.
+#[tokio::test]
+async fn a_streams_store_query_naming_a_newer_attempt_owns_the_rank_at_once() {
+    a_streams_claim_owns_the_rank(true).await;
+}
+
+/// A newer attempt's sender owns the rank from its first batch even when that batch holds the earlier
+/// attempt's rows (backlog left in the file).
+#[tokio::test]
+async fn a_streams_batch_of_older_rows_naming_a_newer_attempt_owns_the_rank_at_once() {
+    a_streams_claim_owns_the_rank(false).await;
+}

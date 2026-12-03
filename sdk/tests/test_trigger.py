@@ -1488,9 +1488,12 @@ import os, time
 import torch, tensorquill
 from torch import nn
 
-if os.environ.get("TQ_OLD_SENDER"):  # a sender from before Nov 17, 2026: no attempt in its heartbeats
+if os.environ.get("TQ_OLD_SENDER"):  # a sender from before Nov 17, 2026: no attempt in its heartbeats or batches
     import tensorquill.flight as _flight
     _flight.Heartbeat._take_attempt = staticmethod(lambda: None)
+    # Nor `sender_attempt` on its stream: the attempt the session hands over is dropped, and the
+    # stream's first connection is let go at once rather than waiting for it.
+    _flight.FlightSender.attempt = property(lambda self: None, lambda self, attempt: self._named.set())
 
 model = nn.Linear(8, 1)
 if os.environ.get("TQ_INIT_AT"):  # this host's wall clock just before init, for the start window's test
@@ -1909,8 +1912,8 @@ def test_a_job_started_again_that_hangs_before_its_first_stored_step_fires_after
 
 
 def test_a_sender_without_attempts_in_its_heartbeats_still_streams_and_is_watched_as_before(tmp_path, hook):
-    """An older sender against this server: its beats name no attempt. It streams and fires as
-    before, and a job of it started again that hangs before storing a step is not seen as a new
+    """An older sender against this server: neither its beats nor its stream's batches name an
+    attempt. It streams and fires as before, and a job of it started again that hangs before storing a step is not seen as a new
     attempt (as before Nov 17, 2026): no second firing."""
     command, calls = hook
     found = _restarted_job(tmp_path, command, calls, old_sender=True)
