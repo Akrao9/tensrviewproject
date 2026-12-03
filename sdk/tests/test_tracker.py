@@ -75,6 +75,41 @@ def test_wandb_step_is_never_read(monkeypatch):
     assert resolve_run().run_id == "w-2"
 
 
+def test_an_empty_tracker_run_id_is_no_id_and_the_next_source_is_read(monkeypatch, tmp_path):
+    """A W&B or MLflow run whose ID is empty, only spaces or None is taken as no run, and the next source is read: an
+    empty ID named the records file `.rank0.jsonl`, which hides it, and no run manifest was written."""
+    import re
+    import warnings
+
+    from torch import nn
+
+    clear(monkeypatch)
+    for empty in ("", "  ", None):
+        monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(run=types.SimpleNamespace(id=empty)))
+        assert resolve_run().source == "generated"
+        active = types.SimpleNamespace(info=types.SimpleNamespace(run_id=empty))
+        monkeypatch.setitem(sys.modules, "mlflow", types.SimpleNamespace(active_run=lambda: active))
+        assert resolve_run().source == "generated"
+        monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(run=types.SimpleNamespace(id="w-5")))
+        assert (resolve_run().run_id, resolve_run().source) == ("w-5", "wandb")
+        monkeypatch.delitem(sys.modules, "mlflow")
+        if empty is not None:
+            monkeypatch.setenv("MLFLOW_RUN_ID", empty)
+            assert resolve_run().source == "wandb"
+            monkeypatch.delenv("MLFLOW_RUN_ID")
+
+    monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(run=types.SimpleNamespace(id="")))
+    monkeypatch.chdir(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        session = tensorquill.init(nn.Linear(2, 2))
+        session.close()
+    assert session.run.source == "generated" and re.fullmatch(r"run-\d{8}-\d{6}-[0-9a-f]{6}", session.run.run_id)
+    out = tmp_path / "tensorquill-out"
+    assert sorted(p.name for p in out.glob("*.rank0.jsonl")) == [f"{session.run.run_id}.rank0.jsonl"]
+    assert (out / f"{session.run.run_id}.run.json").exists()
+
+
 def test_untracked_runs_get_distinct_ids_and_files(monkeypatch, tmp_path):
     import re
 

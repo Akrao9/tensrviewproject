@@ -7293,7 +7293,8 @@ def init(
             steps, for debugging (+4.15% on the same run). Defaults to `"routers"` when
             `routers` are given and `"full"` otherwise. `layers`, `grads` and `weights`
             override the mode's settings.
-        sink: where records go. Defaults to a JSON Lines file under `tensorquill-out/`.
+        sink: where records go. Defaults to a JSON Lines file under `tensorquill-out/`. Any object
+            with `write(records)` and `close()` methods; another (a path, say) is refused with ValueError.
         endpoint: also stream the local file to a `tensorquill-server`, as `grpc://host:port`
             or `grpcs://host:port`. Defaults to `TENSORQUILL_ENDPOINT`; when neither is set
             no socket is opened. For custom/self-signed server certificates under `grpcs://`,
@@ -7527,6 +7528,11 @@ def init(
         # 'items') from deep inside `init`.
         raise ValueError(f'routers must be "auto", or a mapping of router module names to their expert count or a '
                          f"Router, not the string {routers!r}")
+    if sink is not None and not (callable(getattr(sink, "write", None)) and callable(getattr(sink, "close", None))):
+        # Checked here with the other options: a path given as `sink=` was taken, and capture then stopped on the
+        # writer thread at the first write, with an AttributeError.
+        raise ValueError(f"sink must have write(records) and close() methods, as tensorquill.JsonlSink and MemorySink "
+                         f"have, not {type(sink).__name__}; to write to a file, pass sink=tensorquill.JsonlSink(path)")
     compress = _compress_form(compress, sink)
     min_free_bytes = _min_free_bytes(min_free_bytes)
     resolved = None  # the registry's routers for routers="auto", read once, here or by `_plan_session`

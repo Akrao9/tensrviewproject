@@ -360,3 +360,32 @@ def test_a_non_finite_float_inside_a_tuple_is_written_as_text_as_in_a_list(tmp_p
     assert [json.loads(line) for line in text.splitlines()] == [
         {"step": 0, "t": ["nan", "inf", 1.0], "d": {"u": [["-inf"]]}}
     ]
+
+
+
+# ==== A sink that cannot be written to is refused at init ==========================================
+
+
+class _WriteOnly:
+    def write(self, records):
+        pass
+
+
+class _NotCallable:
+    write = close = None
+
+
+@pytest.mark.parametrize("sink", [Path("records.jsonl"), "records.jsonl", _WriteOnly(), _NotCallable(), object()],
+                         ids=["path", "text", "write-only", "not-callable", "object"])
+def test_a_sink_without_write_and_close_methods_is_refused_at_init(here, sink):
+    """`init` refuses a `sink=` without callable `write` and `close` with a one-line ValueError, before anything is
+    made, as it refuses any other option. A path given as `sink=` was taken, and capture then stopped on the writer
+    thread at the first write."""
+    model = nn.Linear(2, 2)
+    with pytest.raises(ValueError) as raised:
+        tensorquill.init(model, sink=sink, run_id="bad-sink")
+    assert str(raised.value) == (
+        f"sink must have write(records) and close() methods, as tensorquill.JsonlSink and MemorySink have, not "
+        f"{type(sink).__name__}; to write to a file, pass sink=tensorquill.JsonlSink(path)"
+    )
+    assert not any(m._forward_hooks for m in model.modules()) and not list(here.iterdir())

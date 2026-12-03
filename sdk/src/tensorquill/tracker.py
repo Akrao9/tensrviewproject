@@ -566,22 +566,35 @@ def tracker_run_id() -> tuple[str, str] | None:
     A tracker's run often exists on rank 0 only, so a caller with several ranks should
     read it there and share it, as `resolve_run` does under `torch.distributed`. A tracker
     that fails while it is read raises here; `resolve_run` passes it over.
+
+    An ID that is None, empty or only spaces is no ID, and the next source is read: an empty
+    W&B or MLflow run ID named the records file `.rank0.jsonl`, and no run manifest was written.
     """
     env = os.environ.get("MLFLOW_RUN_ID")
-    if env:
+    if _an_id(env):
         return env, "env"
     mlflow = sys.modules.get("mlflow")
     if mlflow is not None:
         active = mlflow.active_run()
         if active is not None:
-            return active.info.run_id, "mlflow"
+            found = active.info.run_id
+            if _an_id(found):
+                return found, "mlflow"
     wandb = sys.modules.get("wandb")
     run = getattr(wandb, "run", None)
     if run is not None:
         # Read the ID once. Never read `wandb.run.step`: it is a round trip to the W&B
         # background process and raises in shared-mode runs.
-        return run.id, "wandb"
+        found = run.id
+        if _an_id(found):
+            return found, "wandb"
     return None
+
+
+def _an_id(value: Any) -> bool:
+    """Whether a tracker's run ID names a run: anything but None and a string that is empty or only spaces.
+    Another type is taken, and `manifest.fit_run_id` turns it into its text."""
+    return value is not None and not (isinstance(value, str) and not value.strip())
 
 
 def tracker_labels() -> dict[str, str]:
