@@ -314,3 +314,10 @@ def test_the_all_ranks_view_reports_memory_imbalance_from_each_ranks_report(tmp_
     assert [i["kind"] for i in out["run_incidents"]] == ["memory_imbalance"]
     assert out["run_incidents"][0]["ranks"] == [2]
     json.dumps(out)
+
+
+def test_a_throttle_reason_that_is_not_text_is_described_as_it_is():
+    """`describe_system` writes each of `gpu_throttled`'s reasons as text, as the incident's identity reads them, where
+    a reason that was not a string raised `TypeError`."""
+    text = es.describe_system({"kind": "gpu_throttled", "step": 1, "reasons": [123, "hw_slowdown"]})
+    assert text.startswith("GPU clocks throttled at step 1 (123, hw_slowdown)")

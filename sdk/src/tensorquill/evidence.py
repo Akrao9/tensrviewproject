@@ -2102,8 +2102,9 @@ def read_watchdog(source: str | Path | Mapping[str, Any] | None) -> dict[str, An
             document = _json_loads(Path(source).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-    if not isinstance(document, dict) or document.get("schema_version") != 1 or "ranks" not in document:
-        return None
+    if (not isinstance(document, dict) or document.get("schema_version") != 1
+            or not isinstance(document.get("ranks"), (list, tuple))):
+        return None  # `ranks` absent, or not a list: not a status this version reads
     return document
 
 
@@ -2243,14 +2244,14 @@ def group_stopped_stacks(status: Mapping[str, Any] | None) -> dict[str, Any] | N
         return None
     by_place: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
     without: list[Any] = []
-    for rank in sorted(stopped, key=lambda r: (not isinstance(r.get("rank"), int), r.get("rank"))):
+    for rank in sorted(stopped, key=lambda r: _rank_order(r.get("rank"))):
         signature = stack_signature(rank)
         if signature is None:
             without.append(rank.get("rank"))
         else:
             by_place.setdefault(signature, []).append(rank)
     with_stack = [r.get("rank") for members in by_place.values() for r in members]
-    ordered = sorted(by_place.values(), key=lambda members: (-len(members), members[0].get("rank")))
+    ordered = sorted(by_place.values(), key=lambda members: (-len(members), _rank_order(members[0].get("rank"))))
     groups = []
     for members in ordered:
         place = stuck_at(members[0]) or {}
@@ -2278,8 +2279,8 @@ def group_stopped_stacks(status: Mapping[str, Any] | None) -> dict[str, Any] | N
     else:
         verdict = "no_clear_odd_group"
     return {
-        "stopped_ranks": sorted((r.get("rank") for r in stopped), key=lambda n: (not isinstance(n, int), n)),
-        "ranks_with_stack": sorted(with_stack),
+        "stopped_ranks": sorted((r.get("rank") for r in stopped), key=_rank_order),
+        "ranks_with_stack": sorted(with_stack, key=_rank_order),
         "ranks_without_stack": without,
         "verdict": verdict,
         "odd_group": odd,
@@ -2389,14 +2390,23 @@ def _missing_counted(status: Mapping[str, Any] | None) -> list[int]:
     world = status.get("world_size")
     below = world if isinstance(world, int) and not isinstance(world, bool) and 0 < world <= MAX_EXPECTED_RANKS else 0
     below = max(below, max(numbers, default=-1) + 1)
-    listed = set(status.get("missing_ranks") or ())
+    listed = set(_missing_listed(status))
     return [rank for rank in range(below) if rank not in connected and rank not in listed]
+
+
+def _missing_listed(status: Mapping[str, Any] | None) -> list[int]:
+    """The ranks a status lists as missing (`missing_ranks`): its whole numbers, in its order. Anything else there, or a
+    `missing_ranks` that is not a list, names no rank, and is never raised on."""
+    listed = status.get("missing_ranks") if status else None
+    if not isinstance(listed, (list, tuple)):
+        return []
+    return [r for r in listed if isinstance(r, int) and not isinstance(r, bool)]
 
 
 def _progress_incidents(status: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not status or status.get("summary") not in ("stalled", "degraded"):
         return []
-    full = list(status.get("ranks", ()))
+    full = [r for r in status.get("ranks") or () if isinstance(r, Mapping)]  # an entry that is not an object names none
     if not status.get("missing_ranks") and not any(rank_is_stopped(r) for r in full):
         # No rank stopped and none is missing: the summary's cause is not progress, as when a rank
         # whose capture stopped is beside an active one (contract 3). As `progress_incidents` in
@@ -2434,7 +2444,7 @@ def _progress_incidents(status: Mapping[str, Any] | None) -> list[dict[str, Any]
             "kind": "job_stalled",
             "step": max(steps, default=0),
             "ranks": held,
-            "missing_ranks": list(status.get("missing_ranks", ())),
+            "missing_ranks": _missing_listed(status),
             **({"missing_ranks_omitted": _missing_omitted(status)} if _missing_omitted(status) else {}),
             **common,
             **_capture_stopped_keys(held),
@@ -2450,7 +2460,7 @@ def _progress_incidents(status: Mapping[str, Any] | None) -> list[dict[str, Any]
         "step": min(behind) if behind else max(steps, default=0),
         "ranks": affected,
         "other_ranks": others,
-        "missing_ranks": list(status.get("missing_ranks", ())),
+        "missing_ranks": _missing_listed(status),
         **({"missing_ranks_omitted": _missing_omitted(status)} if _missing_omitted(status) else {}),
         "newest_step": max(steps, default=0),
         **common,
@@ -6351,7 +6361,7 @@ def run_state(
         judged = set(judged_ranks)
         listed = {r.get("rank") for r in status.get("ranks") or () if isinstance(r, Mapping)}
         world_size = status.get("world_size")
-        expected = {r for r in status.get("missing_ranks") or () if isinstance(r, int) and not isinstance(r, bool)}
+        expected = set(_missing_listed(status))
         if isinstance(world_size, int) and not isinstance(world_size, bool) and 0 < world_size <= MAX_EXPECTED_RANKS:
             expected |= set(range(world_size)) - listed
         expected |= set(_missing_counted(status))  # those the status counts and does not list (lane AR-4)
@@ -6868,19 +6878,22 @@ def _clock_reason(clock: Mapping[str, Any] | None) -> dict[str, Any] | None:
 
 
 def _status_stamp(status: Mapping[str, Any] | None, status_age: float | None) -> Any:
+    """What of the status is news to a watcher. A status `read_watchdog` passed whose summary is absent, or whose ranks
+    hold an entry that is not an object, is stamped from what it holds; it is never raised on."""
+    ranks = [r for r in status.get("ranks") or () if isinstance(r, Mapping)] if status else []
     return status and (
-        status["summary"],
-        tuple(status.get("missing_ranks", ())) + _omitted_stamp(status),
+        status.get("summary"),
+        tuple(_missing_listed(status)) + _omitted_stamp(status),
         json.dumps(status.get("pauses", {}), sort_keys=True),
         status.get("recommended_silent_seconds"),
         tuple(
             (r.get("rank"), r.get("state"), r.get("last_step"), r.get("severity"), r.get("phase"),
              r.get("attempt"), r.get("attempt_without_steps"))  # a job started again is news (L6)
-            for r in status["ranks"]
+            for r in ranks
         ),
         status_age is not None,
         # Where each stopped rank is, not for how long: a stack that arrives, or moves, is news.
-        tuple((r.get("rank"), stack_signature(r)) for r in status["ranks"] if isinstance(r, Mapping) and r.get("stack")),
+        tuple((r.get("rank"), stack_signature(r)) for r in ranks if r.get("stack")),
     )
 
 
@@ -6903,7 +6916,7 @@ def _grace_alert_key(status: Mapping[str, Any] | None, status_age: float | None,
     summary = status.get("summary") if status and status.get("summary") in ("stalled", "degraded", "server_stopped") else None
     return (
         summary,
-        tuple(status.get("missing_ranks", ())) + _omitted_stamp(status) if status else (),
+        tuple(_missing_listed(status)) + _omitted_stamp(status) if status else (),
         json.dumps(incidents, sort_keys=True),
         status_age is not None,
         other_stamp,
@@ -7001,6 +7014,15 @@ def _report_freshness(look: Mapping[str, Any], judged: bool) -> dict[str, Any] |
 _INCREMENTAL_WATCH = True
 
 
+def check_interval(interval: Any) -> None:
+    """Raise `ValueError` unless `interval` is a number of seconds a watcher can wait between looks: finite and not
+    below 0. Said before the first look, where a negative or infinite one was raised by `time.sleep` after it, and a
+    NaN one too. 0 is taken: the looks follow one another without a pause."""
+    number = isinstance(interval, (int, float)) and not isinstance(interval, bool)
+    if not number or not math.isfinite(interval) or interval < 0:
+        raise ValueError(f"interval must be a finite number of seconds, 0 or more, not {interval!r}")
+
+
 def watch(
     source: str | Path,
     output: str | Path | None = None,
@@ -7087,6 +7109,7 @@ def watch(
     if unknown:
         raise TypeError(f"watch() got an unexpected keyword argument {unknown[0]!r}")
     check_thresholds(**{name: build_options[name] for name in THRESHOLD_NAMES if name in build_options})
+    check_interval(interval)
     if isinstance(rank, str):
         if rank != ALL_RANKS:
             raise ValueError(f"rank must be a rank number or {ALL_RANKS!r}, not {rank!r}")
@@ -7352,8 +7375,8 @@ def _ranks_without_folder(folders: Mapping[int, Path], status: Mapping[str, Any]
         number = item.get("rank") if isinstance(item, dict) else None
         if isinstance(number, int) and number not in folders:
             reasons[number] = "the server saw this rank connect, and nothing is stored for it (no rank folder)"
-    for number in status.get("missing_ranks") or ():
-        if isinstance(number, int) and number not in folders:
+    for number in _missing_listed(status):
+        if number not in folders:
             reasons[number] = "the server's status lists this rank as never connected, and nothing is stored for it"
     for number in _missing_counted(status):
         if number not in folders:
@@ -7421,17 +7444,29 @@ def _rank_key(look: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _rank_ranges(ranks: Iterable[int], limit: int | None = None) -> str:
-    """Ranks as ranges: `0-63`, `0-3, 5, 7-9`; with `limit`, the first that many ranges and a count."""
+    """Ranks as ranges: `0-63`, `0-3, 5, 7-9`; with `limit`, the first that many ranges and a count. A rank that is
+    not a whole number (a status's malformed entry) is shown as it is, after the numbers, once."""
+    listed = list(ranks)
+    whole = [r for r in listed if isinstance(r, int) and not isinstance(r, bool)]
+    others = [r for r in listed if not (isinstance(r, int) and not isinstance(r, bool))]
     spans: list[list[int]] = []
-    for number in sorted(set(ranks)):
+    for number in sorted(set(whole)):
         if spans and number == spans[-1][1] + 1:
             spans[-1][1] = number
         else:
             spans.append([number, number])
-    shown = spans if limit is None else spans[:limit]
-    text = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in shown)
-    hidden = sum(b - a + 1 for a, b in spans[len(shown):])
+    named = [(str(a) if a == b else f"{a}-{b}", b - a + 1) for a, b in spans]
+    named += [(text, 1) for text in dict.fromkeys(str(r) for r in others)]
+    shown = named if limit is None else named[:limit]
+    text = ", ".join(said for said, _ in shown)
+    hidden = sum(count for _, count in named[len(shown):])
     return text + (f", and {hidden} more" if hidden else "")
+
+
+def _rank_order(rank: Any) -> tuple[int, int, str]:
+    """A sort key for a status's rank: the whole numbers in order, then anything else by its text, never compared with
+    a number."""
+    return (0, rank, "") if isinstance(rank, int) and not isinstance(rank, bool) else (1, 0, repr(rank))
 
 
 def _incident_identity(incident: Mapping[str, Any]) -> str:
@@ -8842,6 +8877,7 @@ def watch_all_ranks(
     status_file = _all_ranks_status_file(source, build_options.pop("watchdog", None))
     # Said before the first look, as `watch` says it: this one may be called directly.
     check_thresholds(**{name: build_options[name] for name in THRESHOLD_NAMES if name in build_options})
+    check_interval(interval)
     thresholds = _given_thresholds(build_options)
     other_sources = {
         name: build_options.get(name) for name in ("traincheck", "flight_recorder", "flight_recorder_prefix")
@@ -13416,6 +13452,8 @@ def _main() -> None:
             raise SystemExit(2) from None
     try:
         check_thresholds(**args.thresholds)  # a usage error, never a traceback
+        if args.watch:
+            check_interval(args.interval)
     except ValueError as error:
         parser.error(str(error))
 

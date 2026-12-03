@@ -148,6 +148,36 @@ def test_the_text_says_how_many_more():
     assert "ranks 2, 3, 4, 5, 6, 7, 8, 9 and 1492 more never connected" in text, text
 
 
+
+# --- A status that is not well formed ----------------------------------------------------------------
+
+
+def test_a_status_whose_missing_ranks_or_entries_are_not_what_the_server_writes_is_read_and_never_raised_on():
+    """`missing_ranks` that holds a list or is not a list names no rank there, an entry of `ranks` that is not an object
+    is passed over, and a status with no summary is stamped from what it holds: the run state, the incidents and the
+    watcher's stamps read such a status where they raised `TypeError`, `KeyError` or `AttributeError`. A status whose
+    `ranks` is not a list is not a status (`read_watchdog` gives None), as one without `ranks` was not."""
+    assert evidence.read_watchdog({"schema_version": 1, "ranks": 5}) is None
+    assert evidence.read_watchdog({"schema_version": 1, "summary": "active"}) is None
+    bare = evidence.read_watchdog({"schema_version": 1, "ranks": []})
+    assert bare is not None and evidence._status_stamp(bare, None)[0] is None
+    odd = evidence.read_watchdog({"schema_version": 1, "summary": "active", "ranks": [123, _rank(0)]})
+    assert evidence._status_stamp(odd, 1.0)[4] == ((0, "active", 10, None, None, 1, None),)
+    for listed in ([[1]], 5, "1", [2, [1], True, None]):
+        status = {**_status([], 1, summary="stalled", ranks=[_rank(0, state="silent")]), "missing_ranks": listed}
+        expected = [2] if listed == [2, [1], True, None] else []
+        assert evidence._missing_listed(status) == expected
+        assert evidence._missing_counted(status) == evidence._missing_counted({**status, "missing_ranks": expected})
+        assert evidence._status_stamp(status, None)[1] == (*expected, ("omitted", 1))
+        assert evidence._grace_alert_key(status, None, None)[1] == (*expected, ("omitted", 1))
+        (incident,) = evidence._progress_incidents(status)
+        assert incident["missing_ranks"] == expected
+        assert evidence.run_state(incidents=[], steps_judged=False, status=status)["state"]
+    stalled = {**_status([], summary="stalled", ranks=[123, _rank(0, state="silent")]), "schema_version": 1}
+    (incident,) = evidence.detect_watchdog_incidents(evidence.read_watchdog(stalled))
+    assert [r["rank"] for r in incident["ranks"]] == [0]
+
+
 # --- Python and the server's run state, on a live server ---------------------------------------------
 
 

@@ -86,7 +86,10 @@ def _shown(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, str):
         return repr(value).replace("'", '"') if '"' not in value else repr(value)
-    text = repr(value)
+    try:
+        text = repr(value)
+    except ValueError:  # an integer past the digits Python writes as text (`sys.set_int_max_str_digits`)
+        return f"an integer of {value.bit_length()} bits" if isinstance(value, int) else f"a {type(value).__name__}"
     return text if len(text) <= 80 else text[:77] + "..."
 
 

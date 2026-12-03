@@ -104,3 +104,20 @@ def test_det12_an_empty_source_stays_silent(tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert ev.watch(path, tmp_path / "out.json", interval=0.0, polls=2, default_rank=0, detectors="python") is None
+
+
+@pytest.mark.parametrize("interval,polls", [(-1.0, 2), (float("nan"), 2), (float("inf"), 2), (True, 2), ("2", 2)])
+def test_a_watcher_refuses_an_interval_it_cannot_wait_before_the_first_look(tmp_path, interval, polls):
+    """Both watchers say before the first look that the interval is not a number of seconds they can wait between
+    looks, where a negative, infinite or NaN one was raised by `time.sleep` after the first look. 0 is taken, as
+    scripts and tests give it."""
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_text(json.dumps({"run_id": "r", "rank": 0, "step": 0}) + "\n")
+    looked: list = []
+    for call in (lambda: ev.watch(path, tmp_path / "out.json", interval=interval, polls=polls,
+                                  on_update=lambda *a: looked.append(a)),
+                 lambda: ev.watch_all_ranks(tmp_path, tmp_path / "all.json", interval=interval, polls=polls)):
+        with pytest.raises(ValueError, match="interval must be a finite number of seconds, 0 or more"):
+            call()
+    assert looked == [] and not (tmp_path / "out.json").exists()
+    assert ev.watch(path, tmp_path / "out.json", interval=0, polls=1) == tmp_path / "out.json"

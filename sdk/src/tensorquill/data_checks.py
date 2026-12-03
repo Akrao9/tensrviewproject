@@ -34,6 +34,8 @@ from typing import Any
 # A whole number is read as a count is: an integer within int64, never a bool (bounded at int64
 # since Nov 27, 2026; before that any integer was kept).
 from .evidence_system import _count as _int
+from .identity import check as _check_identity
+from .identity import in_list
 
 DATA_STALL_STEPS = 3  # recorded steps in a row with no new batch
 ORDER_MIN_BATCHES = 3  # an epoch's first batches that must match the previous epoch's
@@ -268,9 +270,18 @@ def detect_duplicate_batches(records: list[dict[str, Any]]) -> dict[str, Any] | 
     `records` are several ranks' (after `resolve_attempts`). Each rank's last
     `DUPLICATE_WINDOW` steps with a `batch_hash` are compared; ranks with the same
     `data_rank` (a tensor-parallel group reading one share) are meant to match and are not a
-    duplicate. The rank's own number stands in when `data_rank` is not recorded.
+    duplicate. The rank's own number stands in when `data_rank` is not recorded. Records a
+    reader has not checked: one whose rank or step cannot be read as a number (absent, null,
+    text) is refused by name (`MalformedRecordError`), as a reader refuses it where records are
+    loaded (`identity.check`). The records are checked only then, so the judge's records,
+    checked already, cost nothing more.
     """
-    by_rank = _hashed_steps(records)
+    try:
+        by_rank = _hashed_steps(records)
+    except (KeyError, TypeError, ValueError):
+        for index, record in enumerate(records):
+            _check_identity(record, in_list(index), fields=("rank", "attempt", "step"))
+        raise
     if len(by_rank) < 2:
         return None
     compared = _ranks_compared(by_rank)

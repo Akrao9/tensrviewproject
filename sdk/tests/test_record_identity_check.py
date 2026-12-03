@@ -203,3 +203,16 @@ def test_the_sender_s_rows_for_a_record_the_check_refuses():
     batch, steps, unstorable = flight.rows_to_send([good[0], bad, good[1]], flight.flight_schema())
     assert unstorable == 0 and batch.num_rows == 3
     assert batch.to_pylist()[1]["schema_version"] == 99
+
+
+def test_an_integer_too_long_to_write_as_text_is_refused_by_name():
+    """A step past the digits Python writes as text (4,300 by default where Python limits them) is refused with
+    `MalformedRecordError` naming the step and its size in bits, where writing the refusal raised a bare
+    `ValueError`."""
+    with pytest.raises(MalformedRecordError) as raised:
+        check({"run_id": "r", "rank": 0, "step": 10**5000}, "here")
+    assert type(raised.value) is MalformedRecordError and raised.value.field == "step"
+    assert str(raised.value).startswith("step is ") and str(raised.value).endswith(
+        "at here: tensorquill reads an integer of 0 or more that Int64 holds")
+    if hasattr(sys, "get_int_max_str_digits") and sys.get_int_max_str_digits():
+        assert f"step is an integer of {(10**5000).bit_length()} bits at here" in str(raised.value)

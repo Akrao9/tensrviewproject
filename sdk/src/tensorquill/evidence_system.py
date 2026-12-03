@@ -317,7 +317,7 @@ def describe_system(incident: Mapping[str, Any]) -> str | None:
     if kind == "gpu_throttled":
         temperature = incident.get("temperature_c")
         return (
-            f"GPU clocks throttled at step {step} ({', '.join(incident['reasons'])})"
+            f"GPU clocks throttled at step {step} ({', '.join(map(str, incident['reasons']))})"
             + (f" at {temperature:.0f} °C" if isinstance(temperature, (int, float)) else "")
             + ". An observation: steps may be slower than the hardware allows"
         )

@@ -356,3 +356,17 @@ def test_the_all_ranks_watcher_rewrites_when_a_stack_arrives_and_not_when_only_i
 
     ev.watch(folder, tmp_path / "all.json", rank="all", interval=0.0, polls=6, on_update=update, trigger=Ticks())
     assert written == ["no_stacks", "odd_group"]
+
+
+def test_stopped_ranks_whose_numbers_are_not_whole_are_grouped_and_never_compared_with_numbers():
+    """A status's stopped entries whose rank is null or text beside numbered ones are grouped and listed, the numbers
+    first and in order, where sorting them raised `TypeError`; the ranges show such a rank as it is."""
+    status = {"schema_version": 1, "ranks": [{"rank": None, "state": "silent"}, {"rank": "bad", "state": "silent"},
+                                             {"rank": 3, "state": "silent"}, {"rank": 1, "state": "silent"}]}
+    found = ev.group_stopped_stacks(status)
+    assert found["stopped_ranks"] == [1, 3, "bad", None] and found["ranks_without_stack"] == [1, 3, "bad", None]
+    assert found["verdict"] == "no_stacks"
+    assert ev._rank_ranges([3, None, 1, 2, "bad", None]) == "1-3, None, bad"
+    assert ev._rank_ranges([0, 1, 2, 5], 1) == "0-2, and 1 more"
+    assert ev.stopped_stacks_line(found).endswith("Ranks 1, 3, bad, None sent no stack (no heartbeat, stopped for less"
+                                                  " than `stack_seconds`, or unresponsive), so they are not compared.")

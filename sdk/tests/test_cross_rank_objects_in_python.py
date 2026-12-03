@@ -74,3 +74,20 @@ def test_a_replica_observation_beside_an_oversized_integer_is_judged(oversized):
             record["oversized_note"] = 10**400
     replica = evidence.compare_replicas(records)
     assert replica["steps"] == DRIFT_ON_B["steps"] and replica["replica_drift"] == DRIFT_ON_B["replica_drift"]
+
+
+@pytest.mark.parametrize("field,value", [("rank", None), ("rank", "one"), ("step", None), ("step", "ten")])
+def test_a_record_whose_rank_or_step_cannot_be_read_is_refused_by_name(field, value):
+    """`detect_duplicate_batches` called on records a reader has not checked refuses one whose rank or step cannot be
+    read as a number with `MalformedRecordError` naming the field and the record, as a reader does, where a null rank
+    raised a bare `TypeError`; it is never read as rank 0."""
+    from tensorquill.identity import MalformedRecordError
+
+    records = [{"step": 0, "rank": rank, "data": {"batch_hash": "v2:a", "batches": 1}} for rank in (0, 1)]
+    records[1][field] = value
+    with pytest.raises(MalformedRecordError) as raised:
+        detect_duplicate_batches(records)
+    assert raised.value.field == field and raised.value.where == "record 1 of the records passed"
+    without_step = {"rank": 1, "data": {"batch_hash": "v2:a", "batches": 1}}
+    with pytest.raises(MalformedRecordError, match="step is absent at record 1"):
+        detect_duplicate_batches([records[0], without_step])
