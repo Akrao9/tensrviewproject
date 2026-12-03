@@ -105,10 +105,12 @@ def say_unknown(*, stacklevel: int = 2) -> None:
     """One warning for the `TENSORQUILL_*` variables in the environment that are not in `KNOWN` and were not
     said before in this process, each with the known name closest to it when one is close: the part after
     `TENSORQUILL_`, compared with the known names' (`difflib`, ratio 0.6 or more), since the prefix they share
-    would make every name close to every other. Through `manifest._say`: a `RuntimeWarning` at the line that called `init`, logged instead under
-    `python -W error`. Never raises."""
+    would make every name close to every other. A name in another case than a known one (`tensorquill_disabled`)
+    is unknown too, since every name is read in upper case; the closest name is then the upper-case one. Through
+    `manifest._say`: a `RuntimeWarning` at the line that called `init`, logged instead under `python -W error`.
+    Never raises."""
     try:
-        names = sorted(name for name in os.environ if name.upper().startswith(PREFIX) and name.upper() not in KNOWN)
+        names = sorted(name for name in os.environ if name.upper().startswith(PREFIX) and name not in KNOWN)
         with _said_lock:
             new = [name for name in names if name not in _said_unknown]
             _said_unknown.update(new)

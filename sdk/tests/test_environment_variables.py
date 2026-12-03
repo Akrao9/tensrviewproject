@@ -116,3 +116,13 @@ def test_under_w_error_it_is_logged_and_init_goes_on(env, caplog):
             session = tensorquill.init(nn.Linear(2, 1), sink=tensorquill.MemorySink(), quiet=True)
             session.close()
     assert any("TENSORQUILL_COMPRES (did you mean TENSORQUILL_COMPRESS?)" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("name", ["tensorquill_disabled", "Tensorquill_Quiet", "TENSORQUILL_quiet"])
+def test_a_known_name_in_another_case_is_said_with_its_upper_case_name(env, name):
+    """Every name is read in upper case, so another case is read by nothing."""
+    env.setenv(name, "1")
+    said, session = _init_said()
+    assert isinstance(session, tensorquill.Session)  # not turned off, nor quiet: the name is not read
+    assert [str(w.message) for w in said] == [
+        f"TensorQuill reads no environment variable named {name} (did you mean {name.upper()}?): it is ignored."]
