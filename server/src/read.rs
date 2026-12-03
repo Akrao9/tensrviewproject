@@ -551,6 +551,16 @@ pub struct RowsPrepared {
     cost: usize,
 }
 
+/// The most bytes a part's footer may count for a row's width, a row group fetched or a batch decoded (2^60, an
+/// exbibyte, on a 64-bit host; far past any part a server writes): a footer that counts more cannot be the store's, and with one past it
+/// the page's estimate, and the budget it is taken from, could count past what a `usize` holds.
+const LARGEST_SHAPE: usize = usize::MAX / 16;
+
+/// A part whose footer counts more bytes than [`LARGEST_SHAPE`], or more than an `i64` holds: unreadable.
+fn past_counting(location: &Path) -> ReadError {
+    ReadError::unreadable(location, "its footer counts more bytes than any part holds")
+}
+
 /// A part as a page's estimate sizes it (`StoreReader::part_shape`): a row's JSON width, the bytes a scan
 /// fetches of its largest row group, and a decoded batch.
 #[derive(Clone, Copy, Default)]
@@ -3967,30 +3977,37 @@ impl StoreReader {
             if !asked {
                 continue;
             }
-            let uncompressed: i64 = metadata
+            let uncompressed = metadata
                 .row_groups()
                 .iter()
-                .map(|group| group.column(at).uncompressed_size())
-                .sum();
+                .try_fold(0i64, |sum, group| sum.checked_add(group.column(at).uncompressed_size()))
+                .ok_or_else(|| past_counting(&part.location))?;
             bytes += uncompressed.max(0) as f64 * json_width(column.physical_type());
         }
         let names: usize = columns.iter().map(|name| name.len() + 4).sum();
         let (mut fetch, mut batch) = (0usize, 0usize);
         for group in metadata.row_groups() {
-            let stored: i64 = read.iter().map(|at| group.column(*at).compressed_size().max(0)).sum();
-            let decoded: i64 = read.iter().map(|at| group.column(*at).uncompressed_size().max(0)).sum();
+            let sum = |size: fn(&parquet::file::metadata::ColumnChunkMetaData) -> i64| {
+                read.iter()
+                    .try_fold(0i64, |sum, at| sum.checked_add(size(group.column(*at)).max(0)))
+                    .and_then(|sum| usize::try_from(sum).ok())
+                    .ok_or_else(|| past_counting(&part.location))
+            };
+            let stored = sum(parquet::file::metadata::ColumnChunkMetaData::compressed_size)?;
+            let decoded = sum(parquet::file::metadata::ColumnChunkMetaData::uncompressed_size)?;
             let group_rows = group.num_rows().max(1) as usize;
-            fetch = fetch.max(stored as usize);
-            batch = batch.max(decoded as usize / group_rows * group_rows.min(SCAN_BATCH_ROWS));
+            fetch = fetch.max(stored);
+            batch = batch.max((decoded / group_rows).saturating_mul(group_rows.min(SCAN_BATCH_ROWS)));
         }
         if part.size <= SMALL_PART {
             fetch = part.size as usize;
         }
-        Ok(PartShape {
-            width: (bytes / rows) as usize + names + ROW_IDENTITY_BYTES,
-            fetch,
-            batch,
-        })
+        // A width past what a `usize` holds is held as its largest, and refused below.
+        let width = ((bytes / rows) as usize).saturating_add(names + ROW_IDENTITY_BYTES);
+        if [width, fetch, batch].iter().any(|size| *size > LARGEST_SHAPE) {
+            return Err(past_counting(&part.location));
+        }
+        Ok(PartShape { width, fetch, batch })
     }
 
     /// `GET .../rows` with what `rows_estimate` read.
@@ -5156,6 +5173,104 @@ mod tests {
         assert_eq!(count(plan(Kind::Column("weight_norm"), None)).await, Some(0));
         assert_eq!(count(plan(Kind::Column("grad_norm"), Some(5))).await, None);
         assert_eq!(count(plan(Kind::Scalar("loss".into()), None)).await, None);
+    }
+
+    /// A part whose footer counts more bytes than any part holds (here a column of one row that says it is
+    /// `i64::MAX` bytes uncompressed) is refused as unreadable when a page of rows is sized, and a footer whose sizes
+    /// add past an `i64` likewise. Until Dec 3, 2026 the width was added past what a `usize` holds, a panic in a
+    /// debug build and a wrapped estimate in a release one.
+    #[tokio::test]
+    async fn a_footer_that_counts_past_any_part_is_unreadable_when_a_page_is_sized() {
+        use arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
+        use arrow::datatypes::{Field, Schema};
+        use object_store::PutPayload;
+        use parquet::file::metadata::ParquetMetaDataWriter;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("run_id", DataType::Utf8, false),
+            Field::new("rank", DataType::Int32, false),
+            Field::new("attempt", DataType::Int64, false),
+            Field::new("step", DataType::Int64, false),
+            Field::new("grad_norm", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["r"])),
+                Arc::new(Int32Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Float64Array::from(vec![Some(1.0)])),
+            ],
+        )
+        .unwrap();
+        // `grad_norm`'s uncompressed size in every row group set to `sizes` in turn, one more group per size.
+        let forged = |sizes: Vec<i64>| {
+            let batch = batch.clone();
+            async move {
+                let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+                let storage = crate::storage::Storage::new(Arc::clone(&store), Path::from(""));
+                storage.write_part("r", 0, 1, &[batch], 0, 0).await.unwrap();
+                let reader = StoreReader::new(Arc::clone(&store), Path::from(""));
+                let location = reader.rank_view("r", 0).await.unwrap().parts[0].location.clone();
+                let bytes = store.get(&location).await.unwrap().bytes().await.unwrap();
+                let metadata = ParquetMetaDataReader::new().parse_and_finish(&bytes).unwrap();
+                let footer = u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap()) as usize;
+                let mut builder = metadata.into_builder();
+                let group = builder.take_row_groups().remove(0);
+                let at = group
+                    .schema_descr()
+                    .columns()
+                    .iter()
+                    .position(|column| column.name() == "grad_norm")
+                    .unwrap();
+                for size in sizes {
+                    let mut columns = group.columns().to_vec();
+                    columns[at] = columns[at]
+                        .clone()
+                        .into_builder()
+                        .set_total_uncompressed_size(size)
+                        .build()
+                        .unwrap();
+                    builder = builder.add_row_group(
+                        group
+                            .clone()
+                            .into_builder()
+                            .set_column_metadata(columns)
+                            .build()
+                            .unwrap(),
+                    );
+                }
+                let mut written = bytes[..bytes.len() - 8 - footer].to_vec();
+                ParquetMetaDataWriter::new(&mut written, &builder.build())
+                    .finish()
+                    .unwrap();
+                store.put(&location, PutPayload::from(written)).await.unwrap();
+                let query = RowsQuery::parse(&Query::parse(Some("columns=grad_norm"))).unwrap();
+                StoreReader::new(store, Path::from(""))
+                    .rows_estimate("r", 0, &query)
+                    .await
+                    .err()
+            }
+        };
+        // The same rewrite with a size a part can hold is sized as before.
+        assert!(forged(vec![64]).await.is_none());
+        // A width past what a `usize` holds; a group's columns past an `i64`; a column's groups past one.
+        for sizes in [
+            vec![7_000_000_000_000_000_000],
+            vec![i64::MAX],
+            vec![i64::MAX / 2 + 1, i64::MAX / 2 + 1],
+        ] {
+            let refused = forged(sizes.clone()).await.expect("refused");
+            assert_eq!((refused.status, refused.code), (503, "store_unavailable"), "{sizes:?}");
+            assert!(
+                refused
+                    .cause
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("counts more bytes than any part holds"),
+                "{sizes:?}: {refused}"
+            );
+        }
     }
 
     /// A document written compact as it is read: white space between tokens out, every other byte as
