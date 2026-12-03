@@ -344,7 +344,8 @@ def test_contract1_a_refused_claim_is_sent_again_at_the_next_beat_silently(tmp_p
     server = _beat_server(fail_beats=2)
     try:
         with nothing_said():
-            session, model = _streamed(server, tmp_path / "w1-claim.rank0.jsonl", heartbeat_seconds=0.2)
+            # quiet=True: the records file's lines are init's, not the sender's, which says nothing here.
+            session, model = _streamed(server, tmp_path / "w1-claim.rank0.jsonl", heartbeat_seconds=0.2, quiet=True)
             _train(model, 5)
             claimed = server.wait_for(lambda beats: any(b.get("attempt") == session.attempt for b in beats))
             _train(model, 5)

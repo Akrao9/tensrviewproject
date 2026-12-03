@@ -21,6 +21,7 @@ import numbers
 import operator
 import os
 import queue
+import shlex
 import shutil
 import signal
 import sys
@@ -743,6 +744,49 @@ def _warn(message: str, stacklevel: int = 2) -> None:
             _log.warning("%s", message)
         except Exception:  # noqa: BLE001
             pass
+
+
+def _tell(line: str) -> None:
+    """`line` on standard error, for the person who runs the job: where the records go, said once as a
+    session starts and once as it closes (`init(quiet=...)`, `TENSORQUILL_QUIET`). Never on standard output,
+    which may be the job's own data, and never as a warning, so `python -W error` changes nothing. Never
+    raises: with no standard error (`sys.stderr` None), or one that is closed or broken, nothing is said.
+    On the process's own standard error the line goes straight to its file descriptor, after what the job
+    wrote there before, so a line that could not be written is not left in the stream's buffer: Python
+    flushes that buffer at exit, and a failure there makes the process exit with status 120 (measured with
+    file descriptor 2 closed, Python 3.12, Dec 3, 2026). Another stream (one a test or the job put in its
+    place) is written to as it is."""
+    try:
+        stream = sys.stderr
+        if stream is None:
+            return
+        if stream is sys.__stderr__:
+            try:
+                fd = stream.fileno()
+            except Exception:  # noqa: BLE001  a stream with no file descriptor: written to as it is, below
+                fd = None
+            if fd is not None:
+                stream.flush()  # what the job wrote first; a stream that cannot be flushed is not written to
+                data = (line + "\n").encode(getattr(stream, "encoding", None) or "utf-8", "backslashreplace")
+                while data:
+                    data = data[os.write(fd, data):]
+                return
+        stream.write(line + "\n")
+        stream.flush()
+    except Exception:  # noqa: BLE001  a line for the reader never stops a run
+        pass
+
+
+def _records_lines(records_file: Path, run_id: str | None, world: int) -> tuple[str, str]:
+    """The two lines a session says of its records file on rank 0 (`_tell`): as it starts, the file and
+    the command that reads it; as it closes, the file again. The path is made absolute at the start, so
+    the closing line names the same file when the job has changed its working folder since."""
+    path = os.path.abspath(records_file)
+    command = f"python -m tensorquill {shlex.quote(path)}"
+    ranks = f", rank 0 of {world} (each rank writes a records file of its own)" if world > 1 else ""
+    named = f"run {run_id}" if run_id else "this run"
+    return (f"TensorQuill: recording {named}{ranks} to {path}. Read it with: {command}",
+            f"TensorQuill: closed; the records of {named}{' (rank 0)' if world > 1 else ''} are in {path}")
 
 
 def _from_signal_handler(error: BaseException) -> bool:
@@ -2126,6 +2170,9 @@ def _install_scaler_watch(scaler: Any) -> _ScalerWatch:
 
 class Session:
     """One model's capture. Create it with `tensorquill.init`."""
+
+    # The line said at close, on rank 0 (`_records_lines`), set by `init`; None once said, or when nothing is.
+    _closing_line: str | None = None
 
     def __init__(
         self,
@@ -6111,6 +6158,12 @@ class Session:
         records_file = records_file_of(self._sink)
         if records_file is None:
             return
+        if self._closing_line is not None:
+            line, self._closing_line = self._closing_line, None
+            if _exception is None:
+                # Where the records are, once, on rank 0 (`init`). Not after an exception: a process that ends with
+                # one prints its traceback first, whose last line stays the last line on standard error.
+                _tell(line)
         if self._stopped:
             # The stop notice (section 5.1): the stop's reason and step beside the file, where a stopped
             # session writes no end marker. Written only once the writer has ended, so the size it holds is
@@ -7293,6 +7346,7 @@ def init(
     min_free_bytes: int | None = DEFAULT_MIN_FREE_BYTES,
     token_entropy: bool = False,
     enabled: bool | None = None,
+    quiet: bool | None = None,
 ) -> Session | DisabledSession:
     """Start capturing `model`. Call after `model.to(device)` and before `torch.compile`.
 
@@ -7570,18 +7624,35 @@ def init(
             `init` refuses `token_entropy=True` with a `ValueError`.
         enabled: False turns capture off for this session: `init` returns a `DisabledSession`, which has every
             public method and attribute of `Session` and does nothing, and it puts no hook on the model or the
-            optimizers, makes no file or folder, starts no thread and opens no stream. No other option is
-            checked then (a name `init` does not take still raises `TypeError`). Not given (None), it is read
+            optimizers, makes no file or folder, starts no thread and opens no stream. No other option but
+            `quiet` is checked then (a name `init` does not take still raises `TypeError`). Not given (None), it is read
             from `TENSORQUILL_DISABLED`: a true value (`1`, `true`, `yes`, `on`) turns capture off, a false
             one or none leaves it on; an explicit True or False wins over the variable, as every argument here
             wins over its variable. Turn it off on every rank of a job or on none: a rank that captures waits at
             `init` for rank 0's run ID. Anything but True, False or None raises `ValueError`.
+        quiet: True leaves out the two lines a session says on standard error on rank 0: as it starts, the
+            records file and the command that reads it (`python -m tensorquill <file>`), and as it closes, the
+            file again (not at a close an exception made, so a traceback stays last); and, with capture off, the
+            one line that says so. Warnings are not touched. Not given
+            (None), it is read from `TENSORQUILL_QUIET` (true or false, as `TENSORQUILL_DISABLED` is); an explicit
+            True or False wins. The lines go to standard error, never standard output, once a session each,
+            and only on rank 0 (the rank `resolve_run` gives: the process group's, else the launcher's), so a
+            job of many ranks says them once; rank 0's start line gives the world size and says each rank
+            writes a file of its own. A sink with no records file (`MemorySink`) has no line. Nothing is said
+            when standard error is missing, closed or broken. Anything but True, False or None raises
+            `ValueError`.
     """
     if enabled is not None and not isinstance(enabled, bool):
         raise ValueError(f"enabled must be True, False or None, not {enabled!r}")
+    if quiet is not None and not isinstance(quiet, bool):
+        raise ValueError(f"quiet must be True, False or None, not {quiet!r}")
     if not _environment.capture_on(enabled):
-        return _disabled_session(model, every=every, auto_step=auto_step, probe_every=probe_every,
-                                 replica_every=replica_every, pinned_flush=pinned_flush, updates=updates)
+        session = _disabled_session(model, every=every, auto_step=auto_step, probe_every=probe_every,
+                                    replica_every=replica_every, pinned_flush=pinned_flush, updates=updates)
+        if session.run.rank == 0 and not _environment.quiet(quiet):
+            why = "enabled=False" if enabled is False else f"{_environment.DISABLED_ENV} is set"
+            _tell(f"TensorQuill: capture is off for this session ({why}): nothing is recorded.")
+        return session
     if not isinstance(pinned_flush, bool):
         raise ValueError(f"pinned_flush must be True or False, not {pinned_flush!r}")
     if isinstance(routers, str) and routers != "auto":
@@ -7719,4 +7790,11 @@ def init(
         _undo(undo)
         raise
     session.manifest = run_manifest  # the run manifest rank 0 wrote; None on every other rank and a second writer
+    if records_file is not None and run.rank == 0 and not _environment.quiet(quiet):
+        try:
+            starting, session._closing_line = _records_lines(records_file, run.run_id, _world_size())
+        except Exception:  # noqa: BLE001  a line for the reader never stops a run
+            starting = None
+        if starting is not None:
+            _tell(starting)
     return session

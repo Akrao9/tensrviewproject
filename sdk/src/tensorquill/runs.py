@@ -803,6 +803,48 @@ def discover_runs(source: str | Path) -> list[dict[str, Any]]:
     return _once(_local_runs(source), _store_runs(source))
 
 
+def records_folder_runs(folder: str | Path) -> list[dict[str, Any]] | None:
+    """The runs of a folder of records files as `tensorquill.init` writes them (`tensorquill-out/`), newest
+    first, each as `discover_runs` gives a local run, with at least one records file; or None when `folder`
+    is not such a folder: not a folder, a folder that holds a store's `runs/`, a store's `runs/` folder (one
+    that holds a run folder), a run folder of a store or a `rank=<n>` folder in one, or a folder with no
+    records file of a run directly in it. The newest run is the
+    one that started last, by its manifest's `created_at` (the time `list_runs` orders by) or else its first
+    record's time, and among runs that started in the same second the one whose files were written last."""
+    from .evidence import rank_number
+
+    folder = Path(folder)
+    try:
+        if not folder.is_dir() or (folder / "runs").is_dir() or _is_run_folder(folder):
+            return None
+        if rank_number(folder.resolve().name) is not None:
+            return None
+        if any(entry.is_dir() and _is_run_folder(Path(entry.path)) for entry in os.scandir(folder)):
+            return None  # a store's `runs/` folder, whose folders are runs
+        runs = [run for run in _local_runs(folder) if run["files"]]
+    except OSError:
+        return None
+    if not runs:
+        return None
+
+    def newest(run: dict[str, Any]) -> tuple[str, float]:
+        try:
+            started = (run["manifest"] or {}).get("created_at")
+            if not isinstance(started, str) or not started:
+                started = _iso((_first_record(run["files"][min(run["files"])]) or {}).get("ts")) or ""
+        except Exception:  # noqa: BLE001  a manifest or a first line that cannot be read: no start time
+            started = ""
+        written = 0.0
+        for path in run["files"].values():
+            try:
+                written = max(written, path.stat().st_mtime)
+            except OSError:
+                pass
+        return started, written
+
+    return sorted(runs, key=newest, reverse=True)
+
+
 def find_run(source: str | Path, wanted: str, project: str | None = None,
              runs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """The run at `source` whose run ID is `wanted`, or else the one run named `wanted`.

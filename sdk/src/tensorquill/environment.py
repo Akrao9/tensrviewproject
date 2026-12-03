@@ -17,6 +17,8 @@ from . import manifest as _manifest
 
 #: `init(enabled=...)` when it is not given: a true value turns capture off (`DisabledSession`).
 DISABLED_ENV = "TENSORQUILL_DISABLED"
+#: `init(quiet=...)` when it is not given: a true value leaves out the lines that say where the records go.
+QUIET_ENV = "TENSORQUILL_QUIET"
 
 _TRUE = frozenset({"1", "true", "yes", "on", "y", "t"})
 _FALSE = frozenset({"0", "false", "no", "off", "n", "f"})
@@ -47,6 +49,14 @@ def flag(name: str, *, stacklevel: int = 2) -> bool | None:
     except Exception:  # noqa: BLE001  reading the environment never stops a run
         pass
     return None
+
+
+def quiet(given: bool | None, *, stacklevel: int = 2) -> bool:
+    """Whether `init` leaves out its lines on standard error: `given` when it is True or False, else
+    whether `TENSORQUILL_QUIET` is true."""
+    if given is not None:
+        return given
+    return flag(QUIET_ENV, stacklevel=stacklevel + 1) is True
 
 
 def capture_on(enabled: bool | None, *, stacklevel: int = 2) -> bool:

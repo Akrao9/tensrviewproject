@@ -13289,6 +13289,52 @@ def _main_all_ranks(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         raise SystemExit(f"no rank=<n> folder under {args.input} and no watchdog.json: nothing to show")
 
 
+def _records_folder_file(source: Path, rank: int | None, parser: argparse.ArgumentParser) -> Path:
+    """For a folder of records files as `tensorquill.init` writes them (`tensorquill-out`, `runs.records_folder_runs`):
+    the records file of its newest run that the command reads, said in one line on standard output with
+    the run, the rank and the other runs and ranks there. The rank is `rank` when given (a usage error
+    when the run has no file of it), else rank 0, else the lowest the run has. Any other input, a store's
+    folders among them, is returned as given."""
+    from .runs import records_folder_runs
+
+    runs = records_folder_runs(source)
+    if not runs:
+        return source
+    run, files = runs[0], runs[0]["files"]
+    ranks = sorted(files)
+    held = f"rank{'s' if len(ranks) > 1 else ''} {_rank_ranges(ranks, 8)}"
+    if rank is not None and rank not in files:
+        parser.error(f"the newest run in {source}, {run['run_id']}, has records of {held}, not of "
+                     f"rank {rank}: choose a rank it has with --rank N, or pass a records file")
+    chosen = rank if rank is not None else 0 if 0 in files else ranks[0]
+    among = (f"the newest of {len(runs)} runs in {source}; python -m tensorquill runs {source} lists them"
+             if len(runs) > 1 else f"the only run in {source}")
+    other = (f"; it has records of {held}: choose another with --rank N"
+             if rank is None and len(ranks) > 1 else "")
+    print(f"reading run {run['run_id']}, rank {chosen}: {files[chosen]} ({among}{other})", flush=True)
+    return Path(files[chosen])
+
+
+def _say_nothing_read(source: Path) -> None:
+    """On standard error, for a folder the command read nothing from that is none of the folders it reads:
+    what was found there and what to pass. A store's folders (one that holds `runs/`, a run folder, a
+    `rank=<n>` folder, or a `runs/` folder of run folders) are not said of: a store before its first part
+    is read as it was. Never raises."""
+    try:
+        from .runs import _is_run_folder
+
+        if not source.is_dir() or (source / "runs").is_dir() or _is_run_folder(source) or _own_rank(source) is not None:
+            return
+        if any(entry.is_dir() and _is_run_folder(entry) for entry in source.iterdir()):
+            return
+        print(f"tensorquill: nothing was read from {source}: it holds no records file (<run_id>.rank<N>.jsonl, which "
+              "tensorquill.init writes under tensorquill-out/), no Parquet part and no run of a server's store. Pass a "
+              "records file, the folder that holds them, or a store's runs/<run_id> folder; python -m tensorquill runs "
+              "<folder> lists the runs a folder or a store holds.", file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001  a hint never changes what the command does
+        pass
+
+
 def main() -> None:
     """`python -m tensorquill` and the `tensorquill` console script. An input holding a record whose
     identity field is not valid (`MalformedRecordError`, WAVE_AF_CONTRACT.md, section 1) ends the
@@ -13327,7 +13373,8 @@ def _main() -> None:
     parser.add_argument(
         "input",
         type=Path,
-        help="captured .jsonl (or .jsonl.gz) file from tensorquill.init, or a directory of Parquet parts "
+        help="captured .jsonl (or .jsonl.gz) file from tensorquill.init, or the folder that holds them "
+        "(tensorquill-out: its newest run is read, rank 0 unless --rank N), or a directory of Parquet parts "
         "written by tensorquill-server (runs/<run_id>, or a rank=<rank> directory in it; "
         "the run directory with --rank all)",
     )
@@ -13463,6 +13510,8 @@ def _main() -> None:
     except ValueError as error:
         parser.error(str(error))
 
+    if args.rank != ALL_RANKS:
+        args.input = _records_folder_file(args.input, args.rank, parser)
     if args.rank == ALL_RANKS:
         _main_all_ranks(args, parser)
         return
@@ -13506,6 +13555,8 @@ def _main() -> None:
     # The scalar-only records are read for the Rerun export's series (section 4.6) and, in a file,
     # for the check that the rank's records are of one run, theirs included (BUG-29).
     every, left_out = _load_counted(args.input, None if whole_file else rank, scalars=whole_file or args.rerun is not None)
+    if not every and not left_out and not whole_file:
+        _say_nothing_read(args.input)
     records, scalar_only = set_apart_scalars(every)
     held = sorted({int(r.get("rank", 0)) for r in records})
     if whole_file and rank is None and len(held) > 1:
