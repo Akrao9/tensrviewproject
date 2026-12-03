@@ -1,0 +1,67 @@
+# TensorQuill
+
+TensorQuill is a debugger for PyTorch training runs. It records statistics inside a training job on every step (MoE router load, block activations, gradient and weight norms, logged values), cheaply enough to leave on and in a way that survives `torch.compile`, and its detectors say what went wrong, where and from which step: 35 kinds of incident, from expert collapse and gradient spikes to stalled weights and silent ranks. Each kind also says whether it was checked, so "no incidents" is never read as "nothing wrong".
+
+## Two packages
+
+- [`sdk/`](sdk/README.md): the pure-Python package `tensorquill`. Capture (`tensorquill.init`), the detectors, and the readers: the command line (`python -m tensorquill`), a read-only MCP server for a coding agent, run comparison, and `python -m tensorquill serve`, which starts the server and runs the detectors beside it.
+- [`server/`](server/README.md): the Rust program `tensorquill-server`. It takes each rank's records over Arrow Flight, or reads the folder the SDK writes them to, stores them as Parquet on local disk, S3 or GCS, judges each rank's liveness and serves what it stored over a read-only HTTP API on loopback. It runs no detector of its own.
+
+The two speak one protocol number (7): `serve` refuses a server binary that reports another.
+
+## Install
+
+Neither package is on PyPI. From a clone, in the training job's environment (Python 3.10 or later, PyTorch 2.6 or later), as CI installs it:
+
+```bash
+python -m pip install -r <(python sdk/packaging/requirements.py flight)
+python -m pip install --no-deps -e sdk
+```
+
+The first line needs bash or zsh. Name other extras beside `flight` (`rerun`, `lightning`, `huggingface`, `nvml`, `dev`). The server, needed only to stream or to serve a store, is built with a Rust toolchain:
+
+```bash
+cargo build --release --manifest-path server/Cargo.toml
+export TENSORQUILL_SERVER_BIN=$PWD/server/target/release/tensorquill-server
+```
+
+## Quickstart
+
+```python
+import torch
+import tensorquill
+
+session = tensorquill.init(model)          # after model.to(device), before torch.compile; routers={...} for MoE
+model = torch.compile(model)
+for batch in loader:
+    loss = model(batch)
+    optimizer.zero_grad()
+    loss.backward()
+    session.log({"train/loss": loss})      # before optimizer.step(), which ends the step
+    optimizer.step()
+session.close()                            # one JSON line a step in tensorquill-out/<run_id>.rank<rank>.jsonl
+```
+
+## Reading a run
+
+With the command line, on a records file or a run folder in a server's store:
+
+```bash
+python -m tensorquill tensorquill-out/<run_id>.rank0.jsonl          # incidents, and <run_id>.rank0.evidence.json
+python -m tensorquill runs tensorquill-out                          # every run in the folder
+python -m tensorquill serve --records tensorquill-out --store ./store   # a server and its judge over the folder
+python -m tensorquill ./store/runs/<run_id> --rank all --watch      # every rank, as the run goes
+```
+
+With a coding agent, through the read-only MCP server over standard input and output: `python -m tensorquill.mcp_server PATH` (installed, also `tensorquill-mcp PATH`), where `PATH` is a records file, an evidence file or a run folder in a store. On a cluster that lets you in by SSH, the agent's client starts it on the head node through `ssh` ([RUN_ON_YOUR_JOB.md](sdk/RUN_ON_YOUR_JOB.md), "A coding agent on a cluster, through SSH"). Give the agent [AGENT_INSTRUCTIONS.md](sdk/AGENT_INSTRUCTIONS.md).
+
+## More
+
+- [sdk/RUN_ON_YOUR_JOB.md](sdk/RUN_ON_YOUR_JOB.md): adding TensorQuill to your own job, framework by framework, and reading what it found.
+- [sdk/README.md](sdk/README.md): the reference: what is captured, what has been verified and on what hardware, the detectors and their measurements.
+- [server/README.md](server/README.md): the server, its store, rank states, the folder route and the read API.
+- [CHANGELOG.unreleased.md](CHANGELOG.unreleased.md) and [BREAKING.md](BREAKING.md): what changed for 0.1.0.
+
+## License
+
+Apache-2.0 OR MIT, at your option. Each package carries both license files (`sdk/` and `server/`).
