@@ -3335,6 +3335,14 @@ class Session:
         `grads_not_read` too. A sparse gradient is read from its stored values, as the weight check
         reads a sparse weight.
 
+        Where `.grad` is None and the parameter holds a tensor `main_grad` (Megatron-LM's data-parallel
+        wrapper adds each gradient into it after backward and sets `.grad` to None), the norm is read
+        from `main_grad` as a `.grad` is, when `_main_grad` accepts it; a `main_grad` it refuses is named
+        under `grads_not_read` with why. A `.grad` that is there is always the one read. How many
+        parameters were read from `main_grad` is said once a session, in a warning (no record key says
+        it). Only host work is added: an attribute read and a look at the tensor's type, layout, dtype,
+        device and shape, for a parameter with no `.grad`.
+
         The parameters read are those trainable at `init`, and, unless the session is in the
         router-only mode, one frozen at `init` from its first trainable step. In the router-only
         mode a parameter unfrozen after `init` is not read here, and nothing says so (SDK-01).
@@ -3351,10 +3359,19 @@ class Session:
             return
 
         groups: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = {}
+        from_main = 0
         for index, param in enumerate(self._params):
             grad = param.grad
             if grad is None:
-                continue
+                try:
+                    grad, why = _main_grad(param)
+                except Exception as error:  # noqa: BLE001
+                    grad, why = None, f"reading its main_grad raised {_short(error)}"
+                if why is not None:
+                    self._grad_not_read(index, why)
+                if grad is None:
+                    continue
+                from_main += 1
             try:
                 if type(grad) is not torch.Tensor:
                     grad = unwrap_local(grad)
@@ -3397,6 +3414,16 @@ class Session:
                     0, idx, torch.stack((stacked, torch.ones_like(stacked)), dim=1)
                 )
         self._grads_recorded = True
+        if from_main and not self.__dict__.get("_main_grad_said"):
+            self._main_grad_said = True
+            _warn(
+                f"TensorQuill read the gradient norms of {from_main} parameter{'s' if from_main != 1 else ''} "
+                "from main_grad, where .grad was None (Megatron-LM's data-parallel wrapper keeps gradients "
+                "there). main_grad holds a step's whole gradient only after the gradient sync and before its "
+                "buffer is zeroed: call session.step() after optimizer.step() and before the next "
+                "zero_grad_buffer(). Said once; the record does not say which norms came from main_grad.",
+                stacklevel=3,
+            )
 
     def _grad_ring(self) -> torch.Tensor:
         """The ring's gradient rows, made the first time a step with gradients read is committed in
@@ -3423,8 +3450,8 @@ class Session:
         step between them that read gradients, by the index of the record of the later check, for
         `grads_not_read`. Such a gradient was cleared or moved before it was read: a loop that calls
         `session.step()` after `zero_grad()`, or a framework that adds `param.grad` into another tensor
-        and sets it to None after backward (Megatron-LM's data-parallel wrapper and its `main_grad`, read
-        from its code, not run). A parameter that gets no gradient for a normal reason (unused in the
+        and sets it to None after backward, where that tensor is not a `main_grad` `record_grads` reads
+        (`_main_grad`); a gradient read from `main_grad` counts as one read. A parameter that gets no gradient for a normal reason (unused in the
         forward, frozen) is not named: a torch optimizer leaves its weight as it was. Judged only over
         an interval whose every step read gradients (not with `grads=N` above 1), from the second weight
         check on, and said once per parameter. A weight changed outside the optimizer with no gradient
@@ -6964,6 +6991,47 @@ def _value_unread(tensor: torch.Tensor) -> str | None:
     if tensor.layout != torch.strided:
         return f"the tensor is a {str(tensor.layout).removeprefix('torch.')} tensor, not a dense one"
     return None
+
+
+def _main_grad(param: torch.Tensor) -> tuple[torch.Tensor | None, str | None]:
+    """The gradient kept in `param.main_grad`, for a parameter whose `.grad` is None, and why it is not
+    read: `(tensor, None)` to read, `(None, why)` for a `main_grad` that is a tensor but is refused, and
+    `(None, None)` when `main_grad` is missing or not a tensor (an unrelated attribute of that name is
+    passed over, as a parameter with no gradient is). From the tensor's type, layout, dtype, device and
+    shape alone: no values read, so no sync.
+
+    Megatron-LM's data-parallel wrapper (`megatron/core/distributed/distributed_data_parallel.py` at
+    `4b11b8168`, read, not run) adds each parameter's `.grad` into `main_grad`, a view of one flat
+    buffer, after backward and sets `.grad` to None; the sync (all-reduce) and the scaling to a mean over
+    the data-parallel ranks act on that buffer, which is zeroed at the start of the next iteration. A
+    `main_grad` may have another floating-point dtype than the weight (a float32 buffer for a bfloat16
+    weight) and is read in it. Read: a dense floating-point tensor (a DTensor's local tensor) on the
+    weight's device and of the weight's (local) shape. Refused: any other dtype, layout, tensor subclass,
+    device or shape, and any parameter marked `main_param_sharded`, which Megatron-LM's distributed
+    optimizers set on a 16-bit weight: there the sync is a reduce-scatter that leaves only this rank's
+    shard of `main_grad` reduced and the rest this rank's own, so its norm is neither."""
+    main = getattr(param, "main_grad", None)
+    if not isinstance(main, torch.Tensor):
+        return None, None
+    if getattr(param, "main_param_sharded", False):
+        return None, (
+            "its gradient is in main_grad, which Megatron-LM's distributed optimizer reduces only in "
+            "this rank's shard"
+        )
+    if type(main) is not torch.Tensor:
+        main = unwrap_local(main)
+        if type(main) is not torch.Tensor:
+            return None, f"its main_grad is a {type(main).__name__}, not a plain tensor"
+    local = unwrap_local(param)
+    if main.layout != torch.strided:
+        return None, f"its main_grad is a {str(main.layout).removeprefix('torch.')} tensor, not a dense one"
+    if not main.is_floating_point():
+        return None, f"its main_grad is {str(main.dtype).removeprefix('torch.')}, not floating point"
+    if main.device != local.device:
+        return None, f"its main_grad is on {main.device}, the weight on {local.device}"
+    if main.shape != local.shape:
+        return None, f"its main_grad has shape {list(main.shape)}, the weight {list(local.shape)}"
+    return main, None
 
 
 def _grad_unread(grad: torch.Tensor) -> str | None:

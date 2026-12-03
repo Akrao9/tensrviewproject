@@ -1,14 +1,15 @@
 """A gradient cleared or moved before the capture reads it is said, not passed over.
 
-Megatron-LM's data-parallel wrapper adds each parameter's `.grad` into `main_grad` after backward and
-sets `.grad` to None, so at the optimizer step the model's own gradient is gone (read from its code,
-not run). A loop that calls `session.step()` after `zero_grad()` leaves the same. The capture then has
-no gradient norm for those parameters, and before this rule nothing said so: `grad_spike` read
-"checked" or "not configured" and the run healthy. A weight that changed between two weight checks
-with no gradient at any step between them is now named under `grads_not_read`, so `grad_spike` reads
-unavailable and the run degraded; a parameter unused in the forward or frozen, whose weight a torch
-optimizer leaves as it was, is not named. The stand-in here moves `.grad` with a post-accumulate
-hook on the parameter, as the wrapper does, and steps on `main_grad`.
+A framework that adds each parameter's `.grad` into a tensor of its own after backward and sets `.grad`
+to None leaves no gradient at the optimizer step, and a loop that calls `session.step()` after
+`zero_grad()` leaves the same. The capture then has no gradient norm for those parameters, and before
+this rule nothing said so: `grad_spike` read "checked" or "not configured" and the run healthy. A
+weight that changed between two weight checks with no gradient at any step between them is now named
+under `grads_not_read`, so `grad_spike` reads unavailable and the run degraded; a parameter unused in
+the forward or frozen, whose weight a torch optimizer leaves as it was, is not named. The stand-in here
+moves `.grad` with a post-accumulate hook on the parameter into `moved_grad`, an attribute the capture
+does not read, and steps on it. Megatron-LM's `main_grad`, which the capture does read, is held by
+`test_gradient_read_from_main_grad.py`.
 """
 
 from __future__ import annotations
@@ -23,8 +24,8 @@ from tensorquill.evidence import build_evidence
 STEPS = 16  # weight checks at steps 3, 7, 11 and 15 with weights=4: the first compares nothing
 
 
-class MainGradSGD(torch.optim.Optimizer):
-    """Plain SGD on `main_grad` where `.grad` is gone, as Megatron's optimizer reads it."""
+class MovedGradSGD(torch.optim.Optimizer):
+    """Plain SGD on `moved_grad` where `.grad` is gone."""
 
     def __init__(self, params, lr: float = 1e-2) -> None:
         super().__init__(params, {"lr": lr})
@@ -33,7 +34,7 @@ class MainGradSGD(torch.optim.Optimizer):
     def step(self, closure=None):  # noqa: ANN001
         for group in self.param_groups:
             for p in group["params"]:
-                source = p.grad if p.grad is not None else getattr(p, "main_grad", None)
+                source = p.grad if p.grad is not None else getattr(p, "moved_grad", None)
                 if source is not None:
                     p.add_(source, alpha=-group["lr"])
 
@@ -48,12 +49,12 @@ class Net(nn.Module):
         return self.c(torch.relu(self.b(torch.relu(self.a(x)))))
 
 
-def _move_to_main_grad(params) -> None:  # noqa: ANN001
+def _move_off(params) -> None:  # noqa: ANN001
     for p in params:
-        p.main_grad = torch.zeros_like(p)
+        p.moved_grad = torch.zeros_like(p)
 
         def hook(param: torch.Tensor) -> None:
-            param.main_grad.add_(param.grad)
+            param.moved_grad.add_(param.grad)
             param.grad = None
 
         p.register_post_accumulate_grad_hook(hook)
@@ -61,7 +62,7 @@ def _move_to_main_grad(params) -> None:  # noqa: ANN001
 
 def _train(model: Net, *, auto_step: bool, clear_first: bool = False, **kwargs) -> list[dict]:
     torch.manual_seed(1)
-    opt = MainGradSGD([p for p in model.parameters() if p.requires_grad])
+    opt = MovedGradSGD([p for p in model.parameters() if p.requires_grad])
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, auto_step=auto_step,
                                heartbeat_seconds=None, **kwargs)
@@ -74,8 +75,8 @@ def _train(model: Net, *, auto_step: bool, clear_first: bool = False, **kwargs) 
         if not auto_step and clear_first:
             session.step()  # after zero_grad(): no gradient is left to read
         for p in model.parameters():
-            if hasattr(p, "main_grad"):
-                p.main_grad.zero_()
+            if hasattr(p, "moved_grad"):
+                p.moved_grad.zero_()
     session.close()
     return [r for r in sink.records if "step" in r]
 
@@ -100,7 +101,7 @@ TRAINED = ["a.weight", "a.bias", "b.weight", "b.bias", "c.weight", "c.bias"]
 @pytest.mark.parametrize("auto_step", [True, False])
 def test_every_gradient_moved_off_is_said_and_degrades_the_run(auto_step):
     model = _net()
-    _move_to_main_grad([p for name, p in model.named_parameters() if not name.startswith("unused")])
+    _move_off([p for name, p in model.named_parameters() if not name.startswith("unused")])
     records = _train(model, auto_step=auto_step)
     assert all(r["grad_norm"] is None and r["grad_norms"] == {} for r in records)
     said = _said(records)
@@ -118,7 +119,7 @@ def test_every_gradient_moved_off_is_said_and_degrades_the_run(auto_step):
 
 def test_some_gradients_moved_off_names_only_those():
     model = _net()
-    _move_to_main_grad(model.b.parameters())
+    _move_off(model.b.parameters())
     records = _train(model, auto_step=True)
     assert set(records[-1]["grad_norms"]) == {"a.weight", "a.bias", "c.weight", "c.bias"}
     assert sorted(_said(records)) == ["b.bias", "b.weight"]
@@ -152,6 +153,6 @@ def test_gradients_read_on_some_steps_only_judge_nothing():
     # grads=2 reads gradients on every second step (and at each weight check): a gradient there on a
     # step not read could have moved the weight, so no interval is judged.
     model = _net()
-    _move_to_main_grad(model.b.parameters())
+    _move_off(model.b.parameters())
     records = _train(model, auto_step=True, grads=2)
     assert _said(records) == {}
