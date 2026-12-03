@@ -1409,6 +1409,16 @@ impl Ingest {
             // newer and of rows dropped are left to the batch sent again, which counts them as it
             // would have. (A folder's rows of a run let go of tell it only when they kept something, and
             // bring the run back first, every rank with it, as every other news does.)
+            //
+            // The rows the pieces kept are kept among what the batches told and not acknowledged kept, as a
+            // batch taken whole keeps them (below), so the batch sent again does not count them as rows not
+            // newer (until Dec 3, 2026 it counted every row the pieces before the error had kept).
+            if !question {
+                let told = buffer.unacknowledged.get_or_insert_with(Unacknowledged::default);
+                told.through = told.through.max(end_byte_offset);
+                told.kept_rows += taken.kept_rows;
+                told.kept_scalars += taken.kept_scalars;
+            }
             if !let_go || taken.kept {
                 let attempt = taken.attempt(owner, buffer.attempt);
                 self.told(key, Comeback::Attempt(attempt), || {

@@ -494,7 +494,8 @@ async fn quota_held_by_rank_1(server: &Server, run: &str) -> Put {
 /// tried to make room). Once the batch sent again is accepted, rank 0's `last_step`
 /// is 9 and its attempt has steps, as if the batch had been taken at once. A
 /// later batch moves `last_step` on. On `8c77d06` the status said `last_step` null,
-/// `attempt_without_steps` true and `ranks_unknown: [0]`.
+/// `attempt_without_steps` true and `ranks_unknown: [0]`. The five step rows the cut batch kept are not
+/// counted as rows not newer when it is sent again: it was never acknowledged (until Dec 3, 2026 they were).
 #[tokio::test]
 async fn ao02_a_batch_cut_at_its_scalar_rows_leaves_the_rank_at_its_last_step() {
     let run = "ap2_scalar_cut";
@@ -521,8 +522,8 @@ async fn ao02_a_batch_cut_at_its_scalar_rows_leaves_the_rank_at_its_last_step() 
     let now = status(&server, root, run).await;
     assert_eq!(progress(&now), (json!(200), json!(9), false), "{now}");
     assert!(only_unjudged(&now), "{}", now["run_state"]);
-    // L30's count is unchanged in meaning: the five step rows sent again were not newer.
-    assert_eq!(entry(&now, 0)["rows_not_newer"], 5, "{now}");
+    // The five step rows sent again were kept by the cut batch, which was not acknowledged: not counted.
+    assert!(entry(&now, 0).get("rows_not_newer").is_none(), "{now}");
     // A later batch, after the cut one.
     put.send(&steps(run, 0, 200, 10..13, 0), 28).await;
     put.finish().await;
@@ -537,7 +538,8 @@ async fn ao02_a_batch_cut_at_its_scalar_rows_leaves_the_rank_at_its_last_step() 
 /// AO-02, the two-attempt path (older than protocol 5): rank 0's batch holds the owner attempt 200's
 /// steps 5 to 9 and then a backlog of attempt 100, steps 10 to 19 of 16 kB, which meets the quota
 /// after the owner's rows were taken. Once the batch sent again is accepted, `last_step` is 9 and
-/// the backlog's ten rows are counted as superseded, as if the batch had been taken at once.
+/// the backlog's ten rows are counted as superseded, as if the batch had been taken at once, and the owner's
+/// five rows the cut batch kept are not counted as rows not newer.
 #[tokio::test]
 async fn ao02_a_batch_cut_at_its_second_attempt_leaves_the_rank_at_its_last_step() {
     let run = "ap2_attempt_cut";
@@ -560,8 +562,43 @@ async fn ao02_a_batch_cut_at_its_second_attempt_leaves_the_rank_at_its_last_step
     let now = status(&server, root, run).await;
     assert_eq!(progress(&now), (json!(200), json!(9), false), "{now}");
     assert_eq!(entry(&now, 0)["superseded_rows"], 10, "{now}");
-    assert_eq!(entry(&now, 0)["rows_not_newer"], 5, "{now}");
+    assert!(entry(&now, 0).get("rows_not_newer").is_none(), "{now}");
     assert!(only_unjudged(&now), "{}", now["run_state"]);
+    server.ingest.shutdown().await.unwrap();
+}
+
+/// AO-02 with scalar-only rows on both sides of the cut: rank 0's batch holds the owner attempt 200's steps 5
+/// to 9 and four small scalar-only rows, then ten scalar-only rows of 16 kB of attempt 100, which meet the
+/// quota after the rest was taken. When the batch is sent again, the step rows and the scalar-only rows the
+/// cut batch kept are counted neither as rows not newer nor as scalar rows not newer: the cut batch was never
+/// acknowledged (until Dec 3, 2026 both were counted).
+#[tokio::test]
+async fn ao02_a_batch_cut_after_its_scalar_rows_counts_neither_kind_kept_again() {
+    let run = "ap2_scalars_both_sides";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = start(FaultStore::new(root), quota_config(), true).await;
+    let holder = quota_held_by_rank_1(&server, run).await;
+    let mut cut: Vec<Value> = steps(run, 0, 200, 5..10, 0);
+    cut.extend((0..4).map(|seq| scalar_row(run, 0, 200, seq, 0)));
+    cut.extend((0..10).map(|seq| scalar_row(run, 0, 100, seq, PAD)));
+    let mut put = open(&server.address, run, 0).await;
+    put.send(&cut, 25).await;
+    let refused = put
+        .reply()
+        .await
+        .expect_err("the second attempt's scalar rows do not fit");
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused:?}");
+    holder.finish().await;
+    let mut put = open(&server.address, run, 0).await;
+    put.send(&cut, 25).await;
+    assert_eq!(put.reply().await.expect("the batch sent again is accepted"), 25);
+    put.finish().await;
+    let now = status(&server, root, run).await;
+    assert_eq!(progress(&now), (json!(200), json!(9), false), "{now}");
+    let rank = entry(&now, 0);
+    assert!(rank.get("rows_not_newer").is_none(), "{now}");
+    assert!(rank.get("scalars_not_newer").is_none(), "{now}");
     server.ingest.shutdown().await.unwrap();
 }
 
@@ -689,13 +726,13 @@ fn carry(status: &Value) -> Value {
 /// and the batch sent again of step 19; the call the batch sent again makes for the pieces it finds
 /// not newer gives no step and changes nothing. So every field a status reader keys on is the same:
 /// the run's summary and state, rank 0's state, attempt, `last_step`, `attempt_without_steps`,
-/// severity, stream and `superseded_rows`. Two differ, as they are meant to: `rows_not_newer`
-/// counts the ten rows sent again (L30: a row sent again is counted again), and rank 0's
-/// `gaps_seconds` in `restart` holds one more gap, the progress having come in two calls, at the
-/// error and at the batch sent again, whose gaps add up to the one gap at once. That list feeds the
-/// median behind the rank's silent threshold, `max(silent floor, median gap x silent factor)`.
+/// severity, stream, `superseded_rows` and `rows_not_newer` (the ten rows the cut batch kept are not
+/// counted when it is sent again, it was never acknowledged; until Dec 3, 2026 they were). One differs, as
+/// it is meant to: rank 0's `gaps_seconds` in `restart` holds one more gap, the progress having come in
+/// two calls, at the error and at the batch sent again, whose gaps add up to the one gap at once. That list
+/// feeds the median behind the rank's silent threshold, `max(silent floor, median gap x silent factor)`.
 #[tokio::test]
-async fn ao02_a_batch_cut_and_sent_again_reads_as_taken_at_once_but_for_rows_sent_again_and_one_gap() {
+async fn ao02_a_batch_cut_and_sent_again_reads_as_taken_at_once_but_for_one_gap() {
     let (cut_open, cut_closed) = three_pieces(true).await;
     let (whole_open, whole_closed) = three_pieces(false).await;
     for (cut, whole) in [(&cut_open, &whole_open), (&cut_closed, &whole_closed)] {
@@ -710,15 +747,8 @@ async fn ao02_a_batch_cut_and_sent_again_reads_as_taken_at_once_but_for_rows_sen
         ] {
             assert_eq!(cut[field], whole[field], "{field}: {cut} against {whole}");
         }
-        let (mut cut_rank, mut whole_rank) = (without_clocks(&entry(cut, 0)), without_clocks(&entry(whole, 0)));
-        assert_eq!(cut_rank["rows_not_newer"], 10, "{cut}");
-        assert!(
-            whole_rank.get("rows_not_newer").is_none_or(|count| *count == 0),
-            "{whole}"
-        );
-        for rank in [&mut cut_rank, &mut whole_rank] {
-            rank.as_object_mut().unwrap().remove("rows_not_newer");
-        }
+        let (cut_rank, whole_rank) = (without_clocks(&entry(cut, 0)), without_clocks(&entry(whole, 0)));
+        assert!(cut_rank.get("rows_not_newer").is_none(), "{cut}");
         assert_eq!(cut_rank, whole_rank, "rank 0: {cut} against {whole}");
         assert_eq!(entry(cut, 0)["superseded_rows"], 5, "{cut}");
     }
@@ -726,10 +756,7 @@ async fn ao02_a_batch_cut_and_sent_again_reads_as_taken_at_once_but_for_rows_sen
     let (mut cut_carry, mut whole_carry) = (without_clocks(&carry(&cut_open)), without_clocks(&carry(&whole_open)));
     let gaps = |carry: &mut Value| carry.as_object_mut().unwrap().remove("gaps_seconds").unwrap();
     let (cut_gaps, whole_gaps) = (gaps(&mut cut_carry), gaps(&mut whole_carry));
-    assert_eq!(cut_carry["rows_not_newer"], 10);
-    for carry in [&mut cut_carry, &mut whole_carry] {
-        carry.as_object_mut().unwrap().remove("rows_not_newer");
-    }
+    assert!(cut_carry.get("rows_not_newer").is_none(), "{cut_carry}");
     assert_eq!(
         cut_gaps.as_array().unwrap().len(),
         whole_gaps.as_array().unwrap().len() + 1,
