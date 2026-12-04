@@ -106,6 +106,43 @@ def test_a_later_look_that_meets_the_line_writes_not_checked_and_ends_as_a_singl
     _reads_not_checked_from_the_line(left, said)
 
 
+def _parts(folder: Path, monkeypatch) -> None:
+    """A store's rank folder whose parts are read from JSON lines (`_read_part` replaced), so that no Parquet reader
+    is needed; each part's rows are checked as a store's are (`_checked_part`)."""
+    monkeypatch.setattr(ev, "_read_part", lambda part: [json.loads(line) for line in part.read_text().splitlines()])
+
+
+def _part(folder: Path, first: int, records: list[dict]) -> None:
+    (folder / f"part-{first:08d}-{first + len(records) - 1:08d}.parquet").write_bytes(_lines(records))
+
+
+def test_a_store_part_that_holds_a_bad_row_ends_the_parts_read_there(tmp_path, monkeypatch):
+    """The parts before the bad one are judged, and none after it: the watcher never steps past a part it could not
+    read. Its evidence says nothing from that row on is judged, and it ends with the same refusal."""
+    _parts(tmp_path, monkeypatch)
+    folder = tmp_path / "runs" / "m" / "rank=0" / "attempt=1"
+    folder.mkdir(parents=True)
+    _part(folder, 0, BEFORE[:10])
+    _part(folder, 10, BEFORE[10:20])
+    seen: list[dict] = []
+
+    def grow(evidence, written):
+        seen.append(json.loads(Path(written).read_text()))
+        if len(seen) == 1:
+            _part(folder, 20, [_record(20), _record("x")])
+            _part(folder, 30, [_record(step) for step in range(30, 40)])
+
+    with pytest.raises(MalformedRecordError) as raised:
+        ev.watch(folder.parent, tmp_path / "out.json", interval=0.0, polls=4, on_update=grow, server_reports=False)
+    assert raised.value.field == "step" and "part-00000020-00000021.parquet" in str(raised.value), str(raised.value)
+    assert len(seen) == 2
+    (entry,) = [item for item in seen[1]["not_checked"] if item["check"] == "records"]
+    assert entry["reason"] == f"{raised.value}; nothing from that record on is judged"
+    assert seen[1]["run_state"]["state"] == "degraded"
+    # The two whole parts before it are judged: the part with the bad row, and every part after it, are not.
+    assert seen[1]["kind_checks"]["repeated_steps"]["records"] == 20
+
+
 def test_a_first_look_that_meets_the_line_writes_nothing_as_a_single_look(tmp_path):
     path = tmp_path / "m.rank0.jsonl"
     path.write_bytes(_lines(BEFORE + APPENDED))
@@ -140,6 +177,9 @@ def test_the_command_writes_not_checked_and_ends_with_the_single_look_s_status_a
                 stream.close()
     once = subprocess.run([sys.executable, "-m", "tensorquill", str(path), "-o", str(tmp_path / "once.json")],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
-    assert (status, said) == (once.returncode, once.stderr) == (2, f"tensorquill: error: {_single_look_error(path)}\n")
+    # The command's own lines: an interpreter without NumPy has torch say so on stderr first.
+    ours = [[line for line in text.splitlines() if line.startswith("tensorquill:")] for text in (said, once.stderr)]
+    assert "Traceback" not in said and "Traceback" not in once.stderr
+    assert (status, ours[0]) == (once.returncode, ours[1]) == (2, [f"tensorquill: error: {_single_look_error(path)}"])
     assert not (tmp_path / "once.json").exists()
     _reads_not_checked_from_the_line(json.loads(out.read_text()), _single_look_error(path))
