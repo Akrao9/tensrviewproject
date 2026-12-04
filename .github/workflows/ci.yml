@@ -229,7 +229,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The suite alone took 27 to 43 minutes a cell on Dec 3, 2026 (8,241 tests on a GitHub-hosted runner), and one
+    # cell whose tests had all passed was stopped at 45 minutes during the example scripts that follow them.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       # SHORT_CELLS by default, FULL_CELLS nightly and with full=true (the changes job, above).
