@@ -105,6 +105,16 @@ export const tests = {
     check(/white-space: normal;/.test(rule[1]) && /flex-wrap: wrap;/.test(rule[1]), "the narrow incidents cell wraps: " + rule[1]);
   },
 
+  "on a narrow screen the breadcrumbs take a line of their own under the brand and the theme button"() {
+    // With the button reading "Theme: dark" (about 100 px), the crumbs left beside it at 390 px were cut to "th…" and
+    // "I…" in Chromium; on a line of their own they read whole.
+    const narrow = CSS.slice(CSS.indexOf("@media (max-width: 760px)"));
+    const bar = narrow.match(/\.bar-in \{([^}]*)\}/);
+    const crumbs = narrow.match(/\.crumbs \{([^}]*)\}/);
+    check(bar && /flex-wrap: wrap;/.test(bar[1]), "the narrow bar wraps");
+    check(crumbs && /order: 3;/.test(crumbs[1]) && /flex-basis: 100%;/.test(crumbs[1]), "the narrow crumbs fill a line after the button");
+  },
+
   "the theme button names the theme shown, says what a press does and reads pressed in dark"() {
     const dark = L.themeButton("dark");
     const light = L.themeButton("light");

@@ -375,7 +375,9 @@ table.runs .failed-read { color: var(--anomaly); }
 /* A narrow window: the ribbon stays, tables turn into stacked rows. */
 @media (max-width: 760px) {
   :root { --gutter: 56px; }
-  .bar-in { padding: 0 16px; gap: 12px; }
+  .bar-in { padding: 8px 16px 0; gap: 0 12px; flex-wrap: wrap; min-height: 0; }
+  .bar-end { order: 2; margin-left: auto; }
+  .crumbs { order: 3; flex-basis: 100%; padding: 8px 0 10px; }
   .store { display: none; }
   main { padding: 24px 16px 72px; }
   .verdict { font-size: 1.75rem; }
