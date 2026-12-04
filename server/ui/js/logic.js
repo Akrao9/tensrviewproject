@@ -685,11 +685,14 @@ export function joinRanks(ranks, status) {
 }
 
 // A rank has a current report as the server decides it (watchdog.rs, run_state): a report with a step, of the attempt
-// the status names for the rank (an entry with no attempt is attempt 0; with no status entry, the summary's own
-// attempt for the rank), and not of a rank whose new attempt has stored nothing yet (attempt_without_steps) or whose
-// capture stopped. A report of an older attempt (after a resume) judges nothing of the rank now.
+// the status names for the rank (an entry with no attempt is attempt 0; no entry, or no status, is no current report),
+// and not of a rank whose new attempt has stored nothing yet (attempt_without_steps) or whose capture stopped. A report
+// of an older attempt (after a resume) judges nothing of the rank now. Every view's ranks are joined first
+// (run-data.js, rowView); a rank not joined (only in this module's tests) compares the summary's own attempt.
 export function hasCurrentReport(rank) {
   if (!(rank && rank.report && typeof rank.report.last_step === "number" && Number.isFinite(rank.report.last_step))) return false;
+  // Joined with the status (joinRanks) and no entry for the rank, or no status: the server calls it not current.
+  if (rank.entry === null) return false;
   const entry = rank.entry || null;
   if (entry && (entry.attempt_without_steps === true || (entry.capture_stopped !== undefined && entry.capture_stopped !== null))) return false;
   const expected = entry ? (typeof entry.attempt === "number" ? entry.attempt : 0) : rank.attempt;
@@ -891,20 +894,36 @@ export function troubleText(options) {
 
 // A view drawn again after its latest read failed shows what was last known as last known: its lead says so with its
 // age, no live dot shows and no check mark (a mark that was the check becomes the outline of no judgement now).
+// Every standing a view draws passes through it (views/common.js markShape and liveDot draw the only marks and dots):
+// a sentence that leads (lead), a fact or a note (fact), a mark (mark), a live dot (live).
 export function lastKnown(stale, now) {
-  if (!stale) return { stale: false, lead: (text) => text, mark: (mark) => mark, live: (live) => live };
+  if (!stale) return { stale: false, lead: (text) => text, fact: (text) => text, mark: (mark) => mark, live: (live) => live };
   const age = typeof stale.lastGood === "number" ? ", read " + ago(stale.lastGood, now) : "";
   return {
     stale: true,
     lead: (text) => "Last known" + age + ": " + text,
+    fact: (text) => (text ? text + " (last known" + age + ")" : text),
     mark: (mark) => (mark === "clear" || mark === "live" ? "unknown" : mark),
     live: () => false,
   };
 }
 
+// What the run view says of starting a judge: the command when no rank has a report of any attempt; when reports
+// there are of earlier attempts only, that the judge has not yet reported on the new attempt; nothing otherwise.
+export function judgeHint(ranks) {
+  if ((ranks || []).some(hasCurrentReport)) return null;
+  if (earlierReports(ranks).length) return { command: false, text: "The judge has not yet reported on the ranks' latest attempts." };
+  return { command: true, text: "Start the server with its judge, with the flags this one was given" };
+}
+
+function omittedWords(omitted) {
+  return plural(omitted, "rank", "ranks") + " of the run not read";
+}
+
 // The ribbon's caption until a span is pointed at or focused.
 export function ribbonCaptionText(options) {
   const { ranks, judged, last, incidents } = options;
+  const omitted = typeof options.omitted === "number" && options.omitted > 0 ? options.omitted : 0;
   const unreported = unreportedRanks(ranks);
   let text;
   if (!(ranks || []).some(hasCurrentReport)) text = earlierReports(ranks).length
@@ -912,6 +931,7 @@ export function ribbonCaptionText(options) {
   else if (unreported.length) text = "No step is judged for every rank: " + rankList(unreported) + " " + (unreported.length === 1 ? "has" : "have") +
     " no current report (the dashed outline).";
   else if (judged !== null && judged < last) text = "Judged through step " + formatStep(judged) + "; the dashed outline is not judged yet.";
+  else if (omitted) text = "Judged through step " + formatStep(judged === null ? last : judged) + " on the ranks read; " + omittedWords(omitted) + ".";
   else text = "Every stored step judged.";
   return incidents && incidents.length ? text + " Point at or tab to a span to read it." : text;
 }
@@ -919,6 +939,7 @@ export function ribbonCaptionText(options) {
 // The run's "Judged through" fact.
 export function judgedFact(options) {
   const { ranks, judged, last } = options;
+  const omitted = typeof options.omitted === "number" && options.omitted > 0 ? options.omitted : 0;
   if (!(ranks || []).some(hasCurrentReport)) {
     return earlierReports(ranks).length ? "not judged: no rank has a current report" : "not judged: no judge has reported";
   }
@@ -926,6 +947,7 @@ export function judgedFact(options) {
   if (unreported.length) return "no step for every rank: " + rankList(unreported) + " " + (unreported.length === 1 ? "has" : "have") + " no current report";
   if (judged === null) return "unknown";
   const behind = last - judged;
+  if (omitted) return "step " + formatStep(judged) + " on the ranks read; " + omittedWords(omitted);
   return "step " + formatStep(judged) + (behind > 0 ? ", " + plural(behind, "step", "steps") + " behind the last stored" : ", up to date");
 }
 
@@ -1034,6 +1056,8 @@ export function rankMark(state) {
 export function incidentsNote(options) {
   const judged = (options.ranks || []).some(hasCurrentReport);
   if (!options.count && !judged && earlierReports(options.ranks).length) return "None reported for the ranks' latest attempts.";
+  const omitted = typeof options.omitted === "number" && options.omitted > 0 ? options.omitted : 0;
+  if (!options.count && judged && omitted) return "None in the steps judged on the ranks read; " + omittedWords(omitted) + ".";
   if (!options.count) return judged ? "None in the steps judged." : "None reported: no judge has looked at this run.";
   return judged ? "" : "These are the server's own, from what it receives; no judge has looked at the records.";
 }

@@ -3,9 +3,9 @@
 // when it was last heard from. States come from the run's status as served; none is made up here.
 
 import { apiPath, read } from "../api.js";
-import { h, on, shape } from "../dom.js";
+import { h, on } from "../dom.js";
 import { ago, formatStep, isLive, lastKnown, rankColumns, rankMark, rankNotes, ranksSentence, routeHash, stateWords } from "../logic.js";
-import { capital, failed, freshness, loading, unchanged } from "./common.js";
+import { capital, failed, freshness, liveDot, loading, markShape, unchanged } from "./common.js";
 
 const PAGE = 1000;
 
@@ -94,8 +94,9 @@ export function stale(target, info) {
 }
 
 function mark(state, known) {
-  const kind = known.mark(rankMark(state));
-  return kind === "live" ? h("span", { class: "live-dot", "aria-hidden": "true" }) : shape(kind, null);
+  const kind = rankMark(state);
+  if (kind === "live") return liveDot(known, true) || markShape(known, "live", null);
+  return markShape(known, kind, null);
 }
 
 function row(rank, watched, furthest, written, hosts, known) {

@@ -1,6 +1,6 @@
 // Pieces every view shares: the line that says how fresh the page is, the error state and the loading state.
 
-import { h } from "../dom.js";
+import { h, shape } from "../dom.js";
 import { freshnessWords } from "../logic.js";
 
 // The line above every view, its words and its live dot from logic.freshnessWords. The shell draws it again every
@@ -24,6 +24,16 @@ export function drawFreshness(line, trouble) {
   const words = freshnessWords({ state: given.state, live: given.live, note: given.note, readMs: Number(line.getAttribute("data-read-ms")),
     now: Date.now(), failing, lastGood, lastGoodClock: lastGood ? new Date(lastGood).toLocaleTimeString() : "" });
   line.replaceChildren(...(words.dot ? [h("span", { class: "live-dot", "aria-hidden": "true" })] : []), h("span", null, words.text));
+}
+
+// The only ways a view draws a class's mark or a live dot: through the view's logic.lastKnown, so that a view drawn
+// as last known can show neither a check nor a live dot (a source test holds the views to these).
+export function markShape(known, kind, label) {
+  return shape(known.mark(kind), label);
+}
+
+export function liveDot(known, live) {
+  return known.live(Boolean(live)) ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null;
 }
 
 // A sentence's first letter in capital, unless its first word is a name from the code (it has an underscore).

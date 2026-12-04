@@ -3,15 +3,15 @@
 // with from_step and to_step); the scalars logged at its step; its fields, and the raw record on request.
 
 import { apiPath, read } from "../api.js";
-import { h, on, shape } from "../dom.js";
+import { h, on } from "../dom.js";
 import {
-  CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, recordLabel, ribbonJudged, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
+  CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, lastKnown, recordLabel, ribbonJudged, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
   locationText, plural, rankText, routeHash, seriesFor, seriesQuery, stepText,
 } from "../logic.js";
 import { drawChart } from "../chart.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
-import { breakable, capital, failed, freshness, loading, unchanged } from "./common.js";
+import { breakable, capital, drawFreshness, failed, freshness, loading, markShape, unchanged } from "./common.js";
 import { ribbonCaption, signature } from "./run.js";
 
 const LIST_CAP = 20;
@@ -94,7 +94,7 @@ export async function render(target, route, ctx, again) {
   const spec = seriesFor(incident);
   const view = [
     freshness(data.summary.state, live),
-    h("p", { class: "kicker" }, shape(cls, null), h("span", null, CLASS_HEADINGS[cls] + ", "), h("span", { class: "code" }, incident.kind)),
+    h("p", { class: "kicker" }, markShape(lastKnown(null, 0), cls, null), h("span", null, CLASS_HEADINGS[cls] + ", "), h("span", { class: "code" }, incident.kind)),
     h("h1", { class: "headline" }, breakable(incidentSentence(incident))),
     h("p", { class: "incident-meta" },
       h("span", null, capital(stepText(span.first, span.last))),
@@ -107,7 +107,8 @@ export async function render(target, route, ctx, again) {
   view.push(atStep(incident));
   view.push(fieldsPart(incident));
   target.replaceChildren(...view);
-  const caption = ribbonCaption(target, data);
+  const caption = ribbonCaption(target, data, lastKnown(null, 0));
+  lastDrawn = { data };
   const ribbon = (zoom) => drawRibbon(target.querySelector(".ribbon-holder"), {
     run: route.run, first: data.first, last: data.last, judged: ribbonJudged(data),
     incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: index, caption, zoom });
@@ -295,3 +296,14 @@ function objectTable(rows) {
     rows.length > LIST_CAP ? h("p", { class: "list-more small" }, "and " + plural(rows.length - LIST_CAP, "more row", "more rows")) : null);
 }
 
+
+// What was drawn last, so that a failed read can say it is last known.
+let lastDrawn = null;
+
+// After a failed read: the incident's own record and chart stay as read; what is said of the run's judging (the
+// ribbon's caption) is said as last known (logic.lastKnown). The shell draws the read line.
+export function stale(target, info) {
+  if (!lastDrawn) return;
+  ribbonCaption(target, lastDrawn.data, lastKnown(info, Date.now()));
+  for (const line of target.querySelectorAll(".freshness")) drawFreshness(line, { failing: true, lastGood: info && info.lastGood });
+}

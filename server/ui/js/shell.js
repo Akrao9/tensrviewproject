@@ -124,7 +124,12 @@ export function makeShell(options) {
     shown: () => shown,
     refresh: () => shown && refresh(shown),
     pause: () => shown && clearTimeout(shown.timer),
-    tick: () => shown && redrawFreshness(shown),
+    // Each second: the read line, and a view drawn as last known so its age counts on as the read line's does.
+    tick: () => {
+      if (!shown) return;
+      if (shown.failures && shown.drawn && typeof shown.view.stale === "function") shown.view.stale(shown.target, { lastGood: shown.lastGood });
+      redrawFreshness(shown);
+    },
     leave: () => shown && leave(shown),
   };
 }

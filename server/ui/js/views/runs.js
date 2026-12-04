@@ -2,10 +2,10 @@
 // then the newest. Each row reads its run's incidents, status and first step, three at a time.
 
 import { apiPath, limited, read } from "../api.js";
-import { command, h, on, shape, SHAPE_WORDS } from "../dom.js";
+import { command, h, on, SHAPE_WORDS } from "../dom.js";
 import { ago, CLASSES, countsByClass, firstStepRank, formatStep, isLive, lastKnown, mergeIncidents, routeHash, rowView, runsCounts, runsReadNote, runsSentence, sortRuns } from "../logic.js";
 import { miniRibbon } from "../ribbon.js";
-import { breakable, failed, freshness, loading, unchanged } from "./common.js";
+import { breakable, failed, freshness, liveDot, loading, markShape, unchanged } from "./common.js";
 
 const PAGE = 100;
 const details = new Map();
@@ -145,9 +145,9 @@ export function draw(target, ctx, runs, stale, reads) {
       h("th", { scope: "col", class: "num-cell" }, "Last step"),
       h("th", { scope: "col", class: "num-cell" }, "Ranks"),
       h("th", { scope: "col" }, "Last moved"))),
-    h("tbody", null, rows.map(rowElement)));
+    h("tbody", null, rows.map((row) => rowElement(row, known))));
   view.push(table);
-  if (pages.token) {
+  if (pages.token && !known.stale) {
     const more = h("button", { type: "button", class: "more" }, "Show " + PAGE + " more");
     on(more, "click", async () => {
       more.disabled = true;
@@ -165,23 +165,23 @@ export function draw(target, ctx, runs, stale, reads) {
   target.replaceChildren(...view);
 }
 
-function rowElement(row) {
+function rowElement(row, known) {
   const { run, view } = row;
   const counts = countsByClass(view.incidents);
   const href = routeHash({ view: "run", run: run.run_id });
   const sub = [run.project, run.name].filter((part) => typeof part === "string" && part).join(", ");
   const countCell = h("div", { class: "counts" });
   for (const cls of [...CLASSES, "unknown"]) {
-    if (counts[cls] > 0) countCell.append(h("span", { title: SHAPE_WORDS[cls] }, shape(cls, SHAPE_WORDS[cls]), formatStep(counts[cls])));
+    if (counts[cls] > 0) countCell.append(h("span", { title: SHAPE_WORDS[cls] }, markShape(known, cls, SHAPE_WORDS[cls]), formatStep(counts[cls])));
   }
   if (!countCell.childElementCount) countCell.append(h("span", { class: "soft" }, view.counts));
   const failure = view.note ? h("span", { class: "sub failed-read" }, view.note) : null;
   const moved = typeof row.moved === "number" ? row.moved : null;
   return h("tr", null,
-    h("td", { class: "mark-cell" }, shape(view.mark, view.words)),
+    h("td", { class: "mark-cell" }, markShape(known, view.mark, view.words)),
     h("td", { class: "run-cell" },
       h("a", { href, class: "code" }, breakable(run.run_id)),
-      h("span", { class: "sub" }, row.live ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null,
+      h("span", { class: "sub" }, liveDot(known, row.live),
         (row.live ? " live" : run.state ? String(run.state).replace(/_/g, " ") : "") + (sub ? (run.state ? ", " : "") + sub : "")),
       failure),
     h("td", { class: "ribbon-cell" }, view.standing ? miniRibbon({ first: view.first, last: view.last, judged: view.judged, incidents: view.incidents }) : null),

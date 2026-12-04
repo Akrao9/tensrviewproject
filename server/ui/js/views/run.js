@@ -1,14 +1,14 @@
 // A run's verdict: one sentence, the ribbon, the incidents earliest first, what was checked and the run's facts.
 
-import { command, h, on, s, shape, SHAPE_WORDS } from "../dom.js";
+import { command, h, on, s, SHAPE_WORDS } from "../dom.js";
 import {
   checkedParts, checkedShapes, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentsNote, incidentSentence,
   incidentSpan, isLive, judgedFact, LIVENESS_KINDS, locate, locationText, plural, rankText, ribbonCaptionText, routeHash, serverLines,
-  stepText, verdictLines, lastKnown, ribbonJudged,
+  stepText, verdictLines, judgeHint, lastKnown, ribbonJudged,
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
-import { breakable, capital, failed, freshness, loading, unchanged } from "./common.js";
+import { breakable, capital, failed, freshness, loading, markShape, unchanged } from "./common.js";
 
 const FIRST_ROWS = 10;
 const opened = new Set();
@@ -73,18 +73,17 @@ function build(data, route, live, known) {
     status: data.status, omitted: data.summary.ranks_omitted });
   out.push(h("h1", { class: "verdict" }, known.lead(verdict.lead)));
   if (verdict.second) out.push(h("p", { class: "verdict-next" }, verdict.second));
-  if (!data.hasJudge) {
-    out.push(h("div", { class: "commands" },
-      command("Start the server with its judge, with the flags this one was given", "python -m tensorquill serve --ui <this server's flags>")));
-  }
+  const hint = judgeHint(data.ranks);
+  if (hint && hint.command) out.push(h("div", { class: "commands" }, command(hint.text, "python -m tensorquill serve --ui <this server's flags>")));
+  else if (hint) out.push(h("p", { class: "under-verdict small" }, hint.text));
   // The server's lines that add to the verdict and do not contradict the reports read (logic.serverLines).
   const notes = serverLines({ status: data.status, ranks: data.ranks, shown: [verdict.lead, verdict.second], stopped: Boolean(verdict.standing.stopped) });
   if (notes.length) out.push(h("div", { class: "under-verdict small" }, notes.map((note) => h("p", null, note))));
   out.push(h("div", { class: "ribbon-wrap" }, h("div", { class: "ribbon-holder" }),
     h("p", { class: "ribbon-caption", "aria-live": "polite" })));
-  out.push(incidentsPart(data, route));
-  if (data.hasJudge) out.push(checkedPart(parts, data));
-  out.push(factsPart(data, route));
+  out.push(incidentsPart(data, route, known));
+  if (data.hasJudge) out.push(checkedPart(parts, data, known));
+  out.push(factsPart(data, route, known));
   return out;
 }
 
@@ -94,28 +93,28 @@ function build(data, route, live, known) {
 export function ribbonCaption(target, data, known) {
   const caption = target.querySelector(".ribbon-caption");
   if (!caption) return null;
-  const text = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents });
+  const text = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents, omitted: data.summary.ranks_omitted });
   caption.textContent = known ? known.lead(text) : text;
   return caption;
 }
 
-function incidentsPart(data, route) {
+function incidentsPart(data, route, known) {
   const section = h("section", { class: "part", "aria-labelledby": "incidents-head" },
     h("h2", { id: "incidents-head" }, "Incidents", h("span", { class: "count" }, formatStep(data.incidents.length))));
-  const note = incidentsNote({ ranks: data.ranks, count: data.incidents.length });
+  const note = known.fact(incidentsNote({ ranks: data.ranks, count: data.incidents.length, omitted: data.summary.ranks_omitted }));
   if (note) section.append(h("p", { class: data.incidents.length ? "soft small prose" : "soft prose" }, note));
   if (!data.incidents.length) return section;
   const list = h("ol", { class: "rows" });
   const key = route.run;
   const shown = opened.has(key) ? data.incidents.length : Math.min(FIRST_ROWS, data.incidents.length);
   const keys = incidentKeys(data.incidents);
-  data.incidents.slice(0, shown).forEach((incident, index) => list.append(incidentRow(incident, keys[index], route.run)));
+  data.incidents.slice(0, shown).forEach((incident, index) => list.append(incidentRow(incident, keys[index], route.run, known)));
   section.append(list);
   if (shown < data.incidents.length) {
     const more = h("button", { type: "button", class: "more" }, "Show " + formatStep(data.incidents.length - shown) + " more");
     on(more, "click", () => {
       opened.add(key);
-      data.incidents.slice(shown).forEach((incident, at) => list.append(incidentRow(incident, keys[shown + at], route.run)));
+      data.incidents.slice(shown).forEach((incident, at) => list.append(incidentRow(incident, keys[shown + at], route.run, known)));
       more.remove();
       const next = list.children[shown] && list.children[shown].querySelector("a");
       if (next) next.focus();
@@ -125,21 +124,21 @@ function incidentsPart(data, route) {
   return section;
 }
 
-function incidentRow(incident, key, run) {
+function incidentRow(incident, key, run, known) {
   const cls = classOf(incident);
   const span = incidentSpan(incident);
   const where = locate(incident);
   // A liveness incident is about the ranks: its row leads to the ranks view.
   const href = LIVENESS_KINDS.includes(incident.kind) ? routeHash({ view: "ranks", run }) : routeHash({ view: "incident", run, key });
   return h("li", null, h("a", { class: "incident-row", href },
-    shape(cls, SHAPE_WORDS[cls]),
+    markShape(known, cls, SHAPE_WORDS[cls]),
     h("span", { class: "sentence" }, breakable(incidentSentence(incident))),
     h("span", { class: "steps num" }, capital(stepText(span.first, span.last))),
     h("span", { class: "where code" }, where ? breakable(locationText(where)) : ""),
     h("span", { class: "rank" }, rankText(incident))));
 }
 
-function checkedPart(parts, data) {
+function checkedPart(parts, data, known) {
   const fired = parts.fired.length;
   const clear = parts.clear.length;
   const off = parts.notChecked.length;
@@ -163,17 +162,17 @@ function checkedPart(parts, data) {
   piece(off, "fill-hatch");
   section.append(bar);
   section.append(h("div", { class: "checked-legend" },
-    h("span", null, shape(checkedShapes(parts.fired).fired, null), fired + " fired"),
-    h("span", null, shape(checkedShapes(parts.fired).clear, null), clear + " checked and clear"),
-    h("span", null, shape(checkedShapes(parts.fired).off, null), off + " not checked")));
+    h("span", null, markShape(known, checkedShapes(parts.fired).fired, null), fired + " fired"),
+    h("span", null, markShape(known, checkedShapes(parts.fired).clear, null), clear + " checked and clear"),
+    h("span", null, markShape(known, checkedShapes(parts.fired).off, null), off + " not checked")));
   const list = (items, text) => h("ul", null, items.map((item) => text(item)));
   const shapes = checkedShapes(parts.fired);
   section.append(h("div", { class: "checked-lists" },
-    h("div", null, h("h3", null, shape(shapes.fired, null), "Fired"),
+    h("div", null, h("h3", null, markShape(known, shapes.fired, null), "Fired"),
       fired ? list(parts.fired, (entry) => h("li", { class: "code" }, entry.kind)) : h("p", { class: "soft small" }, "None.")),
-    h("div", null, h("h3", null, shape(shapes.clear, null), "Checked and clear"),
+    h("div", null, h("h3", null, markShape(known, shapes.clear, null), "Checked and clear"),
       clear ? list(parts.clear, (kind) => h("li", { class: "code" }, kind)) : h("p", { class: "soft small" }, "None.")),
-    h("div", { class: "not-checked" }, h("h3", null, shape(shapes.off, null), "Not checked"),
+    h("div", { class: "not-checked" }, h("h3", null, markShape(known, shapes.off, null), "Not checked"),
       off ? list(groupNotChecked(parts.notChecked), (group) => h("li", null,
         h("span", { class: "why-head" }, capital(group.reason) + (/[.]$/.test(group.reason) ? "" : ".")),
         h("span", { class: "kinds code" }, group.kinds.map((entry, at) => [
@@ -186,7 +185,7 @@ function checkedPart(parts, data) {
 }
 
 
-function factsPart(data, route) {
+function factsPart(data, route, known) {
   const summary = data.summary;
   const attempts = [...new Set(data.ranks.map((rank) => rank.attempt).filter((value) => typeof value === "number"))];
   const started = attempts.length ? Math.min(...attempts) : null;
@@ -195,7 +194,7 @@ function factsPart(data, route) {
     ["World size", typeof summary.world_size === "number" ? formatStep(summary.world_size) : "not recorded"],
     ["Latest attempt", started && started > 1e11 ? "started " + new Date(started).toLocaleString() + (attempts.length > 1 ? ", its first rank's" : "") : "unknown"],
     ["Steps stored", stepText(data.first, data.last)],
-    ["Judged through", judgedFact({ ranks: data.ranks, judged: data.judged, last: data.last })],
+    ["Judged through", known.fact(judgedFact({ ranks: data.ranks, judged: data.judged, last: data.last, omitted: data.summary.ranks_omitted }))],
   ];
   if (summary.project) facts.push(["Project", h("span", { class: "code" }, String(summary.project))]);
   if (summary.name) facts.push(["Name", h("span", { class: "code" }, String(summary.name))]);

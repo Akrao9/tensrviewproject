@@ -368,8 +368,8 @@ export const tests = {
 
   "a row whose latest read failed shows what was last known and never the check"() {
     const now = 10_000_000;
-    const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [] };
-    const kept = { summary: { ranks: [{ rank: 0, last_step: 9, report: { last_step: 9 } }] }, status: healthy, incidents: [], first: 0, at: now - 30000, failed: null };
+    const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [{ rank: 0, attempt: 1 }] };
+    const kept = { summary: { ranks: [{ rank: 0, last_step: 9, report: { attempt: 1, last_step: 9 } }] }, status: healthy, incidents: [], first: 0, at: now - 30000, failed: null };
     const run = { run_id: "r", last_step: 9, incidents: {} };
     let view = L.rowView({ run, kept, now });
     equal([view.category, view.mark, view.words], ["fine", "clear", "Judged, nothing fired"]);
@@ -483,8 +483,24 @@ export const tests = {
     equal(L.hasCurrentReport(L.joinRanks(same, { ranks: [{ rank: 0, attempt: 3 }] })[0]), false);
     equal(L.hasCurrentReport(L.joinRanks(same, { ranks: [{ rank: 0, attempt: 1, attempt_without_steps: true }] })[0]), false);
     equal(L.hasCurrentReport(L.joinRanks(same, { ranks: [{ rank: 0, attempt: 1, capture_stopped: { step: 4 } }] })[0]), false);
-    equal(L.hasCurrentReport(L.joinRanks(same, null)[0]), true);
+    // No status, or no entry for the rank: not current, as the server calls it.
+    equal(L.hasCurrentReport(L.joinRanks(same, null)[0]), false);
+    equal(L.hasCurrentReport(L.joinRanks(same, { ranks: [{ rank: 5, attempt: 1 }] })[0]), false);
     equal(L.incidentsNote({ ranks, count: 0 }), "None reported for the ranks' latest attempts.");
+  },
+
+  "the caption, the judged fact and the incidents note say when the summary left ranks out"() {
+    const ranks = [{ rank: 0, last_step: 9, report: { last_step: 9 } }];
+    equal(L.ribbonCaptionText({ ranks, judged: 9, last: 9, incidents: [], omitted: 3 }), "Judged through step 9 on the ranks read; 3 ranks of the run not read.");
+    equal(L.judgedFact({ ranks, judged: 9, last: 9, omitted: 3 }), "step 9 on the ranks read; 3 ranks of the run not read");
+    equal(L.incidentsNote({ ranks, count: 0, omitted: 3 }), "None in the steps judged on the ranks read; 3 ranks of the run not read.");
+    const known = L.lastKnown({ lastGood: 1000 }, 41000);
+    equal(known.fact("step 9, up to date"), "step 9, up to date (last known, read 40 s ago)");
+    equal(L.lastKnown(null, 0).fact("x"), "x");
+    equal(L.judgeHint([{ rank: 0, last_step: 9, report: null }]).command, true);
+    equal(L.judgeHint([{ rank: 0, attempt: 2, last_step: 9, report: { attempt: 1, last_step: 9 } }]),
+      { command: false, text: "The judge has not yet reported on the ranks' latest attempts." });
+    equal(L.judgeHint(ranks), null);
   },
 
   "a run whose summary leaves ranks out is not judged whole"() {
@@ -498,8 +514,8 @@ export const tests = {
 
   "a row kept from before that does not reach the listing is not read yet, and a stale view has no dot or check"() {
     const now = 1_000_000;
-    const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [] };
-    const kept = { summary: { ranks: [{ rank: 0, last_step: 100, report: { last_step: 100 } }] }, status: healthy, incidents: [], first: 0, last: 100, at: now - 1000 };
+    const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [{ rank: 0, attempt: 1 }] };
+    const kept = { summary: { ranks: [{ rank: 0, last_step: 100, report: { attempt: 1, last_step: 100 } }] }, status: healthy, incidents: [], first: 0, last: 100, at: now - 1000 };
     equal(L.rowView({ run: { run_id: "r", last_step: 100 }, kept, now }).mark, "clear");
     const later = L.rowView({ run: { run_id: "r", last_step: 160 }, kept, now });
     equal([later.category, later.mark], ["unread", "unknown"]);

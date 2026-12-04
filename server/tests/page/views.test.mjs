@@ -13,6 +13,53 @@ const runs = await import("../../ui/js/views/runs.js");
 const ranks = await import("../../ui/js/views/ranks.js");
 const common = await import("../../ui/js/views/common.js");
 const { makeShell } = await import("../../ui/js/shell.js");
+const incidentView = await import("../../ui/js/views/incident.js");
+
+// A stand-in server for the views' reads: each path answers the body given, or fails when `down` is set.
+const server = { down: false, bodies: {} };
+globalThis.fetch = async (path) => {
+  if (server.down) throw new TypeError("no answer");
+  const key = Object.keys(server.bodies).find((prefix) => String(path).startsWith(prefix));
+  if (!key) return { ok: false, status: 404, json: async () => ({ error: { code: "not_found", message: "none" } }) };
+  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(server.bodies[key])) };
+};
+
+function serveRun() {
+  const status = { run_state: { state: "healthy", reasons: [] }, incidents: [], ranks: [{ rank: 0, attempt: 1, state: "active", last_step: 9 }] };
+  server.bodies = {
+    "./v1/runs/r/status": status,
+    "./v1/runs/r/incidents": { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }] }] },
+    "./v1/runs/r/ranks/0/report": { rank: 0, kind_checks: { grad_spike: { value: "checked" }, stalled_weights: { value: "checked" } } },
+    "./v1/runs/r/ranks/0/rows": { rows: [{ step: 0, scalars: {} }] },
+    "./v1/runs/r/ranks/0/series": { points: [[0, 1], [4, 9], [9, 1]], downsampled: false, of: 3 },
+    "./v1/runs/r": { run_id: "r", state: "active", last_step: 9, world_size: null, ranks: [{ rank: 0, attempt: 1, state: "active", last_step: 9, report: { attempt: 1, last_step: 9 } }] },
+  };
+}
+
+const STAND_IN_CTX = { crumbs() {}, current: () => true, read() {}, failedRead() {}, onTeardown() {} };
+
+// What no view drawn as last known may show: a check mark, a live dot, or one of these words without "last known".
+const UNQUALIFIED = ["up to date", "Every stored step judged", "None in the steps judged", "Judged, nothing fired"];
+
+function assertLastKnown(target, what) {
+  check(target.querySelectorAll(".stroke-clear").length === 0, what + ": a check mark while last known");
+  check(target.querySelectorAll(".live-dot").length === 0, what + ": a live dot while last known");
+  const leaves = [];
+  const walk = (node) => {
+    for (const child of node.children) {
+      const own = child.childNodes.filter((sub) => !sub.children).map((sub) => sub.textContent).join("");
+      if (own) leaves.push(child);
+      walk(child);
+    }
+  };
+  walk(target);
+  for (const leaf of leaves) {
+    const text = leaf.textContent;
+    for (const phrase of UNQUALIFIED) {
+      if (text.includes(phrase)) check(/last known/i.test(text), what + ": \"" + text + "\" without last known");
+    }
+  }
+}
 
 function check(ok, what) {
   if (!ok) throw new Error(what);
@@ -58,6 +105,74 @@ function strip(text) {
 }
 
 export const tests = {
+  async "every view drawn as last known shows no check, no live dot and no unqualified judgement"() {
+    serveRun();
+    const stale = { lastGood: Date.now() - 30000 };
+    const live = runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9, "active");
+    let target = element("div");
+    run.draw(target, live, { view: "run", run: "r" }, null);
+    check(target.querySelectorAll(".stroke-clear").length > 0 && target.textContent.includes("up to date"), "the fresh run view shows its checks");
+    target = element("div");
+    run.draw(target, live, { view: "run", run: "r" }, stale);
+    assertLastKnown(target, "run");
+
+    const listing = [{ run_id: "r", state: "active", last_step: 9, ranks: 1, incidents: {}, status_written_ms: 1 }];
+    const reads = new Map([["r", { summary: { ranks: [{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }] },
+      status: HEALTHY, incidents: [], first: 0, last: 9, at: Date.now() - 1000, failed: null, written: 1 }]]);
+    target = element("div");
+    runs.draw(target, { current: () => true }, listing, stale, reads);
+    assertLastKnown(target, "runs");
+
+    target = element("div");
+    ranks.draw(target, { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }, { rank: 1, state: "finished", last_step: 9, attempt: 1 }],
+      token: "more", status: null }, { view: "ranks", run: "r" }, stale);
+    assertLastKnown(target, "ranks");
+    check(!target.textContent.includes("Show more ranks"), "more ranks offered while last known");
+    target = element("div");
+    ranks.draw(target, { ranks: [{ rank: 0, state: "active", last_step: 9, attempt: 1 }], token: "more", status: null }, { view: "ranks", run: "r" }, null);
+    check(target.textContent.includes("Show more ranks"), "more ranks offered when fresh");
+
+    target = element("div");
+    const keys = L.incidentKeys([{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }] }]);
+    await incidentView.render(target, { view: "incident", run: "r", key: keys[0] }, STAND_IN_CTX, false);
+    check(target.querySelector(".ribbon-caption").textContent.startsWith("Every stored step judged."), "the fresh incident's caption");
+    incidentView.stale(target, stale);
+    assertLastKnown(target, "incident");
+  },
+
+  async "after the server comes back with unchanged data the view is drawn whole again and the trouble line cleared"() {
+    serveRun();
+    server.down = false;
+    const main = element("main");
+    const shell = makeShell({ main, crumbs: element("ol"), forRoute: () => run, visible: () => false, clock: () => "8:00:00 PM" });
+    const token = await shell.show({ view: "run", run: "r" });
+    const lead = () => token.target.querySelector("h1").textContent;
+    check(lead().startsWith("Unhealthy"), lead());
+    server.down = true;
+    await shell.refresh();
+    check(lead().startsWith("Last known"), "stale after a failed read: " + lead());
+    check(!token.trouble.hidden && token.trouble.textContent.startsWith("The server did not answer"), "the trouble line");
+    shell.tick();
+    check(token.target.querySelector(".freshness").textContent.startsWith("The server is not answering"), "the read line after a tick: " +
+      token.target.querySelector(".freshness").textContent);
+    check(lead().startsWith("Last known"), "still last known after a tick");
+    server.down = false;
+    await shell.refresh();
+    check(lead().startsWith("Unhealthy"), "drawn whole again: " + lead());
+    check(token.trouble.hidden && token.trouble.textContent === "", "the trouble line cleared");
+    shell.leave();
+  },
+
+  "views draw marks and live dots only through the view's last-known rule"() {
+    const found = [];
+    for (const name of files.filter((file) => file !== "common.js")) {
+      const code = strip(readFileSync(folder + name, "utf8"));
+      if (/(^|[^\w])shape\(/.test(code.replace(/markShape\(/g, ""))) found.push(name + ": shape(");
+      if (code.includes("live-dot")) found.push(name + ": live-dot");
+    }
+    if (found.length) throw new Error("drawn without logic.lastKnown: " + found.join("; "));
+  },
+
   "the run view draws what logic decides: healthy, behind, an earlier attempt's report, the latest read failed"() {
     const healthy = drawRun(runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9));
     check(healthy.lead === "Nothing fired in 1 kind checked over steps 0 to 9.", healthy.lead);
@@ -146,6 +261,9 @@ export const tests = {
     check(token.target.querySelectorAll(".freshness .live-dot").length === 1, "live after a good read");
     await shell.refresh();
     check(staleWith && typeof staleWith.lastGood === "number", "the view was drawn as last known");
+    staleWith = null;
+    shell.tick();
+    check(staleWith !== null, "the last-known view is drawn again each second, so its age counts on");
     check(token.target.querySelectorAll(".freshness .live-dot").length === 0, "the read line lost its dot");
     check(token.target.querySelector(".freshness").textContent.startsWith("The server is not answering"), "the read line says so");
     check(token.trouble.textContent === "The server did not answer (./v1/runs/r answered 503); trying again in 5 s. What is shown is from before: the last good read was at 8:00:00 PM.",
