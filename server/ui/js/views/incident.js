@@ -3,10 +3,10 @@
 // with from_step and to_step); the scalars logged at its step; its fields, and the raw record on request.
 
 import { apiPath, read } from "../api.js";
-import { h, on } from "../dom.js";
+import { command, h, on } from "../dom.js";
 import {
   CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, lastKnown, recordLabel, ribbonJudged, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
-  locationText, plural, rankText, routeHash, routerFor, seriesFor, seriesQuery, stepText,
+  locationText, plural, rankText, routeHash, routerFor, seriesFor, seriesQuery, stepText, rerunCommand,
 } from "../logic.js";
 import { drawChart } from "../chart.js";
 import { routerHeatmap } from "../heatmap.js";
@@ -114,6 +114,7 @@ export async function render(target, route, ctx, again) {
   if (heatPart) view.push(heatPart);
   const chartPart = h("section", { class: "chart-part", "aria-label": "The series" });
   view.push(chartPart);
+  view.push(rerunPart(route.run, rank, incident, span));
   view.push(atStep(incident));
   view.push(fieldsPart(incident));
   target.replaceChildren(...view);
@@ -265,6 +266,20 @@ async function fillScalars(target, run, rank, incident) {
       medians ? h("th", { scope: "col", class: "num-cell" }, "Median before") : null)),
     h("tbody", null, names.map((name) => h("tr", null, h("td", { class: "code" }, name), h("td", { class: "num-cell" }, value(name)),
       medians ? h("td", { class: "num-cell" }, before(name)) : null)))));
+}
+
+// The command that writes the incident's rank to a Rerun recording (logic.rerunCommand), as text with a copy button.
+export function rerunPart(run, rank, incident, span) {
+  const ranks = Array.isArray(incident.ranks) ? incident.ranks : Array.isArray(incident.group) ? incident.group : null;
+  const said = rerunCommand({ run, rank, span, ranks });
+  const section = h("section", { class: "part rerun", "aria-labelledby": "rerun-head" }, h("h2", { id: "rerun-head" }, "In Rerun"));
+  if (said.none) {
+    section.append(h("p", { class: "soft prose" }, said.none));
+    return section;
+  }
+  section.append(h("div", { class: "commands" }, command(said.caption, said.text)));
+  section.append(h("div", { class: "soft small prose rerun-notes" }, said.notes.map((note) => h("p", null, note))));
+  return section;
 }
 
 const LEFT_OUT = new Set(["kind", "class", "sentence", "scalars"]);

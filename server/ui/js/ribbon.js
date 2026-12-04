@@ -3,7 +3,7 @@
 // edge and its right edge RIGHT in from the other, as the chart's plot is, so a span and its curve line up.
 
 import { on, s, shape, SHAPE_WORDS } from "./dom.js";
-import { formatStep, incidentSentence, niceTicks, plural, ribbonLayout, routeHash, stepText } from "./logic.js";
+import { formatStep, incidentSentence, niceTicks, notchLabel, notchMarks, plural, ribbonLayout, routeHash, stepText } from "./logic.js";
 
 export const RIGHT = 8;
 const AXIS = 24;
@@ -15,7 +15,8 @@ export function gutter() {
 
 // Draws the ribbon into `holder` at its width, and again when that width changes. `options`: run (its ID), first,
 // last, judged (the last step judged, or null), incidents, keys (each incident's key, logic.incidentKeys), emphasis (an index or
-// null), caption (the element that says the span under the pointer or the focus), zoom ({from, to} or null).
+// null), caption (the element that says the span under the pointer or the focus), zoom ({from, to} or null), notches (the
+// resumes, logic.resumeNotches, or none), say (what a notch's words go through, or none).
 export function drawRibbon(holder, options) {
   const draw = () => {
     const width = Math.max(240, holder.clientWidth);
@@ -38,10 +39,13 @@ function ribbonSvg(width, options) {
   const x0 = gutter();
   const x1 = width - RIGHT;
   const layout = ribbonLayout({ first, last, judged, incidents, x0, x1, rowHeight: 18, rowGap: 6, pad: 8, minWidth: 3 });
+  // A notch's words go through `say` (the view's logic.lastKnown fact: "(last known, read N s ago)" while it is).
+  const say = typeof options.say === "function" ? options.say : (words) => words;
+  const notches = notchMarks(options.notches || [], layout, first, last).map((notch) => Object.assign(notch, { words: say(notch.words) }));
   const height = layout.height + AXIS;
   const label = "The run's steps " + formatStep(first) + " to " + formatStep(last) + ", with " +
     plural(incidents.length, "incident", "incidents") + (layout.open ? "; steps " + formatStep(layout.open.first) + " on are not judged yet" : "") +
-    ". The list of incidents below says each.";
+    notchLabel(notches.length) + ". The list of incidents below says each.";
   const svg = s("svg", { class: "ribbon" + (emphasis !== null && emphasis !== undefined ? " has-emphasis" : ""), width, height,
     viewBox: "0 0 " + width + " " + height, role: "group", "aria-label": label });
   svg.append(s("rect", { class: "track", x: x0 + 0.5, y: 0.5, width: Math.max(0, x1 - x0 - 1), height: layout.height - 1 }));
@@ -72,6 +76,23 @@ function ribbonSvg(width, options) {
     svg.append(s("rect", { class: "open", x: layout.open.x + 0.5, y: 2.5, width: Math.max(1, layout.open.w - 1), height: layout.height - 5 },
       s("title", null, "Not judged yet: " + stepText(layout.open.first, layout.open.last))));
   }
+  const tell = (element, words) => {
+    if (!caption) return;
+    const say = () => { caption.textContent = words; };
+    const unsay = () => { caption.textContent = caption.getAttribute("data-rest") || ""; };
+    on(element, "mouseenter", say);
+    on(element, "focus", say);
+    on(element, "mouseleave", unsay);
+    on(element, "blur", unsay);
+  };
+  // A resume: a place to point at and to tab to under the spans (a span over it keeps the pointer), and its mark,
+  // drawn over them, that takes no pointer.
+  for (const notch of notches) {
+    const place = s("g", { class: "notch", tabindex: "0", role: "img", "aria-label": notch.words }, s("title", null, notch.words),
+      s("rect", { class: "notch-hit", x: notch.x - 5, y: 0, width: 10, height: layout.height }));
+    tell(place, notch.words);
+    svg.append(place);
+  }
   for (const span of layout.spans) {
     const incident = incidents[span.index];
     const sentence = incidentSentence(incident);
@@ -95,6 +116,11 @@ function ribbonSvg(width, options) {
       on(link, "blur", unsay);
     }
     svg.append(link);
+  }
+  for (const notch of notches) {
+    svg.append(s("g", { class: "notch-mark", "aria-hidden": "true" },
+      s("line", { class: "notch-line", x1: notch.x, x2: notch.x, y1: 0, y2: layout.height }),
+      s("path", { class: "notch-cap", d: "M" + (notch.x - 4) + " -2 L" + notch.x + " 3 L" + (notch.x + 4) + " -2" })));
   }
   const axisY = layout.height + 0.5;
   const ticks = niceTicks(first, last, Math.max(2, Math.floor((x1 - x0) / 110)));

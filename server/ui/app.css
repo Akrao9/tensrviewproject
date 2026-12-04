@@ -210,6 +210,12 @@ section.part > h2 .count { color: var(--soft); font-weight: 400; margin-left: 6p
 .ribbon.has-emphasis .em rect.span { opacity: 1; }
 .ribbon .em-mark { fill: none; stroke: var(--ink); stroke-width: 1.5; }
 .ribbon .zoom-mark { fill: var(--ink); opacity: 0.06; }
+.ribbon .notch-hit { fill: transparent; }
+.ribbon .notch:focus { outline: none; }
+.ribbon .notch:focus-visible .notch-hit { stroke: var(--ink); stroke-width: 2; }
+.ribbon .notch-mark { pointer-events: none; }
+.ribbon .notch-line { stroke: var(--ink); stroke-width: 1.5; stroke-dasharray: 3 2; }
+.ribbon .notch-cap { fill: none; stroke: var(--ink); stroke-width: 1.5; stroke-linejoin: round; }
 .ribbon-caption { min-height: 1.5em; margin-top: 6px; font-size: var(--s-small); color: var(--soft); padding-left: var(--gutter); max-width: calc(var(--measure) + var(--gutter)); }
 .mini-ribbon { display: block; width: 160px; height: 22px; }
 .mini-ribbon .track { fill: var(--surface); stroke: var(--rule); stroke-width: 1; }
@@ -351,6 +357,8 @@ table.runs .failed-read { color: var(--anomaly); }
 .error .code { overflow-wrap: anywhere; }
 
 .copy { font-size: var(--s-small); color: var(--soft); padding: 0 8px; }
+.rerun-notes { margin-top: 10px; max-width: var(--measure); }
+.rerun-notes p + p { margin-top: 6px; }
 
 /* A narrow window: the ribbon stays, tables turn into stacked rows. */
 @media (max-width: 760px) {

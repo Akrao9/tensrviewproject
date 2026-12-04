@@ -10,6 +10,10 @@ function equal(actual, expected, what) {
   if (a !== e) throw new Error((what ? what + ": " : "") + "got " + a + ", wanted " + e);
 }
 
+function check(ok, what) {
+  if (!ok) throw new Error(what);
+}
+
 function near(actual, expected, what) {
   if (Math.abs(actual - expected) > 1e-9) throw new Error((what || "") + ": got " + actual + ", wanted " + expected);
 }
@@ -689,5 +693,80 @@ export const tests = {
     equal(L.judgedThrough([rank(29, 29), rank(17, 12)], 29), 12);
     equal(L.judgedThrough([rank(5, null)], 5), null);
     equal(L.judgedThrough(undefined, 5), null);
+  },
+
+  "a notch is where a later attempt begins, its ranks together, and says the steps it replaced"() {
+    const ranks = [
+      { rank: 1, segments: [{ attempt: 1, first: 0, replaced: null }, { attempt: 2, first: 400, replaced: { first: 400, last: 499 } }] },
+      { rank: 0, segments: [{ attempt: 1, first: 0, replaced: null }, { attempt: 2, first: 400, replaced: { first: 400, last: 499 } }] },
+      { rank: 2, segments: [{ attempt: 1, first: 0, replaced: null }, { attempt: 3, first: 450, replaced: null }] },
+      { rank: 3, segments: [{ attempt: 1, first: 0, replaced: null }] },
+      { rank: 4, segments: [{ attempt: 5, first: 0, replaced: { first: 0, last: 0 } }] },
+    ];
+    const notches = L.resumeNotches(ranks);
+    equal(notches.map((notch) => [notch.step, notch.ranks]), [[0, [4]], [400, [0, 1]], [450, [2]]]);
+    equal(L.notchWords(notches[1]), "Step 400: a later attempt begins here on ranks 0, 1 (a resume); steps 400 to 499 stored by an earlier attempt were replaced by this one, so the ribbon shows the later attempt's.");
+    equal(L.notchWords(notches[2]), "Step 450: a later attempt begins here on rank 2 (a resume).");
+    equal(L.notchWords(notches[0]), "Step 0: a later attempt begins here on rank 4 (a resume); step 0 stored by an earlier attempt was replaced by this one, so the ribbon shows the later attempt's.");
+    const layout = L.ribbonLayout({ first: 0, last: 899, judged: 899, incidents: [], x0: 64, x1: 964 });
+    equal(L.notchMarks(notches, layout, 100, 899).map((mark) => mark.step), [400, 450], "a notch outside the ribbon is left out");
+    near(L.notchMarks(notches, layout, 0, 899)[1].x, 464, "the notch's x");
+    equal(L.notchLabel(0), "");
+    equal(L.notchLabel(2), "; 2 resumes are marked with a notch");
+  },
+
+  "the caption says the resumes and how far the ranks' attempts were read: no notch is not no resume"() {
+    const one = [{ step: 400, ranks: [0], replaced: null }];
+    equal(L.resumeCaption(one, { total: 2, read: 2, failed: [], pending: 0 }), "A later attempt begins at step 400 (the notch).");
+    equal(L.resumeCaption([], { total: 8, read: 3, failed: [], pending: 5 }), "Attempts read for 3 of 8 ranks so far; a resume on the others is not shown yet.");
+    equal(L.resumeCaption([], { total: 8, read: 7, failed: [5], pending: 0 }), "The attempts of rank 5 could not be read, so a resume there is not shown.");
+    equal(L.resumeCaption([], { total: 8, read: 8, failed: [], pending: 0 }), "");
+    equal(L.resumeCaption([], { total: 8, read: 8, failed: [], pending: 0, omitted: 3 }), "The run's summary leaves out 3 ranks, whose attempts were not read.");
+    equal(L.resumeCaption([{ step: 4 }, { step: 9 }], null), "Later attempts begin at steps 4 and 9 (the notches).");
+    const ranks = [{ rank: 0, attempt: 2, last_step: 9, report: { attempt: 2, last_step: 9 } }];
+    equal(L.ribbonCaptionText({ ranks, judged: 9, last: 9, incidents: [], resumes: { notches: one, reading: { total: 1, read: 1, failed: [], pending: 0 } } }),
+      "Every stored step judged. A later attempt begins at step 400 (the notch). Point at or tab to a notch to read it.");
+    equal(L.ribbonCaptionText({ ranks, judged: 9, last: 9, incidents: [{ kind: "grad_spike", step: 3 }], resumes: { notches: one, reading: null } }),
+      "Every stored step judged. A later attempt begins at step 400 (the notch). Point at or tab to a span or a notch to read it.");
+  },
+
+  "until every rank's report is read, and when one could not be, the run is not judged whole and the bar says so"() {
+    const ranks = [0, 1, 2].map((rank) => ({ rank, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }));
+    const healthy = { run_state: { state: "healthy", reasons: [] } };
+    const parts = { fired: [], clear: ["grad_spike"], notChecked: [] };
+    const reading = (read, failed, pending) => ({ total: 3, read, failed, pending, omitted: 0 });
+    const options = (given) => ({ incidents: [], parts, first: 0, last: 9, ranks, status: healthy, reading: given });
+    equal(L.verdictLines(options(reading(3, [], 0))).lead, "Nothing fired in 1 kind checked over steps 0 to 9.");
+    equal(L.runStanding(options(reading(3, [], 0))).mark, "clear");
+    const pending = L.verdictLines(options(reading(1, [], 2)));
+    equal(pending.lead, "No incident in steps 0 to 9, but what was checked is not known whole: 1 of 3 ranks' reports read so far.");
+    equal([pending.standing.mark, pending.standing.words], ["not_checked", "Not judged whole: 1 of 3 ranks' reports read so far"]);
+    const failed = L.verdictLines(options(reading(2, [1], 0)));
+    equal(failed.lead, "No incident in steps 0 to 9, but what was checked is not known whole: the report of rank 1 could not be read.");
+    equal(failed.standing.mark, "not_checked");
+    equal(L.reportsReadNote(reading(1, [], 2)), "Read from 1 of 3 ranks' reports so far; the others are being read.");
+    equal(L.reportsReadNote(reading(1, [1, 2], 0)), "Read from 1 of 3 ranks' reports. The reports of ranks 1, 2 could not be read, so what they checked is not known.");
+    equal(L.reportsReadNote(reading(3, [], 0)), "");
+    equal(L.reportsReadNote({ total: 3, read: 3, failed: [], pending: 0, omitted: 4 }), "The run's summary leaves out 4 ranks, whose reports were not read.");
+    // An incident leads as before; the reading does not hide it.
+    const spike = { kind: "grad_spike", class: "anomaly", step: 4, rank: 0 };
+    equal(L.verdictLines(Object.assign(options(reading(1, [], 2)), { incidents: [spike] })).lead, "Unhealthy: 1 anomaly, the first at step 4.");
+  },
+
+  "the Rerun command names the run, the rank and a file, and only flags the command has"() {
+    const said = L.rerunCommand({ run: "ui-run", rank: 3, span: { first: 250, last: 252 }, ranks: null });
+    equal(said.text, "python -m tensorquill <store>/runs/ui-run --rank 3 --rerun ./ui-run.rank3.rrd");
+    equal(said.caption, "Write rank 3's steps to a Rerun recording");
+    check(said.notes[1].includes("steps 250 to 252 on the recording's training_step timeline"), said.notes[1]);
+    const flags = said.text.match(/--[a-z-]+/g);
+    equal(flags, ["--rank", "--rerun"]);
+    equal(L.rerunCommand({ run: "-x", rank: 0, span: { first: 1, last: 1 } }).text, "python -m tensorquill <store>/runs/-x --rank 0 --rerun ./-x.rank0.rrd",
+      "a run ID that starts with a dash stays a path");
+    for (const run of ["a b", "x;rm -rf ~", "$(id)", "..", ".", "", "a/b", "<img src=x>"]) {
+      check(Boolean(L.rerunCommand({ run, rank: 0, span: { first: 1, last: 1 } }).none), "no command for " + JSON.stringify(run));
+    }
+    check(Boolean(L.rerunCommand({ run: "r", rank: null, span: { first: 1, last: 1 } }).none), "no command without a rank");
+    const cross = L.rerunCommand({ run: "r", rank: 0, span: { first: 5, last: 5 }, ranks: [0, 1] });
+    check(cross.notes[1].endsWith("The incident names ranks 0, 1; a recording holds one rank's steps, so this one is rank 0's."), cross.notes[1]);
   },
 };

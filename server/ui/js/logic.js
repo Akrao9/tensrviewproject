@@ -773,6 +773,7 @@ export function runStanding(options) {
   if (!reported) why = "no judge has reported";
   else if (unreported.length) why = plural(unreported.length, "rank has", "ranks have") + " no current report";
   else if (omitted) why = plural(omitted, "rank was", "ranks were") + " not read (the summary lists the first " + formatStep(ranks.length) + ")";
+  else if (readingWhy(options.reading)) why = readingWhy(options.reading);
   else if (behind) why = "steps " + formatStep(judged + 1) + " to " + formatStep(last) + " not judged yet";
   else if (runState !== "healthy") {
     const own = reasonsOf(status).find((entry) => entry.state === runState && typeof entry.detail === "string" && entry.detail &&
@@ -823,6 +824,8 @@ export function verdictLines(options) {
   } else if (standing.omitted) {
     detector = "The page read " + plural(options.ranks.length, "rank", "ranks") + " of the run and not the other " + formatStep(standing.omitted) +
       ", so nothing here says whether the run is healthy.";
+  } else if (readingWhy(options.reading)) {
+    detector = withClause(readingSentence({ first, last: standing.behind ? standing.judged : last, reading: options.reading }));
   } else {
     detector = withClause(verdictSentence({ incidents: [], parts, first, last: standing.behind ? standing.judged : last }));
   }
@@ -948,7 +951,11 @@ export function ribbonCaptionText(options) {
   else if (judged !== null && judged < last) text = "Judged through step " + formatStep(judged) + "; the dashed outline is not judged yet.";
   else if (omitted) text = "Judged through step " + formatStep(judged === null ? last : judged) + " on the ranks read; " + omittedWords(omitted) + ".";
   else text = "Every stored step judged.";
-  return incidents && incidents.length ? text + " Point at or tab to a span to read it." : text;
+  const resumes = options.resumes ? resumeCaption(options.resumes.notches, options.resumes.reading) : "";
+  if (resumes) text += " " + resumes;
+  const notched = Boolean(options.resumes && options.resumes.notches && options.resumes.notches.length);
+  if (incidents && incidents.length) return text + (notched ? " Point at or tab to a span or a notch to read it." : " Point at or tab to a span to read it.");
+  return notched ? text + " Point at or tab to a notch to read it." : text;
 }
 
 // The run's "Judged through" fact.
@@ -1612,4 +1619,140 @@ export function heatmapRowLabels(experts, named, rowHeight, gap) {
     kept.push({ expert, y, named: (named || []).includes(expert) });
   }
   return kept.sort((a, b) => a.expert - b.expert);
+}
+
+// --- resumes on the ribbon --------------------------------------------------------------------------------------
+//
+// A rank's stored attempts come from run-data.js (rankAttempts): its segments in the order the server keeps its attempts,
+// each {attempt, first, replaced}, where `first` is the step from which that attempt's steps are the ones the store
+// serves and `replaced` ({first, last} or null) the steps an earlier attempt had stored there and this one replaced.
+
+// The ribbon's notches: one for each step where a later attempt begins on some rank (a resume), the ranks with the same
+// step and the same replaced steps together. The first segment makes a notch only when it replaced an earlier
+// attempt's steps (the job started again from its first stored step). `ranks` are [{rank, segments}].
+export function resumeNotches(ranks) {
+  const found = new Map();
+  for (const entry of ranks || []) {
+    if (!entry || !Array.isArray(entry.segments)) continue;
+    entry.segments.forEach((segment, at) => {
+      if (!segment || typeof segment.first !== "number") return;
+      if (at === 0 && !segment.replaced) return;
+      const replaced = segment.replaced && typeof segment.replaced.first === "number" ? { first: segment.replaced.first, last: segment.replaced.last } : null;
+      const key = segment.first + "|" + (replaced ? replaced.first + "-" + replaced.last : "");
+      if (!found.has(key)) found.set(key, { step: segment.first, replaced, ranks: [] });
+      found.get(key).ranks.push(entry.rank);
+    });
+  }
+  return [...found.values()]
+    .map((notch) => Object.assign(notch, { ranks: notch.ranks.slice().sort((a, b) => a - b) }))
+    .sort((a, b) => a.step - b.step || (a.replaced ? a.replaced.last : -1) - (b.replaced ? b.replaced.last : -1));
+}
+
+// The words the ribbon's label adds for its notches.
+export function notchLabel(count) {
+  return count ? "; " + plural(count, "resume is", "resumes are") + " marked with a notch" : "";
+}
+
+// What a notch says on point and on tab: where the later attempt begins, on which ranks, and the steps it replaced.
+export function notchWords(notch) {
+  const who = rankList(notch.ranks);
+  let text = "Step " + formatStep(notch.step) + ": a later attempt begins here on " + who + " (a resume)";
+  if (notch.replaced) {
+    const one = notch.replaced.first === notch.replaced.last;
+    text += "; " + stepText(notch.replaced.first, notch.replaced.last) + " stored by an earlier attempt " + (one ? "was" : "were") +
+      " replaced by this one, so the ribbon shows the later attempt's";
+  }
+  return text + ".";
+}
+
+// Where each notch is drawn on a ribbon laid out by ribbonLayout (the same scale: a step takes [step, step + 1)), with
+// its words; a notch outside the ribbon's steps is left out.
+export function notchMarks(notches, layout, first, last) {
+  return (notches || []).filter((notch) => notch.step >= first && notch.step <= last)
+    .map((notch) => ({ step: notch.step, x: layout.x0 + (notch.step - first) * layout.scale, words: notchWords(notch) }));
+}
+
+// The sentence the ribbon's caption adds for resumes: the notches there are, and how far the ranks' attempts were
+// read. A rank whose attempts are not read yet, or could not be read, is said: no notch there is not "no resume".
+// `reading` is {total, read, failed (ranks), pending}.
+export function resumeCaption(notches, reading) {
+  const parts = [];
+  const steps = [...new Set((notches || []).map((notch) => notch.step))];
+  if (steps.length === 1) parts.push("A later attempt begins at step " + formatStep(steps[0]) + " (the notch).");
+  else if (steps.length > 1 && steps.length <= 3) parts.push("Later attempts begin at steps " + joinWords(steps.map(formatStep)) + " (the notches).");
+  else if (steps.length > 3) parts.push("Later attempts begin at " + formatStep(steps.length) + " steps (the notches).");
+  if (reading && reading.total > 0) {
+    const failed = Array.isArray(reading.failed) ? reading.failed : [];
+    if (reading.pending > 0) {
+      parts.push("Attempts read for " + formatStep(reading.read) + " of " + plural(reading.total, "rank", "ranks") + " so far; a resume on the others is not shown yet.");
+    }
+    if (failed.length) {
+      parts.push("The attempts of " + rankList(failed) + " could not be read, so a resume there is not shown.");
+    }
+  }
+  if (reading && reading.omitted > 0) parts.push("The run's summary leaves out " + plural(reading.omitted, "rank", "ranks") + ", whose attempts were not read.");
+  return parts.join(" ");
+}
+
+// --- the ranks' reports read ----------------------------------------------------------------------------------
+//
+// "What was checked" reads every rank's report, a page of ranks at a time (run-data.js). `reading` is {total, read,
+// failed (ranks), pending, omitted}: the ranks with a current report, those whose report was read, those whose read
+// failed, those not read yet, and the ranks the run's summary leaves out. Until every report is read, and when one
+// could not be read, the run is not judged whole.
+
+// Why the reports read do not make the run judged whole, or "" when they do.
+export function readingWhy(reading) {
+  if (!reading || !(reading.total > 0)) return "";
+  const failed = Array.isArray(reading.failed) ? reading.failed : [];
+  if (failed.length) return "the " + (failed.length === 1 ? "report of " : "reports of ") + rankList(failed) + " could not be read";
+  if (reading.pending > 0) return formatStep(reading.read) + " of " + plural(reading.total, "rank's report", "ranks' reports") + " read so far";
+  return "";
+}
+
+// The line above the checked bar: how many ranks' reports it is read from, while not all are, and which could not be.
+export function reportsReadNote(reading) {
+  if (!reading || !(reading.total > 0)) return "";
+  const failed = Array.isArray(reading.failed) ? reading.failed : [];
+  const parts = [];
+  if (reading.pending > 0 || failed.length) {
+    parts.push("Read from " + formatStep(reading.read) + " of " + plural(reading.total, "rank's report", "ranks' reports") +
+      (reading.pending > 0 ? " so far; the others are being read." : "."));
+  }
+  if (failed.length) parts.push("The " + (failed.length === 1 ? "report of " : "reports of ") + rankList(failed) + " could not be read, so what " +
+    (failed.length === 1 ? "it" : "they") + " checked is not known.");
+  if (reading.omitted > 0) parts.push("The run's summary leaves out " + plural(reading.omitted, "rank", "ranks") + ", whose reports were not read.");
+  return parts.join(" ");
+}
+
+// The verdict when nothing fired and the reports are not all read: no count of kinds checked, only why.
+export function readingSentence(options) {
+  const { first, last, reading } = options;
+  return "No incident in " + stepText(first, last) + ", but what was checked is not known whole: " + readingWhy(reading) + ".";
+}
+
+// --- Rerun --------------------------------------------------------------------------------------------------------
+
+// The command that writes a rank's steps of a run to a Rerun recording (python -m tensorquill <run folder> --rank N
+// --rerun FILE; evidence.py's main), shown on an incident. The command has no option for a range of steps, so the
+// recording holds every stored step of the rank and the incident's steps are said in words. The page does not know
+// where the store is: "<store>" stands for its folder. A run ID that a shell would read as more than a word, or as a
+// folder of its own ("." and ".."), gets no command. `ranks` are the incident's own ranks when it names several.
+export function rerunCommand(options) {
+  const { run, rank, span } = options;
+  if (typeof run !== "string" || !/^[A-Za-z0-9._-]+$/.test(run) || run === "." || run === "..") {
+    return { none: "No command is shown: this run's ID holds characters a shell would read as more than a name." };
+  }
+  if (typeof rank !== "number" || !Number.isInteger(rank) || rank < 0) return { none: "No command is shown: the incident names no rank." };
+  const file = "./" + run + ".rank" + rank + ".rrd";
+  const text = "python -m tensorquill <store>/runs/" + run + " --rank " + rank + " --rerun " + file;
+  const ranks = Array.isArray(options.ranks) ? options.ranks.filter((value) => typeof value === "number") : [];
+  const others = ranks.length > 1 ? " The incident names " + rankList(ranks) + "; a recording holds one rank's steps, so this one is rank " + rank + "'s." : "";
+  const notes = [
+    "Replace <store> with the store's folder on this machine: the command reads the run's stored parts from a folder, so a store in S3 or GCS is copied down first.",
+    "The recording holds every stored step of rank " + rank + ": the command has no option for a range of steps. The incident is at " +
+      stepText(span.first, span.last) + " on the recording's training_step timeline." + others,
+    "It writes " + file + " and " + run + ".evidence.json in the folder it runs in, and needs the SDK's rerun extra.",
+  ];
+  return { caption: "Write rank " + rank + "'s steps to a Rerun recording", text, notes };
 }

@@ -103,6 +103,7 @@ const DECISIONS = [
   /"clear"/, /"not_checked"/, /"invariant"/, /"anomaly"/, /"observation"/,
   /nothing fired/i, /up to date/i, /every stored step/i, /not judged/i, /dashed outline/i, /read again/i,
   /not answering/i, /last known/i, /latest read/i, /not read yet/i, /no report/i, /judged whole/i, /"reading"/,
+  /so far/i, /being read/i, /not known whole/i, /later attempt/i, /a resume\b/i, /--rerun/, /--rank/, /"Read from /,
 ];
 
 // What the heatmap's judgement is made of: its colours, its words of shares and its rule of which step a cell shows.
@@ -123,6 +124,19 @@ export const tests = {
     target = element("div");
     run.draw(target, live, { view: "run", run: "r" }, stale);
     assertLastKnown(target, "run");
+    // While reports are still being read, with a resume on the ribbon: the bar's note, the notch and its words say last known.
+    const segments = [{ attempt: 1, first: 0, replaced: null }, { attempt: 2, first: 4, replaced: { first: 4, last: 6 } }];
+    const reading = Object.assign({}, live, { reports: [], reading: { total: 1, read: 0, failed: [], pending: 1, omitted: 0 },
+      attempts: [{ rank: 0, segments }], attemptsReading: { total: 1, read: 1, failed: [], pending: 0 }, readAt: Date.now() - 31000 });
+    target = element("div");
+    run.draw(target, reading, { view: "run", run: "r" }, stale);
+    assertLastKnown(target, "run while reading");
+    check(target.querySelector(".freshness").textContent.startsWith("The server is not answering"), target.querySelector(".freshness").textContent);
+    check(target.querySelector("h1").textContent.startsWith("Last known, read 30 s ago: "), target.querySelector("h1").textContent);
+    check(/\(last known, read 30 s ago\)$/.test(target.querySelector(".reports-read").textContent), target.querySelector(".reports-read").textContent);
+    const notch = target.querySelector(".notch");
+    check(/\(last known, read 30 s ago\)$/.test(notch.getAttribute("aria-label")), notch.getAttribute("aria-label"));
+    check(target.querySelector(".ribbon-caption").textContent.startsWith("Last known, read 30 s ago: "), "the caption with its resume");
 
     const listing = [{ run_id: "r", state: "active", last_step: 9, ranks: 1, incidents: {}, status_written_ms: 1 }];
     const reads = new Map([["r", { summary: { ranks: [{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }] },
@@ -146,6 +160,7 @@ export const tests = {
     check(target.querySelector(".ribbon-caption").textContent.startsWith("Every stored step judged."), "the fresh incident's caption");
     incidentView.stale(target, stale);
     assertLastKnown(target, "incident");
+    check(target.querySelector(".rerun code") !== null, "the Rerun command is drawn, with no mark, while last known");
 
     // A router's incident: its heatmap and its series (the router's token entropy) say last known, with no mark.
     server.bodies["./v1/runs/r/incidents"] = { incidents: [{ rank: 0, kind: "routing_entropy_collapse", class: "anomaly", step: 4, router: "g",
@@ -310,6 +325,49 @@ export const tests = {
     check(failed.lead === "Last known, read 40 s ago: Nothing fired in 1 kind checked over steps 0 to 9.", failed.lead);
     check(failed.caption.startsWith("Last known, read 40 s ago: "), failed.caption);
     check(failed.dots === 0, "no live dot while the latest read failed");
+  },
+
+  "the run view draws the reports read so far, the reports that could not be read, and the resumes as notches"() {
+    const summaryRanks = [0, 1].map((rank) => ({ rank, attempt: 2, last_step: 899, report: { attempt: 2, last_step: 899 } }));
+    const status = { run_state: { state: "healthy", reasons: [] }, ranks: summaryRanks.map((rank) => ({ rank: rank.rank, attempt: 2, state: "finished", last_step: 899 })) };
+    const segments = [{ attempt: 1, first: 0, replaced: null }, { attempt: 2, first: 400, replaced: { first: 400, last: 499 } }];
+    const data = Object.assign(runData(summaryRanks, status, 899), {
+      reading: { total: 2, read: 1, failed: [], pending: 1, omitted: 0 },
+      attempts: [{ rank: 0, segments }, { rank: 1, segments }],
+      attemptsReading: { total: 2, read: 2, failed: [], pending: 0 },
+    });
+    data.reports = data.reports.slice(0, 1);
+    let drawn = drawRun(data);
+    check(drawn.lead === "No incident in steps 0 to 899, but what was checked is not known whole: 1 of 2 ranks' reports read so far.", drawn.lead);
+    check(drawn.target.querySelector(".reports-read").textContent === "Read from 1 of 2 ranks' reports so far; the others are being read.", "the bar's note");
+    const notch = drawn.target.querySelector(".notch");
+    check(notch && notch.getAttribute("tabindex") === "0", "a notch to tab to");
+    check(notch.getAttribute("aria-label").startsWith("Step 400: a later attempt begins here on ranks 0, 1 (a resume); steps 400 to 499"), notch.getAttribute("aria-label"));
+    check(drawn.caption.includes("A later attempt begins at step 400 (the notch)."), drawn.caption);
+    notch.listeners.focus[0]();
+    check(drawn.target.querySelector(".ribbon-caption").textContent === notch.getAttribute("aria-label"), "the notch says itself on focus");
+    notch.listeners.blur[0]();
+    check(drawn.target.querySelector(".ribbon-caption").textContent === drawn.caption, "and the caption again on blur");
+    data.reading = { total: 2, read: 1, failed: [1], pending: 0, omitted: 0 };
+    data.attemptsReading = { total: 2, read: 1, failed: [1], pending: 0 };
+    data.attempts = data.attempts.slice(0, 1);
+    drawn = drawRun(data);
+    check(drawn.lead.endsWith("the report of rank 1 could not be read."), drawn.lead);
+    check(drawn.caption.includes("The attempts of rank 1 could not be read"), drawn.caption);
+    check(drawn.target.querySelectorAll(".stroke-clear").length === 0 || !drawn.text.includes("Nothing fired"), "no clean verdict");
+    // Drawn again from the reader's pages, the read line keeps the time the run was read.
+    data.readAt = Date.now() - 30000;
+    drawn = drawRun(data);
+    check(drawn.target.querySelector(".freshness").textContent.includes("read 30 s ago"), drawn.target.querySelector(".freshness").textContent);
+  },
+
+  "an incident's Rerun command is text with a copy button, and none for a run ID a shell would misread"() {
+    const part = incidentView.rerunPart("ui-run", 0, { kind: "grad_spike", step: 120, rank: 0 }, { first: 120, last: 122 });
+    check(part.querySelector("code").textContent === "python -m tensorquill <store>/runs/ui-run --rank 0 --rerun ./ui-run.rank0.rrd", part.querySelector("code").textContent);
+    check(part.querySelector("button.copy") !== null, "a copy button");
+    check(part.querySelectorAll(".rerun-notes p").length === 3, "its notes");
+    const none = incidentView.rerunPart("a b", 0, { kind: "grad_spike", step: 1, rank: 0 }, { first: 1, last: 1 });
+    check(none.querySelector("code") === null && none.textContent.includes("No command is shown"), none.textContent);
   },
 
   "the runs list and the ranks view draw no live dot and no check while the latest read failed"() {

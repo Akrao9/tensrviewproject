@@ -4,11 +4,11 @@ import { command, h, on, s, SHAPE_WORDS } from "../dom.js";
 import {
   checkedParts, checkedShapes, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentsNote, incidentSentence,
   incidentSpan, isLive, judgedFact, LIVENESS_KINDS, locate, locationText, plural, rankText, ribbonCaptionText, routeHash, serverLines,
-  stepText, verdictLines, judgeHint, lastKnown, ribbonJudged,
+  stepText, verdictLines, judgeHint, lastKnown, ribbonJudged, reportsReadNote, resumeNotches,
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
-import { loadRun } from "../run-data.js";
-import { breakable, capital, failed, freshness, loading, markLastKnown, markShape, unchanged } from "./common.js";
+import { listenReads, loadRun, withReads } from "../run-data.js";
+import { breakable, capital, drawFreshness, failed, freshness, loading, markLastKnown, markShape, unchanged } from "./common.js";
 
 const FIRST_ROWS = 10;
 const opened = new Set();
@@ -16,9 +16,10 @@ const opened = new Set();
 export async function render(target, route, ctx, again) {
   ctx.crumbs([{ text: "Runs", href: "#/runs" }, { text: route.run, code: true, title: route.run }]);
   if (!again && !target.childElementCount) loading(target, "Reading run " + route.run + " ...");
+  follow(target, route, ctx);
   let data;
   try {
-    data = await loadRun(route.run);
+    data = await loadRun(route.run, { attempts: true });
   } catch (error) {
     if (ctx.current() && !again) failed(target, "Run " + route.run + " could not be read.", error);
     ctx.failedRead(error);
@@ -37,18 +38,42 @@ export async function render(target, route, ctx, again) {
 
 // What was drawn last, so that a failed read can draw it again as last known.
 let lastDrawn = null;
+const following = new WeakSet();
+
+// The ranks' reports and attempts come a page of ranks at a time (run-data.js): after each page the view is drawn
+// again from what was read, as last known when its latest read failed. Once a view's owner (ctx), released with it.
+function follow(target, route, ctx) {
+  if (following.has(ctx)) return;
+  following.add(ctx);
+  ctx.onTeardown(listenReads(route.run, () => {
+    // A view drawn as last known is drawn once; the next good read draws it whole with what the reader holds then.
+    if (!ctx.current() || !lastDrawn || lastDrawn.data.runId !== route.run || lastDrawn.stale) return;
+    // Compared here, not with `unchanged`, which would also say the view was read just now.
+    const data = withReads(lastDrawn.data);
+    if (JSON.stringify(signature(data)) === lastDrawn.signature) return;
+    draw(target, data, route, lastDrawn.stale);
+  }));
+}
 
 // Draws a run's view from what was read (loadRun's data); `stale` ({lastGood}) when the latest read failed, and then
 // the view says what was last known as last known (logic.lastKnown): its lead and caption with their age, no live dot.
 export function draw(target, data, route, stale) {
-  lastDrawn = { data, route };
+  lastDrawn = { data, route, stale, signature: JSON.stringify(signature(data)) };
   const known = lastKnown(stale, Date.now());
   const live = known.live(isLive(data.summary.state));
   target.replaceChildren(...build(data, route, live, known));
+  // The read line says when the run was read, also when the view is drawn again from the reader's pages.
+  if (typeof data.readAt === "number") {
+    for (const line of target.querySelectorAll(".freshness")) {
+      line.setAttribute("data-read-ms", String(data.readAt));
+      drawFreshness(line, known.stale ? { failing: true, lastGood: known.info.lastGood } : null);
+    }
+  }
   const holder = target.querySelector(".ribbon-holder");
   if (holder) {
     drawRibbon(holder, { run: route.run, first: data.first, last: data.last, judged: ribbonJudged(data),
-      incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: null, caption: ribbonCaption(target, data, known) });
+      incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: null, caption: ribbonCaption(target, data, known),
+      notches: resumeNotches(data.attempts), say: known.fact });
   }
   if (known.stale) markLastKnown(target);
 }
@@ -62,7 +87,7 @@ export function stale(target, info) {
 export function signature(data) {
   const state = data.status && data.status.run_state;
   return [data.summary.state, data.first, data.last, data.judged, data.incidents, state, data.reports.map((report) => report && report.kind_checks),
-    data.ranks.map((rank) => [rank.rank, rank.state, rank.last_step, rank.attempt])];
+    data.ranks.map((rank) => [rank.rank, rank.state, rank.last_step, rank.attempt]), data.reading, data.attempts, data.attemptsReading];
 }
 
 function build(data, route, live, known) {
@@ -71,7 +96,7 @@ function build(data, route, live, known) {
   // One rule for the verdict and the runs list's mark (logic.runStanding): liveness leads when the job stalled or a
   // rank stopped, the server's run state is never contradicted, and the detectors' range is the judged one.
   const verdict = verdictLines({ incidents: data.incidents, parts, first: data.first, last: data.last, ranks: data.ranks,
-    status: data.status, omitted: data.summary.ranks_omitted });
+    status: data.status, omitted: data.summary.ranks_omitted, reading: data.reading });
   out.push(h("h1", { class: "verdict" }, known.lead(verdict.lead)));
   if (verdict.second) out.push(h("p", { class: "verdict-next" }, verdict.second));
   const hint = judgeHint(data.ranks);
@@ -94,7 +119,8 @@ function build(data, route, live, known) {
 export function ribbonCaption(target, data, known) {
   const caption = target.querySelector(".ribbon-caption");
   if (!caption) return null;
-  const text = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents, omitted: data.summary.ranks_omitted });
+  const resumes = data.attemptsReading ? { notches: resumeNotches(data.attempts), reading: data.attemptsReading } : null;
+  const text = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents, omitted: data.summary.ranks_omitted, resumes });
   caption.textContent = known ? known.lead(text) : text;
   caption.setAttribute("data-rest", caption.textContent);
   return caption;
@@ -147,9 +173,8 @@ function checkedPart(parts, data, known) {
   const total = fired + clear + off;
   const section = h("section", { class: "part", "aria-labelledby": "checked-head" },
     h("h2", { id: "checked-head" }, "What was checked", h("span", { class: "count" }, plural(total, "kind", "kinds"))));
-  if (data.reportsCut) {
-    section.append(h("p", { class: "soft small prose" }, "Read from the first " + data.reports.length + " ranks' reports of " + data.ranks.length + "."));
-  }
+  const readNote = known.fact(reportsReadNote(data.reading));
+  if (readNote) section.append(h("p", { class: "soft small prose reports-read" }, readNote));
   const bar = s("svg", { class: "checked-bar", role: "img", "aria-label": fired + " fired, " + clear + " checked and clear, " + off + " not checked",
     preserveAspectRatio: "none", viewBox: "0 0 1000 14" });
   let x = 0;
