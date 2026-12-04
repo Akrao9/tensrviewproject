@@ -2858,7 +2858,8 @@ class Session:
         """What a weight check keeps for the writer (`_decode`): the ownership and dtypes the record says, the
         16-bit names, and, for `_moved_without_grad` (no record carries them), `holders`, how many optimizers
         that have stepped hold this model's parameters, `foreign`, whether any of those holds a tensor that is
-        not one of this model's parameters, and `read_at_step`: the names of the
+        not one of this model's parameters, `from_main`, the names whose gradient was ever read from
+        `main_grad`, and `read_at_step`: the names of the
         parameters only the optimizer whose step ends each step holds, when its step is PyTorch's own
         (`_torch_step`) and steps are counted from it (`auto_step`). Gradients are read at that optimizer's step, and a PyTorch optimizer leaves a
         parameter with no `.grad` as it was, so such a parameter that had no gradient there and changed was
@@ -2895,7 +2896,8 @@ class Session:
         except Exception:  # noqa: BLE001
             read_at_step = frozenset()
         return {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit,
-                "holders": holders, "foreign": foreign, "read_at_step": read_at_step}
+                "holders": holders, "foreign": foreign, "read_at_step": read_at_step,
+                "from_main": frozenset(self.param_names[i] for i in self.__dict__.get("_main_read", ()))}
 
     def _may_give_back(self, optimizer: Any) -> bool:
         """Whether something could set a gradient on `optimizer`'s parameters between this session's read
@@ -3426,6 +3428,7 @@ class Session:
 
         groups: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = {}
         from_main = 0
+        main_read: list[int] = []
         for index, param in enumerate(self._params):
             grad = param.grad
             if grad is None:
@@ -3438,6 +3441,7 @@ class Session:
                 if grad is None:
                     continue
                 from_main += 1
+                main_read.append(index)
             try:
                 if type(grad) is not torch.Tensor:
                     grad = unwrap_local(grad)
@@ -3480,6 +3484,9 @@ class Session:
                     0, idx, torch.stack((stacked, torch.ones_like(stacked)), dim=1)
                 )
         self._grads_recorded = True
+        if main_read:
+            # Which parameters were ever read from main_grad, for `_moved_without_grad` (through `_weight_seen_now`).
+            self.__dict__.setdefault("_main_read", set()).update(main_read)
         if from_main and not self.__dict__.get("_main_grad_said"):
             self._main_grad_said = True
             _warn(
@@ -3548,6 +3555,14 @@ class Session:
         check on, and said once per parameter. A weight changed outside the optimizer with no gradient
         is named too. A 16-bit weight whose update rounds away does not change, and is not named.
 
+        A weight whose gradient was read from `main_grad` (`from_main`), whose every norm read between the two
+        checks was exactly 0 and which changed is named too, saying its `main_grad` was all zero when read:
+        under Megatron-LM that is a read after `zero_grad_buffer()` zeroed the buffer, where `session.step()`
+        is called after the zeroing instead of before it, and every norm reads 0 though training moves the
+        weights. A false alarm: a weight whose gradient is truly zero and that the optimizer still changes,
+        by weight decay or by Adam's momentum from earlier steps (an unused weight Megatron's optimizer
+        decays), is named the same way.
+
         Called by the writer thread alone (`_decode`), from the block's rows already on the host: no
         device work and nothing on the training thread. Never raises: on an error it says nothing."""
         try:
@@ -3563,6 +3578,7 @@ class Session:
                     state["every"] = False
                     continue
                 state["had"].update(name for name, row in zip(names, rows) if row[1])
+                state.setdefault("nonzero", set()).update(name for name, row in zip(names, rows) if row[1] and row[0] != 0)
                 if not weight_seen[i] or not rows or len(rows[0]) < 4:
                     continue
                 since, said = state["since"], state["said"]
@@ -3603,11 +3619,24 @@ class Session:
                         if row[3] == 0 and name not in state["had"] and name not in said
                         and name not in self._grad_why_written and name not in exempt
                     }
+                    # A main_grad read as all zero at every read of the interval, on a weight that changed: read
+                    # after the buffer was zeroed. Named whatever the ownership.
+                    zero_why = (
+                        f"weight changed, but its main_grad was all zero at every read at steps {since + 1} to {step}, "
+                        "as when it is read after the buffer is zeroed (call session.step() after optimizer.step() "
+                        "and before the next zero_grad_buffer())"
+                    )
+                    from_main = seen.get("from_main") or frozenset()
+                    moved.update({
+                        name: zero_why for name, row in zip(names, rows)
+                        if row[3] == 0 and name in from_main and name in state["had"]
+                        and name not in state["nonzero"] and name not in said and name not in self._grad_why_written
+                    })
                     if moved:
                         said.update(moved)
                         found[i] = moved
                 seen_now = weight_seen[i] if isinstance(weight_seen[i], dict) else {}
-                state["had"], state["every"], state["since"] = set(), True, step
+                state["had"], state["every"], state["since"], state["nonzero"] = set(), True, step, set()
                 state["read_at_step"] = seen_now.get("read_at_step") or frozenset()
             return found
         except Exception:  # noqa: BLE001

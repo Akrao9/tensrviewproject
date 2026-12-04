@@ -165,13 +165,14 @@ def test_float32_main_grad_of_a_bfloat16_weight_is_read_in_float32():
     _healthy(records)
 
 
-def test_updates_are_checked_with_gradients_from_main_grad():
+@pytest.mark.parametrize("weight_decay", [0.0, 0.01])
+def test_updates_are_checked_with_gradients_from_main_grad(weight_decay):
     # As Megatron's float32 optimizer: the step reads .grad = main_grad (optimizer.py:1651), here set only
     # after record_grads read main_grad, and cleared again before session.step().
     model = _net()
     flat = _megatron_buffer(model.parameters())
     params = list(model.parameters())
-    opt = torch.optim.AdamW(params, lr=1e-2)
+    opt = torch.optim.AdamW(params, lr=1e-2, weight_decay=weight_decay)
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, auto_step=False,
                                heartbeat_seconds=None, updates=True)
@@ -191,6 +192,12 @@ def test_updates_are_checked_with_gradients_from_main_grad():
         session.close()
     records = [r for r in sink.records if "step" in r]
     assert set(records[-1]["grad_norms"]) == set(TRAINED + UNUSED)
+    if weight_decay:
+        # The false alarm of the zero main_grad rule: the unused layer's main_grad is truly zero, and AdamW's
+        # weight decay still moves it, so it is named as if read after the buffer was zeroed.
+        named = {name for r in records for name in (r.get("grads_not_read") or {})}
+        assert named == set(UNUSED)
+        return
     _healthy(records)
     assert build_evidence(records)["kind_checks"]["update_spike"]["value"] == "checked"
 
@@ -308,3 +315,55 @@ def test_main_grad_read_under_warnings_as_errors(caplog):
     assert all(set(r["grad_norms"]) == set(TRAINED + UNUSED) for r in records)
     lines = [r.getMessage() for r in caplog.records if SAID in r.getMessage()]
     assert len(lines) == 1
+
+
+def test_a_main_grad_read_after_the_buffer_is_zeroed_is_named():
+    # session.step() after zero_grad_buffer(): every norm reads 0 while the weights move. Each trained weight is
+    # named; the unused layer, whose main_grad is truly zero and which plain SGD leaves alone, is not.
+    model = _net()
+    flat = _megatron_buffer(model.parameters())
+    opt = MainGradSGD(list(model.parameters()))
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, auto_step=False,
+                               heartbeat_seconds=None)
+    torch.manual_seed(1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for _ in range(STEPS):
+            model(torch.randn(8, 4)).pow(2).mean().backward()
+            opt.step()
+            flat.zero_()
+            session.step()  # too late: the buffer is zeroed
+        session.close()
+    records = [r for r in sink.records if "step" in r]
+    assert all(set(r["grad_norms"].values()) == {0.0} for r in records)
+    named = {name: (r["step"], why) for r in records for name, why in (r.get("grads_not_read") or {}).items()}
+    why = ("weight changed, but its main_grad was all zero at every read at steps 4 to 7, as when it is read after "
+           "the buffer is zeroed (call session.step() after optimizer.step() and before the next zero_grad_buffer())")
+    assert named == {name: (7, why) for name in TRAINED}
+    evidence = build_evidence(records)
+    assert evidence["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert evidence["run_state"]["state"] == "degraded"
+
+
+def test_a_zero_grad_not_from_main_grad_is_not_named_so():
+    # The zero rule reads only gradients read from main_grad: a .grad that is exactly zero (a layer scaled by
+    # zero in the forward) on a weight AdamW decays is read as 0 and not named.
+    class Gated(Net):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return super().forward(x) + 0.0 * self.unused(x[:, :2])
+
+    torch.manual_seed(0)
+    model = Gated()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2, weight_decay=0.01)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    for _ in range(STEPS):
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        opt.step()
+        opt.zero_grad()
+    session.close()
+    records = [r for r in sink.records if "step" in r]
+    assert records[-1]["grad_norms"]["unused.weight"] == 0.0
+    _healthy(records)
