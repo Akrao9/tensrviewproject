@@ -4,6 +4,8 @@ What a user of the SDK or the server sees change since protocol 5 (Nov 24, 2026)
 
 ## Server
 
+- **The page** (Dec 3, 2026): `tensorquill-server --ui`, and `python -m tensorquill serve --ui`, serve a read-only page from the read API's listener on loopback (`127.0.0.1:50052` unless `--http-listen` names another): the runs of the store, a run's verdict with what was checked and what was not, each incident with its series, and each rank's state. Its files are compiled into the binary and it asks no other host for anything. [server/README.md](server/README.md), "The page".
+
 - **Synced parts** (Dec 2, 2026). On a local store the server syncs every part, and the folder that holds it, to the disk before it acknowledges the rows; `--no-fsync` turns it off. It costs ingest speed: 64 ranks sent flat out went from about 50,000 to about 9,000 steps a second on an Apple M1 Pro SSD (server/README.md, "Durability on local disk").
 - **Limits on what senders' connections hold** (Dec 2, 2026): `--max-connections` (by default the descriptor limit less 256, from 16 to 65,536), `--handshake-seconds` (10), `--max-streams-per-connection` (100) and `--receive-mib` (128).
 - **Run IDs of more than 255 bytes** are refused with `INVALID_ARGUMENT` (Dec 2, 2026).
@@ -14,6 +16,12 @@ What a user of the SDK or the server sees change since protocol 5 (Nov 24, 2026)
 - **The read API and the catalog** (Nov 28, 2026): `--http-listen` serves a read-only JSON API on loopback.
 
 ## SDK
+
+- **Capture off for one run** (Dec 3, 2026): `init(enabled=False)` or `TENSORQUILL_DISABLED=1` returns a session whose every method does nothing; no hook, file or thread. Turn it off on every rank of a job or on none.
+- **The records path said at the start and the end** (Dec 3, 2026), on rank 0's standard error; `init(quiet=True)` or `TENSORQUILL_QUIET=1` turns the lines off. `python -m tensorquill <records folder>` reads the run written to last.
+- **An unknown `TENSORQUILL_*` variable is warned about** once a process, with the closest known name (Dec 3, 2026).
+- **A weight that changed with no gradient read is named** under `grads_not_read`, so `grad_spike` reads unavailable instead of checked (Dec 3, 2026). Where `.grad` is None and the parameter holds Megatron-LM's `main_grad`, the gradient norm is read from that; checked on the CPU with a stand-in, not on Megatron-LM.
+- **Each incident of a judge's report carries `sentence`** (Dec 3, 2026), the line the command line prints for it, served unchanged by the read API; protocol 7 as before.
 
 - **Two incident kinds, 35 in all; protocol 7** (Dec 1, 2026): `routing_entropy_collapse`, read with `init(token_entropy=True)`, off by default; and `replica_activation_mismatch`, from `replica_probe=True`, which raises only where every compared rank ran its probe on the CPU. A stall of a weight held in 16 bits is shown under `below_precision` and is no incident by default.
 - **One engine** (Nov 30, 2026): the detectors run in Python only; `detectors=` and `--detectors` take `"python"`, the default, and refuse `"rust"` and `"auto"`. `python -m tensorquill serve` starts the server and judges its store.
