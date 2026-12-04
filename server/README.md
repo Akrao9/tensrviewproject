@@ -547,7 +547,7 @@ Content-Security-Policy that allows nothing but this server (`default-src 'self'
 (`304` when the browser holds the same file). The page asks for every file and every read relative to its own
 address (`./v1/runs`), so it works under a proxy's path prefix; it loads nothing from the network: its one type
 family (Recursive, SIL Open Font License, `ui/fonts/`) and its chart library (uPlot 1.6.32, MIT, `ui/vendor/`) are
-served from the binary with their licences, 350 KB of files in all. Text from a run (an ID, a parameter's name, a
+served from the binary with their licences, 353 KB of files in all. Text from a run (an ID, a parameter's name, a
 sentence) is put in the page as text only, never parsed as markup.
 
 Its limits: it shows what the read API serves and no more. An incident whose kind has no series of the read API
