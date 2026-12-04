@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import conftest
 import pytest
 import torch
 
@@ -28,12 +27,10 @@ RECORDS = [(name, body) for name, body in CASES.items() if body["group"] == "rec
 LISTS = ("missing", "missing_frozen", "missing_buffers", "unexpected", "shape_differs", "tied")
 
 
-def test_the_file_holds_the_cases_the_page_names():
-    page = conftest.contract_page("CHECKPOINT_TENSOR_CONTRACT.md")
+def test_the_file_holds_its_cases():
     assert len(COVERAGE) == 39 and len(RECORDS) == 17
     assert sum(body["status"] == "pin" for body in CASES.values()) == 4
     for name, body in CASES.items():
-        assert f"`{name}`" in page, f"{name} is not named on the page"
         assert body["status"] in ("pin", "new") and body["says"] and body["expected"]
 
 

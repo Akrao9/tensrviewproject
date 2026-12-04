@@ -60,7 +60,6 @@ KNOWN: dict[str, str] = {
     # nothing reads them and a warning for one is right for a user: TENSORQUILL_PINNED (an overhead arm's setting
     # quoted as data in tests/test_overhead_harness.py), TENSORQUILL_SERVER (cleared from a child's environment in
     # tests/test_example_scripts.py) and TENSORQUILL_NAME (cleared in tests/test_docs_pages.py).
-    "TENSORQUILL_CONTRACT_PAGES": "the tests: the contract pages' folder",
     "TENSORQUILL_S3_ENDPOINT": "the tests: an S3 emulator",
     "TENSORQUILL_LM_RESILIENCY": "the tests: an lm-resiliency checkout",
     "TENSORQUILL_GENERATED_SEEDS": "the tests: the generated runs' seeds",

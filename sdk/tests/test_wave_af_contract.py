@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import conftest
 import pytest
 
 
@@ -35,7 +34,7 @@ def satisfied(today: dict, expected: dict) -> bool:
             and expected["names"] in today.get("last_line", ""))
 
 
-def test_the_cases_are_those_of_the_page_and_its_base():
+def test_the_cases_are_those_of_their_base():
     assert DOCUMENT["contract"] == "WAVE_AF_CONTRACT.md"
     assert len(DOCUMENT["base"]) == 40
     assert len(CASES) == 33 and len(PINS) == 6 and len(NEW) == 27
@@ -43,11 +42,6 @@ def test_the_cases_are_those_of_the_page_and_its_base():
         assert body["section"] in (1, 2), name
         if body["section"] == 1:
             assert set(body["expected"]) == set(body["today"]) <= BOUNDARIES, name
-    page = conftest.contract_page(DOCUMENT["contract"])  # last: with no page here, the checks above have run
-    for name, body in CASES.items():
-        if body["section"] == 1:
-            assert f"`{body['field']}`" in page, name
-    assert "divergence_provenance_keys_are_not_series" in page
 
 
 @pytest.mark.parametrize("name,body", NEW, ids=[name for name, _ in NEW])

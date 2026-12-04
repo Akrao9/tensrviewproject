@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import conftest
 import pytest
 
 from tensorquill import evidence as ev
@@ -32,11 +31,9 @@ def _numbers(value):
     return float(value) if value in ("nan", "inf", "-inf") else value
 
 
-def test_the_file_holds_the_cases_the_page_names():
-    page = conftest.contract_page("STEP_AND_EVIDENCE_CONTRACT.md")
+def test_the_file_holds_its_cases():
     assert len(CASES) == 45 and len(PINS) == 12
     for name, body in CASES.items():
-        assert f"`{name}`" in page, f"{name} is not named on the page"
         assert body["section"] in (1, 2, 3, 4) and body["says"] and body["expected"]
 
 

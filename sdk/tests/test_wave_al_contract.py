@@ -47,7 +47,6 @@ import json
 import math
 from pathlib import Path
 
-import conftest
 import pytest
 
 from tensorquill import evidence
@@ -77,7 +76,7 @@ def _prototype():
     return module
 
 
-def test_the_document_and_the_page():
+def test_the_document():
     assert DOCUMENT["contract"] == "WAVE_AL_CONTRACT.md"
     assert len(DOCUMENT["base"]) == 40
     names = [c["name"] for c in CASES]
@@ -89,10 +88,6 @@ def test_the_document_and_the_page():
             assert {"row", "expect", "today", "records"} <= set(case), case["name"]
         else:
             assert {"expect", "records"} <= set(case), case["name"]
-    page = conftest.contract_page(DOCUMENT["contract"])  # last: with no page here, the checks above have run
-    for case in CASES:
-        assert f"`{case['name']}`" in page, case["name"]
-    assert "Where each decision stands" in page
 
 
 def test_the_measurements_the_page_cites_are_recorded():

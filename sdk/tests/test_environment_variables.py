@@ -63,7 +63,7 @@ def test_every_name_the_code_reads_is_known():
 
 
 def test_the_new_names_and_the_test_and_ci_names_are_known():
-    for name in ("TENSORQUILL_DISABLED", "TENSORQUILL_QUIET", "TENSORQUILL_SERVER_BIN", "TENSORQUILL_CONTRACT_PAGES",
+    for name in ("TENSORQUILL_DISABLED", "TENSORQUILL_QUIET", "TENSORQUILL_SERVER_BIN",
                  "TENSORQUILL_JUDGE_TOKEN", "TENSORQUILL_TEST_STORE_NO_LOCKS", "TENSORQUILL_S3_ENDPOINT"):
         assert name in environment.KNOWN, name
 

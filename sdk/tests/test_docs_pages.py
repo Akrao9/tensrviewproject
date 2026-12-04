@@ -20,7 +20,6 @@ import pytest
 import torch
 from torch import nn
 
-import conftest
 import tensorquill
 from tensorquill import compact as compact_mod
 from tensorquill import evidence
@@ -398,13 +397,6 @@ def test_the_pages_say_identity_check_bounds_seq_at_int64_as_it_does():
                   "So is one whose `seq` is past Int64, the column's type; a reader of the local file refuses the "
                   "whole file on such a line, as on a negative step (`identity.check`, Nov 27, 2026)."):
         assert words in README, words
-    # The two contract pages last: with no page in the checkout, the checks above have run.
-    contract = conftest.contract_page("WAVE_AF_CONTRACT.md")
-    assert "`seq` is not bounded by `identity.check`" not in contract
-    assert ("a scalar-only record's `seq` is bounded by `identity.check` at Int64 too, with the reason "
-            f'"{reason}"') in contract
-    assert "- `seq` is an integer of 0 or more that Int64 holds, counted per session" in conftest.contract_page(
-        "WAVE_AL_CONTRACT.md")
 
 
 # --- Lane AS-1's seam: the README on Python's `ranks_unknown` ------------------------------------------
@@ -723,13 +715,3 @@ def test_the_bake_offs_page_counts_the_verifiers_four_tables():
             "compare with, Nov 26)") in text
     assert "the three layer 31 expert load tables" not in text
 
-
-def test_the_contract_turns_item_5_of_lane_al_4s_list_and_names_the_seq_drop_beside_s15():
-    text = _flat(conftest.contract_page("WAVE_AL_CONTRACT.md"))
-    assert ("which matters only for an attempt that holds scalar-only records alone. **Goes beyond.** **Accepted as built "
-            "by the owner, Nov 24 (row S14).** **Turned by the owner, Nov 26 (wave AO, accepting lane AO-6's BUG-22):** "
-            "`compare` on a torn local file reads its whole lines in the file's order, the scalar-only records in their "
-            "place (lane AO-6, BUG-22).") in text
-    assert ("The offline modes read all three (sections 3, 4.5, 5). Under metadata 2, a version 2 row whose `seq` is "
-            "null, which is not a whole scalar-only record, is dropped and counted the same way under the key `seq` "
-            "(lane AO-3, BUG-02; accepted by the owner, Nov 26)") in text

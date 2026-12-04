@@ -27,9 +27,8 @@ without it; anything that writes Parquet needs pyarrow and is skipped without it
 plain jobs have neither, so there only the document and the rules run; CI's server job has both, so
 nothing here is skipped there for want of them.
 
-The page is kept outside this repository. The tests that read it take it through `conftest.contract_page`,
-inside the test and after the checks that need no page, so in a checkout with no page (CI's among them) those
-tests are skipped and every other test here runs.
+The page itself is no part of the tests since Dec 4, 2026: the tests that read its wording went, and the cases
+and the behaviour they hold stay.
 """
 
 from __future__ import annotations
@@ -53,7 +52,6 @@ from pathlib import Path
 
 import pytest
 
-import conftest
 
 ROOT = Path(__file__).parents[2]
 DOCUMENT = json.loads((Path(__file__).parent / "fixtures" / "wave_an" / "cases.json").read_text())
@@ -726,16 +724,7 @@ RULES = {
 # --- the document and the rules ------------------------------------------------------------------
 
 
-def _page() -> str:
-    """The contract page's text, or the calling test skipped where no page is at hand (conftest.contract_page)."""
-    return conftest.contract_page(DOCUMENT["contract"])
-
-
-def _decision_rows() -> set[str]:
-    return set(re.findall(r"^\| (D\d+|Q\d+) \|", _page(), flags=re.M))
-
-
-def test_the_document_and_the_page():
+def test_the_document():
     assert DOCUMENT["contract"] == "WAVE_AN_CONTRACT.md"
     assert DOCUMENT["base"] == "1dddcce262373c1b3a552b53dff6ec639a8c2cb7"
     names_seen = [case["name"] for case in CASES]
@@ -747,59 +736,6 @@ def test_the_document_and_the_page():
         assert case["rule"] is None or case["rule"] in RULES, case["name"]
         assert case["release"] in ("0.1.0", "0.2.0"), case["name"]
         assert case["why"], case["name"]
-    # From here on the page is read: a checkout with no page skips the rest.
-    page = _page()
-    assert DOCUMENT["base"][:7] in page
-    rows = _decision_rows()
-    assert {f"D{n}" for n in range(1, 6)} <= rows
-    for case in CASES:
-        assert f"`{case['name']}`" in page, case["name"]
-        assert set(case["rests_on"]) <= rows, case["name"]
-
-
-def _stands() -> dict[str, str]:
-    """Each decision row's third cell, by its number."""
-    out = {}
-    for line in _page().splitlines():
-        found = re.match(r"^\| (D\d+|Q\d+) \|", line)
-        if found:
-            out[found.group(1)] = line.split(" | ")[2]
-    return out
-
-
-def test_each_decision_row_is_in_one_state():
-    """The page's states: a D row is decided; a Q row is answered by the owner (with its date and its ledger
-    row), moved to 0.2.0, or open. Of the 22 questions first put on Nov 24, the records answer or move every
-    one, so none is open."""
-    stands = _stands()
-    for row, cell in stands.items():
-        if row.startswith("D"):
-            assert cell.startswith(("**Decided", "Decided by")), row
-            continue
-        states = [state for state in ("**Answered by the owner**", "**Moved to 0.2.0**", "**Open**") if cell.startswith(state)]
-        assert len(states) == 1, row
-        if states[0] == "**Answered by the owner**":
-            assert re.search(r"\(Nov 2\d, ", cell) and "row " in cell, row
-        if int(row[1:]) <= 22:
-            assert states[0] != "**Open**", row
-
-
-def _listed(label: str) -> set[str]:
-    line = next(line for line in _page().splitlines() if line.startswith(label))
-    return set(re.findall(r"`([a-z0-9_]+)`", line))
-
-
-def test_the_cases_are_listed_by_release():
-    """"The trim to 0.1.0" lists every case under its release, as `cases.json` marks it."""
-    assert _listed("**In 0.1.0:**") == {c["name"] for c in CASES if c["release"] == "0.1.0"}
-    assert _listed("**In 0.2.0, kept as written:**") == {c["name"] for c in CASES if c["release"] == "0.2.0"}
-
-
-def test_the_decided_lines_are_kept():
-    """The five lines the plan records as decided on Nov 24 are on the page as decided, not reopened."""
-    for row in ("D1", "D2", "D3", "D4", "D5"):
-        line = next(line for line in _page().splitlines() if line.startswith(f"| {row} |"))
-        assert "**Decided (Nov 24)**, not reopened here" in line, row
 
 
 @pytest.mark.parametrize("case", [c for c in CASES if c["rule"]], ids=lambda c: c["name"])

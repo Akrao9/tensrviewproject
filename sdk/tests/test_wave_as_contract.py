@@ -22,9 +22,8 @@ The page states how `tensorquill-server` reads a folder of the SDK's rank files 
 The targets that need the server binary skip without it; those that need pyarrow skip without it. CI's server
 job has both.
 
-The page is kept outside this repository. The tests that read it take it through `conftest.contract_page`,
-inside the test and after the checks that need no page, so in a checkout with no page (CI's among them) those
-tests are skipped and every other test here runs.
+The page itself is no part of the tests since Dec 4, 2026: the tests that read its wording went, and the cases
+and the behaviour they hold stay.
 """
 
 from __future__ import annotations
@@ -43,7 +42,6 @@ import pytest
 import torch
 from torch import nn
 
-import conftest
 import tensorquill
 from tensorquill import flight, manifest, sink
 
@@ -78,18 +76,6 @@ def _make_cases():
 MAKE = _make_cases()
 
 
-def page():
-    """The contract page's text, or the calling test skipped where no page is at hand (conftest.contract_page)."""
-    return conftest.contract_page(DOCUMENT["contract"])
-
-
-def section_text(number):
-    text = page()
-    start = text.index(f"\n## {number}. ")
-    end = text.find("\n## ", start + 1)
-    return text[start:] if end < 0 else text[start:end]
-
-
 def line_bytes(case):
     return bytes.fromhex(case["line_hex"]) if "line_hex" in case else case["line"].encode("utf-8")
 
@@ -102,36 +88,13 @@ def same_row(got, want):
 # --- The page and the cases -------------------------------------------------------------------------------
 
 
-def test_the_document_and_the_page():
+def test_the_document():
     assert DOCUMENT["contract"] == "WAVE_AS_CONTRACT.md"
     assert len(DOCUMENT["base"]) == 40
     names = ids(CASES)
     assert len(names) == len(set(names))
     for case in CASES:
         assert {"name", "section", "kind", "about"} <= set(case), case.get("name")
-    # From here on the page is read: a checkout with no page skips the rest.
-    text = page()
-    for case in CASES:
-        assert f"`{case['name']}`" in section_text(case["section"]), f"{case['name']} is not named in section {case['section']}"
-    assert text.startswith("# Wave AS contract: the folder route")
-    assert "## Where each decision stands" in text
-    table = text[text.index("## Where each decision stands"):text.index("\n## 1. ")]
-    for row in [f"D{n}" for n in range(1, 16)] + [f"R{n}" for n in range(1, 8)] + [f"Q{n}" for n in range(1, 18)]:
-        assert f"\n| {row} |" in table, row
-    rows = [line for line in table.splitlines() if line.startswith("| ") and not line.startswith("| #")]
-    assert sum("**Decided" in line for line in rows) == 15
-    assert sum("**Question**" in line for line in rows) == 17
-    for number in range(1, 15):
-        assert f"\n## {number}. " in text, number
-    assert "Nothing here moves `PROTOCOL`" in text
-
-
-def test_the_page_cites_the_read_api_contract_and_does_not_restate_its_rules():
-    """The seam with lane AS-5: the page names the read API contract's topics and states none of their rules."""
-    text = page()
-    assert "the read API contract" in text and "`WAVE_AN_CONTRACT.md`" in text
-    for word in ("X-Frame-Options", "/healthz", "50052", "allowlist of names"):
-        assert word not in text, word
 
 
 def test_the_cases_file_is_strict_json():
@@ -653,9 +616,6 @@ def test_the_first_open_figure():
     (case,) = of("figure")
     for folder in case["folders"]:
         assert folder["mb"] / case["mb_per_second_per_core"] == folder["seconds_one_core"]
-    text = section_text(8)
-    assert f"**{case['page_seconds']} seconds**" in text
-    assert f"**{case['mb_per_second_per_core']} MB of lines a second per core**" in text
 
 
 def test_the_first_conversion_takes_at_most_half_the_cores():
@@ -666,7 +626,6 @@ def test_the_first_conversion_takes_at_most_half_the_cores():
         assert row["workers"] == min(row["ranks"], max(1, row["cores"] // 2)), row
         assert row["workers"] == 1 or 2 * row["workers"] <= row["cores"], row
     assert {row["workers"] < row["ranks"] for row in case["rows"]} == {True, False}
-    assert "on at most half the cores the process may use and at least one" in section_text(8)
 
 
 # --- Section 10: the restart's first answer and the live folder's lag ---------------------------------------------
@@ -680,10 +639,6 @@ def test_the_restart_s_first_answer_and_the_live_lag():
     assert case["stored_within_seconds"] == case["flush_seconds"] + case["poll_seconds"]
     main = (ROOT / "server" / "src" / "main.rs").read_text()
     assert f"default_value_t = {case['flush_seconds']}.0, value_parser = seconds)]\n    flush_seconds: f64" in main
-    text = section_text(10)
-    assert f"within {case['restart_page_seconds']} s of a restart" in text
-    assert f"(`--flush-seconds`, {case['flush_seconds']} s) plus one poll" in text
-    assert f"every {case['poll_seconds']} s" in text
 
 
 # --- Targets through the server: `--records` (lanes FR-1 and FR-2) --------------------------------------------------

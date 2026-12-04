@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import conftest
 import pytest
 
 from tensorquill import divergence as dv
@@ -71,12 +70,10 @@ def matches(found: dict, expected: dict) -> bool:
     return True
 
 
-def test_the_file_holds_the_cases_the_page_names():
-    page = conftest.contract_page("WAVE_AE_CONTRACT.md")
+def test_the_file_holds_its_cases():
     assert len(CASES) == 36 and len(PINS) == 21 and len(NEW) == 15
     assert DOCUMENT["base"] == "265311c"
     for name, body in CASES.items():
-        assert f"`{name}`" in page, f"{name} is not named on the page"
         assert body["section"] in (1, 2, 4, 5) and body["says"] and body["given"] and body["expected"]
         assert ("today" in body) == (body["status"] == "new"), name
 

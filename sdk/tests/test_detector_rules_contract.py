@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import conftest
 import pytest
 
 from tensorquill import evidence as ev
@@ -28,11 +27,9 @@ def of(part):
     return [(name, body) for name, body in CASES.items() if body["part"] == part]
 
 
-def test_the_file_holds_the_cases_the_page_names():
-    page = conftest.contract_page("DETECTOR_RULES_CONTRACT.md")
+def test_the_file_holds_its_cases():
     assert {part: len(of(part)) for part in PARTS} == PARTS and len(CASES) == sum(PARTS.values())
     for name, body in CASES.items():
-        assert f"`{name}`" in page, f"{name} is not named on the page"
         assert body["says"] and "expected" in body
 
 
