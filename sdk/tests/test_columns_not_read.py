@@ -427,7 +427,7 @@ def test_values_that_are_not_objects_store_alike_by_either_route_and_are_judged_
 def test_the_judge_and_every_reader_take_a_stored_row_whose_checkpoint_text_is_not_json(tmp_path):
     pa = pytest.importorskip("pyarrow")
     fl = pytest.importorskip("pyarrow.flight")
-    from _judge_harness import HAS_BINARY, JudgedServer, judged
+    from _judge_harness import HAS_BINARY, JudgedServer, bearer, judged
 
     if not HAS_BINARY:
         pytest.skip("tensorquill-server is not built")
@@ -438,7 +438,8 @@ def test_the_judge_and_every_reader_take_a_stored_row_whose_checkpoint_text_is_n
         batch = pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema())
         client = fl.FlightClient(server.endpoint)
         try:
-            writer, reader = client.do_put(fl.FlightDescriptor.for_path("runs", RUN, "rank=0"), batch.schema)
+            writer, reader = client.do_put(fl.FlightDescriptor.for_path("runs", RUN, "rank=0"), batch.schema,
+                                           fl.FlightCallOptions(headers=bearer(server.endpoint)))
             metadata = {"schema_version": 2, "run_id": RUN, "rank": 0, "min_step": 0, "max_step": 59,
                         "end_byte_offset": 1000}
             writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))

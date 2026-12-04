@@ -31,10 +31,13 @@ BAD = "{bad json"
 def _put(endpoint: str, run: str, rank: int, rows: list[dict]) -> None:
     pa = pytest.importorskip("pyarrow")
     fl = pytest.importorskip("pyarrow.flight")
+    from _judge_harness import bearer
+
     batch = pa.RecordBatch.from_pylist(rows, schema=flight.flight_schema())
     client = fl.FlightClient(endpoint)
     try:
-        writer, reader = client.do_put(fl.FlightDescriptor.for_path("runs", run, f"rank={rank}"), batch.schema)
+        writer, reader = client.do_put(fl.FlightDescriptor.for_path("runs", run, f"rank={rank}"), batch.schema,
+                                       fl.FlightCallOptions(headers=bearer(endpoint)))
         steps = [row["step"] for row in rows]
         metadata = {"schema_version": 2, "run_id": run, "rank": rank, "min_step": min(steps), "max_step": max(steps),
                     "end_byte_offset": 1000}

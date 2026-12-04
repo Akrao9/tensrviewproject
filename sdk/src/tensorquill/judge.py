@@ -41,7 +41,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from . import activation_compare as _ac
 from . import evidence as _ev
@@ -68,6 +68,8 @@ from .evidence_system import (
     THROTTLE_REPORTED,
 )
 from .flight import COLUMNS_NOT_READ, ColumnsNotRead
+from .flight import TOKEN_ENV as SENDER_TOKEN_ENV
+from .flight import serve_token_path
 from .identity import is_scalar_record
 
 ENGINE = "python"
@@ -1798,7 +1800,10 @@ def _quote(text: str) -> str:
 USAGE = """usage: python -m tensorquill serve [--judge-interval SECONDS] <tensorquill-server's own flags>
 
 Starts tensorquill-server as a child with an HTTP listener (--http-listen 127.0.0.1:50052 unless you
-give --http-listen) and a fresh token for its judge intake, passes its lines through as they are,
+give --http-listen), a fresh token for its judge intake and, unless TENSORQUILL_TOKEN or --token is
+given, a fresh token for its senders, which senders of this user on this host read from a file of
+mode 0600 named on a line at start (a sender on another host needs TENSORQUILL_TOKEN set to it),
+passes its lines through as they are,
 and judges the store it writes with the Python detectors in this process, handing every rank's
 report and each run's cross-rank object to it. The store must be on local disk, and the binary must
 report protocol """ + str(PROTOCOL) + """ (tensorquill-server protocol). Stop it with Ctrl-C or SIGTERM: the
@@ -1816,6 +1821,7 @@ The server's own flags follow (tensorquill-server --help):
 
 _SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+)://")
 _START_HTTP = "tensorquill-server http on "
+_START_FLIGHT = "tensorquill-server listening on "
 _STORE_LINE = re.compile(r"^tensorquill-server: records .*, store (.+)$")
 
 
@@ -1890,8 +1896,12 @@ class _Child:
     """The server as a child: its two streams passed through line by line, as they are, and what its start
     lines say (the read API's address, and the store a --records server chose)."""
 
-    def __init__(self, command: list[str], env: Mapping[str, str]) -> None:
+    def __init__(self, command: list[str], env: Mapping[str, str],
+                 on_listening: Callable[[str], None] | None = None) -> None:
         self.address: str | None = None
+        # Called with the Flight listener's address from its start line, before that line is passed on: a caller
+        # that starts a sender on seeing the line finds what this hands over (`serve_main`'s token file) in place.
+        self._on_listening = on_listening
         self.store: str | None = None
         self.started = threading.Event()  # the read API's start line came, or the server ended
         self.exited = threading.Event()  # the process ended (its lines may still be passed on)
@@ -1911,6 +1921,12 @@ class _Child:
     def _pass(self, stream: Any, out: Any, is_stdout: bool) -> None:
         target = getattr(out, "buffer", None)
         for line in iter(stream.readline, b""):
+            if is_stdout and self._on_listening is not None and line.startswith(_START_FLIGHT.encode()):
+                on_listening, self._on_listening = self._on_listening, None
+                try:
+                    on_listening(line.decode("utf-8", "replace")[len(_START_FLIGHT):].strip())
+                except Exception as error:  # noqa: BLE001  the server's lines are passed on whatever this does
+                    _say(f"what the Flight listener's start line asks failed ({type(error).__name__}: {error})")
             try:
                 if target is not None:
                     target.write(line)
@@ -1992,6 +2008,36 @@ def server_command(binary: str, args: list[str], parent: int) -> list[str]:
     return command
 
 
+def _write_sender_token(path: Path, token: str) -> None:
+    """`token` as the one line of `path`, made with mode 0600 (its folder made with 0700 when it is not there) and
+    put in place by a rename, so a sender never reads half of it and a stale file from a serve stopped by SIGKILL is
+    replaced whole."""
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle, temporary = tempfile.mkstemp(prefix=".serve-", suffix=".token", dir=path.parent)  # mode 0600
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(token + "\n")
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_sender_token(path: Path, token: str) -> None:
+    """Removes `path` when it still holds `token`: a file another serve wrote since is left to it."""
+    try:
+        if path.read_text(encoding="utf-8").strip() == token:
+            path.unlink()
+    except OSError:
+        pass
+
+
 def _stop_on_signal(signalled: list[int], stop: threading.Event, every: float = 0.05) -> None:
     """Sets `stop` within `every` seconds of a signal noted in `signalled`, from a thread of its own: the signal
     handler cannot set it (`serve_main`'s `on_signal`). Ends when `stop` is set, by this or by the server's end."""
@@ -2007,7 +2053,10 @@ def serve_main(argv: list[str]) -> int:
     Decisions, with why: a `--no-detect` given is passed on (old command lines keep working; it changes nothing
     in a server of protocol 6); a `TENSORQUILL_JUDGE_TOKEN` in the environment is not used, and said so: the child
     gets a fresh token, so no other process holds the intake's token unless it reads this process's child's
-    environment; `--thresholds` is this command's own: the judge applies it and it is not passed to the server. A
+    environment; unless `TENSORQUILL_TOKEN` or `--token` is given, the server also gets a fresh senders' token, another
+    secret, handed to this user's senders on this host in a file of mode 0600 (`flight.serve_token_path`) that this
+    command names in one line and removes when it ends; `--thresholds` is this command's own: the judge applies it
+    and it is not passed to the server. A
     binary that does not report protocol `PROTOCOL` is refused with a line naming both numbers, and a store that
     is not on local disk is refused, before anything starts.
     The server's lines are passed through unchanged; this command's own lines start with
@@ -2062,6 +2111,38 @@ def serve_main(argv: list[str]) -> int:
         _say(f"{TOKEN_ENV} is set in this environment and is not used: the server gets a fresh token of its own")
     token = secrets.token_urlsafe(32)
     env[TOKEN_ENV] = token
+    # The senders' token (TENSORQUILL_TOKEN), a secret apart from the judge's: without one the server takes a stream
+    # from any process that reaches its port, on loopback too, and a row with a huge attempt hides a rank's steps.
+    # One given (in the environment or as --token) is the user's and is used as it is; otherwise a fresh one is made,
+    # handed to this user's senders on this host in a file of mode 0600 once the Flight listener is up, and removed
+    # when this command ends. A server with no Flight listener (--records) takes no sender, so none is made.
+    sender_token: str | None = None
+    token_file: list[Path] = []
+    if (not _flag_value(args, "--records")[0] and not env.get(SENDER_TOKEN_ENV)
+            and not _flag_value(args, "--token")[1]):
+        sender_token = secrets.token_urlsafe(32)
+        env[SENDER_TOKEN_ENV] = sender_token
+
+    def hand_over(address: str) -> None:
+        """Writes the senders' token for the listener at `address`, and says where in one line."""
+        port = address.rsplit(":", 1)[-1]
+        path = serve_token_path(int(port)) if port.isdigit() else None
+        if sender_token is None:
+            return
+        if path is None:
+            _say(f"the senders' token cannot be handed over: no state folder can be named (neither XDG_STATE_HOME nor "
+                 f"HOME is set), so senders are refused; set {SENDER_TOKEN_ENV} for this command and its senders")
+            return
+        try:
+            _write_sender_token(path, sender_token)
+        except OSError as error:
+            _say(f"the senders' token cannot be written to {path} ({error}), so senders are refused; set "
+                 f"{SENDER_TOKEN_ENV} for this command and its senders")
+            return
+        token_file.append(path)
+        _say(f"the senders' token is in {path} (mode 0600, removed when this command ends): a sender of this user on "
+             f"this host reads it when no {SENDER_TOKEN_ENV} is set; a sender on another host needs "
+             f"{SENDER_TOKEN_ENV} set to it")
 
     stop = threading.Event()
     signalled: list[int] = []
@@ -2084,7 +2165,7 @@ def serve_main(argv: list[str]) -> int:
     previous = {number: signal.signal(number, on_signal) for number in (signal.SIGINT, signal.SIGTERM)}
     threading.Thread(target=_stop_on_signal, args=(signalled, stop), daemon=True).start()
     try:
-        child = _Child(command, env)
+        child = _Child(command, env, on_listening=hand_over if sender_token is not None else None)
         # The read API's start line, or the server's end (a refusal at its start, --version, a port in use).
         while not child.started.wait(0.2):
             if signalled or stop.is_set():
@@ -2152,6 +2233,8 @@ def serve_main(argv: list[str]) -> int:
     finally:
         if child is not None and child.process.poll() is None:
             child.stop()
+        for path in token_file:  # once the server has stopped: no sender can be taken with it any more
+            _remove_sender_token(path, sender_token or "")
         stop.set()  # ends _stop_on_signal's thread
         for number, handler in previous.items():
             signal.signal(number, handler)

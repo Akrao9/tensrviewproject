@@ -30,7 +30,7 @@ from torch import nn
 import tensorquill
 from tensorquill import divergence, evidence as ev, runs
 
-from _judge_harness import HAS_BINARY
+from _judge_harness import HAS_BINARY, bearer
 
 # pyarrow is asked for inside `_live` and `_send`, so the tests that need neither run without it.
 needs_server = pytest.mark.skipif(not HAS_BINARY, reason="tensorquill-server is not built")
@@ -107,7 +107,7 @@ def _send(endpoint: str, records: list[dict]) -> None:
     try:
         batch = records_to_batch(records)
         writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", RUN, "rank=0"), batch.schema,
-                                       flight.FlightCallOptions(timeout=60.0))
+                                       flight.FlightCallOptions(timeout=60.0, headers=bearer(endpoint)))
         steps = [r["step"] for r in records]
         metadata = {"schema_version": 2, "run_id": RUN, "rank": 0, "end_byte_offset": 100 * len(records),
                     "min_step": min(steps), "max_step": max(steps), "sender_attempt": 1}

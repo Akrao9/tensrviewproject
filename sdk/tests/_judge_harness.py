@@ -231,6 +231,16 @@ class Served:
         self.process.wait(30)
 
 
+def bearer(endpoint: str) -> list[tuple[bytes, bytes]]:
+    """The headers a test's own Flight client presents to `endpoint`: the senders' token a `serve` keeps for its
+    port (`flight.served_token`, as the SDK's senders read it; `serve` makes one since Dec 4, 2026), or none for a
+    server started without `serve`."""
+    from tensorquill.flight import served_token
+
+    token = served_token(endpoint)
+    return [(b"authorization", f"Bearer {token}".encode())] if token else []
+
+
 def judged(store: Path, run: str, ranks: dict[int, int]) -> bool:
     """Whether each of `ranks` (rank: its last step) has a current report through that step."""
     for rank, last in ranks.items():

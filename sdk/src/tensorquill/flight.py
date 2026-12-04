@@ -1295,6 +1295,64 @@ def _location(endpoint: str) -> str:
     raise ValueError(f"endpoint must be grpc://host:port or grpcs://host:port, got {endpoint!r}")
 
 
+def _host_and_port(location: str) -> tuple[str, int | None]:
+    """The host and port of a `grpc://` or `grpc+tls://` location as written (`[::1]` as `::1`), the port None
+    when none is written or it is not a number."""
+    rest = location.split("://", 1)[-1].split("/", 1)[0]
+    if rest.startswith("["):
+        host, _, after = rest[1:].partition("]")
+        port_text = after[1:] if after.startswith(":") else ""
+    else:
+        host, _, port_text = rest.rpartition(":") if ":" in rest else (rest, "", "")
+    return host, int(port_text) if port_text.isdigit() else None
+
+
+def _is_loopback(host: str) -> bool:
+    """Whether `host` is loopback as written (`localhost`, 127.0.0.0/8, `::1`), never by a lookup."""
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower().rstrip(".") == "localhost"
+
+
+# The token `python -m tensorquill serve` gives the server it starts and hands to the senders of the same user on
+# the same host (`judge.serve_main`): a file of one line, `<state>/tensorquill/serve-<port>.token`, with
+# <state> `$XDG_STATE_HOME` or `~/.local/state` (the folder the server keeps its catalog in), made with mode 0600
+# and removed when serve ends. A serve stopped by SIGKILL leaves it; the next serve on that port replaces it.
+SERVE_TOKEN_FILE = "serve-{port}.token"
+
+
+def serve_token_path(port: int) -> Path | None:
+    """Where `serve` keeps the senders' token of its Flight listener on `port`, or None when no state folder can
+    be named (neither an absolute `XDG_STATE_HOME` nor an absolute `HOME`)."""
+    state = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(state):
+        home = os.environ.get("HOME", "")
+        if not os.path.isabs(home):
+            return None
+        state = os.path.join(home, ".local", "state")
+    return Path(state) / "tensorquill" / SERVE_TOKEN_FILE.format(port=port)
+
+
+def served_token(location: str) -> str | None:
+    """The token a `serve` on this host keeps for `location`'s port (`serve_token_path`), when `location` is
+    loopback as written and the file can be read; else None. Read at each connection, so a sender started before
+    its serve, or kept across a serve started again, presents the token in force. Never raises."""
+    try:
+        host, port = _host_and_port(location)
+        if port is None or not _is_loopback(host):
+            return None
+        path = serve_token_path(port)
+        if path is None:
+            return None
+        token = path.read_text(encoding="utf-8").strip()
+        return token or None
+    except Exception:  # noqa: BLE001  no file, or one that cannot be read: no token, as without serve
+        return None
+
+
 # The `grpc://` endpoints beyond loopback that a token was said to go to in cleartext (`_say_cleartext_token`).
 _SAID_CLEARTEXT: set[str] = set()
 
@@ -1308,18 +1366,8 @@ def _say_cleartext_token(location: str, token: str | None) -> None:
     try:
         if not token or not location.startswith("grpc://") or location in _SAID_CLEARTEXT:
             return
-        import ipaddress
-
         rest = location[len("grpc://"):].split("/", 1)[0]
-        if rest.startswith("["):
-            host = rest[1:].split("]", 1)[0]
-        else:
-            host = rest.rsplit(":", 1)[0] if ":" in rest else rest
-        try:
-            loopback = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            loopback = host.lower().rstrip(".") == "localhost"
-        if loopback:
+        if _is_loopback(_host_and_port(location)[0]):
             return
         _SAID_CLEARTEXT.add(location)
         _say(f"tensorquill: the token goes to {location} in cleartext (grpc://): anyone on the network path can read "
@@ -1417,6 +1465,9 @@ class FlightSender:
         self._life: dict[str, Any] | None = None  # the stream now open: when, and what it carried
         self._location = _location(endpoint)
         self._token = token if token is not None else os.environ.get(TOKEN_ENV)
+        # No token given and none in the environment: on loopback, the one a `serve` of this user keeps for the port
+        # (`served_token`), read again at each stream, so one written or replaced after this sender started is used.
+        self._from_serve = token is None and not self._token
         _say_cleartext_token(self._location, self._token)
         self._tls_root_certs = (
             _read_tls_root_certs(tls_root_certs)
@@ -2057,6 +2108,8 @@ class FlightSender:
         self._store_id = None
         sent = 0
         schema = flight_schema()
+        if self._from_serve:
+            self._token = served_token(self._location)
         headers = [(b"authorization", f"Bearer {self._token}".encode())] if self._token else []
         client_kwargs: dict[str, Any] = {
             "generic_options": [("grpc.keepalive_time_ms", 30_000), ("grpc.keepalive_timeout_ms", 10_000)],
@@ -2421,6 +2474,7 @@ class Heartbeat:
         self._run_id = run_id
         self._rank = rank
         self._token = token if token is not None else os.environ.get(TOKEN_ENV)
+        self._from_serve = token is None and not self._token  # as the sender: `served_token` at each connection
         _say_cleartext_token(self._location, self._token)
         self._tls_root_certs = (
             _read_tls_root_certs(tls_root_certs)
@@ -2511,6 +2565,10 @@ class Heartbeat:
     def _beat(self, flight: Any, client: Any, headers: list[Any], timeout: float) -> Any:
         """Send one beat; the client to use next (None after a failure, so the next beat reconnects)."""
         try:
+            if self._from_serve and client is None:  # a new connection presents the token a serve keeps now
+                self._token = served_token(self._location)
+            if self._from_serve:
+                headers = [(b"authorization", f"Bearer {self._token}".encode())] if self._token else []
             if client is None:
                 kwargs: dict[str, Any] = {}
                 if self._tls_root_certs is not None:

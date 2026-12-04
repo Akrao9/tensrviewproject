@@ -29,6 +29,7 @@ from typing import Any, Callable
 import pytest
 
 import conftest
+from _judge_harness import bearer
 from tensorquill.evidence import resolve_attempts
 
 RUN = "w2-attempts"
@@ -113,7 +114,7 @@ def beat(endpoint: str, attempt: int | None, *, run_id: str = RUN, phase: str = 
     client = flight.FlightClient(endpoint)
     try:
         for _ in client.do_action(flight.Action("heartbeat", json.dumps(payload).encode()),
-                                  flight.FlightCallOptions(timeout=10.0)):
+                                  flight.FlightCallOptions(timeout=10.0, headers=bearer(endpoint))):
             pass
     finally:
         client.close()
@@ -131,7 +132,7 @@ class Stream:
         self.client = flight.FlightClient(endpoint)
         descriptor = flight.FlightDescriptor.for_path("runs", run_id, "rank=0")
         self.writer, self.reader = self.client.do_put(descriptor, flight_schema(),
-                                                      flight.FlightCallOptions(timeout=60.0))
+                                                      flight.FlightCallOptions(timeout=60.0, headers=bearer(endpoint)))
 
     def send(self, records: list[dict[str, Any]]) -> int:
         import pyarrow as pa

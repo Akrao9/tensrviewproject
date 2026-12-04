@@ -336,10 +336,12 @@ def _put(endpoint: str, run: str, rank: int, schema: Any, rows: list[dict[str, A
     error the stream ended with."""
     import pyarrow as pa
     import pyarrow.flight as flight
+    from _judge_harness import bearer
 
     client = flight.FlightClient(endpoint)
     try:
-        writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", run, f"rank={rank}"), schema)
+        writer, reader = client.do_put(flight.FlightDescriptor.for_path("runs", run, f"rank={rank}"), schema,
+                                       flight.FlightCallOptions(headers=bearer(endpoint)))
         steps = [row["step"] for row in rows if isinstance(row.get("step"), int)]
         metadata = {"schema_version": 1, "run_id": run, "rank": rank, "min_step": min(steps, default=None),
                     "max_step": max(steps, default=None), "end_byte_offset": end}
