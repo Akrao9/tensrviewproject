@@ -1327,6 +1327,36 @@ class LocalFileUnreadable(OSError):
     This is not "nothing left to send": `close()` returns False and says so."""
 
 
+class ConnectionClosedAtOnce(ConnectionError):
+    """The server closed the connection as soon as it was accepted, before HTTP/2 began: what a tensorquill-server
+    does with a Flight connection past its `--max-connections` cap, and says on its own stderr. Read from gRPC's text
+    alone (`_closed_at_once`), so a peer that closes every connection at once for another reason (no Flight server
+    behind that address, `grpc://` sent to a TLS port) reads the same, and the words say so. Not a refusal for good:
+    the sender tries again at its backoff and says it in its outage's line (once an outage), the heartbeat tries again
+    at its interval and says it once, and it is their `last_error` while it lasts. Training is not affected and the local file keeps every line."""
+
+
+# How gRPC words a connection the peer closed before HTTP/2 began, when every address failed that way. Seen against a
+# tensorquill-server at its cap with pyarrow 26.0.1 on macOS (Dec 4, 2026): "Socket closed" for the stream's put and
+# "recvmsg:Connection reset by peer" for a heartbeat. Nothing listening at all, a server down, is "Connection refused".
+_CLOSED_AT_ONCE_WORDS = ("Socket closed", "Connection reset by peer", "Broken pipe", "End of TCP stream")
+
+
+def _closed_at_once(endpoint: str, *texts: str) -> ConnectionClosedAtOnce | None:
+    """A `ConnectionClosedAtOnce` when one of `texts` (an error's text, and what the ack reader or a writer's close met)
+    says every address of `endpoint` closed the connection at once, else None. Never raises."""
+    try:
+        if not any("failed to connect to all addresses" in text and any(words in text for words in _CLOSED_AT_ONCE_WORDS)
+                   for text in texts):
+            return None
+        return ConnectionClosedAtOnce(
+            f"the server at {endpoint} closed the connection as soon as it was accepted, as a tensorquill-server does "
+            "past its --max-connections cap (a rank holds two connections, its stream and its heartbeat; the server's "
+            "stderr says so), or as something there that is not a Flight server of this scheme does")
+    except Exception:  # noqa: BLE001  explaining a failure must never be one
+        return None
+
+
 # --- The sender ------------------------------------------------------------------------
 
 
@@ -1817,7 +1847,11 @@ class FlightSender:
                 older = self._older(error)
                 malformed = self._malformed(error) if older is None else None
                 refused_run = self._run_id_refused(error) if older is None and malformed is None else None
-                self.last_error = older or malformed or refused_run or found
+                # Closed at the cap (or by a peer that closes every connection): read so, and said with the outage's
+                # line below, once per outage, instead of gRPC's text.
+                closed = (self._closed(error) if older is None and malformed is None and refused_run is None
+                          and self.refused_batches == refused else None)
+                self.last_error = older or malformed or refused_run or closed or found
                 self._note_stream_end(error)
                 if refused_run is not None:
                     # A refusal for good: no stream of this sender can be taken, so it stops here, said once, and
@@ -2050,6 +2084,17 @@ class FlightSender:
                                    f"from byte {start} of {self.path}: {MALFORMED_BATCH}")
             found.start = start
             return found
+        except Exception:  # noqa: BLE001  explaining a failure must never be one
+            return None
+
+    def _closed(self, error: BaseException) -> ConnectionClosedAtOnce | None:
+        """A `ConnectionClosedAtOnce` when the stream that ended with `error` could not connect because the server
+        closed each connection as soon as it was accepted (in the error itself or behind another, as `_older` reads
+        them), else None. Never raises."""
+        try:
+            life = self._life or {}
+            return _closed_at_once(self.endpoint, self._scrub(f"{error}"), f"{life.get('ack_error') or ''}",
+                                   f"{life.get('close_error') or ''}")
         except Exception:  # noqa: BLE001  explaining a failure must never be one
             return None
 
@@ -2583,8 +2628,11 @@ class Heartbeat:
     That is what lets the server tell a rank that is evaluating or saving a checkpoint (its
     heartbeats go on, its phase is not `train`) from one that is stuck in training (its
     heartbeats go on, its phase is `train`, no step arrives) and from a frozen or vanished
-    process (the heartbeats stop). The thread never raises into training and never prints:
-    the sender reports a failing connection. A forked child does nothing.
+    process (the heartbeats stop). The thread never raises into training. A failed beat is kept as
+    `last_error` (None again once a beat is taken) and printed only when the server closed the connection
+    as soon as it was accepted (`ConnectionClosedAtOnce`, its `--max-connections` cap), said once on stderr,
+    since the stream may be taken while the heartbeat is not; any other failing connection is the sender's
+    to report. A forked child does nothing.
 
     When the work counter has not moved for `stack_seconds`, each beat also carries where the
     process's threads are (`thread_stacks`) and for how long the main thread has been at that
@@ -2609,7 +2657,7 @@ class Heartbeat:
 
     A beat the server refuses (a retryable UNAVAILABLE when it cannot write the attempt order,
     contract 1) is caught like any failed beat: the next beat, one interval later, names the same
-    attempt. Nothing is printed or raised."""
+    attempt. Nothing is printed or raised; it is `last_error` until a beat is taken."""
 
     def __init__(
         self,
@@ -2655,6 +2703,10 @@ class Heartbeat:
         self._stopped = threading.Event()
         self.first_sent = threading.Event()  # the first beat was tried
         self.sent = 0
+        # The last beat's failure, read as what it is (`ConnectionClosedAtOnce`) and set once per failed beat; None
+        # once a beat is taken. A connection closed at once is said once per heartbeat (`_said_closed`).
+        self.last_error: BaseException | None = None
+        self._said_closed = False
         self._thread = threading.Thread(target=self._run, name=f"tensorquill-heartbeat-rank{rank}", daemon=True)
         self._thread.start()
 
@@ -2763,12 +2815,29 @@ class Heartbeat:
             ):
                 pass
             self.sent += 1
+            self.last_error = None
             if stopped is not None:
                 self._stop_told = True
             return client
-        except BaseException:  # noqa: BLE001  a missed beat is the server's to notice
+        except BaseException as error:  # noqa: BLE001  a missed beat is the server's to notice
             _close_quietly(client)  # its channel is closed now, not when the collector gets to it
+            self._failed(error)
             return None
+
+    def _failed(self, error: BaseException) -> None:
+        """Keep a failed beat's `error` as `last_error`, read as what it is, and say a connection the server closed
+        at once (`ConnectionClosedAtOnce`) once: the stream's line names only the stream, and a stream that is taken
+        says nothing, while the server cannot tell this rank alive from frozen. Never raises."""
+        try:
+            closed = _closed_at_once(self._location, f"{error}")  # its words name the endpoint, never the error's text
+            self.last_error = closed or _without_traceback(error)
+            if closed is not None and not self._said_closed and not self._stopped.is_set():
+                self._said_closed = True
+                print(f"tensorquill: the heartbeat of rank {self._rank} of run {self._run_id!r} is not taken: {closed}. "
+                      "Until a beat is taken the server cannot tell this rank alive from frozen. Training continues; "
+                      f"a beat is tried again every {self.interval:g} s; said once.", file=sys.stderr)
+        except Exception:  # noqa: BLE001  explaining a failure must never be one, and a closed stderr is not either
+            pass
 
 
     def _stalled_stack(self, work: int) -> dict[str, Any] | None:
