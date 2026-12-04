@@ -225,6 +225,40 @@ def test_the_routing_entropy_rule_holds_the_prefix_rule_and_feed_all_through_res
             assert _feed_all(records, size)[0] == want, (name, size)
 
 
+def _weight_resume_lists() -> dict[str, list[dict]]:
+    """Weight checks on every other step, the weights a reload brings fifty times the first attempt's: the reload
+    after the newest step (judged forward) and one that replaces steps (judged again from the first)."""
+    def record(step: int, attempt: int, norm: float) -> dict:
+        found = {"schema_version": 1, "run_id": "r", "rank": 0, "attempt": attempt, "step": step, "ts": float(step),
+                 "grad_norm": 1.0}
+        if step % 2 == 0:
+            found["weight_norms"] = {"layer.weight": norm, "ln.weight": norm / 2}
+        return found
+
+    first = [record(step, 1, 1.0 + step / 100) for step in range(20)]
+    return {
+        "a reload after the newest step": first + [record(step, 2, 50.0 + step / 10) for step in range(20, 40)],
+        "a reload that replaces steps": first + [record(step, 2, 50.0 + step / 10) for step in range(12, 40)],
+    }
+
+
+def test_weight_trends_start_again_at_a_reload_and_hold_the_prefix_rule_and_feed_all():
+    """`weight_trends` compares each kind's norm with the first weight check of the latest attempt: at every look of a
+    judge fed in pieces it is what `build_evidence` gives on the records so far, never a ratio across the reload,
+    and `feed_all` in every chunking gives what one feed gives."""
+    lists = _weight_resume_lists()
+    for name, records in lists.items():
+        trends = ev.build_evidence([dict(r) for r in records])["weight_trends"]
+        assert trends["baseline_step"] == (20 if name.endswith("newest step") else 12), (name, trends)
+        assert all(kind["highest"]["ratio"] < 2 for kind in trends["kinds"].values()), (name, trends)
+    looks = sum(_hold_the_prefix_rule(name, records) for name, records in lists.items())
+    assert looks > 100, looks
+    for name, records in lists.items():
+        want = _one_feed(records)
+        for size in (1, 7, 64, "attempt"):
+            assert _feed_all(records, size)[0] == want, (name, size)
+
+
 def test_records_with_the_activation_compare_s_key_hold_the_prefix_rule_and_feed_all():
     """`replica_probe` (protocol 7) is compared across ranks by the judge, not by a rank's own rules: a rank's records
     that carry it, fed in pieces through a resume that rewrites steps, late rows of the earlier attempt after the
