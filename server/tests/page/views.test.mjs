@@ -28,7 +28,7 @@ function serveRun() {
   const status = { run_state: { state: "healthy", reasons: [] }, incidents: [], ranks: [{ rank: 0, attempt: 1, state: "active", last_step: 9 }] };
   server.bodies = {
     "./v1/runs/r/status": status,
-    "./v1/runs/r/incidents": { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }] }] },
+    "./v1/runs/r/incidents": { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }], proven: "gpu" }] },
     "./v1/runs/r/ranks/0/report": { rank: 0, kind_checks: { grad_spike: { value: "checked" }, stalled_weights: { value: "checked" } } },
     "./v1/runs/r/ranks/0/rows": { rows: [{ step: 0, scalars: {} }] },
     "./v1/runs/r/ranks/0/series": { points: [[0, 1], [4, 9], [9, 1]], downsampled: false, of: 3 },
@@ -101,6 +101,7 @@ const drawers = ["heatmap.js"].map((name) => fileURLToPath(new URL("../../ui/js/
 // What a judgement shown on the page is made of; a view that writes one of these decides it itself.
 const DECISIONS = [
   /"clear"/, /"not_checked"/, /"invariant"/, /"anomaly"/, /"observation"/,
+  /"gpu"/, /"cpu"/, /"untested"/, /\.proven\b/, /caught on/i, /planted failure/i,
   /nothing fired/i, /up to date/i, /every stored step/i, /not judged/i, /dashed outline/i, /read again/i,
   /not answering/i, /last known/i, /latest read/i, /not read yet/i, /no report/i, /judged whole/i, /"reading"/,
   /so far/i, /being read/i, /not known whole/i, /later attempt/i, /a resume\b/i, /--rerun/, /--rank/, /"Read from /,
@@ -137,6 +138,13 @@ export const tests = {
     const notch = target.querySelector(".notch");
     check(/\(last known, read 30 s ago\)$/.test(notch.getAttribute("aria-label")), notch.getAttribute("aria-label"));
     check(target.querySelector(".ribbon-caption").textContent.startsWith("Last known, read 30 s ago: "), "the caption with its resume");
+    // An incident's proven label is drawn as when fresh: it says how the kind's rule was tried, nothing of the run's health.
+    target = element("div");
+    run.draw(target, Object.assign({}, live, { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, proven: "gpu" }] }),
+      { view: "run", run: "r" }, stale);
+    assertLastKnown(target, "run with a proven label");
+    const rowLabel = target.querySelector(".incident-row .proven-label");
+    check(rowLabel && rowLabel.textContent === L.PROVEN_LABELS.gpu, "the row's proven label while last known");
 
     const listing = [{ run_id: "r", state: "active", last_step: 9, ranks: 1, incidents: {}, status_written_ms: 1 }];
     const reads = new Map([["r", { summary: { ranks: [{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }] },
@@ -160,6 +168,8 @@ export const tests = {
     check(target.querySelector(".ribbon-caption").textContent.startsWith("Every stored step judged."), "the fresh incident's caption");
     incidentView.stale(target, stale);
     assertLastKnown(target, "incident");
+    const kickerLabel = target.querySelector(".kicker .proven-label");
+    check(kickerLabel && kickerLabel.textContent === L.PROVEN_LABELS.gpu, "the incident's proven label while last known");
     check(target.querySelector(".rerun code") !== null, "the Rerun command is drawn, with no mark, while last known");
 
     // A router's incident: its heatmap and its series (the router's token entropy) say last known, with no mark.

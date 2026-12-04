@@ -240,6 +240,10 @@ section.part > h2 .count { color: var(--soft); font-weight: 400; margin-left: 6p
 .incident-row .where { color: var(--soft); overflow-wrap: break-word; font-size: var(--s-small); }
 .incident-row .steps, .incident-row .rank { color: var(--soft); font-size: var(--s-small); white-space: nowrap; }
 .incident-row .rank { text-align: right; }
+/* How an incident's kind's rule has been proven: a small plain label beside its class. */
+.proven-label { display: inline-block; font-size: var(--s-small); color: var(--soft); border: 1px solid var(--rule); border-radius: 3px; padding: 0 6px; line-height: 1.5; }
+.incident-row .proven-label { margin-left: 8px; }
+.kicker { flex-wrap: wrap; }
 .more { margin-top: 12px; }
 
 /* What was checked. */

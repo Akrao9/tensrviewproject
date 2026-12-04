@@ -6,7 +6,7 @@ import { apiPath, read } from "../api.js";
 import { command, h, on } from "../dom.js";
 import {
   CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, lastKnown, recordLabel, ribbonJudged, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
-  locationText, plural, rankText, routeHash, routerFor, seriesFor, seriesQuery, stepText, rerunCommand,
+  locationText, plural, provenLabel, rankText, routeHash, routerFor, seriesFor, seriesQuery, stepText, rerunCommand,
 } from "../logic.js";
 import { drawChart } from "../chart.js";
 import { routerHeatmap } from "../heatmap.js";
@@ -99,7 +99,7 @@ export async function render(target, route, ctx, again) {
   const spec = seriesFor(incident);
   const view = [
     freshness(data.summary.state, live),
-    h("p", { class: "kicker" }, markShape(lastKnown(null, 0), cls, null), h("span", null, CLASS_HEADINGS[cls] + ", "), h("span", { class: "code" }, incident.kind)),
+    kicker(incident, cls, lastKnown(null, 0)),
     h("h1", { class: "headline" }, breakable(incidentSentence(incident))),
     h("p", { class: "incident-meta" },
       h("span", null, capital(stepText(span.first, span.last))),
@@ -135,6 +135,15 @@ export async function render(target, route, ctx, again) {
   }
   await chart(chartPart, { route, data, incident, cls, span, spec, rank, ribbon, ctx, kept });
   ctx.read(live);
+}
+
+// The line above the sentence: the class's mark (through the view's logic.lastKnown) and heading, the kind, and the
+// label of how the kind's rule has been proven where the incident's report gives it (logic.provenLabel). The label
+// says nothing of the run's health, so it is drawn the same when the view is last known.
+export function kicker(incident, cls, known) {
+  const proven = provenLabel(incident);
+  return h("p", { class: "kicker" }, markShape(known, cls, null), h("span", null, CLASS_HEADINGS[cls] + ", "), h("span", { class: "code" }, incident.kind),
+    proven ? h("span", { class: "proven-label" }, proven) : null);
 }
 
 function firstRank(incident, data) {
@@ -284,10 +293,10 @@ export function rerunPart(run, rank, incident, span) {
 
 const LEFT_OUT = new Set(["kind", "class", "sentence", "scalars"]);
 
-function fieldsPart(incident) {
+export function fieldsPart(incident) {
   const list = h("dl", { class: "fields" });
   for (const [key, value] of Object.entries(incident)) {
-    if (LEFT_OUT.has(key)) continue;
+    if (LEFT_OUT.has(key) || (key === "proven" && provenLabel(incident))) continue;
     list.append(h("dt", null, recordLabel(incident.kind, key)), h("dd", null, valueOf(value, 0)));
   }
   const raw = h("details", { class: "raw", "data-fold": "raw" }, h("summary", null, "Show the raw record"),

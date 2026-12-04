@@ -1,12 +1,15 @@
 """How each incident kind's rule has been proven (`kind_support`), and where that is said: a row for every kind the
 evidence classes, from the three values only; each incident of a judge's report carries it as `proven`, which the
 readers of the evidence leave out, as they do `sentence`; the command line prints it under each incident in one
-rank's summary and the all-ranks summary; and the MCP server gives it beside the class.
+rank's summary and the all-ranks summary; the MCP server gives it beside the class; and the page's words cover exactly
+the three values.
 """
 
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +19,8 @@ from tensorquill import kind_support as ks
 from tensorquill import mcp_server
 
 from test_judge_report import _every_rank_set, _judged
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_every_kind_the_evidence_classes_has_a_row_of_a_known_value():
@@ -145,3 +150,11 @@ def test_the_mcp_server_gives_it_beside_the_class(tmp_path):
     assert got["proven"] == "untested" and got["proven_meaning"] == ks.PROVEN_WORDS["untested"]
     assert "proven" not in mcp_server.get_incident(source, {"id": "made_up@9"})
 
+
+def test_the_page_has_words_for_exactly_the_three_values():
+    path = ROOT / "server" / "ui" / "js" / "logic.js"
+    if not path.is_file():
+        pytest.skip("server/ not in this checkout")
+    block = re.search(r"export const PROVEN_LABELS = \{(.*?)\n\};", path.read_text(encoding="utf-8"), re.S)
+    assert block, "PROVEN_LABELS not found in logic.js"
+    assert tuple(re.findall(r"^\s*([a-z_]+): \"", block.group(1), re.M)) == ks.PROVEN_VALUES

@@ -533,6 +533,11 @@ A class is told by a shape as well as a colour (an invariant broken a square, an
 a circle, checked and clear a check, not checked a hatch). The page reads again every 5 s while a run is live and its
 tab shows. Light and dark themes follow the system, or the button in the top bar.
 
+**How sure.** Beside an incident's class, in its row of a run and in its own view, a small label says how its
+kind's rule has been proven, from the report's `proven`: "caught on a GPU run", "caught on CPU only" or "rule not yet
+tried on a planted failure". An incident without the key (a report from an older judge, the status's liveness and
+cross-rank incidents) or with a value the page does not know has no label; none is worked out from its kind.
+
 **What it loads and how it is served.** Its files are `server/ui/`, compiled into the binary: `/` and `/ui/<name>`,
 looked up by exact name, so any other path, `..` and percent escapes among them, is `404`. Every request for them
 passes the `Host` and `Origin` checks of the read API, takes `GET` and `HEAD` only, and is answered with a
@@ -542,7 +547,7 @@ Content-Security-Policy that allows nothing but this server (`default-src 'self'
 (`304` when the browser holds the same file). The page asks for every file and every read relative to its own
 address (`./v1/runs`), so it works under a proxy's path prefix; it loads nothing from the network: its one type
 family (Recursive, SIL Open Font License, `ui/fonts/`) and its chart library (uPlot 1.6.32, MIT, `ui/vendor/`) are
-served from the binary with their licences, 348 KB of files in all. Text from a run (an ID, a parameter's name, a
+served from the binary with their licences, 350 KB of files in all. Text from a run (an ID, a parameter's name, a
 sentence) is put in the page as text only, never parsed as markup.
 
 Its limits: it shows what the read API serves and no more. An incident whose kind has no series of the read API
@@ -579,7 +584,8 @@ detectors' report until they were taken out (Nov 30, 2026):
   state in `watchdog.json` judges the rank by it. A report behind the rank's newest part is taken and
   reads behind; one before the report held (an earlier attempt, or a lower
   `last_step`) is `409`. Keys the intake does not read are kept as given: each incident of a judge's report
-  carries `sentence`, the line `python -m tensorquill` prints for it (at most 1,000 characters), which
+  carries `sentence`, the line `python -m tensorquill` prints for it (at most 1,000 characters), and `proven`,
+  how its kind's rule has been proven (`"gpu"`, `"cpu"` or `"untested"`, from the SDK's `kind_support`), which
   `GET .../report` and `/incidents` serve as stored.
 - `PUT /v1/judge/runs/{run_id}/cross-rank`: `{"duplicate_batches", "ranks_compared", "replica"}`,
   written into every status of the run. The run state counts, beside a `replica_drift` from observations,

@@ -49,6 +49,21 @@ export function classOf(incident) {
   return KIND_CLASS[incident && incident.kind] || "unknown";
 }
 
+// How the rule of an incident's kind has been proven, as the judge's report gives it on the incident (`proven`, from
+// the SDK's kind_support.KIND_PROVEN; a pytest holds the values equal), in words for a small label beside its class.
+// Only the incident's own key is read: an incident without it (a report from an older judge, the status's liveness
+// and cross-rank incidents) or with a value this page does not know gets no label, never one guessed from its kind.
+export const PROVEN_LABELS = {
+  gpu: "caught on a GPU run",
+  cpu: "caught on CPU only",
+  untested: "rule not yet tried on a planted failure",
+};
+
+export function provenLabel(incident) {
+  const value = incident && incident.proven;
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(PROVEN_LABELS, value) ? PROVEN_LABELS[value] : null;
+}
+
 // --- routes ---------------------------------------------------------------------------------------------------
 
 // The view a location hash names: #/runs, #/runs/<id>, #/runs/<id>/incidents/<n> (1-based), #/runs/<id>/ranks.

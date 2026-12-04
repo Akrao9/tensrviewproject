@@ -3,7 +3,7 @@
 import { command, h, on, s, SHAPE_WORDS } from "../dom.js";
 import {
   checkedParts, checkedShapes, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentsNote, incidentSentence,
-  incidentSpan, isLive, judgedFact, LIVENESS_KINDS, locate, locationText, plural, rankText, ribbonCaptionText, routeHash, serverLines,
+  incidentSpan, isLive, judgedFact, LIVENESS_KINDS, locate, locationText, plural, provenLabel, rankText, ribbonCaptionText, routeHash, serverLines,
   stepText, verdictLines, judgeHint, lastKnown, ribbonJudged, reportsReadNote, resumeNotches,
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
@@ -156,11 +156,12 @@ function incidentRow(incident, key, run, known) {
   const cls = classOf(incident);
   const span = incidentSpan(incident);
   const where = locate(incident);
+  const proven = provenLabel(incident);
   // A liveness incident is about the ranks: its row leads to the ranks view.
   const href = LIVENESS_KINDS.includes(incident.kind) ? routeHash({ view: "ranks", run }) : routeHash({ view: "incident", run, key });
   return h("li", null, h("a", { class: "incident-row", href },
     markShape(known, cls, SHAPE_WORDS[cls]),
-    h("span", { class: "sentence" }, breakable(incidentSentence(incident))),
+    h("span", { class: "sentence" }, breakable(incidentSentence(incident)), proven ? h("span", { class: "proven-label" }, proven) : null),
     h("span", { class: "steps num" }, capital(stepText(span.first, span.last))),
     h("span", { class: "where code" }, where ? breakable(locationText(where)) : ""),
     h("span", { class: "rank" }, rankText(incident))));
