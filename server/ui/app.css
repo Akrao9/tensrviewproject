@@ -304,6 +304,7 @@ table.runs .moved { color: var(--soft); white-space: nowrap; font-size: var(--s-
 .incident-meta .code { color: var(--ink); overflow-wrap: anywhere; }
 .chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin: 28px 0 8px; padding-left: var(--gutter); }
 .chart-head .label { overflow-wrap: anywhere; }
+.chart-head > span { white-space: nowrap; }
 .chart { position: relative; width: 100%; }
 .chart-note { padding-left: var(--gutter); color: var(--soft); font-size: var(--s-small); margin-top: 6px; max-width: calc(var(--measure) + var(--gutter)); }
 .no-series { padding: 18px 0 18px var(--gutter); color: var(--soft); max-width: calc(var(--measure) + var(--gutter)); border-bottom: 1px solid var(--rule); }
@@ -406,8 +407,9 @@ table.runs .failed-read { color: var(--anomaly); }
 .heatmap-hover { padding-left: var(--gutter); color: var(--soft); font-size: var(--s-small); margin: 6px 0 0; min-height: 1.5em; }
 .heatmap-legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; padding: 0 0 0 var(--gutter);
   color: var(--soft); font-size: var(--s-small); }
-.heatmap-legend li { display: flex; align-items: center; gap: 6px; }
-.heatmap-swatch { width: 14px; height: 14px; flex: none; }
+/* A swatch stands beside its label's first line, also where a narrow screen wraps the label onto several. */
+.heatmap-legend li { display: flex; align-items: flex-start; gap: 6px; }
+.heatmap-swatch { width: 14px; height: 14px; flex: none; margin-top: calc((1lh - 14px) / 2); }
 .heatmap-summary { margin: 10px 0 0; padding: 0 0 0 calc(var(--gutter) + 1.1em); max-width: calc(var(--measure) + var(--gutter));
   font-size: var(--s-small); }
 .heatmap-summary li + li { margin-top: 2px; }
