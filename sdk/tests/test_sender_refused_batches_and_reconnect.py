@@ -160,6 +160,7 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
             wait_for(lambda: saved() == seen["after_c"], timeout=30.0)                      # the reconnect stores C
         finally:
             seen["closed"] = returning.close(timeout=10.0)
+            seen["refused_in_file"] = returning.refused_in_file
     finally:
         try:
             server.terminate()
@@ -180,7 +181,10 @@ def _check(seen: dict[str, Any], refusals: int) -> None:
     assert seen["counted_by_sender"] == refusals
     # C stayed pending while nothing confirmed it, and the reconnect stored it.
     assert seen["pending"] == seen["ends"][-1][1]
-    assert seen["closed"] is True and seen["written"][-1] == (seen["ends"][-1][1], seen["after_c"], "acknowledged")
+    # Every byte is confirmed, yet the server never stored the refused batches: the offset file keeps their count, so
+    # the returning sender's close says False (until Dec 4, 2026 it said True).
+    assert seen["closed"] is False and seen["refused_in_file"] == refusals
+    assert seen["written"][-1] == (seen["ends"][-1][1], seen["after_c"], "acknowledged")
     a = [0, 1, 2]
     c = list(range(1 + 2 * (refusals + 1), 4 + 2 * (refusals + 1)))
     assert seen["stored"] == a + c                                                          # only A and C

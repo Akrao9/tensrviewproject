@@ -117,7 +117,9 @@ def test_rs10_joined_the_real_server_refuses_and_the_production_sender_resumes_a
         monkeypatch.setattr(flight, "flight_schema", good_schema)                          # C, from a sender that returned again
         monkeypatch.setattr(flight, "rows_to_send", good_rows)
         append(path, [sender_record(step) for step in range(5, 8)])
-        assert sender().close(timeout=10.0) is True and saved() == path.stat().st_size
+        last = sender()
+        assert last.close(timeout=10.0) is False and saved() == path.stat().st_size   # all confirmed, B not stored
+        assert last.refused_in_file == 1
     finally:
         server.terminate()
     assert sorted(int(r["step"]) for r in stored_records(store, "run-a")) == [0, 1, 2, 5, 6, 7]   # only A and C
@@ -184,7 +186,9 @@ def across_a_server_restart(tmp_path_factory, request):
             patch.setattr(flight, "flight_schema", good_schema)                             # C, from a sender that returned again
             patch.setattr(flight, "rows_to_send", good_rows)
             append(path, [sender_record(step) for step in range(5, 8)])
-            seen["c_sent"] = sender(server).close(timeout=10.0)
+            returning = sender(server)
+            seen["c_sent"] = returning.close(timeout=10.0)
+            seen["refused_in_file"] = returning.refused_in_file
             seen.update(saved_at_end=saved(), size=path.stat().st_size)
     finally:
         server.terminate()
@@ -204,7 +208,9 @@ def test_rs10_across_a_server_restart_the_refusal_is_told_and_nothing_is_lost(ac
     assert seen["named"] and all(isinstance(r, dict) and r.get("end_byte_offset") == seen["after_b"]
                                  and r.get("column") == "step" for r in seen["named"]), seen["named"]
     assert seen["saved_after_b"] in (seen["after_a"], seen["after_b"])
-    assert seen["c_sent"] is True and seen["saved_at_end"] == seen["size"]
+    # Every byte confirmed, B never stored: the offset file's count of refused batches makes the close False (True
+    # until Dec 4, 2026).
+    assert seen["c_sent"] is False and seen["refused_in_file"] == 1 and seen["saved_at_end"] == seen["size"]
     assert {0, 1, 2, 5, 6, 7} <= set(seen["stored"])
     assert seen["counted_by_server"] == 1
 

@@ -975,6 +975,13 @@ def _left_out_of(document: Mapping[str, Any]) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+def _refused_of(document: Mapping[str, Any]) -> int:
+    """The batches refused for good before the offset, as an offset file keeps them (`FlightSender.refused_in_file`):
+    an integer of 0 or more, else 0 (a file written before the key)."""
+    value = document.get("refused", 0)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 def read_offset(path: Path) -> int:
     return read_binding(path)["offset"]
 
@@ -1458,6 +1465,11 @@ class FlightSender:
         # the refused range's end. `last_refused` is the last such range, with its column.
         self.refused_batches = 0
         self.last_refused: dict[str, Any] | None = None
+        # Batches refused for good in the part of the file the confirmed offset covers, by this sender or an earlier one
+        # of the same file and destination: kept in the offset file (`refused`) as `left_out` is, so every later
+        # close and send_file of the file says False. See `refused_in_file`.
+        self._refused_acked = 0
+        self._said_cleared = False
         self._said_refused = False
         self._said_older = False  # a server of an older protocol (`OlderServer`) is said once per sender
         self._said_malformed = False  # a batch the server could not decode (`MalformedBatch`), once per sender
@@ -1575,6 +1587,16 @@ class FlightSender:
         above 0, `close()` returns False."""
         return self._left_out_acked
 
+    @property
+    def refused_in_file(self) -> int:
+        """Batches of this file the server refused for good before the confirmed offset (`acked_offset`), counted by
+        every sender of the file to the same destination and kept in the offset file (`refused`), so a later sender
+        or `send_file` of the file starts with the same count; this sender's own are also in `refused_batches`.
+        While it is above 0, `close()` returns False: the server does not hold those steps. It goes back to 0 only
+        when the file is sent again from its first byte, to another store, run or rank (or another address, for a
+        server that names no store) or because the file is not the one the offset was saved for; that is said once."""
+        return self._refused_acked
+
     def unacked_bytes(self) -> int | None:
         """Bytes of the local file the server has not confirmed; None when the file cannot be
         read, which is not "nothing left to send"."""
@@ -1590,10 +1612,11 @@ class FlightSender:
         fails during the close and is opened again sends it again after its rows, and one that cannot
         be opened again before `timeout` sends none, so the server reads that rank as a dropped stream. Returns whether the whole file was acknowledged, no line of this
         run in it was left out (`left_out_lines`, counted across senders of the file; wave AO,
-        BUG-24 c) and the server refused no batch of this sender for good (`refused_batches`); if not,
-        says where the local file is. A refusal for good was said once when it came, so the close adds
-        no line for it; it is counted by this sender only, so a later sender of the same file, which
-        starts past the refused bytes, does not count it. Call after the local file's writer has been
+        BUG-24 c) and the server refused no batch of the file for good (`refused_in_file`, kept in the
+        offset file, so a later sender or `send_file` of the same file returns False too, until the file is
+        sent from its first byte to another store, run or rank, which is said); if not, says where the local
+        file is. A refusal for good this sender met was said once when it came, so the close adds no line
+        for it; one an earlier sender met is said here, once. Call after the local file's writer has been
         closed.
 
         In a forked child (a `DataLoader` worker, a `multiprocessing` process) this does
@@ -1639,7 +1662,16 @@ class FlightSender:
             )
         # A batch refused for good is not stored: the server does not hold the whole file, so this is no success
         # even though the saved offset moved past those bytes. Said once when the refusal came (`_refusal`).
-        return left == 0 and left_out == 0 and self.refused_batches == 0
+        refused = self._refused_acked
+        if refused and not self.refused_batches:
+            # Refused by an earlier sender of this file, which said so then: said here too, since nothing else would.
+            print(
+                f"tensorquill: {refused} batch(es) of {self.path} {'was' if refused == 1 else 'were'} refused for good by "
+                f"{self.endpoint} when an earlier send of this file reached it, and the server does not hold those "
+                "steps; the local file has them. sender.refused_in_file counts them.",
+                file=sys.stderr,
+            )
+        return left == 0 and left_out == 0 and refused == 0
 
     # Everything below runs on the sender thread.
 
@@ -1826,6 +1858,20 @@ class FlightSender:
                 file=sys.stderr,
             )
 
+    def _say_cleared(self, reason: str) -> None:
+        """Once per sender: the file goes again from its first byte (`reason`) while its offset file counted batches
+        refused for good (`refused_in_file`), so that count starts again from 0 with what this server takes."""
+        refused = _refused_of(self._binding)
+        if not refused or self._said_cleared:
+            return
+        self._said_cleared = True
+        try:
+            print(f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the {refused} batch(es) "
+                  f"refused for good where its offset was saved are sent to {self.endpoint} again: "
+                  "sender.refused_in_file counts only what this one refuses.", file=sys.stderr)
+        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+            pass
+
     def _note_stream_end(self, error: BaseException) -> None:
         """Keep what would explain a stream that ended before this sender said it was done writing,
         as `last_stream_end`: the error and the gRPC status it names (code and name, from the text
@@ -1958,8 +2004,10 @@ class FlightSender:
         if identity is None or began != start or start != self._acked:
             return
         store = {"store_id": self._store_id} if self._store_id is not None else {}
-        write_offset(self.offset_path, end, {**self._destination, **identity, **store})
+        refused_now = self._refused_acked + 1
+        write_offset(self.offset_path, end, {**self._destination, **identity, **store, "refused": refused_now})
         self._acked = end
+        self._refused_acked = refused_now
         self._left_out_acked = identity.get("left_out", 0)
         with self._pending_lock:
             for done in [done for done in self._pending if done <= end]:
@@ -2082,7 +2130,8 @@ class FlightSender:
                 # An offset this stream did not send: the count confirmed so far, never more than is known.
                 identity = {**identity, "left_out": self._left_out_acked}
             store = {"store_id": self._store_id} if self._store_id is not None else {}
-            write_offset(self.offset_path, offset, {**self._destination, **identity, **store})
+            refused = {"refused": self._refused_acked} if self._refused_acked else {}
+            write_offset(self.offset_path, offset, {**self._destination, **identity, **store, **refused})
             self._acked = offset
             self._left_out_acked = identity.get("left_out", 0)
             with self._pending_lock:
@@ -2104,6 +2153,9 @@ class FlightSender:
         probing = saved > 0
         self._acked = 0
         self._left_out_acked = 0
+        self._refused_acked = 0  # until the saved offset is taken: a stream from byte 0 is judged afresh
+        if self.replayed is not None:
+            self._say_cleared(self.replayed)
         left_out = 0  # lines of this run left out from byte 0 to `sent` (`left_out_lines`)
         self._store_id = None
         sent = 0
@@ -2211,9 +2263,11 @@ class FlightSender:
                         if reason is None:
                             self._acked = sent = saved
                             self._left_out_acked = left_out = _left_out_of(self._binding)
+                            self._refused_acked = _refused_of(self._binding)
                             life["start"] = life["sent"] = saved
                         else:
                             self._replay(reason)
+                            self._say_cleared(reason)
                         chose.append(True)
                     finally:
                         decided.set()
@@ -2364,9 +2418,9 @@ def send_file(
     """Send what a finished run's `.jsonl` file still owes the server. Returns whether the
     server confirmed the whole file and holds every line of this run in it: False while a line of
     this run was left out (`FlightSender.left_out_lines`, which the offset file keeps, so sending the
-    file again says the same), and False when the server refused a batch of this send for good
-    (`FlightSender.refused_batches`; a later send of the same file starts past those bytes and does not
-    count them). A rank the server refuses (100,000 or more, lane AR-7) is not sent:
+    file again says the same), and False while the server refused a batch of the file for good
+    (`FlightSender.refused_in_file`, which the offset file keeps too, so every later send of the file says False
+    until it goes from its first byte to another store, run or rank, which is said). A rank the server refuses (100,000 or more, lane AR-7) is not sent:
     that is said once and False returned at once, with no connection made."""
     return FlightSender(
         path, endpoint, run_id, rank, token=token, tls_root_certs=tls_root_certs, _said_from=2

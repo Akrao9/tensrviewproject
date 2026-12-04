@@ -157,3 +157,34 @@ def test_a_refusal_that_is_lost_or_names_another_range_keeps_the_last_confirmed_
     assert all(b["start"] == run["after_a"] for b in one.batches if b["steps"][0] == B[0])
     assert run["sender"].close(timeout=1.0) is False
     assert read_binding(offset_path(run["path"]))["offset"] == run["after_a"]
+
+
+def test_a_refusal_stays_in_the_offset_file_so_every_later_send_of_the_file_returns_false(tmp_path, server, capfd):
+    """The server never stored B. Until Dec 4, 2026 a later send_file of the same file, and a fresh sender on it, returned
+    True: the refusal was counted by the first sender only. The offset file now keeps the count (`refused`), so each
+    later close says False and why. A send from the first byte to another server clears it, said once."""
+    from tensorquill.flight import send_file
+
+    one = server("exact")
+    run = the_run(tmp_path, one)
+    wait_for(lambda: one.held == run["after_c"], timeout=5.0)
+    assert run["sender"].close(timeout=5.0) is False
+    assert read_binding(offset_path(run["path"]))["refused"] == 1
+    capfd.readouterr()
+    assert send_file(run["path"], one.endpoint, "run-a", 0, timeout=5.0) is False
+    again = FlightSender(run["path"], one.endpoint, "run-a", 0, poll_seconds=0.02)
+    assert again.close(timeout=5.0) is False and again.refused_in_file == 1 and again.refused_batches == 0
+    said = capfd.readouterr().err
+    assert said.count("when an earlier send of this file reached it") == 2, said
+    assert one.stored == [*A, *C] and one.seen(B) == 1          # B was never sent again, nor stored
+    assert read_binding(offset_path(run["path"]))["refused"] == 1
+
+    other = Refusing(-1, None)                                  # another server, which takes every step
+    try:
+        assert send_file(run["path"], other.endpoint, "run-a", 0, timeout=10.0) is True
+        assert other.stored == [*A, *B, *C]
+    finally:
+        other.stop()
+    said = capfd.readouterr().err
+    assert said.count("refused for good where its offset was saved") == 1, said
+    assert "refused" not in read_binding(offset_path(run["path"]))
