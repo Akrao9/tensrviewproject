@@ -1222,6 +1222,41 @@ def rows_to_send(
     return batch, [row["step"] for row in rows if row["seq"] is None], skipped
 
 
+def refusal_outcome(ack: Any, refused: Any, batches: Mapping[int, int], acked: int) -> tuple[int, bool]:
+    """What a message that refuses a batch, `{"end_byte_offset": ack, "refused": {"start_byte_offset": S,
+    "end_byte_offset": E}}`, does to a sender whose confirmed offset is `acked` and whose batches sent and not yet
+    confirmed are `batches` (end -> start): the offset it confirms (one at or below `acked` moves nothing), and
+    whether the refusal is counted, when the sender saves E and goes on past it. E is the end of the batch the server
+    refused; `ack` is what the server holds of the rank after every earlier stream, refused bytes included. The one
+    rule, held by a table test (`test_rs10_sender.py`):
+
+    - The ack confirms at most up to S.
+    - A range that covers no byte of the batch the server refused confirms nothing of it: an empty range (S == E,
+      the server's answer when its offset already reaches the batch's end, met on Dec 4, 2026 by a sender that
+      started again from byte 0 with no offset file) holds the ack to that batch's start, and a range that ends at no
+      batch of this sender's (wholly outside them) holds it to the start of the first batch it would reach into. Its
+      bytes are then sent again at the backoff, which the outage line says once, and the close returns False.
+    - A range that names bytes of one of this sender's batches, from S within the batch to its end E, is counted when
+      S is the confirmed offset once the ack is taken: the whole batch, or its tail when the server holds the bytes
+      before S (a sender with no offset file whose first batch reaches past what the server holds). The sender then
+      goes on from E.
+    - Anything that cannot be read confirms nothing and counts nothing."""
+    try:
+        start, end = refused["start_byte_offset"], refused["end_byte_offset"]
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (ack, start, end)):
+            return acked, False
+    except Exception:  # noqa: BLE001  not a range
+        return acked, False
+    confirm = min(ack, start)
+    began = batches.get(end)
+    if began is None:  # the range names no batch of this sender: nothing of any batch is confirmed
+        confirm = min([confirm, *(b for b in batches.values() if b < confirm)])
+    elif end <= start:  # an empty range at the refused batch's end: nothing of that batch is confirmed
+        confirm = min(confirm, began)
+    counts = began is not None and began <= start < end and start == max(acked, confirm)
+    return confirm, counts
+
+
 class BatchRefused(ConnectionError):
     """The stream ended because the server refused a batch for good and named its byte range (RS10):
     the sender's `last_error` after such a stream. Its bytes are not sent again."""
@@ -2057,26 +2092,6 @@ class FlightSender:
         except Exception:  # noqa: BLE001  an error whose str() raises
             return type(error).__name__
 
-    def _refused_floor(self, refused: Any) -> int:
-        """The most a message that refuses a batch may confirm with its `end_byte_offset`: the start of this
-        sender's batch that ends where the refused range ends, and never past the range's own start. The server
-        names as `end_byte_offset` what it holds of the rank, its offset after every earlier stream, refused bytes
-        included; a sender that starts again from byte 0 with no offset file (deleted, corrupt, or left behind when
-        the file was moved) got `{"end_byte_offset": E, "refused": {"start_byte_offset": E, "end_byte_offset": E}}`
-        for its batch from 0 to E, measured on Dec 4, 2026, and took E as an ack of the batch refused in the same
-        message: the refused steps were never stored and the close returned True. Now nothing of that batch is
-        confirmed, the range names no batch of this sender, so nothing moves and the bytes are sent again at the
-        backoff, and the close returns False. 0 for a range that cannot be read. Runs on the ack thread."""
-        try:
-            start, end = refused["start_byte_offset"], refused["end_byte_offset"]
-            if not all(isinstance(v, int) and not isinstance(v, bool) for v in (start, end)):
-                return 0
-            with self._pending_lock:
-                began = self._starts.get(end)
-            return min(start, began) if began is not None else start
-        except Exception:  # noqa: BLE001  not a range: confirm nothing past what was confirmed
-            return 0
-
     def _refusal(self, refused: Any) -> None:
         """A batch the server refused for good (RS10, detector rules contract part 8), told on the
         acknowledgement channel before the status that ends the stream:
@@ -2098,8 +2113,8 @@ class FlightSender:
             return
         with self._pending_lock:
             identity = self._pending.get(end)
-            began = self._starts.get(end)
-        if identity is None or began != start or start != self._acked:
+            batches = dict(self._starts)
+        if identity is None or not refusal_outcome(self._acked, refused, batches, self._acked)[1]:
             return
         store = {"store_id": self._store_id} if self._store_id is not None else {}
         refused_now = self._refused_acked + 1
@@ -2295,7 +2310,9 @@ class FlightSender:
                                 return  # the stream failed before it chose: nothing of this store is taken
                         refused = document.get("refused")
                         if refused is not None:
-                            offset = min(offset, self._refused_floor(refused))
+                            with self._pending_lock:
+                                batches = dict(self._starts)
+                            offset = refusal_outcome(offset, refused, batches, self._acked)[0]
                         self._ack(offset, store_id)
                         if refused is not None:
                             self._refusal(refused)

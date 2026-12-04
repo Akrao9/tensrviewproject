@@ -188,3 +188,28 @@ def test_a_refusal_stays_in_the_offset_file_so_every_later_send_of_the_file_retu
     said = capfd.readouterr().err
     assert said.count("refused for good where its offset was saved") == 1, said
     assert "refused" not in read_binding(offset_path(run["path"]))
+
+
+@pytest.mark.parametrize("ack, refused, batches, acked, outcome", [
+    # an empty range at the ack, for the batch from 0 to 976 the server already holds by its offset: nothing confirmed
+    (976, (976, 976), {976: 0}, 0, (0, False)),
+    # a range covering the batch just sent, from the confirmed offset: counted, the sender goes on from its end
+    (976, (976, 2000), {2000: 976}, 976, (976, True)),
+    # a range covering part of the batch: the server holds what is before it, the rest is counted
+    (976, (976, 6181), {6181: 0}, 0, (976, True)),
+    # the same with an earlier batch of this sender still unconfirmed before it
+    (976, (976, 6181), {500: 0, 6181: 500}, 0, (976, True)),
+    # a range past the batch, ending at no batch of this sender: nothing of the batch confirmed, nothing counted
+    (976, (2000, 3000), {976: 0}, 0, (0, False)),
+    # an ack below the batch's start, the range covering the batch from the confirmed offset: counted
+    (500, (976, 2000), {2000: 976}, 976, (500, True)),
+    # a range that starts before the batch, below the confirmed offset: names bytes that are not this batch's
+    (500, (500, 2000), {2000: 976}, 976, (500, False)),
+    # a range that cannot be read
+    (976, ("x", 2000), {2000: 976}, 976, (976, False)),
+])
+def test_the_one_rule_of_a_refusal_s_answer(ack, refused, batches, acked, outcome):
+    """`flight.refusal_outcome`: what a message that refuses a batch confirms and whether it counts the refusal."""
+    from tensorquill.flight import refusal_outcome
+
+    assert refusal_outcome(ack, {"start_byte_offset": refused[0], "end_byte_offset": refused[1]}, batches, acked) == outcome

@@ -198,8 +198,10 @@ def across_a_server_restart(tmp_path_factory, request):
     return seen
 
 
+@pytest.mark.parametrize("more", [0, 122], ids=["nothing_more", "122_lines_more"])
 @pytest.mark.parametrize("memory", ["deleted", "corrupt", "moved"])
-def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_says_false(tmp_path, monkeypatch, memory):
+def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_says_false(tmp_path, monkeypatch, capfd,
+                                                                                       memory, more):
     """The file of the run above sent again from its first byte to the same server with no memory of the first sends:
     its offset file deleted, corrupt, or left behind when the file was moved to another folder. The resent batch (bytes
     0 to the end of C, one batch) is refused for good again, and the server answers
@@ -207,7 +209,10 @@ def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_say
     refused bytes included, and an empty range. Until Dec 4, 2026 the sender took E as an ack of the batch refused in
     the same message, saved it and returned True with steps 3 and 4 never stored. Now a refusal confirms nothing of the
     batch it refuses; the empty range names no batch of this sender, so nothing moves, the bytes go again at the backoff
-    and send_file returns False. Not covered here, a fault of the server's: the same resend with a schema the server
+    and send_file returns False; a live sender sending them again says so once. With 122 lines more, the first batch
+    reaches past what the server holds and is answered with a range from there to its end: that is counted as a
+    refusal and the sender goes on, refusal after refusal, to the end of the file (`flight.refusal_outcome`), as it
+    did before the hold of Dec 4, 2026, which kept it on its first 50 lines. Not covered here, a fault of the server's: the same resend with a schema the server
     takes is acknowledged whole and its steps 3 and 4 dropped as not newer than step 7 (`rows_not_newer`), and the
     sender, told nothing, returns True."""
     import pyarrow as pa
@@ -253,8 +258,23 @@ def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_say
         assert read_binding(offset_path(path)) == {"offset": 0}
         monkeypatch.setattr(flight, "flight_schema", lambda: text)                         # the same sender's bug, again
         monkeypatch.setattr(flight, "rows_to_send", text_rows)
-        assert send_file(path, server.endpoint, "run-a", 0, timeout=3.0) is False
-        assert read_binding(offset_path(path))["offset"] == 0                               # nothing of it confirmed
+        capfd.readouterr()
+        if not more:
+            assert send_file(path, server.endpoint, "run-a", 0, timeout=3.0) is False
+            assert read_binding(offset_path(path))["offset"] == 0                           # nothing of it confirmed
+            live = sender()
+            time.sleep(2.0)                                                                 # at a backoff of 0.2 s
+            assert live.close(timeout=1.0) is False and read_binding(offset_path(path))["offset"] == 0
+            said = capfd.readouterr().err
+            assert said.count(f"streaming to {server.endpoint} is failing") == 1, said        # said once, not each time
+        else:
+            append(path, [sender_record(step) for step in range(8, 8 + more)])
+            live = sender()
+            wait_for(lambda: read_binding(offset_path(path))["offset"] == path.stat().st_size, timeout=30.0)
+            assert live.close(timeout=5.0) is False
+            assert live.refused_batches >= 2 and live.refused_in_file == live.refused_batches
+            said = capfd.readouterr().err
+            assert said.count("for good (column 'step')") == 1, said
     finally:
         server.terminate()
     assert sorted(int(r["step"]) for r in stored_records(store, "run-a")) == [0, 1, 2, 5, 6, 7]
