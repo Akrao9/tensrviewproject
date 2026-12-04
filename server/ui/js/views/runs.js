@@ -3,7 +3,7 @@
 
 import { apiPath, limited, read } from "../api.js";
 import { command, h, on, shape, SHAPE_WORDS } from "../dom.js";
-import { ago, CLASSES, countsByClass, formatStep, isLive, mergeIncidents, plural, routeHash, runsSentence, runStanding, sortRuns } from "../logic.js";
+import { ago, CLASSES, countsByClass, firstStepRank, formatStep, isLive, mergeIncidents, routeHash, rowView, runsCounts, runsReadNote, runsSentence, sortRuns } from "../logic.js";
 import { miniRibbon } from "../ribbon.js";
 import { breakable, failed, freshness, loading, unchanged } from "./common.js";
 
@@ -56,7 +56,8 @@ function readDetails(runs) {
   const tasks = runs
     .filter((run) => {
       const kept = details.get(run.run_id);
-      return !kept || kept.failed || kept.written !== run.status_written_ms || kept.last !== run.last_step;
+      // Read again when the listing moved, after a failure, and at least once a minute (so a row is never older).
+      return !kept || kept.failed || kept.written !== run.status_written_ms || kept.last !== run.last_step || Date.now() - (kept.at || 0) > 60000;
     })
     .map((run) => () => readRun(run).catch((error) => {
       const before = details.get(run.run_id) || {};
@@ -74,7 +75,8 @@ async function readRun(run) {
   ]);
   let first = 0;
   try {
-    const rows = await read(apiPath("runs", id, "ranks", 0, "rows") + "?page_size=1", { missing: true });
+    const lowest = firstStepRank(Array.isArray(summary.ranks) ? summary.ranks : []);
+    const rows = lowest === null ? null : await read(apiPath("runs", id, "ranks", lowest, "rows") + "?page_size=1", { missing: true });
     if (rows && Array.isArray(rows.rows) && rows.rows.length) first = rows.rows[0].step;
   } catch (error) {
     first = 0;
@@ -93,13 +95,8 @@ async function readRun(run) {
 
 function rowOf(run) {
   const kept = details.get(run.run_id);
-  const counted = run.incidents && typeof run.incidents === "object" ? Object.values(run.incidents).reduce((a, b) => a + (Number(b) || 0), 0) : 0;
-  const incidents = kept && kept.incidents ? kept.incidents : [];
-  const last = typeof run.last_step === "number" ? run.last_step : 0;
-  // The run view's own rule (logic.runStanding), from what was read of the run; none until it is read.
-  const standing = kept && kept.summary
-    ? runStanding({ incidents, ranks: Array.isArray(kept.summary.ranks) ? kept.summary.ranks : [], status: kept.status, first: Math.min(kept.first, last), last })
-    : null;
+  // Everything the row shows of a judgement comes from logic.rowView (the run view's own rule, runStanding).
+  const view = rowView({ run, kept, now: Date.now() });
   let moved = run.status_written_ms;
   if (kept && kept.status && Array.isArray(kept.status.ranks) && typeof kept.status.written_at_ms === "number") {
     const since = kept.status.ranks.map((rank) => rank.seconds_since_progress).filter((value) => typeof value === "number");
@@ -108,11 +105,9 @@ function rowOf(run) {
   return {
     run,
     kept,
-    incidents,
-    standing,
-    look: counted > 0 || Boolean(standing && standing.look),
-    partial: Boolean(standing && standing.partial),
-    unread: !standing,
+    view,
+    category: view.category,
+    look: view.look,
     live: isLive(run.state),
     written: run.status_written_ms,
     moved,
@@ -121,11 +116,7 @@ function rowOf(run) {
 
 function draw(target, ctx, runs) {
   const rows = sortRuns(runs.map(rowOf));
-  const failedRows = rows.filter((row) => row.kept && row.kept.failed).length;
-  const unreadRows = rows.filter((row) => row.unread && !(row.kept && row.kept.failed)).length;
-  const note = [failedRows ? plural(failedRows, "run's reads failed", "runs' reads failed") + ", shown as last read" : "",
-    unreadRows ? plural(unreadRows, "run", "runs") + " not read yet" : ""].filter(Boolean).join("; ");
-  const view = [freshness(null, rows.some((row) => row.live), note)];
+  const view = [freshness(null, rows.some((row) => row.live), runsReadNote(runsCounts(rows)))];
   if (!rows.length) {
     view.push(
       h("h1", { class: "headline" }, "No runs in this store yet."),
@@ -168,37 +159,25 @@ function draw(target, ctx, runs) {
 }
 
 function rowElement(row) {
-  const { run, kept, incidents, standing } = row;
-  const counts = countsByClass(incidents);
-  const failed = kept && kept.failed;
-  // Not read yet, or never read: no mark of any judgement, never the check.
-  const markKind = standing ? standing.mark : "unknown";
-  const markWords = standing ? standing.words : failed ? "Could not be read" : "Not read yet";
+  const { run, view } = row;
+  const counts = countsByClass(view.incidents);
   const href = routeHash({ view: "run", run: run.run_id });
   const sub = [run.project, run.name].filter((part) => typeof part === "string" && part).join(", ");
   const countCell = h("div", { class: "counts" });
   for (const cls of [...CLASSES, "unknown"]) {
     if (counts[cls] > 0) countCell.append(h("span", { title: SHAPE_WORDS[cls] }, shape(cls, SHAPE_WORDS[cls]), formatStep(counts[cls])));
   }
-  if (!countCell.childElementCount) {
-    const words = !standing ? (failed ? "not read" : "reading") : standing.partial ? standing.why : "none";
-    countCell.append(h("span", { class: "soft" }, words));
-  }
-  const first = kept && typeof kept.first === "number" ? kept.first : 0;
-  const last = typeof run.last_step === "number" ? run.last_step : first;
-  const judged = standing && standing.judged !== null ? standing.judged : first - 1;
-  const failure = failed ? h("span", { class: "sub failed-read" }, "Read failed (" + (failed.error.path || "a read") +
-    (failed.error.status ? " answered " + failed.error.status : " had no answer") + ")" +
-    (kept.at ? "; shown as read " + ago(kept.at, Date.now()) : "") + ".") : null;
+  if (!countCell.childElementCount) countCell.append(h("span", { class: "soft" }, view.counts));
+  const failure = view.note ? h("span", { class: "sub failed-read" }, view.note) : null;
   const moved = typeof row.moved === "number" ? row.moved : null;
   return h("tr", null,
-    h("td", { class: "mark-cell" }, shape(markKind, markWords)),
+    h("td", { class: "mark-cell" }, shape(view.mark, view.words)),
     h("td", { class: "run-cell" },
       h("a", { href, class: "code" }, breakable(run.run_id)),
       h("span", { class: "sub" }, row.live ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null,
         (row.live ? " live" : run.state ? String(run.state).replace(/_/g, " ") : "") + (sub ? (run.state ? ", " : "") + sub : "")),
       failure),
-    h("td", { class: "ribbon-cell" }, standing ? miniRibbon({ first: Math.min(first, last), last, judged, incidents }) : null),
+    h("td", { class: "ribbon-cell" }, view.standing ? miniRibbon({ first: view.first, last: view.last, judged: view.judged, incidents: view.incidents }) : null),
     h("td", { "data-label": "Incidents" }, countCell),
     h("td", { class: "num-cell", "data-label": "Last step" }, formatStep(run.last_step)),
     h("td", { class: "num-cell", "data-label": "Ranks" }, formatStep(run.ranks)),

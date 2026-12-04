@@ -1,16 +1,29 @@
 // Pieces every view shares: the line that says how fresh the page is, the error state and the loading state.
 
 import { h } from "../dom.js";
-import { stateWords } from "../logic.js";
+import { freshnessWords } from "../logic.js";
 
+// The line above every view, its words and its live dot from logic.freshnessWords. The shell draws it again every
+// second, and at once when a read fails (`trouble`: {failing, lastGood}), so it never says live while reads fail.
 export function freshness(state, live, note) {
-  const line = h("p", { class: "freshness" });
-  if (live) line.append(h("span", { class: "live-dot", "aria-hidden": "true" }));
-  const words = h("span", null, (state ? capital(stateWords(state)) + ", read " : "Read "),
-    h("span", { "data-read-ms": String(Date.now()) }, "0 s ago"), live ? ", read again every 5 s while this tab shows" : "",
-    note ? "; " + note : "");
-  line.append(words);
+  const line = h("p", { class: "freshness", "data-freshness": JSON.stringify({ state: state || null, live: Boolean(live), note: note || "" }),
+    "data-read-ms": String(Date.now()) });
+  drawFreshness(line, null);
   return line;
+}
+
+export function drawFreshness(line, trouble) {
+  let given = {};
+  try {
+    given = JSON.parse(line.getAttribute("data-freshness") || "{}");
+  } catch (error) {
+    given = {};
+  }
+  const failing = Boolean(trouble && trouble.failing);
+  const lastGood = trouble && typeof trouble.lastGood === "number" ? trouble.lastGood : null;
+  const words = freshnessWords({ state: given.state, live: given.live, note: given.note, readMs: Number(line.getAttribute("data-read-ms")),
+    now: Date.now(), failing, lastGood, lastGoodClock: lastGood ? new Date(lastGood).toLocaleTimeString() : "" });
+  line.replaceChildren(...(words.dot ? [h("span", { class: "live-dot", "aria-hidden": "true" })] : []), h("span", null, words.text));
 }
 
 // A sentence's first letter in capital, unless its first word is a name from the code (it has an underscore).
@@ -40,9 +53,9 @@ export function unchanged(target, key, data) {
   const same = drawn.get(key) === text && target.childElementCount > 0;
   drawn.set(key, text);
   if (same) {
-    for (const element of target.querySelectorAll("[data-read-ms]")) {
-      element.setAttribute("data-read-ms", String(Date.now()));
-      element.textContent = "0 s ago";
+    for (const line of target.querySelectorAll(".freshness")) {
+      line.setAttribute("data-read-ms", String(Date.now()));
+      drawFreshness(line, null);
     }
   }
   return same;

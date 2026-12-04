@@ -4,7 +4,7 @@
 
 import { apiPath, read } from "../api.js";
 import { h, on, shape } from "../dom.js";
-import { ago, formatStep, isLive, LIVE_STATES, rankColumns, ranksSentence, routeHash, stateWords } from "../logic.js";
+import { ago, formatStep, isLive, rankColumns, rankMark, rankNotes, ranksSentence, routeHash, stateWords } from "../logic.js";
 import { capital, failed, freshness, loading, unchanged } from "./common.js";
 
 const PAGE = 1000;
@@ -79,12 +79,8 @@ export async function render(target, route, ctx, again) {
 }
 
 function mark(state) {
-  if (LIVE_STATES.includes(state)) return h("span", { class: "live-dot", "aria-hidden": "true" });
-  if (state === "finished") return shape("clear", null);
-  if (state === "lost") return shape("invariant", null);
-  if (["silent", "unresponsive", "reconnecting"].includes(state)) return shape("anomaly", null);
-  if (state === "capture_stopped") return shape("not_checked", null);
-  return shape("unknown", null);
+  const kind = rankMark(state);
+  return kind === "live" ? h("span", { class: "live-dot", "aria-hidden": "true" }) : shape(kind, null);
 }
 
 function row(rank, watched, furthest, written, hosts) {
@@ -98,9 +94,7 @@ function row(rank, watched, furthest, written, hosts) {
   const attemptText = typeof rank.attempt === "number" && rank.attempt > 1e11
     ? "started " + new Date(rank.attempt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
     : typeof rank.attempt === "number" ? String(rank.attempt) : "unknown";
-  const notes = [];
-  if (watched && watched.liveness === "not_checked") notes.push("liveness not checked");
-  if (watched && watched.ended && watched.ended.state && watched.ended.state !== "closed") notes.push(String(watched.ended.state).replace(/_/g, " "));
+  const notes = rankNotes(watched);
   return h("div", { class: "rank-row", role: "row" },
     h("span", { role: "cell", class: "num" }, "rank " + rank.rank),
     h("span", { role: "cell", class: "rank-state" }, mark(state), h("span", null, capital(stateWords(state)) + (notes.length ? ", " + notes.join(", ") : ""))),

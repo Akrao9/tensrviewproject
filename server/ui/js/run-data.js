@@ -1,7 +1,7 @@
 // What the run's views read: the run, its status, its incidents, its first stored step and its ranks' reports.
 
 import { apiPath, read } from "./api.js";
-import { judgedThrough, mergeIncidents } from "./logic.js";
+import { firstStepRank, hasCurrentReport, judgedThrough, mergeIncidents } from "./logic.js";
 
 export const REPORTS_READ = 16;
 
@@ -13,11 +13,11 @@ export async function loadRun(runId, options) {
     read(apiPath("runs", runId, "incidents"), { missing: true }),
   ]);
   const ranks = Array.isArray(summary.ranks) ? summary.ranks : [];
-  const lowest = ranks.length ? Math.min(...ranks.map((rank) => rank.rank)) : null;
+  const lowest = firstStepRank(ranks);
   const firstRow = lowest === null ? null : await read(apiPath("runs", runId, "ranks", lowest, "rows") + "?page_size=1", { missing: true });
   const firstStep = firstRow && Array.isArray(firstRow.rows) && firstRow.rows.length ? firstRow.rows[0].step : 0;
   const lastStep = typeof summary.last_step === "number" ? summary.last_step : firstStep;
-  const judgedRanks = ranks.filter((rank) => rank.report);
+  const judgedRanks = ranks.filter(hasCurrentReport);
   let reports = [];
   if (withReports) {
     const asked = judgedRanks.slice(0, REPORTS_READ);

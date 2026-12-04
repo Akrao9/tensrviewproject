@@ -2,8 +2,9 @@
 
 import { h } from "./dom.js";
 import { apiPath, read } from "./api.js";
-import { ago, parseRoute, retryDelay } from "./logic.js";
+import { parseRoute, retryDelay } from "./logic.js";
 import * as views from "./views/index.js";
+import { drawFreshness } from "./views/common.js";
 
 const THEME_KEY = "tensorquill-theme";
 const POLL_MS = 5000;
@@ -106,7 +107,13 @@ function context(token) {
   return ctx;
 }
 
+function redrawFreshness(token) {
+  const state = token.failures ? { failing: true, lastGood: token.lastGood } : null;
+  for (const line of token.target.querySelectorAll(".freshness")) drawFreshness(line, state);
+}
+
 function trouble(token, error, wait) {
+  redrawFreshness(token);
   if (!error) {
     token.trouble.hidden = true;
     token.trouble.textContent = "";
@@ -174,12 +181,9 @@ document.addEventListener("visibilitychange", () => {
   else clearTimeout(shown.timer);
 });
 
-// The "read 3 s ago" lines count on by themselves.
+// The "read 3 s ago" line counts on by itself, and says the server is not answering while reads fail.
 setInterval(() => {
-  const now = Date.now();
-  for (const element of document.querySelectorAll("[data-read-ms]")) {
-    element.textContent = ago(Number(element.getAttribute("data-read-ms")), now);
-  }
+  if (shown) redrawFreshness(shown);
 }, 1000);
 
 if (!location.hash) history.replaceState(null, "", "#/runs");

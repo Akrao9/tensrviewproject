@@ -381,9 +381,9 @@ function rankNumbers(list) {
 
 // An incident's identity in its page's address, stable while the run's reports change: where it was raised (its
 // rank, or "run" for the run's own incidents), its kind and what names it, after what the SDK's compare uses as an
-// incident's identity (compare.incident_identity): the step and the names for a rank's incident, and for the run's
-// liveness incidents how it stopped, not the step (which moves while the run stays stalled). Names are the ones the
-// incident gives (parameters, modules, routers, experts' routers, layers, blocks), sorted, at most eight.
+// incident's identity (compare.incident_identity): the first step and everything the record names (parameters,
+// modules with the statistic read, routers, each expert as router#expert, layers, blocks, a layer number, a reason, an
+// epoch); for the run's liveness incidents how it stopped, not the step (which moves while the run stays stalled).
 export function incidentKey(incident) {
   const where = typeof incident.rank === "number" ? "rank" + incident.rank : "run";
   if (LIVENESS_KINDS.includes(incident.kind)) {
@@ -391,16 +391,31 @@ export function incidentKey(incident) {
   }
   const names = new Set();
   for (const key of ["router", "module", "parameter"]) if (typeof incident[key] === "string") names.add(incident[key]);
-  for (const key of ["parameters", "modules", "experts", "routers", "layers", "gradients", "blocks"]) {
+  for (const key of ["parameters", "modules", "routers", "layers", "gradients", "blocks"]) {
     const value = incident[key];
-    if (Array.isArray(value)) value.map(firstName).filter(Boolean).forEach((name) => names.add(name));
-    else if (value && typeof value === "object") Object.keys(value).forEach((name) => names.add(name));
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const name = firstName(item);
+        if (name) names.add(item && typeof item.stat === "string" ? name + "#" + item.stat : name);
+      }
+    } else if (value && typeof value === "object") Object.keys(value).forEach((name) => names.add(name));
   }
-  const sorted = [...names].sort().slice(0, 8);
-  return [where, incident.kind, String(incident.step), ...sorted].join(":");
+  if (Array.isArray(incident.experts)) {
+    for (const expert of incident.experts) {
+      if (expert && typeof expert === "object") names.add(String(expert.router || expert.layer || "") + "#" + String(expert.expert));
+    }
+  }
+  for (const key of ["layer", "reason", "epoch"]) {
+    if (typeof incident[key] === "number" || typeof incident[key] === "string") names.add(key + "=" + incident[key]);
+  }
+  const sorted = [...names].sort();
+  const shown = sorted.length > 32 ? sorted.slice(0, 32).concat(["+" + (sorted.length - 32)]) : sorted;
+  return [where, incident.kind, String(incident.step), ...shown].join(":");
 }
 
-// Each incident's key in the run, in the list's order; a key met again gets "~2", "~3" after it.
+// Each incident's key in the run, in the list's order. Two incidents whose records name the same things at the same
+// step get "~2", "~3" after the key in the list's order (earliest first, then class, then rank): that counter can
+// change when an incident with the same key comes earlier in the list.
 export function incidentKeys(incidents) {
   const seen = new Map();
   return incidents.map((incident) => {
@@ -651,12 +666,59 @@ export function sortRuns(rows) {
     .map((entry) => entry.row);
 }
 
+// --- judging: one rule for every view ------------------------------------------------------------------------
+//
+// The page's lead is built from the ranks' reports and the run's status together (runStanding, verdictLines). A line of
+// the server's own (a run-state reason) is shown under it only when it adds something the lead does not say and does
+// not contradict what the page has just read (serverLines): "no_steps" and "ranks_unknown" are either said by the lead
+// (no judge, a rank with no report) or older than a report the page has read, and then the page says that the server
+// has not yet taken the report into its state, in those words, instead of printing the server's line. No sentence is
+// printed twice.
+
+// A rank has a current report when the run's summary gives its report with a step: the judge has judged it through
+// that step. A report with no step (null) is not a current report, as the server reads it.
+export function hasCurrentReport(rank) {
+  return Boolean(rank && rank.report && typeof rank.report.last_step === "number" && Number.isFinite(rank.report.last_step));
+}
+
+// The ranks that have stored steps and no current report.
+export function unreportedRanks(ranks) {
+  return (ranks || []).filter((rank) => rank && !hasCurrentReport(rank) && typeof rank.last_step === "number").map((rank) => rank.rank);
+}
+
+// The rank whose first stored row gives the run's first step: its lowest rank (the runs list and the run view alike).
+export function firstStepRank(ranks) {
+  const numbers = (ranks || []).map((rank) => rank && rank.rank).filter((rank) => typeof rank === "number" && Number.isFinite(rank));
+  return numbers.length ? Math.min(...numbers) : null;
+}
+
+export const NOT_YET_TAKEN = "The server has not yet taken the report into its state.";
+
+const JUDGING_CODES = ["no_steps", "ranks_unknown"];
+
+// Whether a server reason is older than a report the page has read: "no_steps" with a current report read, or
+// "ranks_unknown" naming a rank whose current report the page has read.
+function olderThanReports(reason, ranks) {
+  if (!reason || !JUDGING_CODES.includes(reason.code)) return false;
+  const current = new Set((ranks || []).filter(hasCurrentReport).map((rank) => rank.rank));
+  if (reason.code === "no_steps") return current.size > 0;
+  return Array.isArray(reason.ranks) && reason.ranks.some((rank) => current.has(rank));
+}
+
+function reasonsOf(status) {
+  return status && status.run_state && Array.isArray(status.run_state.reasons) ? status.run_state.reasons.filter((entry) => entry && typeof entry === "object") : [];
+}
+
+function stateOf(status) {
+  return status && status.run_state && typeof status.run_state.state === "string" ? status.run_state.state : null;
+}
+
 // How far a run can be trusted, from its incidents, its ranks' reports and the server's run state together, for the
 // run view's verdict and the runs list's mark alike. `ranks` are the run's (each with its report or none), `status`
 // its status (run_state, liveness) or null, `first` and `last` its stored steps.
 //   look: something needs a look (an incident, the server's "unhealthy", or a stalled job or stopped rank);
-//   partial: nothing needs a look, but the run is not judged whole (no report, a rank with none, the judge behind,
-//     or a run state other than "healthy", which the page never contradicts);
+//   partial: nothing needs a look, but the run is not judged whole (no current report, a rank with none, the judge
+//     behind, or a run state other than "healthy", which the page never contradicts);
 //   mark and words: the class's shape when it needs a look, a hatch when partial, the check only when judged whole
 //     and the server says "healthy".
 export function runStanding(options) {
@@ -665,22 +727,26 @@ export function runStanding(options) {
   const status = options.status || null;
   const first = typeof options.first === "number" ? options.first : 0;
   const last = typeof options.last === "number" ? options.last : first;
-  const runState = status && status.run_state && typeof status.run_state.state === "string" ? status.run_state.state : null;
-  const reasons = status && status.run_state && Array.isArray(status.run_state.reasons) ? status.run_state.reasons : [];
-  const reported = ranks.filter((rank) => rank && rank.report);
-  const unreported = ranks.filter((rank) => rank && !rank.report && typeof rank.last_step === "number").map((rank) => rank.rank);
+  const runState = stateOf(status);
+  const reported = ranks.filter(hasCurrentReport).length;
+  const unreported = unreportedRanks(ranks);
   const judged = judgedThrough(ranks, last, first);
   const stopped = livenessLead(status, status && Array.isArray(status.ranks) && status.ranks.length ? status.ranks : ranks);
   const counts = countsByClass(incidents);
   const worst = CLASSES.find((cls) => counts[cls] > 0) || (counts.unknown > 0 ? "unknown" : null);
   const look = incidents.length > 0 || runState === "unhealthy" || stopped !== null;
+  const behind = reported > 0 && !unreported.length && judged !== null && judged < last;
   let why = "";
-  if (!reported.length) why = "no judge has reported";
+  if (!reported) why = "no judge has reported";
   else if (unreported.length) why = plural(unreported.length, "rank has", "ranks have") + " no report";
-  else if (judged !== null && judged < last) why = "steps " + formatStep(judged + 1) + " to " + formatStep(last) + " not judged yet";
+  else if (behind) why = "steps " + formatStep(judged + 1) + " to " + formatStep(last) + " not judged yet";
   else if (runState !== "healthy") {
-    const reason = reasons.find((entry) => entry && entry.state === runState && typeof entry.detail === "string");
-    why = "the server says " + (runState || "nothing of its state") + (reason ? ": " + reason.detail : "");
+    const own = reasonsOf(status).find((entry) => entry.state === runState && typeof entry.detail === "string" && entry.detail &&
+      !JUDGING_CODES.includes(entry.code));
+    const older = reasonsOf(status).some((entry) => olderThanReports(entry, ranks));
+    why = own ? "the server says " + runState + ": " + own.detail.replace(/[.]$/, "")
+      : older ? "the server has not yet taken the report into its state"
+      : "the server says " + (runState || "nothing of its state");
   }
   const partial = !look && why !== "";
   let mark = "clear";
@@ -692,38 +758,38 @@ export function runStanding(options) {
     mark = "not_checked";
     words = "Not judged whole: " + why;
   }
-  return { look, partial, why, judged, reported: reported.length, unreported, runState, stopped, mark, words };
+  return { look, partial, why, judged, behind, reported, unreported, runState, stopped, mark, words };
 }
 
 // The run view's verdict: the lead sentence and the one under it. Liveness leads when the job stalled or a rank
-// stopped; with no incident the detectors' sentence covers only the steps every rank's report reached, and a rank
-// with no report, a judge behind, or a run state that is not "healthy" is said, never passed over.
+// stopped; the detectors' sentence covers only the steps every rank's report reached and, in every form, says when
+// the judge is behind; a rank with no report, or a run state that is not "healthy", is said, never passed over.
 export function verdictLines(options) {
   const { incidents, parts, first, last } = options;
   const standing = runStanding(options);
   const detected = incidents.filter((incident) => !LIVENESS_KINDS.includes(incident.kind));
+  const clause = standing.behind ? "; steps " + formatStep(standing.judged + 1) + " to " + formatStep(last) + " not judged yet." : null;
+  const withClause = (sentence) => (clause ? sentence.replace(/[.]$/, "") + clause : sentence);
   const noJudge = "No judge has reported on this run, so nothing here says whether it is healthy.";
   let detector;
   if (!standing.reported) detector = noJudge;
   else if (detected.length) {
-    detector = verdictSentence({ incidents: detected, parts, first, last });
+    detector = withClause(verdictSentence({ incidents: detected, parts, first, last }));
     if (standing.unreported.length) detector += " " + capital(plural(standing.unreported.length, "rank has", "ranks have")) +
       " no report (" + rankList(standing.unreported) + "), so there may be more.";
   } else if (standing.unreported.length) {
     detector = formatStep(standing.unreported.length) + " of " + plural(options.ranks.length, "rank", "ranks") +
-      (standing.unreported.length === 1 ? " has" : " have") + " no report from the judge (" + rankList(standing.unreported) + "), so nothing here says whether the run is healthy.";
-  } else if (standing.judged !== null && standing.judged < last) {
-    detector = verdictSentence({ incidents: [], parts, first, last: standing.judged }).replace(/[.]$/, "") +
-      "; steps " + formatStep(standing.judged + 1) + " to " + formatStep(last) + " not judged yet.";
+      (standing.unreported.length === 1 ? " has" : " have") + " no report from the judge (" + rankList(standing.unreported) +
+      "), so nothing here says whether the run is healthy.";
   } else {
-    detector = verdictSentence({ incidents: [], parts, first, last });
+    detector = withClause(verdictSentence({ incidents: [], parts, first, last: standing.behind ? standing.judged : last }));
   }
-  const unknownWords = standing.runState !== "healthy" && !detected.length && standing.reported && !standing.unreported.length
-    ? serverStateSentence(options.status) : null;
+  const server = standing.runState !== "healthy" && !detected.length && standing.reported && !standing.unreported.length
+    ? serverStateSentence(options.status, options.ranks) : null;
   if (standing.stopped) return { lead: standing.stopped, second: detector, standing };
   // The judge behind leads with the steps it reached; the server's own word on the run follows.
-  if (unknownWords && standing.judged !== null && standing.judged < last) return { lead: detector, second: unknownWords, standing };
-  if (unknownWords) return { lead: unknownWords, second: detector, standing };
+  if (server && standing.behind) return { lead: detector, second: server, standing };
+  if (server) return { lead: server, second: detector, standing };
   return { lead: detector, second: null, standing };
 }
 
@@ -732,31 +798,175 @@ function rankList(ranks) {
   return (ranks.length === 1 ? "rank " : "ranks ") + shown.join(", ") + (ranks.length > 5 ? " and " + plural(ranks.length - 5, "more", "more") : "");
 }
 
-// The server's own words when its run state is not "healthy" and nothing fired: "The server does not call this run
-// healthy (degraded): rank_silent and job_stalled not checked on 1 rank."
-export function serverStateSentence(status) {
-  const state = status && status.run_state ? status.run_state : null;
-  if (state && state.state === "healthy") return null;
-  const reasons = (state && Array.isArray(state.reasons) ? state.reasons : [])
-    .filter((entry) => entry && entry.state === state.state && typeof entry.detail === "string" && entry.detail);
-  const detail = reasons.length ? reasons[0].detail.replace(/[.]$/, "") : state ? "it gives no reason" : "the run has no status yet";
-  const word = state && typeof state.state === "string" ? state.state : "no state";
-  return "The server does not call this run healthy (" + word + "): " + detail + ".";
+// The server's own words when its run state is not "healthy": its first reason of that state that the page has not
+// read past ("The server does not call this run healthy (degraded): ..."); when its only reasons are older than the
+// reports the page read, that the server has not yet taken the report into its state.
+export function serverStateSentence(status, ranks) {
+  const state = stateOf(status);
+  if (state === "healthy") return null;
+  const reasons = reasonsOf(status);
+  const own = reasons.find((entry) => entry.state === state && typeof entry.detail === "string" && entry.detail && !JUDGING_CODES.includes(entry.code));
+  if (own) return "The server does not call this run healthy (" + state + "): " + own.detail.replace(/[.]$/, "") + ".";
+  if (reasons.some((entry) => olderThanReports(entry, ranks))) return NOT_YET_TAKEN;
+  return "The server does not call this run healthy (" + (state || "no state") + "): " + (status ? "it gives no reason" : "the run has no status yet") + ".";
+}
+
+// The server's reason lines shown under the verdict: only those that add something the lead does not say and do not
+// contradict what the page has read (the rule above). `shown` are the verdict's own sentences.
+export function serverLines(options) {
+  const { status, ranks, shown, stopped } = options;
+  const said = (shown || []).filter(Boolean).join(" ");
+  const lines = [];
+  let older = false;
+  for (const entry of reasonsOf(status)) {
+    if (entry.code === "incidents" || typeof entry.detail !== "string" || !entry.detail) continue;
+    if (stopped && (entry.code === "status_summary" || entry.code === "observations")) continue;
+    if (JUDGING_CODES.includes(entry.code)) {
+      older = older || olderThanReports(entry, ranks);
+      continue;
+    }
+    const detail = entry.detail.replace(/[.]$/, "");
+    if (said.includes(detail)) continue;
+    const line = capital(detail) + ".";
+    if (!lines.includes(line)) lines.push(line);
+  }
+  if (older && !said.includes(NOT_YET_TAKEN)) lines.push(NOT_YET_TAKEN);
+  return lines;
+}
+
+// The ribbon's caption until a span is pointed at or focused.
+export function ribbonCaptionText(options) {
+  const { ranks, judged, last, incidents } = options;
+  const unreported = unreportedRanks(ranks);
+  let text;
+  if (!(ranks || []).some(hasCurrentReport)) text = "No step judged yet (the dashed outline).";
+  else if (unreported.length) text = "No step is judged for every rank: " + rankList(unreported) + " " + (unreported.length === 1 ? "has" : "have") +
+    " no report (the dashed outline).";
+  else if (judged !== null && judged < last) text = "Judged through step " + formatStep(judged) + "; the dashed outline is not judged yet.";
+  else text = "Every stored step judged.";
+  return incidents && incidents.length ? text + " Point at or tab to a span to read it." : text;
+}
+
+// The run's "Judged through" fact.
+export function judgedFact(options) {
+  const { ranks, judged, last } = options;
+  if (!(ranks || []).some(hasCurrentReport)) return "not judged: no judge has reported";
+  const unreported = unreportedRanks(ranks);
+  if (unreported.length) return "no step for every rank: " + rankList(unreported) + " " + (unreported.length === 1 ? "has" : "have") + " no report";
+  if (judged === null) return "unknown";
+  const behind = last - judged;
+  return "step " + formatStep(judged) + (behind > 0 ? ", " + plural(behind, "step", "steps") + " behind the last stored" : ", up to date");
+}
+
+// The line above every view: when the page last read, and whether it is read again. While reads fail it says the
+// server is not answering and when the last good read was, with no live dot.
+export function freshnessWords(options) {
+  const { state, live, readMs, now, failing, lastGood, lastGoodClock, note } = options;
+  const lead = state ? capital(stateWords(state)) + ", " : "";
+  if (failing) {
+    const when = typeof lastGood === "number" ? "the last good read was at " + (lastGoodClock || "") + " (" + ago(lastGood, now) + ")" : "no read has succeeded yet";
+    const known = state ? "; the run was " + stateWords(state) + " then" : "";
+    return { dot: false, text: "The server is not answering; " + when + known + (note ? "; " + note : "") };
+  }
+  const text = (lead ? lead + "read " : "Read ") + ago(readMs, now) + (live ? ", read again every 5 s while this tab shows" : "") + (note ? "; " + note : "");
+  return { dot: Boolean(live), text };
+}
+
+// What a row of the runs list shows, from what was read of its run (kept: {summary, status, incidents, first, at,
+// failed}) or nothing yet. A row whose latest read failed shows what was last known as last known, with its age, and
+// never the check: it is not judged whole now. A row not read yet shows no judgement.
+export function rowView(options) {
+  const { run, kept, now } = options;
+  const listed = run && run.incidents && typeof run.incidents === "object" ? Object.values(run.incidents).reduce((a, b) => a + (Number(b) || 0), 0) : 0;
+  const last = run && typeof run.last_step === "number" ? run.last_step : 0;
+  const read = kept && kept.summary;
+  const incidents = kept && kept.incidents ? kept.incidents : [];
+  const first = kept && typeof kept.first === "number" ? Math.min(kept.first, last) : 0;
+  const standing = read ? runStanding({ incidents, ranks: Array.isArray(kept.summary.ranks) ? kept.summary.ranks : [], status: kept.status, first, last }) : null;
+  const failed = Boolean(kept && kept.failed);
+  const look = listed > 0 || Boolean(standing && standing.look);
+  let category = "fine";
+  if (look) category = "look";
+  else if (failed) category = "failed";
+  else if (!standing) category = "unread";
+  else if (standing.partial) category = "partial";
+  let mark = standing ? standing.mark : "unknown";
+  let words = standing ? standing.words : failed ? "Could not be read" : "Not read yet";
+  let counts = !standing ? (failed ? "not read" : "reading") : standing.partial ? standing.why : "none";
+  let note = "";
+  if (failed) {
+    const error = kept.failed.error || {};
+    note = "The latest read failed (" + (error.path || "a read") + (error.status ? " answered " + error.status : " had no answer") + ")" +
+      (kept.at ? "; shown as last known, read " + ago(kept.at, now) : "") + ".";
+    if (!look) {
+      mark = "unknown";
+      words = "Last known" + (kept.at ? ", read " + ago(kept.at, now) : "") + ": " + (standing ? standing.words : "nothing") + "; the latest read failed";
+      if (standing && !standing.partial) counts = "none, as last known";
+    }
+  }
+  return { category, look, mark, words, counts, note, standing, judged: standing && standing.judged !== null ? standing.judged : first - 1, first, last, incidents };
+}
+
+// The runs list's counts, each run in one: needs a look, its latest read failed, not read yet, not judged whole, or
+// judged whole with nothing fired. The headline and the read line both take them from here.
+export function runsCounts(rows) {
+  const counts = { total: rows.length, look: 0, failed: 0, unread: 0, partial: 0, fine: 0, live: 0 };
+  for (const row of rows) {
+    const category = row.category || (row.look ? "look" : row.failed ? "failed" : row.unread ? "unread" : row.partial ? "partial" : "fine");
+    counts[category] += 1;
+    if (row.live) counts.live += 1;
+  }
+  return counts;
+}
+
+export function runsReadNote(counts) {
+  return [counts.failed ? plural(counts.failed, "run's latest read failed", "runs' latest reads failed") : "",
+    counts.unread ? plural(counts.unread, "run", "runs") + " not read yet" : ""].filter(Boolean).join("; ");
 }
 
 export function runsSentence(rows) {
-  const total = rows.length;
-  const look = rows.filter((row) => row.look).length;
-  const partial = rows.filter((row) => !row.look && row.partial).length;
-  const unread = rows.filter((row) => !row.look && !row.partial && row.unread).length;
-  const live = rows.filter((row) => row.live).length;
-  const runs = plural(total, "run", "runs");
+  const counts = runsCounts(rows);
+  const runs = plural(counts.total, "run", "runs");
   const rest = [];
-  if (partial) rest.push(formatStep(partial) + (partial === 1 ? " is" : " are") + " not judged whole");
-  if (unread) rest.push(formatStep(unread) + (unread === 1 ? " is" : " are") + " not read yet");
-  if (look > 0) return formatStep(look) + " of " + runs + (look === 1 ? " needs a look" : " need a look") + (rest.length ? "; " + joinWords(rest) : "") + ".";
+  if (counts.partial) rest.push(formatStep(counts.partial) + (counts.partial === 1 ? " is" : " are") + " not judged whole");
+  if (counts.failed) rest.push(formatStep(counts.failed) + " could not be read now");
+  if (counts.unread) rest.push(formatStep(counts.unread) + (counts.unread === 1 ? " is" : " are") + " not read yet");
+  if (counts.look > 0) return formatStep(counts.look) + " of " + runs + (counts.look === 1 ? " needs a look" : " need a look") + (rest.length ? "; " + joinWords(rest) : "") + ".";
   if (rest.length) return "No run is known to need a look, but of " + runs + " " + joinWords(rest) + ".";
-  return "No run needs a look. " + runs + ", " + formatStep(live) + " live.";
+  return "No run needs a look. " + runs + ", " + formatStep(counts.live) + " live.";
+}
+
+// The mark a rank's state takes in the ranks view: a live dot, a check when finished, a square when lost, a triangle
+// when silent, unresponsive or reconnecting, a hatch when its capture stopped, an outline otherwise.
+export function rankMark(state) {
+  if (LIVE_STATES.includes(state)) return "live";
+  if (state === "finished") return "clear";
+  if (state === "lost") return "invariant";
+  if (["silent", "unresponsive", "reconnecting"].includes(state)) return "anomaly";
+  if (state === "capture_stopped") return "not_checked";
+  return "unknown";
+}
+
+// The line under the run's Incidents heading: why there are none, or that those listed are the server's own when no
+// judge has reported; none otherwise.
+export function incidentsNote(options) {
+  const judged = (options.ranks || []).some(hasCurrentReport);
+  if (!options.count) return judged ? "None in the steps judged." : "None reported: no judge has looked at this run.";
+  return judged ? "" : "These are the server's own, from what it receives; no judge has looked at the records.";
+}
+
+// The shapes of "What was checked": fired takes the worst class fired (an outline with none), clear the check, not
+// checked the hatch.
+export function checkedShapes(fired) {
+  return { fired: CLASSES.find((cls) => fired.some((entry) => entry.cls === cls)) || "unknown", clear: "clear", off: "not_checked" };
+}
+
+// What a rank's row adds to its state, from the status's entry: liveness not judged, an end that was not a clean close.
+export function rankNotes(watched) {
+  const notes = [];
+  if (watched && watched.liveness === "not_checked") notes.push("liveness not checked");
+  if (watched && watched.ended && watched.ended.state && watched.ended.state !== "closed") notes.push(String(watched.ended.state).replace(/_/g, " "));
+  return notes;
 }
 
 // The ranks view's columns: Host only when at least one rank gives a host.
@@ -843,7 +1053,10 @@ export function ranksSentence(ranks) {
   return sentence + ".";
 }
 
+// A sentence's first letter in capital, unless its first word is a name from the code (it holds an underscore or a dot).
 function capital(text) {
+  const word = String(text).split(/\s/)[0];
+  if (word.includes("_") || word.includes(".")) return text;
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
@@ -940,15 +1153,14 @@ export function verdictSentence(options) {
   return sentence;
 }
 
-// The run's step through which every judged rank's report is up to date with that rank's own stored steps: the
-// lowest report step of a rank whose report is behind its stored steps, else `last`; null with no report. A rank that
-// stopped early (its report as far as its own last step) holds nothing back.
+// The run's step through which every rank's current report is up to date with that rank's own stored steps: the lowest
+// report step of a rank whose report is behind its stored steps, else `last`; null with no current report; one step
+// before `first` when a rank with stored steps has no current report (none of the run's steps is judged for every
+// rank). A rank that stopped early (its report as far as its own last step) holds nothing back.
 export function judgedThrough(ranks, last, first) {
-  const judged = (ranks || []).filter((rank) => rank && rank.report && typeof rank.report.last_step === "number" && Number.isFinite(rank.report.last_step));
+  const judged = (ranks || []).filter(hasCurrentReport);
   if (!judged.length) return null;
-  // A rank that has stored steps and no report holds the whole run back: none of its steps is judged.
-  const unreported = (ranks || []).filter((rank) => rank && !rank.report && typeof rank.last_step === "number");
-  if (unreported.length) return (typeof first === "number" ? first : 0) - 1;
+  if (unreportedRanks(ranks).length) return (typeof first === "number" ? first : 0) - 1;
   const behind = judged
     .filter((rank) => typeof rank.last_step === "number" && rank.report.last_step < rank.last_step)
     .map((rank) => rank.report.last_step);
