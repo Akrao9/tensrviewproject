@@ -92,6 +92,15 @@ fn path_of(name: &str) -> String {
     }
 }
 
+/// The headers every answer on the page's paths carries: framing refused twice over, no sniffing, no referrer.
+fn assert_guarded(answer: &Answer, what: &str) {
+    assert_eq!(answer.header("x-frame-options"), Some("DENY"), "{what}");
+    let policy = answer.header("content-security-policy").unwrap_or("");
+    assert!(policy.contains("frame-ancestors 'none'"), "{what}: {policy:?}");
+    assert_eq!(answer.header("x-content-type-options"), Some("nosniff"), "{what}");
+    assert_eq!(answer.header("referrer-policy"), Some("no-referrer"), "{what}");
+}
+
 fn code(answer: &Answer) -> String {
     let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap_or_default();
     body["error"]["code"].as_str().unwrap_or("").to_string()
@@ -165,7 +174,9 @@ async fn a_tag_the_client_holds_is_304_with_no_body_and_head_sends_the_length_al
     assert_eq!(answer.status, 304);
     assert!(answer.body.is_empty());
     assert_eq!(answer.header("etag"), Some(tag));
-    assert_eq!(answer.header("x-frame-options"), Some("DENY"));
+    assert_guarded(&answer, "304");
+    assert_eq!(answer.header("content-security-policy"), Some(PAGE_CSP));
+    assert_eq!(answer.header("cache-control"), Some("no-cache"));
     assert!(answer.header("content-length").is_none(), "{:?}", answer.headers);
     let answer = send(
         address,
@@ -219,6 +230,9 @@ async fn a_file_not_listed_or_a_path_out_of_the_folder_is_404() {
             Some("frame-ancestors 'none'"),
             "{path}"
         );
+        if path.starts_with("/ui/") {
+            assert_guarded(&answer, path);
+        }
     }
 }
 
@@ -235,7 +249,7 @@ async fn the_page_s_files_pass_the_host_and_origin_checks_and_take_get_and_head_
             (403, "host_not_allowed".to_string()),
             "{path}"
         );
-        assert_eq!(answer.header("x-frame-options"), Some("DENY"));
+        assert_guarded(&answer, path);
         let answer = send(
             address,
             &format!(
@@ -247,6 +261,7 @@ async fn the_page_s_files_pass_the_host_and_origin_checks_and_take_get_and_head_
             (403, "origin_not_allowed".to_string()),
             "{path}"
         );
+        assert_guarded(&answer, path);
         let answer = send(
             address,
             &format!(
@@ -267,6 +282,7 @@ async fn the_page_s_files_pass_the_host_and_origin_checks_and_take_get_and_head_
                 "{method} {path}"
             );
             assert_eq!(answer.header("allow"), Some("GET, HEAD"));
+            assert_guarded(&answer, &format!("{method} {path}"));
         }
     }
 }

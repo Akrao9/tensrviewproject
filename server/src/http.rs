@@ -1866,6 +1866,11 @@ async fn handle(
         }
         headers.insert(name, HeaderValue::from_static(value));
     }
+    // Every answer on the page's paths, its refusals and errors among them, says not to sniff and to send no referrer.
+    if api.config.ui && crate::page::is_page_path(request.uri.path()) {
+        headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+        headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    }
     response
 }
 
