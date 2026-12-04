@@ -2,9 +2,9 @@
 //! request, so before that, and while a message is on its way, the limits here are all that bound it (Dec 2, 2026).
 //!
 //! - At most `connections` are open at once (`--max-connections`, by default what the process may open less what is
-//!   kept back for the store): one more is closed as soon as it is accepted, and the server says so on standard error
-//!   at once and then at most once a minute, with how many it has closed. An error accepting one (out of descriptors) waits
-//!   50 ms before the next accept, so the loop does not spin.
+//!   kept back for the store, at most 8,192): one more is closed as soon as it is accepted, and the server says so on
+//!   standard error at once and then at most once a minute, with how many it has closed. An error accepting one (out
+//!   of descriptors) waits 50 ms before the next accept, so the loop does not spin.
 //! - A connection that has not sent the HTTP/2 preface and the header of its first frame (33 bytes) within
 //!   `handshake` is closed (`--handshake-seconds`); under TLS the TLS handshake is given the same time, and what
 //!   follows it inside TLS is not timed here.
@@ -13,15 +13,18 @@
 //!   a connection and for each stream (hyper's adaptive window grew them to 16 MiB), so a connection can make the
 //!   server hold at most that much it has not read.
 //! - A message of [`SMALL`] bytes or more is read only once its whole length is taken from one budget of
-//!   `receive_bytes` across every stream (`--receive-mib`); past it a new message waits until a message before it
-//!   has been taken by its stream, and one that has waited `wait` (10 s) is refused with `RESOURCE_EXHAUSTED`, which
+//!   `receive_bytes` across every stream (`--receive-mib`); one larger than the whole budget takes all of it, is
+//!   read all the same, and is said once a stream ([`Receiving::too_large`]). Past the budget a new message waits
+//!   until a message before it has been taken by its stream, and one that has waited `wait` (10 s) is refused with
+//!   `RESOURCE_EXHAUSTED`, which
 //!   a sender of the SDK retries from its offset, as it retries a full quota. A message holds its share until its
 //!   stream asks for more (by then it has gone to the rank's buffer, counted in the quota, or been refused), and a
 //!   stream asks for its share only when it holds none, so no stream waits holding any. A stream that waits holds
 //!   its connection's window, though: a stream beside it on the same connection that holds a share cannot finish
 //!   its message until the one waiting is refused. A sender of the SDK has one stream a connection.
 //!
-//! So what senders' messages hold at once is at most `receive_bytes`, plus, per connection, its window unread, plus,
+//! So what senders' messages hold at once is at most `receive_bytes` (or one message larger than it, read alone),
+//! plus, per connection, its window unread, plus,
 //! per stream, the HTTP/2 frame that began a message waiting for the budget (16 KiB) and what the server keeps of
 //! the stream. Only a client allowed to send (on loopback with no token, or with the token) can make it hold that;
 //! the figures measured are in the server's README ("What senders' connections may hold"). Before, 16 streams
@@ -305,6 +308,8 @@ struct Receiving {
     held: Option<OwnedSemaphorePermit>,
     /// The shares of messages read whole, given back when the stream asks for more.
     done: Vec<OwnedSemaphorePermit>,
+    /// Whether a message larger than the whole budget has been said on this stream ([`Receiving::too_large`]).
+    said_too_large: bool,
 }
 
 impl Receiving {
@@ -319,7 +324,29 @@ impl Receiving {
             taking: None,
             held: None,
             done: Vec::new(),
+            said_too_large: false,
         }
+    }
+
+    /// A message of `length` bytes that is larger than the whole budget: it takes the whole budget once all of it is
+    /// free and is read as any other, so the server holds the budget and the bytes beyond it while it is read. Said on
+    /// standard error the first time on a stream, naming its size and the budget; never refused for it (from Dec 4,
+    /// 2026; until then it was taken with no word). Only a budget below the largest message the server decodes
+    /// (`server::MAX_MESSAGE_BYTES`, 64 MiB) can meet one; a message declared larger than that is refused by the
+    /// decoder once read, so it is not said here (it is no message this server reads).
+    fn too_large(&mut self, length: u32) {
+        if self.said_too_large {
+            return;
+        }
+        self.said_too_large = true;
+        let most = self.budget.most;
+        crate::say_err!(
+            "tensorquill-server: a message of {length} bytes on a Flight stream is larger than --receive-mib {} ({most} \
+             bytes): it is read once the whole budget is free, and holds it and {} bytes beyond it while it is read; \
+             give a larger --receive-mib for messages this size (said once a stream)",
+            most / (1024 * 1024),
+            u64::from(length) + 5 - u64::from(most)
+        );
     }
 
     /// Follows the messages through `data`.
@@ -334,6 +361,11 @@ impl Receiving {
                     let length = u32::from_be_bytes([self.header[1], self.header[2], self.header[3], self.header[4]]);
                     self.left = length as usize;
                     if self.left >= SMALL {
+                        if u64::from(length) + 5 > u64::from(self.budget.most)
+                            && length as usize <= super::MAX_MESSAGE_BYTES
+                        {
+                            self.too_large(length);
+                        }
                         self.owed = Some(length.saturating_add(5).min(self.budget.most));
                     }
                     if self.left == 0 {

@@ -219,6 +219,13 @@ read as local, the server looks at `ingest.lock` every 10 s, and when the file h
 replaced it exits with code 1 within about 12 s, the read API with it, without a last flush: the
 rows not stored stay with their senders and in the records files.
 
+A write to a local store goes into a staging file beside the object (`<object name>#<n>`) and is renamed into place;
+a server killed in the middle of one leaves the staging file, which nothing lists or reads. From Dec 4, 2026 the
+ingest server that takes the lock on a filesystem read as local removes every such file under the store's root at
+start, before it writes, and says so in one line on standard error with their count and the first three names (a
+part, a status or any other object is never touched). A read-only server, a viewer, a server on a store where the
+lock is not enforced (below) and one on an S3 or GCS store leave them.
+
 Where the lock cannot hold, one ingest server a store is not enforced, and the server says so once
 at start: on an S3 or GCS store, on a store given with `--store` on a filesystem without locks, and,
 across machines, on a store given with `--store` on a network filesystem or on one whose type cannot
@@ -262,10 +269,11 @@ connection holds:
 - At most `--max-connections` Flight connections are open at once. At start the server raises its own soft limit on
   open descriptors to its hard limit (on macOS at most 10,240; with a soft limit of 256, 400 connections that sent
   nothing took every descriptor and a sender's put failed), and by default the cap is that limit less 256 kept back
-  for the store, the catalog and the read API, at least 16 and at most 65,536: 9,984 on a Mac whose soft limit is the
-  usual 256 (raised to 10,240), 65,536 on a Linux host whose hard limit is 524,288 or 1,048,576, 3,840 under a limit of 4,096. The
-  server says the cap, and the limit it comes from, on standard error at start; `--max-connections` sets another
-  (taken down to the limit less what is kept back). A rank of the SDK holds two connections, its stream and its
+  for the store, the catalog and the read API, at least 16 and at most 8,192: 8,192 on a Mac whose soft limit is the
+  usual 256 (raised to 10,240, less 256 is 9,984) and on a Linux host whose hard limit is 524,288 or 1,048,576, 3,840
+  under a limit of 4,096. The server says the cap, and the limit it comes from, on standard error at start;
+  `--max-connections` sets another, above 8,192 too (taken down to the limit less what is kept back). Until Dec 4,
+  2026 the most by default was 65,536. A rank of the SDK holds two connections, its stream and its
   heartbeat (64 ranks held 128), so the cap serves half as many ranks. One connection past it is closed as soon as
   it is accepted and its sender tries again at its backoff; the server says so at once, and then at most once a
   minute with how many it has closed since the start. Nothing else shows it: a rank none of whose connections is
@@ -281,25 +289,28 @@ connection holds:
   long-lived streams on one connection waits for a place. HTTP/2's flow-control windows are fixed at 1 MiB, for a
   connection and for each stream (the adaptive window grew them to 16 MiB).
 - A message of 16 KiB or more is read only once its whole length fits in one budget across every stream,
-  `--receive-mib` (128, the size of the default quota); past it a new message waits until one before it has been
-  taken by its stream, and one that has waited 10 s is refused with `RESOURCE_EXHAUSTED`, which the SDK's sender
+  `--receive-mib` (128, the size of the default quota). A message larger than the whole budget (possible only under a
+  budget below 64 MiB, the largest message the server decodes; a larger one is refused) is read once all of the budget
+  is free, as before, and
+  holds the budget and the bytes beyond it while it is read; from Dec 4, 2026 the server says so on standard error
+  once a stream, with the message's size and the budget. Past the budget a new message waits until one before it has
+  been taken by its stream, and one that has waited 10 s is refused with `RESOURCE_EXHAUSTED`, which the SDK's sender
   retries from its offset as it retries a full quota. A stream that waits holds its connection's window, so on a
   connection of several streams the one holding the budget may finish only once the one waiting is refused; the
   SDK's sender has one stream a connection. 64 ranks streaming at once under a budget of 2 MiB were each
   acknowledged, none refused, and 64 senders of the SDK on 128 connections confirmed every file.
 
-So messages being received hold at most the budget, plus, per connection, its window and the first frame (16 KiB)
-of each stream's message waiting for the budget, plus what the server keeps of each connection and stream. Measured
-with the debug binary on an Apple M1 Pro (Dec 2, 2026), each stream stopped 60 MiB into a message of 63 MiB: 16
-connections of one stream held 145 MB above the start (two messages read under the budget, the others waiting), and 4
-connections of 4 streams 128 MB once the streams waiting had been refused, where those 4 connections held 967 MB
-before; 1,000 connections of one stream held 882 MB, about 0.75 MB a
-connection; 50 connections of 100 streams held 123 MB. So the cap is what bounds it, at about 0.75 MB a connection
-of one stream and up to about 2.5 MB one of 100 streams that each stop in a message: under 8 GB at a Mac's default
-cap of 9,984, and at a cap of 65,536 up to about 50 GB were every connection taken that way; lower
-`--max-connections` or `--max-streams-per-connection` to bound it lower. A client without the token, sending the same to a
-server that has one, made it hold 2 MB. Only a client allowed to send (on loopback with no token, or one with the
-token) can take the budget: one that declares messages and sends them slowly makes the others wait, and be refused
+So messages being received hold at most the budget (or one message larger than it, read alone), plus, per connection,
+its window and the first frame (16 KiB) of each stream's message waiting for the budget, plus what the server keeps of
+each connection and stream. Measured with the debug binary on an Apple M1 Pro (Dec 2, 2026), each stream stopped 60 MiB
+into a message of 63 MiB: 16 connections of one stream held 145 MB above the start (two messages read under the budget,
+the others waiting), and 4 connections of 4 streams 128 MB once the streams waiting had been refused, where those 4
+connections held 967 MB before; 1,000 connections of one stream held 882 MB, about 0.75 MB a connection; 50 connections
+of 100 streams held 123 MB. So the cap is what bounds it, at about 0.75 MB a connection of one stream and up to about
+2.5 MB one of 100 streams that each stop in a message (a whole cap of connections taken that way was not measured);
+lower `--max-connections` or `--max-streams-per-connection` to bound it lower. A client without the token, sending the
+same to a server that has one, made it hold 2 MB. Only a client allowed to send (on loopback with no token, or one with
+the token) can take the budget: one that declares messages and sends them slowly makes the others wait, and be refused
 after 10 s, while it does. The quota of decoded rows (`--quota-mib`) is apart from it.
 
 **Stopping with its parent.** `--exit-with-parent` (Unix) makes the server stop as at SIGTERM (its last flush

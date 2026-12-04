@@ -775,3 +775,89 @@ fn r11_ports_tried_again_on_ipv6_are_held_by_none_then_served() {
     assert!(flight_answers(&flight));
     assert_eq!(process.stop().0, Some(0));
 }
+
+// --- Dec 4, 2026: staging files a killed write left ---------------------------------------------------------------
+
+/// A store on local disk as a server killed in the middle of writes leaves it: a part stored, and staging files
+/// (`<object>#<n>`, what a write goes into before it is renamed) beside a part, a status and `store.json`. The
+/// ingest server that takes the lock removes the staging files at start and says so in one line with their count;
+/// the part, a file whose name only holds a `#`, and a folder of a staging file's name are left. A read-only server
+/// (another holds the lock) and a viewer (`--http-listen` alone) leave a staging file planted after that start.
+#[test]
+fn the_ingest_server_removes_staging_files_at_start_and_read_only_ones_leave_them() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let attempt = store.join("runs/r/rank=0/attempt=1");
+    std::fs::create_dir_all(&attempt).unwrap();
+    let part = attempt.join("part-00000000-00000004.parquet");
+    std::fs::write(&part, b"a part as stored").unwrap();
+    let staging = [
+        attempt.join("part-00000005-00000009.parquet#1"),
+        store.join("runs/r/watchdog.json#2"),
+        store.join("store.json#1"),
+    ];
+    for path in &staging {
+        std::fs::write(path, b"half written").unwrap();
+    }
+    std::fs::write(store.join("runs/r/notes#abc"), b"kept").unwrap();
+    std::fs::create_dir_all(store.join("runs/r/folder#3")).unwrap();
+    let args = [
+        "--store",
+        store.to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--catalog",
+        "off",
+    ];
+    let holder = server_process(&args, dir.path());
+    let said = holder.wait_said("listening on");
+    let lines: Vec<&str> = said.lines().filter(|line| line.contains("staging")).collect();
+    assert_eq!(lines.len(), 1, "{said}");
+    assert!(
+        lines[0].starts_with("tensorquill-server: removed 3 staging files") && lines[0].contains("watchdog.json#2"),
+        "{said}"
+    );
+    for path in &staging {
+        assert!(!path.exists(), "{} left: {said}", path.display());
+    }
+    assert_eq!(std::fs::read(&part).unwrap(), b"a part as stored");
+    assert!(store.join("runs/r/notes#abc").is_file());
+    assert!(store.join("runs/r/folder#3").is_dir());
+    // Planted while the holder runs: a server that is not the ingest server leaves it.
+    let late = attempt.join("part-00000010-00000014.parquet#1");
+    std::fs::write(&late, b"half written").unwrap();
+    let mut read_only_args = args.to_vec();
+    read_only_args.extend(["--http-listen", "127.0.0.1:0"]);
+    let read_only = server_process(&read_only_args, dir.path());
+    let said = read_only.wait_said("http on");
+    assert!(said.contains("read-only") && !said.contains("staging"), "{said}");
+    let viewer = server_process(
+        &[
+            "--store",
+            store.to_str().unwrap(),
+            "--http-listen",
+            "127.0.0.1:0",
+            "--catalog",
+            "off",
+        ],
+        dir.path(),
+    );
+    let said = viewer.wait_said("http on");
+    assert!(!said.contains("staging"), "{said}");
+    assert!(late.is_file());
+    for server in [viewer, read_only, holder] {
+        let (code, said) = server.stop();
+        assert_eq!(code, Some(0), "{said}");
+    }
+    assert!(late.is_file());
+    // The next ingest server removes it, and a start with none to remove says nothing of them.
+    let next = server_process(&args, dir.path());
+    let said = next.wait_said("listening on");
+    assert!(said.contains("removed 1 staging file that") && !late.exists(), "{said}");
+    let (code, _) = next.stop();
+    assert_eq!(code, Some(0));
+    let again = server_process(&args, dir.path());
+    let said = again.wait_said("listening on");
+    assert!(!said.contains("staging"), "{said}");
+    again.stop();
+}

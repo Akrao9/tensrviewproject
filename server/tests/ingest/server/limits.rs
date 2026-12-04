@@ -507,3 +507,71 @@ async fn twelve_hundred_connections_are_taken_under_a_limit_of_4096() {
     assert!(!child.said().contains("closed at once"), "{}", child.said());
     drop(held);
 }
+
+/// A message larger than the whole budget (`--receive-mib`) is read whole once the whole budget is free, as before,
+/// and the server says so on standard error once a stream, naming the message's size and the budget. Until Dec 4,
+/// 2026 it was taken with no word, holding the whole budget and the bytes beyond it. Here two batches of about 1.4 MB
+/// under a budget of 1 MiB: both acknowledged, and one line; a second stream says it once more. A message declared
+/// larger than the server decodes at all (64 MiB) is no message it reads, and says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_larger_than_the_budget_is_read_and_said_once_a_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (child, address) = spawn(dir.path(), &["--receive-mib", "1", "--flush-steps", "1"], None, None);
+    let address = format!("http://{address}");
+    let wide = "w".repeat(70_000);
+    let mut put = open_at(&address, RUN, 0, None).await;
+    put.send(batch_with(0, 0..20, &wide), 100).await;
+    assert_eq!(put.ack().await, Ok(100));
+    put.send(batch_with(0, 20..40, &wide), 200).await;
+    assert_eq!(put.ack().await, Ok(200));
+    assert_eq!(put.finish().await, Vec::<i64>::new());
+    let lines = |said: &str| {
+        said.lines()
+            .filter(|line| line.contains("larger than --receive-mib"))
+            .count()
+    };
+    until("the line of the message", || lines(&child.said()) == 1).await;
+    let said = child.said();
+    let line = said
+        .lines()
+        .find(|line| line.contains("larger than --receive-mib"))
+        .unwrap()
+        .to_string();
+    assert!(
+        line.starts_with("tensorquill-server: ") && line.contains("--receive-mib 1 (1048576 bytes)"),
+        "{line}"
+    );
+    let size: u64 = line
+        .split("a message of ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|bytes| bytes.parse().ok())
+        .unwrap_or_else(|| panic!("no size in {line}"));
+    assert!((1_048_576..2_000_000).contains(&size), "{line}");
+    // Another stream, of another rank: said again, once.
+    let mut put = open_at(&address, RUN, 1, None).await;
+    put.send(batch_with(1, 0..20, &wide), 100).await;
+    assert_eq!(put.ack().await, Ok(100));
+    assert_eq!(put.finish().await, Vec::<i64>::new());
+    until("the line of the second stream", || lines(&child.said()) == 2).await;
+    // A message declared larger than the server ever decodes (64 MiB) is refused by the decoder, not read: no line.
+    let declared = sent_in_part(
+        address.trim_start_matches("http://").parse().unwrap(),
+        1,
+        1,
+        100 * 1024 * 1024,
+        &Bytes::from(vec![7u8; 64 * 1024]),
+        None,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(lines(&child.said()), 2, "{}", child.said());
+    drop(declared);
+    // A message under the budget says nothing.
+    let mut put = open_at(&address, RUN, 2, None).await;
+    put.send(batch_with(2, 0..5, &wide), 100).await;
+    assert_eq!(put.ack().await, Ok(100));
+    assert_eq!(put.finish().await, Vec::<i64>::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lines(&child.said()), 2, "{}", child.said());
+}

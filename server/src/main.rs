@@ -20,7 +20,7 @@ use tensorquill_server::judge::{self, JudgeToken};
 use tensorquill_server::read::{CatalogIndex, Index, NoIndex};
 use tensorquill_server::say_err;
 use tensorquill_server::server::{check_bind, cleartext_token, serve_limited, Keepalive, Limits, ReceiveBudget, Tls};
-use tensorquill_server::storage::{Error, Storage, StoreOptions};
+use tensorquill_server::storage::{remove_staging, Error, Storage, StoreOptions};
 use tensorquill_server::store_lock::{self, Chosen, Mode};
 use tensorquill_server::watchdog::check_silent_factor;
 use tokio::net::TcpListener;
@@ -168,8 +168,9 @@ struct Args {
     /// Flight connections open at once; one more is closed as soon as it is accepted, and its sender tries again at its
     /// backoff. A rank of the SDK holds two (its stream and its heartbeat). By default, what the process may open (its
     /// soft limit on descriptors, raised to the hard one at start) less 256 kept back for the store, the catalog and
-    /// the read API, at least 16 and at most 65,536; the number is said at start. A connection of one stream can hold
-    /// about 0.75 MB the server has not taken yet (server/README.md). Taken as at most that number when given more.
+    /// the read API, at least 16 and at most 8,192 (65,536 until Dec 4, 2026); the number is said at start. A
+    /// connection of one stream can hold about 0.75 MB the server has not taken yet (server/README.md). A number given
+    /// may be above 8,192, and is taken as at most what the process may open less what is kept back.
     #[arg(long)]
     max_connections: Option<usize>,
     /// Streams one Flight connection may have open at once (a sender of the SDK opens one; none was set before, so any
@@ -178,7 +179,8 @@ struct Args {
     max_streams_per_connection: u32,
     /// Bytes of Flight messages being received at once, across every stream, in MiB (1 to 4095). A message of 16 KiB
     /// or more is read once its length fits; past this a new message waits until one before it has been taken, and
-    /// is refused with RESOURCE_EXHAUSTED (which a sender retries) after waiting 10 s.
+    /// is refused with RESOURCE_EXHAUSTED (which a sender retries) after waiting 10 s. A message larger than this is
+    /// read once all of it is free, and said on standard error once a stream.
     #[arg(long, default_value_t = 128)]
     receive_mib: u32,
     /// A Flight connection that has not started HTTP/2 within this long (or finished its TLS handshake) is closed.
@@ -316,9 +318,11 @@ struct FlightFlags {
 /// Descriptors kept back for the store, the catalog and the read API when the connection cap is set from the limit.
 const DESCRIPTORS_KEPT: u64 = 256;
 /// The fewest connections the cap takes, whatever the limit, and the most it takes by default, where the limit is
-/// unlimited or very large.
+/// unlimited or large (a Mac's 10,240 included). `--max-connections` may go above the most, up to the limit less what
+/// is kept back. The most was 65,536 until Dec 4, 2026, which let a default server on a Linux host whose hard limit is
+/// a million take 65,536 connections, each holding what its sender had sent and the server had not read.
 const FEWEST_CONNECTIONS: u64 = 16;
-const MOST_CONNECTIONS: u64 = 65_536;
+const MOST_CONNECTIONS: u64 = 8_192;
 /// The cap by default where the descriptor limit cannot be read (not Unix).
 const CONNECTIONS_UNREAD: usize = 1024;
 
@@ -351,7 +355,9 @@ fn connection_cap(given: Option<usize>, open: Option<u64>) -> (usize, String) {
             count(MOST_CONNECTIONS),
             format!(
                 "tensorquill-server: at most {MOST_CONNECTIONS} Flight connections, two a rank of the SDK: the most \
-                 taken by default (this process may open {open} descriptors; --max-connections sets another number)"
+                 taken by default (this process may open {open} descriptors; --max-connections sets another number, \
+                 up to {})",
+                room(open)
             ),
         ),
         (None, Some(open)) => {
@@ -374,6 +380,15 @@ fn connection_cap(given: Option<usize>, open: Option<u64>) -> (usize, String) {
             ),
         ),
     }
+}
+
+/// Where the start looks for the staging files a write stopped part-way left (`storage::remove_staging`): the root of
+/// a store on local disk, by the ingest server that holds its lock on a filesystem read as local (`watched`). None on
+/// an object store (it has no root here, and an unfinished upload there is the service's to expire), and none where
+/// the lock is not enforced (a filesystem without locks, or a network one where a server on another machine may be
+/// in the middle of a write). A read-only server never comes here: it returns before.
+fn staging_swept_at(watched: bool, store_root: Option<&std::path::Path>) -> Option<&std::path::Path> {
+    store_root.filter(|_| watched)
 }
 
 /// The Flight connections' limits from their flags (`server::Limits`), the cap on connections set by
@@ -849,6 +864,18 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     // The lock is held for the server's life wherever it was taken (dropped when `run` returns); it is watched only
     // where it is enforced, on a filesystem read as local.
     let watched = lock.watched;
+    // Staging files a write stopped part-way left in the store (a server killed while it wrote): removed by this
+    // server, which holds the store's lock on a filesystem read as local, before its first write, and said in one
+    // line (from Dec 4, 2026; until then they stayed, unlisted and unread, for good).
+    if let Some(root) = staging_swept_at(watched, store_root.as_deref()) {
+        let root = root.to_path_buf();
+        let swept = tokio::task::spawn_blocking(move || remove_staging(&root))
+            .await
+            .map_err(|error| format!("the look for staging files failed: {error}"))?;
+        if let Some(line) = swept.line() {
+            say_err!("{line}");
+        }
+    }
     // On a filesystem without locks, the lock file is removed when `run` returns (a clean stop or SIGTERM): this server
     // took the ingest role.
     let mut _unlocked_file = lock.unlocked_file;
@@ -1530,14 +1557,17 @@ mod tests {
     }
 
     /// The cap on connections follows the descriptor limit by default (Dec 2, 2026; a fixed 1,024 before, about 512
-    /// ranks of the SDK): the limit less 256 kept back, at least 16, at most 65,536; a number given is taken down to
-    /// the limit less what is kept back. The line says what is true of each.
+    /// ranks of the SDK): the limit less 256 kept back, at least 16, at most 8,192 (65,536 until Dec 4, 2026); a
+    /// number given, above 8,192 too, is taken down to the limit less what is kept back only. The line says what is
+    /// true of each.
     #[test]
     fn the_connection_cap_follows_the_descriptor_limit() {
         let cap = |given, open| connection_cap(given, open).0;
-        assert_eq!(cap(None, Some(10_240)), 9_984); // macOS, raised to OPEN_MAX
-        assert_eq!(cap(None, Some(1_048_576)), 65_536); // Linux, raised to a hard limit of 1,048,576
-        assert_eq!(cap(None, Some(524_288)), 65_536);
+        assert_eq!(cap(None, Some(10_240)), 8_192); // macOS, raised to OPEN_MAX: 9,984 of room, the most by default
+        assert_eq!(cap(None, Some(8_448)), 8_192); // the most exactly
+        assert_eq!(cap(None, Some(8_447)), 8_191);
+        assert_eq!(cap(None, Some(1_048_576)), 8_192); // Linux, raised to a hard limit of 1,048,576
+        assert_eq!(cap(None, Some(524_288)), 8_192);
         assert_eq!(cap(None, Some(4_096)), 3_840);
         assert_eq!(cap(None, Some(256)), 16);
         assert_eq!(cap(None, Some(8)), 8);
@@ -1545,13 +1575,40 @@ mod tests {
         assert_eq!(cap(Some(100), Some(4_096)), 100);
         assert_eq!(cap(Some(5_000), Some(4_096)), 3_840);
         assert_eq!(cap(Some(5_000), None), 5_000);
+        // A number given above the most by default is taken, up to the limit less what is kept back.
+        assert_eq!(cap(Some(9_000), Some(10_240)), 9_000);
+        assert_eq!(cap(Some(20_000), Some(10_240)), 9_984);
+        assert_eq!(cap(Some(65_536), Some(1_048_576)), 65_536);
+        assert_eq!(cap(Some(100_000), None), 100_000);
         let (_, said) = connection_cap(None, Some(256));
         assert!(
             said.contains("at most 16 Flight connections") && said.contains("256 descriptors, 240 of them kept back"),
             "{said}"
         );
         let (_, said) = connection_cap(None, Some(1_048_576));
-        assert!(said.contains("at most 65536") && !said.contains("kept back"), "{said}");
+        assert!(
+            said.contains("at most 8192 Flight connections")
+                && said.contains("may open 1048576 descriptors")
+                && said.contains("up to 1048320")
+                && !said.contains("kept back"),
+            "{said}"
+        );
+        let (_, said) = connection_cap(None, Some(10_240));
+        assert!(
+            said.contains("at most 8192 Flight connections") && said.contains("up to 9984"),
+            "{said}"
+        );
+    }
+
+    /// Staging files are looked for only on a store on local disk whose lock this server holds on a filesystem read as
+    /// local: never on an object store (no root), nor where the lock is not watched (no locks, a network filesystem).
+    #[test]
+    fn staging_files_are_swept_only_under_a_lock_watched_on_local_disk() {
+        let root = std::path::Path::new("/store");
+        assert_eq!(staging_swept_at(true, Some(root)), Some(root));
+        assert_eq!(staging_swept_at(false, Some(root)), None);
+        assert_eq!(staging_swept_at(true, None), None);
+        assert_eq!(staging_swept_at(false, None), None);
     }
 
     /// `--watchdog-seconds` is 0 (the file off) or at least 10 ms: a smaller positive value is refused with the flag's
