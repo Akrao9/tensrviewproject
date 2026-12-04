@@ -317,3 +317,57 @@ def test_the_linux_install_script_runs_the_pair_check_on_the_floor_and_the_newes
     assert "{{index .RepoDigests 0}}" in text and '"$digest" bash -ec' in text
     assert 'python /in/installed_pair.py --server-wheel /in/server --sdk-wheel "/in/$SDK_WHEEL"' in text
     assert 'cp "$HERE/installed_pair.py" "$STAGE/"' in text
+
+
+
+def _manylinux_tag():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("manylinux_tag", SERVER / "packaging" / "manylinux_tag.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# What auditwheel 6.8.2 (`auditwheel show --json`) gave on Dec 3, 2026 for the aarch64 wheel of the server-wheels run
+# on main for d14380b7, and for that wheel with its program replaced by Debian's /usr/bin/sort (python:3.12-slim) and by
+# /usr/local/bin/python3.12, which needs libpython. Only the keys manylinux_tag.py reads are kept.
+REPORT_GOOD = {"pure": False, "overall_tag": "manylinux_2_17_aarch64", "external_libs": {}}
+REPORT_NEWER_GLIBC = {"pure": False, "overall_tag": "manylinux_2_38_aarch64", "external_libs": {}}
+REPORT_OUTSIDE_POLICY = {"pure": False, "overall_tag": "linux_aarch64", "external_libs": {"libpython3.12.so.1.0": None}}
+AARCH64 = "tensorquill_server-0.0.1-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl"
+
+
+@needs_server
+def test_a_tag_that_auditwheel_agrees_with_passes():
+    tags = _manylinux_tag()
+    assert tags.problems(AARCH64, REPORT_GOOD) == []
+    # A tag that promises less than the program allows is no fault: a manylinux_2_28 tag on a 2.17 program.
+    assert tags.problems("tensorquill_server-0.0.1-py3-none-manylinux_2_28_aarch64.whl", REPORT_GOOD) == []
+    assert tags.glibc_of("manylinux2014_x86_64") == (2, 17, "x86_64")
+    assert tags.glibc_of("manylinux_2_28_aarch64") == (2, 28, "aarch64")
+    assert tags.glibc_of("linux_x86_64") is None
+
+
+@needs_server
+def test_a_tag_that_promises_an_older_glibc_than_the_program_needs_fails():
+    found = _manylinux_tag().problems(AARCH64, REPORT_NEWER_GLIBC)
+    assert len(found) == 2, found  # both names of the tag, manylinux2014 and manylinux_2_17
+    assert all("promises glibc 2.17" in line and "needs 2.38" in line for line in found), found
+
+
+@needs_server
+def test_a_program_that_needs_a_library_outside_the_policy_fails():
+    found = _manylinux_tag().problems(AARCH64, REPORT_OUTSIDE_POLICY)
+    assert any("libpython3.12.so.1.0" in line for line in found), found
+    assert any("'linux_aarch64', no manylinux tag" in line for line in found), found
+
+
+@needs_server
+def test_a_tag_of_another_architecture_or_no_program_fails():
+    tags = _manylinux_tag()
+    x86 = "tensorquill_server-0.0.1-py3-none-manylinux_2_17_x86_64.whl"
+    assert any("names x86_64, auditwheel read aarch64" in line for line in tags.problems(x86, REPORT_GOOD))
+    assert tags.problems(AARCH64, {**REPORT_GOOD, "pure": True}) == ["auditwheel finds no program or library in it"]
+    assert tags.problems("tensorquill_server-0.0.1-py3-none-linux_aarch64.whl", REPORT_GOOD) == [
+        "its file name's tag linux_aarch64 is no manylinux tag"]

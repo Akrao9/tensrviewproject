@@ -2,9 +2,10 @@ name: Server wheels
 
 # Builds `tensorquill-server` as Python wheels with maturin: Linux x86_64 and arm64 (tagged
 # manylinux_2_17), macOS arm64, and the fallback wheel every other platform gets. Each wheel is
-# checked, then installed where pip has both it and the fallback to choose from, and installed with
-# the SDK wheel built from the same commit, which must accept it (the `pair` job). So the workflow
-# also runs on a change to the SDK's source, its pyproject.toml or its packaging scripts.
+# checked (a Linux wheel's tag also against what auditwheel reads in its program), then installed
+# where pip has both it and the fallback to choose from, and installed with the SDK wheel built from
+# the same commit, which must accept it (the `pair` job). So the workflow also runs on a change to
+# the SDK's source, its pyproject.toml or its packaging scripts.
 #
 # Nothing here uploads unless the workflow is started by hand with `publish` set. The upload uses
 # PyPI trusted publishing: no token or password is stored in this repository or passed to a job.
@@ -78,6 +79,15 @@ jobs:
           ls -l server/dist
           test "$(ls server/dist/*.whl | wc -l)" -eq 1
           python server/packaging/check_wheel.py wheel server/dist/*.whl ${{ matrix.platform }}
+      - name: auditwheel agrees with the tag
+        # auditwheel reads the program's glibc symbol versions and the libraries it needs, and exits 0 whatever tag
+        # that allows; manylinux_tag.py fails when the file name's tag promises more (an older glibc, another
+        # architecture) or the program needs a library outside the manylinux policy. check_wheel.py's own reading of
+        # the symbol versions is skipped where objdump is missing; this one is not.
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install auditwheel==6.8.2
+          python server/packaging/manylinux_tag.py server/dist/*.whl
       - name: Install and run on glibc 2.17
         # The oldest system the tag promises. The image is the one the wheel was built in, used
         # here only for its old glibc and its Python.

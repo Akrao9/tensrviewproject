@@ -565,3 +565,19 @@ def test_the_wheels_workflow_runs_on_a_change_to_the_sdk_too():
     paths = '["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml"]'
     assert f"  push:\n    branches: [main]\n    paths: {paths}\n" in header
     assert f"  pull_request:\n    paths: {paths}\n" in header
+
+
+
+def test_each_linux_wheel_is_checked_by_auditwheel_against_its_tag():
+    """auditwheel show reads the program's glibc symbol versions and the libraries it needs, and exits 0 whatever tag
+    that allows; `manylinux_tag.py` fails when the file name claims more. It runs on every Linux build, after the
+    wheel's own check and before the wheel is installed or uploaded."""
+    job = wheels_job("build")
+    step = wheels_step("build", "auditwheel agrees with the tag")
+    assert "if: runner.os == 'Linux'" in step
+    assert re.search(r"python -m pip install auditwheel==\d+\.\d+\.\d+\n", step), step
+    assert "python server/packaging/manylinux_tag.py server/dist/*.whl" in step
+    order = [job.index(f"- name: {name}") for name in
+             ("Check the wheel's tag and contents", "auditwheel agrees with the tag", "Install and run on glibc 2.17")]
+    assert order == sorted(order) and job.index("upload-artifact") > order[-1]
+    assert (REPO / "server" / "packaging" / "manylinux_tag.py").is_file()
