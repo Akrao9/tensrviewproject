@@ -157,12 +157,18 @@ class Served:
             self.wait_for(lambda: self.intake_on(), "the judge intake to come on")
 
     def _read(self, stream: Any, into: list[str], stdout: bool) -> None:
-        for line in iter(stream.readline, ""):
-            into.append(line.rstrip("\n"))
-            if stdout and line.startswith("tensorquill-server http on "):
-                self.address = line.split()[-1]
-                self._started.set()
-        self._started.set()
+        """Keeps `stream`'s lines in `into` until the command ends, then closes it (as `JudgedServer._keep`)."""
+        try:
+            for line in iter(stream.readline, ""):
+                into.append(line.rstrip("\n"))
+                if stdout and line.startswith("tensorquill-server http on "):
+                    self.address = line.split()[-1]
+                    self._started.set()
+        except (OSError, ValueError):  # closed under the reader
+            pass
+        finally:
+            stream.close()
+            self._started.set()
 
     def said(self) -> str:
         return "\n".join(["stdout:", *self.out, "stderr:", *self.err])
@@ -284,6 +290,7 @@ class JudgedServer:
             line = self.process.stdout.readline()
             if not line:
                 self.process.wait(30)
+                self.process.stdout.close()
                 raise AssertionError("serve ended before its server listened:\n" + "\n".join(self.err))
             self.out.append(line.rstrip("\n"))
             if line.startswith("tensorquill-server listening on "):
@@ -294,11 +301,16 @@ class JudgedServer:
 
     @staticmethod
     def _keep(stream: Any, into: list[str]) -> None:
+        """Keeps `stream`'s lines in `into` until the command ends, then closes it: a pipe left to the collector is
+        a ResourceWarning, and one whose JudgedServer is still referenced at exit is printed after pytest's last line
+        ("sys:1: ResourceWarning: unclosed file", seen on a Linux runner on Dec 4, 2026)."""
         try:
             for line in iter(stream.readline, ""):
                 into.append(line.rstrip("\n"))
         except (OSError, ValueError):  # closed under the reader
             pass
+        finally:
+            stream.close()
 
     @property
     def server_pid(self) -> int | None:

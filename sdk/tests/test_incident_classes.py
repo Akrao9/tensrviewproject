@@ -231,7 +231,8 @@ def test_the_server_classes_every_incident_and_an_observation_leaves_both_health
     assert (group["class"], group["incident"]["class"]) == ("observation", "observation")
     assert "By class: observation gpu_throttled" in summary
     # A spike on rank 0: unhealthy, with the observation still listed, in both.
-    run.file(0).open("a").write("".join(json.dumps({**r, "rank": 0}) + "\n" for r in twa.steady(120, spike=(100, 9.0))[60:]))
+    with run.file(0).open("a") as file:
+        file.write("".join(json.dumps({**r, "rank": 0}) + "\n" for r in twa.steady(120, spike=(100, 9.0))[60:]))
     run.wait_for(0, twa.steady(120)[-1])
     found = wait_for_reasons(twa, run, "unhealthy", ["incidents", "observations"])
     assert [(r["code"], r["kinds"]) for r in found["reasons"]] == [("incidents", ["grad_spike"]),
