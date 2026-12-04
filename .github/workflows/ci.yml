@@ -616,7 +616,10 @@ jobs:
                   if len(logs) != 1:
                       wrong.append(f"{job}: shard {shard} left {len(logs)} run logs, not 1")
                       continue
-                  last = text(logs[0])[-1] if text(logs[0]) else ""
+                  # pytest's own closing line, not the log's last line: a warning the interpreter prints as it
+                  # exits (an unclosed file, say) comes after it.
+                  closing = [line for line in text(logs[0]) if re.search(r"^=+ .* in \d+(\.\d+)?s\b.*=+$", line)]
+                  last = closing[-1] if closing else ""
                   print(f"  shard {shard}: {last}")
                   outcomes = collections.Counter()
                   for count, outcome in re.findall(r"(\d+) (passed|failed|skipped|xfailed|xpassed|errors?|deselected)", last):
