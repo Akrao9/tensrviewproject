@@ -6417,7 +6417,7 @@ def run_state(
         # A rank whose capture stopped while training went on has no current report, whatever was judged of it
         # before the stop, as the server counts it (Dec 4, 2026; Python judged it before).
         for rank in _capture_stopped_ranks(status):
-            unknown.setdefault(rank, "its capture stopped while training went on: nothing is judged there since")
+            unknown.setdefault(rank, CAPTURE_STOPPED_WHY)
     if unknown:
         # The count and the ranges from every unknown rank; the lowest `LISTED_RANKS` listed and the
         # others counted, as the server's `run_state` writes the reason.
@@ -8036,7 +8036,11 @@ def combine_rank_evidence(
             n: _whole_attempt((per_rank[n].get("detection") or {}).get("report_attempt")) for n in per_rank})
         for number, why in earlier.items():
             unknown[number] = f"{EARLIER_ATTEMPT}: {why}"
-        per_rank = {n: found for n, found in per_rank.items() if n not in earlier}
+        # A rank whose capture stopped while training went on is not judged either (Dec 4, 2026), as `run_state` counts it.
+        stopped = {n for n in _capture_stopped_ranks(status) if n in per_rank and n not in earlier}
+        for number in stopped:
+            unknown[number] = f"{CAPTURE_STOPPED_LOOK}: {CAPTURE_STOPPED_WHY}"
+        per_rank = {n: found for n, found in per_rank.items() if n not in earlier and n not in stopped}
     judged = sorted(per_rank)
     stream = ((list(status["incidents"]) if isinstance(status.get("incidents"), list) else detect_watchdog_incidents(status))
               if status is not None else [])
@@ -8462,7 +8466,7 @@ def _all_ranks_evidence(
                          if isinstance(i, dict) and i.get("check") not in ("flight_recorder", "traincheck")]
             if unchecked:
                 entry["not_checked"] = unchecked
-        elif look["state"] in ("behind", "stale", EARLIER_ATTEMPT) and report:
+        elif look["state"] in ("behind", "stale", EARLIER_ATTEMPT, CAPTURE_STOPPED_LOOK) and report:
             # True when it was written and says nothing of what came after: shown as that, apart from the
             # ranks that are current, and never as the rank's incidents.
             entry["last_report"] = {
@@ -8762,6 +8766,10 @@ def _look_at_ranks(
 # The look state the all-ranks view gives a rank whose report is current with its store while
 # the server's status shows that the job was started again on it (L6, Nov 19, 2026).
 EARLIER_ATTEMPT = "earlier_attempt"
+# The look state it gives a rank whose report is current while the server's status says its capture stopped while
+# training went on (`_capture_stopped_ranks`): not judged, as `run_state` and the server count it (Dec 4, 2026).
+CAPTURE_STOPPED_LOOK = "capture_stopped"
+CAPTURE_STOPPED_WHY = "its capture stopped while training went on: nothing is judged there since"
 
 
 def _earlier_attempt_looks(looks: Mapping[int, Mapping[str, Any]],
@@ -8776,8 +8784,12 @@ def _earlier_attempt_looks(looks: Mapping[int, Mapping[str, Any]],
         return dict(looks)
     attempts = {n: _whole_attempt((look.get("report") or {}).get("attempt"))
                 for n, look in looks.items() if look["state"] == "current"}
-    found = _not_current_by_status(status, attempts)
-    return {n: ({**look, "state": EARLIER_ATTEMPT, "reason": found[n]} if n in found else look)
+    found = {n: (EARLIER_ATTEMPT, why) for n, why in _not_current_by_status(status, attempts).items()}
+    # A rank whose capture stopped while training went on, as `run_state` and the server count it (Dec 4, 2026).
+    for n in _capture_stopped_ranks(status):
+        if n in attempts:
+            found.setdefault(n, (CAPTURE_STOPPED_LOOK, CAPTURE_STOPPED_WHY))
+    return {n: ({**look, "state": found[n][0], "reason": found[n][1]} if n in found else look)
             for n, look in looks.items()}
 
 
