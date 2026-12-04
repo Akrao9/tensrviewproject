@@ -1,13 +1,47 @@
 // A stand-in document, just enough for the page's views to draw into it under Node: elements with attributes,
-// children, text, classes and simple selectors (".a", "tag", "tag.a", "[attr]", and "A B" for a descendant).
+// children, text, classes and simple selectors (".a", "tag", "tag.a", "[attr]", and "A B" for a descendant). What it
+// hands out has only what a browser's has: childNodes and querySelectorAll give a NodeList (length, index, item,
+// forEach, entries, keys, values, iteration; no filter or map), children an HTMLCollection (length, index, item,
+// namedItem, iteration; no forEach), classList a DOMTokenList's add, remove, toggle and contains. Its own lists are
+// private arrays, so code that treats a NodeList as an array fails here as it fails in a browser.
+
+function nodeList(items) {
+  const list = Object.create(null);
+  items.forEach((item, at) => { list[at] = item; });
+  Object.defineProperties(list, {
+    length: { value: items.length },
+    item: { value: (at) => items[at] || null },
+    forEach: { value: (callback, self) => items.forEach((item, at) => callback.call(self, item, at, list)) },
+    entries: { value: () => items.entries() },
+    keys: { value: () => items.keys() },
+    values: { value: () => items.values() },
+    [Symbol.iterator]: { value: () => items[Symbol.iterator]() },
+  });
+  return Object.freeze(list);
+}
+
+function htmlCollection(items) {
+  const list = Object.create(null);
+  items.forEach((item, at) => { list[at] = item; });
+  Object.defineProperties(list, {
+    length: { value: items.length },
+    item: { value: (at) => items[at] || null },
+    namedItem: { value: (name) => items.find((item) => item.getAttribute("id") === name || item.getAttribute("name") === name) || null },
+    [Symbol.iterator]: { value: () => items[Symbol.iterator]() },
+  });
+  return Object.freeze(list);
+}
 
 class FakeNode {
   constructor() {
     this.parentNode = null;
-    this.childNodes = [];
+    this._nodes = [];
+  }
+  get childNodes() {
+    return nodeList(this._nodes);
   }
   get textContent() {
-    return this.childNodes.map((child) => child.textContent).join("");
+    return this._nodes.map((child) => child.textContent).join("");
   }
   set textContent(value) {
     this.replaceChildren(new FakeText(String(value)));
@@ -33,46 +67,46 @@ class FakeElement extends FakeNode {
     super();
     this.tagName = String(tag).toUpperCase();
     this.nodeType = 1;
-    this.attributes = new Map();
+    this._attrs = new Map();
     this.style = {};
     this.hidden = false;
     this.clientWidth = 1000;
     this.listeners = {};
     const element = this;
-    this.classList = {
-      add: (...names) => names.forEach((name) => element._classes().add(name) && element._saveClasses()),
+    this.classList = Object.freeze({
+      add: (...names) => { const set = element._classes(); names.forEach((name) => set.add(name)); element._setClasses(set); },
       remove: (...names) => { const set = element._classes(); names.forEach((name) => set.delete(name)); element._setClasses(set); },
       toggle: (name, on) => { const set = element._classes(); const want = on === undefined ? !set.has(name) : Boolean(on); if (want) set.add(name); else set.delete(name); element._setClasses(set); return want; },
       contains: (name) => element._classes().has(name),
-    };
+    });
   }
   _classes() {
-    return new Set((this.attributes.get("class") || "").split(/\s+/).filter(Boolean));
+    return new Set((this._attrs.get("class") || "").split(/\s+/).filter(Boolean));
   }
   _setClasses(set) {
-    this.attributes.set("class", [...set].join(" "));
+    this._attrs.set("class", [...set].join(" "));
   }
-  _saveClasses() {
-    return true;
+  _elements() {
+    return this._nodes.filter((child) => child instanceof FakeElement);
   }
   setAttribute(name, value) {
-    this.attributes.set(name, String(value));
+    this._attrs.set(name, String(value));
   }
   getAttribute(name) {
-    return this.attributes.has(name) ? this.attributes.get(name) : null;
+    return this._attrs.has(name) ? this._attrs.get(name) : null;
   }
   hasAttribute(name) {
-    return this.attributes.has(name);
+    return this._attrs.has(name);
   }
   removeAttribute(name) {
-    this.attributes.delete(name);
+    this._attrs.delete(name);
   }
   append(...nodes) {
     for (const node of nodes) {
       const child = node instanceof FakeNode ? node : new FakeText(String(node));
-      if (child.parentNode) child.parentNode.childNodes = child.parentNode.childNodes.filter((other) => other !== child);
+      if (child.parentNode) child.parentNode._nodes = child.parentNode._nodes.filter((other) => other !== child);
       child.parentNode = this;
-      this.childNodes.push(child);
+      this._nodes.push(child);
     }
   }
   appendChild(node) {
@@ -80,19 +114,19 @@ class FakeElement extends FakeNode {
     return node;
   }
   replaceChildren(...nodes) {
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
+    for (const child of this._nodes) child.parentNode = null;
+    this._nodes = [];
     this.append(...nodes);
   }
   remove() {
-    if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((other) => other !== this);
+    if (this.parentNode) this.parentNode._nodes = this.parentNode._nodes.filter((other) => other !== this);
     this.parentNode = null;
   }
   get children() {
-    return this.childNodes.filter((child) => child instanceof FakeElement);
+    return htmlCollection(this._elements());
   }
   get childElementCount() {
-    return this.children.length;
+    return this._elements().length;
   }
   get isConnected() {
     return true;
@@ -113,7 +147,7 @@ class FakeElement extends FakeNode {
     const tag = simple.match(/^[a-zA-Z0-9-]+/);
     if (tag && tag[0].toUpperCase() !== this.tagName) return false;
     for (const cls of simple.match(/\.[\w-]+/g) || []) if (!this._classes().has(cls.slice(1))) return false;
-    for (const attr of simple.match(/\[[\w-]+\]/g) || []) if (!this.attributes.has(attr.slice(1, -1))) return false;
+    for (const attr of simple.match(/\[[\w-]+\]/g) || []) if (!this._attrs.has(attr.slice(1, -1))) return false;
     return true;
   }
   _matchesAll(parts) {
@@ -126,11 +160,11 @@ class FakeElement extends FakeNode {
     }
     return true;
   }
-  querySelectorAll(selector) {
+  _all(selector) {
     const parts = selector.trim().split(/\s+/);
     const found = [];
     const walk = (node) => {
-      for (const child of node.children) {
+      for (const child of node._elements()) {
         if (child._matchesAll(parts)) found.push(child);
         walk(child);
       }
@@ -138,8 +172,11 @@ class FakeElement extends FakeNode {
     walk(this);
     return found;
   }
+  querySelectorAll(selector) {
+    return nodeList(this._all(selector));
+  }
   querySelector(selector) {
-    return this.querySelectorAll(selector)[0] || null;
+    return this._all(selector)[0] || null;
   }
 }
 
@@ -148,13 +185,14 @@ export function installFakeDom() {
   const documentElement = new FakeElement("html");
   const doc = {
     documentElement,
+    activeElement: null,
     createElement: (tag) => new FakeElement(tag),
     createElementNS: (namespace, tag) => new FakeElement(tag),
     createTextNode: (text) => new FakeText(text),
     getElementById: () => null,
     visibilityState: "visible",
     addEventListener() {},
-    querySelectorAll: () => [],
+    querySelectorAll: () => nodeList([]),
   };
   globalThis.document = doc;
   globalThis.Node = FakeNode;

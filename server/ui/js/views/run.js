@@ -4,7 +4,7 @@ import { command, h, on, s, SHAPE_WORDS } from "../dom.js";
 import {
   checkedParts, checkedShapes, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentsNote, incidentSentence,
   incidentSpan, isLive, judgedFact, LIVENESS_KINDS, locate, locationText, plural, provenLabel, rankText, ribbonCaptionText, routeHash, serverLines,
-  stepText, verdictLines, judgeHint, lastKnown, ribbonJudged, reportsReadNote, resumeNotches,
+  stepText, verdictLines, judgeHint, lastKnown, ribbonJudged, reportsReadNote, resumeNotches, captionLastKnown,
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
 import { listenReads, loadRun, withReads } from "../run-data.js";
@@ -121,8 +121,15 @@ export function ribbonCaption(target, data, known) {
   if (!caption) return null;
   const resumes = data.attemptsReading ? { notches: resumeNotches(data.attempts), reading: data.attemptsReading } : null;
   const text = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents, omitted: data.summary.ranks_omitted, resumes });
-  caption.textContent = known ? known.lead(text) : text;
+  // The caption is an aria-live region, announced once: while last known it says so without an age, and the age that
+  // counts on each second is in an element beside it, outside the region (logic.captionLastKnown).
+  const words = captionLastKnown(text, known || lastKnown(null, 0));
+  caption.textContent = words.caption;
   caption.setAttribute("data-rest", caption.textContent);
+  const wrap = caption.parentNode;
+  const old = wrap ? wrap.querySelector(".ribbon-age") : null;
+  if (old) old.remove();
+  if (wrap && words.age) wrap.append(h("p", { class: "ribbon-age soft small", "data-last-known": "" }, words.age));
   return caption;
 }
 

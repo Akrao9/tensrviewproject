@@ -33,7 +33,8 @@ export function markLastKnown(target) {
   const walk = (node, live) => {
     for (const child of node.children) {
       const inLive = live || child.hasAttribute("aria-live");
-      const own = child.childNodes.filter((sub) => !sub.children && sub.nodeType !== 1).map((sub) => sub.textContent).join("");
+      // childNodes is a NodeList, not an array: read through Array.from (a text node is nodeType 3).
+      const own = Array.from(child.childNodes).filter((sub) => sub.nodeType === 3).map((sub) => sub.textContent).join("");
       if (!inLive && isLastKnownText(own)) child.setAttribute("data-last-known", "");
       walk(child, inLive);
     }
@@ -43,8 +44,8 @@ export function markLastKnown(target) {
 
 export function retimeLastKnownIn(target, lastGood, now) {
   for (const element of target.querySelectorAll("[data-last-known]")) {
-    for (const text of element.childNodes) {
-      if (!text.children && text.nodeType !== 1) {
+    for (const text of Array.from(element.childNodes)) {
+      if (text.nodeType === 3) {
         const next = retimeLastKnown(text.textContent, lastGood, now);
         if (next !== text.textContent) text.textContent = next;
       }

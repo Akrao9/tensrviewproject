@@ -49,7 +49,7 @@ function assertLastKnown(target, what) {
   const leaves = [];
   const walk = (node) => {
     for (const child of node.children) {
-      const own = child.childNodes.filter((sub) => !sub.children).map((sub) => sub.textContent).join("");
+      const own = Array.from(child.childNodes).filter((sub) => sub.nodeType === 3).map((sub) => sub.textContent).join("");
       if (own) leaves.push(child);
       walk(child);
     }
@@ -137,7 +137,8 @@ export const tests = {
     check(/\(last known, read 30 s ago\)$/.test(target.querySelector(".reports-read").textContent), target.querySelector(".reports-read").textContent);
     const notch = target.querySelector(".notch");
     check(/\(last known, read 30 s ago\)$/.test(notch.getAttribute("aria-label")), notch.getAttribute("aria-label"));
-    check(target.querySelector(".ribbon-caption").textContent.startsWith("Last known, read 30 s ago: "), "the caption with its resume");
+    check(target.querySelector(".ribbon-caption").textContent.startsWith("Last known: "), "the caption with its resume");
+    check(target.querySelector(".ribbon-age").textContent.startsWith("Last known, read 30 s ago"), "the age beside the caption with its resume");
     // An incident's proven label is drawn as when fresh: it says how the kind's rule was tried, nothing of the run's health.
     target = element("div");
     run.draw(target, Object.assign({}, live, { incidents: [{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, proven: "gpu" }] }),
@@ -182,7 +183,7 @@ export const tests = {
     target = element("div");
     const routerKey = L.incidentKeys(server.bodies["./v1/runs/r/incidents"].incidents)[0];
     await incidentView.render(target, { view: "incident", run: "r", key: routerKey }, STAND_IN_CTX, false);
-    const summaryLines = () => target.querySelectorAll(".heatmap-summary li").map((li) => li.textContent);
+    const summaryLines = () => Array.from(target.querySelectorAll(".heatmap-summary li")).map((li) => li.textContent);
     check(summaryLines()[0].startsWith("Router g: 2 experts"), "the fresh heatmap's summary: " + summaryLines()[0]);
     check(target.querySelector(".chart-note").textContent.startsWith("The shaded band"), "the fresh series note");
     incidentView.stale(target, stale);
@@ -242,6 +243,7 @@ export const tests = {
     check(document.activeElement === link, "focus stays");
     check(heading.textContent !== before && /read \d+ min ago/.test(heading.textContent), "the age counts on: " + heading.textContent);
     check(caption.textContent === said, "the live region is not rewritten");
+    check(/read \d+ min ago/.test(token.target.querySelector(".ribbon-age").textContent), "the caption's age, outside the live region, counts on");
     shell.leave();
   },
 
@@ -300,6 +302,59 @@ export const tests = {
     shell.leave();
   },
 
+  async "a view whose last-known drawing throws still gets its trouble line and its retry"() {
+    const main = element("main");
+    let calls = 0;
+    const view = {
+      async render(target, route, ctx) {
+        calls += 1;
+        if (calls === 1) ctx.read(true);
+        else ctx.failedRead({ path: "./v1/runs", status: 503 });
+      },
+      stale() {
+        throw new TypeError("a drawing that fails");
+      },
+    };
+    const shell = makeShell({ main, crumbs: element("ol"), forRoute: () => view, visible: () => true, clock: () => "8:00:00 PM" });
+    const token = await shell.show({ view: "runs" });
+    let thrown = null;
+    try {
+      await shell.refresh();
+    } catch (error) {
+      thrown = error;
+    }
+    check(thrown instanceof TypeError, "the drawing's error is not swallowed");
+    check(!token.trouble.hidden && token.trouble.textContent.startsWith("The server did not answer"), "the trouble line is shown");
+    check(token.timer !== null, "the retry is scheduled");
+    shell.leave();
+  },
+
+  async "a rebuild gives the focus back to the same incident link, or to the view"() {
+    serveRun();
+    server.down = false;
+    const main = element("main");
+    const shell = makeShell({ main, crumbs: element("ol"), forRoute: () => run, visible: () => false, clock: () => "8:00:00 PM" });
+    const token = await shell.show({ view: "run", run: "r" });
+    const link = token.target.querySelector(".incident-row");
+    const href = link.getAttribute("href");
+    link.focus();
+    server.down = true;
+    await shell.refresh();
+    check(document.activeElement !== link && document.activeElement.getAttribute("href") === href, "focus on the same incident after the last-known rebuild");
+    server.down = false;
+    await shell.refresh();
+    check(token.target.querySelector("h1").textContent.startsWith("Unhealthy"), "drawn whole again");
+    check(document.activeElement.getAttribute("href") === href && token.target.contains(document.activeElement), "focus on the same incident after recovery");
+    // An element with no address that is gone: the focus goes to the view, never to the body.
+    const button = element("button");
+    token.target.append(button);
+    button.focus();
+    server.down = true;
+    await shell.refresh();
+    check(document.activeElement === main, "focus on the view's container");
+    shell.leave();
+  },
+
   "views draw marks and live dots only through the view's last-known rule"() {
     const found = [];
     for (const name of files.filter((file) => file !== "common.js")) {
@@ -333,7 +388,8 @@ export const tests = {
     const live = runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9, "active");
     const failed = drawRun(live, { lastGood: Date.now() - 40000 });
     check(failed.lead === "Last known, read 40 s ago: Nothing fired in 1 kind checked over steps 0 to 9.", failed.lead);
-    check(failed.caption.startsWith("Last known, read 40 s ago: "), failed.caption);
+    check(failed.caption === "Last known: Every stored step judged.", failed.caption);
+    check(failed.target.querySelector(".ribbon-age").textContent === "Last known, read 40 s ago.", "the caption's age beside it");
     check(failed.dots === 0, "no live dot while the latest read failed");
   },
 
@@ -474,11 +530,11 @@ export const tests = {
       step: 3, ctx: { current: () => true } });
     await heat.draw(null);
     check(asked[0] === "./v1/runs/r/ranks/0/router?" + L.routerQuery("g", { from: 0, to: 10, points: 1000 - 64 - 8 }), asked[0]);
-    const lines = part.querySelectorAll(".heatmap-summary li").map((li) => li.textContent);
+    const lines = Array.from(part.querySelectorAll(".heatmap-summary li")).map((li) => li.textContent);
     const want = L.heatmapSummary(answers[0], spec);
     check(lines.length === want.length && lines.every((line, at) => line === want[at]), "the summary is logic's: " + lines.join(" | "));
     check(lines.some((line) => line.startsWith("Expert 1 (named by the report): no token on a step")), "the named expert, from 1");
-    const legend = part.querySelectorAll(".heatmap-legend li").map((li) => li.textContent);
+    const legend = Array.from(part.querySelectorAll(".heatmap-legend li")).map((li) => li.textContent);
     check(legend.join("|") === L.heatmapLegend(false).map((item) => item.label).join("|"), legend.join("|"));
     check(part.querySelector("canvas.heatmap-canvas").getAttribute("aria-label") === L.heatmapLabel("g", { first: 0, last: 9 }), "the label");
     check(part.querySelector("h2").textContent === L.heatmapTitle("g"), "the title");

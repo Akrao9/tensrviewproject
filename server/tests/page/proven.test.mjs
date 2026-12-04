@@ -28,7 +28,7 @@ function runData(incidents) {
 }
 
 function labels(target) {
-  return target.querySelectorAll(".proven-label").map((label) => label.textContent);
+  return Array.from(target.querySelectorAll(".proven-label")).map((label) => label.textContent);
 }
 
 export const tests = {
@@ -55,9 +55,9 @@ export const tests = {
       { kind: "update_spike", class: "anomaly", rank: 0, step: 6, proven: "<b>gpu</b>" },
     ];
     run.draw(target, runData(incidents), { view: "run", run: "r" }, null);
-    const rows = target.querySelectorAll(".incident-row");
+    const rows = Array.from(target.querySelectorAll(".incident-row"));
     equal(rows.length, 4, "rows");
-    equal(rows.map((row) => row.querySelectorAll(".proven-label").map((label) => label.textContent)),
+    equal(rows.map((row) => Array.from(row.querySelectorAll(".proven-label")).map((label) => label.textContent)),
       [["caught on a GPU run"], ["rule not yet tried on a planted failure"], [], []]);
     // The label is beside the sentence, in the row's sentence cell.
     equal(rows[0].querySelector(".sentence").textContent, "Gradient spike at step 3caught on a GPU run");
@@ -74,7 +74,7 @@ export const tests = {
   },
 
   "the incident's record leaves the key out of its fields only when the label shows it"() {
-    const named = (incident) => incidentView.fieldsPart(incident).querySelectorAll("dl.fields dt").map((dt) => dt.textContent);
+    const named = (incident) => Array.from(incidentView.fieldsPart(incident).querySelectorAll("dl.fields dt")).map((dt) => dt.textContent);
     const label = L.recordLabel("grad_spike", "proven");
     equal(named({ kind: "grad_spike", step: 3, proven: "gpu" }).includes(label), false, "shown as the label");
     equal(named({ kind: "grad_spike", step: 3, proven: "tpu" }).includes(label), true, "a value with no label stays a field");

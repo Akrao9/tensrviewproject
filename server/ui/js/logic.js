@@ -920,6 +920,7 @@ export function lastKnown(stale, now) {
   return {
     stale: true,
     info: stale,
+    now,
     lead: (text) => "Last known" + age + ": " + text,
     fact: (text) => (text ? text + " (last known" + age + ")" : text),
     mark: (mark) => (mark === "clear" || mark === "live" ? "unknown" : mark),
@@ -931,6 +932,14 @@ export function lastKnown(stale, now) {
 // shell rewrites these each second inside the elements that hold them, never rebuilding the view.
 export function lastKnownAge(lastGood, now) {
   return "read " + ago(lastGood, now);
+}
+
+// A caption that is an aria-live region while last known: the caption says "Last known:" with no age (so it is not
+// announced again as the age moves), and the age is given apart, for an element outside the region.
+export function captionLastKnown(text, known) {
+  if (!known.stale) return { caption: text, age: "" };
+  const info = known.info || {};
+  return { caption: "Last known: " + text, age: typeof info.lastGood === "number" ? "Last known, " + lastKnownAge(info.lastGood, known.now) + "." : "" };
 }
 
 export function isLastKnownText(text) {

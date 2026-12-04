@@ -47,15 +47,38 @@ export function makeShell(options) {
         if (!ctx.current()) return;
         token.failures += 1;
         const wait = retryDelay(token.failures, POLL_MS);
-        // The next good read draws the view whole, whatever it reads.
-        forgetDrawn();
-        if (token.drawn && typeof token.view.stale === "function") token.view.stale(token.target, { lastGood: token.lastGood });
-        trouble(token, error, wait);
+        // The retry and the trouble line come first, so that nothing that fails while the view is drawn again can stop
+        // them; the next good read draws the view whole, whatever it reads.
         schedule(token, wait);
+        forgetDrawn();
+        try {
+          trouble(token, error, wait);
+        } finally {
+          if (token.drawn && typeof token.view.stale === "function") token.view.stale(token.target, { lastGood: token.lastGood });
+        }
       },
       onTeardown: (release) => token.teardowns.push(release),
     };
     return ctx;
+  }
+
+  // Before a view may be rebuilt: what has the focus inside it. After: the focus goes back to the same element if it
+  // is still there, else to the element of the same kind with the same address (a link to the same incident, by its
+  // key in the address), else to the view's own container, so that a rebuild never drops the focus to the body.
+  function focusMark() {
+    const had = document.activeElement;
+    if (!had || had === main || !main.contains(had)) return null;
+    return { tag: String(had.tagName).toLowerCase(), href: had.getAttribute ? had.getAttribute("href") : null };
+  }
+
+  function focusBack(mark) {
+    if (!mark) return;
+    const now = document.activeElement;
+    if (now && now !== main && main.contains(now)) return;
+    const again = mark.href === null ? null
+      : Array.from(main.querySelectorAll(mark.tag)).find((element) => element.getAttribute("href") === mark.href);
+    if (again) again.focus({ preventScroll: true });
+    else if (main.focus) main.focus({ preventScroll: true });
   }
 
   function redrawFreshness(token) {
@@ -86,10 +109,13 @@ export function makeShell(options) {
   async function refresh(token) {
     if (!token.alive || token.reading) return;
     token.reading = true;
+    // A read again rebuilds the view when what it read changed, or after a failure: the focus is given back.
+    const mark = focusMark();
     try {
       await token.view.render(token.target, token.route, token.ctx, token.drawn);
     } finally {
       token.reading = false;
+      if (token.alive) focusBack(mark);
     }
   }
 
