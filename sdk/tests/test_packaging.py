@@ -290,3 +290,18 @@ def test_the_install_helper_reads_a_built_wheels_requirements(tmp_path):
     # A wheel that lost the requirement, or put a platform marker on it, is refused: the two-step install cannot hide it.
     assert listed("dropped.whl", "torch>=2.6").returncode != 0
     assert listed("marked.whl", "torch>=2.6", 'tensorquill-server<0.1,>=0.0.1; sys_platform == "linux"').returncode != 0
+
+
+
+def test_the_installed_pair_check_needs_the_standard_library_only():
+    """`packaging/installed_pair.py` runs under the runner's or a container's bare Python, before anything is
+    installed: an import of anything else (torch, pyarrow, tomli) would fail there before the check began."""
+    import ast
+    import sys
+
+    if sys.version_info < (3, 10):
+        pytest.skip("sys.stdlib_module_names is from Python 3.10")
+    tree = ast.parse((SDK / "packaging" / "installed_pair.py").read_text(encoding="utf-8"))
+    imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level == 0}
+    assert imported - {"__future__"} <= set(sys.stdlib_module_names), imported - set(sys.stdlib_module_names)

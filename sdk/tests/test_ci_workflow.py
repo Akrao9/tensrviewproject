@@ -513,3 +513,55 @@ def test_the_nightly_run_is_not_cancelled_by_a_push_to_main():
     header = ci().split("\njobs:\n", 1)[0]
     group = re.search(r"\nconcurrency:\n(?:  #.*\n)*  group: (.+)\n  cancel-in-progress: true\n", header).group(1)
     assert "github.ref" in group and "github.event_name == 'schedule'" in group, group
+
+
+
+# --------------------------------------------------------------------------------------------------
+# The server wheels' workflow (Dec 3, 2026): each Linux wheel's tag is checked against what auditwheel reads in its
+# program, and the SDK wheel and the server wheels of one commit are installed together and must work as one before
+# anything can be uploaded.
+# --------------------------------------------------------------------------------------------------
+
+
+WHEELS = REPO / ".github" / "workflows" / "server-wheels.yml"
+
+
+def wheels_job(name: str) -> str:
+    jobs = WHEELS.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+    start = jobs.index(f"  {name}:\n")
+    found = re.search(r"\n  [\w-]+:\n", jobs[start + 1:])
+    return jobs[start:start + 1 + found.start()] if found else jobs[start:]
+
+
+def wheels_step(job: str, name: str) -> str:
+    return wheels_job(job).split(f"- name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+
+
+def test_the_wheels_workflow_installs_the_sdk_and_server_wheels_together_before_any_upload():
+    """The `pair` job: the SDK wheel built from the commit and every server wheel made, offered to pip together, on
+    the SDK's floor and its newest Python on Linux and on macOS; publish waits for it. Without the job, a server wheel
+    whose protocol the SDK of the same commit refuses could be built, checked and uploaded."""
+    job = wheels_job("pair")
+    assert re.search(r"\n    needs: \[build, fallback\]\n", job), job
+    for python in ('"3.10"', '"3.14"'):
+        assert f"            python: {python}\n" in job, python
+    assert "runner: macos-15" in job and "runner: ubuntu-latest" in job
+    assert "pattern: wheel-*" in job and "path: server-wheels" in job
+    assert 'python -m build --wheel --outdir "$RUNNER_TEMP/sdk-dist" sdk' in wheels_step("pair", "Build the SDK wheel")
+    run = wheels_step("pair", "The installed SDK and server wheels work together")
+    assert 'test "$(ls server-wheels/*.whl | wc -l)" -eq 4' in run
+    assert "python sdk/packaging/installed_pair.py --server-wheel server-wheels" in run
+    assert '--sdk-wheel "$RUNNER_TEMP"/sdk-dist/tensorquill-*.whl' in run
+    # Nothing of the job's own goes up: fallback, install and publish take every artifact named wheel-*.
+    assert "upload-artifact" not in job
+    assert re.search(r"\n    needs: \[build, fallback, install, pair\]\n", wheels_job("publish"))
+    assert (REPO / "sdk" / "packaging" / "installed_pair.py").is_file()
+
+
+def test_the_wheels_workflow_runs_on_a_change_to_the_sdk_too():
+    """The SDK's half of the protocol (judge.PROTOCOL) and its pin on tensorquill-server are in sdk/src and
+    sdk/pyproject.toml: a change there alone must run the pair job as well."""
+    header = WHEELS.read_text(encoding="utf-8").split("\njobs:\n", 1)[0]
+    paths = '["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml"]'
+    assert f"  push:\n    branches: [main]\n    paths: {paths}\n" in header
+    assert f"  pull_request:\n    paths: {paths}\n" in header

@@ -2,7 +2,9 @@ name: Server wheels
 
 # Builds `tensorquill-server` as Python wheels with maturin: Linux x86_64 and arm64 (tagged
 # manylinux_2_17), macOS arm64, and the fallback wheel every other platform gets. Each wheel is
-# checked, then installed where pip has both it and the fallback to choose from.
+# checked, then installed where pip has both it and the fallback to choose from, and installed with
+# the SDK wheel built from the same commit, which must accept it (the `pair` job). So the workflow
+# also runs on a change to the SDK's source, its pyproject.toml or its packaging scripts.
 #
 # Nothing here uploads unless the workflow is started by hand with `publish` set. The upload uses
 # PyPI trusted publishing: no token or password is stored in this repository or passed to a job.
@@ -14,9 +16,9 @@ name: Server wheels
 on:
   push:
     branches: [main]
-    paths: ["server/**", ".github/workflows/server-wheels.yml"]
+    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml"]
   pull_request:
-    paths: ["server/**", ".github/workflows/server-wheels.yml"]
+    paths: ["server/**", "sdk/src/**", "sdk/pyproject.toml", "sdk/packaging/**", ".github/workflows/server-wheels.yml"]
   workflow_dispatch:
     inputs:
       publish:
@@ -188,12 +190,59 @@ jobs:
             /tmp/venv/bin/python /work/server/packaging/check_wheel.py installed any
           '
 
+  pair:
+    # The SDK wheel built from this commit and the server wheels, installed together in a fresh virtual environment
+    # outside the checkout, must work as one: pip resolves the SDK's tensorquill-server range against the wheels
+    # offered (all four, so pip also chooses the platform's own), then a capture, the command line, serve with the
+    # judge until the read API shows the rank judged, and the MCP server (sdk/packaging/installed_pair.py). It fails
+    # when the SDK's protocol and the binary's differ. Nothing is uploaded from here.
+    name: Installed pair, ${{ matrix.runner }}, Python ${{ matrix.python }}
+    needs: [build, fallback]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            python: "3.10"
+            torch-index: https://download.pytorch.org/whl/cpu
+          - runner: ubuntu-latest
+            python: "3.14"
+            torch-index: https://download.pytorch.org/whl/cpu
+          - runner: macos-15
+            python: "3.12"
+            torch-index: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (v7.0.1)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7 (v7.1.0)
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 (v8.0.2)
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: server-wheels
+      - name: Build the SDK wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir "$RUNNER_TEMP/sdk-dist" sdk
+      - name: The installed SDK and server wheels work together
+        env:
+          TORCH_INDEX_URL: ${{ matrix.torch-index }}
+        run: |
+          test "$(ls server-wheels/*.whl | wc -l)" -eq 4
+          torch=()
+          if [ -n "$TORCH_INDEX_URL" ]; then torch=(--torch-index-url "$TORCH_INDEX_URL"); fi
+          python sdk/packaging/installed_pair.py --server-wheel server-wheels \
+            --sdk-wheel "$RUNNER_TEMP"/sdk-dist/tensorquill-*.whl ${torch[@]+"${torch[@]}"}
+
   publish:
     # Runs only when a person starts the workflow and picks a target. The upload is authorized by
     # PyPI trusted publishing: PyPI checks this repository, this file's name (server-wheels.yml)
     # and the environment name (testpypi or pypi) against the publisher set up on the project.
     name: Publish to ${{ inputs.publish }}
-    needs: [build, fallback, install]
+    needs: [build, fallback, install, pair]
     if: >-
       github.event_name == 'workflow_dispatch' &&
       (inputs.publish == 'testpypi' || (inputs.publish == 'pypi' && github.ref == 'refs/heads/main'))
