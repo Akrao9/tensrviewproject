@@ -601,7 +601,7 @@
    "rules": [
     "I3"
    ],
-   "why": "An incident's `sentence` is a key the intake does not read: a report that gives it to some incidents and not to others is taken, served by GET .../report as given, and by /incidents with the first incident of each kind as it is, also after a restart; a report from a judge without the key reads as before.",
+   "why": "An incident's `sentence` and `proven` are keys the intake does not read: a report that gives them to some incidents and not to others is taken, served by GET .../report as given, and by /incidents with the first incident of each kind as it is, also after a restart; a report from a judge without the keys reads as before.",
    "server": {
     "token": "ok",
     "no_detect": true
@@ -618,12 +618,14 @@
        {
         "kind": "grad_spike",
         "step": 3,
-        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026",
+        "proven": "gpu"
        },
        {
         "kind": "grad_spike",
         "step": 5,
-        "sentence": "Gradient spike at step 5"
+        "sentence": "Gradient spike at step 5",
+        "proven": "gpu"
        },
        {
         "kind": "non_finite",
@@ -642,12 +644,14 @@
        {
         "kind": "grad_spike",
         "step": 3,
-        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026",
+        "proven": "gpu"
        },
        {
         "kind": "grad_spike",
         "step": 5,
-        "sentence": "Gradient spike at step 5"
+        "sentence": "Gradient spike at step 5",
+        "proven": "gpu"
        },
        {
         "kind": "non_finite",
@@ -697,12 +701,14 @@
        {
         "kind": "grad_spike",
         "step": 3,
-        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026"
+        "sentence": "Gradient spike at step 3: the total norm, 41.2, was 37.5\u00d7 its median, most in layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, layers.0.weight, lay\u2026",
+        "proven": "gpu"
        },
        {
         "kind": "grad_spike",
         "step": 5,
-        "sentence": "Gradient spike at step 5"
+        "sentence": "Gradient spike at step 5",
+        "proven": "gpu"
        },
        {
         "kind": "non_finite",

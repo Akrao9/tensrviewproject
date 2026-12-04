@@ -77,6 +77,7 @@ from .evidence_system import (
 )
 # runs.py imports from this module only inside its functions, so this import makes no cycle.
 from .runs import rows_not_newer_note
+from .kind_support import proven_words
 
 OVERLOAD_THRESHOLD = 0.35
 DRIFT_TOLERANCE = 1e-6
@@ -5995,7 +5996,8 @@ def read_server_report(
     # An incident's `sentence` (a judge's report gives each one, `judge.report_from_evidence`) is the line a summary
     # prints for it (`incident_line`), for readers of the server: left out here, so every reader of the report has
     # the incident as `build_evidence` gives it and makes its words from it. A report without the key reads the same.
-    report["incidents"] = [{k: v for k, v in i.items() if k != "sentence"} if isinstance(i, dict) else i
+    # So is its `proven` (how the kind's rule has been proven, `kind_support`), which a reader takes from the kind.
+    report["incidents"] = [{k: v for k, v in i.items() if k not in ("sentence", "proven")} if isinstance(i, dict) else i
                            for i in report["incidents"]]
     if f"rank={report.get('rank')}" != folder.resolve().name or str(report.get("run_id")) != folder.resolve().parent.name:
         return result("unusable", f"incidents.json is for run {report.get('run_id')!r} rank {report.get('rank')!r}, not this folder")
@@ -12583,14 +12585,17 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
             lines.append(f"  The counts of router {moe.get('router')} are {source}.")
         if moe_incident is not None:
             lines += _scalar_lines(moe_incident)
+        lines += _proven_lines("moe_imbalance", "  ")
     starved = _starved_line(evidence)
     if starved is not None:
         lines.append(starved)
+        lines += _proven_lines("starved_experts", "  ")
     for incident in incidents:
         if incident["kind"] not in ("moe_imbalance", "starved_experts"):
             text = _describe(incident)
             lines.append(text or f"Incident at step {incident['step']}: {incident['kind']}")
             lines += _scalar_lines(incident)
+            lines += _proven_lines(incident["kind"], "  ")
     below = below_precision_line(evidence)
     if below:
         lines.append(below)
@@ -12631,6 +12636,14 @@ def incident_summary(evidence: Mapping[str, Any]) -> str:
     if evidence.get("layer_count"):
         lines.append(_legend(evidence))
     return "\n".join([*lines, *notes])
+
+
+def _proven_lines(kind: Any, indent: str) -> list[str]:
+    """The line under an incident that says how its kind's rule has been proven (`kind_support`): a planted failure
+    caught on a GPU run, on CPU only, or not yet tried; none for a kind the table does not hold. Read from the kind,
+    as a report's `proven` is left out by the readers of the evidence (`read_server_report`)."""
+    words = proven_words(kind)
+    return [indent + words] if words else []
 
 
 def incident_line(incident: Mapping[str, Any]) -> str:
@@ -12712,7 +12725,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
             f"On the only judged rank ({_rank_ranges(judged)}):" if only
             else f"Common to all {len(judged)} judged ranks ({_rank_ranges(judged, 8)}):"
         )
-        lines += [f"  - {_group_line(g)}" for g in common]
+        for group in common:
+            lines += [f"  - {_group_line(group)}", *_proven_lines(group["kind"], "    ")]
     if partial:
         lines.append("Only on some ranks:")
         for group in partial[:SUMMARY_PARTIAL_LINES]:
@@ -12720,6 +12734,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
             who = (f"rank {ranks[0]} only" if len(ranks) == 1
                    else f"ranks {_rank_ranges(ranks, 8)} ({len(ranks)} of {len(judged)})")
             lines.append(f"  - {who}: {_group_line(group)}")
+            lines += _proven_lines(group["kind"], "    ")
         rest = partial[SUMMARY_PARTIAL_LINES:]
         if rest:
             kinds: dict[str, int] = {}
@@ -12762,6 +12777,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     for incident in evidence.get("run_incidents", ()):
         text = _describe(incident)
         lines.append(text or f"Incident at step {incident.get('step')}: {incident['kind']}")
+        lines += _proven_lines(incident["kind"], "  ")
     stacks = stopped_stacks_line(evidence.get("stopped_stacks"))
     if stacks:
         lines.append(stacks)

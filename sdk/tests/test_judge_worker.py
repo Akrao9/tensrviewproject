@@ -1,7 +1,7 @@
 """The judge worker against a real server (one-engine contract J2 to J8): `python -m tensorquill serve` over a
 records folder (the folder route), the server as its child and the judge in the command's process. What the server then shows of each rank, through `GET .../report`, `GET .../incidents` and the Python
 store readers, is `build_evidence` on the rank's file, each incident through the read API with the line a summary
-prints for it as `sentence`; the run's cross-rank object in `watchdog.json` is what the
+prints for it as `sentence` and how its kind's rule has been proven as `proven`; the run's cross-rank object in `watchdog.json` is what the
 Python functions give on the files; a resume is one rebuild; a run judged before a restart is not judged again;
 and a kill of the command, its server or both, while the run keeps writing, loses nothing and stores no step
 twice. Each test starts its own command, and is skipped without the binary or pyarrow.
@@ -22,6 +22,7 @@ import pytest
 import tensorquill
 from tensorquill import activation_compare as ac
 from tensorquill import evidence as ev
+from tensorquill import kind_support
 from tensorquill.data_checks import _hashed_steps, _ranks_compared, detect_duplicate_batches
 from tensorquill.identity import MalformedRecordError, is_scalar_record
 
@@ -150,7 +151,11 @@ def _rank_differences(served: Served, run: str, rank: int, file: Path) -> list[s
     said = [i.get("sentence") for i in stored["incidents"]]
     if len(said) != len(own) or said != [ev.incident_line(i) for i in own]:
         found.append(f"{run} rank {rank} GET .../report sentences {said}")
-    bare = [{k: v for k, v in i.items() if k != "sentence"} for i in stored["incidents"]]
+    # And its `proven`, its kind's row of kind_support, which the intake keeps as given, as it keeps `sentence`.
+    proven = [i.get("proven") for i in stored["incidents"]]
+    if proven != [kind_support.proven(i["kind"]) for i in own] or None in proven:
+        found.append(f"{run} rank {rank} GET .../report proven {proven}")
+    bare = [{k: v for k, v in i.items() if k not in ("sentence", "proven")} for i in stored["incidents"]]
     found += differences(ev.json_safe(own), _nulled(bare), f"{run} rank {rank} GET .../report incidents")
     # GET .../incidents: the first incident of each kind, with its sentence as stored.
     code, listed = served.get(f"/v1/runs/{run}/incidents")
@@ -160,6 +165,9 @@ def _rank_differences(served: Served, run: str, rank: int, file: Path) -> list[s
     served_said = {e["kind"]: e.get("sentence") for e in listed.get("incidents", ()) if e.get("rank") == rank}
     if code != 200 or served_said != firsts:
         found.append(f"{run} rank {rank}: GET .../incidents sentences {served_said}, not {firsts}")
+    served_proven = {e["kind"]: e.get("proven") for e in listed.get("incidents", ()) if e.get("rank") == rank}
+    if served_proven != {kind: kind_support.proven(kind) for kind in firsts}:
+        found.append(f"{run} rank {rank}: GET .../incidents proven {served_proven}")
     found += differences({k: want["kind_checks"][k] for k in ev.SERVER_KINDS}, stored["kind_checks"],
                          f"{run} rank {rank} GET .../report kind_checks")
     return found

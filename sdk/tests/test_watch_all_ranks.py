@@ -236,6 +236,7 @@ def test_identical_incidents_on_every_rank_are_one_group_that_names_the_ranks(tm
         "1 distinct incident on 4 of 4 ranks; every rank's report from tensorquill-server is current through step 59.",
         "Common to all 4 judged ranks (0-3):",
         "  - NaN or Inf at step 30 in blk2",
+        "    Rule proven: not yet tried on a planted failure.",
         "By class: invariant non_finite",
     ]
     assert run.server.terminate() == 0
@@ -252,7 +253,7 @@ def test_the_same_fault_with_different_numbers_is_still_one_group_and_says_whose
     assert round(group["incident"]["ratio"]) == 8
     lines = without_count(summary)
     assert lines[2].startswith("  - Gradient spike at step 40: norm 8") and lines[2].endswith("(rank 0's numbers)")
-    assert lines[3:] == ["By class: anomaly grad_spike"]
+    assert lines[3:] == ["    Rule proven: caught a planted failure on a GPU run.", "By class: anomaly grad_spike"]
     assert run.server.terminate() == 0
 
 
@@ -271,6 +272,7 @@ def test_an_incident_on_one_rank_only_is_named_and_the_others_are_listed_as_havi
         "Only on some ranks:",
         # The score's words follow the ratio (rules contract, part 1; wave AD's trial).
         "  - rank 2 only: Gradient spike at step 40: norm 8, 8× the median of recent steps (score 85.8)",
+        "    Rule proven: caught a planted failure on a GPU run.",
         "No incidents on ranks 0-1, 3 (3 of 4 judged).",
         "By class: anomaly grad_spike",
     ]
@@ -304,7 +306,9 @@ def test_the_same_kind_at_the_same_step_naming_different_things_is_two_groups(tm
     assert without_count(summary)[1:] == [
         "Only on some ranks:",
         "  - ranks 0-2 (3 of 4): NaN or Inf at step 30 in blk2",
+        "    Rule proven: not yet tried on a planted failure.",
         "  - rank 3 only: NaN or Inf at step 30 in blk3",
+        "    Rule proven: not yet tried on a planted failure.",
         "By class: invariant non_finite",
     ]
     assert run.server.terminate() == 0
@@ -741,14 +745,15 @@ def test_a_stall_is_one_run_level_incident_and_the_ranks_are_still_judged(tmp_pa
     lines = summary.splitlines()
     assert lines[0] == ("No incidents in the ranks' step records on any of the 3 ranks: every rank's report from"
                         " tensorquill-server is current through step 59.")
-    assert lines[1].startswith("Job stalled after step 59: none of 3 ranks has sent a new step") and len(lines) == 5
+    assert lines[1].startswith("Job stalled after step 59: none of 3 ranks has sent a new step") and len(lines) == 6
+    assert lines[2] == "  Rule proven: caught a planted failure on CPU only."
     # No heartbeats here, so no stacks: said plainly, and no rank is named (row S4).
-    assert lines[2] == ("Stacks: no stopped rank sent its stack, so nothing is said about where they are. Ranks 0-2 sent"
+    assert lines[3] == ("Stacks: no stopped rank sent its stack, so nothing is said about where they are. Ranks 0-2 sent"
                         " no stack (no heartbeat, stopped for less than `stack_seconds`, or unresponsive), so they are"
                         " not compared.")
     assert evidence["stopped_stacks"]["verdict"] == "no_stacks"
-    assert lines[3] == "By class: observation job_stalled (observations claim no failure and do not make the run unhealthy)"
-    assert lines[4] == "6 of 35 kinds checked on all 3 ranks, 29 not configured"
+    assert lines[4] == "By class: observation job_stalled (observations claim no failure and do not make the run unhealthy)"
+    assert lines[5] == "6 of 35 kinds checked on all 3 ranks, 29 not configured"
     assert (stall["class"], evidence["run_state"]["state"]) == ("observation", "unknown")
 
 
@@ -999,12 +1004,14 @@ def test_when_every_rank_has_a_different_incident_the_summary_is_still_a_few_lin
     evidence = json.loads(out.read_text())
     assert len(evidence["incident_groups"]) == 64 and [g["ranks"] for g in evidence["incident_groups"]][:2] == [[0], [1]]
     lines = incident_summary(evidence).splitlines()
-    assert len(lines) == 1 + 1 + ev.SUMMARY_PARTIAL_LINES + 1 + 1 + 1 == 13
+    # Each group listed has the line under it that says how its kind's rule has been proven.
+    assert len(lines) == 1 + 1 + 2 * ev.SUMMARY_PARTIAL_LINES + 1 + 1 + 1 == 21
     assert lines[0] == "64 distinct incidents on 64 of 64 ranks; every rank's report from tensorquill-server is current through step 1999."
-    assert lines[2] == "  - rank 0 only: NaN or Inf at step 100 in blk0" and lines[9] == "  - rank 7 only: NaN or Inf at step 107 in blk7"
-    assert lines[10] == "  - and 56 more distinct incidents on other ranks (non_finite x56); see incident_groups in the evidence file"
-    assert lines[11] == "By class: invariant non_finite"
-    assert re.match(r"\d+ of 35 kinds checked on all 64 ranks, ", lines[12]) and len(lines[12]) < 400, lines[12]
+    assert lines[2] == "  - rank 0 only: NaN or Inf at step 100 in blk0" and lines[16] == "  - rank 7 only: NaN or Inf at step 107 in blk7"
+    assert lines[3] == lines[17] == "    Rule proven: not yet tried on a planted failure."
+    assert lines[18] == "  - and 56 more distinct incidents on other ranks (non_finite x56); see incident_groups in the evidence file"
+    assert lines[19] == "By class: invariant non_finite"
+    assert re.match(r"\d+ of 35 kinds checked on all 64 ranks, ", lines[20]) and len(lines[20]) < 400, lines[20]
     # Common and partial together: ten incidents on every rank and one extra on rank 5 only.
     run = fabricated_run(tmp_path / "g", 64, 2000, template, lambda rank: template["incidents"] + (
         [{"kind": "non_finite", "step": 9, "layers": ["x"], "gradients": []}] if rank == 5 else []))

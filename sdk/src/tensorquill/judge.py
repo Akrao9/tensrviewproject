@@ -12,8 +12,8 @@ child's environment only, passes the server's own lines through unchanged, and r
 this process.
 
 What a report holds (`report_from_evidence`) is what the retired Rust detectors' report held, made from
-`RankJudge.evidence()`, with `"engine": "python"` more, and each incident's `sentence`, which readers of the
-evidence leave out. Read back through `read_server_report` and `_report_evidence` it gives the evidence `build_evidence` gives on the same
+`RankJudge.evidence()`, with `"engine": "python"` more, and each incident's `sentence` and `proven`, which readers
+of the evidence leave out. Read back through `read_server_report` and `_report_evidence` it gives the evidence `build_evidence` gives on the same
 records, but for the keys a report never carried (the per-step samples, the weight trends, the router names
 and sizes and `top_k`, `superseded_rows`, one rank's own `replica`, `memory` in one rank's view) and three
 values a report cannot carry as they are: a NaN or an infinity is `null` (as in the Rust report), a string
@@ -45,6 +45,7 @@ from typing import Any, Iterable, Iterator, Mapping
 
 from . import activation_compare as _ac
 from . import evidence as _ev
+from . import kind_support as _kind_support
 from .jsontext import loads as _json_loads
 from .data_checks import (
     DATA_STALL_STEPS,
@@ -254,12 +255,17 @@ def incident_sentence(incident: Mapping[str, Any]) -> str | None:
 
 
 def _with_sentence(incident: Mapping[str, Any]) -> dict[str, Any]:
-    """The incident as a report carries it: its scalar context made safe (`_context_nulls`) and its `sentence`, made
-    from the evidence's own incident, before any value is made safe for the wire."""
+    """The incident as a report carries it: its scalar context made safe (`_context_nulls`), its `sentence`, made
+    from the evidence's own incident, before any value is made safe for the wire, and its `proven`: how its kind's
+    rule has been proven (`kind_support.proven`: "gpu", "cpu" or "untested"), left out for a kind the table does
+    not hold."""
     out = _context_nulls(dict(incident))
     sentence = incident_sentence(incident)
     if sentence is not None:
         out["sentence"] = sentence
+    proven = _kind_support.proven(incident.get("kind"))
+    if proven is not None:
+        out["proven"] = proven
     return out
 
 
@@ -284,7 +290,8 @@ def report_from_evidence(
 
     The incidents are the evidence's own (with `class`, and `scalars` where a step had them), less any read
     from a status, which a report never holds. Each carries `sentence`: the line a summary prints for it
-    (`incident_sentence`), for a reader of the server, which serves the report as it is stored. A reader of the
+    (`incident_sentence`), for a reader of the server, which serves the report as it is stored, and `proven`, how
+    its kind's rule has been proven (`kind_support`), which readers of the evidence leave out too. A reader of the
     evidence leaves it out (`evidence.read_server_report`): it is made from the incident, so the evidence read back
     is what `build_evidence` gives and a summary of it makes its lines from the incident (the same words, but for
     `moe_imbalance` and `starved_experts`, which one rank's summary tells over several lines). `kind_checks` is the evidence's entry for each kind the report

@@ -50,6 +50,7 @@ from . import compact as _compact
 from . import compare as _compare
 from . import manifest as _manifest
 from . import runs as _runs
+from .kind_support import PROVEN_WORDS, proven
 from .jsontext import loads as _json_loads
 from .identity import MalformedRecordError, check as check_identity, in_file, is_scalar_record
 from .sink import GZIP_SUFFIX, RECORDS_SUFFIX, is_records_path, read_end_marker, read_records, writers_block
@@ -885,10 +886,20 @@ def _delivery_id_hint(wanted: str) -> str:
             f" id. Pass the `mcp_id` the trigger gave beside it (`TENSORQUILL_INCIDENT_MCP_ID`): most likely {made!r}.")
 
 
+def _proven(incident: Mapping[str, Any], meaning: bool = False) -> dict[str, Any]:
+    """How the incident's kind's rule has been proven (`kind_support`: "gpu", "cpu" or "untested"), with its words when
+    `meaning`; nothing for a kind the table does not hold. Taken from the kind, as `class` is."""
+    value = proven(incident.get("kind"))
+    if value is None:
+        return {}
+    return {"proven": value, **({"proven_meaning": PROVEN_WORDS[value]} if meaning else {})}
+
+
 def _brief(entry: Mapping[str, Any]) -> dict[str, Any]:
     incident = entry["incident"]
     out: dict[str, Any] = {
-        "id": entry["id"], "kind": incident.get("kind"), "class": _class_of(incident), "step": incident.get("step"),
+        "id": entry["id"], "kind": incident.get("kind"), "class": _class_of(incident), **_proven(incident),
+        "step": incident.get("step"),
         **_since_start(incident),
         "where": _where(incident),
     }
@@ -1397,7 +1408,8 @@ def get_incident(source: Source, arguments: Mapping[str, Any]) -> dict[str, Any]
             "note": "the stall this id named has changed its kind or step since the trigger fired; this is the run's"
                     " stall as it reads now"} if "looked_up_as" in entry else {}),
         "kind": incident.get("kind"), "class": found,
-        "class_meaning": CLASS_MEANINGS.get(found, CLASS_MEANINGS["unclassified"]), "step": incident.get("step"),
+        "class_meaning": CLASS_MEANINGS.get(found, CLASS_MEANINGS["unclassified"]), **_proven(incident, meaning=True),
+        "step": incident.get("step"),
         **_since_start(incident),
         "where": _where(incident),
     }

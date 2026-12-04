@@ -175,8 +175,9 @@ JUDGE_WORDS = "its reports come from the judge"
 # it, here as long as the judge lets one be (1,000 characters, the last an ellipsis), with text that is not ASCII.
 SENTENCE = ("Gradient spike at step 3: the total norm, 41.2, was 37.5× its median, most in "
             + "layers.0.weight, " * 80)[:999] + "…"
-SENTENCES = [{"kind": "grad_spike", "step": 3, "sentence": SENTENCE},
-             {"kind": "grad_spike", "step": 5, "sentence": "Gradient spike at step 5"},
+# and as `proven`, how the kind's rule has been proven (`kind_support`), a key the intake does not read either.
+SENTENCES = [{"kind": "grad_spike", "step": 3, "sentence": SENTENCE, "proven": "gpu"},
+             {"kind": "grad_spike", "step": 5, "sentence": "Gradient spike at step 5", "proven": "gpu"},
              {"kind": "non_finite", "step": 4}]
 
 CASES = [
@@ -270,9 +271,9 @@ CASES = [
                put(rank=1),
                watchdog(state="unhealthy", unknown_ranks=[])]},
     {"name": "incident_sentences_are_taken_and_served_as_given", "rules": ["I3"],
-     "why": "An incident's `sentence` is a key the intake does not read: a report that gives it to some incidents and"
-            " not to others is taken, served by GET .../report as given, and by /incidents with the first incident of"
-            " each kind as it is, also after a restart; a report from a judge without the key reads as before.",
+     "why": "An incident's `sentence` and `proven` are keys the intake does not read: a report that gives them to some"
+            " incidents and not to others is taken, served by GET .../report as given, and by /incidents with the first incident of"
+            " each kind as it is, also after a restart; a report from a judge without the keys reads as before.",
      "server": {"token": "ok", "no_detect": True},
      "steps": [put(report=report(incidents=SENTENCES)),
                {"do": "report", "rank": 0, "expect": {"status": 200, "last_step": 9, "incidents": SENTENCES}},

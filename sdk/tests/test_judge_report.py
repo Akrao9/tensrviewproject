@@ -574,7 +574,7 @@ def test_an_incident_the_describing_function_cannot_read_is_reported_without_a_s
     report = jd.report_from_evidence({"run_id": "r", "rank": 0, "incidents": [broken, good]}, attempt=1, last_step=4,
                                      steps=5)
     assert [("sentence" in i) for i in report["incidents"]] == [False, True]
-    assert report["incidents"][0] == broken
+    assert {k: v for k, v in report["incidents"][0].items() if k != "proven"} == broken
 
 
 def test_a_report_with_or_without_sentences_reads_back_the_same(tmp_path):
