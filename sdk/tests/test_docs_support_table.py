@@ -54,7 +54,8 @@ def test_the_states_and_the_scope_lines_are_said():
 
 def test_both_pages_state_the_megatron_gradient_limit_as_read_from_its_code():
     """Megatron-LM moves each gradient into `main_grad` and sets `.grad` to None; TensorQuill reads the norm from
-    `main_grad` there, except under the distributed optimizer, and the loss scale stays in a 16-bit weight's: checked
+    `main_grad` there, except under the distributed optimizer, and a 16-bit `main_grad` keeps the loss scale while a
+    float32 one is unscaled and clipped in place: checked
     with a stand-in on CPU, the rest a reading of Megatron's code, not a run, stated beside the support table and in
     the guide's Megatron-LM section."""
     guide = (SDK / "RUN_ON_YOUR_JOB.md").read_text(encoding="utf-8")
@@ -64,6 +65,7 @@ def test_both_pages_state_the_megatron_gradient_limit_as_read_from_its_code():
                       "reads the gradient norm from `main_grad` as", "a `.grad` that is there is",
                       "how many parameters were read", "`session.step()` after `optimizer.step()`",
                       "`zero_grad_buffer()` at the start of the next iteration", "`main_param_sharded`",
-                      "partly reduced and partly this rank's own", "loss scale", "read as 0",
+                      "partly reduced and partly this rank's own", "loss scale", "the same tensor",
+                      "`--grad-reduce-in-bf16`", "read as 0",
                       "not on Megatron, which needs CUDA", "Megatron-LM's code at `4b11b8168`", "not from a run"):
             assert words in text, words
