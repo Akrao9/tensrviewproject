@@ -107,8 +107,11 @@ def test_every_gradient_moved_off_is_said_and_degrades_the_run(auto_step):
     said = _said(records)
     assert sorted(said) == sorted(TRAINED)  # the unused layer is not named
     assert {step for step, _ in said.values()} == {7}  # the second weight check, the first that compares
-    assert all(why == "weight changed with no gradient read at steps 4 to 7 (cleared or moved first)"
-               for _, why in said.values())
+    # With automatic steps the stepping optimizer is known to hold them; without, nothing says which it holds.
+    why = ("weight changed with no gradient read at steps 4 to 7 (cleared or moved first)" if auto_step else
+           "weight changed with no gradient read at steps 4 to 7; whether an optimizer holds it is not known "
+           "(optimizer hooks are off (auto_step=False)), so it may have been changed outside an optimizer")
+    assert all(text == why for _, text in said.values())
     evidence = build_evidence(records)
     checks = evidence["kind_checks"]
     assert checks["grad_spike"]["value"] == "unavailable"
@@ -156,3 +159,286 @@ def test_gradients_read_on_some_steps_only_judge_nothing():
     _move_off(model.b.parameters())
     records = _train(model, auto_step=True, grads=2)
     assert _said(records) == {}
+
+
+# The job's own changes to a weight that gets no gradient: none is a gradient lost, so none is named and the
+# run reads healthy. Each trains with automatic steps and a stock torch optimizer, the way such a loop is
+# usually written. A weight no stepping optimizer holds is not named (the EMA target, the averaged copy);
+# nor is one only the optimizer that ends each step holds when its step is PyTorch's (the codebook in
+# model.parameters(), the unused layer decayed by hand or loaded mid-run), since gradients are read at
+# that step and PyTorch's step leaves a weight with no .grad alone.
+
+
+def _run_own_loop(model: nn.Module, opt: torch.optim.Optimizer, after_step, *, steps: int = STEPS,  # noqa: ANN001
+                  auto_step: bool = True) -> list[dict]:
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, auto_step=auto_step,
+                               heartbeat_seconds=None)
+    torch.manual_seed(1)
+    for step in range(steps):
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        opt.step()
+        if not auto_step:
+            session.step()
+        opt.zero_grad()
+        with torch.no_grad():
+            after_step(step)
+    session.close()
+    return [r for r in sink.records if "step" in r]
+
+
+def _healthy_and_unnamed(records: list[dict]) -> None:
+    assert _said(records) == {}
+    evidence = build_evidence(records)
+    assert evidence["kind_checks"]["grad_spike"]["value"] == "checked"
+    assert evidence["run_state"]["state"] == "healthy"
+
+
+class Online(nn.Module):
+    """An online network and an EMA target of it with requires_grad left on (BYOL, MoCo)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.online = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+        self.target = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.online(x)
+
+
+def test_an_ema_target_is_not_named():
+    torch.manual_seed(0)
+    model = Online()
+    opt = torch.optim.SGD(model.online.parameters(), lr=1e-2)
+
+    def ema(step: int) -> None:
+        for t, o in zip(model.target.parameters(), model.online.parameters()):
+            t.lerp_(o, 0.01)
+
+    _healthy_and_unnamed(_run_own_loop(model, opt, ema))
+
+
+def test_an_averaged_model_held_as_a_submodule_is_not_named():
+    class WithAverage(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.net = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+            self.average = torch.optim.swa_utils.AveragedModel(self.net)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.net(x)
+
+    torch.manual_seed(0)
+    model = WithAverage()
+    opt = torch.optim.SGD(model.net.parameters(), lr=1e-2)
+    _healthy_and_unnamed(_run_own_loop(model, opt, lambda step: model.average.update_parameters(model.net)))
+
+
+class Quantizer(nn.Module):
+    """A codebook updated by EMA, the output passed straight through, so the codebook gets no gradient."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.encode, self.decode = nn.Linear(4, 3), nn.Linear(3, 2)
+        self.codebook = nn.Embedding(5, 3)
+        self.last: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        z = self.encode(x)
+        index = torch.cdist(z.detach(), self.codebook.weight.detach()).argmin(dim=1)
+        self.last = (z.detach(), index)
+        return self.decode(z + (self.codebook(index) - z).detach())
+
+
+def test_an_ema_codebook_is_not_named():
+    torch.manual_seed(0)
+    model = Quantizer()
+    opt = torch.optim.Adam(model.parameters(), lr=1e-2)  # the codebook too, as model.parameters() gives it
+
+    def ema(step: int) -> None:
+        z, index = model.last
+        for code in index.unique():
+            model.codebook.weight[code].lerp_(z[index == code].mean(dim=0), 0.1)
+
+    _healthy_and_unnamed(_run_own_loop(model, opt, ema))
+
+
+def test_weight_decay_by_hand_on_unused_parameters_is_not_named():
+    model = _net()
+    opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+    _healthy_and_unnamed(_run_own_loop(model, opt, lambda step: [p.mul_(0.99) for p in model.unused.parameters()]))
+
+
+def test_an_ema_target_without_automatic_steps_is_named_as_not_known():
+    # auto_step=False: which parameters an optimizer holds is not known, so the check is not passed as made.
+    torch.manual_seed(0)
+    model = Online()
+    opt = torch.optim.SGD(model.online.parameters(), lr=1e-2)
+
+    def ema(step: int) -> None:
+        for t, o in zip(model.target.parameters(), model.online.parameters()):
+            t.lerp_(o, 0.01)
+
+    records = _run_own_loop(model, opt, ema, auto_step=False)
+    said = _said(records)
+    assert sorted(said) == ["target.0.bias", "target.0.weight", "target.2.bias", "target.2.weight"]
+    assert all("whether an optimizer holds it is not known" in why for _, why in said.values())
+    evidence = build_evidence(records)
+    assert evidence["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert evidence["run_state"]["state"] == "degraded"
+
+
+def test_a_weight_changed_by_hand_under_a_step_of_its_own_is_named():
+    # The optimizer's step is not PyTorch's: it could read the gradient from elsewhere, so a weight it holds
+    # that changed with no gradient read is named, the unused layer decayed by hand included.
+    model = _net()
+    opt = MovedGradSGD(model.parameters())
+    records = _run_own_loop(model, opt, lambda step: [p.mul_(0.99) for p in model.unused.parameters()])
+    assert sorted(_said(records)) == ["unused.bias", "unused.weight"]
+
+
+def test_a_state_loaded_mid_run_that_changes_an_unused_parameter_is_not_named():
+    model = _net()
+    opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+
+    def load(step: int) -> None:
+        if step == 9:
+            state = {k: v.clone() for k, v in model.state_dict().items()}
+            state["unused.weight"] += 1.0
+            model.load_state_dict(state)
+
+    _healthy_and_unnamed(_run_own_loop(model, opt, load))
+
+
+class Gan(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.generator = nn.Sequential(nn.Linear(2, 8), nn.ReLU(), nn.Linear(8, 4))
+        self.critic = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 1))
+
+
+GENERATOR = ["generator.0.bias", "generator.0.weight", "generator.2.bias", "generator.2.weight"]
+
+
+def _gan(n_critic: int, iterations: int) -> list[dict]:
+    """The critic's optimizer steps first, so its step ends each step and gradients are read there; the
+    generator's optimizer steps after it and its loop clears the generator's gradients before the next."""
+    torch.manual_seed(0)
+    model = Gan()
+    o_critic = torch.optim.Adam(model.critic.parameters(), lr=1e-3)
+    o_generator = torch.optim.Adam(model.generator.parameters(), lr=1e-3)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    for _ in range(iterations):
+        for _ in range(n_critic):
+            fake = model.generator(torch.randn(8, 2)).detach()
+            (model.critic(fake).mean() - model.critic(torch.randn(8, 4)).mean()).backward()
+            o_critic.step()
+            o_critic.zero_grad()
+        (-model.critic(model.generator(torch.randn(8, 2))).mean()).backward()
+        o_generator.step()
+        o_generator.zero_grad()
+        o_critic.zero_grad()
+    session.close()
+    return [r for r in sink.records if "step" in r]
+
+
+@pytest.mark.parametrize(("n_critic", "iterations"), [(1, STEPS), (5, 4)])
+def test_a_gan_generator_stepped_after_the_read_is_named(n_critic, iterations):
+    # The generator's optimizer is not the one whose step ends each step, so its parameters had no
+    # gradient when gradients were read and are named: the gradient check could not be made for them.
+    records = _gan(n_critic, iterations)
+    said = _said(records)
+    assert sorted(said) == GENERATOR
+    assert build_evidence(records)["kind_checks"]["grad_spike"]["value"] == "unavailable"
+
+
+def test_a_layer_two_optimizers_share_is_read_at_each_of_their_steps():
+    # The shared layer b is held by both optimizers. Each clears its gradients after its step, so each step
+    # after a backward ends a step of its own and gradients are read there: nothing goes unread or is named.
+    model = _net()
+    first = torch.optim.SGD([*model.a.parameters(), *model.b.parameters()], lr=1e-2)
+    second = torch.optim.SGD([*model.b.parameters(), *model.c.parameters()], lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    for _ in range(STEPS):
+        model.b(torch.relu(model.a(torch.randn(8, 4)))).pow(2).mean().backward()
+        first.step()
+        first.zero_grad()
+        model.c(torch.relu(model.b(torch.randn(8, 8)))).pow(2).mean().backward()
+        second.step()
+        second.zero_grad()
+    session.close()
+    _healthy_and_unnamed([r for r in sink.records if "step" in r])
+
+
+def test_a_lead_replaced_between_checks_exempts_nothing():
+    # Gradients are moved off throughout. Steps 0 to 5 step on them with a step of its own; from step 6 a
+    # PyTorch optimizer, made anew, ends the steps and, finding no .grad, leaves the weights alone. The
+    # weights changed at steps 4 and 5 with their gradients unread, so they are named at the check at step 7,
+    # though the optimizer there is PyTorch's: the one at the check before was not.
+    model = _net()
+    trained = [p for name, p in model.named_parameters() if not name.startswith("unused")]
+    _move_off(trained)
+    opt = MovedGradSGD(trained)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    for step in range(STEPS):
+        if step == 6:
+            opt = torch.optim.SGD(trained, lr=1e-2)
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        opt.step()
+        opt.zero_grad()
+        for p in trained:
+            p.moved_grad.zero_()
+    session.close()
+    said = _said([r for r in sink.records if "step" in r])
+    assert sorted(said) == sorted(TRAINED)
+    assert {step for step, _ in said.values()} == {7}
+
+
+def test_a_pytorch_optimizer_made_anew_mid_run_still_exempts_its_weights():
+    # Both optimizers step with PyTorch's own step, so the unused layer decayed by hand is not named across
+    # the change.
+    model = _net()
+    opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    for step in range(STEPS):
+        if step == 6:
+            opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        opt.step()
+        opt.zero_grad()
+        with torch.no_grad():
+            for p in model.unused.parameters():
+                p.mul_(0.99)
+    session.close()
+    _healthy_and_unnamed([r for r in sink.records if "step" in r])
+
+
+def test_a_weight_the_ending_optimizer_shares_with_another_is_named():
+    # ends_step=second: the second optimizer's step ends each step and gradients are read there. The first
+    # steps a and b and clears their gradients before that, so b, which the second holds too, had no gradient
+    # at the read though the first stepped it on one: it is named with a, and not taken as read at the step.
+    model = _net()
+    first = torch.optim.SGD([*model.a.parameters(), *model.b.parameters()], lr=1e-2)
+    second = torch.optim.SGD([*model.b.parameters(), *model.c.parameters()], lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None,
+                               ends_step=second)
+    torch.manual_seed(1)
+    for _ in range(STEPS):
+        model.b(torch.relu(model.a(torch.randn(8, 4)))).pow(2).mean().backward()
+        first.step()
+        first.zero_grad()
+        model.c(torch.randn(8, 8)).pow(2).mean().backward()
+        second.step()
+        second.zero_grad()
+    session.close()
+    said = _said([r for r in sink.records if "step" in r])
+    assert sorted(said) == ["a.bias", "a.weight", "b.bias", "b.weight"]

@@ -2851,6 +2851,32 @@ class Session:
         unheld = [name for name, p in zip(self.param_names, self._params) if id(p) not in held]
         return {"state": "known", "unheld": unheld, "unheld_count": len(unheld)}
 
+    def _weight_seen_now(self) -> dict[str, Any]:
+        """What a weight check keeps for the writer (`_decode`): the ownership and dtypes the record says, the
+        16-bit names, and, for `_moved_without_grad` (no record carries it), `read_at_step`: the names of the
+        parameters only the optimizer whose step ends each step holds, when its step is PyTorch's own
+        (`_torch_step`) and steps are counted from it (`auto_step`). Gradients are read at that optimizer's step, and a PyTorch optimizer leaves a
+        parameter with no `.grad` as it was, so such a parameter that had no gradient there and changed was
+        changed by something else. On the training thread, at weight checks only: one pass over the stepping
+        optimizers' parameter lists, no device work."""
+        lead = None
+        read_at_step: frozenset[str] = frozenset()
+        try:
+            lead = self._lead() if self._lead is not None else None
+            if self.auto_step and lead is not None and _torch_step(type(lead)):
+                others: set[int] = set()
+                for optimizer, (owned, _) in list(self._owned.items()):
+                    if owned and optimizer is not lead:
+                        others.update(id(p) for group in optimizer.param_groups for p in group["params"])
+                mine = {id(p) for group in lead.param_groups for p in group["params"]}
+                read_at_step = frozenset(
+                    name for name, p in zip(self.param_names, self._params) if id(p) in mine and id(p) not in others
+                )
+        except Exception:  # noqa: BLE001
+            read_at_step = frozenset()
+        return {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit,
+                "read_at_step": read_at_step}
+
     def _should_record_grads(self) -> bool:
         # Weight checks need the step's gradient norms, so they also turn gradients on. So does
         # the update size: its rule reads the rise of the total gradient norm before clipping,
@@ -3174,8 +3200,7 @@ class Session:
             self._grad_ring()[len(self._steps) - 1, :, 2:].copy_(self._grad[:, 2:])
             self._grad[:, 2:].zero_()
             self._mark_held("grad")
-            self._ring_weight_seen[-1] = {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes,
-                                          "sixteen": self._weight_16bit}
+            self._ring_weight_seen[-1] = self._weight_seen_now()
         if first and self._probe_fn is not None and self._ring_probe[-1] is not None:
             # The probe ran when the lead ended the step, before any follower was known: it runs
             # again once every optimizer of this iteration has stepped. Later probes wait (`_commit`).
@@ -3448,7 +3473,18 @@ class Session:
     ) -> dict[int, dict[str, str]]:
         """Parameters whose weight changed between two weight checks while no gradient was there at any
         step between them that read gradients, by the index of the record of the later check, for
-        `grads_not_read`. Such a gradient was cleared or moved before it was read: a loop that calls
+        `grads_not_read`. Where the later check knows which parameters an optimizer that has stepped holds
+        (`optimizer_ownership` "known", under `auto_step`), only those are named: a weight no optimizer holds
+        that changes is moved by the job's own code (an EMA target or codebook, an averaged copy, a decay by
+        hand, a state loaded mid-run), not by a step whose gradient went unread. Where it is not known
+        (`auto_step=False`, or no stepping optimizer holds this model's parameters, as under DeepSpeed ZeRO),
+        every such parameter is named, with a reason that says ownership was not known and the weight may
+        have been changed outside an optimizer: the gradient check could not be made for it, and it is not
+        passed as made. Nor is a parameter held only by the optimizer whose step ends each step named, when
+        that step is PyTorch's own, at both checks (`read_at_step`, `_weight_seen_now`): gradients are read at
+        its step, and it leaves a parameter with no `.grad` alone.
+        A parameter held by an optimizer whose step is its own, or by another optimizer too, that gets no
+        gradient and is changed by the job's own code is still named. A gradient that was there and is gone was cleared or moved before it was read: a loop that calls
         `session.step()` after `zero_grad()`, or a framework that adds `param.grad` into another tensor
         and sets it to None after backward, where that tensor is not a `main_grad` `record_grads` reads
         (`_main_grad`); a gradient read from `main_grad` counts as one read. A parameter that gets no gradient for a normal reason (unused in the
@@ -3476,17 +3512,33 @@ class Session:
                     continue
                 since, said = state["since"], state["said"]
                 if state["every"] and since is not None:
+                    seen = weight_seen[i] if isinstance(weight_seen[i], dict) else {}
+                    ownership = seen.get("ownership") or {}
                     # Short: the evidence's reason joins one for each parameter named.
-                    why = f"weight changed with no gradient read at steps {since + 1} to {step} (cleared or moved first)"
+                    why = f"weight changed with no gradient read at steps {since + 1} to {step}"
+                    if ownership.get("state") == "known":
+                        unheld = set(ownership.get("unheld") or ())
+                        # Read at that step at both checks, so through the interval (`_weight_seen_now`).
+                        unheld |= (seen.get("read_at_step") or frozenset()) & (state.get("read_at_step") or frozenset())
+                        why += " (cleared or moved first)"
+                    else:
+                        unheld = set()
+                        why += (
+                            "; whether an optimizer holds it is not known "
+                            f"({ownership.get('reason', 'no optimizer ownership recorded')}), "
+                            "so it may have been changed outside an optimizer"
+                        )
                     moved = {
                         name: why for name, row in zip(names, rows)
                         if row[3] == 0 and name not in state["had"] and name not in said
-                        and name not in self._grad_why_written
+                        and name not in self._grad_why_written and name not in unheld
                     }
                     if moved:
                         said.update(moved)
                         found[i] = moved
+                seen_now = weight_seen[i] if isinstance(weight_seen[i], dict) else {}
                 state["had"], state["every"], state["since"] = set(), True, step
+                state["read_at_step"] = seen_now.get("read_at_step") or frozenset()
             return found
         except Exception:  # noqa: BLE001
             return {}
@@ -4711,10 +4763,7 @@ class Session:
             self._grad_ring()[row].copy_(self._grad)
             self._grad.zero_()
         self._ring_grad_seen.append(self._grads_recorded)
-        self._ring_weight_seen.append(
-            {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit}
-            if weights_checked else False
-        )
+        self._ring_weight_seen.append(self._weight_seen_now() if weights_checked else False)
         if self._clip_unread is not None:
             # A norm given this step held no values (`record_grad_norm`): a total without it would be wrong, so the
             # step has no `clip_grad_norm`.
@@ -7134,6 +7183,16 @@ def _own_step(cls: type) -> bool:
         return False
     inherited = next((vars(base)["step"] for base in cls.__mro__[1:] if "step" in vars(base)), None)
     return inherited is None or _bare_step(step) is not _bare_step(inherited)
+
+
+def _torch_step(cls: type) -> bool:
+    """Whether an optimizer of class `cls` steps with PyTorch's own `step` (`torch.optim`'s, inherited or not):
+    such a step reads each parameter's `.grad` and leaves one whose `.grad` is None as it was. A class with a
+    step of its own (`_own_step`) outside `torch.optim` may read the gradient from elsewhere."""
+    for klass in cls.__mro__:
+        if _own_step(klass):
+            return klass.__module__.startswith("torch.optim.")
+    return False
 
 
 def _not_adam(optimizer: Any) -> str | None:
