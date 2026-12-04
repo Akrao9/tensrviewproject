@@ -334,7 +334,7 @@ export const tests = {
         const { labels } = L.heatmapRowLabels(rows, featured, 12);
         if (!labels.some((label) => label.expert === first && label.named)) throw new Error(what + ": expert " + first + " is not labelled");
         labels.forEach((a, i) => labels.forEach((b, j) => {
-          if (i < j && Math.abs(a.y - b.y) < 12) throw new Error(what + ": labels " + a.expert + " and " + b.expert + " overlap");
+          if (i < j && Math.abs(a.y - b.y) < 12 - 1e-6) throw new Error(what + ": labels " + a.expert + " and " + b.expert + " overlap");
         }));
         const at = painted.find((place) => place.row === own);
         equal(L.heatmapRowAt(painted, (at.top + at.bottom) / 2).first, first - 1);
@@ -352,6 +352,25 @@ export const tests = {
     }
     if (text.includes("Expert 100 ") || lines.length > 20) throw new Error("the summary lists named experts past the cap: " + lines.length);
     if (!L.heatmapLegend(false, layout.band, true).some((item) => item.tick)) throw new Error("the mark at the left in the legend");
+  },
+
+  "eight adjacent featured rows are each labelled at every screen's pixels, though their y are sums of fractions"() {
+    // 512 experts, the report naming experts 15 to 22 first and hundreds after them: the featured rows are adjacent,
+    // 12 pixels tall, each 12 pixels from the next only up to a float's last digit.
+    const spec = L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [15], dead: Array.from({ length: 300 }, (_, at) => at + 16) });
+    for (const ratio of [1, 1.5, 2, 3]) {
+      const layout = L.heatmapRows(512, spec, 360, ratio);
+      equal(layout.featured, [15, 16, 17, 18, 19, 20, 21, 22]);
+      const own = layout.rows.filter((row) => row.own);
+      if (own.length !== 8 || own.some((row, at) => at > 0 && row.first !== own[at - 1].first + 1 || row.height !== 12)) {
+        throw new Error("ratio " + ratio + ": the featured rows are not 8 adjacent rows 12 pixels tall");
+      }
+      const { labels, unlabelled } = L.heatmapRowLabels(layout.rows, layout.featured, 12);
+      const named = labels.filter((label) => label.named).map((label) => label.expert);
+      if (named.join() !== layout.featured.join() || unlabelled.length) {
+        throw new Error("ratio " + ratio + ": labelled " + named + ", unlabelled " + unlabelled);
+      }
+    }
   },
 
   "the named are ranked by what the report says of them, and a label too close to another is left to the summary"() {

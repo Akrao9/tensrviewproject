@@ -1850,7 +1850,11 @@ export function heatmapRowAt(painted, y) {
 
 // The rows labelled: each featured expert's in the report's order, then the first expert's and the last's; a label
 // that would come closer than `gap` pixels to one kept is left out (`unlabelled` names the featured ones, which the
-// summary names in words). `rows` and `featured` are heatmapRows'.
+// summary names in words). `rows` and `featured` are heatmapRows'. Two labels exactly `gap` apart are both kept:
+// a row's y is a sum of fractional heights, so two adjacent rows 12 pixels tall can be 11.999999999 apart (512 experts
+// at a ratio of 1.5 or more), and LABEL_SLACK, far under a screen pixel, keeps that from dropping a label.
+const LABEL_SLACK = 1e-6;
+
 export function heatmapRowLabels(rows, featured, gap) {
   const labels = [];
   const unlabelled = [];
@@ -1861,7 +1865,7 @@ export function heatmapRowLabels(rows, featured, gap) {
     const row = all.find((r) => expert - 1 >= r.first && expert - 1 <= r.last);
     if (!row || labels.some((k) => k.expert === expert)) continue;
     const y = row.y + row.height / 2;
-    if (labels.some((k) => Math.abs(k.y - y) < gap)) {
+    if (labels.some((k) => Math.abs(k.y - y) < gap - LABEL_SLACK)) {
       if (own) unlabelled.push(expert);
       continue;
     }
