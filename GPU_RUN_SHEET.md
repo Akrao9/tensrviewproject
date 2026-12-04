@@ -195,7 +195,7 @@ run() { name=$1; shift; echo "$ $*" > $OUT/$name.log; "$@" >> $OUT/$name.log 2>&
 
 `$OUT/` (`tensorquill-out/v1-gpu-<revision>/` at the repository root; `.gitignore` has `tensorquill-out/`) on the GPU machine: one `<name>.log` and one folder per name below, `RESULTS.txt` with each name's exit status, and a first file `ENVIRONMENT.txt` holding the output of the "Before anything" lines. Each new harness also writes a small result file under its `--out` (`gate.json`, `paired_dtype.json`, `coverage.json`, `system.json`, `result.json`, `tensorquill_comparison.json`). The folder is copied back whole. Nothing is entered in the bug list or the benchmarks file except from it. Each claim made from it carries: command, hardware, PyTorch and CUDA versions, the raw capture, the expected outcome, the observed outcome.
 
-## 0. Smoke first: the branches that have never run
+## 0. Smoke first: each branch before its scored run
 
 Before anything expensive. Results go to `$OUT/smoke/` and are **never scored**: a smoke line shows only that a branch starts, loads what it needs and writes its files on this machine. If one stops, fix the environment (or report the harness) before the scored runs; do not read a result from it. None of these branches could run on the Mac without installing, downloading or CUDA. On the A100 at `a2e652d`, five of the six single-GPU smoke lines that ran exited 0; `smoke-gate-granite` exited 1 (every arm, capture off too, stopped in CUDA-graph recording). The multi-GPU lines of groups 3, 5 and 6 have their own records or none (the bug list's section 18 for the two-GPU set).
 
@@ -217,13 +217,13 @@ python -c "import pynvml; pynvml.nvmlInit(); print(pynvml.nvmlSystemGetDriverVer
 python -c "import torch, tensorquill, lm_resiliency; print(torch.__version__, torch.version.cuda, tensorquill.__file__)" | tee $OUT/smoke/fault-injection-env.txt
 run smoke-fi-seeded     python examples/seeded_failures.py --case both --out $OUT/smoke/fi-seeded
 python -c "import sys; sys.path.insert(0, 'examples'); import fault_injection_check_entry as e, json; print(json.dumps(e.environment(), indent=1))" | tee $OUT/smoke/fault-injection-environment.txt
-# 6. back in the first environment: the framework branches that have never run, short
+# 6. back in the first environment: the framework branches, short (Lightning FSDP and the `Trainer` under DDP ran on two L40S at `ec089de`)
 run smoke-lightning-fsdp python examples/lightning_check.py --out $OUT/smoke/lightning-fsdp --devices 2 --strategy fsdp --fsdp-wrap blocks --steps 100 --seed-step 60
 run smoke-trainer-ddp    torchrun --nproc-per-node 2 --master-port 29551 examples/trainer_ddp_check.py --out $OUT/smoke/trainer-ddp --steps 120 --seed-step 60 --log-every 10 --probe-every 40
 run smoke-trainer-ddp-control torchrun --nproc-per-node 2 --master-port 29552 examples/trainer_ddp_check.py --out $OUT/smoke/trainer-ddp-control --steps 120 --seed-step 60 --log-every 10 --probe-every 40 --control
 run smoke-megatron       python examples/megatron_routing_check.py --out $OUT/smoke/megatron
 run smoke-loader-delay   python examples/loader_delay_check.py --out $OUT/smoke/loader-delay --rounds 1
-# 7. one GPU, new since Nov 22 (never run on a GPU); the last in the second environment of section 2
+# 7. one GPU, new since Nov 22 (first run on a GPU on Dec 2 and 3, 2026: see "Colab, one GPU: the cells"); the last in the second environment of section 2
 run smoke-overhead       python examples/overhead_harness.py --out $OUT/smoke/overhead --model toy --rounds 2 --warmup 50 --steps 50
 run smoke-pinned-flush   python examples/pinned_flush_check.py --out $OUT/smoke/pinned-flush --rounds 1
 run smoke-token-entropy  python examples/overhead_harness.py --out $OUT/smoke/token-entropy --model granite --arm-set token_entropy --rounds 1 --warmup 50 --steps 50

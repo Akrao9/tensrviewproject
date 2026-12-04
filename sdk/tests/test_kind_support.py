@@ -64,19 +64,27 @@ def test_every_row_but_an_untested_one_quotes_what_it_rests_on_and_each_phrase_i
                 if path.startswith("sdk/examples/") or not (ROOT / path).is_file():
                     continue
                 for said in _sentences_around(phrase, (ROOT / path).read_text(encoding="utf-8")):
-                    if any(re.search(pattern, said, re.I) for pattern in NOT_ON_A_GPU):
+                    if _says_not_on_a_gpu(said):
                         wrong.append((kind, path, "a gpu row quoting a sentence that says it did not run there", said))
     assert wrong == []
 
 
-# Words that say a thing did not run on a GPU: a negation before "on a GPU", "never run", "CPU only", or "not run",
-# "not tested" or "not verified" followed by a GPU's name, within one sentence or table cell.
+# Words that say a thing did not run on a GPU, within one sentence or table cell: a negation before "on a GPU" (or on
+# an A100, an L40S, any GPU), "never run", "yet to run", "CPU only" or "CPU-only", "untried" beside a GPU's name, or
+# "not run", "not tested" or "not verified" followed by one.
+GPU_NAMES = r"(?:GPUs?|A100|L40S|CUDA|NCCL|RTX PRO 6000)"
 NOT_ON_A_GPU = (
-    r"\b(?:not|never|none|nothing|neither)\b[^.;|]{0,80}?\bon (?:a|any|the|one) GPU\b",
+    r"\b(?:not|never|none|nothing|neither)\b[^.;|]{0,80}?\bon (?:a|an|any|the|one) " + GPU_NAMES + r"\b",
     r"\bnever (?:been )?run\b",
-    r"\bCPU only\b",
-    r"\bnot (?:yet )?(?:been )?(?:run|tested|verified)\b[^.;|]{0,40}?(?:GPU|A100|L40S|CUDA|NCCL|RTX PRO 6000)",
+    r"\byet to (?:be )?run\b",
+    r"\bCPU[- ]only\b",
+    r"\buntried\b[^.;|]{0,60}?" + GPU_NAMES + "|" + GPU_NAMES + r"[^.;|]{0,60}?\buntried\b",
+    r"\bnot (?:yet )?(?:been )?(?:run|tested|verified)\b[^.;|]{0,40}?" + GPU_NAMES,
 )
+
+
+def _says_not_on_a_gpu(sentence):
+    return any(re.search(pattern, sentence, re.I) for pattern in NOT_ON_A_GPU)
 
 
 def _sentences_around(phrase, text):
@@ -90,6 +98,22 @@ def _sentences_around(phrase, text):
         found.append(text[before + 1:min(after, default=len(text))])
         start = text.find(phrase, start + 1)
     return found
+
+
+@pytest.mark.parametrize("said, flagged", [
+    ("Not run on a GPU; tested on CPU only", True),
+    ("the replica check has not run on any GPU", True),
+    ("The script's CUDA path is untried on a GPU", True),
+    ("a CPU-only check of the rule", True),
+    ("the hang check has yet to run on an L40S", True),
+    ("The NCCL path has never run", True),
+    ("but not against a planted failure of their own kind on a GPU", True),
+    ("Run on a GPU on Nov 24, 2026 (`ec089de`), not since: two ranks over NCCL", False),
+    ("Run on a GPU: `routing-entropy` found the seeded collapse at step 250, and `compile-gate-toy` showed no graph break,"
+     " recompile or CUDA-graph skip with both on", False),
+])
+def test_the_words_that_say_a_thing_did_not_run_on_a_gpu(said, flagged):
+    assert _says_not_on_a_gpu(said) is flagged
 
 
 @pytest.mark.parametrize("change", [

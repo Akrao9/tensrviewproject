@@ -1,4 +1,5 @@
-"""Gate 2's two seeded failures that no GPU run had planted yet: a gradient spike and stalled weights.
+"""Gate 2's two seeded failures, a gradient spike and stalled weights, which no GPU run had planted before this script.
+Its cases exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and at `89a1884` (Dec 2, 2026) (GPU_RUN_SHEET.md, section 1).
 
 Trains a dense Hugging Face model on WikiText-2 with full capture, plants one failure in ONE named
 parameter (a middle block's `self_attn.k_proj.weight` unless `--param` or `--layer` say otherwise),

@@ -43,7 +43,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
         "seeded_failures.py exits 1 unless the incident starts within 50 steps of the seed and lists the planted parameter; on an A100 its grad_spike lines exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == \"grad_spike\"), None)"),
-            ("sdk/README.md", "Run on a GPU: the six `seeded_failures.py` lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
+            ("sdk/README.md", "Run on a GPU: the six SmolLM2 lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
             ("GPU_RUN_SHEET.md", "| Cell 5 at `89a1884` | 17 of 17 lines exit 0."),
             ("sdk/README.md", "the gradient spike, the stalled weights and the update spike, each of which exits 1 unless its incident names the seeded parameter near the seeded step, exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and again at `89a1884` (Dec 2, 2026)"),
         ),
@@ -53,7 +53,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
         "seeded_failures.py exits 1 unless the incident is at the seeded step on the seeded parameter; on an A100 its update-spike line exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == UPDATE), None)"),
-            ("sdk/README.md", "Run on a GPU: the six `seeded_failures.py` lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
+            ("sdk/README.md", "Run on a GPU: the six SmolLM2 lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
             ("GPU_RUN_SHEET.md", "| Cell 5 at `89a1884` | 17 of 17 lines exit 0."),
             ("sdk/README.md", "the gradient spike, the stalled weights and the update spike, each of which exits 1 unless its incident names the seeded parameter near the seeded step, exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and again at `89a1884` (Dec 2, 2026)"),
         ),
@@ -63,7 +63,7 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
         "seeded_failures.py exits 1 unless the incident lists the planted parameter with an onset within 50 steps of the first step the freeze could show; on an A100 its stalled-weight lines exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == \"stalled_weights\"), None)"),
-            ("sdk/README.md", "Run on a GPU: the six `seeded_failures.py` lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
+            ("sdk/README.md", "Run on a GPU: the six SmolLM2 lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
             ("GPU_RUN_SHEET.md", "| Cell 5 at `89a1884` | 17 of 17 lines exit 0."),
             ("sdk/README.md", "the gradient spike, the stalled weights and the update spike, each of which exits 1 unless its incident names the seeded parameter near the seeded step, exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and again at `89a1884` (Dec 2, 2026)"),
         ),
