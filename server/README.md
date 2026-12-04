@@ -431,7 +431,8 @@ takes `GET` (and `HEAD`), but the judge's intake (below):
   started with `--records`, the folder reader's progress (`records`, "The first open" above).
 - `/v1/runs` (`project`, `state`, `limit` from 1 to 1,000, 100 by default, `page_token`),
   `/v1/runs/{run_id}`, `/v1/runs/{run_id}/ranks` (`limit` from 1 to 10,000, 1,000 by default,
-  `page_token`) and `/v1/runs/{run_id}/incidents`.
+  `page_token`) and `/v1/runs/{run_id}/incidents`, which lists the first incident of each kind on each
+  rank (a rank's report, below, holds every incident).
 - `/v1/runs/{run_id}/status` (the run's `watchdog.json`) and `/v1/runs/{run_id}/ranks/{rank}/report`
   (the rank's `incidents.json`).
 - `/v1/runs/{run_id}/ranks/{rank}/series` (`kind`, `name`, `from_step`, `to_step`, `points` from 5
