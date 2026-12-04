@@ -8,7 +8,9 @@ session with `probe=` a callable and `tensorquill.JsonlSink`'s own file. On `--f
 rank, so a warning of the capture that raised into training would stop that rank. It fails unless:
 
 - the probe callback was never entered, on any rank (it leaves a marker file and raises if it is);
-- every rank trained all `--steps` steps and its process ended with status 0, inside `--timeout`;
+- the launcher (`torch.distributed.run`, which ends nonzero when any rank does) ended with status 0 inside
+  `--timeout`, and every rank reached the last thing it does (it writes `ended.rank<r>.json`);
+- every rank trained all `--steps` steps and closed its session;
 - each healthy rank's file holds steps 0 to `--steps` - 1, with its end marker (`<file>.end.json`, outcome
   `closed`, the file's size), and its first record says the probe is off because the model is sharded;
 - the failed rank's file holds no record of `--fail-step` or later and has no end marker but its stop notice
@@ -25,7 +27,8 @@ sharded model is the thing this shows on GPUs; what a CPU run shows is the scrip
     python examples/fsdp_sink_failure_check.py --cpu --nproc 2 --arm fsdp1 --out runs/fsdp-sink-cpu   # Gloo, CPU
 
 Writes, under `--out`: `fsdp-sink-failure.rank<r>.jsonl` and its end marker, `rank<r>.log` (each rank's stderr),
-`facts.rank<r>.json`, `launcher.log` and `verdict.json`. Exit status: 0 PASS, 1 FAIL, 2 bad arguments or a missing
+`facts.rank<r>.json`, `ended.rank<r>.json`, `launcher.log` and `verdict.json`. The driver must be run itself, not
+under `torchrun`: it reads the launcher's status, which no rank can. Exit status: 0 PASS, 1 FAIL, 2 bad arguments or a missing
 requirement.
 """
 
@@ -128,12 +131,17 @@ def worker(args: argparse.Namespace) -> int:
         dist.barrier()
     finally:
         dist.destroy_process_group()
-    if rank == 0 and not args.worker:  # started by torchrun directly: rank 0 judges
-        return judge(args, world)
+    # The last thing this rank does: the driver reads it beside the launcher's status, which is where an exit after
+    # this (a nonzero one included) shows.
+    _write_json(out / f"ended.rank{rank}.json", {"rank": rank, "at": time.time()})
+    if args.end_with and args.end_with[0] == rank:
+        os._exit(args.end_with[1])  # for the script's own tests: a rank that ends nonzero after training
     return EXIT_PASS
 
 
-def judge(args: argparse.Namespace, world: int) -> int:
+def judge(args: argparse.Namespace, world: int, status: int | None, left: list[int]) -> int:
+    """The verdict from the files the ranks wrote, with the launcher's exit status (None when it was ended at
+    `--timeout`) and the processes still alive after it was ended."""
     import tensorquill
     from tensorquill.sink import END_MARKER, end_marker_path, stop_notice_path
 
@@ -161,6 +169,11 @@ def judge(args: argparse.Namespace, world: int) -> int:
                       "fail_rank": args.fail_rank, "fail_step": args.fail_step, "torch": torch.__version__,
                       "cpu": bool(args.cpu), "ranks": {}}
 
+    ended = [r for r in range(world) if (out / f"ended.rank{r}.json").exists()]
+    check(status == 0 and not left and ended == list(range(world)),
+          f"the launcher and every rank ended with status 0 inside {args.timeout:g} s (launcher: "
+          f"{'timed out' if status is None else f'status {status}'}{f', left running: {left}' if left else ''}; "
+          f"ranks that reached their end: {ended})")
     check(not any(entered.values()) and all(f.get("probe_entered") == 0 for f in facts.values()),
           f"the probe callback was never entered (entered on ranks {[r for r, e in entered.items() if e] or 'none'})")
     taken = {r: facts[r]["steps_taken"] if r in facts else None for r in range(world)}
@@ -220,6 +233,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--probe-every", type=int, default=4)
     p.add_argument("--timeout", type=float, default=300.0, help="seconds the driver waits for the ranks")
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--end-with", type=lambda text: tuple(int(x) for x in text.split(":", 1)), help=argparse.SUPPRESS)
     return p
 
 
@@ -237,8 +251,11 @@ def main(argv: list[str] | None = None) -> int:
         return _usage(p, "--fail-step must be after step 0 and before --steps")
     if args.probe_every > args.fail_step:
         return _usage(p, "--probe-every must not be past --fail-step: a probe is due before the sink fails")
-    if args.worker or "WORLD_SIZE" in os.environ:
+    if args.worker:
         return worker(args)
+    if "WORLD_SIZE" in os.environ:
+        return _usage(p, "run the driver itself, not under torchrun: it starts the ranks and reads every rank's exit "
+                         "status, which a rank cannot")
     if args.nproc < 2:
         return _usage(p, "--nproc must be 2 or more")
     if not 0 <= args.fail_rank < args.nproc:
@@ -253,7 +270,9 @@ def main(argv: list[str] | None = None) -> int:
                              f"{torch.__version__}")
     if args.out.exists() and any(args.out.iterdir()):
         return _usage(p, f"{args.out} is not empty; choose a new --out")
-    return fsdp_check.drive(args, argv, script=Path(__file__), judge_fn=judge)
+    # Not `fsdp_check.drive`, which fails only a launch that timed out: here the launcher's status is judged too.
+    status, left, _ = fsdp_check.launch(Path(__file__), args, argv)
+    return judge(args, args.nproc, status, left)
 
 
 if __name__ == "__main__":

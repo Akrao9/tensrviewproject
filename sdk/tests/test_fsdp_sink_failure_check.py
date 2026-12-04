@@ -63,7 +63,7 @@ def test_a_failed_sink_on_one_sharded_rank_leaves_both_training_and_only_the_hea
     code, verdict, log = _drive("--arm", arm, "--out", str(out))
     assert verdict is not None, log[-4000:]
     assert code == check.EXIT_PASS, json.dumps(verdict["lines"], indent=1) + log[-3000:]
-    assert [line.split(":", 1)[0] for line in verdict["lines"]] == ["PASS"] * 4
+    assert [line.split(":", 1)[0] for line in verdict["lines"]] == ["PASS"] * 5
     healthy, failed = verdict["ranks"]["0"], verdict["ranks"]["1"]
     assert healthy["steps"] == list(range(16)) and healthy["end_marker"]["outcome"] == "closed"
     assert "shard" in healthy["first_probe_note"]["not_run"]
@@ -77,8 +77,30 @@ def test_the_ddp_control_enters_the_probe_and_fails_the_first_check(tmp_path):
     code, verdict, log = _drive("--arm", "ddp", "--out", str(out))
     assert verdict is not None, log[-4000:]
     assert code == check.EXIT_FAIL and verdict["status"] == "FAIL"
-    assert verdict["lines"][0].startswith("FAIL: the probe callback was never entered (entered on ranks [0, 1])")
+    assert verdict["lines"][1].startswith("FAIL: the probe callback was never entered (entered on ranks [0, 1])")
+    assert [line.split(":", 1)[0] for line in verdict["lines"]] == ["PASS", "FAIL", "PASS", "PASS", "PASS"]
+
+
+@needs_distributed
+def test_a_rank_that_ends_nonzero_after_training_fails_the_run(tmp_path):
+    """Rank 1 trains, closes, writes every file and then exits with status 3: torchrun ends with that status, and the
+    run fails on it, every other check passing."""
+    out = tmp_path / "exit"
+    code, verdict, log = _drive("--arm", "fsdp1", "--end-with", "1:3", "--out", str(out))
+    assert verdict is not None, log[-4000:]
+    assert code == check.EXIT_FAIL and verdict["status"] == "FAIL", verdict["lines"]
+    assert verdict["lines"][0].startswith("FAIL: the launcher and every rank ended with status 0"), verdict["lines"]
+    assert "launcher: status 0" not in verdict["lines"][0] and "launcher: timed out" not in verdict["lines"][0]
+    assert "exitcode: 3" in log  # torchrun's own line for rank 1; torchrun itself ends with status 1
     assert all(line.startswith("PASS") for line in verdict["lines"][1:]), verdict["lines"]
+
+
+def test_under_torchrun_directly_the_script_refuses_to_judge(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    out = tmp_path / "direct"
+    assert check.main(["--cpu", "--arm", "fsdp1", "--out", str(out)]) == check.EXIT_USAGE
+    assert "not under torchrun" in capsys.readouterr().err
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("argv, text", [
