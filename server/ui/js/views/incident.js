@@ -11,7 +11,7 @@ import {
 import { drawChart } from "../chart.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
-import { breakable, capital, drawFreshness, failed, freshness, loading, markShape, unchanged } from "./common.js";
+import { breakable, capital, drawFreshness, failed, freshness, loading, markLastKnown, markShape, unchanged } from "./common.js";
 import { ribbonCaption, signature } from "./run.js";
 
 const LIST_CAP = 20;
@@ -305,5 +305,6 @@ let lastDrawn = null;
 export function stale(target, info) {
   if (!lastDrawn) return;
   ribbonCaption(target, lastDrawn.data, lastKnown(info, Date.now()));
+  markLastKnown(target);
   for (const line of target.querySelectorAll(".freshness")) drawFreshness(line, { failing: true, lastGood: info && info.lastGood });
 }

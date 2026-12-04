@@ -898,14 +898,29 @@ export function troubleText(options) {
 // a sentence that leads (lead), a fact or a note (fact), a mark (mark), a live dot (live).
 export function lastKnown(stale, now) {
   if (!stale) return { stale: false, lead: (text) => text, fact: (text) => text, mark: (mark) => mark, live: (live) => live };
-  const age = typeof stale.lastGood === "number" ? ", read " + ago(stale.lastGood, now) : "";
+  const age = typeof stale.lastGood === "number" ? ", " + lastKnownAge(stale.lastGood, now) : "";
   return {
     stale: true,
+    info: stale,
     lead: (text) => "Last known" + age + ": " + text,
     fact: (text) => (text ? text + " (last known" + age + ")" : text),
     mark: (mark) => (mark === "clear" || mark === "live" ? "unknown" : mark),
     live: () => false,
   };
+}
+
+// The age words of a last-known text ("read 15 s ago"), and the same text with its age brought up to now: the
+// shell rewrites these each second inside the elements that hold them, never rebuilding the view.
+export function lastKnownAge(lastGood, now) {
+  return "read " + ago(lastGood, now);
+}
+
+export function isLastKnownText(text) {
+  return /last known, read/i.test(String(text));
+}
+
+export function retimeLastKnown(text, lastGood, now) {
+  return String(text).replace(/(last known, )read (\d+ (s|min|h)|\d+ days) ago/gi, (all, lead) => lead + lastKnownAge(lastGood, now));
 }
 
 // What the run view says of starting a judge: the command when no rank has a report of any attempt; when reports

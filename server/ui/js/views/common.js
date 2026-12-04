@@ -1,14 +1,14 @@
 // Pieces every view shares: the line that says how fresh the page is, the error state and the loading state.
 
 import { h, shape } from "../dom.js";
-import { freshnessWords } from "../logic.js";
+import { freshnessWords, isLastKnownText, retimeLastKnown } from "../logic.js";
 
 // The line above every view, its words and its live dot from logic.freshnessWords. The shell draws it again every
 // second, and at once when a read fails (`trouble`: {failing, lastGood}), so it never says live while reads fail.
-export function freshness(state, live, note) {
+export function freshness(state, live, note, stale) {
   const line = h("p", { class: "freshness", "data-freshness": JSON.stringify({ state: state || null, live: Boolean(live), note: note || "" }),
     "data-read-ms": String(Date.now()) });
-  drawFreshness(line, null);
+  drawFreshness(line, stale ? { failing: true, lastGood: stale.lastGood } : null);
   return line;
 }
 
@@ -24,6 +24,32 @@ export function drawFreshness(line, trouble) {
   const words = freshnessWords({ state: given.state, live: given.live, note: given.note, readMs: Number(line.getAttribute("data-read-ms")),
     now: Date.now(), failing, lastGood, lastGoodClock: lastGood ? new Date(lastGood).toLocaleTimeString() : "" });
   line.replaceChildren(...(words.dot ? [h("span", { class: "live-dot", "aria-hidden": "true" })] : []), h("span", null, words.text));
+}
+
+// After a view is drawn as last known: the elements whose own text is a last-known text get data-last-known, so that
+// each second's tick can bring their age up to now in place (focus, hover and the elements stay as they are). Text
+// inside an aria-live region is left out: a live region is announced once, when the view enters the last-known state.
+export function markLastKnown(target) {
+  const walk = (node, live) => {
+    for (const child of node.children) {
+      const inLive = live || child.hasAttribute("aria-live");
+      const own = child.childNodes.filter((sub) => !sub.children && sub.nodeType !== 1).map((sub) => sub.textContent).join("");
+      if (!inLive && isLastKnownText(own)) child.setAttribute("data-last-known", "");
+      walk(child, inLive);
+    }
+  };
+  walk(target, false);
+}
+
+export function retimeLastKnownIn(target, lastGood, now) {
+  for (const element of target.querySelectorAll("[data-last-known]")) {
+    for (const text of element.childNodes) {
+      if (!text.children && text.nodeType !== 1) {
+        const next = retimeLastKnown(text.textContent, lastGood, now);
+        if (next !== text.textContent) text.textContent = next;
+      }
+    }
+  }
 }
 
 // The only ways a view draws a class's mark or a live dot: through the view's logic.lastKnown, so that a view drawn

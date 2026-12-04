@@ -69,8 +69,7 @@ const shell = makeShell({
 });
 
 async function show() {
-  const token = await shell.show(parseRoute(location.hash));
-  if (shell.shown() === token && !main.contains(document.activeElement)) main.focus({ preventScroll: true });
+  await shell.show(parseRoute(location.hash));
 }
 
 window.addEventListener("hashchange", () => {

@@ -5,7 +5,7 @@ import { apiPath, limited, read } from "../api.js";
 import { command, h, on, SHAPE_WORDS } from "../dom.js";
 import { ago, CLASSES, countsByClass, firstStepRank, formatStep, isLive, lastKnown, mergeIncidents, routeHash, rowView, runsCounts, runsReadNote, runsSentence, sortRuns } from "../logic.js";
 import { miniRibbon } from "../ribbon.js";
-import { breakable, failed, freshness, liveDot, loading, markShape, unchanged } from "./common.js";
+import { breakable, failed, freshness, liveDot, loading, markLastKnown, markShape, unchanged } from "./common.js";
 
 const PAGE = 100;
 const details = new Map();
@@ -119,11 +119,12 @@ let lastDrawn = null;
 
 // Draws the list from the listing and each run's kept reads; `stale` ({lastGood}) when the latest read failed, and
 // then every row and the headline say what was last known as last known (logic.lastKnown): no live dot, no check.
-export function draw(target, ctx, runs, stale, reads) {
+export function draw(target, ctx, runs, stale, reads, token) {
+  const moreToken = token === undefined ? pages.token : token;
   lastDrawn = { ctx, runs };
   const known = lastKnown(stale, Date.now());
   const rows = sortRuns(runs.map((run) => rowOf(run, stale, reads || details)));
-  const view = [freshness(null, rows.some((row) => row.live), runsReadNote(runsCounts(rows)))];
+  const view = [freshness(null, rows.some((row) => row.live), runsReadNote(runsCounts(rows)), stale)];
   if (!rows.length) {
     view.push(
       h("h1", { class: "headline" }, "No runs in this store yet."),
@@ -147,7 +148,7 @@ export function draw(target, ctx, runs, stale, reads) {
       h("th", { scope: "col" }, "Last moved"))),
     h("tbody", null, rows.map((row) => rowElement(row, known))));
   view.push(table);
-  if (pages.token && !known.stale) {
+  if (moreToken && !known.stale) {
     const more = h("button", { type: "button", class: "more" }, "Show " + PAGE + " more");
     on(more, "click", async () => {
       more.disabled = true;
@@ -163,6 +164,7 @@ export function draw(target, ctx, runs, stale, reads) {
     view.push(more);
   }
   target.replaceChildren(...view);
+  if (known.stale) markLastKnown(target);
 }
 
 function rowElement(row, known) {

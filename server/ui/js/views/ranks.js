@@ -5,7 +5,7 @@
 import { apiPath, read } from "../api.js";
 import { h, on } from "../dom.js";
 import { ago, formatStep, isLive, lastKnown, rankColumns, rankMark, rankNotes, ranksSentence, routeHash, stateWords } from "../logic.js";
-import { capital, failed, freshness, liveDot, loading, markShape, unchanged } from "./common.js";
+import { capital, failed, freshness, liveDot, loading, markLastKnown, markShape, unchanged } from "./common.js";
 
 const PAGE = 1000;
 
@@ -63,7 +63,7 @@ export function draw(target, model, route, stale) {
   };
   drawList();
   const view = [
-    freshness(null, live),
+    freshness(null, live, "", stale),
     h("h1", { class: "headline" }, known.lead(ranksSentence(model.ranks.map((rank) => Object.assign({}, rank, { state: (statusRanks.get(rank.rank) || rank).state }))))),
     h("p", { class: "prose soft small rank-note" }, "States are the server's, from what it receives: active, starting, paused, silent, unresponsive, reconnecting, lost, finished and capture stopped."),
     list,
@@ -87,6 +87,7 @@ export function draw(target, model, route, stale) {
     view.push(more);
   }
   target.replaceChildren(...view);
+  if (known.stale) markLastKnown(target);
 }
 
 export function stale(target, info) {
@@ -113,7 +114,7 @@ function row(rank, watched, furthest, written, hosts, known) {
   const notes = rankNotes(watched);
   return h("div", { class: "rank-row", role: "row" },
     h("span", { role: "cell", class: "num" }, "rank " + rank.rank),
-    h("span", { role: "cell", class: "rank-state" }, mark(state, known), h("span", null, capital(stateWords(state)) + (notes.length ? ", " + notes.join(", ") : ""))),
+    h("span", { role: "cell", class: "rank-state" }, mark(state, known), h("span", null, known.fact(capital(stateWords(state)) + (notes.length ? ", " + notes.join(", ") : "")))),
     h("span", { role: "cell", class: "step-bar" }, h("span", { class: "bar-track", "aria-hidden": "true" }, fill),
       h("span", { class: "step-num num" }, last === null ? "none" : formatStep(last))),
     h("span", { role: "cell", class: "soft num attempt", title: typeof rank.attempt === "number" ? "Attempt " + rank.attempt + (rank.attempt > 1e11 ? ", started " + new Date(rank.attempt).toLocaleString() : "") : null }, attemptText),

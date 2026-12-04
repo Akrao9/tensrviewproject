@@ -4,7 +4,7 @@
 
 import { h } from "./dom.js";
 import { retryDelay, troubleText } from "./logic.js";
-import { drawFreshness, forgetDrawn } from "./views/common.js";
+import { drawFreshness, forgetDrawn, retimeLastKnownIn } from "./views/common.js";
 
 export const POLL_MS = 5000;
 
@@ -116,6 +116,8 @@ export function makeShell(options) {
     shown = token;
     main.replaceChildren(token.trouble, token.target);
     await refresh(token);
+    // Focus goes to the view only when it is still the one shown and holds no focus of its own.
+    if (shown === token && main.focus && !main.contains(document.activeElement)) main.focus({ preventScroll: true });
     return token;
   }
 
@@ -124,10 +126,11 @@ export function makeShell(options) {
     shown: () => shown,
     refresh: () => shown && refresh(shown),
     pause: () => shown && clearTimeout(shown.timer),
-    // Each second: the read line, and a view drawn as last known so its age counts on as the read line's does.
+    // Each second: the read line, and the age inside a last-known view's own elements (logic.retimeLastKnown); the
+    // view is not rebuilt, so focus, hover and its live region stay as they are.
     tick: () => {
       if (!shown) return;
-      if (shown.failures && shown.drawn && typeof shown.view.stale === "function") shown.view.stale(shown.target, { lastGood: shown.lastGood });
+      if (shown.failures && typeof shown.lastGood === "number") retimeLastKnownIn(shown.target, shown.lastGood, Date.now());
       redrawFreshness(shown);
     },
     leave: () => shown && leave(shown),

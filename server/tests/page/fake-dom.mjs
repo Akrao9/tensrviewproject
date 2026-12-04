@@ -18,6 +18,7 @@ class FakeText extends FakeNode {
   constructor(text) {
     super();
     this.text = text;
+    this.nodeType = 3;
   }
   get textContent() {
     return this.text;
@@ -31,6 +32,7 @@ class FakeElement extends FakeNode {
   constructor(tag) {
     super();
     this.tagName = String(tag).toUpperCase();
+    this.nodeType = 1;
     this.attributes = new Map();
     this.style = {};
     this.hidden = false;
@@ -103,7 +105,10 @@ class FakeElement extends FakeNode {
     (this.listeners[type] = this.listeners[type] || []).push(handler);
   }
   removeEventListener() {}
-  focus() {}
+  focus() {
+    globalThis.document.activeElement = this;
+    this.focusCount = (this.focusCount || 0) + 1;
+  }
   _matches(simple) {
     const tag = simple.match(/^[a-zA-Z0-9-]+/);
     if (tag && tag[0].toUpperCase() !== this.tagName) return false;

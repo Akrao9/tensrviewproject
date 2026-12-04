@@ -39,10 +39,12 @@ function serveRun() {
 const STAND_IN_CTX = { crumbs() {}, current: () => true, read() {}, failedRead() {}, onTeardown() {} };
 
 // What no view drawn as last known may show: a check mark, a live dot, or one of these words without "last known".
-const UNQUALIFIED = ["up to date", "Every stored step judged", "None in the steps judged", "Judged, nothing fired"];
+const UNQUALIFIED = ["up to date", "Every stored step judged", "None in the steps judged", "Judged, nothing fired", "checked and clear",
+  "Checked and clear", "Live"];
 
 function assertLastKnown(target, what) {
   check(target.querySelectorAll(".stroke-clear").length === 0, what + ": a check mark while last known");
+  check(target.querySelectorAll(".fill-clear").length === 0, what + ": a clear part of the bar while last known");
   check(target.querySelectorAll(".live-dot").length === 0, what + ": a live dot while last known");
   const leaves = [];
   const walk = (node) => {
@@ -163,6 +165,87 @@ export const tests = {
     shell.leave();
   },
 
+  async "the tick brings the age up to now in place: the focused element stays, the live region is not rewritten"() {
+    serveRun();
+    server.down = false;
+    const main = element("main");
+    const shell = makeShell({ main, crumbs: element("ol"), forRoute: () => run, visible: () => false, clock: () => "8:00:00 PM" });
+    const token = await shell.show({ view: "run", run: "r" });
+    server.down = true;
+    await shell.refresh();
+    const link = token.target.querySelector(".incident-row");
+    const heading = token.target.querySelector("h1");
+    const caption = token.target.querySelector(".ribbon-caption");
+    check(link && heading.textContent.startsWith("Last known"), "drawn as last known");
+    link.focus();
+    const before = heading.textContent;
+    const said = caption.textContent;
+    for (let at = 0; at < 3; at += 1) {
+      token.lastGood -= 120000;
+      shell.tick();
+    }
+    check(token.target.querySelector(".incident-row") === link && token.target.querySelector("h1") === heading, "the elements stay");
+    check(document.activeElement === link, "focus stays");
+    check(heading.textContent !== before && /read \d+ min ago/.test(heading.textContent), "the age counts on: " + heading.textContent);
+    check(caption.textContent === said, "the live region is not rewritten");
+    shell.leave();
+  },
+
+  async "the ribbon's caption goes back to what the view says now when the pointer leaves"() {
+    serveRun();
+    server.down = false;
+    const target = element("div");
+    const keys = L.incidentKeys([{ rank: 0, kind: "grad_spike", class: "anomaly", step: 4, parameters: [{ name: "w" }] }]);
+    await incidentView.render(target, { view: "incident", run: "r", key: keys[0] }, STAND_IN_CTX, false);
+    incidentView.stale(target, { lastGood: Date.now() - 20000 });
+    const caption = target.querySelector(".ribbon-caption");
+    const now = caption.textContent;
+    check(now.startsWith("Last known"), now);
+    const span = target.querySelector(".ribbon a");
+    span.listeners.mouseenter[0]();
+    check(caption.textContent !== now, "the span's words while pointed at");
+    span.listeners.mouseleave[0]();
+    check(caption.textContent === now, "back to the last-known caption: " + caption.textContent);
+    // The caption is a live region: the age is not rewritten inside it each second.
+    common.retimeLastKnownIn(target, Date.now() - 600000, Date.now());
+    check(caption.textContent === now, "the live region rewritten: " + caption.textContent);
+  },
+
+  "no offer of more incidents or more runs while last known"() {
+    const many = Array.from({ length: 12 }, (_, at) => ({ rank: 0, kind: "grad_spike", class: "anomaly", step: at, parameters: [{ name: "w" + at }] }));
+    const data = Object.assign(runData([{ rank: 0, attempt: 1, last_step: 20, report: { attempt: 1, last_step: 20 } }], HEALTHY, 20), { incidents: many });
+    let target = element("div");
+    run.draw(target, data, { view: "run", run: "r" }, null);
+    check(target.textContent.includes("Show 2 more"), "more incidents offered when fresh");
+    target = element("div");
+    run.draw(target, data, { view: "run", run: "r" }, { lastGood: Date.now() - 5000 });
+    check(!target.textContent.includes("Show 2 more"), "more incidents offered while last known");
+    const listing = [{ run_id: "r", state: "finished", last_step: 9, ranks: 1, incidents: {}, status_written_ms: 1 }];
+    target = element("div");
+    runs.draw(target, { current: () => true }, listing, null, new Map(), "next");
+    check(target.textContent.includes("Show 100 more"), "more runs offered when fresh");
+    target = element("div");
+    runs.draw(target, { current: () => true }, listing, { lastGood: Date.now() - 5000 }, new Map(), "next");
+    check(!target.textContent.includes("Show 100 more"), "more runs offered while last known");
+  },
+
+  async "the shell focuses a view only while it is the one shown"() {
+    const main = element("main");
+    let release;
+    const slow = { render: () => new Promise((resolve) => { release = resolve; }) };
+    const fast = { async render(target, route, ctx) { ctx.read(false); } };
+    const shell = makeShell({ main, crumbs: element("ol"), forRoute: (route) => (route.view === "slow" ? slow : fast), visible: () => false });
+    document.activeElement = null;
+    const first = shell.show({ view: "slow" });
+    await shell.show({ view: "fast" });
+    check(main.focusCount === 1, "the shown view focused");
+    document.activeElement = null;
+    release();
+    await first;
+    check(main.focusCount === 1, "a view left before its read ended took the focus");
+    shell.leave();
+  },
+
   "views draw marks and live dots only through the view's last-known rule"() {
     const found = [];
     for (const name of files.filter((file) => file !== "common.js")) {
@@ -263,7 +346,7 @@ export const tests = {
     check(staleWith && typeof staleWith.lastGood === "number", "the view was drawn as last known");
     staleWith = null;
     shell.tick();
-    check(staleWith !== null, "the last-known view is drawn again each second, so its age counts on");
+    check(staleWith === null, "the tick does not rebuild the view");
     check(token.target.querySelectorAll(".freshness .live-dot").length === 0, "the read line lost its dot");
     check(token.target.querySelector(".freshness").textContent.startsWith("The server is not answering"), "the read line says so");
     check(token.trouble.textContent === "The server did not answer (./v1/runs/r answered 503); trying again in 5 s. What is shown is from before: the last good read was at 8:00:00 PM.",

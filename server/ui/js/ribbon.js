@@ -72,7 +72,6 @@ function ribbonSvg(width, options) {
     svg.append(s("rect", { class: "open", x: layout.open.x + 0.5, y: 2.5, width: Math.max(1, layout.open.w - 1), height: layout.height - 5 },
       s("title", null, "Not judged yet: " + stepText(layout.open.first, layout.open.last))));
   }
-  const rest = caption ? caption.textContent : "";
   for (const span of layout.spans) {
     const incident = incidents[span.index];
     const sentence = incidentSentence(incident);
@@ -88,7 +87,8 @@ function ribbonSvg(width, options) {
     }
     if (caption) {
       const say = () => { caption.textContent = words; };
-      const unsay = () => { caption.textContent = rest; };
+      // What the caption said before the pointer came is read again when it leaves (the view may have changed it).
+      const unsay = () => { caption.textContent = caption.getAttribute("data-rest") || ""; };
       on(link, "mouseenter", say);
       on(link, "focus", say);
       on(link, "mouseleave", unsay);

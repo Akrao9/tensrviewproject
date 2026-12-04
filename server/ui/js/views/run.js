@@ -8,7 +8,7 @@ import {
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
-import { breakable, capital, failed, freshness, loading, markShape, unchanged } from "./common.js";
+import { breakable, capital, failed, freshness, loading, markLastKnown, markShape, unchanged } from "./common.js";
 
 const FIRST_ROWS = 10;
 const opened = new Set();
@@ -50,6 +50,7 @@ export function draw(target, data, route, stale) {
     drawRibbon(holder, { run: route.run, first: data.first, last: data.last, judged: ribbonJudged(data),
       incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: null, caption: ribbonCaption(target, data, known) });
   }
+  if (known.stale) markLastKnown(target);
 }
 
 export function stale(target, info) {
@@ -66,7 +67,7 @@ export function signature(data) {
 
 function build(data, route, live, known) {
   const parts = checkedParts(data.reports, data.incidents);
-  const out = [freshness(data.summary.state, live)];
+  const out = [freshness(data.summary.state, live, "", known.stale ? known.info : null)];
   // One rule for the verdict and the runs list's mark (logic.runStanding): liveness leads when the job stalled or a
   // rank stopped, the server's run state is never contradicted, and the detectors' range is the judged one.
   const verdict = verdictLines({ incidents: data.incidents, parts, first: data.first, last: data.last, ranks: data.ranks,
@@ -95,6 +96,7 @@ export function ribbonCaption(target, data, known) {
   if (!caption) return null;
   const text = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents, omitted: data.summary.ranks_omitted });
   caption.textContent = known ? known.lead(text) : text;
+  caption.setAttribute("data-rest", caption.textContent);
   return caption;
 }
 
@@ -110,7 +112,7 @@ function incidentsPart(data, route, known) {
   const keys = incidentKeys(data.incidents);
   data.incidents.slice(0, shown).forEach((incident, index) => list.append(incidentRow(incident, keys[index], route.run, known)));
   section.append(list);
-  if (shown < data.incidents.length) {
+  if (shown < data.incidents.length && !known.stale) {
     const more = h("button", { type: "button", class: "more" }, "Show " + formatStep(data.incidents.length - shown) + " more");
     on(more, "click", () => {
       opened.add(key);
@@ -158,19 +160,20 @@ function checkedPart(parts, data, known) {
     x += width;
   };
   for (const cls of [...CLASSES, "unknown"]) piece(parts.fired.filter((entry) => entry.cls === cls).length, "fill-" + (cls === "unknown" ? "none" : cls));
-  piece(clear, "fill-clear");
+  // While last known the clear part is an outline: nothing is said to be clear now.
+  piece(clear, known.stale ? "fill-none" : "fill-clear");
   piece(off, "fill-hatch");
   section.append(bar);
   section.append(h("div", { class: "checked-legend" },
     h("span", null, markShape(known, checkedShapes(parts.fired).fired, null), fired + " fired"),
-    h("span", null, markShape(known, checkedShapes(parts.fired).clear, null), clear + " checked and clear"),
+    h("span", null, markShape(known, checkedShapes(parts.fired).clear, null), known.fact(clear + " checked and clear")),
     h("span", null, markShape(known, checkedShapes(parts.fired).off, null), off + " not checked")));
   const list = (items, text) => h("ul", null, items.map((item) => text(item)));
   const shapes = checkedShapes(parts.fired);
   section.append(h("div", { class: "checked-lists" },
     h("div", null, h("h3", null, markShape(known, shapes.fired, null), "Fired"),
       fired ? list(parts.fired, (entry) => h("li", { class: "code" }, entry.kind)) : h("p", { class: "soft small" }, "None.")),
-    h("div", null, h("h3", null, markShape(known, shapes.clear, null), "Checked and clear"),
+    h("div", null, h("h3", null, markShape(known, shapes.clear, null), known.fact("Checked and clear")),
       clear ? list(parts.clear, (kind) => h("li", { class: "code" }, kind)) : h("p", { class: "soft small" }, "None.")),
     h("div", { class: "not-checked" }, h("h3", null, markShape(known, shapes.off, null), "Not checked"),
       off ? list(groupNotChecked(parts.notChecked), (group) => h("li", null,
