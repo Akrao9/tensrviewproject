@@ -5,7 +5,7 @@
 import { apiPath, read } from "../api.js";
 import { h, on, shape } from "../dom.js";
 import { ago, formatStep, isLive, LIVE_STATES, ranksSentence, routeHash, stateWords } from "../logic.js";
-import { capital, failed, freshness, loading } from "./common.js";
+import { capital, failed, freshness, loading, unchanged } from "./common.js";
 
 const PAGE = 1000;
 
@@ -26,6 +26,11 @@ export async function render(target, route, ctx, again) {
     return;
   }
   if (!ctx.current()) return;
+  const statusShown = status && Array.isArray(status.ranks) ? status.ranks.map((rank) => [rank.rank, rank.state, rank.last_step]) : null;
+  if (unchanged(target, "ranks/" + route.run, [listed, statusShown]) && again) {
+    ctx.read(Array.isArray(listed.ranks) && listed.ranks.some((rank) => isLive(rank.state)));
+    return;
+  }
   let ranks = Array.isArray(listed.ranks) ? listed.ranks : [];
   let token = listed.next_page_token || null;
   const statusRanks = new Map((status && Array.isArray(status.ranks) ? status.ranks : []).map((rank) => [rank.rank, rank]));

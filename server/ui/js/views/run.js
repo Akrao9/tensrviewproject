@@ -7,7 +7,7 @@ import {
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
-import { breakable, capital, failed, freshness, loading } from "./common.js";
+import { breakable, capital, failed, freshness, loading, unchanged } from "./common.js";
 
 const FIRST_ROWS = 10;
 const opened = new Set();
@@ -25,6 +25,11 @@ export async function render(target, route, ctx, again) {
   }
   if (!ctx.current()) return;
   const live = isLive(data.summary.state);
+  if (again && unchanged(target, "run/" + route.run, signature(data))) {
+    ctx.read(live);
+    return;
+  }
+  if (!again) unchanged(target, "run/" + route.run, signature(data));
   target.replaceChildren(...build(data, route, live));
   const holder = target.querySelector(".ribbon-holder");
   if (holder) {
@@ -34,17 +39,25 @@ export async function render(target, route, ctx, again) {
   ctx.read(live);
 }
 
+// What the view shows of a run's reads; the times the server wrote them are left out, so a live run that has not
+// moved is not drawn again.
+export function signature(data) {
+  const state = data.status && data.status.run_state;
+  return [data.summary.state, data.first, data.last, data.judged, data.incidents, state, data.reports.map((report) => report && report.kind_checks),
+    data.ranks.map((rank) => [rank.rank, rank.state, rank.last_step, rank.attempt])];
+}
+
 function build(data, route, live) {
   const parts = checkedParts(data.reports, data.incidents);
   const out = [freshness(data.summary.state, live)];
-  if (!data.hasJudge && data.incidents.length === 0) {
+  if (!data.hasJudge) {
     out.push(h("h1", { class: "verdict" }, "No judge has reported on this run, so nothing here says whether it is healthy."));
     out.push(h("div", { class: "commands" },
       command("Start the server with its judge, with the flags this one was given", "python -m tensorquill serve --ui <this server's flags>")));
   } else {
     out.push(h("h1", { class: "verdict" }, verdictSentence({ incidents: data.incidents, parts, first: data.first, last: data.last })));
   }
-  const notes = data.hasJudge ? reasons(data) : [];
+  const notes = reasons(data, data.hasJudge ? [] : ["no_steps", "ranks_unknown"]);
   if (notes.length) out.push(h("div", { class: "under-verdict small" }, notes.map((note) => h("p", null, note))));
   out.push(h("div", { class: "ribbon-wrap" }, h("div", { class: "ribbon-holder" }),
     h("p", { class: "ribbon-caption", "aria-live": "polite" })));
@@ -55,11 +68,11 @@ function build(data, route, live) {
 }
 
 // The run state's reasons beside the incidents (a rank not judged, liveness not checked), in the server's words.
-function reasons(data) {
+function reasons(data, leftOut) {
   const state = data.status && data.status.run_state;
   if (!state || !Array.isArray(state.reasons)) return [];
   return state.reasons
-    .filter((reason) => reason && reason.code !== "incidents" && typeof reason.detail === "string" && reason.detail)
+    .filter((reason) => reason && reason.code !== "incidents" && !leftOut.includes(reason.code) && typeof reason.detail === "string" && reason.detail)
     .map((reason) => capital(reason.detail) + (/[.]$/.test(reason.detail) ? "" : "."));
 }
 
@@ -83,6 +96,9 @@ function incidentsPart(data, route) {
   if (!data.incidents.length) {
     section.append(h("p", { class: "soft prose" }, data.hasJudge ? "None in the steps judged." : "None reported: no judge has looked at this run."));
     return section;
+  }
+  if (!data.hasJudge) {
+    section.append(h("p", { class: "soft small prose" }, "These are the server's own, from what it receives; no judge has looked at the records."));
   }
   const list = h("ol", { class: "rows" });
   const key = route.run;

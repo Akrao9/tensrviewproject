@@ -1410,7 +1410,7 @@ fn main() -> ExitCode {
     runtime.block_on(start_main())
 }
 
-/// The flags an ingest server reads and a viewer never does (its own are --store, --http-listen, --allow-host,
+/// The flags an ingest server reads and a viewer never does (its own are --store, --http-listen, --ui, --allow-host,
 /// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token,
 /// --keepalive-seconds, --keepalive-timeout-seconds, --max-connections, --max-streams-per-connection, --receive-mib,
 /// --handshake-seconds), the

@@ -1,6 +1,6 @@
 Third-party files of the page, kept as released.
 
-uPlot 1.6.32 (MIT, LICENSE beside this file, by Leon Sorokin): uPlot.iife.min.js and uPlot.min.css, taken from the
+uPlot 1.6.32 (MIT, LICENSE beside this file): uPlot.iife.min.js and uPlot.min.css, taken from the
 npm package "uplot" at version 1.6.32 (its dist folder), fetched on Dec 3, 2026. The page draws an incident's series
 with it. It is exempted by name from the page's source rules (server/tests/read_api/page.rs): it builds its own
 elements and sets no run text as markup.

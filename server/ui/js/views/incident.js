@@ -11,16 +11,19 @@ import {
 import { drawChart } from "../chart.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
-import { breakable, capital, failed, freshness, loading } from "./common.js";
-import { ribbonCaption } from "./run.js";
+import { breakable, capital, failed, freshness, loading, unchanged } from "./common.js";
+import { ribbonCaption, signature } from "./run.js";
 
 const LIST_CAP = 20;
 // What a reader set on this incident's page, kept while its page is read again: the zoom and the open folds.
-let kept = { key: null, zoom: null, open: new Set() };
+let kept = { key: null, zoom: null, open: new Set(), plot: null };
 
 export async function render(target, route, ctx, again) {
   const key = route.run + "/" + route.n;
-  if (kept.key !== key) kept = { key, zoom: null, open: new Set() };
+  if (kept.key !== key) {
+    dropPlot();
+    kept = { key, zoom: null, open: new Set(), plot: null };
+  }
   ctx.crumbs([{ text: "Runs", href: "#/runs" }, { text: route.run, code: true, href: routeHash({ view: "run", run: route.run }), title: route.run },
     { text: "Incident " + route.n }]);
   if (!again) loading(target, "Reading incident " + route.n + " of run " + route.run + " ...");
@@ -34,6 +37,11 @@ export async function render(target, route, ctx, again) {
   }
   if (!ctx.current()) return;
   const live = isLive(data.summary.state);
+  const seen = unchanged(target, "incident/" + key, signature(data));
+  if (again && seen) {
+    ctx.read(live);
+    return;
+  }
   const incident = data.incidents[route.n - 1];
   if (!incident) {
     target.replaceChildren(freshness(data.summary.state, live),
@@ -42,6 +50,7 @@ export async function render(target, route, ctx, again) {
     ctx.read(live);
     return;
   }
+  dropPlot();
   const cls = classOf(incident);
   const span = incidentSpan(incident);
   const where = locate(incident);
@@ -95,7 +104,6 @@ async function chart(part, state) {
   const note = h("p", { class: "chart-note" });
   const table = h("details", { class: "points", "data-fold": "points" }, h("summary", null, "Show the points as a table"));
   part.replaceChildren(head, holder, note, table);
-  let plot = null;
   const drawWith = async (zoom) => {
     const range = zoom ? { first: zoom.from, last: zoom.to } : { first: data.first, last: data.last };
     const width = holder.clientWidth || 800;
@@ -111,8 +119,7 @@ async function chart(part, state) {
     }
     if (!ctx.current()) return;
     const points = Array.isArray(series.points) ? series.points : [];
-    if (plot) plot.stopObserving();
-    plot = null;
+    dropPlot();
     if (!points.length) {
       holder.replaceChildren(h("p", { class: "no-series" }, "The store holds no value of this series in " + stepText(range.first, range.last) + " on rank " + rank +
         ": the capture did not record it for this run."));
@@ -121,7 +128,7 @@ async function chart(part, state) {
     } else {
       note.hidden = false;
       table.hidden = false;
-      plot = drawChart(holder, { points, range, extent: { first: data.first, last: data.last }, span, cls, rule: spec.rule,
+      kept.plot = drawChart(holder, { points, range, extent: { first: data.first, last: data.last }, span, cls, rule: spec.rule,
         step: incident.step, onZoom: (from, to) => { kept.zoom = { from, to }; ribbon(kept.zoom); drawWith(kept.zoom); } });
     }
     holder.setAttribute("aria-label", spec.label + ", " + plural(points.length, "point", "points") + " over " + stepText(range.first, range.last) + "; the table below gives them.");
@@ -131,9 +138,25 @@ async function chart(part, state) {
     pointsTable(table, points);
   };
   on(reset, "click", () => { kept.zoom = null; ribbon(null); drawWith(null); });
+  // The chart's colours are read when it is drawn: a change of theme draws it again, for as long as it is shown.
+  const redraw = () => {
+    if (!part.isConnected) {
+      window.removeEventListener("tensorquill-theme", redraw);
+      return;
+    }
+    drawWith(kept.zoom);
+  };
+  window.addEventListener("tensorquill-theme", redraw);
   await drawWith(kept.zoom);
-  const redraw = () => { if (part.isConnected) drawWith(kept.zoom); };
-  window.addEventListener("tensorquill-theme", redraw, { once: true });
+}
+
+// The chart drawn last, let go of (uPlot's own listeners removed) before another is drawn.
+function dropPlot() {
+  if (kept.plot) {
+    kept.plot.stopObserving();
+    kept.plot.destroy();
+    kept.plot = null;
+  }
 }
 
 function noteWords(series, spec, span, incident, data, zoom) {

@@ -30,6 +30,23 @@ export function breakable(name) {
   return out;
 }
 
+// What a view last drew for a route, so a read again that finds the same data only says when it read (the page is not
+// rebuilt: focus, selection, folds and the chart stay as they are).
+const drawn = new Map();
+
+export function unchanged(target, key, data) {
+  const text = JSON.stringify(data);
+  const same = drawn.get(key) === text && target.childElementCount > 0;
+  drawn.set(key, text);
+  if (same) {
+    for (const element of target.querySelectorAll("[data-read-ms]")) {
+      element.setAttribute("data-read-ms", String(Date.now()));
+      element.textContent = "0 s ago";
+    }
+  }
+  return same;
+}
+
 export function loading(target, text) {
   target.replaceChildren(h("p", { class: "loading", role: "status" }, text));
 }

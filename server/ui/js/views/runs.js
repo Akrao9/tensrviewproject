@@ -5,7 +5,7 @@ import { apiPath, limited, read } from "../api.js";
 import { command, h, on, shape, SHAPE_WORDS } from "../dom.js";
 import { ago, CLASSES, countsByClass, formatStep, isLive, mergeIncidents, routeHash, runsSentence, sortRuns } from "../logic.js";
 import { miniRibbon } from "../ribbon.js";
-import { breakable, failed, freshness, loading } from "./common.js";
+import { breakable, failed, freshness, loading, unchanged } from "./common.js";
 
 const PAGE = 100;
 const details = new Map();
@@ -35,15 +35,17 @@ export async function render(target, route, ctx, again) {
     token: kept ? pages.token : listing.next_page_token || null,
     more: kept,
   };
-  await fill(target, ctx);
+  await fill(target, ctx, again);
 }
 
-async function fill(target, ctx) {
+async function fill(target, ctx, again) {
   const runs = pages.runs;
-  draw(target, ctx, runs);
+  if (!again) draw(target, ctx, runs);
   await readDetails(runs);
   if (!ctx.current()) return;
-  draw(target, ctx, runs);
+  const shown = runs.map((run) => [run.run_id, run.state, run.last_step, run.ranks, run.incidents, details.get(run.run_id) &&
+    details.get(run.run_id).incidents, pages.token]);
+  if (!unchanged(target, "runs", shown) || !again) draw(target, ctx, runs);
   ctx.read(runs.some((run) => isLive(run.state)));
 }
 

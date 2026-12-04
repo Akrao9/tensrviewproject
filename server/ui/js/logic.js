@@ -632,10 +632,14 @@ export function verdictSentence(options) {
   return sentence;
 }
 
-// The step every judged rank's report covers: the lowest of their last steps; null with no report.
-export function judgedThrough(ranks) {
-  const steps = (ranks || [])
-    .map((rank) => rank && rank.report && rank.report.last_step)
-    .filter((step) => typeof step === "number" && Number.isFinite(step));
-  return steps.length ? Math.min(...steps) : null;
+// The run's step through which every judged rank's report is up to date with that rank's own stored steps: the
+// lowest report step of a rank whose report is behind its stored steps, else `last`; null with no report. A rank that
+// stopped early (its report as far as its own last step) holds nothing back.
+export function judgedThrough(ranks, last) {
+  const judged = (ranks || []).filter((rank) => rank && rank.report && typeof rank.report.last_step === "number" && Number.isFinite(rank.report.last_step));
+  if (!judged.length) return null;
+  const behind = judged
+    .filter((rank) => typeof rank.last_step === "number" && rank.report.last_step < rank.last_step)
+    .map((rank) => rank.report.last_step);
+  return behind.length ? Math.min(...behind) : last;
 }

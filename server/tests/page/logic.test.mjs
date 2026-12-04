@@ -255,9 +255,12 @@ export const tests = {
     equal(L.verdictSentence({ incidents: [{ kind: "gpu_throttled", step: 3 }], parts }), "Observations only: 1 observation, the first at step 3.");
   },
 
-  "the judged step is the lowest of the reports' last steps"() {
-    equal(L.judgedThrough([{ report: { last_step: 649 } }, { report: { last_step: 400 } }, { report: null }]), 400);
-    equal(L.judgedThrough([{ report: null }]), null);
-    equal(L.judgedThrough(undefined), null);
+  "the judged step is held back only by a rank whose report is behind its own steps"() {
+    const rank = (last, judged) => ({ last_step: last, report: judged === null ? null : { last_step: judged } });
+    equal(L.judgedThrough([rank(649, 649), rank(649, 400), rank(649, null)], 649), 400);
+    equal(L.judgedThrough([rank(29, 29), rank(17, 17), rank(29, 29)], 29), 29, "a rank that stopped early is judged through its end");
+    equal(L.judgedThrough([rank(29, 29), rank(17, 12)], 29), 12);
+    equal(L.judgedThrough([rank(5, null)], 5), null);
+    equal(L.judgedThrough(undefined, 5), null);
   },
 };
