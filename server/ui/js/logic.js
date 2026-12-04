@@ -102,6 +102,7 @@ export function formatNumber(value) {
   if (value === 0) return "0";
   if (Number.isInteger(value) && Math.abs(value) < 1e9) return formatStep(value);
   const size = Math.abs(value);
+  if (size >= 1000 && size < 1e5) return formatStep(Math.round(value));
   if (size >= 1e5 || size < 1e-3) {
     const [mantissa, exponent] = value.toExponential(2).split("e");
     return trimZeros(mantissa) + "e" + Number(exponent);
@@ -342,7 +343,7 @@ export function seriesFor(incident) {
     const router = typeof incident.router === "string" ? incident.router : where && where.name;
     if (router) {
       return { kind: "moe", name: router + ".diversity", label: "Expert diversity of " + router,
-        rule: kind === "moe_imbalance" && finite(incident.diversity) ? { value: incident.diversity, label: "at the incident" } : null };
+        rule: kind === "moe_imbalance" && finite(incident.diversity) ? { value: incident.diversity, label: "diversity at the incident" } : null };
     }
   }
   if (kind === "activation_spike" || kind === "activation_drift") {
@@ -377,6 +378,17 @@ export function seriesFor(incident) {
   if (["collective_hang", "collective_desync", "traincheck_violation"].includes(kind)) return { none: NOT_A_SERIES.collective };
   if (kind === "replica_activation_mismatch") return { none: NOT_A_SERIES.probe };
   return { none: "No series is stored for this kind." };
+}
+
+// Labels for a chart's value ticks: as many decimals as the ticks' spacing needs to tell them apart, the same for all.
+export function tickLabels(splits) {
+  const finiteSplits = splits.filter((value) => finite(value));
+  if (finiteSplits.length < 2) return splits.map((value) => formatNumber(value));
+  const spacing = Math.abs(finiteSplits[1] - finiteSplits[0]);
+  const largest = Math.max(...finiteSplits.map((value) => Math.abs(value)));
+  if (largest >= 1e5 || (largest > 0 && largest < 1e-3)) return splits.map((value) => formatNumber(value));
+  const decimals = spacing > 0 ? Math.min(8, Math.max(0, Math.ceil(-Math.log10(spacing) - 1e-9))) : 0;
+  return splits.map((value) => (finite(value) ? (decimals === 0 && Math.abs(value) >= 1000 ? formatStep(value) : value.toFixed(decimals)) : ""));
 }
 
 // The query string of a series read: its kind and name, the step range (to_step is exclusive) and the points.

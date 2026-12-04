@@ -109,7 +109,7 @@ function incidentRow(incident, index, run) {
   const where = locate(incident);
   return h("li", null, h("a", { class: "incident-row", href: routeHash({ view: "incident", run, n: index + 1 }) },
     shape(cls, SHAPE_WORDS[cls]),
-    h("span", { class: "sentence" }, incidentSentence(incident)),
+    h("span", { class: "sentence" }, breakable(incidentSentence(incident))),
     h("span", { class: "steps num" }, capital(stepText(span.first, span.last))),
     h("span", { class: "where code" }, where ? breakable(locationText(where)) : ""),
     h("span", { class: "rank" }, rankText(incident))));

@@ -55,6 +55,7 @@ pub static FILES: &[File] = &[
     file!("js/dom.js", JS),
     file!("js/logic.js", JS),
     file!("js/ribbon.js", JS),
+    file!("js/chart.js", JS),
     file!("js/run-data.js", JS),
     file!("js/views/common.js", JS),
     file!("js/views/index.js", JS),
@@ -62,6 +63,10 @@ pub static FILES: &[File] = &[
     file!("js/views/run.js", JS),
     file!("js/views/incident.js", JS),
     file!("js/views/ranks.js", JS),
+    file!("vendor/uPlot.iife.min.js", JS),
+    file!("vendor/uPlot.min.css", CSS),
+    file!("vendor/LICENSE", TEXT),
+    file!("vendor/README", TEXT),
 ];
 
 /// The file a request's path names: `/` is `index.html`, `/ui/<name>` the file of that exact name.

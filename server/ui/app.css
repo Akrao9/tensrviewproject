@@ -31,7 +31,7 @@
   --s-head: 1.5rem;
   --s-verdict: 2.25rem;
   --measure: 72ch;
-  --gutter: 56px;
+  --gutter: 64px;
   color-scheme: light;
 }
 
@@ -149,7 +149,7 @@ main {
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Type. */
-h1, h2, h3 { margin: 0; font-weight: 640; letter-spacing: -0.01em; }
+h1, h2, h3 { margin: 0; font-weight: 640; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .verdict { font-size: var(--s-verdict); line-height: 1.15; max-width: 32ch; text-wrap: balance; }
 .headline { font-size: var(--s-head); line-height: 1.25; max-width: 40ch; text-wrap: balance; }
 .headline + .prose { margin-top: 10px; }
@@ -305,7 +305,10 @@ pre.raw-json { background: var(--surface); border: 1px solid var(--rule); border
 .fields { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 8px 24px; margin: 0; }
 .fields dt { color: var(--soft); }
 .fields dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
-.fields .list-more { color: var(--soft); }
+.fields .list-more, .list-more { color: var(--soft); }
+.object-table { overflow-x: auto; max-width: 100%; }
+.object-table td, .object-table th { white-space: nowrap; }
+.chart-part { margin-top: 8px; }
 
 /* uPlot, within the page's tokens. */
 .uplot { font-family: var(--font); }
@@ -337,7 +340,7 @@ pre.raw-json { background: var(--surface); border: 1px solid var(--rule); border
 
 /* A narrow window: the ribbon stays, tables turn into stacked rows. */
 @media (max-width: 760px) {
-  :root { --gutter: 28px; }
+  :root { --gutter: 56px; }
   .bar-in { padding: 0 16px; gap: 12px; }
   .store { display: none; }
   main { padding: 24px 16px 72px; }

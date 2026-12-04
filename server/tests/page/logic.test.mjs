@@ -45,6 +45,9 @@ export const tests = {
     equal(L.formatNumber(0.004280047956854105), "0.00428");
     equal(L.formatNumber(0.000734687087729494), "7.35e-4");
     equal(L.formatNumber(123456.7), "1.23e5");
+    equal(L.formatNumber(61303.94744474739), "61,304");
+    equal(L.formatNumber(7438.566961288422), "7,439");
+    equal(L.formatNumber(999.44), "999.4");
     equal(L.formatNumber(2), "2");
     equal(L.formatNumber(0.25), "0.25");
     equal(L.formatNumber(NaN), "NaN");
@@ -146,6 +149,15 @@ export const tests = {
     equal(L.seriesQuery({ kind: "param_grad", name: "a.<b> c&d" }, { from: 10.4, to: 20.2, points: 500 }),
       "kind=param_grad&name=a.%3Cb%3E%20c%26d&from_step=10&to_step=21&points=500");
     equal(L.seriesQuery({ kind: "grad_norm" }, null), "kind=grad_norm&points=1000");
+  },
+
+  "value ticks get the decimals their spacing needs"() {
+    equal(L.tickLabels([9.0902, 9.0903, 9.0904]), ["9.0902", "9.0903", "9.0904"]);
+    equal(L.tickLabels([0, 10, 20]), ["0", "10", "20"]);
+    equal(L.tickLabels([0.2, 0.4, 0.6]), ["0.2", "0.4", "0.6"]);
+    equal(L.tickLabels([1000, 2000]), ["1,000", "2,000"]);
+    equal(L.tickLabels([0.0001, 0.0002]), ["1e-4", "2e-4"]);
+    equal(L.tickLabels([5]), ["5"]);
   },
 
   "a band over more than 90% of the run is not drawn"() {

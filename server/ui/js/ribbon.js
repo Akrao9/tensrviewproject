@@ -10,7 +10,7 @@ const AXIS = 24;
 
 export function gutter() {
   const value = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--gutter"));
-  return Number.isFinite(value) ? value : 56;
+  return Number.isFinite(value) ? value : 64;
 }
 
 // Draws the ribbon into `holder` at its width, and again when that width changes. `options`: run (its ID), first,
