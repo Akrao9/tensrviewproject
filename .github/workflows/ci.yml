@@ -629,12 +629,13 @@ jobs:
               return [line for line in text(path) if "::" in line and not line.startswith(("SKIPPED", "ERROR", "FAILED"))]
 
           def module_skips(path):
-              # "SKIPPED [n] tests/x.py:12: reason", n modules skipped at that place for that reason.
+              # "SKIPPED [n] tests/x.py:12: reason", n modules skipped at that place for that reason: n entries without
+              # the count, since two such modules can fall in two shards, each of which then says "[1]".
               found = []
               for line in text(path):
                   counted = re.match(r"SKIPPED \[(\d+)\]", line)
                   if counted:
-                      found += [line] * int(counted.group(1))
+                      found += ["SKIPPED" + line[counted.end():]] * int(counted.group(1))
               return found
 
           def stated_count(path):

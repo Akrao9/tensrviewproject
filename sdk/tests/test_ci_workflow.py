@@ -698,6 +698,40 @@ def test_shards_check_holds_every_cpu_cell_to_every_test_exactly_once(tmp_path):
     done = _shards_check(made("unread"), {"include": []})
     assert done.returncode == 1 and "the changes job named no cell" in done.stdout, done.stdout
 
+
+def test_shards_check_counts_two_modules_skipped_at_one_place_in_two_shards(tmp_path):
+    """Two test files skipped whole at one place for one reason (both import a module that skips without pyarrow)
+    are one line counted 2 in the whole list and, when they fall in two shards, one line counted 1 in each: the
+    check compares them without the count. Before, it failed every cpu cell on such a pair (seen on the first run
+    of the cells in shards, Dec 4, 2026); a module skip no shard holds still fails it."""
+    matrix = decided(tmp_path / "short", "pull_request", CODE)["cpu_matrix"]
+    ids = [f"tests/test_{n}.py::test_{n}" for n in range(12)]
+    place = "tests/test_helper.py:20: could not import 'an_extra'"
+
+    def made(name: str, holders: tuple) -> Path:
+        root = tmp_path / name
+        _write_shards(root, "extras", ids, 2)
+        _write_shards(root, "server", ids, 4)
+        for cell in cells_of(matrix):
+            job_name = f"cpu-{cell['python']}-{cell['torch']}"
+            _write_shards(root, job_name, ids, 3)
+            for shard in range(1, 4):
+                folder = root / "ids" / f"ids-{job_name}-{shard}"
+                with (folder / "all.txt").open("a") as out:
+                    out.write(f"SKIPPED [2] {place}\n")
+                if shard in holders:
+                    with (folder / "shard.txt").open("a") as out:
+                        out.write(f"SKIPPED [1] {place}\n")
+                    (root / "logs" / f"pytest-log-{job_name}-{shard}" / "pytest.log").write_text(
+                        "....s\n===== 4 passed, 1 skipped in 1.00s =====\n")
+        return root
+
+    done = _shards_check(made("two", (1, 2)), matrix)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "cpu-3.10-2.6: 2 module-level skips collected; by shard [1, 1, 0]" in done.stdout, done.stdout
+    done = _shards_check(made("one", (1,)), matrix)
+    assert done.returncode == 1 and "cpu-3.10-2.6: in no shard: SKIPPED " + place in done.stdout, done.stdout
+
 # --------------------------------------------------------------------------------------------------
 # The server wheels' workflow (Dec 3, 2026): each Linux wheel's tag is checked against what auditwheel reads in its
 # program, and the SDK wheel and the server wheels of one commit are installed together and must work as one before
