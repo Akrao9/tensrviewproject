@@ -451,18 +451,11 @@
     },
     "expected": {
      "state": "unknown",
-     "codes": {
-      "python": [
-       "capture_stopped",
-       "liveness_not_checked"
-      ],
-      "rust": [
-       "ranks_unknown",
-       "capture_stopped",
-       "liveness_not_checked"
-      ]
-     },
-     "differs": "not this reason's: the server counts a rank whose capture stopped as without a current report (ranks_unknown); Python judges the rank. Both place capture_stopped after ranks_unknown and word it alike (from Dec 2, 2026; the server put it first before)",
+     "codes": [
+      "ranks_unknown",
+      "capture_stopped",
+      "liveness_not_checked"
+     ],
      "liveness": {
       "state": "degraded",
       "code": "liveness_not_checked",

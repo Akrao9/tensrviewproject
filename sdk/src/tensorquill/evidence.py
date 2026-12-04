@@ -6233,6 +6233,20 @@ def newest_attempt(records: Iterable[Mapping[str, Any]]) -> int | None:
     return next(reversed(places), None)
 
 
+def _capture_stopped_ranks(status: Mapping[str, Any]) -> list[int]:
+    """The ranks whose entry in the server's status holds a `capture_stopped` that is not null (contract 3), each a
+    whole number: `run_state` counts them in `ranks_unknown`, as the server's `run_state` counts a rank whose entry
+    has one as without a current report (server/src/watchdog.rs)."""
+    found: list[int] = []
+    for entry in status.get("ranks") or ():
+        if not isinstance(entry, Mapping) or entry.get("capture_stopped") is None:
+            continue
+        rank = entry.get("rank")
+        if isinstance(rank, int) and not isinstance(rank, bool):
+            found.append(rank)
+    return found
+
+
 def _not_current_by_status(status: Mapping[str, Any], judged: Mapping[int, int | None]) -> dict[int, str]:
     """The judged ranks that the server's status says were judged by an earlier attempt, with why:
     the status marks the rank `attempt_without_steps` (the job was started again and the new
@@ -6339,7 +6353,8 @@ def run_state(
     `capture_stopped` (contract 3, Nov 19, 2026): a rank whose attempt stopped capture while
     training went on is not judged, whatever state it reads (`capture_stopped`, or
     `unresponsive`, `reconnecting` or `lost` beside the kept stop): unknown, with its ranks and
-    each one's reason. `rank_state_unknown`: a rank state this version does not know (a newer
+    each one's reason. A rank the status gives a `capture_stopped` is also counted in `ranks_unknown`, as
+    the server counts it (Dec 4, 2026); a stop notice beside a local file alone (`stopped_here`) is not. `rank_state_unknown`: a rank state this version does not know (a newer
     server's) is unknown too, never healthy.
     """
     reasons: list[dict[str, Any]] = []
@@ -6376,6 +6391,10 @@ def run_state(
             unknown.setdefault(rank, "the server's status expects it and it has not connected")
         for rank, why in _not_current_by_status(status, judged_attempts or {}).items():
             unknown.setdefault(rank, why)
+        # A rank whose capture stopped while training went on has no current report, whatever was judged of it
+        # before the stop, as the server counts it (Dec 4, 2026; Python judged it before).
+        for rank in _capture_stopped_ranks(status):
+            unknown.setdefault(rank, "its capture stopped while training went on: nothing is judged there since")
     if unknown:
         # The count and the ranges from every unknown rank; the lowest `LISTED_RANKS` listed and the
         # others counted, as the server's `run_state` writes the reason.
