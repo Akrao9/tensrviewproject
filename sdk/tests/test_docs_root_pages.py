@@ -1,5 +1,5 @@
 """The pages at the repository's root (README.md, CHANGELOG.unreleased.md, BREAKING.md): their links resolve, they
-promise no PyPI release, web page or contact, the quickstart is Python, and the numbers, flags and commands they
+promise no PyPI release, dashboard or contact, a web page only as the server's --ui builds it, the quickstart is Python, and the numbers, flags and commands they
 state are the tree's own. Read as text, beside the code.
 """
 
@@ -43,14 +43,19 @@ def test_every_link_resolves_and_none_leaves_the_repository(name):
 
 
 @pytest.mark.parametrize("name", PAGES)
-def test_no_page_promises_a_release_a_web_page_or_a_contact(name):
+def test_no_page_promises_a_release_a_dashboard_or_a_contact(name):
     text = page(name)
     assert not re.search(r"https?://", text), name
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text), name
     # tomli is the one package named: on Python 3.10 requirements.py needs it, as CI's install step does.
     assert not re.search(r"pip install (?!-r |--no-deps |tomli\b)", text.replace("python -m pip", "pip")), name
     assert not re.search(r"(?<!not )on PyPI", text.replace("Neither package is on PyPI", "")), name
-    assert not re.search(r"--ui\b|\bweb (page|UI|interface)|dashboard|\bbrowser\b", text, re.I), name
+    assert not re.search(r"dashboard", text, re.I), name
+    if re.search(r"--ui\b|\bweb (page|UI|interface)|\bbrowser\b", text, re.I):
+        # The page is the server's (--ui, server/ui/): a page may name it only while the tree builds it.
+        source = server_source()
+        assert re.search(r"#\[arg\(long\)\]\s*ui: bool,", source) and "pub static FILES" in source, name
+        assert (ROOT / "server" / "ui" / "index.html").is_file(), name
 
 
 def test_the_quickstart_is_python_and_the_readme_states_the_trees_facts():

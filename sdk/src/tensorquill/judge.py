@@ -73,7 +73,7 @@ ENGINE = "python"
 TOKEN_ENV = "TENSORQUILL_JUDGE_TOKEN"
 DEFAULT_INTERVAL = 2.0
 # The address `serve` gives the server when neither --http-listen nor --ui is given (D17 of the read API's
-# contract: `--ui` turns on `--http-listen 127.0.0.1:50052`; this server has no `--ui` yet).
+# contract: the server's own `--ui` turns on `--http-listen 127.0.0.1:50052` when no address is given).
 DEFAULT_HTTP = "127.0.0.1:50052"
 FLIGHT_EXTRA = "pip install 'tensorquill[flight]'"
 
@@ -1758,6 +1758,8 @@ report protocol """ + str(PROTOCOL) + """ (tensorquill-server protocol). Stop it
 server is stopped and its exit status is this command's. Needs pyarrow (""" + FLIGHT_EXTRA + """).
 
   --judge-interval SECONDS  how often the judge looks at the store (default 2)
+  --ui                      the server's flag, passed on: it serves the read-only web page as well, at the
+                            read API's address, which this command prints once the judge runs
   --thresholds JSON         the detector thresholds the judge applies, one JSON object (keys
                             overload_threshold, drift_tolerance, starve_window, starve_ratio,
                             update_window, top_k); not passed to the server
@@ -2080,6 +2082,9 @@ def serve_main(argv: list[str]) -> int:
         except ValueError:
             statuses = True
         judge = Judge(store, child.address, token, thresholds=thresholds, interval=interval, statuses=statuses)
+        if "--ui" in args:
+            # The page is the server's (--ui); its address is said once the judge that fills it is on.
+            _say(f"the page: http://{child.address}/")
         threading.Thread(target=lambda: (child.exited.wait(), stop.set()), daemon=True).start()
         failed = ""
         while not stop.is_set():

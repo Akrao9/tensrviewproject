@@ -469,6 +469,52 @@ send a request's head within 10 s of starting it, and one idle for 5 s between r
 report's or a status's first read, which checks it, holds a read permit, so while large ones are
 checked other reads can be refused. Work for a request whose client has gone is not cancelled.
 
+## The page
+
+`--ui` serves a read-only web page from the read API's listener: `http://<ADDR>/`, printed after the start lines
+(`tensorquill-server page on ...`), and by `python -m tensorquill serve --ui` once its judge runs. With no
+`--http-listen` it turns on `127.0.0.1:50052`; with one it serves the page there; in every other way it is
+`--http-listen`, so `--ui` alone is a viewer of the store. Without `--ui` every answer is as before.
+
+The page leads with whether anything is wrong and then to the evidence. It has four views, each with an address of
+its own (`#/runs`, `#/runs/<id>`, `#/runs/<id>/incidents/<n>`, `#/runs/<id>/ranks`):
+
+- **Runs**: how many need a look, then one row a run (those with an incident first, then live ones, then the newest)
+  with a small ribbon of its incidents, its counts by class, last step, ranks and when it last moved.
+- **A run**: one sentence (the classes of its incidents and the first step, or how many kinds were checked over which
+  steps and how many were not; never "healthy" alone), then the step ribbon: the run from its first stored step to
+  its last, each incident a span in its class's row, the steps not judged yet an open outline. Then the incidents,
+  earliest first, the ranks' and those only the run's status holds (its liveness incidents and the judge's
+  cross-rank replica drift); what was checked, fired, checked and clear, and not checked with each reason; and the
+  run's facts. A run no judge has reported on says that nothing on the page says whether it is healthy.
+- **An incident**: its sentence (the report's, else its kind, steps, what it names and its ranks), the ribbon with
+  its span emphasised, and below it on the same x extent the series that shows it, with its steps shaded, the
+  report's baseline or threshold and the firing step marked. Selecting a range reads the series again for those
+  steps. Then the scalars logged at its step, its fields and its raw record.
+- **Ranks**: each rank's state as the status gives it, its last step against the furthest rank, its attempt, host
+  and when it was last heard from.
+
+A class is told by a shape as well as a colour (an invariant broken a square, an anomaly a triangle, an observation
+a circle, checked and clear a check, not checked a hatch). The page reads again every 5 s while a run is live and its
+tab shows. Light and dark themes follow the system, or the button in the top bar.
+
+**What it loads and how it is served.** Its files are `server/ui/`, compiled into the binary: `/` and `/ui/<name>`,
+looked up by exact name, so any other path, `..` and percent escapes among them, is `404`. Every request for them
+passes the `Host` and `Origin` checks of the read API, takes `GET` and `HEAD` only, and is answered with a
+Content-Security-Policy that allows nothing but this server (`default-src 'self'`, no inline script or style,
+`frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-cache` with an `ETag`
+(`304` when the browser holds the same file). The page asks for every file and every read relative to its own
+address (`./v1/runs`), so it works under a proxy's path prefix; it loads nothing from the network: its one type
+family (Recursive, SIL Open Font License, `ui/fonts/`) and its chart library (uPlot 1.6.32, MIT, `ui/vendor/`) are
+served from the binary with their licences, 233 KB of files in all. Text from a run (an ID, a parameter's name, a
+sentence) is put in the page as text only, never parsed as markup.
+
+Its limits: it shows what the read API serves and no more. An incident whose kind has no series of the read API
+(each token's routing entropy, attention, memory, liveness, data and resume identities, GPU counters) says so; the
+per-expert router counts are not drawn. What was checked is read from the reports of the first 16 ranks. A resumed
+attempt is not marked on the ribbon. Checked in headless Chrome on macOS only, at 1280 and 390 pixels wide.
+
 ## The judge's intake
 
 From 0.1.0's one-engine work the detectors run in Python, in a judge outside the server, and the
