@@ -4,6 +4,7 @@ What a user of the SDK or the server sees change since protocol 5 (Nov 24, 2026)
 
 ## Server
 
+- **A router's tokens per expert, and series of the records' own fields** (Dec 3, 2026): the read API's `.../router?name=<router>` gives a router's tokens per expert over steps as columns that keep each expert's lowest and highest share of one step, and a series' `kind` takes `attention`, `memory`, `gpu` and `token_entropy`. The page draws the router as a heatmap for `moe_imbalance`, `starved_experts` and `routing_entropy_collapse`, and charts those series for the attention, memory, GPU and routing entropy kinds. [server/README.md](server/README.md), "The read API" and "The page".
 - **The page** (Dec 3, 2026): `tensorquill-server --ui`, and `python -m tensorquill serve --ui`, serve a read-only page from the read API's listener on loopback (`127.0.0.1:50052` unless `--http-listen` names another): the runs of the store, a run's verdict with what was checked and what was not, each incident with its series, and each rank's state. Its files are compiled into the binary and it asks no other host for anything. [server/README.md](server/README.md), "The page".
 
 - **Synced parts** (Dec 2, 2026). On a local store the server syncs every part, and the folder that holds it, to the disk before it acknowledges the rows; `--no-fsync` turns it off. It costs ingest speed: 64 ranks sent flat out went from about 50,000 to about 9,000 steps a second on an Apple M1 Pro SSD (server/README.md, "Durability on local disk").

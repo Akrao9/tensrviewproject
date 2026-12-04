@@ -418,6 +418,8 @@ takes `GET` (and `HEAD`), but the judge's intake (below):
 - `/v1/runs/{run_id}/ranks/{rank}/series` (`kind`, `name`, `from_step`, `to_step`, `points` from 5
   to 10,000, 1,000 by default, `attempts`) and `/v1/runs/{run_id}/ranks/{rank}/rows` (`columns`,
   `from_step`, `to_step`, `page_size` from 1 to 10,000, 1,000 by default, `page_token`, `attempts`).
+- `/v1/runs/{run_id}/ranks/{rank}/router` (`name`, the router, required; `from_step`, `to_step`, `points` from 5 to
+  2,000, 500 by default): one router's tokens per expert over steps, below.
 
 **What a read returns.** A series is read whole and returned as at most `points` points (the
 buckets' lowest, highest and first non-finite values, with the first and last), `of` counting every
@@ -434,6 +436,31 @@ sent as the store holds them, compact, a piece at a time, whatever their size: o
 rename is always one whole version; one rewritten in place while it is checked is
 `503 store_unavailable`; and one rewritten in place while it is sent can end the connection short,
 or rarely join two versions.
+
+**Series of the records' own fields.** Beside the numbers that have a column of their own, a series' `kind` takes
+`attention` (`name` `<module>.entropy_share` or `<module>.max_logit`: from a probe's `probe_json`, the mean of the
+heads' finite shares or the largest finite logit, as the judge reads them, on probe steps only), `memory` and `gpu`
+(`name` a number of the `system` reading's `cuda` or `nvml` part in `system_json`, such as `allocated` or
+`sm_clock_mhz`, on the last step of each flush; a list such as `throttle` gives no point) and `token_entropy`
+(`name` a router: its mean token entropy over the step, which has no column and is read from `extra_json`; a row
+whose `extra_json` does not name it is passed over unparsed).
+
+**A router's counts.** `.../router` reads the typed `moe_counts` column (a router's list of int64 counts, expert 1
+first) in the resolved view of attempts (`attempts` is not taken). The steps from the first stored in range to the
+last are cut into columns of `width` whole steps, as few as fit in `points` and in 32,768 cells (columns times
+experts: 64 experts take at most 512 columns). Each column gives `first`, `last` and `steps` (the steps read in it),
+each expert's `tokens` over them, and `low` and `high`: the lowest and the highest share of one step's tokens the
+expert took there, to six significant digits (a share above 0 never reads 0). A mean alone would hide an expert
+starved on one step of a wide column, or one that took most tokens on one step; the lowest and the highest keep that
+step. A step whose counts are all 0 routed no token: it is counted in `no_tokens` and gives no share (`low` and
+`high` are null when no step of the column routed one). A column with no step of the router is null, never zeros. The
+number of experts is the length of the first counts read; a step whose list has another length, or holds a null or a
+negative count, is counted in `left_out` (with `first_left_out`) and not drawn, and a count past int64, which
+travels in `extra_json`, is not read. A router the rank never counted gives `experts: null` and no columns; one of
+more than 4,096 experts is `422 too_many_experts`. On one rank of 65,000 steps of 12 routers of 64 experts each
+(65 parts of 1,000 rows, 40 MB; release build, Apple M1 Pro, Dec 3, 2026), one router over the whole run took 0.19 s
+and gave 0.86 MB for 500 columns, and 1,000 of its steps took 0.015 s; a `token_entropy` series of the same rank took
+0.33 s, against 0.007 s for `grad_norm`, as each step's `extra_json` is parsed. A debug build took 5 to 10 s and 3.2 s.
 
 **Memory.** Every read but a summary (a listing, a run, its ranks, its incidents) reserves its
 estimate from a 64 MiB budget before it decodes: at most half of the budget from a shared part, and
@@ -490,7 +517,12 @@ its own (`#/runs`, `#/runs/<id>`, `#/runs/<id>/incidents/<n>`, `#/runs/<id>/rank
 - **An incident**: its sentence (the report's, else its kind, steps, what it names and its ranks), the ribbon with
   its span emphasised, and below it on the same x extent the series that shows it, with its steps shaded, the
   report's baseline or threshold and the firing step marked. Selecting a range reads the series again for those
-  steps. Then the scalars logged at its step, its fields and its raw record.
+  steps. For `moe_imbalance`, `starved_experts` and `routing_entropy_collapse` a heatmap of the router's tokens per
+  expert comes first, on the same x extent: one row an expert, each cell the step of its column farthest from an even
+  share (blue fewer tokens, orange more, grey even; its own ends in each theme), the incident's steps marked, the
+  experts the report names labelled, with a legend, the cell under the pointer in words and a text summary of the
+  named experts' lowest and highest shares and of what is not drawn. Then the scalars logged at its step, its fields
+  and its raw record.
 - **Ranks**: each rank's state as the status gives it, its last step against the furthest rank, its attempt, host
   and when it was last heard from.
 
@@ -511,8 +543,11 @@ served from the binary with their licences, 233 KB of files in all. Text from a 
 sentence) is put in the page as text only, never parsed as markup.
 
 Its limits: it shows what the read API serves and no more. An incident whose kind has no series of the read API
-(each token's routing entropy, attention, memory, liveness, data and resume identities, GPU counters) says so; the
-per-expert router counts are not drawn. What was checked is read from the reports of the first 16 ranks. A resumed
+(liveness, data and resume identities, collectives, the ranks' probe compare), or whose report names nothing to read
+(no router, no attention module), says so. The heatmap draws one router: a `starved_experts` incident over several
+draws the first it names and says how many it leaves to the record, and a router the report names only by its
+layer's place (`layer-03`) is said to hold no counts. Past about 360 experts a row is thinner than a pixel; the
+summary still names the extremes. What was checked is read from the reports of the first 16 ranks. A resumed
 attempt is not marked on the ribbon. Checked in headless Chrome on macOS only, at 1280 and 390 pixels wide.
 
 ## The judge's intake
