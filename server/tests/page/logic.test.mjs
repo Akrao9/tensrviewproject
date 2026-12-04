@@ -427,38 +427,49 @@ export const tests = {
   },
 
   "the pointer's fractional place picks the cell the paint drew there, on the screen pixels either side of an edge"() {
-    // 384 experts at ratio 2 are banded, and the rows' edges fall on half CSS pixels.
+    // 384 experts at ratio 2 are banded, and the rows' edges fall on half CSS pixels. The canvas's box begins part way
+    // into a screen pixel, a fifth or seven tenths of one, and is painted from the nearest whole screen pixel; the pointer
+    // is on a screen pixel at its corner or its middle.
     const matrix = { experts: 384, from_step: 0, to_step: 100, width: 10, columns: new Array(10).fill(null) };
     const spec = L.routerFor({ kind: "starved_experts", experts: [{ router: "r", expert: 200, window_share: 0 }] });
     for (const ratio of [1, 1.5, 2, 3]) {
       const geometry = L.heatmapGeometry(matrix, { first: 0, last: 99 }, 64.25, 1000.75, 360, spec, ratio, 16);
-      const box = { left: 7.5, top: 120.25, width: 1000, height: 400 };
-      const drawn = { width: 1000, height: 400 };
-      const halves = geometry.painted.filter((place) => place.top % 1 !== 0).length;
-      if (ratio === 2 && !halves) throw new Error("ratio 2: no row edge on a half pixel to test");
-      for (let at = 1; at < geometry.painted.length; at += 1) {
-        const edge = geometry.painted[at].top;
-        // A quarter screen pixel either side, and the pointer on the screen pixel above the edge and on the edge's.
-        for (const [shift, want] of [[-0.25 / ratio, at - 1], [0.25 / ratio, at], [-1 / ratio, at - 1], [0, at]]) {
-          const point = L.canvasPoint(box.left + 500.5, box.top + edge + shift, box, drawn);
-          const cell = L.heatmapCellAt(geometry, point.x, point.y);
-          if (!cell || cell.row !== geometry.painted[want].row) {
-            throw new Error("ratio " + ratio + ": " + shift + " from the edge at " + edge + " reads " + (cell && cell.row.first) + ", not " + geometry.painted[want].row.first);
+      const drawn = { width: 1000, height: 400, ratio };
+      if (ratio === 2 && !geometry.painted.some((place) => place.top % 1 !== 0)) throw new Error("ratio 2: no row edge on a half pixel to test");
+      for (const part of [0.2, 0.7]) {
+        const box = { left: (15 + part) / ratio, top: (240 + part) / ratio, width: 1000, height: 400 };
+        const left = Math.round(box.left * ratio);
+        const top = Math.round(box.top * ratio);
+        const at = (screenX, screenY, middle) => {
+          const point = L.canvasPoint((screenX + middle) / ratio, (screenY + middle) / ratio, box, drawn);
+          return L.heatmapCellAt(geometry, point.x, point.y);
+        };
+        const x = left + Math.round(500 * ratio);
+        for (let index = 1; index < geometry.painted.length; index += 1) {
+          const edge = Math.round(geometry.painted[index].top * ratio);
+          for (const [screen, want] of [[top + edge - 1, index - 1], [top + edge, index]]) {
+            for (const middle of [0, 0.5]) {
+              const cell = at(x, screen, middle);
+              if (!cell || cell.row !== geometry.painted[want].row) {
+                throw new Error("ratio " + ratio + ", box " + part + " into a pixel: screen pixel " + screen + (middle ? "'s middle" : "'s corner") +
+                  " reads " + (cell && cell.row.first) + ", not " + geometry.painted[want].row.first);
+              }
+            }
           }
         }
+        const y = top + Math.round(((geometry.painted[0].top + geometry.painted[0].bottom) / 2) * ratio);
+        for (let index = 1; index < geometry.paintedColumns.length; index += 1) {
+          const edge = Math.round(geometry.paintedColumns[index].left * ratio);
+          if (geometry.paintedColumns[index - 1].right !== geometry.paintedColumns[index].left) throw new Error("ratio " + ratio + ": a seam between columns at " + edge);
+          equal([at(left + edge - 1, y, 0).at, at(left + edge, y, 0.5).at], [index - 1, index]);
+        }
+        if (at(x, top + Math.round(15 * ratio), 0) !== null || at(left + 10, y, 0) !== null) throw new Error("outside the cells reads none");
       }
-      for (let at = 1; at < geometry.paintedColumns.length; at += 1) {
-        const edge = geometry.paintedColumns[at].left;
-        if (geometry.paintedColumns[at - 1].right !== edge) throw new Error("ratio " + ratio + ": a seam between columns at " + edge);
-        const y = box.top + (geometry.painted[0].top + geometry.painted[0].bottom) / 2;
-        equal([L.heatmapCellAt(geometry, ...Object.values(L.canvasPoint(box.left + edge - 0.25 / ratio, y, box, drawn))).at,
-          L.heatmapCellAt(geometry, ...Object.values(L.canvasPoint(box.left + edge + 0.25 / ratio, y, box, drawn))).at], [at - 1, at]);
-      }
-      if (L.heatmapCellAt(geometry, 500, 15) !== null || L.heatmapCellAt(geometry, 10, 100) !== null) throw new Error("outside the cells reads none");
     }
-    // A box drawn at another size than the canvas's (a canvas half as wide on the screen) is scaled back.
-    equal(L.canvasPoint(110.25, 70.5, { left: 10, top: 20, width: 400, height: 200 }, { width: 800, height: 400 }), { x: 200.5, y: 101 });
-    equal(L.canvasPoint(10.75, 120.5, { left: 0.5, top: 20, width: 0, height: 0 }, { width: 800, height: 400 }), { x: 10.25, y: 100.5 });
+    // A box drawn at another size than the canvas's (a canvas half as wide on the screen) is scaled back: the pointer
+    // on screen pixel 100 of it is at the middle of that pixel, 100.5, doubled.
+    equal(L.canvasPoint(110.25, 70.5, { left: 10, top: 20, width: 400, height: 200 }, { width: 800, height: 400, ratio: 1 }), { x: 201, y: 101 });
+    equal(L.canvasPoint(10.75, 120.5, { left: 0.5, top: 20, width: 0, height: 0 }, { width: 800, height: 400, ratio: 2 }), { x: 10.25, y: 100.75 });
   },
 
   "a band keeps its experts' lowest and highest share, and a cell both starved and dominant is drawn split"() {

@@ -120,7 +120,7 @@ export function routerHeatmap(part, options) {
     // follows from its own proportions.
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
-    drawn = { width: canvas.width / ratio, height: canvas.height / ratio };
+    drawn = { width: canvas.width / ratio, height: canvas.height / ratio, ratio };
     const g = canvas.getContext("2d");
     g.setTransform(ratio, 0, 0, ratio, 0, 0);
     g.clearRect(0, 0, width, height);
@@ -219,15 +219,20 @@ export function routerHeatmap(part, options) {
     canvas.setAttribute("aria-label", known ? known.lead(label) : label);
   }
 
-  // Pointer events, whose client position keeps fractions of a CSS pixel (logic.canvasPoint says why that matters).
-  on(canvas, "pointermove", (event) => {
+  // Pointer events, whose client position keeps fractions of a CSS pixel (logic.canvasPoint says why that matters). A
+  // touch reads the cell it lands on, and what it read stays after the finger lifts, which leaves the canvas at once.
+  function point(event) {
     if (!geometry || !drawn || !matrix || !Number.isFinite(matrix.experts)) return;
-    const point = canvasPoint(event.clientX, event.clientY, canvas.getBoundingClientRect(), drawn);
-    const cell = heatmapCellAt(geometry, point.x, point.y);
+    const place = canvasPoint(event.clientX, event.clientY, canvas.getBoundingClientRect(), drawn);
+    const cell = heatmapCellAt(geometry, place.x, place.y);
     if (!cell) return;
     hover.textContent = heatmapCellText(matrix, cell.at, cell.row.first, cell.row.last, cell.row.holds);
+  }
+  on(canvas, "pointermove", point);
+  on(canvas, "pointerdown", point);
+  on(canvas, "pointerleave", (event) => {
+    if (event.pointerType !== "touch") hover.textContent = HEATMAP_HINT;
   });
-  on(canvas, "pointerleave", () => { hover.textContent = HEATMAP_HINT; });
 
   const observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
     if (matrix && Math.max(260, holder.clientWidth || 800) !== lastWidth) paint();

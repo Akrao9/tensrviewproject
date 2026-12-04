@@ -1875,14 +1875,23 @@ export function heatmapRowAt(painted, y) {
   return found ? found.row : null;
 }
 
-// The pointer's place on a canvas, in the CSS pixels the canvas is drawn in (`drawn`: its width and height there), from
-// its client position and the canvas's box (getBoundingClientRect). Both keep fractions of a CSS pixel, which a mouse
-// event's offsetX and offsetY do not: at 2 screen pixels a CSS pixel a row's edge can lie at 100.5, which they report
-// as 100 or 101. The box's size and the drawn size differ only by the canvas's rounding to whole screen pixels.
+// The pointer's place on a canvas, in the CSS pixels the canvas is drawn in (`drawn`: its width, height and screen
+// pixels a CSS pixel there), from its client position and the canvas's box (getBoundingClientRect). A pointer event's
+// client position keeps fractions of a CSS pixel, which a mouse event's offsetX and offsetY do not: at 2 screen pixels a
+// CSS pixel a row's edge can lie at 100.5, which they report as 100 or 101. The place is the middle of the screen pixel
+// the pointer is on, counted from the screen pixel the canvas begins on: a box can begin part way into a screen pixel
+// (40.39 CSS pixels down is 80.78 screen pixels at 2), and Chrome paints the canvas from the nearest whole one (81), as
+// it did at screen ratios 1, 1.5, 2 and 3 in headless Chrome on Dec 4, 2026. (Chrome's device emulation, which scales a
+// page laid out at ratio 1, began the canvas at the nearest whole CSS pixel instead, 80 there.) The box's size and the
+// drawn size differ only where the holder's width is not a whole CSS pixel.
 export function canvasPoint(clientX, clientY, box, drawn) {
-  const across = box && box.width > 0 && drawn && drawn.width > 0 ? drawn.width / box.width : 1;
-  const down = box && box.height > 0 && drawn && drawn.height > 0 ? drawn.height / box.height : 1;
-  return { x: (clientX - (box ? box.left : 0)) * across, y: (clientY - (box ? box.top : 0)) * down };
+  const pixels = (drawn && drawn.ratio) || 1;
+  const along = (client, start, size, full) => {
+    const pixel = Math.floor(client * pixels + 1e-6) - Math.round(start * pixels);
+    return ((pixel + 0.5) / pixels) * (size > 0 && full > 0 ? full / size : 1);
+  };
+  return { x: along(clientX, box ? box.left : 0, box && box.width, drawn && drawn.width),
+    y: along(clientY, box ? box.top : 0, box && box.height, drawn && drawn.height) };
 }
 
 // The cell painted under the pointer, `x` and `y` CSS pixels on the canvas (canvasPoint), on the edges the paint uses

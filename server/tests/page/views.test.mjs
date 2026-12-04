@@ -627,8 +627,12 @@ export const tests = {
     canvas.listeners.pointermove[0]({ clientX: 510.5, clientY: 30.25 + below.top + 0.25 });
     check(part.querySelector(".heatmap-hover").textContent.startsWith("Experts " + (below.row.first + 1) + " to "),
       "a quarter pixel under its edge reads the next row: " + part.querySelector(".heatmap-hover").textContent);
-    canvas.listeners.pointerleave[0]({});
+    canvas.listeners.pointerleave[0]({ pointerType: "mouse" });
     check(part.querySelector(".heatmap-hover").textContent === L.HEATMAP_HINT, "the hint again when the pointer leaves");
+    // A touch reads the cell it lands on, and the words stay when the finger lifts and so leaves the canvas.
+    canvas.listeners.pointerdown[0]({ pointerType: "touch", clientX: 510.5, clientY: 30.25 + (own.top + own.bottom) / 2 });
+    canvas.listeners.pointerleave[0]({ pointerType: "touch" });
+    check(part.querySelector(".heatmap-hover").textContent.startsWith("Expert 200, step"), "a touch's cell stays said: " + part.querySelector(".heatmap-hover").textContent);
     // At 2 screen pixels a CSS pixel a row's edge can lie on a half CSS pixel or a whole one. The pointer on the screen
     // pixel just above an edge (its client y half a CSS pixel less) reads the row above, on the one at the edge the row
     // below: rounding the position to a whole CSS pixel errs at a whole edge, cutting it errs at a half one.
@@ -654,7 +658,7 @@ export const tests = {
 
   "the heatmap's file holds no words of its own: every string in it is a name, a token or the failed read's words"() {
     const code = strip(readFileSync(drawers[0], "utf8"));
-    const allowed = new Set(["./api.js","./dom.js","./logic.js","./ribbon.js","color-scheme","dark","canvas","heatmap-swatch","aria-hidden","true","2d","idle","--rule","--soft","div","heatmap","heatmap-canvas","img","p","heatmap-hover","aria-live","polite","ul","heatmap-legend","heatmap-summary","chart-head","h2","label","span","soft small"," rank ","read","--ink","--font","right","middle","600 ","","11px ","--","unknown","soft","center","top","li","aria-label","pointermove","pointerleave","function","runs","ranks","router","?","error","code","the router's counts"," ","answered "," (",")","did not answer",".","hatch","dots"]);
+    const allowed = new Set(["./api.js","./dom.js","./logic.js","./ribbon.js","color-scheme","dark","canvas","heatmap-swatch","aria-hidden","true","2d","idle","--rule","--soft","div","heatmap","heatmap-canvas","img","p","heatmap-hover","aria-live","polite","ul","heatmap-legend","heatmap-summary","chart-head","h2","label","span","soft small"," rank ","read","--ink","--font","right","middle","600 ","","11px ","--","unknown","soft","center","top","li","aria-label","pointermove","pointerdown","pointerleave","touch","function","runs","ranks","router","?","error","code","the router's counts"," ","answered "," (",")","did not answer",".","hatch","dots"]);
     const own = [...code.matchAll(/"([^"\\]*)"/g)].map((m) => m[1]).filter((text) => !allowed.has(text));
     check(!own.length, "words written in heatmap.js, not in logic.js: " + own.join(" | "));
     check(!/'[^']*[a-z]{3}[^']*'|`[^`]*[a-z]{3}/i.test(code.replace(/"[^"]*"/g, "")), "no other quotes in heatmap.js");
