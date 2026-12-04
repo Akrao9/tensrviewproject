@@ -273,6 +273,7 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
     run manifest's `world_size`: a rank named by a file or counted by the world size that no
     file holds a record of is unknown, with why."""
     from .evidence import MAX_EXPECTED_RANKS, RUN_STATES, build_evidence, combine_rank_evidence
+    from .sink import read_end_marker
 
     by_rank: dict[int, list[dict[str, Any]]] = {}
     paths: dict[int, str] = {}
@@ -329,7 +330,10 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
             by_rank[number], orders_said[number] = _across_files(list(files_of.values()), [Path(p).name for p in files_of])
     per_rank = {}
     for number, own in sorted(by_rank.items()):
-        per_rank[number] = {**build_evidence(own, run_manifest=run.get("manifest") or {}), "last_step": _last_step(own)}
+        per_rank[number] = {**build_evidence(own, run_manifest=run.get("manifest") or {}), "last_step": _last_step(own),
+                            # How the rank's file ended (`sink.read_end_marker`), as the single-file reader and `runs`
+                            # read it: a stop notice beside it is the rank's capture stopping (`capture_stopped_in`).
+                            "run_end": read_end_marker(Path(paths[number]))}
     # SDK-22: the ranks' replica observations are compared across ranks from every rank's records
     # as written (each rank's in its own order, a rank of several files in its attempts' order).
     combined = combine_rank_evidence(per_rank, unknown_ranks=unknown,
@@ -355,7 +359,9 @@ def _open_local_all_ranks(run: Mapping[str, Any], files: Mapping[int, Path], fir
         "read_from": {"path": str(first.parent if len(set(files.values())) > 1 else first), "kind": "local records",
                       "rank": None, "ranks": ranks, "all_ranks": True,
                       "judged_ranks": combined["judged_ranks"], "unknown_ranks": combined["unknown_ranks"],
-                      **({"unknown_why": unknown} if unknown else {}),
+                      **({"capture_stopped": dict(combined["capture_stopped"])} if combined.get("capture_stopped") else {}),
+                      **({"unknown_why": {n: unknown.get(n) or _unknown_said(combined, n) for n in combined["unknown_ranks"]}}
+                         if combined["unknown_ranks"] else {}),
                       **({"ranks_not_counted": beyond, "ranks_not_counted_why": said} if beyond else {}),
                       **({"attempt_orders": orders_said} if orders_said else {}),
                       "judged_by": "the Python detectors, here, with the default thresholds, on each rank; the ranks put "
@@ -424,12 +430,36 @@ def _open_store(run: Mapping[str, Any], rank: int | None, read_parts: bool) -> d
         judged = ("the Python detectors, here, on the stored parts, with "
                   + ("the thresholds the server's last report applied" if applied else "the default thresholds")
                   + f": the server's report is {look['state']} ({look['reason']})")
+    # A rank whose capture stopped (`evidence.capture_stopped_in`): judged on the steps it stored, unknown since.
+    stop = _store_rank_stop(folder, picked)
     return {
         "evidence": evidence, "last_step": last if _is_step(last) else None,
         "read_from": {"path": str(folder), "kind": "server store", "rank": picked, "ranks": sorted(folders),
+                      **({"unknown_ranks": [picked], "capture_stopped": {str(picked): stop},
+                          "unknown_why": {picked: _unknown_said({"capture_stopped": {str(picked): stop}}, picked)}}
+                         if stop is not None else {}),
                       "judged_by": judged},
         "records": {"path": str(folder), "rank": picked},
     }
+
+
+def _unknown_said(combined: Mapping[str, Any], rank: int) -> str:
+    """Why an unknown rank of a run put together by `combine_rank_evidence` is unknown, when nothing else said: its
+    capture's stop (`evidence.capture_stopped_words`), or that the all-ranks rules left it out."""
+    from .evidence import CAPTURE_STOPPED_LOOK, capture_stopped_words
+
+    stop = (combined.get("capture_stopped") or {}).get(str(rank))
+    if isinstance(stop, Mapping):
+        return f"{CAPTURE_STOPPED_LOOK}: {capture_stopped_words({rank: stop})}"
+    return "not judged: the all-ranks rules left it out, and gave no reason"
+
+
+def _store_rank_stop(folder: Path, rank: int) -> dict[str, Any] | None:
+    """The stop of one rank of a store whose capture stopped, as the server's status says it
+    (`evidence.capture_stopped_in`), else None."""
+    from .evidence import capture_stopped_in, read_watchdog
+
+    return capture_stopped_in(read_watchdog(folder / "watchdog.json"), [rank]).get(rank)
 
 
 def _earlier_attempt_reason(folder: Path, folders: Mapping[int, Path], rank: int) -> str | None:
@@ -462,6 +492,7 @@ def _unread_store_rank(run: Mapping[str, Any], folder: Path, folders: Mapping[in
         "evidence": _all_ranks_run(combined), "last_step": None,
         "read_from": {"path": str(folder), "kind": "server store", "rank": picked, "ranks": sorted(folders),
                       "judged_ranks": [], "unknown_ranks": [picked], "unknown_why": {picked: why},
+                      **({"capture_stopped": dict(combined["capture_stopped"])} if combined.get("capture_stopped") else {}),
                       "judged_by": f"nothing: rank {picked} is not judged ({why})"},
         "records": {"path": str(folder), "rank": picked},
     }
@@ -538,8 +569,8 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
     # view's (`earlier_attempt: why`), or the status's again (L14, lane Y3: it was null).
     for number in unknown_now:
         if not unknown.get(number):
-            unknown[number] = reasons.get(number) or _earlier_attempt_reason(folder, folders, number) or (
-                "not judged: the all-ranks rules left it out, and gave no reason")
+            unknown[number] = (reasons.get(number) or _earlier_attempt_reason(folder, folders, number)
+                               or _unknown_said(combined, number))
     return {
         "evidence": _all_ranks_run(combined), "last_step": last.get("max") if isinstance(last, Mapping) else None,
         "read_from": {"path": str(folder), "kind": "server store", "rank": None,
@@ -1656,8 +1687,19 @@ def summary_text(result: Mapping[str, Any]) -> str:
         else:
             rank = f"rank {read['rank']}" if read.get("rank") is not None else "one rank"
             of = f" of {len(read['ranks'])}" if read.get("ranks") and len(read["ranks"]) > 1 else ""
-            if read.get("unknown_ranks"):  # the one rank read could not be judged
-                of += f" (not judged: {(read.get('unknown_why') or {}).get(read['rank'], 'no current report')})"
+            stop = (read.get("capture_stopped") or {}).get(str(read.get("rank")))
+            if isinstance(stop, Mapping) and read.get("judged_ranks") != []:
+                # Judged on the steps it stored, unknown since (`evidence.capture_stopped_words`).
+                from .evidence import capture_stopped_words
+
+                of += f" ({capture_stopped_words({read['rank']: stop})})"
+            elif read.get("unknown_ranks"):  # the one rank read could not be judged
+                why = (read.get("unknown_why") or {}).get(read["rank"], "no current report")
+                if isinstance(stop, Mapping) and str(why).find("capture stopped") < 0:
+                    from .evidence import capture_stopped_words
+
+                    why = f"{why}; {capture_stopped_words({read['rank']: stop})}"
+                of += f" (not judged: {why})"
         lines.append(
             f"  {run['label']}  {run['name']} (run ID {run['run_id']}, project {run['project']}): "
             f"{run['run_state'] or 'state unknown'}, "

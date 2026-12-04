@@ -1664,10 +1664,14 @@ def _local_all_ranks_row(files: Mapping[int, Path], row: dict[str, Any], known: 
                            "detail": "; ".join([detail] + notes[1 if no_evidence else 0:])}
         return row
     combined = combine_rank_evidence(per_rank, unknown_ranks=unknown)
-    state = "ranks_unknown" if unknown or beyond else "older_than_records" if stale else "current"
+    # A rank whose file has a stop notice beside it (its evidence's `run_end`) is among the unknown ranks, named with its
+    # stop, its incidents counted (`evidence.capture_stopped_in`, Dec 4, 2026).
+    unknown_now = list(combined.get("unknown_ranks") or ())
+    state = "ranks_unknown" if unknown_now or beyond else "older_than_records" if stale else "current"
     row["evidence"] = {
-        "state": state, "from": "each rank's evidence file", "judged_ranks": len(per_rank),
-        "unknown_ranks": len(unknown) + beyond,
+        "state": state, "from": "each rank's evidence file", "judged_ranks": len(combined.get("judged_ranks") or ()),
+        "unknown_ranks": len(unknown_now) + beyond,
+        **({"capture_stopped": dict(combined["capture_stopped"])} if combined.get("capture_stopped") else {}),
         **({"detail": "; ".join(notes)} if notes else {}),
     }
     _all_ranks_cells(row, combined)
@@ -1704,7 +1708,9 @@ def _incident_cells(row: dict[str, Any], view: Mapping[str, Any]) -> None:
     CLI-09: an empty count was printed `none` for a store run with no judged rank)."""
     incidents = [group["incident"] for group in view.get("incident_groups") or () if isinstance(group.get("incident"), Mapping)]
     incidents += [i for i in view.get("run_incidents") or () if isinstance(i, Mapping)]
-    if not view.get("judged_ranks"):
+    # A rank judged up to its capture's stop (`judged_to_stop_ranks`) had its stored steps judged: its incidents, or
+    # none, are known for them (Dec 4, 2026).
+    if not view.get("judged_ranks") and not view.get("judged_to_stop_ranks"):
         if not incidents:
             row["incidents"] = row["first_incident"] = None
             return
@@ -2017,15 +2023,17 @@ def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
         row["below_precision"] = below
     # One rank: the count is that rank's own evidence, as before the all-ranks view said what
     # was checked, and the row names the rank.
-    if judged:
+    # A rank judged up to its capture's stop (`judged_to_stop_ranks`) was judged on the steps it stored (Dec 4, 2026).
+    basis = judged or list(view.get("judged_to_stop_ranks") or ())
+    if basis:
         # The rank's evidence as the watcher builds it from the report and the status: the
         # server's own values for its kinds and this reader's for the rest. No part is read.
-        look = read_server_report(folder / f"rank={judged[0]}")
+        look = read_server_report(folder / f"rank={basis[0]}")
         if look["state"] == "current":
-            rank_evidence = _report_evidence(folder / f"rank={judged[0]}", look, read_watchdog(folder / "watchdog.json"))
+            rank_evidence = _report_evidence(folder / f"rank={basis[0]}", look, read_watchdog(folder / "watchdog.json"))
             checked = _kinds_checked(rank_evidence.get("kind_checks"))
             if checked is not None:
-                row["kinds_checked"] = {**checked, "rank": judged[0]}
+                row["kinds_checked"] = {**checked, "rank": basis[0]}
     return row
 
 
@@ -2209,6 +2217,10 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
             evidence = row.get("evidence") or {}
             if evidence.get("detail"):
                 notes.append(f"{row['run_id']}: {evidence['detail']}")
+                if evidence.get("capture_stopped"):
+                    from .evidence import capture_stopped_words
+
+                    notes.append(f"{row['run_id']}: {capture_stopped_words(evidence['capture_stopped'])}")
             elif evidence.get("state") == "ranks_unknown":
                 from .evidence import capture_stopped_words
 

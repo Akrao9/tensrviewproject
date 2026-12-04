@@ -38,26 +38,33 @@ def _report(run: str, rank: int, last: int, incidents: list[dict]) -> dict:
             "thresholds": {"spike_sustain": ev.SPIKE_SUSTAIN}}
 
 
-def _run(store: Path, run: str, variant: str, state: str = "capture_stopped") -> Path:
-    """`variant`: X (rank 1 stopped at step 7, a NaN on it at step 5), Y (stopped, no incident) or H (healthy)."""
+def _run(store: Path, run: str, variant: str, state: str = "capture_stopped", *, stopped_ranks=(1,), ranks=(0, 1),
+         resumed: bool = False) -> Path:
+    """`variant`: X (rank 1 stopped at step 7, a NaN on it at step 5), Y (stopped, no incident) or H (healthy).
+    `stopped_ranks` are the ranks whose capture stopped (the NaN is on the highest), `ranks` the run's. `resumed`: the
+    stopped ranks' status is of attempt 2, started again with nothing stored and its capture stopped before any step,
+    while their report is still attempt 1's."""
     folder = store / "runs" / run
     entries = []
-    for rank in (0, 1):
-        stopped = rank == 1 and variant in ("X", "Y")
+    for rank in ranks:
+        stopped = rank in stopped_ranks and variant in ("X", "Y")
         last = 7 if stopped else 9
         attempt = folder / f"rank={rank}" / "attempt=1"
         attempt.mkdir(parents=True)
         (attempt / f"part-00000000-{last:08d}.parquet").write_bytes(b"")
         (attempt.parent / "incidents.json").write_text(json.dumps(
-            _report(run, rank, last, [NAN] if stopped and variant == "X" else [])))
+            _report(run, rank, last, [NAN] if stopped and variant == "X" and rank == max(stopped_ranks) else [])))
         entry = {"rank": rank, "attempt": 1, "last_step": last, "phase": "train", "state": "active", "severity": None,
                  "stream": "open"}
         if stopped:
             entry.update(state=state, capture_stopped={"reason": "sink_error", "seconds": 2, "step": 7})
+            if resumed:
+                entry.update(attempt=2, last_step=None, attempt_without_steps=True,
+                             capture_stopped={"reason": "sink_error", "seconds": 2, "step": None})
         entries.append(entry)
     (folder / "watchdog.json").write_text(json.dumps({
         "schema_version": 1, "run_id": run, "summary": "active", "server_running": True, "refresh_seconds": 30.0,
-        "written_at_ms": int(time.time() * 1000), "world_size": 2, "missing_ranks": [], "ranks": entries,
+        "written_at_ms": int(time.time() * 1000), "world_size": len(ranks), "missing_ranks": [], "ranks": entries,
         "pauses": {}, "recommended_silent_seconds": None, "incidents": []}))
     return folder
 
@@ -148,8 +155,7 @@ def test_every_reader_says_the_same_of_a_stopped_rank(tmp_path, monkeypatch, cap
         _stop(mine["read_from"]["capture_stopped"])
         # Its current report stands: its parts are not judged again here.
         assert "judged_here" not in mine["read_from"]
-        assert mine["read_from"]["unknown_why"] == {"1": f"capture_stopped: {STOPPED_WORDS}: its incidents on the steps"
-                                                         " it stored are listed, and nothing is judged there since"}
+        assert mine["read_from"]["unknown_why"] == {"1": f"capture_stopped: {STOPPED_WORDS}: nothing is judged there since"}
 
     # The MCP tools.
     runs_answer = mcp_server.list_runs(mcp_server.Source(run), {})  # the runs beside the run folder
@@ -191,3 +197,129 @@ def test_a_healthy_run_of_two_ranks_reads_as_before(tmp_path, monkeypatch, capsy
     assert "healthy, last step 9, 0 incidents; all 2 ranks from" in said, said
     counts = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})["ranks"]
     assert [counts[key]["count"] for key in ("judged", "unknown", "clean")] == [2, 0, 2] and "capture_stopped" not in counts
+
+
+# --- Every rank stopped, one rank read, a resumed rank, and local files (the readers' other paths) ------------------
+
+
+def _all_stopped_checks(text: str, view: dict, want: dict) -> None:
+    assert view["run_state"]["state"] == want["state"] and view["last_step"]["max"] == 7, view["last_step"]
+    assert view["judged_ranks"] == [] and view["judged_to_stop_ranks"] == view["unknown_ranks"]
+    assert "the steps stored before the stop are judged through step 7" in text, text
+    assert "nothing judged" not in text and "kinds checked on the steps stored before the capture stopped" in text, text
+
+
+@pytest.mark.parametrize("variant", ["X", "Y"])
+@pytest.mark.parametrize("ranks", [(0, 1), (0,)], ids=["both ranks stopped", "a run of one rank"])
+def test_when_every_rank_stopped_its_stored_steps_are_still_judged(tmp_path, monkeypatch, capsys, variant, ranks):
+    """With no rank current, the run keeps its last step (7) and what was checked on the steps stored; before, `runs`
+    showed `?` for both, the all-ranks line said nothing judged yet beside a listed NaN, and compare gave no last step."""
+    store = tmp_path / "store"
+    run = _run(store, "stopped", variant, stopped_ranks=ranks, ranks=ranks)
+    healthy = _run(store, "healthy", "H")
+    want = _expected(variant)
+    out = tmp_path / "all.json"
+    text = _command(monkeypatch, capsys, str(run), "--rank", "all", "-o", str(out))
+    _all_stopped_checks(text, json.loads(out.read_text()), want)
+    assert ("NaN or Inf at step 5" in text) is (variant == "X")
+    row = next(r for r in json.loads(_command(monkeypatch, capsys, "runs", str(store), "--json")) if r["run_id"] == "stopped")
+    assert row["last_step"] == 7 and row["kinds_checked"] is not None and row["run_state"] == want["state"], row
+    assert row["incidents"] is not None and ("rank_incidents_not_known" not in row), row
+    listed = _command(monkeypatch, capsys, "runs", str(store))
+    line = next(entry for entry in listed.splitlines() if entry.strip().startswith("stopped"))
+    assert " 7 " in line and " of 35 " in line, line  # its last step and kinds checked (the start time is not known)
+    said = _command(monkeypatch, capsys, "compare", str(run), str(healthy), "-o", str(tmp_path / "c.json"))
+    line = next(entry for entry in said.splitlines() if entry.startswith("  A  stopped"))
+    assert f": {want['state']}, last step 7, {want['incidents']} incident" in line, line
+    assert "(sink_error, after committing step 7)" in line and "stopped while training went on" in line, line
+    counts = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})["ranks"]
+    assert (counts["judged"]["count"], counts["unknown"]["count"]) == (0, len(ranks)) and counts["capture_stopped"]
+
+
+@pytest.mark.parametrize("variant", ["X", "Y"])
+def test_compare_of_the_stopped_rank_alone_names_its_stop(tmp_path, monkeypatch, capsys, variant):
+    """`compare --rank 1` on the stopped rank: its line names the stop with its step, and its JSON carries it."""
+    store = tmp_path / "store"
+    run = _run(store, "stopped", variant)
+    healthy = _run(store, "healthy", "H")
+    want = _expected(variant)
+    result = tmp_path / "c.json"
+    said = _command(monkeypatch, capsys, "compare", str(run), str(healthy), "--rank", "1", "-o", str(result))
+    line = next(entry for entry in said.splitlines() if entry.startswith("  A  stopped"))
+    assert f": {want['state']}," in line and f"{want['incidents']} incident" in line and f"({STOPPED_WORDS}" in line, line
+    mine = json.loads(result.read_text())["runs"][0]
+    assert mine["read_from"]["rank"] == 1 and mine["read_from"]["unknown_ranks"] == [1]
+    _stop(mine["read_from"]["capture_stopped"])
+
+
+def test_a_resumed_rank_whose_new_attempt_stopped_is_named_by_every_reader(tmp_path, monkeypatch, capsys):
+    """The status (attempt 2, started again with nothing stored) records rank 1's stop while its report is still attempt
+    1's: the rank is not judged (an earlier attempt's report), and every reader names the stop, not only "not judged"."""
+    store = tmp_path / "store"
+    run = _run(store, "stopped", "Y", resumed=True)
+    healthy = _run(store, "healthy", "H")
+    words = "rank 1's capture stopped while training went on (sink_error, before committing any step)"
+    out = tmp_path / "all.json"
+    text = _command(monkeypatch, capsys, str(run), "--rank", "all", "-o", str(out))
+    view = json.loads(out.read_text())
+    assert (view["judged_ranks"], view["unknown_ranks"], view["capture_stopped_ranks"]) == ([0], [1], [1])
+    assert "judged_to_stop_ranks" not in view and words in text, text
+    assert view["run_state"]["state"] == "unknown"
+    listed = _command(monkeypatch, capsys, "runs", str(store))
+    assert f"stopped: 1 of its ranks have no current report (1 judged); {words}" in listed, listed
+    said = _command(monkeypatch, capsys, "compare", str(run), str(healthy), "-o", str(tmp_path / "c.json"))
+    line = next(entry for entry in said.splitlines() if entry.startswith("  A  stopped"))
+    assert words in line, line
+    counts = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})["ranks"]
+    assert [counts[key]["count"] for key in ("judged", "unknown", "clean")] == [1, 1, 1]
+    assert counts["capture_stopped"]["said"].startswith(words)
+
+
+def _local_run(folder: Path, run: str, stopped: bool) -> None:
+    """Two ranks of local files, each with its evidence file written as `python -m tensorquill <file>` writes it; with
+    `stopped`, rank 1's capture stopped at step 7 (its stop notice beside the file, `sink.write_stop_notice`)."""
+    from tensorquill import sink
+
+    for rank in (0, 1):
+        last = 7 if stopped and rank == 1 else 9
+        path = folder / f"{run}.rank{rank}.jsonl"
+        path.write_text("".join(json.dumps({"schema_version": 1, "run_id": run, "rank": rank, "attempt": 1, "step": step,
+                                            "ts": float(step), "grad_norm": 1.0 + (step % 3) / 100}) + "\n"
+                                for step in range(last + 1)))
+        if stopped and rank == 1:
+            assert sink.write_stop_notice(path, run_id=run, rank=rank, attempt=1, reason="sink_error", step=7)
+        ev.write_evidence(ev.build_evidence(str(path)), folder / f"{run}.rank{rank}.evidence.json")
+
+
+def test_a_local_run_whose_rank_stopped_reads_the_same_in_every_reader(tmp_path, monkeypatch, capsys):
+    """A run kept as local files: the stop notice beside rank 1's file is the same fact (`capture_stopped_in` reads the
+    files' ends). compare called the run healthy with both ranks judged, while `runs` and the single-file reader called
+    it unknown."""
+    folder = tmp_path / "out"
+    folder.mkdir()
+    _local_run(folder, "locY", stopped=True)
+    _local_run(folder, "locH", stopped=False)
+    for order, label in ((("locY", "locH"), "A"), (("locH", "locY"), "B")):
+        result = tmp_path / f"c-{label}.json"
+        said = _command(monkeypatch, capsys, "compare", *order, "--source", str(folder), "-o", str(result))
+        line = next(entry for entry in said.splitlines() if entry.startswith(f"  {label}  locY"))
+        assert ": unknown," in line and "last step 9" in line and f"1 of 2 ranks ({STOPPED_WORDS}" in line, line
+        other = next(entry for entry in said.splitlines() if entry.startswith(f"  {'B' if label == 'A' else 'A'}  locH"))
+        assert ": healthy," in other and "all 2 ranks" in other, other
+        mine = next(r for r in json.loads(result.read_text())["runs"] if r["label"] == label)
+        assert mine["run_state"] == "unknown"
+        _counts(mine["read_from"]["judged_ranks"], mine["read_from"]["unknown_ranks"])
+        _stop(mine["read_from"]["capture_stopped"])
+    listed = _command(monkeypatch, capsys, "runs", str(folder))
+    assert f"locY: 1 of its ranks have no current report (1 judged); {STOPPED_WORDS}" in listed, listed
+    row = next(r for r in json.loads(_command(monkeypatch, capsys, "runs", str(folder), "--json")) if r["run_id"] == "locY")
+    assert row["run_state"] == "unknown" and (row["evidence"]["judged_ranks"], row["evidence"]["unknown_ranks"]) == (1, 1)
+    _stop(row["evidence"]["capture_stopped"])
+    healthy_row = next(r for r in json.loads(_command(monkeypatch, capsys, "runs", str(folder), "--json"))
+                       if r["run_id"] == "locH")
+    assert healthy_row["run_state"] == "healthy" and "capture_stopped" not in healthy_row["evidence"]
+    one = _command(monkeypatch, capsys, str(folder / "locY.rank1.jsonl"), "-o", str(tmp_path / "one.json"))
+    assert "Run state: unknown (capture stopped on 1 rank while training went on (rank 1: sink_error" in one, one
+    answer = mcp_server.list_runs(mcp_server.Source(folder / "locY.rank0.jsonl"), {})
+    row = next(r for r in answer["runs"] if r["run_id"] == "locY")
+    assert row["run_state"] == "unknown" and (row["evidence"]["judged_ranks"], row["evidence"]["unknown_ranks"]) == (1, 1)
