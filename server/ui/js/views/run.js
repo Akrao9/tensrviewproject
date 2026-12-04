@@ -164,7 +164,7 @@ function factsPart(data, route) {
   const attempts = [...new Set(data.ranks.map((rank) => rank.attempt).filter((value) => typeof value === "number"))];
   const started = attempts.length ? Math.min(...attempts) : null;
   const facts = [
-    ["Ranks", h("span", null, formatStep(data.ranks.length) + " ", h("a", { href: routeHash({ view: "ranks", run: route.run }) }, "Each rank's state"))],
+    ["Ranks", h("span", null, formatStep(data.ranks.length) + ", ", h("a", { href: routeHash({ view: "ranks", run: route.run }) }, "each rank's state"))],
     ["World size", typeof summary.world_size === "number" ? formatStep(summary.world_size) : "not recorded"],
     ["Latest attempt", started && started > 1e11 ? "started " + new Date(started).toLocaleString() + (attempts.length > 1 ? ", its first rank's" : "") : "unknown"],
     ["Steps stored", stepText(data.first, data.last)],
