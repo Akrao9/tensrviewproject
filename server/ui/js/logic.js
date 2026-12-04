@@ -1422,7 +1422,10 @@ export function routerFor(incident) {
   const kind = incident && incident.kind;
   if (kind === "moe_imbalance") {
     if (typeof incident.router !== "string" || !incident.router) return { none: "The report names no router, so no router's counts can be read." };
-    return { router: incident.router, named: sortedUnique([...expertNumbers(incident.overloaded), ...expertNumbers(incident.dead)]), note: null };
+    const overloaded = expertNumbers(incident.overloaded);
+    const dead = sortedUnique(expertNumbers(incident.dead)).filter((e) => !overloaded.includes(e));
+    return { router: incident.router, named: sortedUnique([...overloaded, ...dead]), note: null,
+      ranked: [...overloaded.map((expert) => ({ expert, why: "overloaded" })), ...dead.map((expert) => ({ expert, why: "dead" }))] };
   }
   if (kind === "starved_experts") {
     const entries = Array.isArray(incident.experts) ? incident.experts.filter((e) => e && typeof e === "object") : [];
@@ -1430,12 +1433,17 @@ export function routerFor(incident) {
     if (!first) return { none: "The report names no router for its starved experts, so no router's counts can be read." };
     const here = entries.filter((e) => e.router === first.router);
     const elsewhere = entries.length - here.length;
-    return { router: first.router, named: sortedUnique(expertNumbers(here.map((e) => e.expert))),
+    // The farthest from an even share first: the lowest share over the window.
+    const byShare = here.filter((e) => Number.isInteger(e.expert) && e.expert >= 1)
+      .sort((a, b) => (finite(a.window_share) ? a.window_share : 1) - (finite(b.window_share) ? b.window_share : 1) || a.expert - b.expert);
+    const seen = new Set();
+    const ranked = byShare.filter((e) => !seen.has(e.expert) && seen.add(e.expert)).map((e) => ({ expert: e.expert, why: "starved" }));
+    return { router: first.router, named: sortedUnique(expertNumbers(here.map((e) => e.expert))), ranked,
       note: elsewhere ? plural(elsewhere, "starved expert", "starved experts") + " of other routers or of no named router are not drawn here; the record below lists them." : null };
   }
   if (kind === "routing_entropy_collapse") {
     if (typeof incident.router !== "string" || !incident.router) return { none: "The report names no router, so no router's counts can be read." };
-    return { router: incident.router, named: [],
+    return { router: incident.router, named: [], ranked: [],
       note: "The heatmap shows how the router spread its tokens over its experts; the rule reads each token's routing entropy, the series below." };
   }
   return null;
@@ -1544,10 +1552,11 @@ export const HEATMAP_EMPTY = { idle: "hatch", absent: "dots" };
 
 // The legend's swatches, fewest tokens first: each a colour (or a kind of empty cell) and its words; then a split
 // cell, and when rows are bands (`band` experts or more a row, heatmapGeometry), what a row is.
-export function heatmapLegend(dark, band) {
+export function heatmapLegend(dark, band, marked) {
   const at = (value) => heatmapColour(value, dark);
   const rows = band > 1 ? [{ band, label: "a row is a band of up to " + formatStep(band) + " experts, its cell the band's lowest and highest share; " +
-    "an expert the report names has a row of its own" }] : [];
+    "an expert shown on its own row is labelled" }] : [];
+  if (marked) rows.push({ tick: true, label: "a mark at the left: the row holds an expert the report names that has no row of its own" });
   return [
     { colour: at(-1), label: "none on a step, or 8 times less than an even share" },
     { colour: at(-2 / 3), label: "4 times less" },
@@ -1594,7 +1603,7 @@ function expertExtremes(matrix, expert) {
 
 // The text beside the heatmap, for every reader and for screen readers: what it covers, how a cell is chosen, the
 // named experts' lowest and highest shares, the most starved and most loaded expert, and what is not drawn.
-export function heatmapSummary(matrix, spec, band) {
+export function heatmapSummary(matrix, spec, layout) {
   const router = spec.router;
   if (!matrix || !finite(matrix.experts) || !Array.isArray(matrix.columns)) {
     const byLayer = /^layer-\d+$/.test(router);
@@ -1602,6 +1611,8 @@ export function heatmapSummary(matrix, spec, band) {
       (byLayer ? "; the report names it by its layer's place, which is not a name the capture stores." : ".")];
   }
   const experts = matrix.experts;
+  const shape = layout && typeof layout === "object" ? layout : { band: finite(layout) ? layout : 1, banded: finite(layout) && layout > 1 };
+  const featured = Array.isArray(shape.featured) ? shape.featured : heatmapFeatured(spec, experts);
   const lines = [];
   const columns = matrix.columns.length;
   lines.push("Router " + router + ": " + plural(experts, "expert", "experts") + " over " + stepText(matrix.from_step, matrix.to_step - 1) + ", in " +
@@ -1609,9 +1620,9 @@ export function heatmapSummary(matrix, spec, band) {
       " each. A cell shows the step farthest from an even share in its column, so one starved or dominant step is not averaged away."
       : plural(columns, "column", "columns") + ", one a step."));
   lines.push("An even share is " + shareText(1 / experts) + " of a step's tokens.");
-  if (band > 1) {
-    lines.push("There are more experts than rows: a row is a band of up to " + plural(band, "expert", "experts") +
-      ", whose cell keeps the band's lowest and highest share; each expert the report names has a row of its own.");
+  if (shape.banded && shape.band > 1) {
+    lines.push("There are more experts than rows: a row is a band of up to " + plural(shape.band, "expert", "experts") +
+      ", whose cell keeps the band's lowest and highest share; each expert shown on its own row is labelled.");
   }
   const say = (expert, why) => {
     const { low, high } = expertExtremes(matrix, expert - 1);
@@ -1621,11 +1632,28 @@ export function heatmapSummary(matrix, spec, band) {
     return "Expert " + expert + (why ? " (" + why + ")" : "") + ": " + (low.share === 0 ? "no token on a step" : "lowest " + shareText(low.share)) +
       ", first in " + stepText(lowAt.first, lowAt.last) + "; highest " + shareText(high.share) + ", first in " + stepText(highAt.first, highAt.last) + ".";
   };
-  const named = (spec.named || []).filter((n) => n <= experts);
-  for (const expert of named.slice(0, 8)) lines.push(say(expert, "named by the report"));
-  if (named.length > 8) lines.push(plural(named.length - 8, "more expert", "more experts") + " named by the report are in the record below.");
+  // The experts the report names, by what it says of them: how many are on rows of their own, and how many only
+  // inside the rows marked at the left; the featured ones by name, in the report's order.
+  const ranked = rankedOf(spec).filter((e) => e.expert >= 1 && e.expert <= experts);
+  const roles = [];
+  for (const entry of ranked) if (!roles.includes(entry.why)) roles.push(entry.why);
+  const ROLE = { overloaded: ["overloaded expert", "overloaded experts"], dead: ["dead expert", "dead experts"],
+    starved: ["starved expert", "starved experts"], named: ["expert named by the report", "experts named by the report"] };
+  const where = shape.banded ? "inside the bands marked at the left" : "on rows marked at the left, unlabelled";
+  for (const role of roles) {
+    const of = ranked.filter((e) => e.why === role);
+    const shown = of.filter((e) => featured.includes(e.expert)).length;
+    const words = ROLE[role] || ROLE.named;
+    const parts = [];
+    if (shown) parts.push(formatStep(shown) + " shown on " + (shown === 1 ? "its own row" : "their own rows"));
+    if (of.length - shown) parts.push(formatStep(of.length - shown) + " " + where);
+    lines.push(plural(of.length, words[0], words[1]) + ": " + parts.join(", ") + ".");
+  }
+  const whyOf = new Map(ranked.map((e) => [e.expert, e.why]));
+  for (const expert of featured) lines.push(say(expert, whyOf.get(expert) === "named" || !whyOf.has(expert) ? "named by the report" : whyOf.get(expert)));
   const outside = (spec.named || []).filter((n) => n > experts);
-  if (outside.length) lines.push("The report names " + plural(outside.length, "expert", "experts") + " past the " + formatStep(experts) + " these counts hold: " + outside.join(", ") + ".");
+  if (outside.length) lines.push("The report names " + plural(outside.length, "expert", "experts") + " past the " + formatStep(experts) + " these counts hold: " + outside.slice(0, 8).join(", ") + (outside.length > 8 ? " and more" : "") + ".");
+  const named = ranked.map((e) => e.expert);
   let fewest = null;
   let most = null;
   for (let expert = 1; expert <= experts; expert += 1) {
@@ -1663,8 +1691,9 @@ export function heatmapSummary(matrix, spec, band) {
 }
 
 // The words for the cell under the pointer: an expert's, or a band's (experts `expert` to `last`, from 0).
-export function heatmapCellText(matrix, at, expert, last) {
+export function heatmapCellText(matrix, at, expert, last, holds) {
   const through = last === undefined ? expert : last;
+  const held = holds > 0 ? " It holds " + plural(holds, "expert", "experts") + " the report names." : "";
   const column = matrix.columns[at];
   const steps = columnSteps(matrix, at);
   const who = through > expert ? "Experts " + (expert + 1) + " to " + (through + 1) : "Expert " + (expert + 1);
@@ -1675,66 +1704,108 @@ export function heatmapCellText(matrix, at, expert, last) {
   const both = cell.split ? "; half an even share or less on one step and twice or more on another" : "";
   if (through > expert) {
     return head + "the lowest share of one of them " + shareText(cell.low) + " and the highest " + shareText(cell.high) + " of a step's tokens" + both +
-      " (an even share is " + shareText(1 / matrix.experts) + ").";
+      " (an even share is " + shareText(1 / matrix.experts) + ")." + held;
   }
   const total = column.tokens.reduce((sum, value) => sum + value, 0);
   const over = total > 0 ? "; " + shareText(column.tokens[expert] / total) + " over the column" : "";
   return head + (column.steps > 1 ? "lowest " + shareText(cell.low) + " and highest " + shareText(cell.high) + " of a step's tokens" + over + both
-    : shareText(cell.low) + " of the step's tokens") + " (an even share is " + shareText(1 / matrix.experts) + ").";
+    : shareText(cell.low) + " of the step's tokens") + " (an even share is " + shareText(1 / matrix.experts) + ")." + held;
 }
 
-// The least height a row is drawn at, in screen pixels, and the height of a named expert's row when rows are bands.
+// The least height a row is drawn at, in screen pixels; the height of a featured expert's row, and how many experts the
+// report names have one (HEATMAP_FEATURED, chosen in the report's order: the overloaded first, then the farthest from an
+// even share); and the least height, in CSS pixels, at which a row is drawn one expert a row when the report names some.
 export const HEATMAP_ROW_PIXELS = 2;
-const NAMED_ROW = 12;
+export const HEATMAP_FEATURED = 8;
+const FEATURED_ROW = 12;
+const LEGIBLE_ROW = 6;
 
-// The heatmap's rows, top to bottom, at most about `tallest` CSS pixels in all on a screen of `ratio` pixels a CSS
-// pixel: one row an expert while each is at least HEATMAP_ROW_PIXELS screen pixels tall; past that the experts are
-// grouped in order into bands of up to `band` experts (a band's cell keeps its lowest and highest share), and each
-// expert the report names (`named`, from 1) has a row of its own, NAMED_ROW tall or less when many are named, so it is
-// never painted over. Each row: {first, last} (experts from 0), y and height (CSS pixels), named.
+// The experts the report names, ranked: [{expert, why}], from routerFor's `ranked`, or from a plain list of numbers.
+function rankedOf(named) {
+  if (!named) return [];
+  if (Array.isArray(named)) return named.filter((e) => Number.isInteger(e)).map((expert) => ({ expert, why: "named" }));
+  return Array.isArray(named.ranked) ? named.ranked : rankedOf(named.named);
+}
+
+// The experts with a labelled row of their own: the first HEATMAP_FEATURED the report ranks, within the router.
+export function heatmapFeatured(named, experts) {
+  const out = [];
+  for (const entry of rankedOf(named)) {
+    if (entry.expert >= 1 && entry.expert <= experts && !out.includes(entry.expert)) out.push(entry.expert);
+    if (out.length === HEATMAP_FEATURED) break;
+  }
+  return out;
+}
+
+// The heatmap's rows, top to bottom, never more than `tallest` CSS pixels in all, on a screen of `ratio` pixels a CSS
+// pixel. `named` is routerFor's spec (or a list of expert numbers). One row an expert while each is at least
+// HEATMAP_ROW_PIXELS screen pixels tall and, when the report names experts, LEGIBLE_ROW CSS pixels. Otherwise each
+// featured expert (heatmapFeatured) has a row of its own FEATURED_ROW tall, and every other expert is in a band of up
+// to `band` experts in order (a band's cell keeps its lowest and highest share), each band at least HEATMAP_ROW_PIXELS
+// screen pixels. Each row: {first, last} (experts from 0), y and height (CSS pixels), `own` (a featured expert's), and
+// `holds`, the experts in it the report names that have no row of their own (marked at the left).
 export function heatmapRows(experts, named, tallest, ratio) {
   const n = Math.max(1, experts);
   const room = tallest || 360;
   const pixels = Math.max(1, ratio || 1);
+  const all = new Set(rankedOf(named).map((e) => e.expert).filter((e) => e >= 1 && e <= n));
+  const featured = heatmapFeatured(named, n);
   const natural = Math.min(14, room / n);
-  if (natural * pixels >= HEATMAP_ROW_PIXELS) {
+  const holdsOf = (first, last) => {
+    let count = 0;
+    for (let at = first; at <= last; at += 1) if (all.has(at + 1) && !featured.includes(at + 1)) count += 1;
+    return count;
+  };
+  if (natural * pixels >= HEATMAP_ROW_PIXELS && (!all.size || natural >= LEGIBLE_ROW)) {
     const height = natural >= 2 ? Math.floor(natural) : natural;
-    const marked = new Set(named || []);
     const rows = [];
-    for (let at = 0; at < n; at += 1) rows.push({ first: at, last: at, y: at * height, height, named: marked.has(at + 1) });
-    return { rows, band: 1, height: height * n };
+    for (let at = 0; at < n; at += 1) {
+      rows.push({ first: at, last: at, y: at * height, height, own: featured.includes(at + 1), holds: holdsOf(at, at) });
+    }
+    return { rows, band: 1, banded: false, featured, height: height * n };
   }
-  const marked = sortedUnique((named || []).filter((e) => Number.isInteger(e) && e >= 1 && e <= n));
   const least = HEATMAP_ROW_PIXELS / pixels;
-  const own = marked.length ? Math.max(least, Math.min(NAMED_ROW, (room / 2) / marked.length)) : 0;
-  const rest = Math.max(least, room - own * marked.length);
-  const others = n - marked.length;
-  const band = Math.max(1, Math.ceil(others / Math.max(1, Math.floor(rest / least))));
-  const unit = rest / Math.max(1, others);
+  const own = Math.min(FEATURED_ROW, Math.floor((room * 0.3) / Math.max(1, featured.length)));
+  const rest = room - own * featured.length;
+  // The runs of experts between the featured ones, and the fewest experts a band holds so that they fit in the rest.
+  const marks = featured.slice().sort((a, b) => a - b);
+  const runs = [];
+  let start = 0;
+  for (const expert of marks) {
+    if (expert - 1 > start) runs.push([start, expert - 2]);
+    start = expert;
+  }
+  if (start < n) runs.push([start, n - 1]);
+  let band = 1;
+  const count = (size) => runs.reduce((sum, [first, last]) => sum + Math.ceil((last - first + 1) / size), 0);
+  while (count(band) * least > rest && band < n) band += 1;
+  const bands = Math.max(1, count(band));
+  // Rounded down a little, so that the rows' sum never passes the height for want of a float's last digit.
+  const tall = Math.min(14, Math.floor((rest / bands) * 1e6) / 1e6);
   const rows = [];
   let y = 0;
-  const push = (first, last, isNamed) => {
-    const height = isNamed ? own : Math.max(least, (last - first + 1) * unit);
-    rows.push({ first, last, y, height, named: isNamed });
+  const push = (first, last, isOwn) => {
+    const height = isOwn ? own : tall;
+    rows.push({ first, last, y, height, own: isOwn, holds: isOwn ? 0 : holdsOf(first, last) });
     y += height;
   };
-  let start = 0;
+  start = 0;
   const flush = (end) => {
     for (let at = start; at < end; at += band) push(at, Math.min(end, at + band) - 1, false);
   };
-  for (const expert of marked) {
+  for (const expert of marks) {
     flush(expert - 1);
     push(expert - 1, expert - 1, true);
     start = expert;
   }
   flush(n);
-  return { rows, band, height: y };
+  return { rows, band, banded: true, featured, height: y };
 }
 
 // Where a heatmap's cells go: each column's x from its steps on the same extent as the ribbon (a step takes
-// [step, step + 1) of the width between x0 and x1), and its rows (heatmapRows), at most about `tallest` in all.
-// Columns outside the range are left out.
-export function heatmapGeometry(matrix, range, x0, x1, tallest, named, ratio) {
+// [step, step + 1) of the width between x0 and x1), and its rows (heatmapRows) and where they are painted
+// (heatmapPaintRows, `top` CSS pixels down the canvas). Columns outside the range are left out.
+export function heatmapGeometry(matrix, range, x0, x1, tallest, named, ratio, top) {
   const span = Math.max(1, range.last + 1 - range.first);
   const x = (step) => x0 + ((step - range.first) / span) * (x1 - x0);
   const columns = [];
@@ -1744,8 +1815,19 @@ export function heatmapGeometry(matrix, range, x0, x1, tallest, named, ratio) {
     if (end <= first) return;
     columns.push({ at, x: x(first), width: Math.max(1, x(end) - x(first)) });
   });
-  const { rows, band, height } = heatmapRows(matrix.experts, named, tallest, ratio);
-  return { columns, rows, band, height, x };
+  const laid = heatmapRows(matrix.experts, named, tallest, ratio);
+  return { columns, ...laid, painted: heatmapPaintRows(laid.rows, top || 0, ratio), x };
+}
+
+// Where each row is painted, `top` CSS pixels down the canvas on a screen of `ratio`: its edges on whole screen
+// pixels (no seam between rows, none painted over another), in CSS pixels. The paint and the pointer read the same.
+export function heatmapPaintRows(rows, top, ratio) {
+  const pixels = ratio || 1;
+  const snap = (value) => Math.round(value * pixels) / pixels;
+  return (rows || []).map((row) => {
+    const from = snap(top + row.y);
+    return { row, top: from, bottom: Math.max(from + 1 / pixels, snap(top + row.y + row.height)) };
+  });
 }
 
 // Where the incident's steps are marked on the heatmap: a bracket from its first step to the end of its last, drawn
@@ -1760,26 +1842,32 @@ export function heatmapMarks(span, step, range, x, height) {
   };
 }
 
-// The row under a point `y` CSS pixels below the rows' top, or null.
-export function heatmapRowAt(rows, y) {
-  return (rows || []).find((row) => y >= row.y && y < row.y + row.height) || null;
+// The row under the pointer, `y` CSS pixels down the canvas, from heatmapPaintRows: the row painted there, or null.
+export function heatmapRowAt(painted, y) {
+  const found = (painted || []).find((place) => y >= place.top && y < place.bottom);
+  return found ? found.row : null;
 }
 
-// The rows labelled: the experts the report names first, then the first and the last, none closer than `gap` pixels
-// to one kept before it. `rows` are heatmapRows'.
-export function heatmapRowLabels(rows, named, gap) {
-  const kept = [];
+// The rows labelled: each featured expert's in the report's order, then the first expert's and the last's; a label
+// that would come closer than `gap` pixels to one kept is left out (`unlabelled` names the featured ones, which the
+// summary names in words). `rows` and `featured` are heatmapRows'.
+export function heatmapRowLabels(rows, featured, gap) {
+  const labels = [];
+  const unlabelled = [];
   const all = rows || [];
   const experts = all.length ? all[all.length - 1].last + 1 : 0;
-  const want = [...(named || []).filter((n) => n >= 1 && n <= experts), 1, experts];
-  for (const expert of want) {
+  const want = [...(featured || []).map((expert) => ({ expert, own: true })), { expert: 1, own: false }, { expert: experts, own: false }];
+  for (const { expert, own } of want) {
     const row = all.find((r) => expert - 1 >= r.first && expert - 1 <= r.last);
-    if (!row) continue;
+    if (!row || labels.some((k) => k.expert === expert)) continue;
     const y = row.y + row.height / 2;
-    if (kept.some((k) => k.expert === expert || Math.abs(k.y - y) < gap)) continue;
-    kept.push({ expert, y, named: (named || []).includes(expert) });
+    if (labels.some((k) => Math.abs(k.y - y) < gap)) {
+      if (own) unlabelled.push(expert);
+      continue;
+    }
+    labels.push({ expert, y, named: own });
   }
-  return kept.sort((a, b) => a.expert - b.expert);
+  return { labels: labels.sort((a, b) => a.expert - b.expert), unlabelled };
 }
 
 // --- resumes on the ribbon --------------------------------------------------------------------------------------

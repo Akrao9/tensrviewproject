@@ -40,6 +40,9 @@ function swatch(item) {
     ctx.fillRect(0, 7, 14, 7);
   } else if (item.empty) {
     empty(ctx, HEATMAP_EMPTY[item.empty], 0, 0, 14, 14);
+  } else if (item.tick) {
+    ctx.fillStyle = token("--ink");
+    ctx.fillRect(6, 1, 2, 12);
   }
   ctx.strokeStyle = token("--rule");
   ctx.strokeRect(0.5, 0.5, 13, 13);
@@ -106,7 +109,7 @@ export function routerHeatmap(part, options) {
     const x0 = gutter();
     const x1 = width - RIGHT;
     const ratio = window.devicePixelRatio || 1;
-    geometry = heatmapGeometry(matrix, range, x0, x1, TALLEST, spec.named, ratio);
+    geometry = heatmapGeometry(matrix, range, x0, x1, TALLEST, spec, ratio, TOP);
     const height = TOP + geometry.height + BELOW + AXIS;
     // The canvas is drawn at the screen's pixels; the style sheet sets its width to the holder's, and its height
     // follows from its own proportions.
@@ -116,16 +119,18 @@ export function routerHeatmap(part, options) {
     g.setTransform(ratio, 0, 0, ratio, 0, 0);
     g.clearRect(0, 0, width, height);
     const isDark = dark();
-    // Each cell's edges on whole screen pixels, so that cells side by side leave no seam between them.
+    // Each cell's edges on whole screen pixels, so that cells side by side leave no seam between them; the rows' edges
+    // are logic.heatmapPaintRows', which the pointer reads too.
     const snap = (value) => Math.round(value * ratio) / ratio;
     for (const place of geometry.columns) {
       const column = matrix.columns[place.at];
       const left = snap(place.x);
       const wide = Math.max(1 / ratio, snap(place.x + place.width) - left);
-      for (const row of geometry.rows) {
+      for (const place of geometry.painted) {
+        const row = place.row;
         const cell = heatmapCell(column, row.first, matrix.experts, row.last);
-        const top = snap(TOP + row.y);
-        const tall = Math.max(1 / ratio, snap(TOP + row.y + row.height) - top);
+        const top = place.top;
+        const tall = place.bottom - place.top;
         if (cell.state === "read" && cell.split) {
           const half = Math.max(1 / ratio, snap(tall / 2));
           g.fillStyle = heatmapColour(cell.split.fewer, isDark);
@@ -149,7 +154,13 @@ export function routerHeatmap(part, options) {
     // The experts the report names, then the first and the last, labelled in the gutter.
     g.textAlign = "right";
     g.textBaseline = "middle";
-    for (const label of heatmapRowLabels(geometry.rows, spec.named, 12)) {
+    // A row that holds an expert the report names with no row of its own: a mark at the left.
+    for (const place of geometry.painted) {
+      if (!place.row.holds) continue;
+      g.fillStyle = ink;
+      g.fillRect(x0 - 3, place.top, 2, Math.max(1 / ratio, place.bottom - place.top));
+    }
+    for (const label of heatmapRowLabels(geometry.rows, geometry.featured, 12).labels) {
       const y = TOP + label.y;
       g.fillStyle = label.named ? ink : soft;
       g.font = (label.named ? "600 " : "") + "11px " + font;
@@ -193,8 +204,9 @@ export function routerHeatmap(part, options) {
 
   function words() {
     const band = geometry ? geometry.band : 1;
-    legend.replaceChildren(...heatmapLegend(dark(), band).map((item) => h("li", null, swatch(item), h("span", null, item.label))));
-    const lines = heatmapSummary(matrix, spec, band);
+    const marked = geometry ? geometry.rows.some((row) => row.holds > 0) : false;
+    legend.replaceChildren(...heatmapLegend(dark(), band, marked).map((item) => h("li", null, swatch(item), h("span", null, item.label))));
+    const lines = heatmapSummary(matrix, spec, geometry || band);
     if (known) lines[0] = known.lead(lines[0]);
     summary.replaceChildren(...lines.map((line) => h("li", null, line)));
     canvas.setAttribute("aria-label", known ? known.lead(heatmapLabel(spec.router, range)) : heatmapLabel(spec.router, range));
@@ -202,10 +214,10 @@ export function routerHeatmap(part, options) {
 
   on(canvas, "mousemove", (event) => {
     if (!geometry || !matrix || !Number.isFinite(matrix.experts)) return;
-    const row = heatmapRowAt(geometry.rows, event.offsetY - TOP);
+    const row = heatmapRowAt(geometry.painted, event.offsetY);
     const place = geometry.columns.find((c) => event.offsetX >= c.x && event.offsetX < c.x + c.width);
     if (!place || !row) return;
-    hover.textContent = heatmapCellText(matrix, place.at, row.first, row.last);
+    hover.textContent = heatmapCellText(matrix, place.at, row.first, row.last, row.holds);
   });
   on(canvas, "mouseleave", () => { hover.textContent = HEATMAP_HINT; });
 

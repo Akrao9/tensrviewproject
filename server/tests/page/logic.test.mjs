@@ -218,7 +218,8 @@ export const tests = {
   },
 
   "the router an incident names, and its experts numbered from 1"() {
-    equal(L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [5, 2], dead: [7, 2] }), { router: "r", named: [2, 5, 7], note: null });
+    equal(L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [5, 2], dead: [7, 2] }), { router: "r", named: [2, 5, 7], note: null,
+      ranked: [{ expert: 5, why: "overloaded" }, { expert: 2, why: "overloaded" }, { expert: 7, why: "dead" }] });
     if (!L.routerFor({ kind: "moe_imbalance", overloaded: [1] }).none) throw new Error("no router named");
     const starved = L.routerFor({ kind: "starved_experts", experts: [{ router: "a", expert: 3 }, { router: "b", expert: 1 }, { router: "a", expert: 1 }, { router: null, expert: 2 }] });
     equal([starved.router, starved.named], ["a", [1, 3]]);
@@ -277,7 +278,8 @@ export const tests = {
     const zoomed = L.heatmapGeometry(matrix, { first: 25, last: 44 }, 0, 200, 360);
     equal(zoomed.columns.map((c) => [c.at, c.x, c.width]), [[2, 0, 50], [3, 50, 100], [4, 150, 50]]);
     equal(L.heatmapGeometry({ ...matrix, experts: 4 }, { first: 0, last: 99 }, 0, 100, 360).rows[0].height, 14);
-    equal(L.heatmapRowLabels(L.heatmapRows(64, [18, 19, 40], 360, 1).rows, [18, 19, 40], 11).map((k) => k.expert), [1, 18, 40, 64]);
+    const sixtyFour = L.heatmapRows(64, [18, 19, 40], 360, 1);
+    equal(L.heatmapRowLabels(sixtyFour.rows, sixtyFour.featured, 12).labels.map((k) => k.expert), [1, 18, 19, 40, 64]);
     const marks = L.heatmapMarks({ first: 20, last: 29 }, 25, { first: 0, last: 99 }, whole.x, whole.height);
     equal([marks.bracket.from, marks.bracket.to, marks.tip], [264, 364, 319]);
     if (!(marks.bracket.above + 2 <= 0 && marks.bracket.below >= whole.height)) throw new Error("the incident's marks lie on the cells");
@@ -288,32 +290,101 @@ export const tests = {
     for (const experts of [8, 64, 384, 2048]) {
       for (const ratio of [1, 2]) {
         const named = experts > 1000 ? [9, 1500] : [experts > 8 ? 9 : 3];
-        const { rows, band, height } = L.heatmapRows(experts, named, 360, ratio);
+        const { rows, height, featured } = L.heatmapRows(experts, named, 360, ratio);
         const what = experts + " experts at ratio " + ratio;
+        if (height > 360) throw new Error(what + ": " + height + " pixels tall");
+        for (const expert of named) {
+          const own = rows.find((row) => row.first === expert - 1);
+          if (!own || own.last !== expert - 1 || !own.own || !featured.includes(expert)) throw new Error(what + ": expert " + expert + " has no row of its own");
+        }
+      }
+    }
+    equal(L.heatmapRows(8, [3], 360, 1).rows.map((row) => row.height), [14, 14, 14, 14, 14, 14, 14, 14]);
+  },
+
+  "a realistic incident: hundreds of experts named, the one singled out labelled, the height within its limit"() {
+    const cases = [
+      [384, L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [9], dead: Array.from({ length: 284 }, (_, at) => at + 10) })],
+      [2048, L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [9], dead: Array.from({ length: 1499 }, (_, at) => at + 10) })],
+      [64, L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [9], dead: Array.from({ length: 40 }, (_, at) => at + 20) })],
+      [8, L.routerFor({ kind: "starved_experts", experts: [{ router: "r", expert: 3, window_share: 0.01 }] })],
+    ];
+    for (const [experts, spec] of cases) {
+      for (const ratio of [1, 1.5, 2, 3]) {
+        const what = experts + " experts, " + spec.named.length + " named, at ratio " + ratio;
+        const layout = L.heatmapRows(experts, spec, 360, ratio);
+        const { rows, featured, height } = layout;
+        if (height > 360) throw new Error(what + ": " + height + " pixels tall, past 360");
         let next = 0;
         for (const row of rows) {
           if (row.first !== next || row.last < row.first) throw new Error(what + ": the rows skip or repeat an expert at " + row.first);
           next = row.last + 1;
-          if (row.height * ratio < L.HEATMAP_ROW_PIXELS - 1e-9) throw new Error(what + ": a row under " + L.HEATMAP_ROW_PIXELS + " screen pixels");
         }
         if (next !== experts) throw new Error(what + ": the rows end at " + next);
-        const tops = rows.map((row) => Math.round(row.y * ratio));
+        const painted = L.heatmapPaintRows(rows, 16, ratio);
+        const tops = painted.map((place) => Math.round(place.top * ratio));
         if (tops.some((top, at) => at > 0 && top <= tops[at - 1])) throw new Error(what + ": two rows on one screen pixel row");
-        for (const expert of named) {
-          const own = rows.find((row) => row.first === expert - 1);
-          if (!own || own.last !== expert - 1 || !own.named) throw new Error(what + ": expert " + expert + " has no row of its own");
+        if (painted.some((place) => Math.round(place.bottom * ratio) - Math.round(place.top * ratio) < (layout.banded ? L.HEATMAP_ROW_PIXELS : 1))) {
+          throw new Error(what + ": a row under " + L.HEATMAP_ROW_PIXELS + " screen pixels");
         }
-        if (height > 400) throw new Error(what + ": " + height + " pixels tall");
-        const wantBand = experts <= 64 ? 1 : null;
-        if (wantBand && band !== 1) throw new Error(what + ": banded");
-        if (experts >= 384 && band < 2) throw new Error(what + ": not banded");
+        const first = spec.ranked[0].expert;
+        if (featured[0] !== first || featured.length > L.HEATMAP_FEATURED) throw new Error(what + ": featured " + featured);
+        const own = rows.find((row) => row.first === first - 1);
+        if (!own || own.last !== first - 1 || !own.own) throw new Error(what + ": expert " + first + " has no row of its own");
+        const { labels } = L.heatmapRowLabels(rows, featured, 12);
+        if (!labels.some((label) => label.expert === first && label.named)) throw new Error(what + ": expert " + first + " is not labelled");
+        labels.forEach((a, i) => labels.forEach((b, j) => {
+          if (i < j && Math.abs(a.y - b.y) < 12) throw new Error(what + ": labels " + a.expert + " and " + b.expert + " overlap");
+        }));
+        const at = painted.find((place) => place.row === own);
+        equal(L.heatmapRowAt(painted, (at.top + at.bottom) / 2).first, first - 1);
+        const held = rows.reduce((sum, row) => sum + row.holds, 0);
+        if (held !== spec.named.length - featured.length) throw new Error(what + ": " + held + " named experts marked inside rows");
       }
     }
-    equal(L.heatmapRows(8, [3], 360, 1).rows.map((row) => row.height), [14, 14, 14, 14, 14, 14, 14, 14]);
-    const big = L.heatmapRows(384, [9], 360, 1);
-    const at = L.heatmapRowAt(big.rows, big.rows.find((row) => row.named).y + 1);
-    equal([at.first, at.last], [8, 8]);
-    equal(L.heatmapRowLabels(big.rows, [9], 11).map((k) => [k.expert, k.named]), [[1, false], [9, true], [384, false]]);
+    const [experts, spec] = cases[0];
+    const layout = L.heatmapRows(experts, spec, 360, 1);
+    const lines = L.heatmapSummary({ experts, from_step: 0, to_step: 10, width: 10, left_out: 0, first_left_out: null, columns: [null] }, spec, layout);
+    const text = lines.join(" ");
+    for (const want of ["1 overloaded expert: 1 shown on its own row.", "284 dead experts: 7 shown on their own rows, 277 inside the bands marked at the left.",
+      "Expert 9 (overloaded) has no share in these steps.", "Expert 10 (dead)"]) {
+      if (!text.includes(want)) throw new Error("missing: " + want + "\n" + text);
+    }
+    if (text.includes("Expert 100 ") || lines.length > 20) throw new Error("the summary lists named experts past the cap: " + lines.length);
+    if (!L.heatmapLegend(false, layout.band, true).some((item) => item.tick)) throw new Error("the mark at the left in the legend");
+  },
+
+  "the named are ranked by what the report says of them, and a label too close to another is left to the summary"() {
+    const starved = L.routerFor({ kind: "starved_experts", experts: [{ router: "r", expert: 4, window_share: 0.05 }, { router: "r", expert: 30, window_share: 0.001 },
+      { router: "r", expert: 2, window_share: 0.02 }] });
+    equal(starved.ranked.map((e) => e.expert), [30, 2, 4]);
+    const many = L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [300], dead: Array.from({ length: 20 }, (_, at) => at + 1) });
+    equal(L.heatmapFeatured(many, 384), [300, 1, 2, 3, 4, 5, 6, 7]);
+    const close = L.heatmapRows(50, [9, 10], 360, 1);
+    equal([close.banded, close.rows[0].height], [false, 7]);
+    const { labels, unlabelled } = L.heatmapRowLabels(close.rows, close.featured, 12);
+    equal([labels.map((k) => k.expert), unlabelled], [[1, 9, 50], [10]]);
+    const text = L.heatmapSummary({ experts: 50, from_step: 0, to_step: 10, width: 10, left_out: 0, first_left_out: null, columns: [null] }, { router: "r", named: [9, 10] }, close).join(" ");
+    if (!text.includes("Expert 10 (named by the report)")) throw new Error("the summary carries the unlabelled name: " + text);
+  },
+
+  "the pointer reads the row painted under it at every screen's pixels"() {
+    const heights = [1, 2, 12, 1, 1, 12, 2, 2, 1];
+    let y = 0;
+    const rows = heights.map((height, at) => { const row = { first: at, last: at, y, height }; y += height; return row; });
+    for (const ratio of [1, 1.5, 2, 3]) {
+      const painted = L.heatmapPaintRows(rows, 16, ratio);
+      for (const place of painted) {
+        const a = Math.round(place.top * ratio);
+        const b = Math.round(place.bottom * ratio);
+        if (b <= a) throw new Error("ratio " + ratio + ": row " + place.row.first + " is painted on no pixel");
+        for (const pixel of [a, Math.floor((a + b - 1) / 2), b - 1]) {
+          const read = L.heatmapRowAt(painted, (pixel + 0.5) / ratio);
+          if (read !== place.row) throw new Error("ratio " + ratio + ": pixel " + pixel + " of row " + place.row.first + " reads " + (read && read.first));
+        }
+      }
+      if (L.heatmapRowAt(painted, 15) !== null) throw new Error("above the rows reads none");
+    }
   },
 
   "a band keeps its experts' lowest and highest share, and a cell both starved and dominant is drawn split"() {

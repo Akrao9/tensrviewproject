@@ -554,7 +554,7 @@ export const tests = {
     const lines = Array.from(part.querySelectorAll(".heatmap-summary li")).map((li) => li.textContent);
     const want = L.heatmapSummary(answers[0], spec);
     check(lines.length === want.length && lines.every((line, at) => line === want[at]), "the summary is logic's: " + lines.join(" | "));
-    check(lines.some((line) => line.startsWith("Expert 1 (named by the report): no token on a step")), "the named expert, from 1");
+    check(lines.some((line) => line.startsWith("Expert 1 (starved): no token on a step")), "the named expert, from 1");
     const legend = Array.from(part.querySelectorAll(".heatmap-legend li")).map((li) => li.textContent);
     check(legend.join("|") === L.heatmapLegend(false).map((item) => item.label).join("|"), legend.join("|"));
     check(part.querySelector("canvas.heatmap-canvas").getAttribute("aria-label") === L.heatmapLabel("g", { first: 0, last: 9 }), "the label");
@@ -569,6 +569,51 @@ export const tests = {
     check(part.querySelector(".error") !== null, "the failed read is said");
     check(part.querySelectorAll(".heatmap-summary li").length === 0 && part.querySelectorAll(".heatmap-legend li").length === 0,
       "no summary or legend of an earlier read stays under a failed one");
+    heat.release();
+    globalThis.fetch = before;
+  },
+
+  async "a band is painted with its members' lowest and highest share, recorded through a stand-in canvas"() {
+    const experts = 384;
+    const even = 1 / experts;
+    const low = new Array(experts).fill(even);
+    const high = new Array(experts).fill(even);
+    low[1] = 0;
+    const answer = { router: "g", experts, from_step: 0, to_step: 10, width: 10, downsampled: true, of: 10, left_out: 0, first_left_out: null,
+      columns: [{ first: 0, last: 9, steps: 10, no_tokens: 0, tokens: new Array(experts).fill(10), low, high }] };
+    const before = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => answer });
+    const calls = [];
+    const state = {};
+    const recorder = new Proxy(state, {
+      get(target, name) {
+        if (name === "fillRect") return (x, y, w, hgt) => calls.push({ fill: target.fillStyle, x, y, w, h: hgt });
+        if (name in target) return target[name];
+        return () => {};
+      },
+      set(target, name, value) {
+        target[name] = value;
+        return true;
+      },
+    });
+    const part = element("section");
+    const spec = L.routerFor({ kind: "starved_experts", experts: [{ router: "g", expert: 200, window_share: 0 }] });
+    const heat = routerHeatmap(part, { run: "r", rank: 0, spec, extent: { first: 0, last: 9 }, span: { first: 3, last: 9 }, cls: "anomaly",
+      step: 3, ctx: { current: () => true } });
+    part.querySelector("canvas.heatmap-canvas").getContext = () => recorder;
+    await heat.draw(null);
+    const layout = L.heatmapRows(experts, spec, 360, 1);
+    check(layout.banded && layout.rows[0].last >= 1, "expert 2 shares a band with expert 1");
+    const painted = L.heatmapPaintRows(layout.rows, 16, 1);
+    const fewer = [L.heatmapColour(-1, false), L.heatmapColour(-1, true)];
+    const firstBand = calls.filter((call) => call.y === painted[0].top && call.x >= 64 && fewer.includes(call.fill));
+    check(firstBand.length === 1, "the first band's cell keeps expert 2's step with no token: " + JSON.stringify(calls.filter((call) => call.y === painted[0].top)));
+    // The pointer at the middle of expert 200's painted row reads expert 200.
+    const own = painted.find((place) => place.row.first === 199);
+    const canvas = part.querySelector("canvas.heatmap-canvas");
+    canvas.listeners.mousemove[0]({ offsetX: 500, offsetY: (own.top + own.bottom) / 2 });
+    const hovered = part.querySelector(".heatmap-hover").textContent;
+    check(hovered.startsWith("Expert 200, step"), "the pointer reads the row under it: " + hovered);
     heat.release();
     globalThis.fetch = before;
   },
