@@ -1243,7 +1243,7 @@ def _refusal(path: Path) -> str | None:
         stat = path.stat()
     except OSError:
         return None
-    name, ident = os.path.abspath(path), (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    name, ident = os.path.abspath(path), (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     held = _REFUSALS.get(name)
     if held is not None and held[0] == ident:
         return held[1]

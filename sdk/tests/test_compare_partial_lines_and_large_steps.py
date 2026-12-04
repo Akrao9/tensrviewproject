@@ -411,6 +411,22 @@ def test_the_lines_are_numbered_as_the_whole_text_numbers_them(tmp_path):
     assert raised.value.where == f"{path}, line {line}"
 
 
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le"])
+def test_a_bad_record_in_another_unicode_encoding_is_refused_whatever_ends_its_line(tmp_path, encoding):
+    """`json.loads` reads UTF-16 and UTF-32 from a line's bytes. A bad record written so is refused, as the reader
+    that took the whole file refused it, and not left out as a line that is no JSON: the line reader takes the line's
+    end off before the line is read (found by a check of the line-at-a-time reader, Dec 4, 2026)."""
+    good = json.dumps({**step_row("far", 1, 0), "ts": 0.0}).encode()
+    bad = json.dumps(step_row("far", 1, -1)).encode(encoding)
+    for name, end in (("lf", b"\n"), ("crlf", b"\r\n")):
+        path = tmp_path / f"{name}.rank0.jsonl"
+        path.write_bytes(good + end + bad + end)
+        with pytest.raises(MalformedRecordError) as raised:
+            evidence.read_jsonl(path)
+        assert raised.value.where == f"{path}, line 2", name
+        assert "line 2" in evidence.records_refusal(path), name
+
+
 def _cli_refuses(path: Path, monkeypatch) -> bool:
     monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "--detectors", "python"])
     try:

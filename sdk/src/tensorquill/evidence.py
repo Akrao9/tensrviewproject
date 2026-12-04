@@ -3806,7 +3806,9 @@ def _jsonl_lines(path: str | Path) -> Iterable[tuple[int, dict[str, Any] | None]
     `\\r`: a piece that does not end in `\\n` is held until one does, so `\\r\\n` is never split in two."""
     number = 0
     for piece in _whole_pieces(records_lines(path)):
-        for line in piece.splitlines() if b"\r" in piece else (piece,):
+        # The line's own end is taken off, as `splitlines` takes it: `json.loads` reads UTF-16 and UTF-32 from a line's
+        # bytes, and one byte of line end after such a line would make it no JSON at all.
+        for line in piece.splitlines() if b"\r" in piece else (piece[:-1] if piece.endswith(b"\n") else piece,):
             number += 1
             if not line.strip():
                 continue
