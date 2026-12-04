@@ -318,7 +318,7 @@ pre.raw-json { background: var(--surface); border: 1px solid var(--rule); border
 /* Ranks. */
 .rank-row {
   display: grid;
-  grid-template-columns: 4.5rem 12rem minmax(0, 1fr) 6rem minmax(0, 11rem) 7rem;
+  grid-template-columns: 4.5rem 12rem minmax(0, 1fr) 8rem minmax(0, 10rem) 7rem;
   gap: 16px;
   align-items: center;
   padding: 9px 8px 9px 4px;
@@ -332,6 +332,10 @@ pre.raw-json { background: var(--surface); border: 1px solid var(--rule); border
 .step-bar .bar-fill.lost { background: var(--invariant); }
 .step-bar .step-num { font-size: var(--s-small); min-width: 4.5rem; text-align: right; }
 .rank-row .soft, .rank-row .host { font-size: var(--s-small); color: var(--soft); overflow-wrap: anywhere; }
+.rank-list { margin-top: 24px; border-bottom: 1px solid var(--rule); }
+.rank-list .rank-row + .rank-row { border-top: 1px solid var(--rule); }
+.rank-list .rank-head + .rank-row { border-top: none; }
+.rank-note { margin-top: 10px; }
 
 .error { border-left: 2px solid var(--invariant); padding: 6px 0 6px 14px; max-width: var(--measure); }
 .error .code { overflow-wrap: anywhere; }

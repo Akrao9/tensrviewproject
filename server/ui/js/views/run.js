@@ -165,9 +165,8 @@ function factsPart(data, route) {
   const started = attempts.length ? Math.min(...attempts) : null;
   const facts = [
     ["Ranks", h("span", null, formatStep(data.ranks.length) + " ", h("a", { href: routeHash({ view: "ranks", run: route.run }) }, "Each rank's state"))],
-    ["Attempts", attempts.length ? formatStep(attempts.length) + (attempts.length > 1 ? " (the run was resumed)" : "") : "unknown"],
     ["World size", typeof summary.world_size === "number" ? formatStep(summary.world_size) : "not recorded"],
-    ["Started", started && started > 1e11 ? new Date(started).toLocaleString() : "unknown"],
+    ["Latest attempt", started && started > 1e11 ? "started " + new Date(started).toLocaleString() + (attempts.length > 1 ? ", its first rank's" : "") : "unknown"],
     ["Steps stored", stepText(data.first, data.last)],
     ["Judged through", judgedWords(data)],
   ];
