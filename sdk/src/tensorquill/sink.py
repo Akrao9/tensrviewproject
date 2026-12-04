@@ -971,7 +971,7 @@ def write_stop_notice(
             "run_id": run_id,
             "rank": rank,
             "attempt": attempt,
-            "reason": str(reason)[:40] if reason else "unknown",
+            "reason": str(reason)[:STOP_REASON_CHARS] if reason else "unknown",
             "step": int(step) if whole else None,
             "records_bytes": records.stat().st_size,
         }
@@ -991,6 +991,34 @@ def write_stop_notice(
         return False
 
 
+# The most characters of a stop's reason that are written, read and printed: the writer's cap, and the server's
+# (`CAPTURE_REASON_CHARS` in server/src/watchdog.rs).
+STOP_REASON_CHARS = 40
+
+
+def _last_stored_step(records: Path) -> int | None:
+    """The step of the last whole record of a plain `.jsonl` file, read from its last 64 KiB, or None (a gzip file, no
+    whole record there, or one that cannot be read). Never raises."""
+    try:
+        if records.name.endswith(".gz"):
+            return None
+        with records.open("rb") as file:
+            size = file.seek(0, 2)
+            file.seek(max(0, size - 65536))
+            tail = file.read()
+        for line in reversed(tail.split(b"\n")):
+            try:
+                record = _json_loads(line)
+            except ValueError:
+                continue
+            step = record.get("step") if isinstance(record, dict) else None
+            if isinstance(step, int) and not isinstance(step, bool) and step >= 0:
+                return step
+    except Exception:  # noqa: BLE001  not known, never a failure
+        return None
+    return None
+
+
 def _read_stop_notice(records: Path) -> dict[str, Any] | None:
     """The stop notice beside `records` as `read_end_marker` gives it, or None when there is none
     that holds: no file, one that cannot be read or is not one TensorQuill wrote, or one whose
@@ -1004,15 +1032,23 @@ def _read_stop_notice(records: Path) -> dict[str, Any] | None:
     except Exception:  # noqa: BLE001  no notice that holds: the end marker decides, as before
         return None
     reason = document.get("reason")
-    reason = reason if isinstance(reason, str) and reason else "unknown"
+    reason = reason[:STOP_REASON_CHARS] if isinstance(reason, str) and reason else "unknown"
     step = document.get("step")
-    step = step if isinstance(step, int) and not isinstance(step, bool) and step >= 0 else None
-    at = f"after step {step}" if step is not None else "before any step was committed"
-    found: dict[str, Any] = {
-        "state": "capture_stopped", "reason": reason, "step": step,
-        "detail": (f"capture stopped while training went on ({reason}, {at}): {records.name} holds the steps before "
-                   "the stop, and the run is not known to have finished"),
-    }
+    found: dict[str, Any] = {"state": "capture_stopped", "reason": reason}
+    if step is None or (isinstance(step, int) and not isinstance(step, bool) and step >= 0):
+        found["step"] = step
+        at = f"after step {step}" if step is not None else "before any step was committed"
+    else:
+        # A step the notice holds that is not one (Dec 4, 2026: it read as "before any step"): not read, and the file's
+        # last stored step is said instead, where it can be read.
+        found["step_not_read"] = True
+        last = _last_stored_step(records)
+        if last is not None:
+            found["last_stored_step"] = last
+        at = ("its step not readable from the stop notice"
+              + (f"; the file's last stored step is {last}" if last is not None else ""))
+    found["detail"] = (f"capture stopped while training went on ({reason}, {at}): {records.name} holds the steps before "
+                       "the stop, and the run is not known to have finished")
     if document.get("attempt") is not None:
         found["attempt"] = document["attempt"]
     return found

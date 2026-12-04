@@ -69,6 +69,7 @@ from .evidence import (
     _router_total,  # the detectors' rule for a router's counts on a record (wave AP, AO-05)
     routers_refused,  # the judge's rule for a router whose counts hold a negative number
     capture_stopped_words,  # the one sentence for ranks whose capture stopped
+    judged_to_stop_words,  # what was judged of their stored steps
     rank_number,  # the one reader of `rank=<n>`: ASCII digits (lane X5, DET-17: `isdecimal()` took `rank=٣`)
     all_ranks_evidence,
     all_ranks_kinds,
@@ -966,7 +967,9 @@ def _rank_counts(evidence: Mapping[str, Any]) -> dict[str, Any]:
         "with_incidents": group("ranks_with_incidents"),
         # Ranks whose capture stopped (`evidence.capture_stopped_in`): among the unknown ones, their incidents counted.
         **({"capture_stopped": {**group("capture_stopped_ranks"), "stops": dict(evidence["capture_stopped"]),
-                                "said": capture_stopped_words(evidence["capture_stopped"])}}
+                                "said": capture_stopped_words(evidence["capture_stopped"]),
+                                **({"judged": judged_to_stop_words(evidence["judged_to_stop"])}
+                                   if evidence.get("judged_to_stop") else {})}}
            if isinstance(evidence.get("capture_stopped"), Mapping) and evidence["capture_stopped"] else {}),
         "note": "an unknown rank's report is not current: it is not counted as having no incidents",
     }

@@ -6275,18 +6275,70 @@ def capture_stopped_in(status: Mapping[str, Any] | None, ranks: Iterable[int] | 
     for rank, end in (run_ends or {}).items():
         if (isinstance(end, Mapping) and end.get("state") == "capture_stopped" and isinstance(rank, int)
                 and not isinstance(rank, bool) and (wanted is None or rank in wanted)):
-            found[rank] = {"reason": end.get("reason") or "unknown", **({"step": end["step"]} if "step" in end else {})}
+            found[rank] = {"reason": _stop_reason(end.get("reason")), **({"step": end["step"]} if "step" in end else {}),
+                           **{key: end[key] for key in ("step_not_read", "last_stored_step") if key in end}}
     for entry in (status or {}).get("ranks") or ():
         if not isinstance(entry, Mapping) or entry.get("capture_stopped") is None:
             continue
         rank = entry.get("rank")
         if isinstance(rank, int) and not isinstance(rank, bool) and (wanted is None or rank in wanted):
             said = entry["capture_stopped"]
-            stop = {"reason": (said.get("reason") if isinstance(said, Mapping) else None) or "unknown"}
+            stop = {"reason": _stop_reason(said.get("reason") if isinstance(said, Mapping) else None)}
             if isinstance(said, Mapping) and "step" in said:
                 stop["step"] = said["step"]
             found[rank] = stop
     return dict(sorted(found.items()))
+
+
+def _stop_reason(reason: Any) -> str:
+    """A stop's reason as every reader prints and returns it: text of at most `sink.STOP_REASON_CHARS` characters (the
+    writer's and the server's cap), "unknown" for none, empty or not text."""
+    from .sink import STOP_REASON_CHARS
+
+    return reason[:STOP_REASON_CHARS] if isinstance(reason, str) and reason else "unknown"
+
+
+def judged_to_stop_words(judged: Mapping[Any, Any] | None) -> str | None:
+    """What was judged of the ranks judged up to their capture's stop (a view's `judged_to_stop`: each rank's
+    `through_step` and `incidents` on the steps it stored), or None for none: "rank 1's stored steps through step 7 were
+    judged: no incident" (Dec 4, 2026; before, a stopped rank with no incident read only as one nothing is said of)."""
+    if not judged:
+        return None
+
+    def parts(found: Any) -> tuple[str, str]:
+        found = found if isinstance(found, Mapping) else {}
+        step, count = found.get("through_step"), found.get("incidents")
+        through = f"through step {step}" if isinstance(step, int) and not isinstance(step, bool) else ""
+        what = ("no incident" if count == 0 else f"{count} incident{'s' if count != 1 else ''}"
+                if isinstance(count, int) and not isinstance(count, bool) else "")
+        return through, what
+
+    ranks = sorted(judged, key=lambda r: int(r))
+    if len(ranks) == 1:
+        through, what = parts(judged[ranks[0]])
+        return f"rank {ranks[0]}'s stored steps{' ' + through if through else ''} were judged" + (f": {what}" if what else "")
+    listed = []
+    for rank in ranks:
+        through, what = parts(judged[rank])
+        listed.append(f"{rank} ({': '.join(part for part in (through, what) if part) or 'judged'})")
+    return "the stored steps of ranks " + ", ".join(listed) + " were judged"
+
+def _stop_said(stop: Any) -> str:
+    """One stop in words: its reason (`_stop_reason`) and its step (`capture_stopped_step_words`), or, for a stop notice
+    whose step is not one, that its step is not readable from the notice and the file's last stored step."""
+    stop = stop if isinstance(stop, Mapping) else {}
+    reason = _stop_reason(stop.get("reason"))
+    if stop.get("step_not_read"):
+        last = stop.get("last_stored_step")
+        return (f"{reason}, its step not readable from the stop notice"
+                + (f"; the file's last stored step is {last}" if isinstance(last, int) and not isinstance(last, bool) else ""))
+    words = capture_stopped_step_words(stop)
+    return f"{reason}, {words}" if words else reason
+
+
+def _ended_stop(rank: Any, end: Any) -> dict[str, Any] | None:
+    """A local file's stop as `run_state`'s `stopped_here` takes it (`capture_stopped_in` of its `run_end`), or None."""
+    return capture_stopped_in(None, None, {rank: end}).get(rank) if isinstance(rank, int) else None
 
 
 def _capture_stopped_ranks(status: Mapping[str, Any]) -> list[int]:
@@ -6303,11 +6355,7 @@ def capture_stopped_words(stopped: Mapping[Any, Mapping[str, Any]]) -> str | Non
         return None
     ranks = sorted(stopped, key=lambda r: int(r))
     one = len(ranks) == 1
-
-    def said(stop: Mapping[str, Any]) -> str:
-        reason = stop.get("reason") or "unknown"
-        words = capture_stopped_step_words(stop)
-        return f"{reason}, {words}" if words else str(reason)
+    said = _stop_said
 
     who = (f"rank {ranks[0]}'s capture stopped while training went on ({said(stopped[ranks[0]])})" if one else
            "the capture of ranks " + ", ".join(f"{r} ({said(stopped[r])})" for r in ranks) + " stopped while training went on")
@@ -6371,8 +6419,12 @@ def run_state(
     judged_attempts: Mapping[int, int | None] | None = None,
     report_awaited: bool = False,
     stopped_here: Mapping[Any, Mapping[str, Any]] | None = None,
+    judged_to_stop: Mapping[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """The run's state from what the evidence holds: `{"state", "reasons"}`.
+
+    `judged_to_stop`: the all-ranks view's ranks judged up to their capture's stop, each `{"through_step", "incidents"}`:
+    the `ranks_unknown` reason says what was judged of them (`judged_to_stop_words`, Dec 4, 2026).
 
     `stopped_here`: ranks whose local records file has a stop notice beside it (`sink.read_end_marker`
     reads `capture_stopped`, `WAVE_AS_CONTRACT.md` sections 5.1 and 11), each `{"reason", "step"}`. They
@@ -6466,9 +6518,14 @@ def run_state(
         # The count and the ranges from every unknown rank; the lowest `LISTED_RANKS` listed and the
         # others counted, as the server's `run_state` writes the reason.
         ranks = sorted(unknown)
+        # Ranks judged up to their capture's stop (`judged_to_stop`): what was judged of their stored steps is said.
+        judged_said = judged_to_stop_words({n: found for n, found in (judged_to_stop or {}).items() if int(n) in unknown})
+        tail = ("nothing is said about incidents on them" if not judged_said
+                else f"{judged_said}; nothing is said of them after their stop"
+                if all(str(n) in {str(k) for k in (judged_to_stop or {})} for n in ranks)
+                else f"nothing is said about incidents on them, but {judged_said}")
         reasons.append(_reason("unknown", "ranks_unknown", f"{len(ranks)} rank{'s' if len(ranks) != 1 else ''} without"
-                               f" a current report ({_rank_ranges(ranks, 8)}): nothing is said about incidents on"
-                               " them", ranks=ranks[:LISTED_RANKS],
+                               f" a current report ({_rank_ranges(ranks, 8)}): {tail}", ranks=ranks[:LISTED_RANKS],
                                **({"ranks_omitted": len(ranks) - LISTED_RANKS} if len(ranks) > LISTED_RANKS else {})))
     # The status's ranks and the local files' stop notices alike (contract 3; WAVE_AS_CONTRACT.md 5.1).
     entries = [r for r in (status.get("ranks") or () if status is not None else ()) if isinstance(r, Mapping)]
@@ -6477,12 +6534,11 @@ def run_state(
         stopped.setdefault(rank, stop)
     if stopped:
         ranks = sorted(stopped, key=str)
-        why = {rank: (stop.get("reason") if isinstance(stop, Mapping) else None) or "unknown" for rank, stop in stopped.items()}
+        why = {rank: _stop_reason(stop.get("reason") if isinstance(stop, Mapping) else None) for rank, stop in stopped.items()}
         # The step each capture stopped at, where the status says (rules contract, part 7): step 0
         # and null ("before any step") stay apart, and a status without the key gives none.
         at = {rank: stop["step"] for rank, stop in stopped.items() if isinstance(stop, Mapping) and "step" in stop}
-        said = {rank: f"{why[rank]}, {words}" if (words := capture_stopped_step_words(stopped[rank])) else why[rank]
-                for rank in ranks}
+        said = {rank: _stop_said(stopped[rank]) for rank in ranks}
         reasons.append(_reason(
             "unknown", "capture_stopped",
             f"capture stopped on {len(ranks)} rank{'s' if len(ranks) != 1 else ''} while training went on"
@@ -6593,8 +6649,8 @@ def _per_rank_run_state(evidence: Mapping[str, Any], status: Mapping[str, Any] |
     stall = checks.get("job_stalled") if isinstance(checks, Mapping) else None
     # A local file with a stop notice beside it (`run_end` reads `capture_stopped`, WAVE_AS_CONTRACT.md 5.1).
     ended = evidence.get("run_end")
-    stopped_here = ({evidence.get("rank", 0): {"reason": ended.get("reason"), "step": ended.get("step")}}
-                    if isinstance(ended, Mapping) and ended.get("state") == "capture_stopped" else None)
+    stop = _ended_stop(evidence.get("rank", 0), ended)
+    stopped_here = {evidence.get("rank", 0): stop} if stop is not None else None
     return run_state(
         incidents=evidence.get("incidents", ()), steps_judged=steps_judged, status=status, status_age=status_age,
         not_checked=evidence.get("not_checked", ()), detection=evidence.get("detection"),
@@ -8122,8 +8178,12 @@ def combine_rank_evidence(
         "unknown_ranks": sorted(unknown),
         **({"capture_stopped_ranks": sorted(named),
             "capture_stopped": {str(n): dict(stop) for n, stop in named.items()}} if named else {}),
-        # Of those, the ranks judged up to their stop, whose incidents count (Dec 4, 2026).
-        **({"judged_to_stop_ranks": sorted(stopped)} if stopped else {}),
+        # Of those, the ranks judged up to their stop, whose incidents count, with the last step judged and how many
+        # incidents (Dec 4, 2026).
+        **({"judged_to_stop_ranks": sorted(stopped),
+            "judged_to_stop": {str(n): {"through_step": per_rank[n].get("last_step"),
+                                        "incidents": sum(1 for group in groups if n in group["ranks"])}
+                               for n in sorted(stopped)}} if stopped else {}),
         "ranks_with_incidents": sorted({n for group in groups for n in group["ranks"]}),
         "last_step": {"min": min(steps), "max": max(steps)} if steps else None,
         **({"thresholds": by_thresholds[0]["thresholds"]}
@@ -8198,8 +8258,8 @@ def combine_rank_evidence(
         # The attempt a rank's evidence was judged from, when it says (a server report's).
         judged_attempts={n: _whole_attempt((per_rank[n].get("detection") or {}).get("report_attempt")) for n in judged},
         # A rank's local file with a stop notice beside it (`run_end`, WAVE_AS_CONTRACT.md 5.1).
-        stopped_here={n: {"reason": end.get("reason"), "step": end.get("step")} for n in counted
-                      if isinstance(end := per_rank[n].get("run_end"), Mapping) and end.get("state") == "capture_stopped"},
+        stopped_here={n: stop for n in counted if (stop := _ended_stop(n, per_rank[n].get("run_end"))) is not None},
+        judged_to_stop=combined.get("judged_to_stop"),
     )
     return combined
 
@@ -8603,8 +8663,11 @@ def _all_ranks_evidence(
         "clean_ranks": [n for n in judged if not by_rank[n]],
         **({"capture_stopped_ranks": sorted(named),
             "capture_stopped": {str(n): dict(stop) for n, stop in named.items()}} if named else {}),
-        # Of those, the ranks judged up to their stop, whose incidents count (Dec 4, 2026).
-        **({"judged_to_stop_ranks": sorted(stopped)} if stopped else {}),
+        # Of those, the ranks judged up to their stop, whose incidents count, with the last step judged and how many
+        # incidents (Dec 4, 2026).
+        **({"judged_to_stop_ranks": sorted(stopped),
+            "judged_to_stop": {str(n): {"through_step": looks[n]["report"].get("last_step"), "incidents": len(by_rank[n])}
+                               for n in sorted(stopped)}} if stopped else {}),
         "ranks_with_incidents": [n for n in counted if by_rank[n]],
         "never_reporting_ranks": states.get("nothing_stored", []),
         "ranks_by_state": states,
@@ -8781,7 +8844,8 @@ def _all_ranks_run_state(evidence: Mapping[str, Any], looks: Mapping[int, Mappin
                 for n in [*judged, *(evidence.get("judged_to_stop_ranks") or ())])
     attempts = {n: _whole_attempt((looks[n].get("report") or {}).get("attempt")) for n in judged}
     return run_state(incidents=incidents, steps_judged=steps, status=status, status_age=status_age,
-                     not_checked=not_checked, unknown_ranks=unknown, judged_ranks=judged, judged_attempts=attempts)
+                     not_checked=not_checked, unknown_ranks=unknown, judged_ranks=judged, judged_attempts=attempts,
+                     judged_to_stop=evidence.get("judged_to_stop"))
 
 
 def _all_ranks_source(source: str | Path) -> Path:
@@ -11956,7 +12020,7 @@ def with_run_end(evidence: Mapping[str, Any], run_end: Mapping[str, Any]) -> dic
     stopped = isinstance(run_end, Mapping) and run_end.get("state") == "capture_stopped"
     if stopped and not any(r.get("code") == "capture_stopped" for r in reasons):
         made = run_state(incidents=(), steps_judged=True, status=None, status_expected=False,
-                         stopped_here={rank: {"reason": run_end.get("reason"), "step": run_end.get("step")}})
+                         stopped_here={rank: _ended_stop(rank, run_end) or {"reason": run_end.get("reason")}})
         reason = next(r for r in made["reasons"] if r["code"] == "capture_stopped")
         at = next((i for i, r in enumerate(reasons) if r.get("code") in _AFTER_CAPTURE_STOPPED), len(reasons))
         reasons.insert(at, reason)
@@ -12989,6 +13053,8 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
                     f" {'it' if many == 1 else 'them'}")
         else:
             tail = f"{many} {'is' if many == 1 else 'are'} unknown: {capture_stopped_words(stopped)}"
+            if (judged_said := judged_to_stop_words(evidence.get("judged_to_stop"))) is not None:
+                tail += f"; {judged_said}"
             if others:
                 tail += (f"; nothing is said about incidents on rank{'s' if len(others) != 1 else ''}"
                          f" {_rank_ranges(others, 8)}")
@@ -12996,8 +13062,9 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
             lines.append(f"{len(judged)} of {total} ranks are judged from tensorquill-server's current reports{through};"
                          f" {tail}.")
         else:  # every rank stopped: what it stored before its stop was judged all the same
+            judged_said = judged_to_stop_words(evidence.get("judged_to_stop"))
             lines.append(f"No rank's report is current: {capture_stopped_words(stopped)}; the steps stored before the stop"
-                         f" are judged{through}" + (f"; nothing is said about incidents on rank{'s' if len(others) != 1 else ''}"
+                         f" are judged{through}" + (f" ({judged_said})" if judged_said else "") + (f"; nothing is said about incidents on rank{'s' if len(others) != 1 else ''}"
                                                     f" {_rank_ranges(others, 8)}" if others else "") + ".")
         if judged and not groups:
             lines.append(f"No incidents on the {len(judged)} judged rank{'s' if len(judged) != 1 else ''}"

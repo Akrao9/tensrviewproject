@@ -1672,6 +1672,7 @@ def _local_all_ranks_row(files: Mapping[int, Path], row: dict[str, Any], known: 
         "state": state, "from": "each rank's evidence file", "judged_ranks": len(combined.get("judged_ranks") or ()),
         "unknown_ranks": len(unknown_now) + beyond,
         **({"capture_stopped": dict(combined["capture_stopped"])} if combined.get("capture_stopped") else {}),
+        **({"judged_to_stop": dict(combined["judged_to_stop"])} if combined.get("judged_to_stop") else {}),
         **({"detail": "; ".join(notes)} if notes else {}),
     }
     _all_ranks_cells(row, combined)
@@ -2008,7 +2009,8 @@ def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
     row["evidence"] = {"state": "current" if judged and not view.get("unknown_ranks") else "ranks_unknown",
                        "from": "each rank's incidents.json and the run's watchdog.json",
                        "judged_ranks": len(judged), "unknown_ranks": len(view.get("unknown_ranks") or ()),
-                       **({"capture_stopped": {n: dict(stop) for n, stop in stopped.items()}} if stopped else {})}
+                       **({"capture_stopped": {n: dict(stop) for n, stop in stopped.items()}} if stopped else {}),
+                       **({"judged_to_stop": dict(view["judged_to_stop"])} if view.get("judged_to_stop") else {})}
     last = view.get("last_step")
     if isinstance(last, Mapping):
         row["last_step"] = last.get("max")
@@ -2063,6 +2065,11 @@ def run_row(run: Mapping[str, Any]) -> dict[str, Any]:
         row.update(_local_row(run, known))
         if known is not None:
             row["end"] = _local_end(files, known["missing"], known["missing_verb"][0], known["split"], known["beyond"])
+            # A rank's stop notice is the rank's stop whether or not an evidence file was written beside its file: the
+            # row's evidence names it (`evidence.capture_stopped_in` of the files' ends).
+            stops = row["end"].get("capture_stopped") if isinstance(row.get("end"), Mapping) else None
+            if stops and isinstance(row.get("evidence"), dict):
+                row["evidence"]["capture_stopped"] = {**stops, **(row["evidence"].get("capture_stopped") or {})}
     else:
         row.update(_store_row(run))
     # None when the files cannot say without being read whole; `rank_count_not_known` says why.
@@ -2097,8 +2104,10 @@ def _local_end(files: Mapping[int, Path], missing: Mapping[int, str] | None = No
         found["raised_ranks"] = raised
     if stopped:
         found["capture_stopped_ranks"] = sorted(stopped)
-        found["capture_stopped"] = {str(n): {"reason": stopped[n].get("reason"), "step": stopped[n].get("step")}
-                                    for n in sorted(stopped)}
+        # As every reader takes a stop (`evidence.capture_stopped_in`): the reason capped, the step only where it is one.
+        from .evidence import capture_stopped_in
+
+        found["capture_stopped"] = {str(n): stop for n, stop in capture_stopped_in(None, None, stopped).items()}
     if other:
         found["not_closed_ranks"] = other
         found["detail"] = (ends[other[0]]["detail"] if other[0] in ends
@@ -2222,11 +2231,13 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
 
                     notes.append(f"{row['run_id']}: {capture_stopped_words(evidence['capture_stopped'])}")
             elif evidence.get("state") == "ranks_unknown":
-                from .evidence import capture_stopped_words
+                from .evidence import capture_stopped_words, judged_to_stop_words
 
                 stopped = capture_stopped_words(evidence.get("capture_stopped") or {})
+                judged_said = judged_to_stop_words(evidence.get("judged_to_stop"))
                 notes.append(f"{row['run_id']}: {evidence.get('unknown_ranks')} of its ranks have no current report "
-                             f"({evidence.get('judged_ranks')} judged)" + (f"; {stopped}" if stopped else ""))
+                             f"({evidence.get('judged_ranks')} judged)" + (f"; {stopped}" if stopped else "")
+                             + (f"; {judged_said}" if judged_said else ""))
             if isinstance(row.get("other_form"), dict):
                 notes.append(f"{row['run_id']}: {row['other_form']['detail']}")
             if isinstance(row.get("status_clock"), dict):
