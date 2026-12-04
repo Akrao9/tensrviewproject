@@ -365,11 +365,16 @@ export const tests = {
     const answers = [
       { router: "g", experts: 2, from_step: 0, to_step: 10, width: 5, downsampled: true, columns, of: 5, left_out: 0, first_left_out: null },
       { router: "g", experts: null, columns: [], of: 0, left_out: 0, first_left_out: null },
+      null,
+      "fail",
     ];
+    answers[2] = answers[0];
     const asked = [];
     globalThis.fetch = async (path) => {
       asked.push(path);
-      return { ok: true, status: 200, json: async () => answers[asked.length - 1] };
+      const answer = answers[asked.length - 1];
+      if (answer === "fail") return { ok: false, status: 503, json: async () => ({ error: { code: "store_unavailable", message: "m" } }) };
+      return { ok: true, status: 200, json: async () => answer };
     };
     const part = element("section");
     const spec = L.routerFor({ kind: "starved_experts", experts: [{ router: "g", expert: 1 }] });
@@ -389,13 +394,19 @@ export const tests = {
     check(asked[1].includes("from_step=2&to_step=7"), asked[1]);
     check(part.querySelector(".heatmap-summary").textContent === L.heatmapSummary(answers[1], spec).join(""), "no counts said");
     check(part.querySelector("canvas.heatmap-canvas").hidden === true, "no empty heatmap drawn");
+    await heat.draw(null);
+    check(part.querySelectorAll(".heatmap-summary li").length === want.length, "drawn again");
+    await heat.draw(null);
+    check(part.querySelector(".error") !== null, "the failed read is said");
+    check(part.querySelectorAll(".heatmap-summary li").length === 0 && part.querySelectorAll(".heatmap-legend li").length === 0,
+      "no summary or legend of an earlier read stays under a failed one");
     heat.release();
     delete globalThis.fetch;
   },
 
   "the heatmap's file holds no words of its own: every string in it is a name, a token or the failed read's words"() {
     const code = strip(readFileSync(drawers[0], "utf8"));
-    const allowed = new Set(["./api.js","./dom.js","./logic.js","./ribbon.js","color-scheme","dark","canvas","heatmap-swatch","aria-hidden","true","2d","idle","--rule","--soft","div","heatmap","heatmap-canvas","img","p","heatmap-hover","aria-live","polite","ul","heatmap-legend","heatmap-summary","chart-head","h2","label","span","soft small"," rank ","read","--ink","--font","right","middle","600 ","","11px ","--","unknown","soft","center","top","li","aria-label","mousemove","mouseleave","function","runs","ranks","router","?","error","code","the router's counts"," ","answered "," (",")","did not answer","."]);
+    const allowed = new Set(["./api.js","./dom.js","./logic.js","./ribbon.js","color-scheme","dark","canvas","heatmap-swatch","aria-hidden","true","2d","idle","--rule","--soft","div","heatmap","heatmap-canvas","img","p","heatmap-hover","aria-live","polite","ul","heatmap-legend","heatmap-summary","chart-head","h2","label","span","soft small"," rank ","read","--ink","--font","right","middle","600 ","","11px ","--","unknown","soft","center","top","li","aria-label","mousemove","mouseleave","function","runs","ranks","router","?","error","code","the router's counts"," ","answered "," (",")","did not answer",".","hatch","dots"]);
     const own = [...code.matchAll(/"([^"\\]*)"/g)].map((m) => m[1]).filter((text) => !allowed.has(text));
     check(!own.length, "words written in heatmap.js, not in logic.js: " + own.join(" | "));
     check(!/'[^']*[a-z]{3}[^']*'|`[^`]*[a-z]{3}/i.test(code.replace(/"[^"]*"/g, "")), "no other quotes in heatmap.js");

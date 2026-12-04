@@ -1321,6 +1321,13 @@ function readingSeries(incident) {
     return { kind: "attention", name: first.module + "." + stat, label,
       rule: finite(first.baseline) ? { value: first.baseline, label: "baseline" } : null };
   }
+  if (kind === "hardware_errors" && !(finite(incident.ecc_uncorrected) && finite(incident.ecc_uncorrected_at_start) &&
+    incident.ecc_uncorrected > incident.ecc_uncorrected_at_start)) {
+    return { none: "It fired on Xid events, a list at each reading and not a series; the record below lists them." };
+  }
+  if (kind === "allocator_retries" && !(incident.alloc_retries > 0) && incident.ooms > 0) {
+    return { kind: "memory", name: "ooms", label: "Out-of-memory errors since the start", rule: null };
+  }
   const found = SYSTEM_SERIES[kind];
   if (!found) return null;
   const rule = kind === "memory_pressure" && finite(incident.total) ? { value: incident.total, label: "device memory" } : null;
@@ -1453,6 +1460,10 @@ export function heatmapColour(value, dark) {
   return oklabToHex(middle.map((m, at) => m + (end[at] - m) * t));
 }
 
+// How a cell with no share is drawn, so that neither reads as a colour of the scale: a column that routed no token
+// hatched, one with no counts stored dotted.
+export const HEATMAP_EMPTY = { idle: "hatch", absent: "dots" };
+
 // The legend's swatches, fewest tokens first: each a colour (or a kind of empty cell) and its words.
 export function heatmapLegend(dark) {
   const at = (value) => heatmapColour(value, dark);
@@ -1537,6 +1548,15 @@ export function heatmapSummary(matrix, spec) {
   }
   if (fewest && !named.includes(fewest.expert)) lines.push("Fewest tokens: " + say(fewest.expert, null));
   if (most && most.expert !== (fewest && fewest.expert) && !named.includes(most.expert)) lines.push("Most tokens: " + say(most.expert, null));
+  let none = 0;
+  let over = 0;
+  for (let expert = 1; expert <= experts; expert += 1) {
+    const { low, high } = expertExtremes(matrix, expert - 1);
+    if (low && low.share === 0) none += 1;
+    if (high && high.share > 4 / experts) over += 1;
+  }
+  lines.push(plural(none, "expert", "experts") + " took no token on some step; " + plural(over, "expert", "experts") +
+    " took more than 4 times an even share on some step.");
   const absent = matrix.columns.filter((c) => !c).length;
   const idle = matrix.columns.filter((c) => c && (!Array.isArray(c.low) || !Array.isArray(c.high))).length;
   if (absent) lines.push(plural(absent, "column holds", "columns hold") + " no step of this router.");

@@ -319,12 +319,15 @@ impl StoreReader {
     ) -> Result<String, ReadError> {
         let (from, to) = (query.from_step, query.to_step);
         let cut = |attempt: i64| view.cutoffs.get(&attempt).copied().flatten();
-        let parts: Vec<RankObject> = view
+        let mut parts: Vec<RankObject> = view
             .parts
             .iter()
             .filter(|part| meets(part, from, to) && cut(part.attempt).is_none_or(|cut| part.first < cut))
             .cloned()
             .collect();
+        // In step order, and read in that order: the number of experts is the first counts read, so the answer does
+        // not depend on which part's fetch ends first.
+        parts.sort_by_key(|part| (part.first, part.attempt));
         // The range the columns cover, from the parts' names: the steps they can hold in range and below their
         // attempt's cutoff.
         let lo = parts
@@ -334,15 +337,15 @@ impl StoreReader {
         let hi = parts
             .iter()
             .map(|part| {
-                let last = cut(part.attempt).map_or(part.last, |cut| part.last.min(cut - 1));
-                to.map_or(last, |to| last.min(to - 1))
+                let last = cut(part.attempt).map_or(part.last, |cut| part.last.min(cut.saturating_sub(1)));
+                to.map_or(last, |to| last.min(to.saturating_sub(1)))
             })
             .max();
         let mut grid = Grid::new(lo.zip(hi), query.points);
         let wanted = ["step".to_string(), "moe_counts".to_string()];
         let mut fetched = futures::stream::iter(parts.iter())
             .map(|part| async move { self.object_bytes(part).await.map(|bytes| (part, bytes)) })
-            .buffer_unordered(PARTS_AT_ONCE);
+            .buffered(PARTS_AT_ONCE);
         while let Some(read) = handle.block_on(fetched.next()) {
             let (part, bytes) = read?;
             let below = cut(part.attempt);

@@ -7,7 +7,7 @@
 import { apiPath, read } from "./api.js";
 import { h, on } from "./dom.js";
 import {
-  formatStep, HEATMAP_HINT, heatmapCell, heatmapCellText, heatmapColour, heatmapGeometry, heatmapLabel, heatmapLegend,
+  formatStep, HEATMAP_EMPTY, HEATMAP_HINT, heatmapCell, heatmapCellText, heatmapColour, heatmapGeometry, heatmapLabel, heatmapLegend,
   heatmapRowLabels, heatmapSummary, heatmapTitle, niceTicks, routerQuery,
 } from "./logic.js";
 import { gutter, RIGHT } from "./ribbon.js";
@@ -32,12 +32,29 @@ function swatch(item) {
   if (item.colour) {
     ctx.fillStyle = item.colour;
     ctx.fillRect(0, 0, 14, 14);
-  } else if (item.empty === "idle") {
-    hatch(ctx, 0, 0, 14, 14);
+  } else if (item.empty) {
+    empty(ctx, HEATMAP_EMPTY[item.empty], 0, 0, 14, 14);
   }
   ctx.strokeStyle = token("--rule");
   ctx.strokeRect(0.5, 0.5, 13, 13);
   return canvas;
+}
+
+function empty(ctx, pattern, x, y, width, height) {
+  if (pattern === "hatch") hatch(ctx, x, y, width, height);
+  else if (pattern === "dots") dots(ctx, x, y, width, height);
+}
+
+function dots(ctx, x, y, width, height) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, width, height);
+  ctx.clip();
+  ctx.fillStyle = token("--soft");
+  for (let across = Math.floor(x / 4) * 4 + 1; across < x + width; across += 4) {
+    for (let down = Math.floor(y / 4) * 4 + 1; down < y + height; down += 4) ctx.fillRect(across, down, 1, 1);
+  }
+  ctx.restore();
 }
 
 function hatch(ctx, x, y, width, height) {
@@ -102,10 +119,11 @@ export function routerHeatmap(part, options) {
         const cell = heatmapCell(column, expert, matrix.experts);
         const top = snap(TOP + expert * row);
         const tall = Math.max(1 / ratio, snap(TOP + (expert + 1) * row) - top);
-        if (cell.state === "idle") hatch(g, left, top, wide, tall);
-        else if (cell.state === "read") {
+        if (cell.state === "read") {
           g.fillStyle = heatmapColour(cell.value, isDark);
           g.fillRect(left, top, wide, tall);
+        } else {
+          empty(g, HEATMAP_EMPTY[cell.state], left, top, wide, tall);
         }
       }
     }
@@ -191,6 +209,10 @@ export function routerHeatmap(part, options) {
     } catch (error) {
       if (mine !== seq || !ctx.current()) return;
       matrix = null;
+      geometry = null;
+      legend.replaceChildren();
+      summary.replaceChildren();
+      hover.hidden = true;
       holder.replaceChildren(h("div", { class: "error" }, h("p", null, h("span", { class: "code" }, error.path || "the router's counts"),
         " " + (error.status ? "answered " + error.status + (error.code ? " (" + error.code + ")" : "") : "did not answer") + "."),
         error.message ? h("p", { class: "soft" }, error.message) : null));
@@ -200,6 +222,7 @@ export function routerHeatmap(part, options) {
     matrix = answer;
     if (!holder.contains(canvas)) holder.replaceChildren(canvas);
     canvas.hidden = !Number.isFinite(matrix && matrix.experts);
+    if (canvas.hidden) geometry = null;
     hover.hidden = canvas.hidden;
     legend.hidden = canvas.hidden;
     hover.textContent = HEATMAP_HINT;

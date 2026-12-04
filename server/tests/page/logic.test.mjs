@@ -181,7 +181,10 @@ export const tests = {
     equal(L.seriesFor({ kind: "memory_pressure", total: 80 }).rule, { value: 80, label: "device memory" });
     equal(L.seriesFor({ kind: "allocator_retries" }).name, "alloc_retries");
     equal([L.seriesFor({ kind: "gpu_throttled" }).kind, L.seriesFor({ kind: "gpu_throttled" }).name], ["gpu", "sm_clock_mhz"]);
-    equal(L.seriesFor({ kind: "hardware_errors" }).name, "ecc_uncorrected");
+    equal(L.seriesFor({ kind: "hardware_errors", ecc_uncorrected: 3, ecc_uncorrected_at_start: 1 }).name, "ecc_uncorrected");
+    if (!/Xid events/.test(L.seriesFor({ kind: "hardware_errors", xid: [79], ecc_uncorrected: 1, ecc_uncorrected_at_start: 1 }).none || "")) throw new Error("Xid alone is no series, and says why");
+    equal(L.seriesFor({ kind: "allocator_retries", alloc_retries: 0, ooms: 2 }).name, "ooms");
+    equal(L.seriesFor({ kind: "allocator_retries", alloc_retries: 4, ooms: 2 }).name, "alloc_retries");
     if (!L.seriesFor({ kind: "routing_entropy_collapse" }).none) throw new Error("no router, no series");
     if (!L.seriesFor({ kind: "attention_uniform", modules: [] }).none) throw new Error("no module, no series");
   },
@@ -225,6 +228,7 @@ export const tests = {
       const legend = L.heatmapLegend(dark);
       equal(legend.map((item) => item.colour || item.empty).slice(-2), ["idle", "absent"]);
       equal(legend[0].colour, scale.fewer);
+      equal(L.HEATMAP_EMPTY, { idle: "hatch", absent: "dots" });
     }
     if (L.heatmapColour(-1, true) === L.heatmapColour(-1, false)) throw new Error("the dark theme has its own ends");
   },
@@ -254,7 +258,8 @@ export const tests = {
     for (const want of ["Router r: 4 experts over steps 0 to 39, in 4 columns of 10 steps each.", "An even share is 25%",
       "Expert 3 (named by the report): no token on a step, first in steps 10 to 19; highest 25%",
       "Most tokens: Expert 4: lowest 25%, first in steps 0 to 9; highest 70%", "1 column holds no step of this router.",
-      "1 column routed no token.", "2 steps' counts could not be drawn", "the first at step 31.", "A note."]) {
+      "1 column routed no token.", "2 steps' counts could not be drawn",
+      "1 expert took no token on some step; 0 experts took more than 4 times an even share on some step.", "the first at step 31.", "A note."]) {
       if (!text.includes(want)) throw new Error("missing: " + want + "\n" + text);
     }
     if (text.includes("Fewest tokens")) throw new Error("the fewest is the named expert, said once");

@@ -298,6 +298,25 @@ async fn steps_written_again_by_a_later_attempt_are_read_from_it() {
     assert_eq!(body["of"], 150);
 }
 
+/// The number of experts is the first counts in step order, whichever part's read ends first: a part of 5 experts
+/// after one of 4 is left out, read after a much larger earlier part.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_number_of_experts_is_that_of_the_first_step() {
+    let store = store();
+    write(&store, 1, &steps(0..2000, |_| vec![("r", Some(even(4, 1)))]), 2000).await;
+    write(&store, 1, &steps(2000..2010, |_| vec![("r", Some(even(5, 1)))]), 10).await;
+    let address = listen(&store);
+    for _ in 0..5 {
+        let (status, body) = get(address, &path("name=r")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            (body["experts"].clone(), body["left_out"].clone()),
+            (4.into(), 10.into())
+        );
+        assert_eq!(body["first_left_out"], 2000);
+    }
+}
+
 /// A null list, a negative count or another number of experts is not drawn: counted in `left_out` with its first
 /// step.
 #[tokio::test(flavor = "multi_thread")]
@@ -329,8 +348,14 @@ async fn the_router_route_is_refused_as_its_neighbours_are() {
         ("name=r&kind=moe", 400, "bad_parameter"),
         ("name=r&name=r", 400, "bad_parameter"),
         ("name=r&from_step=9&to_step=2", 400, "bad_parameter"),
+        ("name=r&to_step=-9223372036854775808", 200, "none"),
     ] {
         let (got, body) = get(address, &path(query)).await;
+        if status == 200 {
+            // The lowest step there is: no step below it, and no overflow on the way.
+            assert_eq!((got, body["of"].clone()), (200, 0.into()), "{query}: {body}");
+            continue;
+        }
         assert_eq!(
             (got, body["error"]["code"].clone()),
             (status, code.into()),
@@ -378,7 +403,7 @@ async fn the_router_route_is_refused_as_its_neighbours_are() {
 }
 
 /// The series read from JSON-text columns: an attention statistic of a probe step (the mean of the heads' finite
-/// shares, the largest finite logit), a CUDA memory and an NVML number of a flush's last row, and a router's mean
+/// shares, the largest finite logit; "nan", "inf" and "-inf" are left out), a CUDA memory and an NVML number of a flush's last row, and a router's mean
 /// token entropy, which travels in `extra_json`.
 #[tokio::test(flavor = "multi_thread")]
 async fn attention_memory_gpu_and_token_entropy_are_series() {
@@ -389,7 +414,7 @@ async fn attention_memory_gpu_and_token_entropy_are_series() {
             counts: vec![],
             probe: (step % 2 == 0).then(|| {
                 format!(
-                    r#"{{"attention":{{"blk.0.attn":{{"entropy_share":[0.5,{},"nan"],"max_logit":[1.5,{}.0,"-inf"]}}}}}}"#,
+                    r#"{{"attention":{{"blk.0.attn":{{"entropy_share":[0.5,{},"nan","inf"],"max_logit":[1.5,{}.0,"-inf","inf"]}}}}}}"#,
                     0.1 * step as f64,
                     step
                 )
