@@ -205,7 +205,9 @@ def test_a_healthy_run_of_two_ranks_reads_as_before(tmp_path, monkeypatch, capsy
 def _all_stopped_checks(text: str, view: dict, want: dict) -> None:
     assert view["run_state"]["state"] == want["state"] and view["last_step"]["max"] == 7, view["last_step"]
     assert view["judged_ranks"] == [] and view["judged_to_stop_ranks"] == view["unknown_ranks"]
-    assert "the steps stored before the stop are judged through step 7" in text, text
+    first = text.splitlines()[0]
+    assert "stored steps through step 7 were judged" in first or "through step 7, " in first, first
+    assert "kinds read from step records checked" in first, first
     assert "nothing judged" not in text and "kinds checked on the steps stored before the capture stopped" in text, text
 
 
@@ -392,8 +394,10 @@ def test_a_stop_notice_with_bad_fields_says_its_step_is_not_readable(tmp_path, m
     words = f"rank 1's capture stopped while training went on ({reason}, its step not readable from the stop notice;" \
             " the file's last stored step is 7)"
     one = _command(monkeypatch, capsys, str(folder / "bad.rank1.jsonl"), "-o", str(tmp_path / "one.json"))
-    assert "Run state: unknown" in one and "its step not readable from the stop notice; the file's last stored step is 7" \
-        in one and "before" not in one.split("Run state:")[1], one
+    assert "Run state: unknown" in one and "before any step" not in one and "before committing" not in one, one
+    for line in ("Run end:", "Run state:"):  # each line that words the stop
+        said = next(entry for entry in one.splitlines() if entry.startswith(line))
+        assert "its step not readable from the stop notice; the file's last stored step is 7" in said, said
     listed = _command(monkeypatch, capsys, "runs", str(folder))
     assert words in listed and "before committing any step" not in listed, listed
     row = next(r for r in json.loads(_command(monkeypatch, capsys, "runs", str(folder), "--json")) if r["run_id"] == "bad")
@@ -451,8 +455,8 @@ def test_a_local_run_whose_every_rank_stopped_keeps_its_last_step_and_kinds(tmp_
     line = next(entry for entry in said.splitlines() if entry.startswith("  A  allstop"))
     assert ": unknown, last step 7, 0 incidents; 0 of 2 ranks" in line and "were judged" in line, line
     mine = json.loads((tmp_path / "c.json").read_text())["runs"][0]
-    assert mine["last_step"] == 7 and mine["read_from"]["judged_to_stop"] == {
-        "0": {"through_step": 7, "incidents": 0}, "1": {"through_step": 7, "incidents": 0}}
+    assert mine["last_step"] == 7 and {n: (v["through_step"], v["incidents"]) for n, v in
+                                       mine["read_from"]["judged_to_stop"].items()} == {"0": (7, 0), "1": (7, 0)}
 
 
 @pytest.mark.parametrize("variant", ["X", "Y"])
@@ -462,11 +466,15 @@ def test_what_was_judged_of_a_stopped_rank_s_stored_steps_is_said(tmp_path, monk
     store = tmp_path / "store"
     run = _run(store, "stopped", variant)
     healthy = _run(store, "healthy", "H")
-    judged = f"rank 1's stored steps through step 7 were judged: {'1 incident' if variant == 'X' else 'no incident'}"
     out = tmp_path / "all.json"
     text = _command(monkeypatch, capsys, str(run), "--rank", "all", "-o", str(out))
     view = json.loads(out.read_text())
-    assert view["judged_to_stop"] == {"1": {"through_step": 7, "incidents": 1 if variant == "X" else 0}}
+    found = view["judged_to_stop"]["1"]
+    kinds = len(ev.KIND_INPUTS)
+    assert (found["through_step"], found["incidents"], found["kinds"]) == (7, 1 if variant == "X" else 0, kinds), found
+    assert 0 < found["kinds_checked"] <= kinds, found  # the rank's own kinds checked, from its report
+    judged = (f"rank 1's stored steps through step 7 were judged, {found['kinds_checked']} of the {kinds} kinds read from"
+              f" step records checked: {'1 incident' if variant == 'X' else 'no incident'}")
     assert judged in text.splitlines()[0], text
     reason = next(r for r in view["run_state"]["reasons"] if r["code"] == "ranks_unknown")
     assert judged in reason["detail"] and "nothing is said about incidents on them" not in reason["detail"], reason
@@ -484,3 +492,137 @@ def test_a_resumed_rank_says_nothing_of_steps_its_new_attempt_did_not_store(tmp_
     text = _command(monkeypatch, capsys, str(run), "--rank", "all", "-o", str(tmp_path / "all.json"))
     view = json.loads((tmp_path / "all.json").read_text())
     assert "judged_to_stop" not in view and "stored steps" not in text and "were judged:" not in text, text
+
+
+# --- What was checked of a stopped rank, the compared rank, scalar rows, and an evidence file older than its stop ------
+
+
+def _all_unavailable(run: Path, rank: int, kinds) -> None:
+    """Rank `rank`'s report with `kinds` (of the kinds read from step records) unavailable."""
+    path = run / f"rank={rank}" / "incidents.json"
+    report = json.loads(path.read_text())
+    report["kind_checks"] = ev.kind_checks(dict.fromkeys(ev.INPUT_NEEDS, 8), [
+        {"check": "probe", "kinds": list(kinds), "reason": "the probe failed at every step"}])
+    path.write_text(json.dumps(report))
+
+
+@pytest.mark.parametrize("unavailable", ["every kind", "some kinds"])
+def test_what_was_checked_of_a_stopped_rank_is_said_with_its_count(tmp_path, monkeypatch, capsys, unavailable):
+    """With every kind on the stopped rank unavailable its words never say "no incident": "nothing could be checked";
+    with some, the number checked."""
+    store = tmp_path / "store"
+    run = _run(store, "stopped", "Y")
+    healthy = _run(store, "healthy", "H")
+    record_kinds = list(ev.KIND_INPUTS)
+    _all_unavailable(run, 1, record_kinds if unavailable == "every kind" else record_kinds[:5])
+    words = ("rank 1's stored steps through step 7: nothing could be checked" if unavailable == "every kind" else
+             f"rank 1's stored steps through step 7 were judged, {len(record_kinds) - 5} of the {len(record_kinds)} kinds"
+             " read from step records checked: no incident")
+    text = _command(monkeypatch, capsys, str(run), "--rank", "all", "-o", str(tmp_path / "all.json"))
+    view = json.loads((tmp_path / "all.json").read_text())
+    reason = next(r for r in view["run_state"]["reasons"] if r["code"] == "ranks_unknown")
+    listed = _command(monkeypatch, capsys, "runs", str(store))
+    said = _command(monkeypatch, capsys, "compare", str(run), str(healthy), "-o", str(tmp_path / "c.json"))
+    counts = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})["ranks"]["capture_stopped"]["judged"]
+    for found in (text.splitlines()[0], reason["detail"], listed, said, counts):
+        assert words in found, found
+        if unavailable == "every kind":
+            assert "no incident" not in found.split("rank 1's stored steps")[1].split(";")[0], found
+
+
+@pytest.mark.parametrize("where", ["local", "store"])
+def test_the_compared_rank_is_never_listed_as_not_compared(tmp_path, monkeypatch, capsys, where):
+    """`compare --rank 1` of a run whose rank 1 stopped with a NaN on it compares that rank's NaN, and lists only the
+    other ranks as not compared; a run of one rank lists none of its own."""
+    if where == "local":
+        folder = tmp_path / "out"
+        folder.mkdir()
+        _local_files(folder, "nanstop", (0, 1), (1,))
+        path = folder / "nanstop.rank1.jsonl"
+        lines = path.read_text().splitlines()
+        nan = json.loads(lines[5])
+        nan["grad_norm"] = float("nan")
+        lines[5] = json.dumps(nan)
+        path.write_text("\n".join(lines) + "\n")
+        from tensorquill import sink
+
+        assert sink.write_stop_notice(path, run_id="nanstop", rank=1, attempt=1, reason="sink_error", step=7)
+        _local_files(folder, "locH", (0, 1), ())
+        _local_files(folder, "solo", (0,), (0,))
+        _local_files(folder, "soloH", (0,), ())
+        args = [("nanstop", "locH", "--rank", "1", "--source", str(folder)), ("solo", "soloH", "--source", str(folder))]
+    else:
+        store = tmp_path / "store"
+        run = _run(store, "stopped", "X")
+        healthy = _run(store, "healthy", "H")
+        args = [(str(run), str(healthy), "--rank", "1")]
+    for given in args:
+        said = _command(monkeypatch, capsys, "compare", *given, "-o", str(tmp_path / "c.json"))
+        if given[0] in ("nanstop", str(tmp_path / "store" / "runs" / "stopped")):
+            assert "A only: non_finite" in said, said
+            other = next(line for line in said.splitlines() if "incidents on other ranks were not compared" in line)
+            assert "A ranks 0;" in other and "A ranks 0, 1" not in other, other
+        else:
+            assert "incidents on other ranks were not compared" not in said, said
+
+
+def test_a_scalar_row_after_the_last_step_is_not_the_last_stored_step(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    _local_files(folder, "bad", (0, 1), (1,), notice={"reason": "sink_error", "step": -3}, evidence=False)
+    from tensorquill import sink
+
+    path = folder / "bad.rank1.jsonl"
+    with path.open("a") as file:
+        file.write(json.dumps({"schema_version": 2, "record": "scalars", "run_id": "bad", "rank": 1, "attempt": 1,
+                               "step": 5000, "seq": 0, "scalars": {"loss": 1.0}}) + "\n")
+    notice = json.loads(sink.stop_notice_path(path).read_text())
+    notice["records_bytes"] = path.stat().st_size
+    sink.stop_notice_path(path).write_text(json.dumps(notice))
+    assert sink.read_end_marker(path)["last_stored_step"] == 7
+
+
+def test_the_mcp_status_caps_a_stop_reason_in_each_rank_s_entry(tmp_path):
+    store = tmp_path / "store"
+    run = _run(store, "stopped", "Y")
+    status = json.loads((run / "watchdog.json").read_text())
+    status["ranks"][1]["capture_stopped"]["reason"] = "r" * 100_000
+    (run / "watchdog.json").write_text(json.dumps(status))
+    answer = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})
+    assert [item["capture_stopped"]["reason"] for item in answer["per_rank"] if "capture_stopped" in item] == ["r" * 40]
+    assert "r" * 41 not in json.dumps(answer)
+
+
+@pytest.mark.parametrize("ranks", [(0, 1), (0,)], ids=["two ranks", "one rank"])
+def test_an_evidence_file_older_than_its_rank_s_stop_notice_reads_the_stop(tmp_path, monkeypatch, capsys, ranks):
+    """The evidence file was written before the stop notice: runs reads the file's end as it is now, as compare does."""
+    from tensorquill import sink
+
+    folder = tmp_path / "out"
+    folder.mkdir()
+    _local_files(folder, "pre", ranks, ())
+    _local_files(folder, "locH", ranks, ())
+    last = max(ranks)
+    assert sink.write_stop_notice(folder / f"pre.rank{last}.jsonl", run_id="pre", rank=last, attempt=1, reason="sink_error",
+                                  step=9)
+    row = next(r for r in json.loads(_command(monkeypatch, capsys, "runs", str(folder), "--json")) if r["run_id"] == "pre")
+    assert row["run_state"] == "unknown", row
+    said = _command(monkeypatch, capsys, "compare", "pre", "locH", "--source", str(folder), "-o", str(tmp_path / "c.json"))
+    assert json.loads((tmp_path / "c.json").read_text())["runs"][0]["run_state"] == "unknown", said
+    if len(ranks) > 1:
+        assert (row["evidence"]["judged_ranks"], row["evidence"]["unknown_ranks"]) == (1, 1)
+
+
+def test_every_rank_stopped_with_one_report_behind_says_each_rank_s_own_step(tmp_path, monkeypatch, capsys):
+    """Rank 0's report covers steps through 5 of the 7 it stored: it is not judged up to its stop, and the line says
+    through which step each rank judged up to its stop was judged, never 7 for rank 0."""
+    store = tmp_path / "store"
+    run = _run(store, "stopped", "Y", stopped_ranks=(0, 1))
+    path = run / "rank=0" / "incidents.json"
+    report = json.loads(path.read_text())
+    report.update(last_step=5, steps=6)
+    path.write_text(json.dumps(report))
+    text = _command(monkeypatch, capsys, str(run), "--rank", "all", "-o", str(tmp_path / "all.json"))
+    first = text.splitlines()[0]
+    assert "rank 1's stored steps through step 7 were judged" in first and "nothing is said about incidents on rank 0" \
+        in first and "the stored steps of ranks 0" not in first, first

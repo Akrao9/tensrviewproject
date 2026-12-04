@@ -1011,7 +1011,9 @@ def _last_stored_step(records: Path) -> int | None:
                 record = _json_loads(line)
             except ValueError:
                 continue
-            step = record.get("step") if isinstance(record, dict) else None
+            if not isinstance(record, dict) or record.get("record") == "scalars" or "seq" in record:
+                continue  # a scalar-only row is never a training step
+            step = record.get("step")
             if isinstance(step, int) and not isinstance(step, bool) and step >= 0:
                 return step
     except Exception:  # noqa: BLE001  not known, never a failure

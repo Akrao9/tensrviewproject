@@ -1262,8 +1262,13 @@ def compare_incidents(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
             if unread:
                 other[label] = unread
         elif (read.get("ranks") and len(read["ranks"]) > 1) or read.get("unknown_ranks"):
-            # One rank read (`rank=`): the others, and that rank itself when it could not be judged.
-            other[label] = sorted({r for r in read.get("ranks") or () if r != read["rank"]} | set(read.get("unknown_ranks") or ()))
+            # One rank read (`rank=`): the others, and that rank itself when it could not be judged. A rank whose capture
+            # stopped was judged on the steps it stored and its incidents are compared: never listed here.
+            judged_alone = str(read.get("rank")) in (read.get("capture_stopped") or {}) and read.get("judged_ranks") != []
+            listed = sorted({r for r in read.get("ranks") or () if r != read["rank"]}
+                            | {r for r in read.get("unknown_ranks") or () if not (judged_alone and r == read["rank"])})
+            if listed:
+                other[label] = listed
     return {
         "entries": entries,
         "only_in": only,

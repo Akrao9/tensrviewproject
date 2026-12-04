@@ -6298,30 +6298,55 @@ def _stop_reason(reason: Any) -> str:
     return reason[:STOP_REASON_CHARS] if isinstance(reason, str) and reason else "unknown"
 
 
+def _kinds_judged(checks: Any) -> dict[str, Any]:
+    """Of one rank's own `kind_checks` (`stated_kind_checks`): how many kinds it checked of how many, for
+    `judged_to_stop`; empty when its report or evidence does not say."""
+    # The kinds judged from a rank's step records (`KIND_INPUTS`), which its report and its evidence give alike: the
+    # other kinds (the run's stalls, the external sources) say nothing of its stored steps.
+    if not isinstance(checks, Mapping):
+        return {}
+    own = [checks.get(kind) for kind in KIND_INPUTS]
+    return {"kinds_checked": sum(1 for check in own if isinstance(check, Mapping) and check.get("value") == "checked"),
+            "kinds": len(KIND_INPUTS)}
+
+
 def judged_to_stop_words(judged: Mapping[Any, Any] | None) -> str | None:
     """What was judged of the ranks judged up to their capture's stop (a view's `judged_to_stop`: each rank's
     `through_step` and `incidents` on the steps it stored), or None for none: "rank 1's stored steps through step 7 were
-    judged: no incident" (Dec 4, 2026; before, a stopped rank with no incident read only as one nothing is said of)."""
+    judged, 22 of the 27 kinds read from step records checked: no incident", from the rank's own `kind_checks` of those
+    kinds (`kinds_checked`, `kinds`), as its report and its evidence both give them; with none
+    checked, "nothing could be checked", never "no incident" (Dec 4, 2026; before, a stopped rank with no incident read
+    only as one nothing is said of)."""
     if not judged:
         return None
 
     def parts(found: Any) -> tuple[str, str]:
+        """Through which step, and what was found: with the rank's own kinds checked, "N of 35 kinds checked: no
+        incident" (0 checked: "nothing could be checked"); without them, what was checked is not stated."""
         found = found if isinstance(found, Mapping) else {}
         step, count = found.get("through_step"), found.get("incidents")
+        checked, kinds = found.get("kinds_checked"), found.get("kinds")
         through = f"through step {step}" if isinstance(step, int) and not isinstance(step, bool) else ""
-        what = ("no incident" if count == 0 else f"{count} incident{'s' if count != 1 else ''}"
-                if isinstance(count, int) and not isinstance(count, bool) else "")
-        return through, what
+        incidents = (f"{count} incident{'s' if count != 1 else ''}" if isinstance(count, int) and not isinstance(count, bool)
+                     and count else "no incident" if count == 0 else "")
+        if isinstance(checked, int) and isinstance(kinds, int):
+            if checked == 0 and not count:
+                return through, "nothing could be checked"
+            return through, (f"{checked} of the {kinds} kinds read from step records checked"
+                             + (f": {incidents}" if incidents else ""))
+        return through, (f"what was checked not stated: {incidents}" if incidents else "")
 
     ranks = sorted(judged, key=lambda r: int(r))
     if len(ranks) == 1:
         through, what = parts(judged[ranks[0]])
-        return f"rank {ranks[0]}'s stored steps{' ' + through if through else ''} were judged" + (f": {what}" if what else "")
+        if what == "nothing could be checked":
+            return f"rank {ranks[0]}'s stored steps{' ' + through if through else ''}: nothing could be checked"
+        return f"rank {ranks[0]}'s stored steps{' ' + through if through else ''} were judged" + (f", {what}" if what else "")
     listed = []
     for rank in ranks:
         through, what = parts(judged[rank])
-        listed.append(f"{rank} ({': '.join(part for part in (through, what) if part) or 'judged'})")
-    return "the stored steps of ranks " + ", ".join(listed) + " were judged"
+        listed.append(f"{rank} ({', '.join(part for part in (through, what) if part) or 'judged'})")
+    return "the stored steps of ranks " + "; ".join(listed) + " were judged"
 
 def _stop_said(stop: Any) -> str:
     """One stop in words: its reason (`_stop_reason`) and its step (`capture_stopped_step_words`), or, for a stop notice
@@ -8182,7 +8207,8 @@ def combine_rank_evidence(
         # incidents (Dec 4, 2026).
         **({"judged_to_stop_ranks": sorted(stopped),
             "judged_to_stop": {str(n): {"through_step": per_rank[n].get("last_step"),
-                                        "incidents": sum(1 for group in groups if n in group["ranks"])}
+                                        "incidents": sum(1 for group in groups if n in group["ranks"]),
+                                        **_kinds_judged(stated_kind_checks(per_rank[n]))}
                                for n in sorted(stopped)}} if stopped else {}),
         "ranks_with_incidents": sorted({n for group in groups for n in group["ranks"]}),
         "last_step": {"min": min(steps), "max": max(steps)} if steps else None,
@@ -8666,7 +8692,8 @@ def _all_ranks_evidence(
         # Of those, the ranks judged up to their stop, whose incidents count, with the last step judged and how many
         # incidents (Dec 4, 2026).
         **({"judged_to_stop_ranks": sorted(stopped),
-            "judged_to_stop": {str(n): {"through_step": looks[n]["report"].get("last_step"), "incidents": len(by_rank[n])}
+            "judged_to_stop": {str(n): {"through_step": looks[n]["report"].get("last_step"), "incidents": len(by_rank[n]),
+                                        **_kinds_judged(stated_kind_checks(looks[n]["report"]))}
                                for n in sorted(stopped)}} if stopped else {}),
         "ranks_with_incidents": [n for n in counted if by_rank[n]],
         "never_reporting_ranks": states.get("nothing_stored", []),
@@ -12050,10 +12077,9 @@ def run_end_line(evidence: Mapping[str, Any]) -> str | None:
             return f"Run end: the session was closed{at} by an exception ({end.get('exception', 'unknown')})."
         return f"Run end: the session closed the file{at}."
     if end.get("state") == "capture_stopped":  # the stop notice beside the file (`sink.read_end_marker`)
-        step = end.get("step")
-        at = f"after step {step}" if isinstance(step, int) and not isinstance(step, bool) else "before any step"
-        return (f"Run end: capture stopped while training went on ({end.get('reason', 'unknown')}, {at}); the file holds"
-                " the steps before the stop.")
+        # Worded as every reader words a stop (`_stop_said`): a step the notice does not hold as one is said so.
+        said = _stop_said(_ended_stop(0, end) or {"reason": end.get("reason")})
+        return f"Run end: capture stopped while training went on ({said}); the file holds the steps before the stop."
     return f"Run end: not known to have finished: {end.get('detail', end.get('state'))}."
 
 
@@ -13024,6 +13050,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     stopped = evidence.get("capture_stopped") if isinstance(evidence.get("capture_stopped"), Mapping) else {}
     others = [n for n in unknown if str(n) not in stopped]  # the unknown ranks whose capture did not stop
     counted = sorted({*judged, *(evidence.get("judged_to_stop_ranks") or ())})  # the ranks whose incidents count
+    not_counted = [n for n in unknown if n not in counted]  # unknown ranks whose incidents nothing here counts
     span = evidence.get("last_step")
     through = (
         "" if not span else f" through step {span['max']}" if span["min"] == span["max"]
@@ -13055,17 +13082,17 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
             tail = f"{many} {'is' if many == 1 else 'are'} unknown: {capture_stopped_words(stopped)}"
             if (judged_said := judged_to_stop_words(evidence.get("judged_to_stop"))) is not None:
                 tail += f"; {judged_said}"
-            if others:
-                tail += (f"; nothing is said about incidents on rank{'s' if len(others) != 1 else ''}"
-                         f" {_rank_ranges(others, 8)}")
+            if not_counted:
+                tail += (f"; nothing is said about incidents on rank{'s' if len(not_counted) != 1 else ''}"
+                         f" {_rank_ranges(not_counted, 8)}")
         if judged or not counted:
             lines.append(f"{len(judged)} of {total} ranks are judged from tensorquill-server's current reports{through};"
                          f" {tail}.")
-        else:  # every rank stopped: what it stored before its stop was judged all the same
-            judged_said = judged_to_stop_words(evidence.get("judged_to_stop"))
-            lines.append(f"No rank's report is current: {capture_stopped_words(stopped)}; the steps stored before the stop"
-                         f" are judged{through}" + (f" ({judged_said})" if judged_said else "") + (f"; nothing is said about incidents on rank{'s' if len(others) != 1 else ''}"
-                                                    f" {_rank_ranges(others, 8)}" if others else "") + ".")
+        else:  # every rank stopped: what each stored before its stop was judged, through the step its report covers
+            lines.append(f"No rank's report is current: {capture_stopped_words(stopped)}; "
+                         f"{judged_to_stop_words(evidence.get('judged_to_stop')) or 'nothing is judged'}"
+                         + (f"; nothing is said about incidents on rank{'s' if len(not_counted) != 1 else ''}"
+                            f" {_rank_ranges(not_counted, 8)}" if not_counted else "") + ".")
         if judged and not groups:
             lines.append(f"No incidents on the {len(judged)} judged rank{'s' if len(judged) != 1 else ''}"
                          f" (ranks {_rank_ranges(judged, 8)}).")
@@ -13101,12 +13128,12 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     if groups and clean:
         lines.append(f"No incidents on rank{'s' if len(clean) != 1 else ''} {_rank_ranges(clean, 8)}"
                      f" ({len(clean)} of {len(judged)} judged).")
-    if others:
+    if not_counted:
         by_state = evidence.get("ranks_by_state", {})
         entries = {entry["rank"]: entry for entry in evidence.get("ranks", ())}
         lines.append("Unknown (their reports are not current, so these ranks are not counted as having no incidents):")
         for state, ranks in by_state.items():
-            if state in ("current", CAPTURE_STOPPED_LOOK):  # a stopped rank is said above, with its stop
+            if state in ("current", CAPTURE_STOPPED_LOOK) or not any(r in not_counted for r in ranks):  # said above
                 continue
             first = entries.get(ranks[0], {})
             reason = (first.get("detection") or {}).get("reason", "")

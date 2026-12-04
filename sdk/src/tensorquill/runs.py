@@ -1250,6 +1250,12 @@ def _local_row_of(run: Mapping[str, Any], known: Mapping[str, Any] | None) -> di
         row["last_step"] = step
     row["started_from_records"] = _iso((first or {}).get("ts"))
     evidence, look = _read_evidence_file(records)
+    if evidence is not None:
+        # The file's end as it is now (`sink.read_end_marker`), as the single-file reader reads it: a stop notice written
+        # after the evidence file makes the run state say so (`evidence.with_run_end`).
+        from .evidence import with_run_end
+
+        evidence = with_run_end(evidence, read_end_marker(records))
     if evidence is None:
         row["evidence"] = {**look, "rank": rank}
         if look["state"] == "missing":
@@ -1610,7 +1616,9 @@ def _local_all_ranks_row(files: Mapping[int, Path], row: dict[str, Any], known: 
         elif evidence is None:
             no_evidence[number] = f"{look['state']}: {look['detail']}"
         else:
-            per_rank[number] = {**evidence, "last_step": step}
+            # The rank's file's end as it is now (`sink.read_end_marker`), not as its evidence file found it: a stop
+            # notice written after the evidence file is the rank's stop all the same (`evidence.capture_stopped_in`).
+            per_rank[number] = {**evidence, "last_step": step, "run_end": read_end_marker(records)}
     in_shared: dict[int, str] = {}
     notes = []
     for records, evidence, look in shared:

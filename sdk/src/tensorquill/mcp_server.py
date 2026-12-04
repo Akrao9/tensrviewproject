@@ -69,6 +69,7 @@ from .evidence import (
     _router_total,  # the detectors' rule for a router's counts on a record (wave AP, AO-05)
     routers_refused,  # the judge's rule for a router whose counts hold a negative number
     capture_stopped_words,  # the one sentence for ranks whose capture stopped
+    _stop_reason,  # a stop's reason, capped
     judged_to_stop_words,  # what was judged of their stored steps
     rank_number,  # the one reader of `rank=<n>`: ASCII digits (lane X5, DET-17: `isdecimal()` took `rank=٣`)
     all_ranks_evidence,
@@ -1037,6 +1038,8 @@ def _capture_stopped(opened: Mapping[str, Any]) -> dict[int, dict[str, Any]]:
             rank = entry.get("rank")
             if isinstance(rank, int) and not isinstance(rank, bool):
                 found[rank] = copy.deepcopy(dict(entry["capture_stopped"]))
+                if "reason" in found[rank]:  # capped as every reader caps a stop's reason (`evidence._stop_reason`)
+                    found[rank]["reason"] = _stop_reason(found[rank]["reason"])
     return found
 
 
