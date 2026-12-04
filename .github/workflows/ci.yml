@@ -41,9 +41,9 @@ defaults:
 #   this one, or failed).
 # - A change of documents only, in a pull request or a run started by hand (every file the tip changes ends in .md,
 #   and none is under experiments/ or is server/README.md, which other jobs' tests read): only the docs job runs, the tests that read
-#   the pages, on one Python. The tip is compared with the pull request's base, with the commit before a push, or,
-#   for a run started by hand, with where the branch left origin/main. Where that cannot be told (a new branch
-#   pushed, a run on main itself, a base not in the clone) the change counts as code.
+#   the pages, on one Python. The tip is compared with the pull request's base or, for a run started by hand, with
+#   where the branch left origin/main. Where that cannot be told (a run on main itself, a base not in the clone)
+#   the change counts as code.
 # - Any other change: the short SDK matrix (cpu: the floor, Python 3.10 with PyTorch 2.6, and the newest pair,
 #   Python 3.14 with PyTorch 2.15), the extras shards, the server binary, the Rust tests and lints, the four server
 #   shards, shards-check and the packaging smoke.
@@ -115,7 +115,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Every branch and its history, so the pull request's base, the commit before a push and origin/main are here.
+          # Every branch and its history, so the pull request's base, and origin/main are here.
           fetch-depth: 0
       - name: Decide
         id: decide
