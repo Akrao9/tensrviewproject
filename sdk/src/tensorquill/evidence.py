@@ -9088,6 +9088,8 @@ def refused_routers_entry(said: "_Said") -> dict[str, Any] | None:
         "routers": names,
         "reason": "; ".join(f"router {name} is not counted: {first[name][1]}" for name in names),
         "step": min(step for step, _ in first.values()),
+        # Each router's own step (Dec 4, 2026): `step` is the first of them, and a reader of one router takes its own.
+        "steps": {name: first[name][0] for name in names},
     }
 
 

@@ -1558,7 +1558,9 @@ def _router_refused(name: str, refusals: Mapping[str, Mapping[str, Any]],
         reason = str(item.get("reason") or "")
         own = next((part if part.startswith("router ") else "router " + part for part in reason.split("; router ")
                     if part.startswith((f"router {name} ", f"{name} "))), reason)
-        return {"router": name, "step": item.get("step"), "reason": own}
+        steps = item.get("steps")
+        step = steps.get(name, item.get("step")) if isinstance(steps, Mapping) else item.get("step")
+        return {"router": name, "step": step, "reason": own}
     return None
 
 

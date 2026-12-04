@@ -203,6 +203,30 @@ def test_a_negative_count_refuses_the_router_from_there_on_in_the_evidence_and_t
     _check_refused(_ask(mcp_server.Source(report)), at)  # the file alone: its samples and its not_checked
 
 
+def test_each_refused_router_carries_its_own_step_from_an_evidence_file_alone(tmp_path):
+    """Two routers refused at different steps: `not_checked`'s `router` entry keeps `step` for the first and gives each
+    router's own under `steps`, so `get_series` from the evidence file alone says each router's own step, as from the
+    records (before, the second router was said refused at the first one's step while its reason gave its own)."""
+    records = [{"schema_version": 1, "run_id": "r", "rank": 0, "step": step, "loss": 1.0,
+                "moe": {"r0": [5, -3] if step >= 40 else list(GOOD), "r1": [5, -3] if step >= 50 else list(GOOD)}}
+               for step in range(60)]
+    capture = _write(tmp_path / "r.jsonl", records)
+    document = ev.build_evidence(str(capture), detectors="python")
+    (entry,) = [item for item in document["not_checked"] if item["check"] == "router"]
+    assert (entry["routers"], entry["step"], entry["steps"]) == (["r0", "r1"], 40, {"r0": 40, "r1": 50})
+    report = tmp_path / "alone" / "r.evidence.json"  # no records beside it: read from its samples and not_checked
+    report.parent.mkdir()
+    ev.write_evidence(document, report)
+    assert mcp_server.Source(report).rank_records(None) is None
+    for source in (mcp_server.Source(report), mcp_server.Source(capture)):
+        for name, step in (("r0", 40), ("r1", 50)):
+            line = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                "name": "get_series", "arguments": {"kind": "router", "name": name}}})
+            answer = json.loads(json.loads(mcp_server.handle_line(source, line.encode()))["result"]["content"][0]["text"])
+            assert answer["refused"]["step"] == step and f"on step {step} hold" in answer["refused"]["reason"], answer
+            assert answer["steps"][-1] == step - 1
+
+
 @pytest.mark.parametrize("bad, at", [pytest.param(bad, POSITIONS["middle"], id=label) for label, bad in NEGATIVE.items()])
 def test_a_negative_count_read_beside_a_compact_file_or_by_nothing_that_judges_is_refused_the_same(tmp_path, monkeypatch,
                                                                                                   bad, at):

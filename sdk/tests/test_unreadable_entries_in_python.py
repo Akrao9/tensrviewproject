@@ -112,7 +112,7 @@ def test_a_negative_count_refuses_its_router_and_the_moe_kinds_are_unavailable(c
                                      "reason": f"router r0 is not counted: its expert counts on step 0 hold a negative"
                                                f" number ([{shown}]); a count of tokens is 0 or more, so the router is"
                                                " not judged from that step on",
-                                     "step": 0}]
+                                     "step": 0, "steps": {"r0": 0}}]
     assert [built["kind_checks"][k]["value"] for k in ("moe_imbalance", "starved_experts")] == ["unavailable"] * 2
 
 

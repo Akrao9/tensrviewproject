@@ -63,6 +63,7 @@ def test_a_step_below_int64_min_refuses_its_router_for_a_negative_count():
     assert _kinds(built) == {"moe_imbalance": "unavailable", "starved_experts": "unavailable"}
     assert built["not_checked"] == [{
         "check": "router", "kinds": ["moe_imbalance", "starved_experts"], "routers": ["router"], "step": 0,
+        "steps": {"router": 0},
         "reason": f"router router is not counted: its expert counts on step 0 hold a negative number ([{INT64_MIN},"
                   f" {INT64_MIN}]); a count of tokens is 0 or more, so the router is not judged from that step on"}]
     [sample] = built["samples"]
