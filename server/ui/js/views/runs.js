@@ -3,7 +3,7 @@
 
 import { apiPath, limited, read } from "../api.js";
 import { command, h, on, shape, SHAPE_WORDS } from "../dom.js";
-import { ago, CLASSES, countsByClass, firstStepRank, formatStep, isLive, mergeIncidents, routeHash, rowView, runsCounts, runsReadNote, runsSentence, sortRuns } from "../logic.js";
+import { ago, CLASSES, countsByClass, firstStepRank, formatStep, isLive, lastKnown, mergeIncidents, routeHash, rowView, runsCounts, runsReadNote, runsSentence, sortRuns } from "../logic.js";
 import { miniRibbon } from "../ribbon.js";
 import { breakable, failed, freshness, loading, unchanged } from "./common.js";
 
@@ -40,13 +40,13 @@ export async function render(target, route, ctx, again) {
 
 async function fill(target, ctx, again) {
   const runs = pages.runs;
-  if (!again) draw(target, ctx, runs);
+  if (!again) draw(target, ctx, runs, null);
   await readDetails(runs);
   if (!ctx.current()) return;
   const shown = runs.map((run) => [run.run_id, run.state, run.last_step, run.ranks, run.incidents, details.get(run.run_id) &&
     details.get(run.run_id).incidents, pages.token]);
   const failures = runs.filter((run) => details.get(run.run_id) && details.get(run.run_id).failed).map((run) => run.run_id + ":" + details.get(run.run_id).failed.at);
-  if (!unchanged(target, "runs", [shown, failures]) || !again) draw(target, ctx, runs);
+  if (!unchanged(target, "runs", [shown, failures]) || !again) draw(target, ctx, runs, null);
   ctx.read(runs.some((run) => isLive(run.state)));
 }
 
@@ -93,10 +93,10 @@ async function readRun(run) {
   });
 }
 
-function rowOf(run) {
-  const kept = details.get(run.run_id);
+function rowOf(run, stale, reads) {
+  const kept = reads.get(run.run_id);
   // Everything the row shows of a judgement comes from logic.rowView (the run view's own rule, runStanding).
-  const view = rowView({ run, kept, now: Date.now() });
+  const view = rowView({ run, kept, now: Date.now(), stale, live: isLive(run.state) });
   let moved = run.status_written_ms;
   if (kept && kept.status && Array.isArray(kept.status.ranks) && typeof kept.status.written_at_ms === "number") {
     const since = kept.status.ranks.map((rank) => rank.seconds_since_progress).filter((value) => typeof value === "number");
@@ -108,14 +108,21 @@ function rowOf(run) {
     view,
     category: view.category,
     look: view.look,
-    live: isLive(run.state),
+    live: view.live,
     written: run.status_written_ms,
     moved,
   };
 }
 
-function draw(target, ctx, runs) {
-  const rows = sortRuns(runs.map(rowOf));
+// What was drawn last, so that a failed read can draw it again as last known.
+let lastDrawn = null;
+
+// Draws the list from the listing and each run's kept reads; `stale` ({lastGood}) when the latest read failed, and
+// then every row and the headline say what was last known as last known (logic.lastKnown): no live dot, no check.
+export function draw(target, ctx, runs, stale, reads) {
+  lastDrawn = { ctx, runs };
+  const known = lastKnown(stale, Date.now());
+  const rows = sortRuns(runs.map((run) => rowOf(run, stale, reads || details)));
   const view = [freshness(null, rows.some((row) => row.live), runsReadNote(runsCounts(rows)))];
   if (!rows.length) {
     view.push(
@@ -128,7 +135,7 @@ function draw(target, ctx, runs) {
     target.replaceChildren(...view);
     return;
   }
-  view.push(h("h1", { class: "headline" }, runsSentence(rows)));
+  view.push(h("h1", { class: "headline" }, known.lead(runsSentence(rows))));
   const table = h("table", { class: "runs" },
     h("thead", null, h("tr", null,
       h("th", { scope: "col" }, h("span", { class: "visually-hidden" }, "State")),
@@ -148,7 +155,7 @@ function draw(target, ctx, runs) {
       try {
         const next = await read(apiPath("runs") + "?limit=" + PAGE + "&page_token=" + encodeURIComponent(pages.token));
         pages = { runs: pages.runs.concat(Array.isArray(next.runs) ? next.runs : []), token: next.next_page_token || null, more: true };
-        await fill(target, ctx);
+        await fill(target, ctx, false);
       } catch (error) {
         more.textContent = "Reading more runs failed: " + (error.path || "") + " " + (error.status || "");
       }
@@ -185,3 +192,7 @@ function rowElement(row) {
   );
 }
 
+
+export function stale(target, info) {
+  if (lastDrawn) draw(target, lastDrawn.ctx, lastDrawn.runs, info);
+}

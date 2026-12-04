@@ -4,7 +4,7 @@
 
 import { apiPath, read } from "../api.js";
 import { h, on, shape } from "../dom.js";
-import { ago, formatStep, isLive, rankColumns, rankMark, rankNotes, ranksSentence, routeHash, stateWords } from "../logic.js";
+import { ago, formatStep, isLive, lastKnown, rankColumns, rankMark, rankNotes, ranksSentence, routeHash, stateWords } from "../logic.js";
 import { capital, failed, freshness, loading, unchanged } from "./common.js";
 
 const PAGE = 1000;
@@ -31,14 +31,26 @@ export async function render(target, route, ctx, again) {
     ctx.read(Array.isArray(listed.ranks) && listed.ranks.some((rank) => isLive(rank.state)));
     return;
   }
-  let ranks = Array.isArray(listed.ranks) ? listed.ranks : [];
-  let token = listed.next_page_token || null;
+  draw(target, { ranks: Array.isArray(listed.ranks) ? listed.ranks : [], token: listed.next_page_token || null, status }, route, null);
+  ctx.read(Array.isArray(listed.ranks) && listed.ranks.some((rank) => isLive(rank.state)));
+}
+
+// What was drawn last, so that a failed read can draw it again as last known.
+let lastDrawn = null;
+
+// Draws the ranks from what was read ({ranks, token, status}); `stale` ({lastGood}) when the latest read failed, and
+// then the sentence says what was last known as last known and no rank shows a live dot (logic.lastKnown).
+export function draw(target, model, route, stale) {
+  lastDrawn = { model, route };
+  const known = lastKnown(stale, Date.now());
+  const { status } = model;
   const statusRanks = new Map((status && Array.isArray(status.ranks) ? status.ranks : []).map((rank) => [rank.rank, rank]));
   const written = status && typeof status.written_at_ms === "number" ? status.written_at_ms : null;
-  const live = ranks.some((rank) => isLive(rank.state));
+  const live = known.live(model.ranks.some((rank) => isLive(rank.state)));
   const list = h("div", { class: "rank-list", role: "table", "aria-label": "Ranks" });
   const hostNote = h("p", { class: "soft small host-note" });
-  const draw = () => {
+  const drawList = () => {
+    const ranks = model.ranks;
     const furthest = Math.max(0, ...ranks.map((rank) => (typeof rank.last_step === "number" ? rank.last_step : 0)));
     // The host column only when a rank gives one; else said once under the table.
     const heads = rankColumns(ranks);
@@ -47,26 +59,26 @@ export async function render(target, route, ctx, again) {
     hostNote.textContent = hosts ? "" : "Host not given by any rank.";
     list.replaceChildren(
       h("div", { class: "rank-row rank-head", role: "row" }, heads.map((text) => h("span", { role: "columnheader" }, text))),
-      ...ranks.map((rank) => row(rank, statusRanks.get(rank.rank), furthest, written, hosts)));
+      ...ranks.map((rank) => row(rank, statusRanks.get(rank.rank), furthest, written, hosts, known)));
   };
-  draw();
+  drawList();
   const view = [
     freshness(null, live),
-    h("h1", { class: "headline" }, ranksSentence(ranks.map((rank) => Object.assign({}, rank, { state: (statusRanks.get(rank.rank) || rank).state })))),
+    h("h1", { class: "headline" }, known.lead(ranksSentence(model.ranks.map((rank) => Object.assign({}, rank, { state: (statusRanks.get(rank.rank) || rank).state }))))),
     h("p", { class: "prose soft small rank-note" }, "States are the server's, from what it receives: active, starting, paused, silent, unresponsive, reconnecting, lost, finished and capture stopped."),
     list,
     hostNote,
   ];
-  if (token) {
+  if (model.token && !known.stale) {
     const more = h("button", { type: "button", class: "more" }, "Show more ranks");
     on(more, "click", async () => {
       more.disabled = true;
       try {
-        const next = await read(apiPath("runs", route.run, "ranks") + "?limit=" + PAGE + "&page_token=" + encodeURIComponent(token));
-        ranks = ranks.concat(Array.isArray(next.ranks) ? next.ranks : []);
-        token = next.next_page_token || null;
-        draw();
-        if (!token) more.remove();
+        const next = await read(apiPath("runs", route.run, "ranks") + "?limit=" + PAGE + "&page_token=" + encodeURIComponent(model.token));
+        model.ranks = model.ranks.concat(Array.isArray(next.ranks) ? next.ranks : []);
+        model.token = next.next_page_token || null;
+        drawList();
+        if (!model.token) more.remove();
         more.disabled = false;
       } catch (error) {
         more.textContent = "Reading more ranks failed: " + (error.path || "") + " " + (error.status || "");
@@ -75,15 +87,18 @@ export async function render(target, route, ctx, again) {
     view.push(more);
   }
   target.replaceChildren(...view);
-  ctx.read(live);
 }
 
-function mark(state) {
-  const kind = rankMark(state);
+export function stale(target, info) {
+  if (lastDrawn) draw(target, lastDrawn.model, lastDrawn.route, info);
+}
+
+function mark(state, known) {
+  const kind = known.mark(rankMark(state));
   return kind === "live" ? h("span", { class: "live-dot", "aria-hidden": "true" }) : shape(kind, null);
 }
 
-function row(rank, watched, furthest, written, hosts) {
+function row(rank, watched, furthest, written, hosts, known) {
   const state = (watched && watched.state) || rank.state;
   const last = typeof rank.last_step === "number" ? rank.last_step : null;
   const share = last !== null && furthest > 0 ? Math.max(0.004, last / furthest) : last === 0 ? 0.004 : 0;
@@ -97,7 +112,7 @@ function row(rank, watched, furthest, written, hosts) {
   const notes = rankNotes(watched);
   return h("div", { class: "rank-row", role: "row" },
     h("span", { role: "cell", class: "num" }, "rank " + rank.rank),
-    h("span", { role: "cell", class: "rank-state" }, mark(state), h("span", null, capital(stateWords(state)) + (notes.length ? ", " + notes.join(", ") : ""))),
+    h("span", { role: "cell", class: "rank-state" }, mark(state, known), h("span", null, capital(stateWords(state)) + (notes.length ? ", " + notes.join(", ") : ""))),
     h("span", { role: "cell", class: "step-bar" }, h("span", { class: "bar-track", "aria-hidden": "true" }, fill),
       h("span", { class: "step-num num" }, last === null ? "none" : formatStep(last))),
     h("span", { role: "cell", class: "soft num attempt", title: typeof rank.attempt === "number" ? "Attempt " + rank.attempt + (rank.attempt > 1e11 ? ", started " + new Date(rank.attempt).toLocaleString() : "") : null }, attemptText),

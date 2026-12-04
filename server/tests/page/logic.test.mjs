@@ -324,7 +324,7 @@ export const tests = {
     // A rank with no report.
     const unknown = { run_state: { state: "unknown", reasons: [{ state: "unknown", code: "ranks_unknown", detail: "1 rank without a current report" }] }, ranks: [] };
     v = L.verdictLines(Object.assign({ ranks: [rank(0, 349, 349), rank(1, 349, null)], status: unknown }, base));
-    equal(v.lead, "1 of 2 ranks has no report from the judge (rank 1), so nothing here says whether the run is healthy.");
+    equal(v.lead, "1 of 2 ranks has no current report from the judge (rank 1), so nothing here says whether the run is healthy.");
     equal([v.standing.judged, v.standing.partial, v.standing.mark], [-1, true, "not_checked"]);
     // Every run state the server gives (watchdog.rs RUN_STATES: healthy, degraded, unknown, unhealthy), all ranks judged.
     const whole = [rank(0, 349, 349)];
@@ -401,9 +401,16 @@ export const tests = {
     equal(L.ribbonCaptionText({ ranks, judged: null, last: 349, incidents: [] }), "No step judged yet (the dashed outline).");
     equal(L.judgedFact({ ranks, judged: null, last: 349 }), "not judged: no judge has reported");
     const two = [{ rank: 0, last_step: 9, report: { last_step: 9 } }, { rank: 1, last_step: 9, report: { last_step: null } }];
-    equal(L.runStanding({ incidents: [], ranks: two, status: healthy, first: 0, last: 9 }).why, "1 rank has no report");
-    equal(L.ribbonCaptionText({ ranks: two, judged: -1, last: 9, incidents: [] }), "No step is judged for every rank: rank 1 has no report (the dashed outline).");
-    equal(L.judgedFact({ ranks: two, judged: -1, last: 9 }), "no step for every rank: rank 1 has no report");
+    equal(L.runStanding({ incidents: [], ranks: two, status: healthy, first: 0, last: 9 }).why, "1 rank has no current report");
+    equal(L.ribbonCaptionText({ ranks: two, judged: -1, last: 9, incidents: [] }), "No step is judged for every rank: rank 1 has no current report (the dashed outline).");
+    equal(L.judgedFact({ ranks: two, judged: -1, last: 9 }), "no step for every rank: rank 1 has no current report");
+    // A rank that has stored no step and has no report is a rank with no current report.
+    equal(L.unreportedRanks([{ rank: 0, last_step: 9, report: { last_step: 9 } }, { rank: 1, last_step: null, report: null }]), [1]);
+    // The behind branch of the caption.
+    equal(L.ribbonCaptionText({ ranks: [{ rank: 0, last_step: 9, report: { last_step: 5 } }], judged: 5, last: 9, incidents: [] }),
+      "Judged through step 5; the dashed outline is not judged yet.");
+    equal(L.ribbonJudged({ judged: null, first: 3 }), 2);
+    equal(L.ribbonJudged({ judged: 7, first: 3 }), 7);
     equal(L.judgedFact({ ranks: [{ rank: 0, last_step: 9, report: { last_step: 9 } }], judged: 9, last: 9 }), "step 9, up to date");
     equal(L.ribbonCaptionText({ ranks: [{ rank: 0, last_step: 9, report: { last_step: 9 } }], judged: 9, last: 9, incidents: [{}] }),
       "Every stored step judged. Point at or tab to a span to read it.");
@@ -432,13 +439,19 @@ export const tests = {
       { state: "degraded", code: "liveness_not_checked", detail: "rank_silent and job_stalled not checked on 1 rank" }] } };
     const v = L.verdictLines({ incidents: [], parts, first: 0, last: 349, ranks, status });
     equal(v.lead, "Nothing fired in 1 kind checked over steps 0 to 200; steps 201 to 349 not judged yet.");
-    equal(v.second, L.NOT_YET_TAKEN);
-    const lines = L.serverLines({ status, ranks, shown: [v.lead, v.second], stopped: false });
+    // A report behind the store: the server's "no current report" is true, said by the lead, and not called older.
+    equal(v.second, null);
+    let lines = L.serverLines({ status, ranks, shown: [v.lead, v.second], stopped: false });
     equal(lines, ["rank_silent and job_stalled not checked on 1 rank."]);
-    const shown = [v.lead, v.second, ...lines];
+    // A current report up to date with the store: the server's lines are older than it, said once in those words.
+    const fresh = [{ rank: 0, last_step: 349, report: { last_step: 349 } }];
+    const w = L.verdictLines({ incidents: [], parts, first: 0, last: 349, ranks: fresh, status });
+    equal(w.lead, L.NOT_YET_TAKEN);
+    lines = L.serverLines({ status, ranks: fresh, shown: [w.lead, w.second], stopped: false });
+    equal(lines, ["rank_silent and job_stalled not checked on 1 rank."]);
+    const shown = [w.lead, w.second, ...lines];
     equal(new Set(shown).size, shown.length, "no sentence twice");
-    // Not shown as second: the line comes once, under the lead.
-    equal(L.serverLines({ status, ranks, shown: [v.lead], stopped: false }).filter((line) => line === L.NOT_YET_TAKEN).length, 1);
+    equal(L.serverLines({ status, ranks: fresh, shown: [], stopped: false }).filter((line) => line === L.NOT_YET_TAKEN).length, 1);
     // A degraded reason quoted in the lead is not repeated under it.
     const degraded = { run_state: { state: "degraded", reasons: [{ state: "degraded", code: "not_checked", detail: "1 check could not be made" }] } };
     const whole = [{ rank: 0, last_step: 9, report: { last_step: 9 } }];
@@ -449,6 +462,54 @@ export const tests = {
     const one = [{ rank: 0, last_step: 9, report: { last_step: 9 } }, { rank: 1, last_step: 9, report: null }];
     const unknown = { run_state: { state: "unknown", reasons: [{ state: "unknown", code: "ranks_unknown", ranks: [1], detail: "1 rank without a current report" }] } };
     equal(L.serverLines({ status: unknown, ranks: one, shown: [], stopped: false }), []);
+  },
+
+  "a report of an earlier attempt judges nothing now, as the server decides it"() {
+    const parts = { fired: [], clear: ["a"], notChecked: [] };
+    const status = { run_state: { state: "unknown", reasons: [
+      { state: "unknown", code: "no_steps", detail: "no step has been judged yet" },
+      { state: "unknown", code: "ranks_unknown", ranks: [0], detail: "1 rank without a current report from this server" }] },
+      ranks: [{ rank: 0, attempt: 2, state: "active", last_step: 700 }] };
+    const ranks = L.joinRanks([{ rank: 0, attempt: 2, last_step: 700, report: { attempt: 1, last_step: 700 } }], status);
+    equal(L.hasCurrentReport(ranks[0]), false);
+    const v = L.verdictLines({ incidents: [], parts, first: 0, last: 700, ranks, status });
+    equal(v.lead, "No rank has a current report from the judge (rank 0 has a report of an earlier attempt), so nothing here says whether the run is healthy.");
+    equal(L.serverLines({ status, ranks, shown: [v.lead, v.second], stopped: false }).includes(L.NOT_YET_TAKEN), false, "the server's line is true");
+    equal(L.ribbonCaptionText({ ranks, judged: L.judgedThrough(ranks, 700, 0), last: 700, incidents: [] }), "No step judged for the ranks' latest attempts (the dashed outline).");
+    equal(L.judgedFact({ ranks, judged: L.judgedThrough(ranks, 700, 0), last: 700 }), "not judged: no rank has a current report");
+    // The status's word wins over the summary's, and attempt_without_steps and capture_stopped are no current report.
+    const same = [{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }];
+    equal(L.hasCurrentReport(L.joinRanks(same, { ranks: [{ rank: 0, attempt: 1 }] })[0]), true);
+    equal(L.hasCurrentReport(L.joinRanks(same, { ranks: [{ rank: 0, attempt: 3 }] })[0]), false);
+    equal(L.hasCurrentReport(L.joinRanks(same, { ranks: [{ rank: 0, attempt: 1, attempt_without_steps: true }] })[0]), false);
+    equal(L.hasCurrentReport(L.joinRanks(same, { ranks: [{ rank: 0, attempt: 1, capture_stopped: { step: 4 } }] })[0]), false);
+    equal(L.hasCurrentReport(L.joinRanks(same, null)[0]), true);
+    equal(L.incidentsNote({ ranks, count: 0 }), "None reported for the ranks' latest attempts.");
+  },
+
+  "a run whose summary leaves ranks out is not judged whole"() {
+    const parts = { fired: [], clear: ["a"], notChecked: [] };
+    const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [] };
+    const ranks = [{ rank: 0, last_step: 9, report: { last_step: 9 } }];
+    const v = L.verdictLines({ incidents: [], parts, first: 0, last: 9, ranks, status: healthy, omitted: 1200 });
+    equal(v.lead, "The page read 1 rank of the run and not the other 1,200, so nothing here says whether the run is healthy.");
+    equal([v.standing.mark, v.standing.why], ["not_checked", "1,200 ranks were not read (the summary lists the first 1)"]);
+  },
+
+  "a row kept from before that does not reach the listing is not read yet, and a stale view has no dot or check"() {
+    const now = 1_000_000;
+    const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [] };
+    const kept = { summary: { ranks: [{ rank: 0, last_step: 100, report: { last_step: 100 } }] }, status: healthy, incidents: [], first: 0, last: 100, at: now - 1000 };
+    equal(L.rowView({ run: { run_id: "r", last_step: 100 }, kept, now }).mark, "clear");
+    const later = L.rowView({ run: { run_id: "r", last_step: 160 }, kept, now });
+    equal([later.category, later.mark], ["unread", "unknown"]);
+    const stale = L.rowView({ run: { run_id: "r", last_step: 100 }, kept, now, stale: { lastGood: now - 40000 }, live: true });
+    equal([stale.mark, stale.live, stale.words], ["unknown", false, "Last known, read 40 s ago: Judged, nothing fired"]);
+    const known = L.lastKnown({ lastGood: now - 5000 }, now);
+    equal([known.lead("Nothing fired."), known.mark("clear"), known.mark("live"), known.mark("anomaly"), known.live(true)],
+      ["Last known, read 5 s ago: Nothing fired.", "unknown", "unknown", "anomaly", false]);
+    equal(L.troubleText({ path: "./v1/runs", status: 503, wait: 10000, lastGoodClock: "8:00:00 PM" }),
+      "The server did not answer (./v1/runs answered 503); trying again in 10 s. What is shown is from before: the last good read was at 8:00:00 PM.");
   },
 
   "runs that need a look come first, then live ones, then the newest"() {

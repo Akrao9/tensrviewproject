@@ -5,7 +5,7 @@
 import { apiPath, read } from "../api.js";
 import { h, on, shape } from "../dom.js";
 import {
-  CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, recordLabel, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
+  CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, recordLabel, ribbonJudged, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
   locationText, plural, rankText, routeHash, seriesFor, seriesQuery, stepText,
 } from "../logic.js";
 import { drawChart } from "../chart.js";
@@ -109,7 +109,7 @@ export async function render(target, route, ctx, again) {
   target.replaceChildren(...view);
   const caption = ribbonCaption(target, data);
   const ribbon = (zoom) => drawRibbon(target.querySelector(".ribbon-holder"), {
-    run: route.run, first: data.first, last: data.last, judged: data.hasJudge ? data.judged : data.first - 1,
+    run: route.run, first: data.first, last: data.last, judged: ribbonJudged(data),
     incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: index, caption, zoom });
   ribbon(kept.zoom);
   for (const fold of target.querySelectorAll("details[data-fold]")) {

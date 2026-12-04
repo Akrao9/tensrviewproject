@@ -4,7 +4,7 @@ import { command, h, on, s, shape, SHAPE_WORDS } from "../dom.js";
 import {
   checkedParts, checkedShapes, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentsNote, incidentSentence,
   incidentSpan, isLive, judgedFact, LIVENESS_KINDS, locate, locationText, plural, rankText, ribbonCaptionText, routeHash, serverLines,
-  stepText, verdictLines,
+  stepText, verdictLines, lastKnown, ribbonJudged,
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
@@ -31,13 +31,29 @@ export async function render(target, route, ctx, again) {
     return;
   }
   if (!again) unchanged(target, "run/" + route.run, signature(data));
-  target.replaceChildren(...build(data, route, live));
+  draw(target, data, route, null);
+  ctx.read(live);
+}
+
+// What was drawn last, so that a failed read can draw it again as last known.
+let lastDrawn = null;
+
+// Draws a run's view from what was read (loadRun's data); `stale` ({lastGood}) when the latest read failed, and then
+// the view says what was last known as last known (logic.lastKnown): its lead and caption with their age, no live dot.
+export function draw(target, data, route, stale) {
+  lastDrawn = { data, route };
+  const known = lastKnown(stale, Date.now());
+  const live = known.live(isLive(data.summary.state));
+  target.replaceChildren(...build(data, route, live, known));
   const holder = target.querySelector(".ribbon-holder");
   if (holder) {
-    drawRibbon(holder, { run: route.run, first: data.first, last: data.last, judged: data.hasJudge ? data.judged : data.first - 1,
-      incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: null, caption: ribbonCaption(target, data) });
+    drawRibbon(holder, { run: route.run, first: data.first, last: data.last, judged: ribbonJudged(data),
+      incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: null, caption: ribbonCaption(target, data, known) });
   }
-  ctx.read(live);
+}
+
+export function stale(target, info) {
+  if (lastDrawn) draw(target, lastDrawn.data, lastDrawn.route, info);
 }
 
 // What the view shows of a run's reads; the times the server wrote them are left out, so a live run that has not
@@ -48,14 +64,14 @@ export function signature(data) {
     data.ranks.map((rank) => [rank.rank, rank.state, rank.last_step, rank.attempt])];
 }
 
-function build(data, route, live) {
+function build(data, route, live, known) {
   const parts = checkedParts(data.reports, data.incidents);
   const out = [freshness(data.summary.state, live)];
   // One rule for the verdict and the runs list's mark (logic.runStanding): liveness leads when the job stalled or a
   // rank stopped, the server's run state is never contradicted, and the detectors' range is the judged one.
   const verdict = verdictLines({ incidents: data.incidents, parts, first: data.first, last: data.last, ranks: data.ranks,
-    status: data.status });
-  out.push(h("h1", { class: "verdict" }, verdict.lead));
+    status: data.status, omitted: data.summary.ranks_omitted });
+  out.push(h("h1", { class: "verdict" }, known.lead(verdict.lead)));
   if (verdict.second) out.push(h("p", { class: "verdict-next" }, verdict.second));
   if (!data.hasJudge) {
     out.push(h("div", { class: "commands" },
@@ -75,10 +91,11 @@ function build(data, route, live) {
 
 
 // The ribbon's caption says what it shows until a span is pointed at or focused.
-export function ribbonCaption(target, data) {
+export function ribbonCaption(target, data, known) {
   const caption = target.querySelector(".ribbon-caption");
   if (!caption) return null;
-  caption.textContent = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents });
+  const text = ribbonCaptionText({ ranks: data.ranks, judged: data.judged, last: data.last, incidents: data.incidents });
+  caption.textContent = known ? known.lead(text) : text;
   return caption;
 }
 

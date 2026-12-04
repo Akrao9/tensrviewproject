@@ -48,6 +48,11 @@ export function breakable(name) {
 // rebuilt: focus, selection, folds and the chart stay as they are).
 const drawn = new Map();
 
+// After a failed read the next good one draws every view whole again.
+export function forgetDrawn() {
+  drawn.clear();
+}
+
 export function unchanged(target, key, data) {
   const text = JSON.stringify(data);
   const same = drawn.get(key) === text && target.childElementCount > 0;
