@@ -69,7 +69,7 @@ from .evidence_system import (
 )
 from .flight import COLUMNS_NOT_READ, ColumnsNotRead
 from .flight import TOKEN_ENV as SENDER_TOKEN_ENV
-from .flight import serve_token_path
+from .flight import HANDS_OVER_TOKENS, serve_token_path
 from .identity import is_scalar_record
 
 ENGINE = "python"
@@ -1800,9 +1800,10 @@ def _quote(text: str) -> str:
 USAGE = """usage: python -m tensorquill serve [--judge-interval SECONDS] <tensorquill-server's own flags>
 
 Starts tensorquill-server as a child with an HTTP listener (--http-listen 127.0.0.1:50052 unless you
-give --http-listen), a fresh token for its judge intake and, unless TENSORQUILL_TOKEN or --token is
-given, a fresh token for its senders, which senders of this user on this host read from a file of
-mode 0600 named on a line at start (a sender on another host needs TENSORQUILL_TOKEN set to it),
+give --http-listen), a fresh token for its judge intake and, for a Flight listener on loopback with
+no TENSORQUILL_TOKEN, --token or --allow-unauthenticated given, a fresh token for its senders, which
+senders of this user on this host read from a file of mode 0600 named on a line at start (a sender
+on another host needs TENSORQUILL_TOKEN set to it; not on Windows),
 passes its lines through as they are,
 and judges the store it writes with the Python detectors in this process, handing every rank's
 report and each run's cross-rank object to it. The store must be on local disk, and the binary must
@@ -2009,33 +2010,90 @@ def server_command(binary: str, args: list[str], parent: int) -> list[str]:
 
 
 def _write_sender_token(path: Path, token: str) -> None:
-    """`token` as the one line of `path`, made with mode 0600 (its folder made with 0700 when it is not there) and
-    put in place by a rename, so a sender never reads half of it and a stale file from a serve stopped by SIGKILL is
-    replaced whole."""
-    import tempfile
-
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    handle, temporary = tempfile.mkstemp(prefix=".serve-", suffix=".token", dir=path.parent)  # mode 0600
+    """`token` as the one line of `path`, in serve's own folder (`flight.SERVE_TOKEN_FOLDER`): the folder is made
+    with mode 0700 when it is not there, tightened to 0700 when it is this user's and open to others, and refused when
+    it is a symlink or another user's (the catalog's folder above it is made when missing and never changed). The file
+    is made through a descriptor of that folder with O_EXCL, O_NOFOLLOW and mode 0600, so it is private from its first
+    byte whatever the umask, and put in place by a rename within the folder, which replaces a stale file (or a symlink
+    planted there) without following it. A sender never reads half of it."""
+    folder = path.parent
+    folder.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as file:
-            file.write(token + "\n")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = f".serve-{secrets.token_hex(8)}.tmp"
+    try:
+        found = os.fstat(handle)
+        if found.st_uid != os.getuid():
+            raise PermissionError(f"{folder} belongs to another user")
+        if found.st_mode & 0o077:
+            os.fchmod(handle, 0o700)  # serve's own folder: nothing but its token files is kept there
+        written = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=handle)
+        try:
+            data = (token + "\n").encode("utf-8")
+            while data:
+                data = data[os.write(written, data):]
+        finally:
+            os.close(written)
+        os.replace(temporary, path.name, src_dir_fd=handle, dst_dir_fd=handle)
     except BaseException:
         try:
-            os.unlink(temporary)
+            os.unlink(temporary, dir_fd=handle)
         except OSError:
             pass
         raise
+    finally:
+        os.close(handle)
 
 
 def _remove_sender_token(path: Path, token: str) -> None:
-    """Removes `path` when it still holds `token`: a file another serve wrote since is left to it."""
+    """Removes `path` when it still holds `token`: a file another serve wrote since is left to it. Read and removed
+    through a descriptor of its folder, never through a symlink."""
     try:
-        if path.read_text(encoding="utf-8").strip() == token:
-            path.unlink()
+        handle = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        held = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=handle)
+        try:
+            same = os.read(held, 4096).decode("utf-8", "replace").strip() == token
+        finally:
+            os.close(held)
+        if same:
+            os.unlink(path.name, dir_fd=handle)
     except OSError:
         pass
+    finally:
+        os.close(handle)
+
+
+def sender_token_wanted(args: list[str], env: Mapping[str, str]) -> str | None:
+    """Why `serve` makes no senders' token for the server flags `args` and the environment `env`, or None when it
+    makes one. It makes one for a Flight listener on loopback (`--listen` as written, 127.0.0.1:50051 when not
+    given) when no non-empty token is given (`TENSORQUILL_TOKEN` or `--token`; an empty one is no token, as the
+    server reads it), `--allow-unauthenticated` is not given and the platform can keep the file private
+    (`flight.HANDS_OVER_TOKENS`). A listener beyond loopback with no token of the user's is left to the server's own
+    rule, which refuses it unless `--allow-unauthenticated` is given."""
+    import ipaddress
+
+    if _flag_value(args, "--records")[0]:
+        return "no Flight listener"
+    if env.get(SENDER_TOKEN_ENV) or _flag_value(args, "--token")[1]:
+        return "a token is given"
+    if "--allow-unauthenticated" in args:
+        return "--allow-unauthenticated is given"
+    listen = _flag_value(args, "--listen")[1] or "127.0.0.1:50051"
+    host = listen.rsplit(":", 1)[0].strip("[]")
+    try:
+        if not ipaddress.ip_address(host).is_loopback:
+            return "the listener is beyond loopback"
+    except ValueError:
+        return "the listener's address is not an IP address"
+    if not HANDS_OVER_TOKENS:
+        return "this platform cannot keep a token file private"
+    return None
 
 
 def _stop_on_signal(signalled: list[int], stop: threading.Event, every: float = 0.05) -> None:
@@ -2053,8 +2111,8 @@ def serve_main(argv: list[str]) -> int:
     Decisions, with why: a `--no-detect` given is passed on (old command lines keep working; it changes nothing
     in a server of protocol 6); a `TENSORQUILL_JUDGE_TOKEN` in the environment is not used, and said so: the child
     gets a fresh token, so no other process holds the intake's token unless it reads this process's child's
-    environment; unless `TENSORQUILL_TOKEN` or `--token` is given, the server also gets a fresh senders' token, another
-    secret, handed to this user's senders on this host in a file of mode 0600 (`flight.serve_token_path`) that this
+    environment; for a Flight listener on loopback with no token given (`sender_token_wanted`), the server also gets a
+    fresh senders' token, another secret, handed to this user's senders on this host in a file of mode 0600 (`flight.serve_token_path`) that this
     command names in one line and removes when it ends; `--thresholds` is this command's own: the judge applies it
     and it is not passed to the server. A
     binary that does not report protocol `PROTOCOL` is refused with a line naming both numbers, and a store that
@@ -2113,15 +2171,20 @@ def serve_main(argv: list[str]) -> int:
     env[TOKEN_ENV] = token
     # The senders' token (TENSORQUILL_TOKEN), a secret apart from the judge's: without one the server takes a stream
     # from any process that reaches its port, on loopback too, and a row with a huge attempt hides a rank's steps.
-    # One given (in the environment or as --token) is the user's and is used as it is; otherwise a fresh one is made,
-    # handed to this user's senders on this host in a file of mode 0600 once the Flight listener is up, and removed
-    # when this command ends. A server with no Flight listener (--records) takes no sender, so none is made.
+    # One given (in the environment or as --token) is the user's and is used as it is; otherwise, for a listener on
+    # loopback, a fresh one is made (`sender_token_wanted` says when), handed to this user's senders on this host in a
+    # file of mode 0600 once the Flight listener is up, and removed when this command ends. A listener beyond loopback
+    # with no token of the user's is left to the server, which refuses it unless --allow-unauthenticated is given.
     sender_token: str | None = None
     token_file: list[Path] = []
-    if (not _flag_value(args, "--records")[0] and not env.get(SENDER_TOKEN_ENV)
-            and not _flag_value(args, "--token")[1]):
+    if sender_token_wanted(args, env) is None:
         sender_token = secrets.token_urlsafe(32)
         env[SENDER_TOKEN_ENV] = sender_token
+        # An empty --token on the command line would win over the environment, and the server reads it as none.
+        command = _without_flag(command, "--token")
+    elif not HANDS_OVER_TOKENS and not env.get(SENDER_TOKEN_ENV) and not _flag_value(args, "--token")[1]:
+        _say(f"no senders' token is made on this platform: any process on this host can send to the server; set "
+             f"{SENDER_TOKEN_ENV} for this command and its senders")
 
     def hand_over(address: str) -> None:
         """Writes the senders' token for the listener at `address`, and says where in one line."""

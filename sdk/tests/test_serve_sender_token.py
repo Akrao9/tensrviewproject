@@ -15,6 +15,7 @@ import http.client
 import json
 import os
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ pytest.importorskip("pyarrow")
 sys.path.insert(0, str(Path(__file__).parent))
 
 from _judge_harness import HAS_BINARY, JudgedServer, judged  # noqa: E402
+from tensorquill import flight as flight_module  # noqa: E402
 from tensorquill.flight import FlightSender, Heartbeat, serve_token_path, served_token  # noqa: E402
 from test_flight_e2e import Server, stored_records  # noqa: E402
 
@@ -60,25 +62,175 @@ def _no_token_in_the_environment(monkeypatch):
     monkeypatch.delenv("TENSORQUILL_TOKEN", raising=False)
 
 
+def _private_token(path: Path, text: str = "the-token\n", mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    os.write(handle, text.encode())
+    os.close(handle)
+    os.chmod(path, mode)
+
+
 def test_the_senders_token_goes_only_to_a_loopback_endpoint_of_its_port(tmp_path, monkeypatch):
-    """The file is read for an endpoint whose host is loopback as written (no lookup) and whose port is the file's;
-    a token is never sent to another host from it."""
+    """The file is read for an endpoint whose host is loopback as written, matched whole (no lookup, no prefix), and
+    whose port is the file's; a token is never sent to another host from it. A name that resolves to loopback but is
+    not `localhost` itself is not loopback here."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     path = serve_token_path(50999)
-    assert path == tmp_path / "tensorquill" / "serve-50999.token"
-    path.parent.mkdir(parents=True)
-    path.write_text("the-token\n", encoding="utf-8")
-    for endpoint in ("grpc://127.0.0.1:50999", "grpc://localhost:50999", "grpc://[::1]:50999",
-                     "grpc+tls://127.0.0.2:50999"):
+    assert path == tmp_path / "tensorquill" / "serve" / "serve-50999.token"
+    _private_token(path)
+    for endpoint in ("grpc://127.0.0.1:50999", "grpc://localhost:50999", "grpc://LOCALHOST.:50999",
+                     "grpc://[::1]:50999", "grpc+tls://127.0.0.2:50999"):
         assert served_token(endpoint) == "the-token", endpoint
     for endpoint in ("grpc://10.0.0.5:50999", "grpc://example.com:50999", "grpc://[2001:db8::1]:50999",
-                     "grpc://127.0.0.1:50998", "grpc://127.0.0.1"):
+                     "grpc://127.0.0.1:50998", "grpc://127.0.0.1", "grpc://localhost.evil.example:50999",
+                     "grpc://127.0.0.1.evil.example:50999", "grpc://127.0.0.1@evil:50999", "grpc://[::1].evil:50999",
+                     "grpc://0.0.0.0:50999", "grpc://ip6-localhost:50999", "grpc://localhost-evil:50999",
+                     "grpc://:50999"):
         assert served_token(endpoint) is None, endpoint
     monkeypatch.delenv("XDG_STATE_HOME")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    assert serve_token_path(1) == tmp_path / "home" / ".local" / "state" / "tensorquill" / "serve-1.token"
+    assert serve_token_path(1) == tmp_path / "home" / ".local" / "state" / "tensorquill" / "serve" / "serve-1.token"
     monkeypatch.setenv("HOME", "relative")
     assert serve_token_path(1) is None
+
+
+@pytest.mark.skipif(not flight_module.HANDS_OVER_TOKENS, reason="no POSIX owners, modes and O_NOFOLLOW here")
+def test_a_sender_reads_only_a_private_regular_file_of_its_own_in_a_private_folder(tmp_path, monkeypatch, capfd):
+    """Open to others, a symlink (to a file of the user's that is private), a FIFO, a folder open to others or a
+    folder that is a symlink: no token is read and the sender says so once. Not run: a file of another user's, which
+    needs a second account."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    endpoint = "grpc://127.0.0.1:50997"
+    path = serve_token_path(50997)
+    _private_token(path)
+    assert served_token(endpoint) == "the-token"
+
+    def refused(why: str) -> None:
+        flight_module._SAID_TOKEN_FILES.clear()
+        assert served_token(endpoint) is None, why
+        assert served_token(endpoint) is None, why
+        said = capfd.readouterr().err
+        assert said.count("is not read") == 1, (why, said)
+
+    os.chmod(path, 0o640)
+    refused("group may read it")
+    os.chmod(path, 0o600)
+    os.chmod(path.parent, 0o750)
+    refused("the folder is open to the group")
+    os.chmod(path.parent, 0o700)
+    secret = tmp_path / "private-key"
+    _private_token(tmp_path / "x" / "private-key", "not-a-token\n")
+    path.unlink()
+    path.symlink_to(tmp_path / "x" / "private-key")
+    refused("a symlink to a private file of the user's")
+    path.unlink()
+    os.mkfifo(path, 0o600)
+    refused("a FIFO, read without waiting")
+    path.unlink()
+    real = tmp_path / "elsewhere"
+    _private_token(real / "serve-50997.token")
+    path.parent.rmdir()
+    path.parent.symlink_to(real)
+    refused("the folder is a symlink")
+    assert not secret.exists()
+
+
+@pytest.mark.skipif(not flight_module.HANDS_OVER_TOKENS, reason="no POSIX owners, modes and O_NOFOLLOW here")
+def test_the_token_file_is_private_from_its_first_byte_and_never_written_through_a_symlink(tmp_path, monkeypatch):
+    """Under umask 000 the descriptor the first byte goes through is already mode 0600; a symlink planted where the
+    file goes is replaced, its target untouched; serve's folder, made open to all, is tightened to 0700 while the
+    catalog's folder above it is left as it is."""
+    from tensorquill import judge
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    path = serve_token_path(50996)
+    path.parent.mkdir(parents=True)
+    os.chmod(path.parent, 0o777)
+    os.chmod(path.parent.parent, 0o777)
+    target = tmp_path / "target"
+    target.write_text("keep me\n")
+    path.symlink_to(target)
+    modes: list[int] = []
+    real_write = os.write
+
+    def write(handle, data):
+        modes.append(stat.S_IMODE(os.fstat(handle).st_mode))
+        return real_write(handle, data)
+
+    monkeypatch.setattr(judge.os, "write", write)
+    before = os.umask(0)
+    try:
+        judge._write_sender_token(path, "fresh")
+    finally:
+        os.umask(before)
+    assert modes and set(modes) == {0o600}
+    assert not path.is_symlink() and path.read_text() == "fresh\n" and stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert target.read_text() == "keep me\n"
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.parent.parent.stat().st_mode) == 0o777
+    # A folder that is a symlink is not written through.
+    for entry in path.parent.iterdir():
+        entry.unlink()
+    path.parent.rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    path.parent.symlink_to(elsewhere)
+    with pytest.raises(OSError):
+        judge._write_sender_token(path, "fresh")
+    assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.parametrize("args, env, made", [
+    ([], {}, True),
+    (["--listen", "127.0.0.1:0"], {}, True),
+    (["--listen", "[::1]:0"], {}, True),
+    (["--listen", "0.0.0.0:0"], {}, False),
+    (["--listen", "10.0.0.5:50051"], {}, False),
+    (["--listen", "127.0.0.1:0", "--allow-unauthenticated"], {}, False),
+    (["--listen", "127.0.0.1:0", "--token", "mine"], {}, False),
+    (["--listen", "127.0.0.1:0", "--token", ""], {}, True),
+    (["--listen", "127.0.0.1:0", "--token="], {}, True),
+    (["--listen", "127.0.0.1:0"], {"TENSORQUILL_TOKEN": "mine"}, False),
+    (["--listen", "127.0.0.1:0"], {"TENSORQUILL_TOKEN": ""}, True),
+    (["--records", "out"], {}, False),
+])
+def test_when_serve_makes_a_senders_token(args, env, made):
+    from tensorquill.judge import sender_token_wanted
+
+    if not flight_module.HANDS_OVER_TOKENS:
+        made = False
+    assert (sender_token_wanted(args, env) is None) is made, sender_token_wanted(args, env)
+
+
+@needs_server
+def test_a_listener_beyond_loopback_with_no_token_of_the_users_is_refused_by_the_server_as_before(tmp_path):
+    from _judge_harness import SERVE, serve_env
+
+    done = subprocess.run([*SERVE, "serve", "--listen", "0.0.0.0:0", "--store", str(tmp_path / "store"),
+                           "--http-listen", "127.0.0.1:0"], capture_output=True, text=True, timeout=60,
+                          env={**serve_env(tmp_path), "XDG_STATE_HOME": os.environ["XDG_STATE_HOME"]})
+    assert done.returncode != 0
+    assert "refusing to listen on 0.0.0.0:0 without authentication: set TENSORQUILL_TOKEN" in done.stderr, done.stderr
+    assert LINE not in done.stderr
+
+
+@needs_server
+@pytest.mark.parametrize("how", ["flag", "environment"])
+def test_an_empty_token_is_no_token_and_serve_makes_one(tmp_path, how):
+    extra = ("--token", "") if how == "flag" else ()
+    env = {"TENSORQUILL_TOKEN": ""} if how == "environment" else None
+    server = JudgedServer(tmp_path / "store", 0, "--flush-seconds", "0.2", *extra, env=env)
+    try:
+        assert any(LINE in line for line in server.err), server.err
+        bare = _lines(tmp_path / "e.rank0.jsonl", "e", range(4))
+        refused = FlightSender(bare, server.endpoint, "e", 0, token="", backoff_cap=0.2)
+        assert refused.close(2) is False and "Bearer token" in str(refused.last_error)    # a DoPut with no token
+        sent = _lines(tmp_path / "f.rank0.jsonl", "f", range(4))
+        assert FlightSender(sent, server.endpoint, "f", 0).close(20) is True
+    finally:
+        assert server.terminate() == 0
+    assert not (tmp_path / "store" / "runs" / "e").exists()
 
 
 @needs_server

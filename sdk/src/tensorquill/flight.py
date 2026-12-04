@@ -18,6 +18,7 @@ import math
 import os
 import random
 import re
+import stat
 import struct
 import sys
 import threading
@@ -1315,20 +1316,30 @@ def _host_and_port(location: str) -> tuple[str, int | None]:
 
 
 def _is_loopback(host: str) -> bool:
-    """Whether `host` is loopback as written (`localhost`, 127.0.0.0/8, `::1`), never by a lookup."""
+    """Whether `host` is loopback as written: a literal address of 127.0.0.0/8 or `::1`, or the name `localhost`
+    (with or without its final dot), matched whole and never looked up. A name that merely starts with one
+    (`localhost.evil.example`, `127.0.0.1.evil.example`), one with a user part (`127.0.0.1@evil`), the
+    unspecified `0.0.0.0` and any other name that resolves to loopback are not."""
     import ipaddress
 
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
-        return host.lower().rstrip(".") == "localhost"
+        return host.lower() in ("localhost", "localhost.")
 
 
 # The token `python -m tensorquill serve` gives the server it starts and hands to the senders of the same user on
-# the same host (`judge.serve_main`): a file of one line, `<state>/tensorquill/serve-<port>.token`, with
-# <state> `$XDG_STATE_HOME` or `~/.local/state` (the folder the server keeps its catalog in), made with mode 0600
-# and removed when serve ends. A serve stopped by SIGKILL leaves it; the next serve on that port replaces it.
+# the same host (`judge.serve_main`): a file of one line, `<state>/tensorquill/serve/serve-<port>.token`, with
+# <state> `$XDG_STATE_HOME` or `~/.local/state` (where the server keeps its catalog). `serve/` is a folder of serve's
+# own, mode 0700, apart from the catalog's folder, which the server makes with the process's umask. The file is made
+# with mode 0600 from its first byte and put in place by a rename, never through a symlink, and removed when serve
+# ends. A serve stopped by SIGKILL leaves it; the next serve on that port replaces it. Only on a platform with POSIX
+# owners and modes and O_NOFOLLOW (not Windows): elsewhere serve makes no senders' token and no sender reads one.
+SERVE_TOKEN_FOLDER = "serve"
 SERVE_TOKEN_FILE = "serve-{port}.token"
+HANDS_OVER_TOKENS = hasattr(os, "O_NOFOLLOW") and hasattr(os, "getuid") and hasattr(os, "O_DIRECTORY")
+# The token files a sender would not read (not private, not this user's, a symlink), each said once a process.
+_SAID_TOKEN_FILES: set[str] = set()
 
 
 def serve_token_path(port: int) -> Path | None:
@@ -1340,23 +1351,85 @@ def serve_token_path(port: int) -> Path | None:
         if not os.path.isabs(home):
             return None
         state = os.path.join(home, ".local", "state")
-    return Path(state) / "tensorquill" / SERVE_TOKEN_FILE.format(port=port)
+    return Path(state) / "tensorquill" / SERVE_TOKEN_FOLDER / SERVE_TOKEN_FILE.format(port=port)
+
+
+def private_folder(folder: Path) -> int:
+    """A descriptor of `folder`, opened without following a symlink, when it is a folder of this user's that no
+    other user can enter, list or write (no group or other permission bit). Raises OSError (PermissionError naming
+    why for a folder of another user's or one open to others; ELOOP or ENOTDIR for a symlink)."""
+    handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        found = os.fstat(handle)
+        if found.st_uid != os.getuid():
+            raise PermissionError(f"{folder} belongs to another user")
+        if found.st_mode & 0o077:
+            raise PermissionError(f"{folder} is open to other users (mode {stat.S_IMODE(found.st_mode):o})")
+    except BaseException:
+        os.close(handle)
+        raise
+    return handle
+
+
+def _say_token_file(path: Path, why: str) -> None:
+    if str(path) in _SAID_TOKEN_FILES:
+        return
+    _SAID_TOKEN_FILES.add(str(path))
+    try:
+        print(f"tensorquill: the senders' token at {path} is not read ({why}), so this sender presents none. Said once.",
+              file=sys.stderr)
+    except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+        pass
 
 
 def served_token(location: str) -> str | None:
     """The token a `serve` on this host keeps for `location`'s port (`serve_token_path`), when `location` is
-    loopback as written and the file can be read; else None. Read at each connection, so a sender started before
-    its serve, or kept across a serve started again, presents the token in force. Never raises."""
+    loopback as written (`_is_loopback`), its folder is this user's and private (`private_folder`) and the file is
+    a regular file of this user's with no group or other permission bit, opened without following a symlink; else
+    None, and a file or folder that is there but fails a check is said once a process. Read at each connection, so a
+    sender started before its serve, or kept across a serve started again, presents the token in force. Never
+    raises."""
     try:
+        if not HANDS_OVER_TOKENS:
+            return None
         host, port = _host_and_port(location)
         if port is None or not _is_loopback(host):
             return None
         path = serve_token_path(port)
         if path is None:
             return None
-        token = path.read_text(encoding="utf-8").strip()
+        try:
+            folder = private_folder(path.parent)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            _say_token_file(path, f"its folder: {error.strerror or error}" if not isinstance(error, PermissionError)
+                            else str(error))
+            return None
+        try:
+            try:
+                handle = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=folder)
+            except FileNotFoundError:
+                return None
+            except OSError as error:
+                _say_token_file(path, f"it cannot be opened without following a link: {error.strerror or error}")
+                return None
+            try:
+                found = os.fstat(handle)
+                if not stat.S_ISREG(found.st_mode):
+                    _say_token_file(path, "it is not a regular file")
+                    return None
+                if found.st_uid != os.getuid() or found.st_mode & 0o077:
+                    _say_token_file(path, "it belongs to another user or is open to other users "
+                                          f"(mode {stat.S_IMODE(found.st_mode):o})")
+                    return None
+                token = os.read(handle, 4096).decode("utf-8").strip()
+            finally:
+                os.close(handle)
+        finally:
+            os.close(folder)
         return token or None
-    except Exception:  # noqa: BLE001  no file, or one that cannot be read: no token, as without serve
+    except Exception:  # noqa: BLE001  a file that cannot be read: no token, as without serve
         return None
 
 
