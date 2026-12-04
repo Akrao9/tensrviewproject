@@ -94,6 +94,7 @@ from . import manifest as _manifest
 from . import router_registry as _router_registry
 from .identity import BOUNDS as _BOUNDS
 from .tracker import LaunchRead, RunInfo, _placement, _world_size, resolve_run, tracker_labels
+from .tracker import pass_exchange as _tracker_pass_exchange
 from . import environment as _environment
 from .disabled import DisabledSession
 
@@ -7485,23 +7486,26 @@ def _disabled_session(model: Any, run_id: Any, **given: Any) -> DisabledSession:
     initialised, else the launcher's variables' (`tracker._placement`); its device is the model's first
     parameter's, or None. Never raises.
 
-    Under a process group of several ranks it still takes its part in the run-ID exchange (`resolve_run`),
-    as an enabled rank's `init` does, and nothing else: rank 0 resolves the run ID and sets it in the group's
-    store, and another rank reads it there. So a rank that captures beside it gets rank 0's ID at once,
-    instead of waiting `RUN_ID_WAIT_SECONDS` for a rank 0 that never sets it and then writing under an ID of
-    its own, and every rank's count of `init` calls stays the same, which the exchange's keys follow. Only
-    the store's entries are written: no file. A `run_id` `init` would refuse is taken as not given."""
+    Under a process group of several ranks it keeps its place in the run-ID exchange and does nothing else.
+    On rank 0 it resolves the run ID and sets it in the group's store (`resolve_run`), as an enabled rank 0
+    does, so a rank that captures beside it gets rank 0's ID at once, instead of waiting `RUN_ID_WAIT_SECONDS`
+    for a rank 0 that never sets it and then writing under an ID of its own; a `run_id` `init` would refuse is
+    taken as not given. On another rank it only counts the exchange (`tracker.pass_exchange`), reading nothing
+    and waiting for nothing, since it needs no run ID: every rank's count of `init` calls stays the same, which
+    the exchange's keys follow. The store's entries on rank 0 are all it writes: no file."""
     rank, device = 0, None
     try:
         dist = sys.modules.get("torch.distributed")
         if dist is not None and dist.is_available() and dist.is_initialized():
             rank = int(dist.get_rank())
-            if dist.get_world_size() > 1:
+            if dist.get_world_size() > 1 and rank == 0:
                 try:
                     run_id = _manifest.check_run_id(run_id)
                 except (TypeError, ValueError):
                     run_id = None
-                rank = resolve_run(run_id).rank
+                resolve_run(run_id)
+            elif dist.get_world_size() > 1:
+                _tracker_pass_exchange()
         else:
             rank = _placement().rank
     except Exception:  # noqa: BLE001  a session that records nothing never stops a run
@@ -7838,9 +7842,9 @@ def init(
         enabled: False turns capture off for this session: `init` returns a `DisabledSession`, which has every
             public method and attribute of `Session` and does nothing, and it puts no hook on the model or the
             optimizers, makes no file or folder, starts no thread and opens no stream. Under a process group of
-            several ranks it still takes its part in the run-ID exchange through the group's store (rank 0 sets
-            the run ID's entries there, another rank reads them), so ranks that capture beside it get rank 0's
-            run ID at once; nothing else is written. No other option but `quiet` is checked then (a name
+            several ranks it keeps its place in the run-ID exchange: on rank 0 it sets the run ID's entries in
+            the group's store, so ranks that capture beside it get rank 0's run ID at once; on another rank it
+            only counts the exchange, reading and waiting for nothing. Nothing else is written. No other option but `quiet` is checked then (a name
             `init` does not take still raises `TypeError`, and a `run_id` it would refuse is taken as not
             given). Not given (None), it is read from `TENSORQUILL_DISABLED`: a true value (`1`, `true`, `yes`,
             `on`) turns capture off, a false one or none leaves it on; an explicit True or False wins over the

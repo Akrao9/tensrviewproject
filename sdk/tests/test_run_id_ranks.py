@@ -290,3 +290,26 @@ def test_a_disabled_init_keeps_every_ranks_count_of_exchanges(tmp_path, enabled)
     assert second[0]["run_id"] == second[1]["run_id"] and second[0]["source"] == "generated", found
     assert all(run["seconds"] < 10 for f in found for run in f["runs"]), found
     assert found[1]["warnings"] == [], found
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        # Rank 0 never calls init: rank 1's disabled init does not wait for it.
+        {"enabled": {"1": [False]}, "rank0_skips": True},
+        # Rank 0 calls init 5 s late, each time: rank 1's disabled init returns before it, and at the second init,
+        # enabled on both, the ranks agree on rank 0's run ID.
+        {"enabled": {"0": [False, True], "1": [False, True]}, "inits": 2, "rank0_delay": 5},
+    ],
+)
+def test_a_disabled_init_on_another_rank_reads_and_waits_for_nothing(tmp_path, plan):
+    """A disabled rank other than 0 needs no run ID: its init only counts the exchange, so it returns at once and
+    says nothing, whether rank 0 calls init late or never."""
+    found = _two_ranks(tmp_path, {**plan, "wait_seconds": 20}, {})
+    first = found[1]["runs"][0]
+    assert first["disabled"] and first["seconds"] < 2, found
+    assert found[1]["warnings"] == [], found
+    if plan.get("inits") == 2:
+        second = [found[rank]["runs"][1] for rank in (0, 1)]
+        assert not second[0]["disabled"] and not second[1]["disabled"], found
+        assert second[0]["run_id"] == second[1]["run_id"] and second[0]["source"] == "generated", found

@@ -382,6 +382,16 @@ def resolve_run(run_id: str | None = None) -> RunInfo:
     return RunInfo(found[0], found[1], rank, new_launch())  # a job of one rank makes its own
 
 
+def pass_exchange() -> None:
+    """Count one run-ID exchange on a rank other than 0 without reading the store or waiting: what a disabled
+    `init` does there, so its next enabled `init` reads the same key as rank 0's (each rank's n-th exchange
+    uses the n-th key). Never raises."""
+    try:
+        next(_exchanges)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _shared_run(dist: Any, rank: int, run_id: str | None) -> RunInfo:
     """Rank 0's (run ID, source) on every rank, through the default process group's store.
 

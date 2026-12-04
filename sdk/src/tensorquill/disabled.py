@@ -15,9 +15,11 @@ variables give it. `every`, `probe_every`, `replica_every`, `auto_step`, `pinned
 as given to `init`, which checks none of its options when capture is off.
 
 Under a process group of several ranks, `init` with capture off still takes its part in the run-ID exchange
-(`tracker.resolve_run`) and does nothing else: on rank 0 it resolves the run ID and sets it in the group's
-store, on another rank it reads it there. A rank that captures beside a disabled rank 0 so gets the run ID at
-once, as beside one that captures. The store's entries are all it writes; no file is made.
+and does nothing else: on rank 0 it resolves the run ID and sets it in the group's store
+(`tracker.resolve_run`); on another rank it only counts the exchange (`tracker.pass_exchange`), reading
+nothing and waiting for nothing, so the keys of its next enabled `init` match rank 0's. A rank that
+captures beside a disabled rank 0 so gets the run ID at once, as beside one that captures. Rank 0's store
+entries are all a disabled `init` writes; no file is made.
 
 `record_replica_spread(group)` is a collective on a capturing session and does nothing here, so a rank that
 calls it on a capturing session waits for a disabled one in the same group: turn capture off on every rank of
