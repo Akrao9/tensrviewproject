@@ -254,7 +254,11 @@ export const tests = {
       if (new Set(steps).size !== 7) throw new Error("seven distinct steps: " + steps);
       if (!/^#[0-9a-f]{6}$/.test(L.heatmapColour(-0.5, dark))) throw new Error("a hex colour");
       const legend = L.heatmapLegend(dark);
-      equal(legend.map((item) => item.colour || item.empty).slice(-2), ["idle", "absent"]);
+      equal(legend.map((item) => item.colour || item.empty || (item.split && "split")).slice(-3), ["idle", "absent", "split"]);
+      equal(legend[legend.length - 1].split, { fewer: scale.fewer, more: scale.more });
+      const banded = L.heatmapLegend(dark, 4);
+      if (!banded[banded.length - 1].label.startsWith("a row is a band of up to 4 experts")) throw new Error("the band in the legend");
+      equal(L.heatmapLegend(dark, 1).length, legend.length);
       equal(legend[0].colour, scale.fewer);
       equal(L.HEATMAP_EMPTY, { idle: "hatch", absent: "dots" });
     }
@@ -269,12 +273,68 @@ export const tests = {
     const matrix = { experts: 64, from_step: 0, to_step: 100, width: 10, columns: new Array(10).fill(null) };
     const whole = L.heatmapGeometry(matrix, { first: 0, last: 99 }, 64, 1064, 360);
     equal([whole.columns.length, whole.columns[0].x, whole.columns[0].width, whole.columns[9].x + whole.columns[9].width], [10, 64, 100, 1064]);
-    equal([whole.rowHeight, whole.height], [5, 320]);
+    equal([whole.rows[0].height, whole.height, whole.band], [5, 320, 1]);
     const zoomed = L.heatmapGeometry(matrix, { first: 25, last: 44 }, 0, 200, 360);
     equal(zoomed.columns.map((c) => [c.at, c.x, c.width]), [[2, 0, 50], [3, 50, 100], [4, 150, 50]]);
-    equal(L.heatmapGeometry({ ...matrix, experts: 4 }, { first: 0, last: 99 }, 0, 100, 360).rowHeight, 14);
-    if (!(L.heatmapGeometry({ ...matrix, experts: 1000 }, { first: 0, last: 99 }, 0, 100, 360).rowHeight < 1)) throw new Error("a thin row");
-    equal(L.heatmapRowLabels(64, [18, 19, 40], 5, 11).map((k) => k.expert), [1, 18, 40, 64]);
+    equal(L.heatmapGeometry({ ...matrix, experts: 4 }, { first: 0, last: 99 }, 0, 100, 360).rows[0].height, 14);
+    equal(L.heatmapRowLabels(L.heatmapRows(64, [18, 19, 40], 360, 1).rows, [18, 19, 40], 11).map((k) => k.expert), [1, 18, 40, 64]);
+    const marks = L.heatmapMarks({ first: 20, last: 29 }, 25, { first: 0, last: 99 }, whole.x, whole.height);
+    equal([marks.bracket.from, marks.bracket.to, marks.tip], [264, 364, 319]);
+    if (!(marks.bracket.above + 2 <= 0 && marks.bracket.below >= whole.height)) throw new Error("the incident's marks lie on the cells");
+    equal(L.heatmapMarks({ first: 200, last: 210 }, 205, { first: 0, last: 99 }, whole.x, 10), { bracket: null, tip: null });
+  },
+
+  "every expert the report names keeps a row of its own, whatever the number of experts and the screen's pixels"() {
+    for (const experts of [8, 64, 384, 2048]) {
+      for (const ratio of [1, 2]) {
+        const named = experts > 1000 ? [9, 1500] : [experts > 8 ? 9 : 3];
+        const { rows, band, height } = L.heatmapRows(experts, named, 360, ratio);
+        const what = experts + " experts at ratio " + ratio;
+        let next = 0;
+        for (const row of rows) {
+          if (row.first !== next || row.last < row.first) throw new Error(what + ": the rows skip or repeat an expert at " + row.first);
+          next = row.last + 1;
+          if (row.height * ratio < L.HEATMAP_ROW_PIXELS - 1e-9) throw new Error(what + ": a row under " + L.HEATMAP_ROW_PIXELS + " screen pixels");
+        }
+        if (next !== experts) throw new Error(what + ": the rows end at " + next);
+        const tops = rows.map((row) => Math.round(row.y * ratio));
+        if (tops.some((top, at) => at > 0 && top <= tops[at - 1])) throw new Error(what + ": two rows on one screen pixel row");
+        for (const expert of named) {
+          const own = rows.find((row) => row.first === expert - 1);
+          if (!own || own.last !== expert - 1 || !own.named) throw new Error(what + ": expert " + expert + " has no row of its own");
+        }
+        if (height > 400) throw new Error(what + ": " + height + " pixels tall");
+        const wantBand = experts <= 64 ? 1 : null;
+        if (wantBand && band !== 1) throw new Error(what + ": banded");
+        if (experts >= 384 && band < 2) throw new Error(what + ": not banded");
+      }
+    }
+    equal(L.heatmapRows(8, [3], 360, 1).rows.map((row) => row.height), [14, 14, 14, 14, 14, 14, 14, 14]);
+    const big = L.heatmapRows(384, [9], 360, 1);
+    const at = L.heatmapRowAt(big.rows, big.rows.find((row) => row.named).y + 1);
+    equal([at.first, at.last], [8, 8]);
+    equal(L.heatmapRowLabels(big.rows, [9], 11).map((k) => [k.expert, k.named]), [[1, false], [9, true], [384, false]]);
+  },
+
+  "a band keeps its experts' lowest and highest share, and a cell both starved and dominant is drawn split"() {
+    const column = { steps: 10, tokens: [10, 10, 10, 10], low: [0.25, 0.25, 0, 0.25], high: [0.25, 0.25, 0.25, 0.9] };
+    const band = L.heatmapCell(column, 0, 4, 3);
+    equal([band.low, band.high, band.zero], [0, 0.9, true]);
+    equal(L.heatmapCell(column, 0, 4, 1).value, 0);
+    const both = L.heatmapCell({ steps: 10, tokens: [10, 10], low: [0.2, 0.5], high: [1, 0.5] }, 0, 2);
+    equal(both.split, { fewer: Math.log2(0.4) / L.HEATMAP_CLIP, more: 1 / L.HEATMAP_CLIP });
+    equal(L.heatmapCell({ steps: 10, tokens: [10, 10], low: [0.3, 0.5], high: [1, 0.5] }, 0, 2).split, null);
+    equal(L.heatmapCell({ steps: 10, tokens: [10, 10], low: [0.2, 0.5], high: [0.9, 0.5] }, 0, 2).split, null);
+    const splitMatrix = { experts: 4, from_step: 0, to_step: 10, width: 10, left_out: 0, first_left_out: null,
+      columns: [{ first: 0, last: 9, steps: 10, no_tokens: 0, tokens: [10, 10, 10, 10], low: [0.1, 0.25, 0.25, 0.25], high: [0.6, 0.25, 0.25, 0.25] }] };
+    const text = L.heatmapCellText(splitMatrix, 0, 0);
+    if (!text.includes("lowest 10% and highest 60%") || !text.includes("half an even share or less on one step and twice or more on another")) throw new Error(text);
+    const summary = L.heatmapSummary(splitMatrix, { router: "r", named: [] }).join(" ");
+    if (!summary.includes("1 expert took half an even share or less on one step and twice or more on another of the same column")) throw new Error(summary);
+    const bandText = L.heatmapCellText(splitMatrix, 0, 0, 3);
+    if (!bandText.startsWith("Experts 1 to 4, step") || !bandText.includes("the lowest share of one of them 10% and the highest 60%")) throw new Error(bandText);
+    const banded = L.heatmapSummary(splitMatrix, { router: "r", named: [] }, 3).join(" ");
+    if (!banded.includes("a row is a band of up to 3 experts")) throw new Error(banded);
   },
 
   "the summary beside the heatmap says what it covers and names the experts the report names, from 1"() {

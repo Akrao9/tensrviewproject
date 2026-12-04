@@ -521,8 +521,9 @@ its own (`#/runs`, `#/runs/<id>`, `#/runs/<id>/incidents/<n>`, `#/runs/<id>/rank
   report's baseline or threshold and the firing step marked. Selecting a range reads the series again for those
   steps. For `moe_imbalance`, `starved_experts` and `routing_entropy_collapse` a heatmap of the router's tokens per
   expert comes first, on the same x extent: one row an expert, each cell the step of its column farthest from an even
-  share (blue fewer tokens, orange more, grey even; its own ends in each theme), the incident's steps marked, the
-  experts the report names labelled, with a legend, the cell under the pointer in words and a text summary of the
+  share (blue fewer tokens, orange more, grey even; its own ends in each theme; a cell half an even share or less on
+  one step and twice or more on another drawn split, fewer above, more below), the incident's steps bracketed above
+  and below the rows, never over a cell, the experts the report names labelled, with a legend, the cell under the pointer in words and a text summary of the
   named experts' lowest and highest shares and of what is not drawn. Then the command that writes its rank to a Rerun
   recording (`python -m tensorquill <store>/runs/<run_id> --rank N --rerun ./<run_id>.rankN.rrd`, with a copy button),
   the scalars logged at its step, its fields and its raw record.
@@ -554,8 +555,10 @@ Its limits: it shows what the read API serves and no more. An incident whose kin
 (liveness, data and resume identities, collectives, the ranks' probe compare), or whose report names nothing to read
 (no router, no attention module), says so. The heatmap draws one router: a `starved_experts` incident over several
 draws the first it names and says how many it leaves to the record, and a router the report names only by its
-layer's place (`layer-03`) is said to hold no counts. Past about 360 experts a row is thinner than a pixel; the
-summary still names the extremes. What was checked is read from every rank's report, 16 ranks a page and two
+layer's place (`layer-03`) is said to hold no counts. Where a row an expert would be under 2 screen pixels (past
+about 180 experts, or 360 on a screen of two pixels a point), the rows are bands of experts in order, each cell the
+band's lowest and highest share, and each expert the report names keeps a row of its own; the legend and the
+summary say how many experts a band holds. What was checked is read from every rank's report, 16 ranks a page and two
 reads at once beside the view's own: until every report is read the bar says from how many and the run is not
 judged whole, and a report that could not be read is named and keeps it so (it is tried again after 10 s, three
 times). A rank's report is read again when the run's summary says it changed; until that read answers, the report

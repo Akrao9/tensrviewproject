@@ -8,12 +8,13 @@ import { apiPath, read } from "./api.js";
 import { h, on } from "./dom.js";
 import {
   formatStep, HEATMAP_EMPTY, HEATMAP_HINT, heatmapCell, heatmapCellText, heatmapColour, heatmapGeometry, heatmapLabel, heatmapLegend,
-  heatmapRowLabels, heatmapSummary, heatmapTitle, niceTicks, routerQuery,
+  heatmapMarks, heatmapRowAt, heatmapRowLabels, heatmapSummary, heatmapTitle, niceTicks, routerQuery,
 } from "./logic.js";
 import { gutter, RIGHT } from "./ribbon.js";
 
 const TALLEST = 360;
-const TOP = 12;
+const TOP = 16;
+const BELOW = 6;
 const AXIS = 22;
 
 function token(name) {
@@ -32,6 +33,11 @@ function swatch(item) {
   if (item.colour) {
     ctx.fillStyle = item.colour;
     ctx.fillRect(0, 0, 14, 14);
+  } else if (item.split) {
+    ctx.fillStyle = item.split.fewer;
+    ctx.fillRect(0, 0, 14, 7);
+    ctx.fillStyle = item.split.more;
+    ctx.fillRect(0, 7, 14, 7);
   } else if (item.empty) {
     empty(ctx, HEATMAP_EMPTY[item.empty], 0, 0, 14, 14);
   }
@@ -99,9 +105,9 @@ export function routerHeatmap(part, options) {
     lastWidth = width;
     const x0 = gutter();
     const x1 = width - RIGHT;
-    geometry = heatmapGeometry(matrix, range, x0, x1, TALLEST);
-    const height = TOP + geometry.height + AXIS;
     const ratio = window.devicePixelRatio || 1;
+    geometry = heatmapGeometry(matrix, range, x0, x1, TALLEST, spec.named, ratio);
+    const height = TOP + geometry.height + BELOW + AXIS;
     // The canvas is drawn at the screen's pixels; the style sheet sets its width to the holder's, and its height
     // follows from its own proportions.
     canvas.width = Math.round(width * ratio);
@@ -110,18 +116,23 @@ export function routerHeatmap(part, options) {
     g.setTransform(ratio, 0, 0, ratio, 0, 0);
     g.clearRect(0, 0, width, height);
     const isDark = dark();
-    const row = geometry.rowHeight;
     // Each cell's edges on whole screen pixels, so that cells side by side leave no seam between them.
     const snap = (value) => Math.round(value * ratio) / ratio;
     for (const place of geometry.columns) {
       const column = matrix.columns[place.at];
       const left = snap(place.x);
       const wide = Math.max(1 / ratio, snap(place.x + place.width) - left);
-      for (let expert = 0; expert < matrix.experts; expert += 1) {
-        const cell = heatmapCell(column, expert, matrix.experts);
-        const top = snap(TOP + expert * row);
-        const tall = Math.max(1 / ratio, snap(TOP + (expert + 1) * row) - top);
-        if (cell.state === "read") {
+      for (const row of geometry.rows) {
+        const cell = heatmapCell(column, row.first, matrix.experts, row.last);
+        const top = snap(TOP + row.y);
+        const tall = Math.max(1 / ratio, snap(TOP + row.y + row.height) - top);
+        if (cell.state === "read" && cell.split) {
+          const half = Math.max(1 / ratio, snap(tall / 2));
+          g.fillStyle = heatmapColour(cell.split.fewer, isDark);
+          g.fillRect(left, top, wide, half);
+          g.fillStyle = heatmapColour(cell.split.more, isDark);
+          g.fillRect(left, top + half, wide, Math.max(1 / ratio, tall - half));
+        } else if (cell.state === "read") {
           g.fillStyle = heatmapColour(cell.value, isDark);
           g.fillRect(left, top, wide, tall);
         } else {
@@ -138,34 +149,33 @@ export function routerHeatmap(part, options) {
     // The experts the report names, then the first and the last, labelled in the gutter.
     g.textAlign = "right";
     g.textBaseline = "middle";
-    for (const label of heatmapRowLabels(matrix.experts, spec.named, row, 12)) {
+    for (const label of heatmapRowLabels(geometry.rows, spec.named, 12)) {
       const y = TOP + label.y;
       g.fillStyle = label.named ? ink : soft;
       g.font = (label.named ? "600 " : "") + "11px " + font;
       g.fillText(String(label.expert), x0 - 8, y);
       g.fillRect(x0 - 5, Math.round(y) - 0.5, 4, 1);
     }
-    // The incident's steps: a line at each end, in its class's colour, and the firing step marked at the top.
+    // The incident's steps, outside the cells: a bracket above the rows and one below, in its class's colour, and the
+    // firing step's tip above.
     const colour = token("--" + (cls === "unknown" ? "soft" : cls));
-    g.strokeStyle = colour;
-    g.lineWidth = 1.5;
-    g.setLineDash([4, 3]);
-    for (const edge of [span.first, span.last + 1]) {
-      if (edge < range.first || edge > range.last + 1) continue;
-      const x = Math.round(geometry.x(edge)) + 0.5;
-      g.beginPath();
-      g.moveTo(x, TOP);
-      g.lineTo(x, TOP + geometry.height);
-      g.stroke();
+    const marks = heatmapMarks(span, step, range, geometry.x, geometry.height);
+    g.fillStyle = colour;
+    if (marks.bracket) {
+      const from = Math.round(marks.bracket.from);
+      const wideMark = Math.max(1, Math.round(marks.bracket.to) - from);
+      const { above, below } = marks.bracket;
+      for (const [y, tick] of [[TOP + above, TOP + above - 3], [TOP + below, TOP + below]]) {
+        g.fillRect(from, y, wideMark, 2);
+        g.fillRect(from, tick, 1, 5);
+        g.fillRect(from + wideMark - 1, tick, 1, 5);
+      }
     }
-    g.setLineDash([]);
-    if (Number.isFinite(step) && step >= range.first && step <= range.last) {
-      const x = geometry.x(step + 0.5);
-      g.fillStyle = colour;
+    if (marks.tip !== null) {
       g.beginPath();
-      g.moveTo(x - 5, 0);
-      g.lineTo(x + 5, 0);
-      g.lineTo(x, TOP - 2);
+      g.moveTo(marks.tip - 5, 0);
+      g.lineTo(marks.tip + 5, 0);
+      g.lineTo(marks.tip, TOP - 6);
       g.closePath();
       g.fill();
     }
@@ -176,14 +186,15 @@ export function routerHeatmap(part, options) {
     g.textBaseline = "top";
     for (const tick of niceTicks(range.first, range.last, Math.max(2, Math.floor((x1 - x0) / 110)))) {
       const x = geometry.x(tick + 0.5);
-      g.fillRect(Math.round(x), TOP + geometry.height, 1, 4);
-      g.fillText(formatStep(tick), x, TOP + geometry.height + 6);
+      g.fillRect(Math.round(x), TOP + geometry.height + BELOW, 1, 4);
+      g.fillText(formatStep(tick), x, TOP + geometry.height + BELOW + 6);
     }
   }
 
   function words() {
-    legend.replaceChildren(...heatmapLegend(dark()).map((item) => h("li", null, swatch(item), h("span", null, item.label))));
-    const lines = heatmapSummary(matrix, spec);
+    const band = geometry ? geometry.band : 1;
+    legend.replaceChildren(...heatmapLegend(dark(), band).map((item) => h("li", null, swatch(item), h("span", null, item.label))));
+    const lines = heatmapSummary(matrix, spec, band);
     if (known) lines[0] = known.lead(lines[0]);
     summary.replaceChildren(...lines.map((line) => h("li", null, line)));
     canvas.setAttribute("aria-label", known ? known.lead(heatmapLabel(spec.router, range)) : heatmapLabel(spec.router, range));
@@ -191,10 +202,10 @@ export function routerHeatmap(part, options) {
 
   on(canvas, "mousemove", (event) => {
     if (!geometry || !matrix || !Number.isFinite(matrix.experts)) return;
-    const expert = Math.floor((event.offsetY - TOP) / geometry.rowHeight);
+    const row = heatmapRowAt(geometry.rows, event.offsetY - TOP);
     const place = geometry.columns.find((c) => event.offsetX >= c.x && event.offsetX < c.x + c.width);
-    if (!place || expert < 0 || expert >= matrix.experts) return;
-    hover.textContent = heatmapCellText(matrix, place.at, expert);
+    if (!place || !row) return;
+    hover.textContent = heatmapCellText(matrix, place.at, row.first, row.last);
   });
   on(canvas, "mouseleave", () => { hover.textContent = HEATMAP_HINT; });
 
