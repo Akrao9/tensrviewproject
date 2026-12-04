@@ -1,5 +1,6 @@
 // A router's tokens per expert over steps (the read API's `router` read), drawn on a canvas below the ribbon and on
-// its x extent: one row an expert, expert 1 at the top, one column a run of steps. Every colour, word and position comes
+// its x extent: one row an expert, or with more experts than rows a band of them beside rows of the experts the report
+// names, expert 1 at the top, one column a run of steps. Every colour, word and position comes
 // from logic.js (heatmapCell, heatmapColour, heatmapGeometry, heatmapSummary and the rest); this file only reads and
 // draws. The text summary, the legend and the line under the pointer are text, so the heatmap is never told by colour
 // alone and a screen reader reads the same facts.
@@ -103,13 +104,15 @@ export function routerHeatmap(part, options) {
   let known = null;
 
   function paint() {
-    if (!matrix || !Number.isFinite(matrix.experts) || !canvas.getContext) return;
+    if (!matrix || !Number.isFinite(matrix.experts)) return;
     const width = Math.max(260, holder.clientWidth || 800);
     lastWidth = width;
     const x0 = gutter();
     const x1 = width - RIGHT;
     const ratio = window.devicePixelRatio || 1;
+    // The rows are laid out even where nothing can be drawn, so that the label, the legend and the summary say them.
     geometry = heatmapGeometry(matrix, range, x0, x1, TALLEST, spec, ratio, TOP);
+    if (!canvas.getContext) return;
     const height = TOP + geometry.height + BELOW + AXIS;
     // The canvas is drawn at the screen's pixels; the style sheet sets its width to the holder's, and its height
     // follows from its own proportions.
@@ -209,7 +212,8 @@ export function routerHeatmap(part, options) {
     const lines = heatmapSummary(matrix, spec, geometry || band);
     if (known) lines[0] = known.lead(lines[0]);
     summary.replaceChildren(...lines.map((line) => h("li", null, line)));
-    canvas.setAttribute("aria-label", known ? known.lead(heatmapLabel(spec.router, range)) : heatmapLabel(spec.router, range));
+    const label = heatmapLabel(spec.router, range, geometry);
+    canvas.setAttribute("aria-label", known ? known.lead(label) : label);
   }
 
   on(canvas, "mousemove", (event) => {

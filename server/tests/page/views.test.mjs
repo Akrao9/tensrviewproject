@@ -557,7 +557,8 @@ export const tests = {
     check(lines.some((line) => line.startsWith("Expert 1 (starved): no token on a step")), "the named expert, from 1");
     const legend = Array.from(part.querySelectorAll(".heatmap-legend li")).map((li) => li.textContent);
     check(legend.join("|") === L.heatmapLegend(false).map((item) => item.label).join("|"), legend.join("|"));
-    check(part.querySelector("canvas.heatmap-canvas").getAttribute("aria-label") === L.heatmapLabel("g", { first: 0, last: 9 }), "the label");
+    const label = part.querySelector("canvas.heatmap-canvas").getAttribute("aria-label");
+    check(label === L.heatmapLabel("g", { first: 0, last: 9 }, L.heatmapRows(2, spec, 360, 1)) && label.includes(", one row an expert;"), "the label: " + label);
     check(part.querySelector("h2").textContent === L.heatmapTitle("g"), "the title");
     await heat.draw({ from: 2, to: 6 });
     check(asked[1].includes("from_step=2&to_step=7"), asked[1]);
@@ -608,6 +609,12 @@ export const tests = {
     const fewer = [L.heatmapColour(-1, false), L.heatmapColour(-1, true)];
     const firstBand = calls.filter((call) => call.y === painted[0].top && call.x >= 64 && fewer.includes(call.fill));
     check(firstBand.length === 1, "the first band's cell keeps expert 2's step with no token: " + JSON.stringify(calls.filter((call) => call.y === painted[0].top)));
+    // The label for screen readers says the bands as the legend and the summary do, and which expert has a row of its own.
+    const label = part.querySelector("canvas.heatmap-canvas").getAttribute("aria-label");
+    check(label === L.heatmapLabel("g", { first: 0, last: 9 }, layout), "the label is logic's: " + label);
+    const bands = L.heatmapBandWords(layout.band);
+    const said = [label, ...[...part.querySelectorAll(".heatmap-legend li"), ...part.querySelectorAll(".heatmap-summary li")].map((li) => li.textContent)].filter((text) => text.includes(bands));
+    check(said.length === 3 && label.includes("expert 200 has a row of its own") && !label.includes("one row an expert"), "the bands said alike: " + said.join(" | "));
     // The pointer at the middle of expert 200's painted row reads expert 200.
     const own = painted.find((place) => place.row.first === 199);
     const canvas = part.querySelector("canvas.heatmap-canvas");

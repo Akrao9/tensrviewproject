@@ -1454,9 +1454,25 @@ export function heatmapTitle(router) {
   return "Tokens per expert of " + router;
 }
 
-export function heatmapLabel(router, range) {
-  return "Heatmap of the tokens each expert of router " + router + " took over " + stepText(range.first, range.last) +
-    ", one row an expert; the text below it says what it shows.";
+// The label says what a row is as the legend and the summary say it: `layout` is heatmapRows' (or heatmapGeometry's);
+// without one it says nothing of the rows.
+export function heatmapLabel(router, range, layout) {
+  let rows = "";
+  if (layout && layout.banded && layout.band > 1) {
+    const featured = Array.isArray(layout.featured) ? layout.featured : [];
+    rows = ", with more experts than rows: " + heatmapBandWords(layout.band) + "; " + (!featured.length ? "no expert has a row of its own"
+      : featured.length === 1 ? "expert " + formatStep(featured[0]) + " has a row of its own"
+        : "experts " + joinWords(featured.map(formatStep)) + " have rows of their own");
+  } else if (layout) {
+    rows = ", one row an expert";
+  }
+  return "Heatmap of the tokens each expert of router " + router + " took over " + stepText(range.first, range.last) + rows +
+    "; the text below it says what it shows.";
+}
+
+// What a row is when rows are bands of `band` experts, in the same words in the legend, the summary and the label.
+export function heatmapBandWords(band) {
+  return "a row is a band of up to " + plural(band, "expert", "experts");
 }
 
 export const HEATMAP_HINT = "Point at a cell to read its shares.";
@@ -1554,7 +1570,7 @@ export const HEATMAP_EMPTY = { idle: "hatch", absent: "dots" };
 // cell, and when rows are bands (`band` experts or more a row, heatmapGeometry), what a row is.
 export function heatmapLegend(dark, band, marked) {
   const at = (value) => heatmapColour(value, dark);
-  const rows = band > 1 ? [{ band, label: "a row is a band of up to " + formatStep(band) + " experts, its cell the band's lowest and highest share; " +
+  const rows = band > 1 ? [{ band, label: heatmapBandWords(band) + ", its cell the band's lowest and highest share; " +
     "an expert shown on its own row is labelled" }] : [];
   if (marked) rows.push({ tick: true, label: "a mark at the left: the row holds an expert the report names that has no row of its own" });
   return [
@@ -1621,7 +1637,7 @@ export function heatmapSummary(matrix, spec, layout) {
       : plural(columns, "column", "columns") + ", one a step."));
   lines.push("An even share is " + shareText(1 / experts) + " of a step's tokens.");
   if (shape.banded && shape.band > 1) {
-    lines.push("There are more experts than rows: a row is a band of up to " + plural(shape.band, "expert", "experts") +
+    lines.push("There are more experts than rows: " + heatmapBandWords(shape.band) +
       ", whose cell keeps the band's lowest and highest share; each expert shown on its own row is labelled.");
   }
   const say = (expert, why) => {

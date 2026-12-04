@@ -373,6 +373,26 @@ export const tests = {
     }
   },
 
+  "the heatmap's label for screen readers says what a row is as the legend and the summary say it"() {
+    const range = { first: 0, last: 99 };
+    const matrix = { experts: 512, from_step: 0, to_step: 100, width: 10, left_out: 0, first_left_out: null, columns: [null] };
+    const spec = L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [15], dead: Array.from({ length: 300 }, (_, at) => at + 16) });
+    const banded = L.heatmapRows(512, spec, 360, 2);
+    const label = L.heatmapLabel("r", range, banded);
+    const bands = L.heatmapBandWords(banded.band);
+    equal(bands, "a row is a band of up to 2 experts");
+    if (!label.includes(", with more experts than rows: " + bands + "; experts 15, 16, 17, 18, 19, 20, 21 and 22 have rows of their own;")) throw new Error(label);
+    if (label.includes("one row an expert")) throw new Error("a banded map said one row an expert: " + label);
+    if (!L.heatmapLegend(false, banded.band, true).some((item) => item.label.startsWith(bands + ","))) throw new Error("the legend's bands");
+    if (!L.heatmapSummary(matrix, spec, banded).some((line) => line.includes(bands + ","))) throw new Error("the summary's bands");
+    const one = L.heatmapRows(512, { router: "r", named: [7], ranked: [{ expert: 7, why: "starved" }] }, 360, 1);
+    if (!L.heatmapLabel("r", range, one).includes("expert 7 has a row of its own;")) throw new Error(L.heatmapLabel("r", range, one));
+    const none = L.heatmapRows(2048, null, 360, 1);
+    if (!none.banded || !L.heatmapLabel("r", range, none).includes("; no expert has a row of its own;")) throw new Error(L.heatmapLabel("r", range, none));
+    equal(L.heatmapLabel("r", range, L.heatmapRows(8, [3], 360, 1)),
+      "Heatmap of the tokens each expert of router r took over steps 0 to 99, one row an expert; the text below it says what it shows.");
+  },
+
   "the named are ranked by what the report says of them, and a label too close to another is left to the summary"() {
     const starved = L.routerFor({ kind: "starved_experts", experts: [{ router: "r", expert: 4, window_share: 0.05 }, { router: "r", expert: 30, window_share: 0.001 },
       { router: "r", expert: 2, window_share: 0.02 }] });
