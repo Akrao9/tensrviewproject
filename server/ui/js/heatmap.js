@@ -8,8 +8,8 @@
 import { apiPath, read } from "./api.js";
 import { h, on } from "./dom.js";
 import {
-  formatStep, HEATMAP_EMPTY, HEATMAP_HINT, heatmapCell, heatmapCellText, heatmapColour, heatmapGeometry, heatmapLabel, heatmapLegend,
-  heatmapMarks, heatmapRowAt, heatmapRowLabels, heatmapSummary, heatmapTitle, niceTicks, routerQuery,
+  canvasPoint, formatStep, HEATMAP_EMPTY, HEATMAP_HINT, heatmapCell, heatmapCellAt, heatmapCellText, heatmapColour, heatmapGeometry, heatmapLabel, heatmapLegend,
+  heatmapMarks, heatmapRowLabels, heatmapSummary, heatmapTitle, niceTicks, routerQuery,
 } from "./logic.js";
 import { gutter, RIGHT } from "./ribbon.js";
 
@@ -100,6 +100,8 @@ export function routerHeatmap(part, options) {
   let range = { first: extent.first, last: extent.last };
   let geometry = null;
   let lastWidth = 0;
+  // The size the canvas is drawn at, in CSS pixels, which the pointer's place is read against.
+  let drawn = null;
   // While the page's latest read failed: the view's logic.lastKnown, through which the summary and the label are said.
   let known = null;
 
@@ -118,17 +120,18 @@ export function routerHeatmap(part, options) {
     // follows from its own proportions.
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
+    drawn = { width: canvas.width / ratio, height: canvas.height / ratio };
     const g = canvas.getContext("2d");
     g.setTransform(ratio, 0, 0, ratio, 0, 0);
     g.clearRect(0, 0, width, height);
     const isDark = dark();
-    // Each cell's edges on whole screen pixels, so that cells side by side leave no seam between them; the rows' edges
-    // are logic.heatmapPaintRows', which the pointer reads too.
+    // Each cell's edges on whole screen pixels, so that cells side by side leave no seam between them: the columns'
+    // are logic.heatmapPaintColumns', the rows' logic.heatmapPaintRows', which the pointer reads too.
     const snap = (value) => Math.round(value * ratio) / ratio;
-    for (const place of geometry.columns) {
+    for (const place of geometry.paintedColumns) {
       const column = matrix.columns[place.at];
-      const left = snap(place.x);
-      const wide = Math.max(1 / ratio, snap(place.x + place.width) - left);
+      const left = place.left;
+      const wide = place.right - place.left;
       for (const place of geometry.painted) {
         const row = place.row;
         const cell = heatmapCell(column, row.first, matrix.experts, row.last);
@@ -216,14 +219,15 @@ export function routerHeatmap(part, options) {
     canvas.setAttribute("aria-label", known ? known.lead(label) : label);
   }
 
-  on(canvas, "mousemove", (event) => {
-    if (!geometry || !matrix || !Number.isFinite(matrix.experts)) return;
-    const row = heatmapRowAt(geometry.painted, event.offsetY);
-    const place = geometry.columns.find((c) => event.offsetX >= c.x && event.offsetX < c.x + c.width);
-    if (!place || !row) return;
-    hover.textContent = heatmapCellText(matrix, place.at, row.first, row.last, row.holds);
+  // Pointer events, whose client position keeps fractions of a CSS pixel (logic.canvasPoint says why that matters).
+  on(canvas, "pointermove", (event) => {
+    if (!geometry || !drawn || !matrix || !Number.isFinite(matrix.experts)) return;
+    const point = canvasPoint(event.clientX, event.clientY, canvas.getBoundingClientRect(), drawn);
+    const cell = heatmapCellAt(geometry, point.x, point.y);
+    if (!cell) return;
+    hover.textContent = heatmapCellText(matrix, cell.at, cell.row.first, cell.row.last, cell.row.holds);
   });
-  on(canvas, "mouseleave", () => { hover.textContent = HEATMAP_HINT; });
+  on(canvas, "pointerleave", () => { hover.textContent = HEATMAP_HINT; });
 
   const observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
     if (matrix && Math.max(260, holder.clientWidth || 800) !== lastWidth) paint();

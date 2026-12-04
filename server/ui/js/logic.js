@@ -1832,7 +1832,7 @@ export function heatmapGeometry(matrix, range, x0, x1, tallest, named, ratio, to
     columns.push({ at, x: x(first), width: Math.max(1, x(end) - x(first)) });
   });
   const laid = heatmapRows(matrix.experts, named, tallest, ratio);
-  return { columns, ...laid, painted: heatmapPaintRows(laid.rows, top || 0, ratio), x };
+  return { columns, ...laid, painted: heatmapPaintRows(laid.rows, top || 0, ratio), paintedColumns: heatmapPaintColumns(columns, ratio), ratio: ratio || 1, x };
 }
 
 // Where each row is painted, `top` CSS pixels down the canvas on a screen of `ratio`: its edges on whole screen
@@ -1843,6 +1843,17 @@ export function heatmapPaintRows(rows, top, ratio) {
   return (rows || []).map((row) => {
     const from = snap(top + row.y);
     return { row, top: from, bottom: Math.max(from + 1 / pixels, snap(top + row.y + row.height)) };
+  });
+}
+
+// Where each column is painted on a screen of `ratio`: its left and right edges on whole screen pixels and at least one
+// screen pixel wide, in CSS pixels, so that columns side by side leave no seam. The paint and the pointer read the same.
+export function heatmapPaintColumns(columns, ratio) {
+  const pixels = ratio || 1;
+  const snap = (value) => Math.round(value * pixels) / pixels;
+  return (columns || []).map((place) => {
+    const left = snap(place.x);
+    return { at: place.at, left, right: left + Math.max(1 / pixels, snap(place.x + place.width) - left) };
   });
 }
 
@@ -1862,6 +1873,31 @@ export function heatmapMarks(span, step, range, x, height) {
 export function heatmapRowAt(painted, y) {
   const found = (painted || []).find((place) => y >= place.top && y < place.bottom);
   return found ? found.row : null;
+}
+
+// The pointer's place on a canvas, in the CSS pixels the canvas is drawn in (`drawn`: its width and height there), from
+// its client position and the canvas's box (getBoundingClientRect). Both keep fractions of a CSS pixel, which a mouse
+// event's offsetX and offsetY do not: at 2 screen pixels a CSS pixel a row's edge can lie at 100.5, which they report
+// as 100 or 101. The box's size and the drawn size differ only by the canvas's rounding to whole screen pixels.
+export function canvasPoint(clientX, clientY, box, drawn) {
+  const across = box && box.width > 0 && drawn && drawn.width > 0 ? drawn.width / box.width : 1;
+  const down = box && box.height > 0 && drawn && drawn.height > 0 ? drawn.height / box.height : 1;
+  return { x: (clientX - (box ? box.left : 0)) * across, y: (clientY - (box ? box.top : 0)) * down };
+}
+
+// The cell painted under the pointer, `x` and `y` CSS pixels on the canvas (canvasPoint), on the edges the paint uses
+// (heatmapGeometry's paintedColumns and painted): {at, row}, the column's index in the read and the row, or null. It
+// is read in whole screen pixels, as the paint fills them: the pointer is on the screen pixel its place falls in, give
+// or take a millionth of one, which keeps a place computed as an edge less a box's top from falling a float's last
+// digit short of the edge.
+export function heatmapCellAt(geometry, x, y) {
+  if (!geometry) return null;
+  const pixels = geometry.ratio || 1;
+  const on = (value) => Math.floor(value * pixels + 1e-6);
+  const inside = (at, from, to) => at >= Math.round(from * pixels) && at < Math.round(to * pixels);
+  const column = (geometry.paintedColumns || []).find((place) => inside(on(x), place.left, place.right));
+  const row = (geometry.painted || []).find((place) => inside(on(y), place.top, place.bottom));
+  return column && row ? { at: column.at, row: row.row } : null;
 }
 
 // The rows labelled: each featured expert's in the report's order, then the first expert's and the last's; a label

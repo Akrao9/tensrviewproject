@@ -615,19 +615,46 @@ export const tests = {
     const bands = L.heatmapBandWords(layout.band);
     const said = [label, ...[...part.querySelectorAll(".heatmap-legend li"), ...part.querySelectorAll(".heatmap-summary li")].map((li) => li.textContent)].filter((text) => text.includes(bands));
     check(said.length === 3 && label.includes("expert 200 has a row of its own") && !label.includes("one row an expert"), "the bands said alike: " + said.join(" | "));
-    // The pointer at the middle of expert 200's painted row reads expert 200.
+    // The pointer at the middle of expert 200's painted row reads expert 200, from its client position and the canvas's
+    // box (here 10.5 CSS pixels from the page's left and 30.25 from its top).
     const own = painted.find((place) => place.row.first === 199);
     const canvas = part.querySelector("canvas.heatmap-canvas");
-    canvas.listeners.mousemove[0]({ offsetX: 500, offsetY: (own.top + own.bottom) / 2 });
+    canvas.getBoundingClientRect = () => ({ left: 10.5, top: 30.25, width: canvas.width / window.devicePixelRatio, height: canvas.height / window.devicePixelRatio });
+    canvas.listeners.pointermove[0]({ clientX: 510.5, clientY: 30.25 + (own.top + own.bottom) / 2 });
     const hovered = part.querySelector(".heatmap-hover").textContent;
     check(hovered.startsWith("Expert 200, step"), "the pointer reads the row under it: " + hovered);
+    const below = painted[painted.indexOf(own) + 1];
+    canvas.listeners.pointermove[0]({ clientX: 510.5, clientY: 30.25 + below.top + 0.25 });
+    check(part.querySelector(".heatmap-hover").textContent.startsWith("Experts " + (below.row.first + 1) + " to "),
+      "a quarter pixel under its edge reads the next row: " + part.querySelector(".heatmap-hover").textContent);
+    canvas.listeners.pointerleave[0]({});
+    check(part.querySelector(".heatmap-hover").textContent === L.HEATMAP_HINT, "the hint again when the pointer leaves");
+    // At 2 screen pixels a CSS pixel a row's edge can lie on a half CSS pixel or a whole one. The pointer on the screen
+    // pixel just above an edge (its client y half a CSS pixel less) reads the row above, on the one at the edge the row
+    // below: rounding the position to a whole CSS pixel errs at a whole edge, cutting it errs at a half one.
+    const ratioBefore = window.devicePixelRatio;
+    window.devicePixelRatio = 2;
+    canvas.getBoundingClientRect = () => ({ left: 10.5, top: 30, width: canvas.width / 2, height: canvas.height / 2 });
+    await heat.draw(null);
+    const halves = L.heatmapPaintRows(L.heatmapRows(experts, spec, 360, 2).rows, 16, 2);
+    const edges = [halves.findIndex((place, index) => index > 0 && place.top % 1 === 0.5), halves.findIndex((place, index) => index > 0 && place.top % 1 === 0)];
+    check(edges.every((at) => at > 0), "edges on a half and on a whole pixel at ratio 2");
+    for (const at of edges) {
+      for (const [shift, place] of [[-0.5, halves[at - 1]], [0, halves[at]]]) {
+        canvas.listeners.pointermove[0]({ clientX: 510.5, clientY: 30 + halves[at].top + shift });
+        const read = part.querySelector(".heatmap-hover").textContent;
+        const band = place.row.last > place.row.first;
+        check(read.startsWith((band ? "Experts " : "Expert ") + (place.row.first + 1) + (band ? " to " : ",")), shift + " from the edge at " + halves[at].top + " reads " + read);
+      }
+    }
+    window.devicePixelRatio = ratioBefore;
     heat.release();
     globalThis.fetch = before;
   },
 
   "the heatmap's file holds no words of its own: every string in it is a name, a token or the failed read's words"() {
     const code = strip(readFileSync(drawers[0], "utf8"));
-    const allowed = new Set(["./api.js","./dom.js","./logic.js","./ribbon.js","color-scheme","dark","canvas","heatmap-swatch","aria-hidden","true","2d","idle","--rule","--soft","div","heatmap","heatmap-canvas","img","p","heatmap-hover","aria-live","polite","ul","heatmap-legend","heatmap-summary","chart-head","h2","label","span","soft small"," rank ","read","--ink","--font","right","middle","600 ","","11px ","--","unknown","soft","center","top","li","aria-label","mousemove","mouseleave","function","runs","ranks","router","?","error","code","the router's counts"," ","answered "," (",")","did not answer",".","hatch","dots"]);
+    const allowed = new Set(["./api.js","./dom.js","./logic.js","./ribbon.js","color-scheme","dark","canvas","heatmap-swatch","aria-hidden","true","2d","idle","--rule","--soft","div","heatmap","heatmap-canvas","img","p","heatmap-hover","aria-live","polite","ul","heatmap-legend","heatmap-summary","chart-head","h2","label","span","soft small"," rank ","read","--ink","--font","right","middle","600 ","","11px ","--","unknown","soft","center","top","li","aria-label","pointermove","pointerleave","function","runs","ranks","router","?","error","code","the router's counts"," ","answered "," (",")","did not answer",".","hatch","dots"]);
     const own = [...code.matchAll(/"([^"\\]*)"/g)].map((m) => m[1]).filter((text) => !allowed.has(text));
     check(!own.length, "words written in heatmap.js, not in logic.js: " + own.join(" | "));
     check(!/'[^']*[a-z]{3}[^']*'|`[^`]*[a-z]{3}/i.test(code.replace(/"[^"]*"/g, "")), "no other quotes in heatmap.js");
