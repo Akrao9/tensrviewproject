@@ -99,12 +99,13 @@ def test_bug02_a_version_2_line_without_the_mark_is_left_out_and_the_store_reads
     [entry] = status["ranks"] if isinstance(status["ranks"], list) else status["ranks"].values()
     assert "dropped_rows" not in entry and "1 with a null seq" not in said  # nothing of it reached the server
     # The local file: the readers that check every line refuse it, naming the line (wave AF's rule,
-    # unchanged by wave AO); the listing, which reads no line's identity, lists the run.
+    # unchanged by wave AO); the listing keeps the run and, since Dec 4, 2026, says it is refused, in their words.
     for read in (evidence.build_evidence, evidence.load_records):
         with pytest.raises(identity.MalformedRecordError, match="line 3: schema version 2 is the scalar-only record"):
             read(path)
     [listed] = runs.list_runs(local)
-    assert (listed["run_id"], listed["last_step"], listed["ranks"], listed["evidence"]["state"]) == (run_id, 4, [0], "missing")
+    assert (listed["run_id"], listed["last_step"], listed["ranks"], listed["evidence"]["state"]) == (run_id, 4, [0], "refused")
+    assert "line 3: schema version 2 is the scalar-only record" in listed["refused"]["reason"]
 
 
 # (d) A session that logs a value it cannot read (lane AO-1, BUG-03), streamed by the joined sender.

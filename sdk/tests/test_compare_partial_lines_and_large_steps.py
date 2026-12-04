@@ -18,6 +18,7 @@ Needs nothing beyond the SDK and pytest.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -277,6 +278,10 @@ def test_a_refused_run_with_an_evidence_file_keeps_its_row_and_says_it_is_refuse
     evidence.write_evidence(evidence.build_evidence(str(path)), out / "far.rank0.evidence.json")
     with path.open("a") as file:
         file.write(json.dumps({**step_row("far", 1, 2**63), "ts": 9.0}) + "\n")
+    # The listing dates the evidence by the two files' times, and both writes can fall in one tick of a file
+    # system's clock (seen on CI's Linux runners, Dec 4, 2026): the records are dated two seconds later here.
+    later = (out / "far.rank0.evidence.json").stat().st_mtime + 2.0
+    os.utime(path, (later, later))
     with pytest.raises(MalformedRecordError) as raised:
         open_run(path)
     (row,) = runs.list_runs(out)
