@@ -134,6 +134,8 @@ button:hover { border-color: var(--soft); }
 .crumbs ol { list-style: none; margin: 0; padding: 0; display: flex; gap: 8px; min-width: 0; color: var(--soft); }
 .crumbs li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .crumbs li:first-child { flex-shrink: 0; }
+/* The current page's crumb after a run's (Ranks, Incident) keeps its words: the run ID before it takes the ellipsis. */
+.crumbs li:nth-child(n+3):last-child { flex-shrink: 0; }
 .crumbs li + li::before { content: "/"; margin-right: 8px; color: var(--rule); }
 .crumbs a { text-decoration: none; }
 .crumbs a:hover { color: var(--ink); }
