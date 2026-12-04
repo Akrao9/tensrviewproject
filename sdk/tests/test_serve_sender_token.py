@@ -51,6 +51,15 @@ def _wait(ready, seconds: float = 20.0) -> None:
         time.sleep(0.05)
 
 
+def _said(server: JudgedServer) -> None:
+    """Waits for serve's line about the senders' token: serve's lines are read on a thread of the harness, so the line
+    can come after the server's own first lines."""
+    try:
+        _wait(lambda: any(LINE in line for line in server.err), 20)
+    except AssertionError:
+        raise AssertionError(server.err) from None
+
+
 def _http_address(server: JudgedServer) -> str:
     _wait(lambda: any(line.startswith("tensorquill-server http on ") for line in server.out))
     line = next(line for line in server.out if line.startswith("tensorquill-server http on "))
@@ -222,7 +231,7 @@ def test_an_empty_token_is_no_token_and_serve_makes_one(tmp_path, how):
     env = {"TENSORQUILL_TOKEN": ""} if how == "environment" else None
     server = JudgedServer(tmp_path / "store", 0, "--flush-seconds", "0.2", *extra, env=env)
     try:
-        assert any(LINE in line for line in server.err), server.err
+        _said(server)
         bare = _lines(tmp_path / "e.rank0.jsonl", "e", range(4))
         refused = FlightSender(bare, server.endpoint, "e", 0, token="", backoff_cap=0.2)
         assert refused.close(2) is False and "Bearer token" in str(refused.last_error)    # a DoPut with no token
@@ -247,6 +256,7 @@ def test_a_sender_with_nothing_set_reaches_serve_and_a_stream_without_the_token_
             assert found.st_uid == os.getuid()
         token = path.read_text(encoding="utf-8").strip()
         assert len(token) >= 40
+        _said(server)
         said = [line for line in server.err if LINE in line]
         assert len(said) == 1 and str(path) in said[0] and "another host" in said[0], server.err
 
