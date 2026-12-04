@@ -270,8 +270,9 @@ connection holds:
   it is accepted and its sender tries again at its backoff; the server says so at once, and then at most once a
   minute with how many it has closed since the start. Nothing else shows it: a rank none of whose connections is
   taken is in no status (`watchdog.json` does not name it until one is). On the sender's side (from Dec 4, 2026) a
-  stream or a heartbeat closed there is said once on stderr, as a connection the server closed as soon as it was
-  accepted, and kept as its `last_error` while it lasts; before, a heartbeat closed there failed with no word.
+  stream or a heartbeat closed there is said once on stderr, as a connection closed as soon as it was accepted, in
+  words that name the cap and then the other usual cause, a proxy or tunnel whose server behind it is down, and kept
+  as its `last_error` while it lasts; before, a heartbeat closed there failed with no word.
   (Earlier on Dec 2, 2026 the default was 1,024 whatever the limit, which closed connections at about 512 ranks;
   before that there was no cap.)
 - A connection that has not started HTTP/2 (its preface and first frame) within `--handshake-seconds` (10) is

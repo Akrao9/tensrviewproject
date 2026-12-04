@@ -1330,8 +1330,9 @@ class LocalFileUnreadable(OSError):
 class ConnectionClosedAtOnce(ConnectionError):
     """The server closed the connection as soon as it was accepted, before HTTP/2 began: what a tensorquill-server
     does with a Flight connection past its `--max-connections` cap, and says on its own stderr. Read from gRPC's text
-    alone (`_closed_at_once`), so a peer that closes every connection at once for another reason (no Flight server
-    behind that address, `grpc://` sent to a TLS port) reads the same, and the words say so. Not a refusal for good:
+    alone (`_closed_at_once`), so a peer that closes every connection at once for another reason (a proxy or tunnel
+    whose server behind it is down, no Flight server behind that address, `grpc://` sent to a TLS port) reads the
+    same, and the words say so. Not a refusal for good:
     the sender tries again at its backoff and says it in its outage's line (once an outage), the heartbeat tries again
     at its interval and says it once, and it is their `last_error` while it lasts. Training is not affected and the local file keeps every line."""
 
@@ -1352,7 +1353,8 @@ def _closed_at_once(endpoint: str, *texts: str) -> ConnectionClosedAtOnce | None
         return ConnectionClosedAtOnce(
             f"the server at {endpoint} closed the connection as soon as it was accepted, as a tensorquill-server does "
             "past its --max-connections cap (a rank holds two connections, its stream and its heartbeat; the server's "
-            "stderr says so), or as something there that is not a Flight server of this scheme does")
+            "stderr says so), as a proxy or tunnel (ssh -L, kubectl port-forward, a load balancer) does when the server "
+            "behind it is down, or as something there that is not a Flight server of this scheme does")
     except Exception:  # noqa: BLE001  explaining a failure must never be one
         return None
 
@@ -2556,6 +2558,20 @@ def _without_traceback(error: BaseException) -> BaseException:
     return error
 
 
+def _scrubbed(error: BaseException, token: str | None) -> BaseException:
+    """`error`, or when its text holds `token` (should a server or library ever echo it), a `ConnectionError` naming
+    its type with the token cut out as the sender's `_scrub` cuts it, so a kept error never holds the token."""
+    if not token:
+        return error
+    try:
+        text, shown = f"{error}", repr(error)
+    except Exception:  # noqa: BLE001  an error whose str() raises: its type alone
+        return ConnectionError(type(error).__name__)
+    if token not in text and token not in shown:
+        return error
+    return ConnectionError(f"{type(error).__name__}: {text.replace(token, '<token>')}")
+
+
 def _close_quietly(client: Any) -> None:
     if client is None:
         return
@@ -2830,7 +2846,7 @@ class Heartbeat:
         says nothing, while the server cannot tell this rank alive from frozen. Never raises."""
         try:
             closed = _closed_at_once(self._location, f"{error}")  # its words name the endpoint, never the error's text
-            self.last_error = closed or _without_traceback(error)
+            self.last_error = closed or _scrubbed(_without_traceback(error), self._token)
             if closed is not None and not self._said_closed and not self._stopped.is_set():
                 self._said_closed = True
                 print(f"tensorquill: the heartbeat of rank {self._rank} of run {self._run_id!r} is not taken: {closed}. "

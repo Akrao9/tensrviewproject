@@ -45,12 +45,37 @@ def test_a_connection_closed_at_once_is_read_from_grpcs_words_and_a_server_down_
         found = _closed_at_once("grpc://127.0.0.1:1", text)
         assert isinstance(found, ConnectionClosedAtOnce) and isinstance(found, ConnectionError)
         assert "--max-connections" in str(found) and "grpc://127.0.0.1:1" in str(found)
+        # The cap first, then the commonest other cause: a forwarder (ssh -L, kubectl port-forward, a load balancer)
+        # whose server behind it is down accepts and closes the same way.
+        words = str(found)
+        assert words.index("--max-connections") < words.index("a proxy or tunnel") < words.index("is down")
+        assert "\n" not in words
     # Nothing listening is a server down: the outage's own line, with gRPC's words, as before.
     assert _closed_at_once("grpc://127.0.0.1:1", NOTHING_THERE) is None
     # A stream that was taken and then ended (a reset mid-stream) is no connection closed at once.
     assert _closed_at_once("grpc://127.0.0.1:1", "Flight returned unavailable error: Connection reset by peer") is None
     # Behind another error: the ack reader's or the writer's close's text is read too.
     assert _closed_at_once("grpc://127.0.0.1:1", "ConnectionError: something else", BEAT_AT_CAP) is not None
+
+
+def test_a_failed_beat_keeps_no_token_its_error_text_holds():
+    """A beat's failure is kept as `last_error`; when its text echoes the token, the token is cut out as the sender's
+    `_scrub` cuts it."""
+    import threading
+
+    from tensorquill.flight import Heartbeat
+
+    beat = Heartbeat.__new__(Heartbeat)  # its failure handling alone: no thread, no connection
+    beat._token, beat._location, beat._rank, beat._run_id, beat.interval = "s3cr3t-t0ken", "grpc://127.0.0.1:1", 0, "r", 1.0
+    beat._stopped, beat._said_closed, beat.last_error = threading.Event(), False, None
+    beat._failed(PermissionError("refused: Authorization: Bearer s3cr3t-t0ken is not the token"))
+    assert beat.last_error is not None
+    assert "s3cr3t-t0ken" not in str(beat.last_error) and "s3cr3t-t0ken" not in repr(beat.last_error)
+    assert "<token>" in str(beat.last_error) and "PermissionError" in str(beat.last_error)
+    # Text without the token is kept as it came, the error itself.
+    error = TimeoutError("deadline exceeded")
+    beat._failed(error)
+    assert beat.last_error is error
 
 
 # --- Against the real server, its one place held ------------------------------------------------------------------
