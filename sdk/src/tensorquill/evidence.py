@@ -9111,6 +9111,24 @@ MOE_ROUTING_CHECK = "moe_routing"
 NEGATIVE_COUNTS_SHOWN = 8  # the counts a negative-count refusal quotes
 
 
+def routers_refused(records: Iterable[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The judge's rule for a router whose expert counts hold a negative number (`_NegativeCounts`), for every reader of
+    a router's counts outside `RankJudge` (the MCP server's series and its check of an evidence file against the
+    records, the run comparison), so that they read a router where the judge does and nowhere else. `records` are a
+    rank's records that count (`load_records`); the refusal runs in step order. Gives the records in the order given,
+    each refused router's `moe`, `moe_stats` and `moe_top_k` entries taken out from the record whose counts held the
+    negative number on (a record changed is a copy, naming the router under `moe_refused` as the judge's does), and
+    `{router: {"step", "reason"}}` for each router refused, the reason as `not_checked`'s `router` entry gives it."""
+    listed = list(records)
+    order = sorted(range(len(listed)), key=lambda i: int(listed[i]["step"]))
+    state = _NegativeCounts()
+    out = list(listed)
+    for place, record in zip(order, state.feed([listed[i] for i in order])):
+        out[place] = record
+    return out, {name: {"step": step, "reason": f"router {name} is not counted: {why}"}
+                 for name, (step, why) in state.refused.items()}
+
+
 class _NegativeCounts:
     """Routers whose expert counts held a negative number, refused from that record on (Dec 4, 2026; before, `[5, -3]`
     was judged as a sample of 2 tokens and `[5, -5]` read as a router with no tokens). A count of tokens is 0 or more,
@@ -9129,7 +9147,7 @@ class _NegativeCounts:
     __slots__ = ("refused",)
 
     def __init__(self) -> None:
-        self.refused: dict[str, int] = {}  # each refused router and the step it was refused at
+        self.refused: dict[str, tuple[int, str]] = {}  # each refused router: the step it was refused at, and why
 
     def feed(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         refused = self.refused
@@ -9152,11 +9170,11 @@ class _NegativeCounts:
                 if counts is None:  # a bool or a float among them, or past Int64: no entry, as before
                     continue
                 step = int(record["step"])
-                refused[str(name)] = step
                 shown = ", ".join(str(c) for c in counts[:NEGATIVE_COUNTS_SHOWN]) + (
                     ", ..." if len(counts) > NEGATIVE_COUNTS_SHOWN else "")
                 said[str(name)] = (f"its expert counts on step {step} hold a negative number ([{shown}]); a count of"
                                    " tokens is 0 or more, so the router is not judged from that step on")
+                refused[str(name)] = (step, said[str(name)])
             if not refused or not any(str(name) in refused for name in moe):
                 out.append(record)
                 continue

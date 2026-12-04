@@ -6,7 +6,9 @@
    an evidence file judged (`_router_steps_changed`, wave AO), both use it. So for every kind of
    counts the detectors do not read, at any step, `get_series` beside the evidence file built from
    those records never fails and never says the records differ, and its steps are the steps the
-   evidence holds a sample at.
+   evidence holds a sample at. A negative count refuses its router from that record on (Dec 4, 2026),
+   by the judge's rule (`evidence.routers_refused`), in the evidence and the series alike, and the series
+   says why it ends there.
 2. One rule says what a JSON-RPC id is (a string, or a finite number that is not a bool), so a
    reply of any kind echoes exactly the ids a normal reply carries, and null otherwise.
 
@@ -49,7 +51,6 @@ REFUSED = {
     "an integer too large for a float": [10**400, 1],
     "an empty list": [],
     "every count 0": [0, 0],
-    "every count negative": [-1, -1],
     "a mapping": {"a": 1, "b": 2},
     "a number": 5,
     "a string alone": "10,10",
@@ -159,16 +160,68 @@ def test_records_nothing_judges_here_read_by_the_same_rule(tmp_path, monkeypatch
         assert "with no flags" in json.loads(result["content"][0]["text"])["evidence_file"]
 
 
-def test_a_negative_count_beside_a_larger_one_is_a_point_on_both_sides(tmp_path):
-    """Pinned: the detectors read `[-5, 10]` (signed 64-bit integers, sum above 0), so it is a point
-    in the evidence and in the records alike, and the file still stands for them."""
-    capture = _write(tmp_path / "r.jsonl", _records([-5, 10], (3,)))
+# Counts that hold a negative number: since Dec 4, 2026 the router is refused by name from that record on, by one rule
+# (`evidence.routers_refused`), which the judge and the MCP readers share. Until then `[-5, 10]` was a point and
+# `[-1, -1]` a step with no point, and the router was read again at the next step.
+NEGATIVE = {"every count negative": [-1, -1], "a negative count beside a larger one": [-5, 10]}
+NEGATIVE_CASES = [pytest.param(bad, at, id=f"{label}-{where}") for label, bad in NEGATIVE.items()
+                  for where, at in POSITIONS.items()]
+
+
+def _check_refused(result: dict, at: tuple[int, ...]) -> None:
+    """The series holds the steps before the first negative count, and says why it ends there."""
+    text = result["content"][0]["text"]
+    assert "failed inside the server" not in text, text
+    first = min(at)
+    reason = f"router {ROUTER} is not counted: its expert counts on step {first} hold a negative number"
+    if first == 0:
+        assert result["isError"] is True and text.startswith(f"no step carries values for the router {ROUTER!r}"), text
+        assert f"It is refused from step 0: {reason}" in text, text
+        return
+    assert result["isError"] is False, text
+    answer = json.loads(text)
+    assert answer["steps"] == list(range(first)), answer["steps"]
+    assert "differ" not in (answer.get("evidence_file") or ""), answer["evidence_file"]
+    assert answer["refused"]["router"] == ROUTER and answer["refused"]["step"] == first, answer["refused"]
+    assert answer["refused"]["reason"].startswith(reason), answer["refused"]
+
+
+@pytest.mark.parametrize("bad, at", NEGATIVE_CASES)
+def test_a_negative_count_refuses_the_router_from_there_on_in_the_evidence_and_the_series_alike(tmp_path, bad, at):
+    """The evidence judges the router up to the first negative count and lists it under `not_checked`'s `router`;
+    `get_series` beside that file, and on the capture alone, reads the same steps, never says the records differ, and
+    carries the refusal (its step and reason) where the series ends."""
+    capture = _write(tmp_path / "r.jsonl", _records(bad, at))
     document = ev.build_evidence(str(capture), detectors="python")
-    assert _judged_steps(document) == list(range(STEPS))
+    assert _judged_steps(document) == list(range(min(at)))
+    assert [(item["check"], item["routers"], item["step"]) for item in document["not_checked"]] == [
+        ("router", [ROUTER], min(at))]
     report = tmp_path / "r.evidence.json"
     ev.write_evidence(document, report)
-    answer = json.loads(_ask(mcp_server.Source(report, records=capture))["content"][0]["text"])
-    assert answer["steps"] == list(range(STEPS)) and "evidence_file" not in answer
+    _check_refused(_ask(mcp_server.Source(report, records=capture)), at)
+    _check_refused(_ask(mcp_server.Source(capture)), at)
+    _check_refused(_ask(mcp_server.Source(report)), at)  # the file alone: its samples and its not_checked
+
+
+@pytest.mark.parametrize("bad, at", [pytest.param(bad, POSITIONS["middle"], id=label) for label, bad in NEGATIVE.items()])
+def test_a_negative_count_read_beside_a_compact_file_or_by_nothing_that_judges_is_refused_the_same(tmp_path, monkeypatch,
+                                                                                                  bad, at):
+    """A compact file beside the records, and records nothing judges here, refuse the router where the judge does."""
+    capture = _write(tmp_path / "r.jsonl", _records(bad, at))
+    document = ev.build_evidence(str(capture), detectors="python")
+    small = tmp_path / "r.evidence.compact.json"
+    ev.write_evidence(_compact.compact_evidence(document, 1), small)
+    _check_refused(_ask(mcp_server.Source(small, records=capture)), at)
+    held = mcp_server.Source(capture).rank_records(None)
+    folder = tmp_path / "store" / "runs" / "r"
+    folder.mkdir(parents=True)
+    records, names, origin, scalar_only = held
+    report = tmp_path / "elsewhere" / "other.evidence.json"
+    report.parent.mkdir()
+    ev.write_evidence(ev.build_evidence([{**r, "run_id": "other"} for r in _records(GOOD, ())]), report)
+    source = mcp_server.Source(report, records=folder)
+    monkeypatch.setattr(source, "rank_records", lambda rank: (records, names, {**origin, "records": str(folder)}, scalar_only))
+    _check_refused(_ask(source), at)
 
 
 def test_records_that_changed_after_the_file_are_still_said_to_differ(tmp_path):

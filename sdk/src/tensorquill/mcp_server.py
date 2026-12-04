@@ -67,6 +67,7 @@ from .evidence import (
     _load_counted,  # a capture's records and its lines that are not a JSON object
     _parquet_parts,
     _router_total,  # the detectors' rule for a router's counts on a record (wave AP, AO-05)
+    routers_refused,  # the judge's rule for a router whose counts hold a negative number
     rank_number,  # the one reader of `rank=<n>`: ASCII digits (lane X5, DET-17: `isdecimal()` took `rank=٣`)
     all_ranks_evidence,
     all_ranks_kinds,
@@ -1543,6 +1544,24 @@ def _columns(value: Any) -> dict[str, Any]:
     return {"value": value}
 
 
+def _router_refused(name: str, refusals: Mapping[str, Mapping[str, Any]],
+                    evidence: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Why a router's series ends where it does, when the router was refused: `{"router", "step", "reason"}`, the
+    reason as `not_checked`'s `router` entry words it. From the records read here (`routers_refused`, a negative
+    count), else from the evidence's `not_checked` `router` entry (a router the capture refused, or one the judge
+    refused for a negative count), whose reason names each router in turn; None for a router not refused."""
+    if name in refusals:
+        return {"router": name, "step": refusals[name]["step"], "reason": refusals[name]["reason"]}
+    for item in (evidence or {}).get("not_checked") or ():
+        if not isinstance(item, Mapping) or item.get("check") != "router" or name not in (item.get("routers") or ()):
+            continue
+        reason = str(item.get("reason") or "")
+        own = next((part if part.startswith("router ") else "router " + part for part in reason.split("; router ")
+                    if part.startswith((f"router {name} ", f"{name} "))), reason)
+        return {"router": name, "step": item.get("step"), "reason": own}
+    return None
+
+
 def _record_router_point(counts: Any, diversity: Any, expert: int | None) -> dict[str, Any] | None:
     """A router's point from a step record's counts, or None where the record holds none. The one
     rule for that is the detectors' (`evidence._router_total`): a list of signed 64-bit integers, no
@@ -1766,6 +1785,12 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
     max_points = _integer(arguments, "max_points", minimum=1, maximum=MAX_POINTS) or DEFAULT_POINTS
 
     held = source.rank_records(rank)
+    refusals: dict[str, dict[str, Any]] = {}
+    if held is not None:
+        # A router whose counts held a negative number is refused from that record on, by the judge's own rule
+        # (`routers_refused`), so the series and the check against an evidence file read it where the judge did.
+        refusing, refusals = routers_refused(held[0])
+        held = (refusing, *held[1:])
     origin: dict[str, Any]
     evidence: Mapping[str, Any] | None = None
     # Compact evidence that left samples out (`compact._omits`): with the records held, a router's
@@ -1867,8 +1892,10 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
                 f" {_compact.describe(window)}."
             )
     if not rows:
+        refused = _router_refused(name, refusals, evidence) if kind == "router" else None
         raise ToolError(f"no step carries values for the {_word(kind)} {name!r} yet."
-                        + _not_read(kind, name, records if held is not None else ()))
+                        + _not_read(kind, name, records if held is not None else ())
+                        + (f" It is refused from step {refused['step']}: {refused['reason']}." if refused else ""))
     columns = list(dict.fromkeys(column for _, point in rows for column in point))
     if expert is not None and all(point.get("expert_share") is None for _, point in rows):
         raise ToolError(f"the router {name!r} has no expert {expert}: its experts are numbered from 1.")
@@ -1899,6 +1926,8 @@ def get_series(source: Source, arguments: Mapping[str, Any], fits: Callable[[dic
         }
         if kind == "router":
             answer["experts_are_numbered_from"] = 1
+            if (refused := _router_refused(name, refusals, evidence)) is not None:
+                answer["refused"] = refused  # why the series ends where it does
             # How the routing reached the capture (part 7): said once, on the first record that knows.
             said = next((r["moe_source"] for r in (records if held is not None else ())
                          if isinstance(r.get("moe_source"), Mapping) and name in r["moe_source"]),

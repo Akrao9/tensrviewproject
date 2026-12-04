@@ -55,15 +55,18 @@ def test_a_step_past_int64_max_is_read_and_healthy():
     assert sample["overload_rule"] == {"rule": "share", "threshold": 0.75}
 
 
-def test_a_step_below_int64_min_is_a_router_that_recorded_no_tokens():
+def test_a_step_below_int64_min_refuses_its_router_for_a_negative_count():
+    """Since Dec 4, 2026 a negative count refuses its router by name from that record on (before, a sum of -2**64 read
+    as a router that recorded no tokens, under `moe_routing`): its one sample is missing, with no tokens summed."""
     built = build_evidence(_moe([[INT64_MIN, INT64_MIN]], 1))
     assert built["run_state"]["state"] == "degraded" and built["incidents"] == []
     assert _kinds(built) == {"moe_imbalance": "unavailable", "starved_experts": "unavailable"}
-    assert built["not_checked"] == [{"check": "moe_routing", "kinds": ["moe_imbalance", "starved_experts"],
-                                     "reason": "router router recorded no tokens on any step: its routing was not read",
-                                     "routers": ["router"]}]
+    assert built["not_checked"] == [{
+        "check": "router", "kinds": ["moe_imbalance", "starved_experts"], "routers": ["router"], "step": 0,
+        "reason": f"router router is not counted: its expert counts on step 0 hold a negative number ([{INT64_MIN},"
+                  f" {INT64_MIN}]); a count of tokens is 0 or more, so the router is not judged from that step on"}]
     [sample] = built["samples"]
-    assert sample["routed_tokens"] == -(2**64) and sample["missing"] is True and sample["diversity"] is None
+    assert sample["routed_tokens"] == 0 and sample["missing"] is True and sample["diversity"] is None
 
 
 def test_a_step_of_2_to_the_64_is_read():

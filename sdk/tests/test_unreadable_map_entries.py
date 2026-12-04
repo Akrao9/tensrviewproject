@@ -80,6 +80,20 @@ def test_a_negative_count_refuses_its_router_from_that_record_on_and_the_others_
     assert [ev["kind_checks"][k]["value"] for k in ("moe_imbalance", "starved_experts")] == ["unavailable"] * 2
 
 
+def test_the_run_comparison_reads_a_negative_count_by_the_judge_s_rule():
+    """`first_divergence` reads a router through `evidence.routers_refused` (Dec 4, 2026): from the record whose counts
+    hold a negative number its series ends, so `[5, -3]` (a largest share of 2.5) is no divergence of the router."""
+    from tensorquill.divergence import first_divergence
+
+    def run(name, bad_at):
+        return [{"schema_version": 1, "run_id": name, "rank": 0, "attempt": 1, "step": step,
+                 "grad_norm": 1.0 + (step % 3) / 100, "moe": {"r": [5, -3] if step >= bad_at else [10 + step % 2, 10]}}
+                for step in range(60)]
+
+    found = first_divergence(run("a", 99), run("b", 40))
+    assert found["answer"] == "no_divergence" and found["diverged_series"] == [], found["diverged_series"]
+
+
 def test_a_negative_count_changes_no_record_handed_in():
     records = _negative_mid_run()
     held = copy.deepcopy(records)

@@ -64,8 +64,10 @@ def test_the_sums_are_what_python_sums() -> None:
     python = build_evidence(records, **options)
     assert python["run_state"]["state"] == "healthy"
     assert python["samples"][0]["routed_tokens"] == 2**63
+    # A negative count refuses its router (Dec 4, 2026; before, the sample summed -2**64 tokens and was missing).
     python = build_evidence(MOE_CASES["a step below i64::MIN"][0])
-    assert python["samples"][0]["routed_tokens"] == -(2**64) and python["samples"][0]["missing"] is True
+    assert python["samples"][0]["routed_tokens"] == 0 and python["samples"][0]["missing"] is True
+    assert [(item["check"], item["routers"]) for item in python["not_checked"]] == [("router", ["router"])]
     python = build_evidence(MOE_CASES["the starved window"][0], **MOE_CASES["the starved window"][1])
     assert python["samples"][2]["starved"] == [2]
     python = build_evidence(MOE_CASES["the top-k baseline"][0])

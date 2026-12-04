@@ -245,7 +245,11 @@ class _Run:
         trained = [record for record in own if not is_scalar_record(record)]
         kept, scalar_only = set_apart_scalars(kept)
         self.replaced = len(trained) - len(kept)
-        for record in kept:
+        # A router whose counts hold a negative number is refused from that record on, by the judge's rule
+        # (`evidence.routers_refused`): its series ends there, as the judge stops judging it (Dec 4, 2026).
+        from .evidence import routers_refused
+
+        for record in routers_refused(kept)[0]:
             self.records += 1
             if record.get("run_id") not in self.run_ids:
                 self.run_ids.append(record.get("run_id"))
