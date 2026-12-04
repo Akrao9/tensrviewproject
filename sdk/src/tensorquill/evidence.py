@@ -3784,17 +3784,10 @@ def read_jsonl(path: str | Path) -> tuple[list[dict[str, Any]], int]:
     on it and gave no evidence at all). A whole last line with no newline is read, as before. A
     `.jsonl.gz` file is read by `sink.read_records`: each gzip member cut short (by a killed write) is
     one line left out here, and a last member not complete is one too, as a torn last line is."""
-    data, _ = read_records(path)
     records: list[dict[str, Any]] = []
     left_out = 0
-    for number, line in enumerate(data.splitlines(), 1):  # `number`: the line in the file, from 1
-        if not line.strip():
-            continue
-        try:
-            record = _json_loads(line)
-        except ValueError:
-            record = None
-        if isinstance(record, dict):
+    for number, record in _jsonl_lines(path):
+        if record is not None:
             # A whole record whose identity is not valid refuses the file (section 1): it is not a
             # torn line, which is left out and counted.
             check_identity(record, in_file(path, number))
@@ -3802,6 +3795,36 @@ def read_jsonl(path: str | Path) -> tuple[list[dict[str, Any]], int]:
         else:
             left_out += 1
     return records, left_out
+
+
+def _jsonl_lines(path: str | Path) -> Iterable[tuple[int, dict[str, Any] | None]]:
+    """Each line of a `.jsonl` capture that is not blank, with its number in the file from 1, as `read_jsonl` reads
+    it: the record, or None for a line that is not a JSON object."""
+    data, _ = read_records(path)
+    for number, line in enumerate(data.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            record = _json_loads(line)
+        except ValueError:
+            record = None
+        yield number, record if isinstance(record, dict) else None
+
+
+def records_refusal(path: str | Path) -> str | None:
+    """Why the readers that read a `.jsonl` capture whole (`read_jsonl`: `compare`, `python -m tensorquill <file>`)
+    refuse it: the text of the `MalformedRecordError` its first record whose identity is not valid raises there, the
+    same words, file and line; None when every record is valid or the file cannot be read. It reads the file whole and
+    keeps no record. `runs` and the MCP `list_runs` call it for a file in which they saw such a record."""
+    try:
+        for number, record in _jsonl_lines(path):
+            if record is not None:
+                check_identity(record, in_file(path, number))
+    except MalformedRecordError as error:
+        return str(error)
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def _load_counted(source: Any, rank: int | None, *, checked: bool = False,
@@ -6322,7 +6345,8 @@ def judged_to_stop_words(judged: Mapping[Any, Any] | None) -> str | None:
 
     def parts(found: Any) -> tuple[str, str]:
         """Through which step, and what was found: with the rank's own kinds checked, "N of 35 kinds checked: no
-        incident" (0 checked: "nothing could be checked"); without them, what was checked is not stated."""
+        incident" (0 checked: "nothing could be checked"); without them, the incidents found, if any, and that what was
+        checked is not stated, never "no incident"."""
         found = found if isinstance(found, Mapping) else {}
         step, count = found.get("through_step"), found.get("incidents")
         checked, kinds = found.get("kinds_checked"), found.get("kinds")
@@ -6334,7 +6358,10 @@ def judged_to_stop_words(judged: Mapping[Any, Any] | None) -> str | None:
                 return through, "nothing could be checked"
             return through, (f"{checked} of the {kinds} kinds read from step records checked"
                              + (f": {incidents}" if incidents else ""))
-        return through, (f"what was checked not stated: {incidents}" if incidents else "")
+        # Without the kinds checked, "no incident" is not said: an incident found is, and that what was checked is not.
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            return through, f"{incidents} found, what was checked not stated"
+        return through, "what was checked not stated"
 
     ranks = sorted(judged, key=lambda r: int(r))
     if len(ranks) == 1:
@@ -12146,7 +12173,7 @@ def first_incident(evidence: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _name_starting_state(checks: dict[str, dict[str, Any]], starting: list[dict[str, Any]]) -> None:
-    """Name the routers still in their starting state (`starting`, as `moe_starting_state`
+    """Name the routers still in their starting state (`starting`, as `_RouterStarts.starting`
     finds them) on the `moe_imbalance` entry of `checks`, as `starting_state`, with
     `enough_history` false: a short capture of a router flagged since step 0 reads as checked
     without enough history, not as checked and clean (rules contract, part 3). Not on an entry
@@ -12157,23 +12184,14 @@ def _name_starting_state(checks: dict[str, dict[str, Any]], starting: list[dict[
         check["enough_history"] = False
 
 
-def moe_starting_state(samples: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The routers still in the state they started in when the samples end: flagged on every
-    sample since step 0, and fewer than MOE_START_GRACE of them, so nothing is reported for
-    them yet. `{"router", "samples"}` each, in layer order (the `starting_state` of the
-    `moe_imbalance` entry of `kind_checks`)."""
-    return [{"router": seq[0].get("router", f"layer-{seq[0]['layer']:02}"), "samples": len(seq)}
-            for seq in _routed_by_router(samples)
-            if _leading_start(seq) == len(seq) < MOE_START_GRACE]
-
-
 class _RouterStarts:
-    """`first_incident` and `moe_starting_state` of a run's samples, fed in step order (lane AD11): for
+    """`first_incident` of a run's samples, and the routers still in their starting state, fed in step order: for
     each router, its first routed sample, how many it has had, the leading run of flagged samples
     while its first is at step 0 (`_leading_start`), the MOE_START_GRACE-th of them, and the first
-    flagged sample after that run. `first` and `starting` give what the two functions give on every
-    sample fed so far; `build_evidence` reads them here, and the two functions stay for any evidence."""
-
+    flagged sample after that run. `first` gives what `first_incident` gives on every sample fed so far, and
+    `starting` the routers flagged on every sample since step 0 and fewer than MOE_START_GRACE of them, so nothing is
+    reported for them yet (`{"router", "samples"}` each, in layer order: the `starting_state` of the `moe_imbalance`
+    entry of `kind_checks`); `build_evidence` reads them here, and `first_incident` stays for any evidence."""
     def __init__(self) -> None:
         # layer -> [first sample, routed samples, leading run, still leading, grace sample, later flagged]
         self.routers: dict[Any, list[Any]] = {}

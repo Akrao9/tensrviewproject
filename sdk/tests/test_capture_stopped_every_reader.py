@@ -380,6 +380,7 @@ BAD_NOTICES = {
     "a step that is text": ({"reason": "sink_error", "step": "7"}, "sink_error"),
     "a reason that is a number": ({"reason": 5, "step": "x"}, "unknown"),
     "an empty reason": ({"reason": "", "step": -1}, "unknown"),
+    "no step key": ({"reason": "sink_error"}, "sink_error"),
 }
 
 
@@ -626,3 +627,75 @@ def test_every_rank_stopped_with_one_report_behind_says_each_rank_s_own_step(tmp
     first = text.splitlines()[0]
     assert "rank 1's stored steps through step 7 were judged" in first and "nothing is said about incidents on rank 0" \
         in first and "the stored steps of ranks 0" not in first, first
+
+
+# --- A notice with no step key, what was checked not stated, and a step row whose seq is null -------------------------
+
+
+def _without_kind_checks(run: Path, rank: int) -> None:
+    path = run / f"rank={rank}" / "incidents.json"
+    report = json.loads(path.read_text())
+    del report["kind_checks"]
+    path.write_text(json.dumps(report))
+
+
+@pytest.mark.parametrize("variant", ["X", "Y"])
+def test_a_stopped_rank_whose_report_does_not_say_what_was_checked_never_reads_no_incident(tmp_path, monkeypatch, capsys,
+                                                                                          variant):
+    """Its report has no kind_checks: the words say the incidents found, if any, and that what was checked is not
+    stated, never "no incident" (before: "what was checked not stated: no incident")."""
+    store = tmp_path / "store"
+    run = _run(store, "stopped", variant)
+    healthy = _run(store, "healthy", "H")
+    _without_kind_checks(run, 1)
+    words = ("rank 1's stored steps through step 7 were judged, "
+             + ("1 incident found, what was checked not stated" if variant == "X" else "what was checked not stated"))
+    text = _command(monkeypatch, capsys, str(run), "--rank", "all", "-o", str(tmp_path / "all.json"))
+    listed = _command(monkeypatch, capsys, "runs", str(store))
+    said = _command(monkeypatch, capsys, "compare", str(run), str(healthy), "-o", str(tmp_path / "c.json"))
+    counts = mcp_server.get_all_ranks_status(mcp_server.Source(run), {})["ranks"]["capture_stopped"]["judged"]
+    for found in (text.splitlines()[0], listed, said, counts):
+        assert words in found, found
+        assert "no incident" not in found.split("rank 1's stored steps")[1].split(";")[0], found
+
+
+def test_the_words_for_ranks_judged_to_their_stop_without_kinds_never_say_no_incident():
+    """The same of several ranks, and of a rank whose count of incidents is not given."""
+    words = ev.judged_to_stop_words({"1": {"through_step": 7, "incidents": 0}, "2": {"through_step": 5, "incidents": 2},
+                                     "3": {"through_step": 4}})
+    assert words == ("the stored steps of ranks 1 (through step 7, what was checked not stated); 2 (through step 5, "
+                     "2 incidents found, what was checked not stated); 3 (through step 4, what was checked not stated) "
+                     "were judged"), words
+
+
+def test_a_step_record_with_a_null_seq_is_the_last_stored_step(tmp_path):
+    """A training record carrying `"seq": null` is a step, as every reader takes it (`identity.is_scalar_record`):
+    the stop notice's last stored step is its step, not the one before (before: any record with a `seq` key was
+    passed over)."""
+    folder = tmp_path / "out"
+    folder.mkdir()
+    _local_files(folder, "bad", (0, 1), (1,), notice={"reason": "sink_error", "step": -3}, evidence=False)
+    from tensorquill import sink
+
+    path = folder / "bad.rank1.jsonl"
+    with path.open("a") as file:
+        file.write(json.dumps({"schema_version": 1, "run_id": "bad", "rank": 1, "attempt": 1, "step": 8, "seq": None,
+                               "ts": 8.0, "grad_norm": 1.0}) + "\n")
+    notice = json.loads(sink.stop_notice_path(path).read_text())
+    notice["records_bytes"] = path.stat().st_size
+    sink.stop_notice_path(path).write_text(json.dumps(notice))
+    assert sink.read_end_marker(path)["last_stored_step"] == 8
+
+
+def test_a_stop_notice_with_a_null_step_over_a_file_with_no_step_still_says_before_any_step(tmp_path):
+    """The writer writes `"step": null` when no step was committed: that is still read as before any step."""
+    from tensorquill import sink
+
+    path = tmp_path / "early.rank0.jsonl"
+    path.write_text("")
+    assert sink.write_stop_notice(path, run_id="early", rank=0, attempt=1, reason="sink_error", step=None)
+    end = sink.read_end_marker(path)
+    assert end["step"] is None and "step_not_read" not in end, end
+    assert ev.capture_stopped_words({0: ev.capture_stopped_in(None, None, {0: end})[0]}) == (
+        "rank 0's capture stopped while training went on (sink_error, before committing any step): nothing is judged "
+        "there since")

@@ -2073,7 +2073,7 @@ def get_all_ranks_status(source: Source, arguments: Mapping[str, Any]) -> dict[s
 _ROW_KEYS = ("project", "name", "run_id", "group", "tags", "has_manifest", "source", "started", "run_state", "last_step",
              "incidents", "first_incident", "kinds_checked", "ranks", "evidence", "rank_count", "ranks_with_incidents",
              "kinds_not_stated", "rank_count_not_known", "end", "dropped_rows", "refused_batches", "rows_not_newer",
-             "freshness")
+             "freshness", "refused")
 _BOUNDED_ROW_KEYS = ("dropped_rows", "refused_batches", "rows_not_newer")  # their ranks listed up to PER_RANK_ROWS
 
 
@@ -2422,7 +2422,13 @@ TOOLS: tuple[dict[str, Any], ...] = (
             " lies beside it, and compare_runs on another of those IDs names the file."
             " `evidence.state` \"several_writers\" is a run of which a rank was written by two processes at once, each"
             " in a file of its own (`evidence.writers`, each rank's files): the row gives no run state, last step or"
-            " incident, and compare_runs refuses that rank. A run"
+            " incident, and compare_runs refuses that rank."
+            " `evidence.state` \"refused\" is a local run of which a .jsonl file holds a record whose identity is not"
+            " valid (such as a step past Int64), which compare_runs refuses, and no evidence file was read: the run is"
+            " listed with its last step as written and no run state or incident. Any run with such a file has"
+            " `refused`: the file (`path`) and `reason`, the words compare_runs refuses it with. Only the lines the"
+            " listing reads are looked at, so such a record in the middle of a file over a megabyte is not seen here."
+            " A run"
             " with `has_manifest` false was recorded before runs had a project, and is listed under"
             " `uncategorized` with its run ID as its name. `rank_count` is how many ranks the run has, or null when the"
             " listing cannot count them without reading every record (`rank_count_not_known` says why). For a run of"

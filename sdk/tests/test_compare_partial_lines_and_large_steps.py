@@ -212,7 +212,8 @@ def test_the_summary_names_grad_norm_the_total_gradient_norm():
 # Wave AR, lane AR-2 (AQ5-D6, the author: "identity.check bounded at int64"): a step past Int64 is no
 # longer read, so these three no longer hold the listing to compare's last step. Compare refuses the
 # file by name, as it refuses a negative step, and the listing does not raise and shows the step as
-# written, as it shows a negative one (WAVE_AF_CONTRACT.md sections 1 and 12).
+# written, as it shows a negative one (WAVE_AF_CONTRACT.md sections 1 and 12). Since Dec 4, 2026 the row also says the run
+# cannot be compared or read, in the words compare refuses it with, and claims no run state or incident.
 def _past_int64_refused_by_compare_and_listed(path: Path, listed: int, line: int) -> None:
     from tensorquill.identity import MalformedRecordError
 
@@ -221,6 +222,10 @@ def _past_int64_refused_by_compare_and_listed(path: Path, listed: int, line: int
     with pytest.raises(MalformedRecordError) as raised:
         open_run(path)
     assert raised.value.field == "step" and raised.value.where == f"{path}, line {line}"
+    assert row["refused"] == {"path": str(path), "reason": str(raised.value)}
+    assert row["evidence"]["state"] == "refused" and str(raised.value) in row["evidence"]["detail"]
+    assert "cannot be compared or read" in row["evidence"]["detail"]
+    assert row["run_state"] is None and row["incidents"] is None
 
 
 def test_a_resumed_files_last_step_at_or_above_2_63_is_listed_and_refused_by_compare(tmp_path):
@@ -248,6 +253,68 @@ def test_a_resumed_files_last_step_below_2_63_is_unchanged(tmp_path):
           [step_row("near", 1, s) for s in range(10)] + [step_row("near", 2, s) for s in range(4, 7)])
     (row,) = runs.list_runs(tmp_path / "runs")
     assert row["last_step"] == 6
+    assert "refused" not in row and row["evidence"]["state"] == "missing"
+
+
+def _command(monkeypatch, capsys, *args: str) -> tuple[str, str, int]:
+    """`python -m tensorquill ...` in this process: its output, its errors and its status."""
+    monkeypatch.setattr(sys, "argv", ["tensorquill", *args])
+    capsys.readouterr()
+    code = 0
+    try:
+        evidence.main()
+    except SystemExit as stop:
+        code = stop.code if isinstance(stop.code, int) else 1
+    out, err = capsys.readouterr()
+    return out, err, code
+
+
+def test_a_refused_run_with_an_evidence_file_keeps_its_row_and_says_it_is_refused(tmp_path, monkeypatch, capsys):
+    """The evidence file was written before a record past Int64 was appended: the row reads the evidence as before
+    (its state, incidents and the note that the records grew since) and gains `refused` with compare's reason."""
+    out = tmp_path / "out"
+    path = write(out / "far.rank0.jsonl", [{**step_row("far", 1, s), "ts": float(s), "grad_norm": 1.0} for s in range(8)])
+    evidence.write_evidence(evidence.build_evidence(str(path)), out / "far.rank0.evidence.json")
+    with path.open("a") as file:
+        file.write(json.dumps({**step_row("far", 1, 2**63), "ts": 9.0}) + "\n")
+    with pytest.raises(MalformedRecordError) as raised:
+        open_run(path)
+    (row,) = runs.list_runs(out)
+    assert row["refused"] == {"path": str(path), "reason": str(raised.value)}
+    assert row["evidence"]["state"] == "older_than_records" and row["run_state"] is not None
+    text, _, _ = _command(monkeypatch, capsys, "runs", str(out))
+    assert f"far: cannot be compared or read: {raised.value}." in text, text
+
+
+@pytest.mark.parametrize("ranks", [1, 2], ids=["one rank", "two ranks"])
+def test_a_run_compare_refuses_is_listed_by_every_listing_with_compare_s_reason(tmp_path, monkeypatch, capsys, ranks):
+    """A step at 2**63 in a run's records: `runs` (text and --json) and the MCP `list_runs` keep the run and say it
+    cannot be compared or read, with the reason `compare` gives (before: an ordinary run, its evidence "missing" with
+    advice to write it with a command that refuses the file)."""
+    from tensorquill import mcp_server
+
+    out = tmp_path / "out"
+    for rank in range(ranks):
+        write(out / f"far.rank{rank}.jsonl", [{**step_row("far", 1, s), "rank": rank, "ts": float(s)} for s in range(4)]
+              + ([{**step_row("far", 1, 2**63), "rank": rank, "ts": 9.0}] if rank == ranks - 1 else []))
+        write(out / f"near.rank{rank}.jsonl", [{**step_row("near", 1, s), "rank": rank, "ts": float(s)} for s in range(4)])
+    _, refused, code = _command(monkeypatch, capsys, "compare", "far", "near", "--source", str(out),
+                                "-o", str(tmp_path / "c.json"))
+    reason = (f"step is {2**63} at {out / f'far.rank{ranks - 1}.jsonl'}, line 5: tensorquill reads an integer of 0 or "
+              "more that Int64 holds")
+    assert code == 2 and reason in refused, refused
+    text, _, _ = _command(monkeypatch, capsys, "runs", str(out))
+    assert f"far: cannot be compared or read: {reason}." in text, text
+    assert "write it with" not in "".join(line for line in text.splitlines() if line.startswith("far:")), text
+    rows = {row["run_id"]: row for row in json.loads(_command(monkeypatch, capsys, "runs", str(out), "--json")[0])}
+    assert set(rows) == {"far", "near"} and "refused" not in rows["near"]
+    assert rows["far"]["refused"]["reason"] == reason and rows["far"]["evidence"]["state"] == "refused"
+    assert rows["far"]["run_state"] is None and rows["far"]["last_step"] == 2**63
+    answer = mcp_server.list_runs(mcp_server.Source(out / "far.rank0.jsonl"), {})
+    listed = {row["run_id"]: row for row in answer["runs"]}
+    assert set(listed) == {"far", "near"}
+    assert listed["far"]["refused"] == rows["far"]["refused"] and listed["far"]["evidence"]["state"] == "refused"
+    assert listed["far"]["evidence"]["detail"] == rows["far"]["evidence"]["detail"]
 
 
 def _cli_refuses(path: Path, monkeypatch) -> bool:

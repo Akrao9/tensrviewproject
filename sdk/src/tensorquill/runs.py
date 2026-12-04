@@ -73,6 +73,14 @@ run state, last step or incident, and an evidence file beside it is not read (WA
 section 5). The run ID of every line is read for it by what the listing reads anyway: the last
 megabyte, parsed, and the scan of the part before it, whose keys are each line's run ID and attempt.
 
+A local run of which a file holds a record whose identity is not valid (`identity.check`: a step past Int64, a
+negative step, a rank that is not an integer...), which `compare` and `python -m tensorquill` refuse, is listed and
+never left out: its row is built as before (its last step as written) and has `refused` (the file and the refusal's
+text, `evidence.records_refusal`, the words `compare` refuses it with), and where no evidence file was read,
+`evidence.state` `refused` with that text instead of advice to write one. Only the records the listing reads are
+checked (the first line and the last megabyte); when one is not valid the file is read whole for the reason, at every
+listing. A record that is not valid in the middle of a larger file is not seen here.
+
 A rank that two processes wrote at once (the second found the first's file locked and wrote
 `<run_id>.rank<N>.<pid>.jsonl` beside it, `sink.JsonlSink`) is not one rank's records either: its
 run's row has `evidence.state` `several_writers`, with each such rank's files, no run state, last
@@ -683,9 +691,10 @@ def _is_run_folder(folder: Path) -> bool:
     from .evidence import rank_number
 
     try:
-        return (folder / _manifest.STORE_MANIFEST).is_file() or (folder / "watchdog.json").is_file() or any(
-            entry.is_dir() and rank_number(entry.name) is not None for entry in os.scandir(folder)
-        )
+        if (folder / _manifest.STORE_MANIFEST).is_file() or (folder / "watchdog.json").is_file():
+            return True
+        with os.scandir(folder) as entries:  # closed here: `any` may stop before the iterator ends
+            return any(entry.is_dir() and rank_number(entry.name) is not None for entry in entries)
     except OSError:
         return False
 
@@ -693,7 +702,8 @@ def _is_run_folder(folder: Path) -> bool:
 def _store_runs(runs_folder: Path) -> list[dict[str, Any]]:
     found = []
     try:
-        entries = sorted(os.scandir(runs_folder), key=lambda entry: entry.name)
+        with os.scandir(runs_folder) as listed:
+            entries = sorted(listed, key=lambda entry: entry.name)
     except OSError:
         return []
     for entry in entries:
@@ -824,8 +834,9 @@ def records_folder_runs(folder: str | Path) -> list[dict[str, Any]] | None:
             return None
         if rank_number(folder.resolve().name) is not None:
             return None
-        if any(entry.is_dir() and _is_run_folder(Path(entry.path)) for entry in os.scandir(folder)):
-            return None  # a store's `runs/` folder, whose folders are runs
+        with os.scandir(folder) as entries:  # closed here: `any` may stop before the iterator ends
+            if any(entry.is_dir() and _is_run_folder(Path(entry.path)) for entry in entries):
+                return None  # a store's `runs/` folder, whose folders are runs
         runs = [run for run in _local_runs(folder) if run["files"]]
     except OSError:
         return None
@@ -1069,12 +1080,15 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
     tails: dict[Path, list[dict[str, Any]]] = {}
     read: dict[Path, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
     resolved: dict[Path, dict[int, int | None]] = {}
+    suspect: list[Path] = []  # files of which a record read here is one `compare` refuses
     split_ranks = {number for number, paths in (more or {}).items() if number in files and paths}
     pairs = [*files.items(), *((number, path) for number, paths in (more or {}).items() for path in paths)]
     for number, path in pairs:
         lines, whole, tail_starts = _tail_from(path)
         read[path] = first, last = _first_record(path), _last_of(lines)  # kept: the row reads them too
         tail = [r for r in map(_record_of, lines) if r is not None]
+        if path not in suspect and not all(_identity_valid(r) for r in (first, *tail) if r is not None):
+            suspect.append(path)
         ends = {r for r in (_record_rank(first), _record_rank(last)) if r is not None}
         named = _named_rank(path)
         # Every record read names its rank for a file named for one (XC5). A file of a name of its
@@ -1156,7 +1170,8 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
                              "last_steps": last_steps, "missing": missing, "beyond": beyond, "resolved": resolved,
                              "missing_verb": ("was not read", "were not read") if given else ("has no file", "have no file"),
                              "shared": shared, "every_line": every_line, "split": split,
-                             "several_run_ids": _several_run_ids(run_ids, [path for _, path in pairs])}
+                             "several_run_ids": _several_run_ids(run_ids, [path for _, path in pairs]),
+                             "refused": _refused(suspect)}
     clauses = []
     if unsettled and world != len(seen):
         if own_name:
@@ -1183,6 +1198,54 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
                         f"listing counts: {_rank_list(sorted(seen))} {'has a file' if len(seen) == 1 else 'have files'}, "
                         f"and the other {beyond:,} are not judged")
     return found
+
+
+def _identity_valid(record: Mapping[str, Any]) -> bool:
+    """Whether a record's identity fields are valid (`identity.check`, which every reader of the records runs)."""
+    from .identity import MalformedRecordError, check
+
+    try:
+        check(record)
+    except MalformedRecordError:
+        return False
+    return True
+
+
+def _refused(suspect: list[Path]) -> dict[str, Any] | None:
+    """Of the files in which the listing read a record `compare` refuses, the first that the readers refuse when they
+    read it whole: `{"path", "reason"}`, the reason in their words (`evidence.records_refusal`, which reads that file
+    whole); None for none.
+
+    Only the records the listing reads are looked at first (a file's first line and last megabyte), so a record that is
+    not valid in the middle of a file larger than a megabyte is not seen here: `compare` and `python -m tensorquill`
+    still refuse that file, and the row reads as if that record were not there. A file in which one is seen is read
+    whole at every listing."""
+    from .evidence import records_refusal
+
+    for path in suspect:
+        reason = records_refusal(path)
+        if reason is not None:
+            return {"path": str(path), "reason": reason}
+    return None
+
+
+def refused_detail(refused: Mapping[str, Any]) -> str:
+    """The words for a run whose records the readers refuse (`refused` on its row, `_refused`), as `runs` prints
+    them, and as `runs --json` and the MCP `list_runs` give them in `evidence.detail` where no evidence file was
+    read."""
+    return (f"cannot be compared or read: {refused['reason']}. python -m tensorquill compare and python -m tensorquill "
+            "refuse the file for that record")
+
+
+def _with_refused(row: dict[str, Any], refused: Mapping[str, Any]) -> None:
+    """A run of which a file holds a record the readers refuse: the row is built as for any run and kept, never left
+    out, and gains `refused`. Where no evidence file was read (`evidence.state` `missing`, whose advice to write one
+    with a command that refuses the file is not followed), `evidence.state` is `refused`, with why."""
+    row["refused"] = dict(refused)
+    evidence = row.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("state") == "missing":
+        row["evidence"] = {"state": "refused", **({"rank": evidence["rank"]} if "rank" in evidence else {}),
+                           "path": refused["path"], "detail": refused_detail(refused)}
 
 
 def _holds(path: Path, known: Mapping[str, Any]) -> str:
@@ -2071,6 +2134,8 @@ def run_row(run: Mapping[str, Any]) -> dict[str, Any]:
         known = (_local_ranks(files, manifest, bool(run.get("files_given")), run.get("more_files"), run["run_id"])
                  if files else None)
         row.update(_local_row(run, known))
+        if known is not None and known["refused"]:
+            _with_refused(row, known["refused"])
         if known is not None:
             row["end"] = _local_end(files, known["missing"], known["missing_verb"][0], known["split"], known["beyond"])
             # A rank's stop notice is the rank's stop whether or not an evidence file was written beside its file: the
@@ -2246,6 +2311,8 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
                 notes.append(f"{row['run_id']}: {evidence.get('unknown_ranks')} of its ranks have no current report "
                              f"({evidence.get('judged_ranks')} judged)" + (f"; {stopped}" if stopped else "")
                              + (f"; {judged_said}" if judged_said else ""))
+            if isinstance(row.get("refused"), Mapping) and evidence.get("state") != "refused":
+                notes.append(f"{row['run_id']}: {refused_detail(row['refused'])}")
             if isinstance(row.get("other_form"), dict):
                 notes.append(f"{row['run_id']}: {row['other_form']['detail']}")
             if isinstance(row.get("status_clock"), dict):

@@ -163,3 +163,25 @@ def test_a_folder_with_only_a_manifest_is_not_a_records_folder(folder):
     (folder / "out" / "x.run.json").write_text(json.dumps({"run_id": "x", "created_at": "2026-12-03T10:00:00Z"}))
     assert records_folder_runs(folder / "out") is None
     assert records_folder_runs(folder / "missing") is None
+
+
+@pytest.mark.filterwarnings("error::ResourceWarning")
+def test_the_folder_walks_close_their_scandir_iterators(folder):
+    """The listing's folder walks stop at the first folder that answers (`any`) and close what they opened: no
+    "unclosed scandir iterator" ResourceWarning (before, two of the three walks left theirs to the collector)."""
+    import gc
+    import warnings
+
+    from tensorquill import runs
+
+    store = folder / "store"
+    for run in ("r1", "r2"):
+        (store / "runs" / run / "rank=0").mkdir(parents=True)
+        (store / "runs" / run / "rank=1").mkdir()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert runs._is_run_folder(store / "runs" / "r1")
+        assert records_folder_runs(store / "runs") is None
+        assert [run["run_id"] for run in runs._store_runs(store / "runs")] == ["r1", "r2"]
+        gc.collect()
+    assert [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)] == []

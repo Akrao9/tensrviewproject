@@ -16,6 +16,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Iterator, NamedTuple, Protocol
 
+from .identity import is_scalar_record
 from .jsontext import loads as _json_loads
 from .manifest import _say, process_scratch_path, thread_scratch_path
 
@@ -1011,8 +1012,8 @@ def _last_stored_step(records: Path) -> int | None:
                 record = _json_loads(line)
             except ValueError:
                 continue
-            if not isinstance(record, dict) or record.get("record") == "scalars" or "seq" in record:
-                continue  # a scalar-only row is never a training step
+            if not isinstance(record, dict) or is_scalar_record(record):
+                continue  # a scalar-only record (the readers' test) is never a training step
             step = record.get("step")
             if isinstance(step, int) and not isinstance(step, bool) and step >= 0:
                 return step
@@ -1037,12 +1038,14 @@ def _read_stop_notice(records: Path) -> dict[str, Any] | None:
     reason = reason[:STOP_REASON_CHARS] if isinstance(reason, str) and reason else "unknown"
     step = document.get("step")
     found: dict[str, Any] = {"state": "capture_stopped", "reason": reason}
-    if step is None or (isinstance(step, int) and not isinstance(step, bool) and step >= 0):
+    # A notice with no `step` key says nothing of the step: the writer always writes the key, null when no step was
+    # committed (Dec 4, 2026: a notice without it read "before any step" over a file holding steps).
+    if "step" in document and (step is None or (isinstance(step, int) and not isinstance(step, bool) and step >= 0)):
         found["step"] = step
         at = f"after step {step}" if step is not None else "before any step was committed"
     else:
-        # A step the notice holds that is not one (Dec 4, 2026: it read as "before any step"): not read, and the file's
-        # last stored step is said instead, where it can be read.
+        # A step the notice holds that is not one, or none at all (Dec 4, 2026: it read as "before any step"): not read,
+        # and the file's last stored step is said instead, where it can be read.
         found["step_not_read"] = True
         last = _last_stored_step(records)
         if last is not None:

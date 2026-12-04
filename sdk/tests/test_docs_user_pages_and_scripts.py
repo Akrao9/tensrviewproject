@@ -505,7 +505,9 @@ def test_an_mcp_tool_answers_the_error_and_the_next_call_and_the_listing_does_no
     assert call(capture, "list_incidents")["incidents"] == []
     identity_file(capture, step=-3)
     [row] = runs_module.list_runs(tmp_path)
-    assert row["run_state"] is None and row["evidence"]["state"] == "missing"
+    # Listed, never left out, and said to be refused, in compare's words (Dec 4, 2026; before: a run with no evidence).
+    assert row["run_state"] is None and row["evidence"]["state"] == "refused"
+    assert row["refused"]["reason"].startswith(f"step is -3 at {capture}, line ")
 
 
 def test_a_negative_step_is_refused_at_the_call_and_the_file_stays_readable(tmp_path):
