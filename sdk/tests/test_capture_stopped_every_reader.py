@@ -668,10 +668,12 @@ def test_the_words_for_ranks_judged_to_their_stop_without_kinds_never_say_no_inc
                      "were judged"), words
 
 
-def test_a_step_record_with_a_null_seq_is_the_last_stored_step(tmp_path):
-    """A training record carrying `"seq": null` is a step, as every reader takes it (`identity.is_scalar_record`):
-    the stop notice's last stored step is its step, not the one before (before: any record with a `seq` key was
-    passed over)."""
+@pytest.mark.parametrize("extra", [{"seq": None}, {"seq": 5}, {"record": "scalars"}],
+                         ids=["a null seq", "a seq of 5", "record scalars"])
+def test_a_step_record_with_a_seq_or_record_key_is_the_last_stored_step(tmp_path, extra):
+    """A record of schema version 1 carrying `"seq"` (null or a number) or `"record": "scalars"` is a step, as every
+    reader takes it (`identity.is_scalar_record`: a scalar-only record is version 2): the stop notice's last stored step
+    is its step, not the one before (before: any record with a `seq` key or `"record": "scalars"` was passed over)."""
     folder = tmp_path / "out"
     folder.mkdir()
     _local_files(folder, "bad", (0, 1), (1,), notice={"reason": "sink_error", "step": -3}, evidence=False)
@@ -679,7 +681,7 @@ def test_a_step_record_with_a_null_seq_is_the_last_stored_step(tmp_path):
 
     path = folder / "bad.rank1.jsonl"
     with path.open("a") as file:
-        file.write(json.dumps({"schema_version": 1, "run_id": "bad", "rank": 1, "attempt": 1, "step": 8, "seq": None,
+        file.write(json.dumps({"schema_version": 1, "run_id": "bad", "rank": 1, "attempt": 1, "step": 8, **extra,
                                "ts": 8.0, "grad_norm": 1.0}) + "\n")
     notice = json.loads(sink.stop_notice_path(path).read_text())
     notice["records_bytes"] = path.stat().st_size

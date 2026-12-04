@@ -315,6 +315,100 @@ def test_a_run_compare_refuses_is_listed_by_every_listing_with_compare_s_reason(
     assert set(listed) == {"far", "near"}
     assert listed["far"]["refused"] == rows["far"]["refused"] and listed["far"]["evidence"]["state"] == "refused"
     assert listed["far"]["evidence"]["detail"] == rows["far"]["evidence"]["detail"]
+    if ranks > 1:  # the block's counts are kept beside the refusal, as the tool text names them
+        assert (rows["far"]["evidence"]["judged_ranks"], rows["far"]["evidence"]["unknown_ranks"]) == (0, 2)
+        assert (listed["far"]["evidence"]["judged_ranks"], listed["far"]["evidence"]["unknown_ranks"]) == (0, 2)
+
+
+def _compare_refusal(monkeypatch, capsys, out: Path) -> str:
+    """The line `compare` refuses run far with, against run near."""
+    _, said, code = _command(monkeypatch, capsys, "compare", "far", "near", "--source", str(out), "-o", str(out / "c.json"))
+    assert code == 2, said
+    return said.strip().split("tensorquill: error: ", 1)[1]
+
+
+def test_a_refused_run_of_many_ranks_names_the_file_compare_names(tmp_path, monkeypatch, capsys):
+    """Eleven ranks, a bad step on ranks 2 and 10: compare reads by rank number and names rank 2's file, and so does the
+    listing (before: far.rank10.jsonl, which sorts first by name)."""
+    out = tmp_path / "out"
+    for rank in range(11):
+        write(out / f"far.rank{rank}.jsonl", [{**step_row("far", 1, s), "rank": rank, "ts": float(s)} for s in range(4)]
+              + ([{**step_row("far", 1, -1), "rank": rank}] if rank in (2, 10) else []))
+        write(out / f"near.rank{rank}.jsonl", [{**step_row("near", 1, s), "rank": rank, "ts": float(s)} for s in range(4)])
+    said = _compare_refusal(monkeypatch, capsys, out)
+    assert f"far.rank2.jsonl, line 5" in said, said
+    (row,) = [row for row in runs.list_runs(out) if row["run_id"] == "far"]
+    assert row["refused"] == {"path": str(out / "far.rank2.jsonl"), "reason": said}
+
+
+LAST_LINES = {
+    "a record with no step": ('{"schema_version": 1}', True),
+    "a negative step": ('{"schema_version": 1, "run_id": "far", "rank": 0, "attempt": 1, "step": -7}', True),
+    "a line still being written": ('{"schema_version": 1, "run_id": "far", "ra', False),
+}
+
+
+@pytest.mark.parametrize("last, refused", list(LAST_LINES.values()), ids=list(LAST_LINES))
+def test_a_last_line_with_no_newline_is_refused_as_compare_refuses_it(tmp_path, monkeypatch, capsys, last, refused):
+    """A whole last line with no newline that is not valid: compare reads it and refuses the file, and the listing says
+    so (before: evidence "missing" with advice to run a command that refuses the file). A last line still being written,
+    which is not JSON, is left out by both, and the run is not refused."""
+    out = tmp_path / "out"
+    write(out / "far.rank0.jsonl", [{**step_row("far", 1, s), "ts": float(s)} for s in range(4)], end=last)
+    write(out / "near.rank0.jsonl", [{**step_row("near", 1, s), "ts": float(s)} for s in range(4)])
+    (row,) = [row for row in runs.list_runs(out) if row["run_id"] == "far"]
+    if refused:
+        said = _compare_refusal(monkeypatch, capsys, out)
+        assert row["refused"] == {"path": str(out / "far.rank0.jsonl"), "reason": said}
+        assert row["evidence"]["state"] == "refused"
+    else:
+        assert "refused" not in row and row["evidence"]["state"] == "missing"
+
+
+def test_a_refused_file_is_read_once_while_it_stays_the_same(tmp_path, monkeypatch):
+    """The MCP server lists at every call: a refused file is read whole once, and again only when it changed."""
+    out = tmp_path / "out"
+    path = write(out / "far.rank0.jsonl", [{**step_row("far", 1, s), "ts": float(s)} for s in range(4)]
+                 + [step_row("far", 1, 2**63)])
+    reads = []
+    real = evidence.records_refusal
+    monkeypatch.setattr(evidence, "records_refusal", lambda found: reads.append(found) or real(found))
+    for _ in range(3):
+        (row,) = runs.list_runs(out)
+        assert row["refused"]["path"] == str(path)
+    assert len(reads) == 1, reads
+    with path.open("a") as file:
+        file.write(json.dumps(step_row("far", 1, 5)) + "\n")
+    (row,) = runs.list_runs(out)
+    assert len(reads) == 2 and row["refused"]["path"] == str(path)
+
+
+def test_a_long_reason_is_cut_in_the_row_and_whole_in_compare(tmp_path, monkeypatch, capsys):
+    """The row carries at most `runs.REFUSED_REASON_CHARS` of the reason, cut with "..."; compare prints it whole."""
+    out = tmp_path / ("d" * 200) / ("e" * 200)
+    write(out / "far.rank0.jsonl", [{**step_row("far", 1, s), "ts": float(s)} for s in range(4)] + [step_row("far", 1, -1)])
+    write(out / "near.rank0.jsonl", [{**step_row("near", 1, s), "ts": float(s)} for s in range(4)])
+    said = _compare_refusal(monkeypatch, capsys, out)
+    assert len(said) > runs.REFUSED_REASON_CHARS
+    (row,) = [row for row in runs.list_runs(out) if row["run_id"] == "far"]
+    cut = row["refused"]["reason"]
+    assert len(cut) == runs.REFUSED_REASON_CHARS and cut.endswith("...") and said.startswith(cut[:-3])
+    assert said not in json.dumps(row)
+
+
+def test_the_lines_are_numbered_as_the_whole_text_numbers_them(tmp_path):
+    """`records_refusal` and `read_jsonl` read a line at a time and number the lines as `bytes.splitlines` numbers
+    the whole file: a lone `\\r` ends a line, `\\r\\n` ends one."""
+    rows = [json.dumps({**step_row("far", 1, s), "ts": float(s)}).encode() for s in range(4)]
+    bad = json.dumps(step_row("far", 1, -1)).encode()
+    data = rows[0] + b"\r\n" + rows[1] + b"\r" + rows[2] + b"\n\n" + rows[3] + b"\n" + bad + b"\n"
+    path = tmp_path / "far.rank0.jsonl"
+    path.write_bytes(data)
+    line = data.splitlines().index(bad) + 1
+    assert evidence.records_refusal(path) == f"step is -1 at {path}, line {line}: tensorquill reads an integer of 0 or more"
+    with pytest.raises(MalformedRecordError) as raised:
+        evidence.read_jsonl(path)
+    assert raised.value.where == f"{path}, line {line}"
 
 
 def _cli_refuses(path: Path, monkeypatch) -> bool:

@@ -76,10 +76,13 @@ megabyte, parsed, and the scan of the part before it, whose keys are each line's
 A local run of which a file holds a record whose identity is not valid (`identity.check`: a step past Int64, a
 negative step, a rank that is not an integer...), which `compare` and `python -m tensorquill` refuse, is listed and
 never left out: its row is built as before (its last step as written) and has `refused` (the file and the refusal's
-text, `evidence.records_refusal`, the words `compare` refuses it with), and where no evidence file was read,
-`evidence.state` `refused` with that text instead of advice to write one. Only the records the listing reads are
-checked (the first line and the last megabyte); when one is not valid the file is read whole for the reason, at every
-listing. A record that is not valid in the middle of a larger file is not seen here.
+text, `evidence.records_refusal`, the words `compare` refuses it with, cut to `REFUSED_REASON_CHARS`), and where no
+evidence file was read, `evidence.state` `refused` with that text instead of advice to write one (the block's other
+keys kept). Only the records the listing reads are checked: a file's first line, its last megabyte and a last line with
+no newline. When one is not valid, the files are taken in the order `compare` reads them (by rank number) and the file
+is read whole for the reason, a line at a time and stopping at the first such record, once in a process while the file
+stays the same. A record that is not valid in the middle of a file larger than a megabyte is not seen by the listing:
+the row reads as if that record were valid, and `compare` still refuses the run.
 
 A rank that two processes wrote at once (the second found the first's file locked and wrote
 `<run_id>.rank<N>.<pid>.jsonl` beside it, `sink.JsonlSink`) is not one rank's records either: its
@@ -154,7 +157,8 @@ from typing import Any, Iterable, Mapping
 
 from . import manifest as _manifest
 from .jsontext import loads as _json_loads
-from .identity import is_scalar_record
+from .identity import MalformedRecordError, is_scalar_record, plainly_valid
+from .identity import check as check_identity
 from .sink import (
     GZIP_SUFFIX,
     RECORDS_SUFFIX,
@@ -266,8 +270,15 @@ def _gzip_tail_from(path: Path) -> tuple[list[bytes], bool, int]:
 def _tail_from(path: Path) -> tuple[list[bytes], bool, int]:
     """`_tail`, and the byte where its first line starts: every line that starts before it is
     in the part of the file the last megabyte leaves out."""
+    return _tail_parts(path)[:3]
+
+
+def _tail_parts(path: Path) -> tuple[list[bytes], bool, int, bytes]:
+    """`_tail_from`, and what follows the last newline of a plain file (empty when it ends in one): a last line still
+    being written, or a whole one written with no newline, which `compare` reads when it is a JSON object. Empty for
+    a `.jsonl.gz` file, whose tail holds its last line already."""
     if is_gzip_records(path):
-        return _gzip_tail_from(path)
+        return (*_gzip_tail_from(path), b"")
     try:
         size = path.stat().st_size
         with path.open("rb") as file:
@@ -275,13 +286,14 @@ def _tail_from(path: Path) -> tuple[list[bytes], bool, int]:
             file.seek(at)
             tail = file.read()
     except OSError:
-        return [], False, 0
+        return [], False, 0, b""
     lines = tail.split(b"\n")
     if size > _TAIL_BYTES:
         cut = len(lines[0]) + 1  # the first piece starts mid-line
         lines = lines[1:]
         at = at + cut if len(lines) > 1 else size  # no whole line in the window: all of it is before
-    return lines[:-1], size <= _TAIL_BYTES, at  # what follows the last newline is not finished
+    # What follows the last newline is not finished as a line; it starts a line where a newline is before it.
+    return lines[:-1], size <= _TAIL_BYTES, at, lines[-1] if lines else b""
 
 
 # --- The attempts in the part of a file before its last megabyte (L21) ---------------------
@@ -1080,15 +1092,18 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
     tails: dict[Path, list[dict[str, Any]]] = {}
     read: dict[Path, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
     resolved: dict[Path, dict[int, int | None]] = {}
-    suspect: list[Path] = []  # files of which a record read here is one `compare` refuses
+    suspect: list[tuple[int, int, Path]] = []  # files of which a record read here is one `compare` refuses
     split_ranks = {number for number, paths in (more or {}).items() if number in files and paths}
     pairs = [*files.items(), *((number, path) for number, paths in (more or {}).items() for path in paths)]
-    for number, path in pairs:
-        lines, whole, tail_starts = _tail_from(path)
+    for index, (number, path) in enumerate(pairs):
+        lines, whole, tail_starts, unfinished = _tail_parts(path)
         read[path] = first, last = _first_record(path), _last_of(lines)  # kept: the row reads them too
         tail = [r for r in map(_record_of, lines) if r is not None]
-        if path not in suspect and not all(_identity_valid(r) for r in (first, *tail) if r is not None):
-            suspect.append(path)
+        # A whole last line with no newline is read by `compare` and refused there when it is not valid; one still
+        # being written is not JSON and is left out by both.
+        after = _record_of(unfinished) if unfinished.strip() else None
+        if not all(_identity_valid(r) for r in (first, *tail, after) if r is not None):
+            suspect.append((number, index, path))
         ends = {r for r in (_record_rank(first), _record_rank(last)) if r is not None}
         named = _named_rank(path)
         # Every record read names its rank for a file named for one (XC5). A file of a name of its
@@ -1171,7 +1186,7 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
                              "missing_verb": ("was not read", "were not read") if given else ("has no file", "have no file"),
                              "shared": shared, "every_line": every_line, "split": split,
                              "several_run_ids": _several_run_ids(run_ids, [path for _, path in pairs]),
-                             "refused": _refused(suspect)}
+                             "refused": _refused([path for _, _, path in sorted(suspect, key=lambda item: item[:2])])}
     clauses = []
     if unsettled and world != len(seen):
         if own_name:
@@ -1201,31 +1216,59 @@ def _local_ranks(files: Mapping[int, Path], manifest: Mapping[str, Any] | None, 
 
 
 def _identity_valid(record: Mapping[str, Any]) -> bool:
-    """Whether a record's identity fields are valid (`identity.check`, which every reader of the records runs)."""
-    from .identity import MalformedRecordError, check
-
+    """Whether a record's identity fields are valid, as `identity.check` decides it (every reader of the records runs
+    it): the usual training record is passed at once (`identity.plainly_valid`), any other is checked."""
+    if plainly_valid(record):
+        return True
     try:
-        check(record)
+        check_identity(record)
     except MalformedRecordError:
         return False
     return True
 
 
-def _refused(suspect: list[Path]) -> dict[str, Any] | None:
-    """Of the files in which the listing read a record `compare` refuses, the first that the readers refuse when they
-    read it whole: `{"path", "reason"}`, the reason in their words (`evidence.records_refusal`, which reads that file
-    whole); None for none.
+# Each file's refusal (`evidence.records_refusal`) by its path, kept while the file is the same (device, inode, size,
+# time changed): a refused file is read once in a process, not at every listing (the MCP server lists at each call).
+_REFUSALS: dict[str, tuple[tuple[int, int, int, int], str | None]] = {}
+_REFUSALS_MOST = 4096
+# The most characters of the reason a row carries; `compare` prints it whole.
+REFUSED_REASON_CHARS = 300
 
-    Only the records the listing reads are looked at first (a file's first line and last megabyte), so a record that is
-    not valid in the middle of a file larger than a megabyte is not seen here: `compare` and `python -m tensorquill`
-    still refuse that file, and the row reads as if that record were not there. A file in which one is seen is read
-    whole at every listing."""
+
+def _refusal(path: Path) -> str | None:
+    """`evidence.records_refusal` of `path`, read once while the file stays the same."""
     from .evidence import records_refusal
 
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    name, ident = os.path.abspath(path), (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    held = _REFUSALS.get(name)
+    if held is not None and held[0] == ident:
+        return held[1]
+    reason = records_refusal(path)
+    _REFUSALS.pop(name, None)
+    if len(_REFUSALS) >= _REFUSALS_MOST:
+        _REFUSALS.pop(next(iter(_REFUSALS)))
+    _REFUSALS[name] = (ident, reason)
+    return reason
+
+
+def _refused(suspect: list[Path]) -> dict[str, Any] | None:
+    """Of the files in which the listing read a record `compare` refuses, given in the order `compare` reads them (by
+    rank number, then a rank's own file before its others), the first that the readers refuse when they read it whole:
+    `{"path", "reason"}`, the reason in their words (`evidence.records_refusal`, a line at a time, once while the file
+    stays the same), cut to `REFUSED_REASON_CHARS` with "..." where it is longer; None for none.
+
+    Only the records the listing reads are looked at first (a file's first line, its last megabyte and a last line with
+    no newline), so a record that is not valid in the middle of a file larger than a megabyte is not seen here:
+    `compare` and `python -m tensorquill` still refuse that file, and the row reads as if that record were valid."""
     for path in suspect:
-        reason = records_refusal(path)
+        reason = _refusal(path)
         if reason is not None:
-            return {"path": str(path), "reason": reason}
+            cut = reason if len(reason) <= REFUSED_REASON_CHARS else reason[:REFUSED_REASON_CHARS - 3] + "..."
+            return {"path": str(path), "reason": cut}
     return None
 
 
@@ -1244,8 +1287,8 @@ def _with_refused(row: dict[str, Any], refused: Mapping[str, Any]) -> None:
     row["refused"] = dict(refused)
     evidence = row.get("evidence")
     if isinstance(evidence, dict) and evidence.get("state") == "missing":
-        row["evidence"] = {"state": "refused", **({"rank": evidence["rank"]} if "rank" in evidence else {}),
-                           "path": refused["path"], "detail": refused_detail(refused)}
+        # The block's other keys (a run of several ranks' `judged_ranks` and `unknown_ranks`) are kept.
+        row["evidence"] = {**evidence, "state": "refused", "path": refused["path"], "detail": refused_detail(refused)}
 
 
 def _holds(path: Path, known: Mapping[str, Any]) -> str:

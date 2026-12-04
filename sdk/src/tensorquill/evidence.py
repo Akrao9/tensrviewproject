@@ -39,6 +39,7 @@ from .jsontext import loads as _json_loads
 from .flight import COLUMNS_NOT_READ, JSON_OBJECT_COLUMNS, ColumnsNotRead, _encodable
 from .identity import (
     MAX_EXPECTED_RANKS, MalformedRecordError, check as check_identity, in_file, in_list, in_part, is_scalar_record,
+    plainly_valid,
 )
 from .sink import (
     MEMBER_MOST_BYTES,
@@ -49,6 +50,7 @@ from .sink import (
     read_end_marker,
     read_members,
     read_records,
+    records_lines,
     writers_block,
 )
 from .data_checks import (
@@ -3798,27 +3800,47 @@ def read_jsonl(path: str | Path) -> tuple[list[dict[str, Any]], int]:
 
 
 def _jsonl_lines(path: str | Path) -> Iterable[tuple[int, dict[str, Any] | None]]:
-    """Each line of a `.jsonl` capture that is not blank, with its number in the file from 1, as `read_jsonl` reads
-    it: the record, or None for a line that is not a JSON object."""
-    data, _ = read_records(path)
-    for number, line in enumerate(data.splitlines(), 1):
-        if not line.strip():
+    """Each line of a `.jsonl` capture that is not blank, with its number in the file from 1: the record, or None for
+    a line that is not a JSON object. Read a line at a time (`sink.records_lines`), never the file whole, and numbered
+    as `bytes.splitlines` numbers the whole text (`sink.read_records`), which ends a line at `\\n`, `\\r\\n` and a lone
+    `\\r`: a piece that does not end in `\\n` is held until one does, so `\\r\\n` is never split in two."""
+    number = 0
+    for piece in _whole_pieces(records_lines(path)):
+        for line in piece.splitlines() if b"\r" in piece else (piece,):
+            number += 1
+            if not line.strip():
+                continue
+            try:
+                record = _json_loads(line)
+            except ValueError:
+                record = None
+            yield number, record if isinstance(record, dict) else None
+
+
+def _whole_pieces(pieces: Iterable[bytes]) -> Iterable[bytes]:
+    """`pieces` joined so that each ends in `\\n` (the last may not): a piece that does not is held and given with the
+    next, so a line, and `\\r\\n`, is never split in two."""
+    held = b""
+    for piece in pieces:
+        if not piece.endswith(b"\n"):
+            held += piece
             continue
-        try:
-            record = _json_loads(line)
-        except ValueError:
-            record = None
-        yield number, record if isinstance(record, dict) else None
+        if held:
+            piece, held = held + piece, b""
+        yield piece
+    if held:
+        yield held
 
 
 def records_refusal(path: str | Path) -> str | None:
     """Why the readers that read a `.jsonl` capture whole (`read_jsonl`: `compare`, `python -m tensorquill <file>`)
     refuse it: the text of the `MalformedRecordError` its first record whose identity is not valid raises there, the
-    same words, file and line; None when every record is valid or the file cannot be read. It reads the file whole and
-    keeps no record. `runs` and the MCP `list_runs` call it for a file in which they saw such a record."""
+    same words, file and line; None when every record is valid or the file cannot be read. It reads a line at a time,
+    keeps no record and stops at the first such record. `runs` and the MCP `list_runs` call it for a file in which
+    they saw such a record."""
     try:
         for number, record in _jsonl_lines(path):
-            if record is not None:
+            if record is not None and not plainly_valid(record):
                 check_identity(record, in_file(path, number))
     except MalformedRecordError as error:
         return str(error)

@@ -253,3 +253,30 @@ def test_listing_the_runs_does_not_raise_on_such_a_file(tmp_path):
     assert sorted(row["run_id"] for row in rows) == ["a", "b"]
     reply = _reply(mcp_server.Source(tmp_path / "a.jsonl"), "list_runs")
     assert reply["isError"] is False
+
+
+# ---- identity.plainly_valid, the readers' quick pass: never passes a record check refuses -------------------------
+
+QUICK = [
+    {"step": 0}, {"schema_version": 0, "step": 3}, good(5), good(2**63 - 1), {**good(1), "rank": 2**31 - 1},
+    {**good(1), "attempt": 2**63 - 1}, {**good(1), "seq": 4}, {**good(1), "record": "scalars"},
+    {"schema_version": 2, "record": "scalars", "run_id": "r", "step": 1, "seq": 0, "scalars": {}},
+    {"schema_version": 2, "record": "scalars", "run_id": "r", "step": 1, "scalars": {}},
+    {"schema_version": 2, "run_id": "r", "step": 1, "seq": 0},
+    {"schema_version": 2, "record": "scalars", "run_id": "r", "step": 1, "seq": -1},
+    {"schema_version": 3, "step": 1}, {"schema_version": True, "step": 1}, {"schema_version": 1.0, "step": 1},
+    {"schema_version": 1}, good(-1), good(2**63), good(True), good(1.0), good("1"), good(None),
+    {**good(1), "rank": -1}, {**good(1), "rank": 2**31}, {**good(1), "rank": None}, {**good(1), "rank": False},
+    {**good(1), "attempt": -1}, {**good(1), "attempt": 2**63}, {**good(1), "attempt": "a"},
+]
+
+
+@pytest.mark.parametrize("record", QUICK + [body["given"]["record"] for _, body in SECTION_1
+                                            if isinstance(body["given"]["record"], dict)])
+def test_the_quick_pass_never_passes_a_record_check_refuses(record):
+    from tensorquill.identity import check, plainly_valid
+
+    try:
+        check(record)
+    except MalformedRecordError:
+        assert not plainly_valid(record), record

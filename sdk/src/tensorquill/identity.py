@@ -118,6 +118,20 @@ def is_scalar_record(record: Any) -> bool:
     return type(version) is int and version == SCALAR_VERSION and record.get("record") == SCALAR_RECORD
 
 
+_STEP_MOST, _RANK_MOST, _ATTEMPT_MOST = BOUNDS["step"][0], BOUNDS["rank"][0], BOUNDS["attempt"][0]
+
+
+def plainly_valid(record: Mapping[str, Any]) -> bool:
+    """True only when `check(record)` passes, for the usual training record: `schema_version` 0 or 1 (or absent),
+    `step` an integer in bounds, and `rank` and `attempt` absent or integers in bounds. False says only that the
+    record is not of that kind: `check` then decides it. A pass a reader makes over many records (`runs`,
+    `evidence.records_refusal`) calls `check` only for the records this does not pass, about a tenth of its cost."""
+    get = record.get
+    version, step, rank, attempt = get("schema_version", 0), get("step"), get("rank", 0), get("attempt", 0)
+    return (type(version) is int and (version == 0 or version == 1) and type(step) is int and 0 <= step <= _STEP_MOST
+            and type(rank) is int and 0 <= rank <= _RANK_MOST and type(attempt) is int and 0 <= attempt <= _ATTEMPT_MOST)
+
+
 def _versions_read() -> str:
     *first, last = (str(v) for v in SCHEMA_VERSIONS)
     return f"{', '.join(first)} and {last}" if first else last
