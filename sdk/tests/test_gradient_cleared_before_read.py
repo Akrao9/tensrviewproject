@@ -449,3 +449,50 @@ def test_a_weight_the_ending_optimizer_shares_with_another_is_named():
     session.close()
     said = _said([r for r in sink.records if "step" in r])
     assert sorted(said) == ["a.bias", "a.weight", "b.bias", "b.weight"]
+
+
+class MixedNet(nn.Module):
+    """Two bfloat16 layers around a float32 LayerNorm."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.a, self.b = nn.Linear(4, 8).to(torch.bfloat16), nn.Linear(8, 2).to(torch.bfloat16)
+        self.norm = nn.LayerNorm(8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.b(self.norm(self.a(x.to(torch.bfloat16)).float()).to(torch.bfloat16)).float()
+
+
+def test_weights_stepped_through_master_copies_outside_the_model_are_named():
+    # Mixed precision by hand: one AdamW holds the LayerNorm's float32 weights and float32 master copies of the
+    # bfloat16 weights, which are not the model's parameters. Each bfloat16 .grad is moved to its master before
+    # the step and the weights are copied back from the masters. The bfloat16 weights are held by no optimizer,
+    # but their gradients went unread: they are named, saying who holds them is not known.
+    torch.manual_seed(0)
+    model = MixedNet()
+    sixteen = [p for p in model.parameters() if p.dtype == torch.bfloat16]
+    masters = [p.detach().float().requires_grad_() for p in sixteen]
+    opt = torch.optim.AdamW([*model.norm.parameters(), *masters], lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    for _ in range(STEPS):
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        for p, master in zip(sixteen, masters):
+            master.grad = p.grad.float()
+            p.grad = None
+        opt.step()
+        opt.zero_grad()
+        with torch.no_grad():
+            for p, master in zip(sixteen, masters):
+                p.copy_(master)
+    session.close()
+    records = [r for r in sink.records if "step" in r]
+    said = _said(records)
+    assert sorted(said) == ["a.bias", "a.weight", "b.bias", "b.weight"]
+    assert all(why.endswith("whether an optimizer holds it is not known (an optimizer that stepped holds tensors "
+                            "that are not this model's parameters), so it may have been changed outside an optimizer")
+               for _, why in said.values())
+    evidence = build_evidence(records)
+    assert evidence["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert evidence["run_state"]["state"] == "degraded"

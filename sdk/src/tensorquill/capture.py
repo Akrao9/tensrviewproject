@@ -2855,7 +2855,8 @@ class Session:
     def _weight_seen_now(self) -> dict[str, Any]:
         """What a weight check keeps for the writer (`_decode`): the ownership and dtypes the record says, the
         16-bit names, and, for `_moved_without_grad` (no record carries them), `holders`, how many optimizers
-        that have stepped hold this model's parameters, and `read_at_step`: the names of the
+        that have stepped hold this model's parameters, `foreign`, whether any of those holds a tensor that is
+        not one of this model's parameters, and `read_at_step`: the names of the
         parameters only the optimizer whose step ends each step holds, when its step is PyTorch's own
         (`_torch_step`) and steps are counted from it (`auto_step`). Gradients are read at that optimizer's step, and a PyTorch optimizer leaves a
         parameter with no `.grad` as it was, so such a parameter that had no gradient there and changed was
@@ -2867,6 +2868,17 @@ class Session:
             holders = sum(1 for owned, _ in list(self._owned.values()) if owned)
         except Exception:  # noqa: BLE001
             holders = 0
+        try:
+            # Whether a stepping optimizer that holds this model's parameters holds any other tensor too (master
+            # copies kept outside the model, another module's weights): then a weight none holds may still be
+            # stepped through such a tensor, and who holds it is not known.
+            foreign = any(
+                id(p) not in self._model_param_ids
+                for optimizer, (owned, _) in list(self._owned.items()) if owned
+                for group in optimizer.param_groups for p in group["params"]
+            )
+        except Exception:  # noqa: BLE001
+            foreign = True
         try:
             lead = self._lead() if self._lead is not None else None
             if self.auto_step and lead is not None and _torch_step(type(lead)):
@@ -2881,7 +2893,7 @@ class Session:
         except Exception:  # noqa: BLE001
             read_at_step = frozenset()
         return {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit,
-                "holders": holders, "read_at_step": read_at_step}
+                "holders": holders, "foreign": foreign, "read_at_step": read_at_step}
 
     def _should_record_grads(self) -> bool:
         # Weight checks need the step's gradient norms, so they also turn gradients on. So does
@@ -3480,9 +3492,15 @@ class Session:
         """Parameters whose weight changed between two weight checks while no gradient was there at any
         step between them that read gradients, by the index of the record of the later check, for
         `grads_not_read`. Where the later check knows which parameters an optimizer that has stepped holds
-        (`optimizer_ownership` "known", under `auto_step`), only those are named: a weight no optimizer holds
-        that changes is moved by the job's own code (an EMA target or codebook, an averaged copy, a decay by
-        hand, a state loaded mid-run), not by a step whose gradient went unread. The reason says no gradient was
+        (`optimizer_ownership` "known", under `auto_step`) and every tensor those optimizers hold is one of this
+        model's parameters, only those are named: a weight no optimizer holds that changes is moved by the job's
+        own code (an EMA target or codebook, an averaged copy, a decay by hand, a state loaded mid-run), not by
+        a step whose gradient went unread. Where an optimizer holds a tensor outside the model (`foreign`:
+        fp32 master copies of 16-bit weights, whose gradients the loop moves there before the step), a weight
+        none holds may be stepped through it, so a changed one is named with the reason that ownership is not
+        known. That names healthy runs too: a session that watches part of what the optimizer trains (one
+        submodule, or a model beside a loss module with weights of its own) and holds a weight changed by the
+        job's own code with no gradient (an EMA copy inside the watched part). The reason says no gradient was
         there when gradients were read: they are read once a step, at the step boundary, which with several
         optimizers is the step of the one that ends each step (the lead), and the reason says so then. That
         holds whether the loop cleared or moved the gradient first or another optimizer stepped on a
@@ -3529,24 +3547,35 @@ class Session:
                     # True whether the loop cleared or moved the gradient first or another optimizer stepped
                     # on a gradient made after the read: gradients are read once a step, at the step of the
                     # optimizer that ends it.
-                    why = f"weight changed, but no gradient was there when gradients were read at steps {since + 1} to {step}"
+                    base = f"weight changed, but no gradient was there when gradients were read at steps {since + 1} to {step}"
+                    why = unknown = base
+                    exempt: set[str] = set()
                     if ownership.get("state") == "known":
                         unheld = set(ownership.get("unheld") or ())
                         # Read at that step at both checks, so through the interval (`_weight_seen_now`).
-                        unheld |= (seen.get("read_at_step") or frozenset()) & (state.get("read_at_step") or frozenset())
+                        exempt = (seen.get("read_at_step") or frozenset()) & (state.get("read_at_step") or frozenset())
                         if seen.get("holders", 0) > 1:
                             why += " (with several optimizers, at the step of the one that ends each step)"
+                        if seen.get("foreign", True):
+                            # A weight no optimizer holds may be stepped through a tensor outside the model.
+                            unknown = base + (
+                                "; whether an optimizer holds it is not known (an optimizer that stepped holds "
+                                "tensors that are not this model's parameters), so it may have been changed "
+                                "outside an optimizer"
+                            )
+                        else:
+                            exempt = exempt | unheld
                     else:
-                        unheld = set()
-                        why += (
+                        unheld = set(names)
+                        unknown = base + (
                             "; whether an optimizer holds it is not known "
                             f"({ownership.get('reason', 'no optimizer ownership recorded')}), "
                             "so it may have been changed outside an optimizer"
                         )
                     moved = {
-                        name: why for name, row in zip(names, rows)
+                        name: (unknown if name in unheld else why) for name, row in zip(names, rows)
                         if row[3] == 0 and name not in state["had"] and name not in said
-                        and name not in self._grad_why_written and name not in unheld
+                        and name not in self._grad_why_written and name not in exempt
                     }
                     if moved:
                         said.update(moved)
