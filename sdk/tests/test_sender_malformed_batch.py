@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -185,6 +186,33 @@ def test_a_different_outage_after_the_malformed_line_still_gets_the_generic_line
     assert sender.close(timeout=5.0) is True
     assert server.stored == [*A, *B]
 
+
+def test_last_error_is_set_once_already_read_never_the_raw_error_first(tmp_path: Path, server, monkeypatch):
+    """The sender works out what a failure is (here a malformed batch) before it sets `last_error`, so a reader never
+    sees the raw ArrowInvalid in between. Until Dec 4, 2026 it set the raw error first and replaced it, and a test that
+    read `last_error` in that moment failed about 1 time in 10; with a 0.3 s pause in the reading, every time."""
+    real = FlightSender._malformed
+
+    def slow(self, error):
+        time.sleep(0.3)
+        return real(self, error)
+
+    monkeypatch.setattr(FlightSender, "_malformed", slow)
+    path = tmp_path / "run-a.rank0.jsonl"
+    sender = FlightSender(path, server.endpoint, "run-a", 0, batch_seconds=0.05, poll_seconds=0.02, backoff_cap=0.2)
+    server.senders.append(sender)
+    append(path, [record(step) for step in A])
+    wait_for(lambda: (read_binding(offset_path(path)) or {}).get("offset") == path.stat().st_size)
+    append(path, [record(step) for step in B])
+    seen: set[str] = set()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        seen.add(type(sender.last_error).__name__)
+        time.sleep(0.005)
+    assert server.seen(B) >= 2
+    assert seen <= {"NoneType", "MalformedBatch"} and "MalformedBatch" in seen, seen
+    server.refusing.clear()
+    assert sender.close(timeout=5.0) is True
 
 def test_the_sdks_copy_of_the_servers_malformed_batch_message_is_the_servers():
     source = (Path(__file__).resolve().parents[2] / "server" / "src" / "ingest.rs").read_text(encoding="utf-8")

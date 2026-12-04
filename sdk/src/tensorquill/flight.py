@@ -1802,25 +1802,22 @@ class FlightSender:
                 self._stream()
                 return
             except BaseException as error:  # noqa: BLE001  the stream must never raise into training
-                self.last_error = _without_traceback(error)
+                # What the failure is, worked out first and set once: a reader of `last_error` (a test, a close on
+                # another thread) never sees the raw error that one of the readings below replaces.
+                found: BaseException = _without_traceback(error)
                 if self.refused_batches != refused and self.last_refused is not None:
                     # RS10: the stream ended because the server refused a batch for good, and said so.
                     named = self.last_refused
                     column = f" (column {named['column']!r})" if named.get("column") else ""
-                    self.last_error = BatchRefused(
+                    found = BatchRefused(
                         f"the server refused bytes {named['start_byte_offset']} to {named['end_byte_offset']} for good"
                         f"{column}, {self.refused_batches} batch(es) so far; the stream goes on from byte "
                         f"{named['end_byte_offset']} ({self._scrub(str(error))[:200]})"
                     )
                 older = self._older(error)
-                if older is not None:
-                    self.last_error = older
                 malformed = self._malformed(error) if older is None else None
-                if malformed is not None:
-                    self.last_error = malformed
                 refused_run = self._run_id_refused(error) if older is None and malformed is None else None
-                if refused_run is not None:
-                    self.last_error = refused_run
+                self.last_error = older or malformed or refused_run or found
                 self._note_stream_end(error)
                 if refused_run is not None:
                     # A refusal for good: no stream of this sender can be taken, so it stops here, said once, and
