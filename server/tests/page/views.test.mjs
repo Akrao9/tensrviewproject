@@ -146,6 +146,29 @@ export const tests = {
     check(target.querySelector(".ribbon-caption").textContent.startsWith("Every stored step judged."), "the fresh incident's caption");
     incidentView.stale(target, stale);
     assertLastKnown(target, "incident");
+
+    // A router's incident: its heatmap and its series (the router's token entropy) say last known, with no mark.
+    server.bodies["./v1/runs/r/incidents"] = { incidents: [{ rank: 0, kind: "routing_entropy_collapse", class: "anomaly", step: 4, router: "g",
+      n_experts: 2, baseline: 0.9, share: 0.3 }] };
+    server.bodies = { "./v1/runs/r/ranks/0/router": null, ...server.bodies };
+    server.bodies["./v1/runs/r/ranks/0/router"] = { router: "g", experts: 2, from_step: 0, to_step: 10, width: 5, downsampled: true, of: 10,
+      left_out: 0, first_left_out: null, columns: [{ first: 0, last: 4, steps: 5, no_tokens: 0, tokens: [5, 5], low: [0.5, 0.5], high: [0.5, 0.5] },
+        { first: 5, last: 9, steps: 5, no_tokens: 0, tokens: [9, 1], low: [0.8, 0.1], high: [0.95, 0.2] }] };
+    target = element("div");
+    const routerKey = L.incidentKeys(server.bodies["./v1/runs/r/incidents"].incidents)[0];
+    await incidentView.render(target, { view: "incident", run: "r", key: routerKey }, STAND_IN_CTX, false);
+    const summaryLines = () => target.querySelectorAll(".heatmap-summary li").map((li) => li.textContent);
+    check(summaryLines()[0].startsWith("Router g: 2 experts"), "the fresh heatmap's summary: " + summaryLines()[0]);
+    check(target.querySelector(".chart-note").textContent.startsWith("The shaded band"), "the fresh series note");
+    incidentView.stale(target, stale);
+    assertLastKnown(target, "router incident");
+    check(summaryLines()[0].startsWith("Last known, read 30 s ago: Router g"), "the heatmap's summary as last known: " + summaryLines()[0]);
+    check(target.querySelector("canvas.heatmap-canvas").getAttribute("aria-label").startsWith("Last known"), "the heatmap's label as last known");
+    check(target.querySelector(".chart-note").textContent.startsWith("Last known, read 30 s ago: The shaded band"),
+      "the series note as last known: " + target.querySelector(".chart-note").textContent);
+    check(target.querySelectorAll(".heatmap-summary [data-last-known]").length === 1 && target.querySelectorAll(".chart-note[data-last-known]").length === 1,
+      "their age is brought up to date each second");
+    serveRun();
   },
 
   async "after the server comes back with unchanged data the view is drawn whole again and the trouble line cleared"() {
@@ -370,6 +393,7 @@ export const tests = {
     ];
     answers[2] = answers[0];
     const asked = [];
+    const before = globalThis.fetch;
     globalThis.fetch = async (path) => {
       asked.push(path);
       const answer = answers[asked.length - 1];
@@ -401,7 +425,7 @@ export const tests = {
     check(part.querySelectorAll(".heatmap-summary li").length === 0 && part.querySelectorAll(".heatmap-legend li").length === 0,
       "no summary or legend of an earlier read stays under a failed one");
     heat.release();
-    delete globalThis.fetch;
+    globalThis.fetch = before;
   },
 
   "the heatmap's file holds no words of its own: every string in it is a name, a token or the failed read's words"() {

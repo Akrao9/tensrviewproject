@@ -90,6 +90,8 @@ export function routerHeatmap(part, options) {
   let range = { first: extent.first, last: extent.last };
   let geometry = null;
   let lastWidth = 0;
+  // While the page's latest read failed: the view's logic.lastKnown, through which the summary and the label are said.
+  let known = null;
 
   function paint() {
     if (!matrix || !Number.isFinite(matrix.experts) || !canvas.getContext) return;
@@ -181,8 +183,10 @@ export function routerHeatmap(part, options) {
 
   function words() {
     legend.replaceChildren(...heatmapLegend(dark()).map((item) => h("li", null, swatch(item), h("span", null, item.label))));
-    summary.replaceChildren(...heatmapSummary(matrix, spec).map((line) => h("li", null, line)));
-    canvas.setAttribute("aria-label", heatmapLabel(spec.router, range));
+    const lines = heatmapSummary(matrix, spec);
+    if (known) lines[0] = known.lead(lines[0]);
+    summary.replaceChildren(...lines.map((line) => h("li", null, line)));
+    canvas.setAttribute("aria-label", known ? known.lead(heatmapLabel(spec.router, range)) : heatmapLabel(spec.router, range));
   }
 
   on(canvas, "mousemove", (event) => {
@@ -232,6 +236,11 @@ export function routerHeatmap(part, options) {
 
   return {
     draw,
+    // Says what is drawn as last known (the view's logic.lastKnown), until the view is drawn again.
+    stale(lastKnownOf) {
+      known = lastKnownOf;
+      if (matrix) words();
+    },
     release() {
       seq += 1;
       if (observer) observer.disconnect();

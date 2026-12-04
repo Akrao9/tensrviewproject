@@ -325,7 +325,14 @@ let lastDrawn = null;
 // ribbon's caption) is said as last known (logic.lastKnown). The shell draws the read line.
 export function stale(target, info) {
   if (!lastDrawn) return;
-  ribbonCaption(target, lastDrawn.data, lastKnown(info, Date.now()));
+  const known = lastKnown(info, Date.now());
+  ribbonCaption(target, lastDrawn.data, known);
+  // The router's heatmap and the series' note say they are what was last read.
+  if (mount && mount.heat) mount.heat.stale(known);
+  for (const note of target.querySelectorAll(".chart-note")) {
+    if (!note.hasAttribute("data-fresh")) note.setAttribute("data-fresh", note.textContent);
+    note.replaceChildren(known.lead(note.getAttribute("data-fresh")));
+  }
   markLastKnown(target);
   for (const line of target.querySelectorAll(".freshness")) drawFreshness(line, { failing: true, lastGood: info && info.lastGood });
 }
