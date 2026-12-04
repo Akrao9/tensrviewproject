@@ -4340,7 +4340,11 @@ class _Tail:
 
     `records` holds the training records read; the scalar-only records are set apart as they are
     read, into `scalars` (WAVE_AL_CONTRACT.md section 4.6), so the watcher judges the training
-    records alone. A store's `scalars-*` objects are not listed here."""
+    records alone. A store's `scalars-*` objects are not listed here.
+
+    A record whose identity is not valid (`MalformedRecordError`) is raised by `poll` once the records
+    read before it in that poll are in `records` (Dec 4, 2026; before, they were dropped with it), so
+    the watcher can judge them and say that nothing from that line on is judged."""
 
     CHECKED_BYTES = 4096  # at the start of a `.jsonl` file, and before the end of what was read
 
@@ -4358,6 +4362,8 @@ class _Tail:
         self._head = b""  # the first bytes read, and the last ones
         self._last = b""
         self.left_out = 0  # whole lines that were not a JSON object (lane U7, Nov 19, 2026)
+        # A record whose identity is not valid met by this poll: the records before it are taken, and `poll` raises it.
+        self._refusal: MalformedRecordError | None = None
         self.restarts = 0  # how often what was read was read again from the start
         self._lines = 0  # the lines of the `.jsonl` file read so far: a refusal names the next ones by number
         # A gzip file's bytes read so far, `[0, _offset)`, as one SHA-256 (`_poll_gzip`, `_rewritten_gzip`).
@@ -4377,6 +4383,7 @@ class _Tail:
         self._head = self._last = b""
         self.left_out = 0
         self._lines = 0
+        self._refusal = None
         self._digest = hashlib.sha256()
         self._stalled = None
         self.restarts += 1
@@ -4533,7 +4540,11 @@ class _Tail:
                 except ValueError:
                     record = None
                 if isinstance(record, dict):
-                    check_identity(record, in_file(self.source, number))
+                    try:
+                        check_identity(record, in_file(self.source, number))
+                    except MalformedRecordError as error:
+                        self._refusal = error  # the lines before it are taken (`poll`)
+                        break
                     new.append(record)
                 else:
                     self.left_out += 1  # a cut member, or a line torn inside one: counted, and said
@@ -4562,7 +4573,11 @@ class _Tail:
             for part in parts:
                 if part not in self._seen:  # a part is written once and never changed
                     stat = self._stat(part)
-                    new.extend(_checked_part(part))  # each row's identity (section 1)
+                    try:
+                        new.extend(_checked_part(part))  # each row's identity (section 1)
+                    except MalformedRecordError as error:
+                        self._refusal = error  # the parts before it are taken (below)
+                        break
                     self._seen.add(part)
                     self._stats[part] = stat if stat is not None else (-1, -1, -1)
         elif self.source.exists() and is_gzip_records(self.source):
@@ -4589,9 +4604,14 @@ class _Tail:
                     except ValueError:
                         record = None
                     if isinstance(record, dict):
-                        # Checked as it is read, once (section 1): a record not valid refuses the file,
-                        # and the watcher writes and replaces nothing for it.
-                        check_identity(record, in_file(self.source, number))
+                        # Checked as it is read, once (section 1): a record not valid refuses the file. The
+                        # lines before it are taken and `poll` raises it, and the watcher says that nothing
+                        # from it on is judged (`watch`).
+                        try:
+                            check_identity(record, in_file(self.source, number))
+                        except MalformedRecordError as error:
+                            self._refusal = error
+                            break
                         new.append(record)
                     else:
                         self.left_out += 1  # a line torn by a killed process: counted, and said
@@ -4607,6 +4627,9 @@ class _Tail:
         new, scalar_only = set_apart_scalars(new)
         self.records.extend(new)
         self.scalars.extend(scalar_only)
+        refused, self._refusal = self._refusal, None
+        if refused is not None:
+            raise refused  # after the records before it were taken: the watcher judges those (`watch`)
         # A scalar-only line changes no evidence (the watcher judges the training records), so it
         # alone is not news to the watcher.
         return bool(new) or restarted
@@ -7127,6 +7150,13 @@ def watch(
     `output` names the file; `on_update` still gets the full evidence.
     `trigger` (a `trigger.Trigger`) fires once for each new incident: it is told of every look
     and handed each evidence written, and never raises into the watcher.
+
+    A record whose identity is not valid (`MalformedRecordError`) at the first look is raised and nothing is
+    written, as `build_evidence` refuses the file. Met by a later look, once an evidence file was written (Dec 4,
+    2026): the records before it are judged, the evidence file is replaced by one whose `not_checked` holds a
+    `records` entry with the refusal's words (`_unread_entry`: every kind judged from a rank's records
+    `unavailable`, the run `degraded`), `on_update` and `trigger` are handed it, and the error is then raised, so the
+    watcher ends as a single look does. Before, the earlier evidence file was left, reading as it did.
     """
     # Said before the first look, not at the first rebuild hours into a run: an option `build_evidence` does not take
     # (`server_binary`, which went with the Rust detectors, among them) as Python says it of a call, and then the
@@ -7222,6 +7252,7 @@ def watch(
 
             look: dict[str, Any] | None = None
             report_look: dict[str, Any] | None = None
+            refused: MalformedRecordError | None = None  # a record the tail could not take (below)
             in_grace = False
             if folder is not None:
                 look = read_server_report(folder, **thresholds)
@@ -7270,20 +7301,27 @@ def watch(
                 run_id = str(report.get("run_id") or source.name)
                 path = Path(output) if output else Path(f"{run_id}.evidence.json")
             else:
-                grown = tail.poll()
-                if picked_rank is None and default_rank is not None:
-                    ranks_seen = {int(r.get("rank", 0)) for r in tail.records}
-                    if len(ranks_seen) > 1:
-                        picked_rank = default_rank
-                        others_seen |= ranks_seen
-                        tail = _Tail(source, picked_rank)
-                        memo = _Incremental() if _INCREMENTAL_WATCH else None
-                        grown = tail.poll()
-                        folder = _rank_folder(source, picked_rank) if server_reports else None
-                        emitted = None
-                        emitted_grace = None
-                        waiting_since, was_current, last_current_report = None, False, None
-                        adopted = {}
+                try:
+                    grown = tail.poll()
+                    if picked_rank is None and default_rank is not None:
+                        ranks_seen = {int(r.get("rank", 0)) for r in tail.records}
+                        if len(ranks_seen) > 1:
+                            picked_rank = default_rank
+                            others_seen |= ranks_seen
+                            tail = _Tail(source, picked_rank)
+                            memo = _Incremental() if _INCREMENTAL_WATCH else None
+                            grown = tail.poll()
+                            folder = _rank_folder(source, picked_rank) if server_reports else None
+                            emitted = None
+                            emitted_grace = None
+                            waiting_since, was_current, last_current_report = None, False, None
+                            adopted = {}
+                except MalformedRecordError as error:
+                    if written is None:
+                        raise  # as a single look: nothing is judged and no evidence file is written
+                    # The evidence file this watcher wrote is replaced by one that judges the records before the
+                    # line and says nothing from it on is judged, and the watcher then ends as a single look does.
+                    refused, grown = error, True
                 # The end marker appears after the last record: its arrival alone is news.
                 ended = read_end_marker(source) if is_records_path(source) else None
                 # The thresholds taken from the rank's report are part of it (wave AF-W, the author's
@@ -7292,7 +7330,7 @@ def watch(
                 # the next record, and the file showed the run under the thresholds no longer in force.
                 seen = ("python", look and look["state"], stamp, other_stamp, ended and ended["state"],
                         json.dumps(adopted, sort_keys=True, default=str))
-                if not tail.records:
+                if not tail.records and refused is None:
                     # The rank this watcher locked onto has no record yet while others do: said
                     # once for each set of ranks seen, since nothing is written for it until it
                     # has one (DET-12, Nov 19, 2026: it wrote nothing and said nothing).
@@ -7312,7 +7350,8 @@ def watch(
                 evidence = _build_evidence(
                     tail.records, memo, identity_checked=True,  # the tail checked each as it read it
                     **{"run_manifest": source, "records_file": source, **build_options, **here,
-                       **({"watchdog": status_file} if status_file else {})}
+                       **({"watchdog": status_file} if status_file else {})},
+                    unread_from=_unread_entry(refused) if refused is not None else None,
                 )
                 if look is not None:
                     evidence["detection"] = {**_detection(look, "python", picked_rank),
@@ -7340,8 +7379,11 @@ def watch(
             if on_update is not None:
                 on_update(evidence, written)
             if trigger is not None:
-                own = _own_rank(folder) if report_look is not None else tail.records[0].get("rank", 0)
+                own = (_own_rank(folder) if report_look is not None
+                       else tail.records[0].get("rank", 0) if tail.records else picked_rank or 0)
                 trigger.look(evidence, written, rank=own)
+            if report_look is None and refused is not None:
+                raise refused
     try:
         run_looks()
     except KeyboardInterrupt:
@@ -8961,6 +9003,18 @@ def watch_all_ranks(
     except KeyboardInterrupt:
         pass
     return written
+
+
+# The `not_checked` entry of a watcher's evidence once its source holds a record whose identity is not valid.
+UNREAD_RECORD_CHECK = "records"
+
+
+def _unread_entry(error: MalformedRecordError) -> dict[str, Any]:
+    """The `not_checked` entry `watch` writes when a later look meets a record whose identity is not valid: every
+    kind judged from a rank's records (`KIND_INPUTS`) is `unavailable`, with the refusal's own words (the field, the
+    value and the line), so the run reads degraded and never healthy over a line that could not be read."""
+    return {"check": UNREAD_RECORD_CHECK, "kinds": [kind for kind in INCIDENT_CLASSES if kind in KIND_INPUTS],
+            "reason": f"{error}; nothing from that record on is judged"}
 
 
 def default_evidence_path(source: Path, records: list[dict[str, Any]]) -> Path:
@@ -11491,12 +11545,15 @@ def _build_evidence(
     below_precision: str = BELOW_PRECISION_SHOWN,
     identity_checked: bool = False,
     judge: "RankJudge | None" = None,
+    unread_from: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """`build_evidence`, with the states of the detectors that read every record kept in `memo` when
     one is given (`watch`), and else in a state made for this read (lane AD11).
     `identity_checked` says the records handed in were checked already (`watch`: its `_Tail` checks
     each as it reads it), so they are copied and not checked again. `judge` is a `RankJudge` whose
-    records are the source (`RankJudge.evidence`): nothing is read, and its rules' states are used."""
+    records are the source (`RankJudge.evidence`): nothing is read, and its rules' states are used.
+    `unread_from` (`watch`, `_unread_entry`) is a `not_checked` entry for a line the source holds that could not be
+    read: it is listed, and every kind it names reads `unavailable` with its reason."""
     _detectors_option(detectors)
     # Refused here before anything is read.
     check_thresholds(overload_threshold=overload_threshold, drift_tolerance=drift_tolerance,
@@ -11554,6 +11611,8 @@ def _build_evidence(
     ruled = judge._ruled()
     samples, incidents, not_checked, rank_checks = (
         ruled["samples"], ruled["incidents"], ruled["not_checked"], ruled["rank_checks"])
+    if unread_from is not None:
+        not_checked = [*not_checked, dict(unread_from)]
     tensor_entries = ruled["tensors"]
     routers, expert_count, router_top_k = ruled["routers"], ruled["expert_count"], ruled["router_top_k"]
     parts = judge._parts()
@@ -11656,6 +11715,13 @@ def _build_evidence(
             "silent_floor_seconds", "critical_seconds",
         ) if k in status}, **_clock_said(status)}} if status else {}),
     }
+    if unread_from is not None:
+        # Each kind it names, as `kind_checks` makes a kind a `not_checked` entry names, with its counts as they were.
+        for kind in unread_from.get("kinds") or ():
+            check = rank_checks.get(kind)
+            if isinstance(check, Mapping) and check.get("value") != "unavailable":
+                rank_checks[kind] = _unavailable(unread_from, **{key: check[key] for key in (
+                    "records", "records_needed", "enough_history", "needs") if key in check})
     others = other_kind_checks(
         status=status, status_expected=status_expected, not_checked=not_checked,
         flight_recorder=flight_recorder is not None, traincheck=traincheck is not None,
@@ -13387,7 +13453,9 @@ def main() -> None:
     """`python -m tensorquill` and the `tensorquill` console script. An input holding a record whose
     identity field is not valid (`MalformedRecordError`, WAVE_AF_CONTRACT.md, section 1) ends the
     command with status 2 and one line, `tensorquill: error: <what, and where>`, and no traceback,
-    with either engine and for every verb: nothing was judged and no evidence file was written."""
+    for every verb: nothing was judged and no evidence file was written, except by `--watch` after its first
+    write, which first replaces its evidence file with one that says nothing from that record on is judged
+    (`watch`)."""
     try:
         _main()
     except MalformedRecordError as error:

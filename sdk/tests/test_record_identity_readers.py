@@ -3,8 +3,8 @@
 
 The check is lane F's `identity.check`; the readers call it where records are loaded, before any
 detector runs. A refusal is one named error,
-`MalformedRecordError`, that says the field, the value and where. No evidence file is written or
-replaced. The command line exits with status 2 and one line, `tensorquill: error: ...`. The MCP
+`MalformedRecordError`, that says the field, the value and where. No evidence file is written; a
+watcher that wrote one replaces it with one that judges nothing from that record on (Dec 4, 2026). The command line exits with status 2 and one line, `tensorquill: error: ...`. The MCP
 tools that read records answer a `ToolError` with the error's text, and the server answers the
 next call. `runs.discover_runs` and `list_runs` do not raise.
 """
@@ -137,7 +137,9 @@ def test_the_watcher_refuses_and_writes_nothing(tmp_path):
     assert not out.exists()
 
 
-def test_the_watcher_leaves_the_last_evidence_as_it_was_when_a_bad_line_arrives(tmp_path):
+def test_the_watcher_replaces_the_last_evidence_with_one_not_checked_from_a_bad_line_and_raises(tmp_path):
+    """Since Dec 4, 2026 (before, the last evidence was left as it was, reading healthy over the line): the
+    records before the line are judged and nothing from it on (test_watch_malformed_later_line.py)."""
     path = tmp_path / "r.jsonl"
     path.write_text(lines([good(step) for step in range(5)]))
     out = tmp_path / "out.json"
@@ -145,13 +147,18 @@ def test_the_watcher_leaves_the_last_evidence_as_it_was_when_a_bad_line_arrives(
 
     def update(evidence, where):
         written.append(where.read_bytes())
-        with path.open("a") as file:
-            file.write(lines([good(5), {**good(6), "rank": -3}]))
+        if len(written) == 1:
+            with path.open("a") as file:
+                file.write(lines([good(5), {**good(6), "rank": -3}]))
 
     with pytest.raises(MalformedRecordError) as raised:
         ev.watch(path, out, interval=0.0, polls=3, on_update=update)
     assert raised.value.field == "rank" and raised.value.where == f"{path}, line 7"
-    assert len(written) == 1 and out.read_bytes() == written[0]
+    assert len(written) == 2 and out.read_bytes() == written[1]
+    left = json.loads(written[1])
+    assert [(item["check"], item["reason"]) for item in left["not_checked"]] == [
+        ("records", f"{raised.value}; nothing from that record on is judged")]
+    assert left["run_state"]["state"] == "degraded" and left["kind_checks"]["repeated_steps"]["records"] == 6
 
 
 def test_the_watch_command_exits_2_with_one_line(tmp_path):
