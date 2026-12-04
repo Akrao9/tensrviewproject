@@ -1953,8 +1953,13 @@ class FlightSender:
         the error itself or behind another, as `_older` reads them), else None. Never raises."""
         try:
             life = self._life or {}
-            texts = [f"{error}", f"{life.get('ack_error') or ''}", f"{life.get('close_error') or ''}"]
-            found = next((text for text in texts if RUN_ID_REFUSED in text), None)
+            # The text and the status the server sends it with, INVALID_ARGUMENT: the same words under another status
+            # (an UNAVAILABLE or INTERNAL that quotes them) are no refusal for good, and are retried.
+            texts = [(f"{error}", error), (f"{life.get('ack_error') or ''}", None),
+                     (f"{life.get('close_error') or ''}", None)]
+            found = next((text for text, raised in texts if RUN_ID_REFUSED in text
+                          and _grpc_status_name(text, raised if raised is not None else ValueError()) == "INVALID_ARGUMENT"),
+                         None)
             if found is None:
                 return None
             reason = found[found.index(RUN_ID_REFUSED):].splitlines()[0].split(". gRPC client debug context")[0]

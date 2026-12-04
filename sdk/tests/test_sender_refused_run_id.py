@@ -107,3 +107,49 @@ def test_a_session_with_a_run_id_the_server_refuses_trains_on_and_keeps_its_file
     said = capfd.readouterr().err
     assert said.count(SERVER_SAID) == 1, said
     assert said.count("refused run ID") == 1, said
+
+
+class _SaysTheWords:
+    """A stand-in server that ends every stream at its first message with the server's run ID refusal under `status`:
+    "invalid" (INVALID_ARGUMENT, as the server sends it), "unavailable" or "internal"."""
+
+    def __new__(cls, status: str):
+        import pyarrow.flight as pa_flight
+
+        errors = {"invalid": lambda text: __import__("pyarrow").ArrowInvalid(text),
+                  "unavailable": pa_flight.FlightUnavailableError, "internal": pa_flight.FlightInternalError}
+
+        class Server(pa_flight.FlightServerBase):
+            def __init__(self) -> None:
+                super().__init__("grpc://127.0.0.1:0")
+                self.streams = 0
+
+            def do_put(self, context, descriptor, reader, writer):
+                self.streams += 1
+                raise errors[status](flight.RUN_ID_REFUSED + ", and at most 255 bytes")
+
+        server = Server()
+        import threading
+
+        threading.Thread(target=server.serve, daemon=True).start()
+        return server
+
+
+@pytest.mark.parametrize("status", ["invalid", "unavailable", "internal"])
+def test_only_invalid_argument_with_the_words_stops_the_sender(tmp_path, status):
+    """The words alone do not stop the sender: under UNAVAILABLE or INTERNAL it retries as for any outage."""
+    server = _SaysTheWords(status)
+    try:
+        path = tmp_path / "w.rank0.jsonl"
+        _lines(path, "w", range(3))
+        sender = FlightSender(path, f"grpc://127.0.0.1:{server.port}", "w", 0, backoff_base=0.02, backoff_cap=0.05)
+        time.sleep(1.5)
+        if status == "invalid":
+            assert not sender._thread.is_alive() and isinstance(sender.last_error, RunIdRefused)
+            assert server.streams == 1
+        else:
+            assert sender._thread.is_alive() and not isinstance(sender.last_error, RunIdRefused)
+            assert server.streams > 3, server.streams
+        assert sender.close(timeout=0.5) is False
+    finally:
+        server.shutdown()
