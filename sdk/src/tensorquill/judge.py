@@ -1036,7 +1036,8 @@ def _regular(part: Path) -> None:
     """Raise `OSError` unless the part is a regular file, looked at without opening it (`stat`): a folder of a
     part's name reads as no record, and a FIFO's open waits for a writer with no limit. `_open_part` asks this
     first, and every part is opened through it: by `Judge._read` (each part fed, the first look's, a rebuild's, and
-    a rank left alone that is read for its run's object, `_read_records`) and by a rebuild's footer read."""
+    a rank left alone that is read for its run's object, `_read_records`) and by a rebuild's footer read
+    (`_read_footer`); the first through `_part_buffer`."""
     found = os.stat(part)
     if not stat.S_ISREG(found.st_mode):
         raise OSError(f"{part.name} is not a regular file")
@@ -1044,7 +1045,7 @@ def _regular(part: Path) -> None:
 
 def _open_part(part: Path) -> Any:
     """A part opened for reading after `_regular`, and opened so that it cannot wait (`O_NONBLOCK`, which a regular
-    file ignores), its own kind checked again on what was opened: the file a rebuild reads the footer of."""
+    file ignores), its own kind checked again on what was opened: the file `_part_buffer` and `_read_footer` read."""
     _regular(part)
     descriptor = os.open(part, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     try:
@@ -1056,16 +1057,58 @@ def _open_part(part: Path) -> Any:
         raise
 
 
+def _part_buffer(part: Path) -> Any:
+    """The whole of a part, read from the file `_open_part` opened into memory pyarrow allocated, as a
+    `pyarrow.BufferReader`: pyarrow is handed no Python object when a part is read.
+
+    Handed a Python file object, pyarrow reads it from its own I/O threads, and one of them often lets go of the file
+    only after `read_table` has returned: in 71 of 300 reads in Linux (arm64) and 99 of 300 on macOS (pyarrow
+    26.0.1, Python 3.12, Dec 4, 2026). Letting go takes the GIL, and a thread that asks for the GIL while the
+    interpreter is finalizing is ended by CPython before 3.14 with pthread_exit, which glibc carries out by unwinding
+    the thread's stack; the unwinding meets a C++ destructor and the process aborts ("terminate called without an
+    active exception", SIGABRT). A Python 3.12 process in a Linux container that exited right after a
+    `read_table` of a file object aborted in 156 of 300 runs; the same read from this buffer aborted in none of
+    200. A `pyarrow.py_buffer` over the bytes read is not enough (17 of 200): pyarrow lets go of the bytes object
+    from its threads too. On macOS the same exit hung instead (13 of 30 runs still there after 15 s; none of 30
+    from this buffer). `python -m tensorquill serve` ends that way when a stop signal lands while the judge reads a
+    part."""
+    import pyarrow as pa
+
+    with _open_part(part) as opened:
+        size = os.fstat(opened.fileno()).st_size
+        buffer = pa.allocate_buffer(size)
+        got = 0
+        with memoryview(buffer) as view:
+            while got < size:
+                with view[got:] as rest:
+                    read = opened.readinto(rest)
+                if not read:
+                    break
+                got += read
+    return pa.BufferReader(buffer if got == size else buffer.slice(0, got))
+
+
+def _read_footer(part: Path) -> None:
+    """Raise unless the part's footer can be read: what a rebuild asks of each part before it judges any. Read from the
+    open file itself, not through `_part_buffer`: `read_metadata` reads the file in the calling thread and holds
+    nothing of it once it returns (no abort in 200 processes that exited right after it, in a Linux container on
+    Dec 4, 2026, where a `read_table` of the file aborted 77 of 200), and only the footer is read."""
+    import pyarrow.parquet as pq
+
+    with _open_part(part) as opened:
+        pq.read_metadata(opened)
+
+
 def _read_records(part: Path) -> list[dict[str, Any]]:
     """A part's records, read as `evidence._checked_part` reads them (each row's identity checked, named by the part
-    and its row), from the file object `_open_part` opened: no reading of a part opens it by its path, so a part
-    put in place as a FIFO between the check and the open cannot make the read wait, whatever pyarrow does."""
+    and its row), from the file object `_open_part` opened, through `_part_buffer`: no reading of a part opens it
+    by its path, so a part put in place as a FIFO between the check and the open cannot make the read wait, whatever
+    pyarrow does."""
     import pyarrow.parquet as pq
 
     from .flight import row_to_record
 
-    with _open_part(part) as opened:
-        table = pq.read_table(opened)
+    table = pq.read_table(_part_buffer(part))
     rows = [row_to_record(row) for row in table.to_pylist()]
     for index, record in enumerate(rows):
         _ev.check_identity(record, _ev.in_part(part, index))
@@ -1364,10 +1407,7 @@ class Judge:
             if self._waits(state, part, name):
                 break
             try:
-                import pyarrow.parquet as pq
-
-                with _open_part(part) as opened:
-                    pq.read_metadata(opened)
+                _read_footer(part)
             except Exception as error:
                 self._wait_at(run, rank, state, part, name, error, "read")
                 break
