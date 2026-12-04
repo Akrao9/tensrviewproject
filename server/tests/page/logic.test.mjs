@@ -158,8 +158,8 @@ export const tests = {
     equal(L.seriesFor({ kind: "loss_scale_trouble" }).kind, "grad_scale");
     equal(L.seriesFor({ kind: "input_starvation" }).kind, "data_wait");
     equal(L.seriesFor({ kind: "resume_lr_change" }).kind, "lr");
-    for (const kind of ["routing_entropy_collapse", "attention_collapse", "memory_growth", "job_stalled", "repeated_steps",
-      "gpu_throttled", "collective_hang", "replica_activation_mismatch", "unheard_of"]) {
+    for (const kind of ["routing_entropy_collapse", "attention_collapse", "job_stalled", "repeated_steps",
+      "collective_hang", "replica_activation_mismatch", "unheard_of"]) {
       const spec = L.seriesFor({ kind, step: 1 });
       if (!spec.none || spec.kind) throw new Error(kind + " should have no series: " + JSON.stringify(spec));
     }
@@ -167,6 +167,102 @@ export const tests = {
       const spec = L.seriesFor({ kind, step: 1 });
       if (!spec.none && !spec.kind) throw new Error(kind + ": neither a series nor why not");
     }
+  },
+
+"the series of the readings in the records' own fields, each in its own unit"() {
+    const collapse = L.seriesFor({ kind: "routing_entropy_collapse", router: "blk.3.gate", baseline: 0.8, n_experts: 8, share: 0.2 });
+    equal([collapse.kind, collapse.name, collapse.rule.label], ["token_entropy", "blk.3.gate", "baseline"]);
+    if (Math.abs(collapse.rule.value - 0.8 * Math.log(8)) > 1e-12) throw new Error("the baseline is a share of ln 8: " + collapse.rule.value);
+    equal(L.seriesFor({ kind: "routing_entropy_collapse", router: "r", baseline: 0.8 }).rule, null);
+    equal(L.seriesFor({ kind: "attention_collapse", modules: [{ module: "blk.0.attn", baseline: 0.7 }] }),
+      { kind: "attention", name: "blk.0.attn.entropy_share", label: "Attention entropy share (mean over heads) of blk.0.attn", rule: { value: 0.7, label: "baseline" } });
+    equal(L.seriesFor({ kind: "attention_logit_growth", modules: [{ module: "a" }] }).name, "a.max_logit");
+    equal([L.seriesFor({ kind: "memory_growth" }).kind, L.seriesFor({ kind: "memory_growth" }).name], ["memory", "allocated"]);
+    equal(L.seriesFor({ kind: "memory_pressure", total: 80 }).rule, { value: 80, label: "device memory" });
+    equal(L.seriesFor({ kind: "allocator_retries" }).name, "alloc_retries");
+    equal([L.seriesFor({ kind: "gpu_throttled" }).kind, L.seriesFor({ kind: "gpu_throttled" }).name], ["gpu", "sm_clock_mhz"]);
+    equal(L.seriesFor({ kind: "hardware_errors" }).name, "ecc_uncorrected");
+    if (!L.seriesFor({ kind: "routing_entropy_collapse" }).none) throw new Error("no router, no series");
+    if (!L.seriesFor({ kind: "attention_uniform", modules: [] }).none) throw new Error("no module, no series");
+  },
+
+  "the router an incident names, and its experts numbered from 1"() {
+    equal(L.routerFor({ kind: "moe_imbalance", router: "r", overloaded: [5, 2], dead: [7, 2] }), { router: "r", named: [2, 5, 7], note: null });
+    if (!L.routerFor({ kind: "moe_imbalance", overloaded: [1] }).none) throw new Error("no router named");
+    const starved = L.routerFor({ kind: "starved_experts", experts: [{ router: "a", expert: 3 }, { router: "b", expert: 1 }, { router: "a", expert: 1 }, { router: null, expert: 2 }] });
+    equal([starved.router, starved.named], ["a", [1, 3]]);
+    if (!starved.note.startsWith("2 starved experts of other routers")) throw new Error(starved.note);
+    if (!L.routerFor({ kind: "starved_experts", experts: [{ router: null, expert: 2 }] }).none) throw new Error("no router of the experts");
+    const entropy = L.routerFor({ kind: "routing_entropy_collapse", router: "g" });
+    equal([entropy.router, entropy.named], ["g", []]);
+    if (!/token's routing entropy/.test(entropy.note)) throw new Error(entropy.note);
+    equal(L.routerFor({ kind: "grad_spike" }), null);
+    equal(L.routerQuery("a b&c", { from: 10.5, to: 99.2, points: 9000 }), "name=a%20b%26c&from_step=10&to_step=100&points=2000");
+    equal(L.routerQuery("r", { points: 1 }), "name=r&points=5");
+  },
+
+  "a cell shows the step farthest from an even share, and none of a step's tokens as the far end"() {
+    const column = { steps: 100, tokens: [100, 100, 100, 100], low: [0.25, 0, 0.2, 0.05], high: [0.9, 0.3, 0.3, 0.26] };
+    const dominant = L.heatmapCell(column, 0, 4);
+    if (!(dominant.value > 0.6 && !dominant.zero)) throw new Error("the dominant step: " + JSON.stringify(dominant));
+    const starved = L.heatmapCell(column, 1, 4);
+    equal([starved.value, starved.zero], [-1, true]);
+    const near = L.heatmapCell(column, 2, 4);
+    if (!(near.value < 0 && near.value > -0.2)) throw new Error("0.2 is farther from 0.25 than 0.3 on a log scale: " + near.value);
+    if (!(L.heatmapCell(column, 3, 4).value < -0.7)) throw new Error("one step of a fifth of an even share is not averaged away");
+    equal(L.heatmapCell(null, 0, 4), { state: "absent" });
+    equal(L.heatmapCell({ steps: 3, tokens: [0, 0], low: null, high: null }, 0, 2), { state: "idle" });
+  },
+
+  "the colours run from blue through grey to orange, in each theme its own"() {
+    for (const dark of [false, true]) {
+      const scale = dark ? L.HEATMAP_SCALE.dark : L.HEATMAP_SCALE.light;
+      equal([L.heatmapColour(-1, dark), L.heatmapColour(0, dark), L.heatmapColour(1, dark), L.heatmapColour(0.04, dark)],
+        [scale.fewer, scale.even, scale.more, scale.even]);
+      const steps = [-1, -2 / 3, -1 / 3, 0, 1 / 3, 2 / 3, 1].map((v) => L.heatmapColour(v, dark));
+      if (new Set(steps).size !== 7) throw new Error("seven distinct steps: " + steps);
+      if (!/^#[0-9a-f]{6}$/.test(L.heatmapColour(-0.5, dark))) throw new Error("a hex colour");
+      const legend = L.heatmapLegend(dark);
+      equal(legend.map((item) => item.colour || item.empty).slice(-2), ["idle", "absent"]);
+      equal(legend[0].colour, scale.fewer);
+    }
+    if (L.heatmapColour(-1, true) === L.heatmapColour(-1, false)) throw new Error("the dark theme has its own ends");
+  },
+
+  "a share in words is never rounded to nothing"() {
+    equal([L.shareText(0), L.shareText(1e-6), L.shareText(1 / 64), L.shareText(0.9), L.shareText(1)], ["0%", "under 0.1%", "1.6%", "90%", "100%"]);
+  },
+
+  "the heatmap's columns sit on the ribbon's extent and its rows fit"() {
+    const matrix = { experts: 64, from_step: 0, to_step: 100, width: 10, columns: new Array(10).fill(null) };
+    const whole = L.heatmapGeometry(matrix, { first: 0, last: 99 }, 64, 1064, 360);
+    equal([whole.columns.length, whole.columns[0].x, whole.columns[0].width, whole.columns[9].x + whole.columns[9].width], [10, 64, 100, 1064]);
+    equal([whole.rowHeight, whole.height], [5, 320]);
+    const zoomed = L.heatmapGeometry(matrix, { first: 25, last: 44 }, 0, 200, 360);
+    equal(zoomed.columns.map((c) => [c.at, c.x, c.width]), [[2, 0, 50], [3, 50, 100], [4, 150, 50]]);
+    equal(L.heatmapGeometry({ ...matrix, experts: 4 }, { first: 0, last: 99 }, 0, 100, 360).rowHeight, 14);
+    if (!(L.heatmapGeometry({ ...matrix, experts: 1000 }, { first: 0, last: 99 }, 0, 100, 360).rowHeight < 1)) throw new Error("a thin row");
+    equal(L.heatmapRowLabels(64, [18, 19, 40], 5, 11).map((k) => k.expert), [1, 18, 40, 64]);
+  },
+
+  "the summary beside the heatmap says what it covers and names the experts the report names, from 1"() {
+    const column = (low2) => ({ first: 0, last: 9, steps: 10, no_tokens: 0, tokens: [10, 10, 10, 10], low: [0.25, 0.25, low2, 0.25], high: [0.25, 0.25, 0.25, 0.7] });
+    const matrix = { experts: 4, from_step: 0, to_step: 40, width: 10, left_out: 2, first_left_out: 31,
+      columns: [column(0.25), column(0), null, { first: 30, last: 39, steps: 10, no_tokens: 10, tokens: [0, 0, 0, 0], low: null, high: null }] };
+    const lines = L.heatmapSummary(matrix, { router: "r", named: [3], note: "A note." });
+    const text = lines.join(" ");
+    for (const want of ["Router r: 4 experts over steps 0 to 39, in 4 columns of 10 steps each.", "An even share is 25%",
+      "Expert 3 (named by the report): no token on a step, first in steps 10 to 19; highest 25%",
+      "Most tokens: Expert 4: lowest 25%, first in steps 0 to 9; highest 70%", "1 column holds no step of this router.",
+      "1 column routed no token.", "2 steps' counts could not be drawn", "the first at step 31.", "A note."]) {
+      if (!text.includes(want)) throw new Error("missing: " + want + "\n" + text);
+    }
+    if (text.includes("Fewest tokens")) throw new Error("the fewest is the named expert, said once");
+    const none = L.heatmapSummary({ experts: null, columns: [] }, { router: "layer-03", named: [] }).join(" ");
+    if (!none.includes("no counts of router layer-03") || !none.includes("by its layer's place")) throw new Error(none);
+    equal(L.heatmapCellText(matrix, 1, 2), "Expert 3, steps 10 to 19: lowest 0% and highest 25% of a step's tokens; 25% over the column (an even share is 25%).");
+    equal(L.heatmapCellText(matrix, 2, 0), "Expert 1, steps 20 to 29: no counts stored.");
+    equal(L.heatmapCellText(matrix, 3, 0), "Expert 1, steps 30 to 39: no token routed.");
   },
 
   "a series read's query is encoded, its range whole steps"() {

@@ -441,14 +441,12 @@ export function rankText(incident) {
 // --- the series that carries an incident's evidence -----------------------------------------------------------
 
 const NOT_A_SERIES = {
-  attention: "Attention is read on probe steps into the record's own fields, which the read API's series does not read.",
-  memory: "Memory readings are in the record's own fields, which the read API's series does not read.",
+  attention: "The report names no attention module, so no module's series can be read.",
   liveness: "Liveness is judged from what the server receives, not from a stored series.",
   data: "This kind compares the batches' identities and the resume's state, not a series of numbers.",
-  system: "These readings come from the GPU's counters in the record's own fields, which the read API's series does not read.",
   collective: "This kind is read from PyTorch's Flight Recorder dumps or TrainCheck's results, which the server does not store.",
   probe: "This kind compares the ranks' probe outputs, which are not a series.",
-  token_entropy: "Each token's routing entropy is in the record's own fields (token_entropy), which the read API's series does not read; the routers' load entropy is a series, but it is not what this rule reads.",
+  token_entropy: "The report names no router, so no router's token entropy can be read.",
 };
 
 function param(incident) {
@@ -522,14 +520,16 @@ export function seriesFor(incident) {
   if (kind === "loss_scale_trouble") return { kind: "grad_scale", label: "Loss scale", rule: null };
   if (kind === "data_stalled" || kind === "input_starvation") return { kind: "data_wait", label: "Time waiting for data (s)", rule: null };
   if (kind === "resume_lr_change") return { kind: "lr", label: "Learning rate", rule: null };
+  if (kind === "routing_entropy_collapse" || (kind && kind.startsWith("attention_")) || SYSTEM_SERIES[kind]) {
+    const read = readingSeries(incident);
+    if (read) return read;
+  }
   if (kind === "routing_entropy_collapse") return { none: NOT_A_SERIES.token_entropy };
   if (kind && kind.startsWith("attention_")) return { none: NOT_A_SERIES.attention };
-  if (["memory_growth", "memory_pressure", "allocator_retries", "memory_imbalance"].includes(kind)) return { none: NOT_A_SERIES.memory };
   if (["job_stalled", "rank_silent"].includes(kind)) return { none: NOT_A_SERIES.liveness };
   if (["repeated_steps", "epoch_order_repeated", "duplicate_batches", "resume_data_mismatch", "resume_incomplete"].includes(kind)) {
     return { none: NOT_A_SERIES.data };
   }
-  if (["hardware_errors", "gpu_throttled"].includes(kind)) return { none: NOT_A_SERIES.system };
   if (["collective_hang", "collective_desync", "traincheck_violation"].includes(kind)) return { none: NOT_A_SERIES.collective };
   if (kind === "replica_activation_mismatch") return { none: NOT_A_SERIES.probe };
   return { none: "No series is stored for this kind." };
@@ -1287,4 +1287,309 @@ export function judgedThrough(ranks, last, first) {
     .filter((rank) => typeof rank.last_step === "number" && rank.report.last_step < rank.last_step)
     .map((rank) => rank.report.last_step);
   return behind.length ? Math.min(...behind) : last;
+}
+
+// --- the series read from the records' own fields: attention, memory, GPU counters, token entropy -------------------
+
+// The memory and GPU kinds' series: the read API's kind, the reading's field and its label.
+const SYSTEM_SERIES = {
+  memory_growth: { kind: "memory", name: "allocated", label: "Allocated CUDA memory (bytes)" },
+  memory_imbalance: { kind: "memory", name: "allocated", label: "Allocated CUDA memory (bytes)" },
+  memory_pressure: { kind: "memory", name: "reserved", label: "Reserved CUDA memory (bytes)" },
+  allocator_retries: { kind: "memory", name: "alloc_retries", label: "Allocator retries since the start" },
+  gpu_throttled: { kind: "gpu", name: "sm_clock_mhz", label: "SM clock (MHz)" },
+  hardware_errors: { kind: "gpu", name: "ecc_uncorrected", label: "Uncorrected ECC errors" },
+};
+
+// The series of an attention, memory, GPU or token entropy kind, or null when the report names nothing to read. A
+// rule is drawn only in the series' own unit: routing_entropy_collapse's baseline is a share of the largest entropy
+// (the mean over ln of the number of experts), drawn as that mean when the report gives the number of experts.
+function readingSeries(incident) {
+  const kind = incident.kind;
+  if (kind === "routing_entropy_collapse") {
+    if (typeof incident.router !== "string" || !incident.router) return null;
+    const experts = incident.n_experts;
+    const rule = finite(incident.baseline) && finite(experts) && experts >= 2
+      ? { value: incident.baseline * Math.log(experts), label: "baseline" } : null;
+    return { kind: "token_entropy", name: incident.router, label: "Mean token entropy of " + incident.router + " (nats)", rule };
+  }
+  if (kind.startsWith("attention_")) {
+    const first = Array.isArray(incident.modules) ? incident.modules.find((m) => m && typeof m.module === "string") : null;
+    if (!first) return null;
+    const stat = kind === "attention_logit_growth" ? "max_logit" : "entropy_share";
+    const label = (stat === "max_logit" ? "Largest attention logit of " : "Attention entropy share (mean over heads) of ") + first.module;
+    return { kind: "attention", name: first.module + "." + stat, label,
+      rule: finite(first.baseline) ? { value: first.baseline, label: "baseline" } : null };
+  }
+  const found = SYSTEM_SERIES[kind];
+  if (!found) return null;
+  const rule = kind === "memory_pressure" && finite(incident.total) ? { value: incident.total, label: "device memory" } : null;
+  return { kind: found.kind, name: found.name, label: found.label, rule };
+}
+
+// --- a router's tokens per expert, drawn as a heatmap ---------------------------------------------------------
+
+// A cell's colour runs from an even share (the neutral middle) to 8 times less or more on a log scale; past that it
+// keeps the end colour.
+export const HEATMAP_CLIP = 3;
+const HEATMAP_STEPS = 6;
+
+function expertNumbers(list) {
+  return Array.isArray(list) ? list.filter((n) => Number.isInteger(n) && n >= 1) : [];
+}
+
+function sortedUnique(numbers) {
+  return [...new Set(numbers)].sort((a, b) => a - b);
+}
+
+// The router whose counts show an incident, with the experts it names (numbered from 1, as the report numbers them),
+// a note, or {none} with why no router can be read; null for a kind that has no router.
+export function routerFor(incident) {
+  const kind = incident && incident.kind;
+  if (kind === "moe_imbalance") {
+    if (typeof incident.router !== "string" || !incident.router) return { none: "The report names no router, so no router's counts can be read." };
+    return { router: incident.router, named: sortedUnique([...expertNumbers(incident.overloaded), ...expertNumbers(incident.dead)]), note: null };
+  }
+  if (kind === "starved_experts") {
+    const entries = Array.isArray(incident.experts) ? incident.experts.filter((e) => e && typeof e === "object") : [];
+    const first = entries.find((e) => typeof e.router === "string" && e.router);
+    if (!first) return { none: "The report names no router for its starved experts, so no router's counts can be read." };
+    const here = entries.filter((e) => e.router === first.router);
+    const elsewhere = entries.length - here.length;
+    return { router: first.router, named: sortedUnique(expertNumbers(here.map((e) => e.expert))),
+      note: elsewhere ? plural(elsewhere, "starved expert", "starved experts") + " of other routers or of no named router are not drawn here; the record below lists them." : null };
+  }
+  if (kind === "routing_entropy_collapse") {
+    if (typeof incident.router !== "string" || !incident.router) return { none: "The report names no router, so no router's counts can be read." };
+    return { router: incident.router, named: [],
+      note: "The heatmap shows how the router spread its tokens over its experts; the rule reads each token's routing entropy, the series below." };
+  }
+  return null;
+}
+
+// The heatmap's heading, its label for screen readers, and the line under it before the pointer is on a cell.
+export function heatmapTitle(router) {
+  return "Tokens per expert of " + router;
+}
+
+export function heatmapLabel(router, range) {
+  return "Heatmap of the tokens each expert of router " + router + " took over " + stepText(range.first, range.last) +
+    ", one row an expert; the text below it says what it shows.";
+}
+
+export const HEATMAP_HINT = "Point at a cell to read its shares.";
+
+// The query string of a router read: the router, the step range (to_step exclusive) and the most columns.
+export function routerQuery(router, range) {
+  const pairs = [["name", router]];
+  if (range && finite(range.from)) pairs.push(["from_step", String(Math.floor(range.from))]);
+  if (range && finite(range.to)) pairs.push(["to_step", String(Math.ceil(range.to))]);
+  pairs.push(["points", String(Math.max(5, Math.min(2000, Math.round(range && range.points ? range.points : 500))))]);
+  return pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(value)).join("&");
+}
+
+// What a cell shows. A column holds each expert's lowest and highest share of one step's tokens: the cell shows the
+// one farther from an even share (1 / experts) on a log scale, so one starved or dominant step of a wide column is not
+// averaged away; a share of 0 is the farthest of all (a step on which the expert took no token). `value` is that
+// distance as -1 (8 times less or none) to 1 (8 times more). A column with no step of the router is "absent", one
+// whose steps routed no token "idle".
+export function heatmapCell(column, expert, experts) {
+  if (!column) return { state: "absent" };
+  if (!Array.isArray(column.low) || !Array.isArray(column.high)) return { state: "idle" };
+  const low = column.low[expert];
+  const high = column.high[expert];
+  if (!finite(low) || !finite(high) || !(experts > 0)) return { state: "absent" };
+  const even = 1 / experts;
+  const down = low > 0 ? Math.log2(low / even) : -Infinity;
+  const up = high > 0 ? Math.log2(high / even) : -Infinity;
+  const far = Math.abs(down) >= Math.abs(up) ? down : up;
+  return { state: "read", value: Math.max(-1, Math.min(1, far / HEATMAP_CLIP)), zero: far === -Infinity, low, high };
+}
+
+// sRGB hex and OKLab, for colours mixed as the eye sees them.
+function toLinear(c) {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function fromLinear(c) {
+  return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+}
+
+function hexToOklab(hex) {
+  const [r, g, b] = [1, 3, 5].map((at) => toLinear(parseInt(hex.slice(at, at + 2), 16) / 255));
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s];
+}
+
+function oklabToHex([L, a, b]) {
+  const l = Math.pow(L + 0.3963377774 * a + 0.2158037573 * b, 3);
+  const m = Math.pow(L - 0.1055613458 * a - 0.0638541728 * b, 3);
+  const s = Math.pow(L - 0.0894841775 * a - 1.291485548 * b, 3);
+  const rgb = [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s];
+  return "#" + rgb.map((c) => Math.round(Math.max(0, Math.min(1, fromLinear(c))) * 255).toString(16).padStart(2, "0")).join("");
+}
+
+// The diverging scale: blue for fewer tokens than an even share, orange for more, a neutral grey between; blue and
+// orange stay apart for readers with red-green colour blindness. Each theme has its own ends, darker on the light
+// ground and lighter on the dark one.
+export const HEATMAP_SCALE = {
+  light: { fewer: "#0f4a96", even: "#e9ecf1", more: "#a8400c" },
+  dark: { fewer: "#8cc4ff", even: "#2c3650", more: "#ffad66" },
+};
+
+// A cell's colour for `value` (-1 to 1) in a theme, in HEATMAP_STEPS steps each way from the middle.
+export function heatmapColour(value, dark) {
+  const scale = dark ? HEATMAP_SCALE.dark : HEATMAP_SCALE.light;
+  const v = finite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+  const step = Math.round(Math.abs(v) * HEATMAP_STEPS);
+  if (step === 0) return scale.even;
+  const end = hexToOklab(v < 0 ? scale.fewer : scale.more);
+  const middle = hexToOklab(scale.even);
+  const t = step / HEATMAP_STEPS;
+  return oklabToHex(middle.map((m, at) => m + (end[at] - m) * t));
+}
+
+// The legend's swatches, fewest tokens first: each a colour (or a kind of empty cell) and its words.
+export function heatmapLegend(dark) {
+  const at = (value) => heatmapColour(value, dark);
+  return [
+    { colour: at(-1), label: "none on a step, or 8 times less than an even share" },
+    { colour: at(-2 / 3), label: "4 times less" },
+    { colour: at(-1 / 3), label: "2 times less" },
+    { colour: at(0), label: "an even share" },
+    { colour: at(1 / 3), label: "2 times more" },
+    { colour: at(2 / 3), label: "4 times more" },
+    { colour: at(1), label: "8 times more or above" },
+    { empty: "idle", label: "no token routed in the column" },
+    { empty: "absent", label: "no counts stored" },
+  ];
+}
+
+// A share of tokens in words, never rounded to 0 when it is not 0.
+export function shareText(share) {
+  if (!finite(share)) return "unknown";
+  if (share === 0) return "0%";
+  const percent = share * 100;
+  if (percent < 0.1) return "under 0.1%";
+  return trimZeros(percent.toPrecision(percent >= 10 ? 3 : 2)) + "%";
+}
+
+function columnSteps(matrix, at) {
+  const first = matrix.from_step + at * matrix.width;
+  return { first, last: Math.min(first + matrix.width, matrix.to_step) - 1 };
+}
+
+// Each expert's lowest and highest share over the columns read, with the column where it was found (the first).
+function expertExtremes(matrix, expert) {
+  let low = null;
+  let high = null;
+  const columns = Array.isArray(matrix.columns) ? matrix.columns : [];
+  columns.forEach((column, at) => {
+    if (!column || !Array.isArray(column.low) || !Array.isArray(column.high)) return;
+    const a = column.low[expert];
+    const b = column.high[expert];
+    if (finite(a) && (low === null || a < low.share)) low = { share: a, at };
+    if (finite(b) && (high === null || b > high.share)) high = { share: b, at };
+  });
+  return { low, high };
+}
+
+// The text beside the heatmap, for every reader and for screen readers: what it covers, how a cell is chosen, the
+// named experts' lowest and highest shares, the most starved and most loaded expert, and what is not drawn.
+export function heatmapSummary(matrix, spec) {
+  const router = spec.router;
+  if (!matrix || !finite(matrix.experts) || !Array.isArray(matrix.columns)) {
+    const byLayer = /^layer-\d+$/.test(router);
+    return ["The store holds no counts of router " + router + " in these steps on this rank" +
+      (byLayer ? "; the report names it by its layer's place, which is not a name the capture stores." : ".")];
+  }
+  const experts = matrix.experts;
+  const lines = [];
+  const columns = matrix.columns.length;
+  lines.push("Router " + router + ": " + plural(experts, "expert", "experts") + " over " + stepText(matrix.from_step, matrix.to_step - 1) + ", in " +
+    (matrix.width > 1 ? plural(columns, "column", "columns") + " of " + plural(matrix.width, "step", "steps") +
+      " each. A cell shows the step farthest from an even share in its column, so one starved or dominant step is not averaged away."
+      : plural(columns, "column", "columns") + ", one a step."));
+  lines.push("An even share is " + shareText(1 / experts) + " of a step's tokens.");
+  const say = (expert, why) => {
+    const { low, high } = expertExtremes(matrix, expert - 1);
+    if (!low || !high) return "Expert " + expert + (why ? " (" + why + ")" : "") + " has no share in these steps.";
+    const lowAt = columnSteps(matrix, low.at);
+    const highAt = columnSteps(matrix, high.at);
+    return "Expert " + expert + (why ? " (" + why + ")" : "") + ": " + (low.share === 0 ? "no token on a step" : "lowest " + shareText(low.share)) +
+      ", first in " + stepText(lowAt.first, lowAt.last) + "; highest " + shareText(high.share) + ", first in " + stepText(highAt.first, highAt.last) + ".";
+  };
+  const named = (spec.named || []).filter((n) => n <= experts);
+  for (const expert of named.slice(0, 8)) lines.push(say(expert, "named by the report"));
+  if (named.length > 8) lines.push(plural(named.length - 8, "more expert", "more experts") + " named by the report are in the record below.");
+  const outside = (spec.named || []).filter((n) => n > experts);
+  if (outside.length) lines.push("The report names " + plural(outside.length, "expert", "experts") + " past the " + formatStep(experts) + " these counts hold: " + outside.join(", ") + ".");
+  let fewest = null;
+  let most = null;
+  for (let expert = 1; expert <= experts; expert += 1) {
+    const { low, high } = expertExtremes(matrix, expert - 1);
+    if (low && (fewest === null || low.share < fewest.share)) fewest = { expert, share: low.share };
+    if (high && (most === null || high.share > most.share)) most = { expert, share: high.share };
+  }
+  if (fewest && !named.includes(fewest.expert)) lines.push("Fewest tokens: " + say(fewest.expert, null));
+  if (most && most.expert !== (fewest && fewest.expert) && !named.includes(most.expert)) lines.push("Most tokens: " + say(most.expert, null));
+  const absent = matrix.columns.filter((c) => !c).length;
+  const idle = matrix.columns.filter((c) => c && (!Array.isArray(c.low) || !Array.isArray(c.high))).length;
+  if (absent) lines.push(plural(absent, "column holds", "columns hold") + " no step of this router.");
+  if (idle) lines.push(plural(idle, "column", "columns") + " routed no token.");
+  if (matrix.left_out > 0) {
+    lines.push(plural(matrix.left_out, "step's counts", "steps' counts") + " could not be drawn (another number of experts, or a count that is null or negative), the first at step " +
+      formatStep(matrix.first_left_out) + ".");
+  }
+  if (spec.note) lines.push(spec.note);
+  return lines;
+}
+
+// The words for the cell under the pointer.
+export function heatmapCellText(matrix, at, expert) {
+  const column = matrix.columns[at];
+  const steps = columnSteps(matrix, at);
+  const head = "Expert " + (expert + 1) + ", " + stepText(steps.first, steps.last) + ": ";
+  const cell = heatmapCell(column, expert, matrix.experts);
+  if (cell.state === "absent") return head + "no counts stored.";
+  if (cell.state === "idle") return head + "no token routed.";
+  const total = column.tokens.reduce((sum, value) => sum + value, 0);
+  const over = total > 0 ? "; " + shareText(column.tokens[expert] / total) + " over the column" : "";
+  return head + (column.steps > 1 ? "lowest " + shareText(cell.low) + " and highest " + shareText(cell.high) + " of a step's tokens" + over
+    : shareText(cell.low) + " of the step's tokens") + " (an even share is " + shareText(1 / matrix.experts) + ").";
+}
+
+// Where a heatmap's cells go: each column's x from its steps on the same extent as the ribbon (a step takes
+// [step, step + 1) of the width between x0 and x1), and a row's height for the number of experts, at most `tallest` in
+// all. Columns outside the range are left out.
+export function heatmapGeometry(matrix, range, x0, x1, tallest) {
+  const span = Math.max(1, range.last + 1 - range.first);
+  const x = (step) => x0 + ((step - range.first) / span) * (x1 - x0);
+  const columns = [];
+  (matrix.columns || []).forEach((column, at) => {
+    const first = Math.max(range.first, matrix.from_step + at * matrix.width);
+    const end = Math.min(range.last + 1, matrix.from_step + (at + 1) * matrix.width, matrix.to_step);
+    if (end <= first) return;
+    columns.push({ at, x: x(first), width: Math.max(1, x(end) - x(first)) });
+  });
+  const raw = Math.min(14, (tallest || 360) / Math.max(1, matrix.experts));
+  const rowHeight = raw >= 2 ? Math.floor(raw) : raw;
+  return { columns, rowHeight, height: rowHeight * matrix.experts, x };
+}
+
+// The rows labelled: the experts the report names first, then the first and the last, none closer than `gap` pixels
+// to one kept before it.
+export function heatmapRowLabels(experts, named, rowHeight, gap) {
+  const kept = [];
+  const want = [...(named || []).filter((n) => n >= 1 && n <= experts), 1, experts];
+  for (const expert of want) {
+    const y = (expert - 0.5) * rowHeight;
+    if (kept.some((k) => k.expert === expert || Math.abs(k.y - y) < gap)) continue;
+    kept.push({ expert, y, named: (named || []).includes(expert) });
+  }
+  return kept.sort((a, b) => a.expert - b.expert);
 }

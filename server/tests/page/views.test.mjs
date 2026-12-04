@@ -62,6 +62,7 @@ function assertLastKnown(target, what) {
     }
   }
 }
+const { routerHeatmap } = await import("../../ui/js/heatmap.js");
 
 function check(ok, what) {
   if (!ok) throw new Error(what);
@@ -94,6 +95,8 @@ function drawRun(data, stale) {
 
 const folder = fileURLToPath(new URL("../../ui/js/views/", import.meta.url));
 const files = readdirSync(folder).filter((name) => name.endsWith(".js"));
+// Drawing modules outside views/ that put words on the page: held to the same rule.
+const drawers = ["heatmap.js"].map((name) => fileURLToPath(new URL("../../ui/js/" + name, import.meta.url)));
 
 // What a judgement shown on the page is made of; a view that writes one of these decides it itself.
 const DECISIONS = [
@@ -101,6 +104,9 @@ const DECISIONS = [
   /nothing fired/i, /up to date/i, /every stored step/i, /not judged/i, /dashed outline/i, /read again/i,
   /not answering/i, /last known/i, /latest read/i, /not read yet/i, /no report/i, /judged whole/i, /"reading"/,
 ];
+
+// What the heatmap's judgement is made of: its colours, its words of shares and its rule of which step a cell shows.
+const HEATMAP_DECISIONS = [/#[0-9a-fA-F]{6}\b/, /even share/i, /Math\.log2/, /no token/i, /starved/i, /\bexpert \d/i, /"%"/];
 
 function strip(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
@@ -354,15 +360,57 @@ export const tests = {
     shell.leave();
   },
 
+  async "the heatmap draws what logic decides: its summary, legend and label, and says when the store holds no counts"() {
+    const columns = [{ first: 0, last: 4, steps: 5, no_tokens: 0, tokens: [5, 5], low: [0, 0.5], high: [0.5, 1] }, null];
+    const answers = [
+      { router: "g", experts: 2, from_step: 0, to_step: 10, width: 5, downsampled: true, columns, of: 5, left_out: 0, first_left_out: null },
+      { router: "g", experts: null, columns: [], of: 0, left_out: 0, first_left_out: null },
+    ];
+    const asked = [];
+    globalThis.fetch = async (path) => {
+      asked.push(path);
+      return { ok: true, status: 200, json: async () => answers[asked.length - 1] };
+    };
+    const part = element("section");
+    const spec = L.routerFor({ kind: "starved_experts", experts: [{ router: "g", expert: 1 }] });
+    const heat = routerHeatmap(part, { run: "r", rank: 0, spec, extent: { first: 0, last: 9 }, span: { first: 3, last: 9 }, cls: "anomaly",
+      step: 3, ctx: { current: () => true } });
+    await heat.draw(null);
+    check(asked[0] === "./v1/runs/r/ranks/0/router?" + L.routerQuery("g", { from: 0, to: 10, points: 1000 - 64 - 8 }), asked[0]);
+    const lines = part.querySelectorAll(".heatmap-summary li").map((li) => li.textContent);
+    const want = L.heatmapSummary(answers[0], spec);
+    check(lines.length === want.length && lines.every((line, at) => line === want[at]), "the summary is logic's: " + lines.join(" | "));
+    check(lines.some((line) => line.startsWith("Expert 1 (named by the report): no token on a step")), "the named expert, from 1");
+    const legend = part.querySelectorAll(".heatmap-legend li").map((li) => li.textContent);
+    check(legend.join("|") === L.heatmapLegend(false).map((item) => item.label).join("|"), legend.join("|"));
+    check(part.querySelector("canvas.heatmap-canvas").getAttribute("aria-label") === L.heatmapLabel("g", { first: 0, last: 9 }), "the label");
+    check(part.querySelector("h2").textContent === L.heatmapTitle("g"), "the title");
+    await heat.draw({ from: 2, to: 6 });
+    check(asked[1].includes("from_step=2&to_step=7"), asked[1]);
+    check(part.querySelector(".heatmap-summary").textContent === L.heatmapSummary(answers[1], spec).join(""), "no counts said");
+    check(part.querySelector("canvas.heatmap-canvas").hidden === true, "no empty heatmap drawn");
+    heat.release();
+    delete globalThis.fetch;
+  },
+
+  "the heatmap's file holds no words of its own: every string in it is a name, a token or the failed read's words"() {
+    const code = strip(readFileSync(drawers[0], "utf8"));
+    const allowed = new Set(["./api.js","./dom.js","./logic.js","./ribbon.js","color-scheme","dark","canvas","heatmap-swatch","aria-hidden","true","2d","idle","--rule","--soft","div","heatmap","heatmap-canvas","img","p","heatmap-hover","aria-live","polite","ul","heatmap-legend","heatmap-summary","chart-head","h2","label","span","soft small"," rank ","read","--ink","--font","right","middle","600 ","","11px ","--","unknown","soft","center","top","li","aria-label","mousemove","mouseleave","function","runs","ranks","router","?","error","code","the router's counts"," ","answered "," (",")","did not answer","."]);
+    const own = [...code.matchAll(/"([^"\\]*)"/g)].map((m) => m[1]).filter((text) => !allowed.has(text));
+    check(!own.length, "words written in heatmap.js, not in logic.js: " + own.join(" | "));
+    check(!/'[^']*[a-z]{3}[^']*'|`[^`]*[a-z]{3}/i.test(code.replace(/"[^"]*"/g, "")), "no other quotes in heatmap.js");
+  },
+
   async "every view module loads with the names it imports"() {
     for (const name of files) await import(new URL("../../ui/js/views/" + name, import.meta.url));
   },
 
   "no view decides a mark, a caption or a fact itself"() {
     const found = [];
-    for (const name of files) {
-      const code = strip(readFileSync(folder + name, "utf8"));
-      for (const pattern of DECISIONS) if (pattern.test(code)) found.push(name + ": " + pattern);
+    for (const path of [...files.map((name) => folder + name), ...drawers]) {
+      const code = strip(readFileSync(path, "utf8"));
+      const patterns = drawers.includes(path) ? [...DECISIONS, ...HEATMAP_DECISIONS] : DECISIONS;
+      for (const pattern of patterns) if (pattern.test(code)) found.push(path.split("/").pop() + ": " + pattern);
     }
     if (found.length) throw new Error("decided in a view, not in logic.js: " + found.join("; "));
   },

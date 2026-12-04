@@ -6,9 +6,10 @@ import { apiPath, read } from "../api.js";
 import { h, on } from "../dom.js";
 import {
   CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, lastKnown, recordLabel, ribbonJudged, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
-  locationText, plural, rankText, routeHash, seriesFor, seriesQuery, stepText,
+  locationText, plural, rankText, routeHash, routerFor, seriesFor, seriesQuery, stepText,
 } from "../logic.js";
 import { drawChart } from "../chart.js";
+import { routerHeatmap } from "../heatmap.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
 import { breakable, capital, drawFreshness, failed, freshness, loading, markLastKnown, markShape, unchanged } from "./common.js";
@@ -43,6 +44,10 @@ function release(own) {
   own.seq += 1;
   own.redraw = null;
   dropPlot(own);
+  if (own.heat) {
+    own.heat.release();
+    own.heat = null;
+  }
 }
 
 function dropPlot(own) {
@@ -102,6 +107,11 @@ export async function render(target, route, ctx, again) {
       where ? h("span", { class: "code" }, breakable(locationText(where))) : null),
     h("div", { class: "ribbon-wrap" }, h("div", { class: "ribbon-holder" }), h("p", { class: "ribbon-caption", "aria-live": "polite" })),
   ];
+  // A router's kinds: its tokens per expert as a heatmap above the series (heatmap.js), or why no router can be read.
+  const router = routerFor(incident);
+  const heatPart = router ? h("section", { class: "chart-part heatmap-part", "aria-label": "The router's experts" }) : null;
+  if (router && router.none) heatPart.append(h("p", { class: "no-series" }, router.none));
+  if (heatPart) view.push(heatPart);
   const chartPart = h("section", { class: "chart-part", "aria-label": "The series" });
   view.push(chartPart);
   view.push(atStep(incident));
@@ -118,6 +128,10 @@ export async function render(target, route, ctx, again) {
     on(fold, "toggle", () => (fold.open ? kept.open.add(fold.getAttribute("data-fold")) : kept.open.delete(fold.getAttribute("data-fold"))));
   }
   fillScalars(target, route.run, rank, incident);
+  if (router && !router.none) {
+    kept.heat = routerHeatmap(heatPart, { run: route.run, rank, spec: router, extent: { first: data.first, last: data.last }, span, cls,
+      step: incident.step, ctx });
+  }
   await chart(chartPart, { route, data, incident, cls, span, spec, rank, ribbon, ctx, kept });
   ctx.read(live);
 }
@@ -133,6 +147,11 @@ async function chart(part, state) {
   const { route, data, incident, cls, span, spec, rank, ribbon, ctx, kept } = state;
   if (spec.none) {
     part.replaceChildren(h("p", { class: "no-series" }, "No series is stored for this kind. ", spec.none));
+    if (kept.heat) {
+      const heat = kept.heat;
+      kept.redraw = () => heat.draw(kept.zoom);
+      await heat.draw(kept.zoom);
+    }
     return;
   }
   const head = h("div", { class: "chart-head" }, h("h2", { class: "label" }, breakable(spec.label), h("span", { class: "soft small" }, " rank " + rank)));
@@ -143,6 +162,7 @@ async function chart(part, state) {
   part.replaceChildren(head, holder, note, table);
   const drawWith = async (zoom) => {
     const seq = ++kept.seq;
+    const heatDrawn = kept.heat ? kept.heat.draw(zoom) : null;
     const range = zoom ? { first: zoom.from, last: zoom.to } : { first: data.first, last: data.last };
     const width = holder.clientWidth || 800;
     const query = seriesQuery(spec, { from: range.first, to: range.last + 1, points: Math.max(50, Math.min(2000, Math.round(width))) });
@@ -175,6 +195,7 @@ async function chart(part, state) {
     if (zoom) head.append(reset);
     note.replaceChildren(...noteWords(series, spec, span, incident, data, zoom));
     pointsTable(table, points);
+    await heatDrawn;
   };
   on(reset, "click", () => { kept.zoom = null; ribbon(null); drawWith(null); });
   // The chart's colours are read when it is drawn: a change of theme draws it again (the mount's one listener).

@@ -67,13 +67,19 @@ STEPS = 160
 
 
 def _records(folder: Path) -> Path:
-    """One rank whose total gradient norm jumps at step 120 for three steps: a grad_spike for the incident view."""
+    """One rank whose total gradient norm jumps at step 120 for three steps: a grad_spike for the incident view. Each
+    step also carries a router's even counts and token entropy, and every tenth a steady CUDA memory reading, so the
+    router read and the series of the records' own fields have something to give; none of them fires."""
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / f"{RUN}.rank0.jsonl").open("w", encoding="utf-8") as out:
         for step in range(STEPS):
             norm = 60.0 if 120 <= step < 123 else 1.0 + 0.01 * (step % 7)
-            out.write(json.dumps({"schema_version": 1, "run_id": RUN, "rank": 0, "attempt": 1, "step": step,
-                                  "ts": float(step), "grad_norm": norm, "loss": 1.0}) + "\n")
+            record = {"schema_version": 1, "run_id": RUN, "rank": 0, "attempt": 1, "step": step, "ts": float(step),
+                      "grad_norm": norm, "loss": 1.0, "moe": {"blk.0.gate": [64, 64, 64, 64]},
+                      "token_entropy": {"blk.0.gate": {"mean": 1.2, "tokens": 256}}}
+            if step % 10 == 9:
+                record["system"] = {"cuda": {"allocated": 1 << 30, "reserved": 1 << 31, "total": 1 << 36}}
+            out.write(json.dumps(record) + "\n")
     return folder
 
 
@@ -154,6 +160,12 @@ READS = {
     f"/v1/runs/{RUN}/ranks/0/report": ["kind_checks.grad_spike.value", "not_checked", "rank"],
     f"/v1/runs/{RUN}/ranks/0/series?kind=grad_norm&points=1000": ["points.[]", "downsampled", "of"],
     f"/v1/runs/{RUN}/ranks/0/rows?columns=scalars&page_size=1&from_step=120&to_step=121": ["rows.[].step"],
+    # js/heatmap.js and logic.js's heatmap functions; the series of the records' own fields (logic.seriesFor).
+    f"/v1/runs/{RUN}/ranks/0/router?name=blk.0.gate&points=500": [
+        "router", "experts", "from_step", "to_step", "width", "columns.[].steps", "columns.[].tokens", "columns.[].low",
+        "columns.[].high", "left_out", "first_left_out"],
+    f"/v1/runs/{RUN}/ranks/0/series?kind=token_entropy&name=blk.0.gate&points=1000": ["points.[]", "downsampled", "of"],
+    f"/v1/runs/{RUN}/ranks/0/series?kind=memory&name=allocated&points=1000": ["points.[]", "downsampled", "of"],
 }
 
 

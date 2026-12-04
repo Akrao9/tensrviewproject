@@ -385,3 +385,16 @@ table.runs .failed-read { color: var(--anomaly); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* A router's tokens per expert (heatmap.js): the canvas at the holder's width, its height from its proportions; the
+   legend and the summary are text beside it. */
+.heatmap { position: relative; width: 100%; }
+.heatmap-canvas { display: block; width: 100%; height: auto; }
+.heatmap-hover { padding-left: var(--gutter); color: var(--soft); font-size: var(--s-small); margin: 6px 0 0; min-height: 1.5em; }
+.heatmap-legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; padding: 0 0 0 var(--gutter);
+  color: var(--soft); font-size: var(--s-small); }
+.heatmap-legend li { display: flex; align-items: center; gap: 6px; }
+.heatmap-swatch { width: 14px; height: 14px; flex: none; }
+.heatmap-summary { margin: 10px 0 0; padding: 0 0 0 calc(var(--gutter) + 1.1em); max-width: calc(var(--measure) + var(--gutter));
+  font-size: var(--s-small); }
+.heatmap-summary li + li { margin-top: 2px; }
