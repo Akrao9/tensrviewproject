@@ -328,7 +328,8 @@ impl Receiving {
         }
     }
 
-    /// A message of `length` bytes that is larger than the whole budget: it takes the whole budget once all of it is
+    /// A message of `length` bytes that, with its 5-byte gRPC header, is larger than the whole budget: it takes the
+    /// whole budget once all of it is
     /// free and is read as any other, so the server holds the budget and the bytes beyond it while it is read. Said on
     /// standard error the first time on a stream, naming its size and the budget; never refused for it (from Dec 4,
     /// 2026; until then it was taken with no word). Only a budget below the largest message the server decodes
@@ -340,12 +341,13 @@ impl Receiving {
         }
         self.said_too_large = true;
         let most = self.budget.most;
+        let framed = u64::from(length) + 5;
         crate::say_err!(
-            "tensorquill-server: a message of {length} bytes on a Flight stream is larger than --receive-mib {} ({most} \
-             bytes): it is read once the whole budget is free, and holds it and {} bytes beyond it while it is read; \
-             give a larger --receive-mib for messages this size (said once a stream)",
+            "tensorquill-server: a message of {framed} bytes with its 5-byte header on a Flight stream is larger than \
+             --receive-mib {} ({most} bytes): it is read once the whole budget is free, and holds it and {} bytes \
+             beyond it while it is read; give a larger --receive-mib for messages this size (said once a stream)",
             most / (1024 * 1024),
-            u64::from(length) + 5 - u64::from(most)
+            framed - u64::from(most)
         );
     }
 

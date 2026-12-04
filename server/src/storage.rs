@@ -601,7 +601,7 @@ impl Storage {
     }
 
     fn status_path(&self, run_id: &str) -> Path {
-        self.root.clone().join("runs").join(run_id).join("watchdog.json")
+        self.root.clone().join("runs").join(run_id).join(STATUS_FILE)
     }
 
     /// The run IDs under `runs/`: one delimiter listing (a request per 1,000 runs on S3), not
@@ -696,7 +696,7 @@ impl Storage {
     }
 
     fn manifest_path(&self, run_id: &str) -> Path {
-        self.root.clone().join("runs").join(run_id).join("run.json")
+        self.root.clone().join("runs").join(run_id).join(MANIFEST_FILE)
     }
 
     /// The rank's `incidents.json` as the text stored, or none if it was never written. For the judge's intake,
@@ -1293,46 +1293,102 @@ fn name_min_step(path: &Path) -> Option<i64> {
 /// The most names of staging files said in the start line ([`StagingSwept::line`]); the count says the rest.
 const STAGING_NAMES_SAID: usize = 3;
 
-/// Whether `name` is a staging file's: what a store on local disk writes an object into before it renames it to the
-/// object's own name (`object_store`'s `LocalFileSystem`, 0.14: `<object name>#<n>`, `n` a whole number from 1).
-/// A write stopped part-way (the server killed with SIGKILL, the machine powered off) leaves it there, and nothing
-/// lists or reads it: `LocalFileSystem` refuses an object name that ends so, and leaves such files out of a listing.
-pub fn is_staging_name(name: &std::ffi::OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    match name.rsplit_once('#') {
-        Some((object, number)) => {
-            !object.is_empty() && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+/// The run's status, `runs/<run_id>/watchdog.json`, and its manifest, `runs/<run_id>/run.json`.
+pub const STATUS_FILE: &str = "watchdog.json";
+pub const MANIFEST_FILE: &str = "run.json";
+
+/// The object a staging file was made for, from its name: what a store on local disk writes an object into before it
+/// renames it to the object's own name (`object_store`'s `LocalFileSystem`, 0.14: `<object name>#<n>`, `n` a whole
+/// number from 1). A write stopped part-way (the server killed with SIGKILL, the machine powered off) leaves it there,
+/// and nothing lists or reads it. Split at the last `#`: the object's own name may hold one (a records file
+/// `exp#1.rank0.jsonl` has the offset object `folder/exp#1.rank0.jsonl.json`), and `object_store` writes
+/// `<object name>#<n>` whatever the name holds. (`LocalFileSystem` itself splits at the first `#` to leave a name out
+/// of a listing, a different question.) None for any other name.
+pub fn staged_object(name: &str) -> Option<&str> {
+    let (object, number) = name.rsplit_once('#')?;
+    (!object.is_empty() && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(object)
+}
+
+/// The folders of a store the server writes objects in, as [`remove_staging`] walks them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Written {
+    /// The store's root: `store.json`.
+    Root,
+    /// `runs/`: the run folders, no object of its own.
+    Runs,
+    /// `runs/<run_id>/`: `watchdog.json` and `run.json`.
+    Run,
+    /// `runs/<run_id>/rank=<rank>/`: `incidents.json` and `attempts.json`.
+    Rank,
+    /// `runs/<run_id>/rank=<rank>/attempt=<attempt>/`: `part-*.parquet` and `scalars-*.parquet`.
+    Attempt,
+    /// `folder/`: the folder reader's offsets, `<records file name>.json` (`folder::offset`).
+    Offsets,
+}
+
+impl Written {
+    /// The folder of this kind a subfolder named `name` is, if the server writes in it.
+    fn child(self, name: &str) -> Option<Written> {
+        match self {
+            Written::Root => match name {
+                "runs" => Some(Written::Runs),
+                crate::folder::offset::OFFSETS_FOLDER => Some(Written::Offsets),
+                _ => None,
+            },
+            Written::Runs => crate::read::possible_run_id(name).then_some(Written::Run),
+            Written::Run => name
+                .strip_prefix("rank=")
+                .and_then(|rank| rank.parse::<i32>().ok())
+                .map(|_| Written::Rank),
+            Written::Rank => name
+                .strip_prefix("attempt=")
+                .and_then(|attempt| attempt.parse::<i64>().ok())
+                .map(|_| Written::Attempt),
+            Written::Attempt | Written::Offsets => None,
         }
-        None => false,
+    }
+
+    /// Whether the server writes an object named `object` in a folder of this kind.
+    fn writes(self, object: &str) -> bool {
+        match self {
+            Written::Root => object == STORE_FILE,
+            Written::Runs => false,
+            Written::Run => object == STATUS_FILE || object == MANIFEST_FILE,
+            Written::Rank => object == INCIDENTS_FILE || object == ATTEMPTS_FILE,
+            Written::Attempt => {
+                object.ends_with(".parquet") && (object.starts_with("part-") || object.starts_with(SCALARS_PREFIX))
+            }
+            Written::Offsets => object
+                .strip_suffix(".json")
+                .is_some_and(|records| crate::folder::names::records_name(records).is_some()),
+        }
     }
 }
 
-/// The staging files [`remove_staging`] removed, and those it could not, each with its path under the store root.
+/// Whether `folder` holds a store of its own (its lock file or its `store.json`): a store nested in this one, whose
+/// staging files are its own server's.
+fn holds_a_store(folder: &std::path::Path) -> bool {
+    [crate::store_lock::LOCK_FILE, STORE_FILE]
+        .iter()
+        .any(|marker| std::fs::symlink_metadata(folder.join(marker)).is_ok())
+}
+
+/// The staging files [`remove_staging`] removed and those it could not, and the folders it could not list, each with
+/// its path under the store root.
 #[derive(Debug, Default)]
 pub struct StagingSwept {
     pub removed: Vec<std::path::PathBuf>,
     pub failed: Vec<(std::path::PathBuf, String)>,
+    pub unlisted: Vec<(std::path::PathBuf, String)>,
 }
 
 impl StagingSwept {
-    /// The start line: how many were removed and the first few by name, and how many could not be; none when no
-    /// staging file was found.
+    /// The start line: how many were removed and the first few by name, how many could not be, and the folders that
+    /// could not be listed; none when there is nothing of these to say.
     pub fn line(&self) -> Option<String> {
-        if self.removed.is_empty() && self.failed.is_empty() {
+        if self.removed.is_empty() && self.failed.is_empty() && self.unlisted.is_empty() {
             return None;
         }
-        let names = |paths: &mut dyn Iterator<Item = &std::path::PathBuf>, count: usize| {
-            let mut shown: Vec<String> = paths
-                .take(STAGING_NAMES_SAID)
-                .map(|path| path.display().to_string())
-                .collect();
-            if count > STAGING_NAMES_SAID {
-                shown.push(format!("and {} more", count - STAGING_NAMES_SAID));
-            }
-            shown.join(", ")
-        };
         let mut line = format!(
             "tensorquill-server: removed {} staging {} that a write stopped part-way left in the store (never a \
              stored object; a server killed while it wrote leaves them)",
@@ -1340,50 +1396,90 @@ impl StagingSwept {
             if self.removed.len() == 1 { "file" } else { "files" },
         );
         if !self.removed.is_empty() {
-            line.push_str(&format!(": {}", names(&mut self.removed.iter(), self.removed.len())));
+            let mut shown: Vec<String> = self
+                .removed
+                .iter()
+                .take(STAGING_NAMES_SAID)
+                .map(|path| path.display().to_string())
+                .collect();
+            if self.removed.len() > STAGING_NAMES_SAID {
+                shown.push(format!("and {} more", self.removed.len() - STAGING_NAMES_SAID));
+            }
+            line.push_str(&format!(": {}", shown.join(", ")));
         }
+        let first = |list: &[(std::path::PathBuf, String)]| {
+            let (path, error) = &list[0];
+            format!(
+                "{}: {error}{}",
+                path.display(),
+                if list.len() > 1 { ", and others" } else { "" }
+            )
+        };
         if !self.failed.is_empty() {
-            let first = &self.failed[0];
             line.push_str(&format!(
-                "; {} could not be removed and stay ({}: {}{})",
+                "; {} staging {} could not be removed and stay ({})",
                 self.failed.len(),
-                first.0.display(),
-                first.1,
-                if self.failed.len() > 1 { ", and others" } else { "" }
+                if self.failed.len() == 1 { "file" } else { "files" },
+                first(&self.failed)
+            ));
+        }
+        if !self.unlisted.is_empty() {
+            line.push_str(&format!(
+                "; {} {} could not be listed, so staging files in {} were not looked for ({})",
+                self.unlisted.len(),
+                if self.unlisted.len() == 1 { "folder" } else { "folders" },
+                if self.unlisted.len() == 1 { "it" } else { "them" },
+                first(&self.unlisted)
             ));
         }
         Some(line)
     }
 }
 
-/// Removes every staging file ([`is_staging_name`]) under `root`, a store on local disk, and says which. Only the
-/// ingest server that holds the store's lock on a filesystem read as local calls it, at start and before its first
-/// write (`main.rs`), so no other writer can be in the middle of one; never a read-only server, never on an object
-/// store. Regular files only: a folder or a link of such a name is left, and no link is followed. A folder that
-/// cannot be read and a file that cannot be removed are counted in `failed` and change nothing else.
+/// Removes the staging files a write stopped part-way left under `root`, a store on local disk, and says which. Only
+/// the folders the server writes objects in are read (the root, `runs/` down to each attempt's folder, and the folder
+/// reader's `folder/`), each once, and only a regular file whose name is `<object>#<n>` for an object the server
+/// writes in that folder is removed ([`Written::writes`]): `store.json`, `watchdog.json`, `run.json`,
+/// `incidents.json`, `attempts.json`, `part-*.parquet`, `scalars-*.parquet` and `<records file>.json`. Anything
+/// else is left and never counted: another program's files beside the store, a folder or a link, and every folder
+/// below the root that holds a store of its own ([`holds_a_store`]). No link is followed. Until a check of Dec 4,
+/// 2026 the walk read every folder under the root and removed any `<anything>#<n>`, so a store given as a folder
+/// holding other data lost such files of it.
+///
+/// Only the ingest server that holds the store's lock on a filesystem read as local calls it, at start and before its
+/// first write (`main.rs`), so no other writer of this store is in the middle of one; never a read-only server,
+/// never on an object store. A folder that cannot be listed (`unlisted`) and a file that cannot be removed
+/// (`failed`) are said and change nothing else.
 pub fn remove_staging(root: &std::path::Path) -> StagingSwept {
     let mut swept = StagingSwept::default();
-    let mut folders = vec![root.to_path_buf()];
-    while let Some(folder) = folders.pop() {
+    let shown = |path: &std::path::Path| path.strip_prefix(root).unwrap_or(path).to_path_buf();
+    let mut folders = vec![(root.to_path_buf(), Written::Root)];
+    while let Some((folder, written)) = folders.pop() {
+        if written != Written::Root && holds_a_store(&folder) {
+            continue;
+        }
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                let shown = folder.strip_prefix(root).unwrap_or(&folder).to_path_buf();
-                swept.failed.push((shown, format!("cannot be listed: {error}")));
+                swept.unlisted.push((shown(&folder), error.to_string()));
                 continue;
             }
         };
         for entry in entries.flatten() {
             let Ok(kind) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
             let path = entry.path();
             if kind.is_dir() {
-                folders.push(path);
-            } else if kind.is_file() && is_staging_name(&entry.file_name()) {
-                let shown = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+                if let Some(child) = written.child(name) {
+                    folders.push((path, child));
+                }
+            } else if kind.is_file() && staged_object(name).is_some_and(|object| written.writes(object)) {
                 match std::fs::remove_file(&path) {
-                    Ok(()) => swept.removed.push(shown),
+                    Ok(()) => swept.removed.push(shown(&path)),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => swept.failed.push((shown, error.to_string())),
+                    Err(error) => swept.failed.push((shown(&path), error.to_string())),
                 }
             }
         }
@@ -1398,13 +1494,13 @@ mod staging_tests {
 
     #[test]
     fn a_staging_name_is_an_object_name_and_a_number() {
-        for staging in [
-            "part-00000000-00000004.parquet#1",
-            "watchdog.json#12",
-            "a#b#3",
-            "store.json#0",
+        for (staging, object) in [
+            ("part-00000000-00000004.parquet#1", "part-00000000-00000004.parquet"),
+            ("watchdog.json#12", "watchdog.json"),
+            ("exp#1.rank0.jsonl.json#3", "exp#1.rank0.jsonl.json"),
+            ("store.json#0", "store.json"),
         ] {
-            assert!(is_staging_name(std::ffi::OsStr::new(staging)), "{staging}");
+            assert_eq!(staged_object(staging), Some(object), "{staging}");
         }
         for kept in [
             "part-00000000-00000004.parquet",
@@ -1415,52 +1511,86 @@ mod staging_tests {
             "x#-1",
             "x# 1",
         ] {
-            assert!(!is_staging_name(std::ffi::OsStr::new(kept)), "{kept}");
+            assert_eq!(staged_object(kept), None, "{kept}");
         }
     }
 
+    /// Only the server's own objects' staging files, in the folders it writes them in, are removed: another
+    /// program's `Invoice#2`, `notes.txt#1` and `a#b#3` beside the store, a look-alike in `runs/` whose object
+    /// name the server never writes, a folder, a link, and a store nested in this one are left (a check of Dec 4,
+    /// 2026 found every one of the first three removed).
     #[test]
-    fn staging_files_are_removed_and_nothing_else() {
+    fn only_the_servers_own_staging_files_are_removed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let attempt = root.join("runs/r/rank=0/attempt=1");
-        std::fs::create_dir_all(&attempt).unwrap();
-        std::fs::write(attempt.join("part-00000000-00000004.parquet"), b"part").unwrap();
-        std::fs::write(attempt.join("part-00000005-00000009.parquet#1"), b"half").unwrap();
-        std::fs::write(root.join("runs/r/watchdog.json#2"), b"half").unwrap();
-        std::fs::write(root.join("runs/r/notes#abc"), b"kept").unwrap();
-        std::fs::create_dir_all(root.join("runs/r/folder#3")).unwrap();
-        std::fs::write(root.join("runs/r/folder#3/inside"), b"kept").unwrap();
+        let write = |path: &str, text: &[u8]| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let staged = [
+            "store.json#1",
+            "runs/r/watchdog.json#2",
+            "runs/r/run.json#1",
+            "runs/r/rank=0/incidents.json#1",
+            "runs/r/rank=0/attempts.json#4",
+            "runs/r/rank=0/attempt=1/part-00000005-00000009.parquet#1",
+            "runs/r/rank=0/attempt=1/scalars-00000000-00000004.parquet#2",
+            "folder/r.rank0.jsonl.json#1",
+            "folder/exp#1.rank0.jsonl.gz.json#5",
+        ];
+        let left = [
+            "runs/r/rank=0/attempt=1/part-00000000-00000004.parquet",
+            "docs/Invoice#2",
+            "docs/sub/notes.txt#1",
+            "docs/a#b#3",
+            "runs/r/notes.txt#1",
+            "runs/r/rank=0/attempt=1/legacy.parquet#1",
+            "runs/r/rank=0/attempt=1/part-00000000-00000004.json#1",
+            "runs/r/rank=0/watchdog.json#1",
+            "runs/r/rank=x/incidents.json#1",
+            "runs/bad id/watchdog.json#1",
+            "folder/notes.json#1",
+            "store.json#x",
+            "runs/r/notes#abc",
+            "runs/r/folder#3/inside",
+            // A store nested in this one: its own server's staging files.
+            "runs/nested/store.json",
+            "runs/nested/watchdog.json#1",
+            "sub/ingest.lock",
+            "sub/runs/r/watchdog.json#1",
+        ];
+        for path in staged.iter().chain(&left) {
+            write(path, b"x");
+        }
+        std::fs::create_dir_all(root.join("runs/r/watchdog.json#9")).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("runs/r/notes#abc"), root.join("runs/r/link#4")).unwrap();
+        std::os::unix::fs::symlink(root.join("docs/a#b#3"), root.join("runs/r/run.json#7")).unwrap();
         let swept = remove_staging(root);
-        assert_eq!(
-            swept.removed,
-            [
-                std::path::PathBuf::from("runs/r/rank=0/attempt=1/part-00000005-00000009.parquet#1"),
-                std::path::PathBuf::from("runs/r/watchdog.json#2"),
-            ]
-        );
-        assert!(swept.failed.is_empty(), "{:?}", swept.failed);
-        assert!(attempt.join("part-00000000-00000004.parquet").is_file());
-        assert!(!attempt.join("part-00000005-00000009.parquet#1").exists());
-        assert!(root.join("runs/r/notes#abc").is_file());
-        assert!(root.join("runs/r/folder#3/inside").is_file());
+        let mut expected: Vec<std::path::PathBuf> = staged.iter().map(std::path::PathBuf::from).collect();
+        expected.sort();
+        assert_eq!(swept.removed, expected);
+        assert!(swept.failed.is_empty() && swept.unlisted.is_empty(), "{swept:?}");
+        for path in left {
+            assert!(root.join(path).is_file(), "{path} was removed");
+        }
+        assert!(root.join("runs/r/watchdog.json#9").is_dir());
         #[cfg(unix)]
-        assert!(std::fs::symlink_metadata(root.join("runs/r/link#4")).is_ok());
+        assert!(std::fs::symlink_metadata(root.join("runs/r/run.json#7")).is_ok());
         let line = swept.line().unwrap();
         assert!(
-            line.contains("removed 2 staging files") && line.contains("watchdog.json#2"),
+            line.contains("removed 9 staging files") && line.contains("and 6 more"),
             "{line}"
         );
         assert_eq!(remove_staging(root).line(), None);
     }
 
     #[test]
-    fn the_line_names_three_and_counts_the_rest() {
+    fn the_line_names_three_and_says_folders_not_listed_apart() {
         let swept = StagingSwept {
             removed: (1..=5).map(|n| std::path::PathBuf::from(format!("x#{n}"))).collect(),
             failed: vec![],
+            unlisted: vec![],
         };
         let line = swept.line().unwrap();
         assert!(
@@ -1468,6 +1598,38 @@ mod staging_tests {
             "{line}"
         );
         assert!(!line.contains("x#4"), "{line}");
+        let swept = StagingSwept {
+            unlisted: vec![("runs/r".into(), "Permission denied".into())],
+            ..StagingSwept::default()
+        };
+        let line = swept.line().unwrap();
+        assert!(
+            line.contains("removed 0 staging files")
+                && line.contains("1 folder could not be listed")
+                && line.contains("runs/r: Permission denied")
+                && !line.contains("could not be removed"),
+            "{line}"
+        );
+    }
+
+    /// A folder that cannot be listed is said as one, not as a staging file that could not be removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_said_as_a_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("runs/r");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("watchdog.json#1"), b"x").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let swept = remove_staging(dir.path());
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if std::fs::read_dir(&run).is_ok() && swept.unlisted.is_empty() && swept.removed.len() == 1 {
+            return; // run as root, which lists any folder: nothing to see here
+        }
+        assert!(swept.removed.is_empty() && swept.failed.is_empty(), "{swept:?}");
+        assert_eq!(swept.unlisted.len(), 1, "{swept:?}");
+        assert!(swept.line().unwrap().contains("1 folder could not be listed"));
     }
 }
 

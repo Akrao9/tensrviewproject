@@ -547,7 +547,8 @@ async fn a_message_larger_than_the_budget_is_read_and_said_once_a_stream() {
         .and_then(|rest| rest.split(' ').next())
         .and_then(|bytes| bytes.parse().ok())
         .unwrap_or_else(|| panic!("no size in {line}"));
-    assert!((1_048_576..2_000_000).contains(&size), "{line}");
+    // The size said, header and all, is more than the budget, as the line says.
+    assert!((1_048_577..2_000_000).contains(&size), "{line}");
     // Another stream, of another rank: said again, once.
     let mut put = open_at(&address, RUN, 1, None).await;
     put.send(batch_with(1, 0..20, &wide), 100).await;

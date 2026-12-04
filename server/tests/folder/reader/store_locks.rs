@@ -861,3 +861,40 @@ fn the_ingest_server_removes_staging_files_at_start_and_read_only_ones_leave_the
     assert!(!said.contains("staging"), "{said}");
     again.stop();
 }
+
+/// The sweep runs only where the lock is enforced: on a store whose filesystem reads as network (forced through the
+/// debug build's seam), where a server on another machine may be in the middle of a write, the ingest server leaves a
+/// staging file and says nothing of it; the next one on a local filesystem removes it. A check of Dec 4, 2026 found
+/// the call site sweeping whatever the lock kind with every other test still passing.
+#[test]
+fn a_store_whose_lock_is_not_enforced_keeps_its_staging_files() {
+    let dir = homes();
+    let store = dir.path().join("store");
+    let staging = store.join("runs/r/watchdog.json#1");
+    std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
+    std::fs::write(&staging, b"half written").unwrap();
+    let args = [
+        "--store",
+        store.to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--catalog",
+        "off",
+    ];
+    let network = server_process_with(&args, dir.path(), &[("TENSORQUILL_TEST_STORE_FS_KIND", "network")]);
+    let said = network.wait_said("listening on");
+    assert!(
+        said.contains("not enforced across machines") && !said.contains("staging"),
+        "{said}"
+    );
+    assert!(staging.is_file());
+    let (code, said) = network.stop();
+    assert_eq!(code, Some(0), "{said}");
+    let local = server_process(&args, dir.path());
+    let said = local.wait_said("listening on");
+    assert!(
+        said.contains("removed 1 staging file that") && !staging.exists(),
+        "{said}"
+    );
+    local.stop();
+}
