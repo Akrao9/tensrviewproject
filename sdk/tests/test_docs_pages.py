@@ -567,7 +567,7 @@ def test_the_streaming_section_says_what_the_sender_leaves_out_and_returns():
                   "(Nov 26, 2026).",
                   "`tensorquill.flight.send_file(path, endpoint, run_id, rank)` sends the rest later, and returns whether "
                   "the server confirmed the whole file and holds every line of the run in it: False while a line of the "
-                  "run was left out.",
+                  "run was left out, and False when the server refused a batch of it for good",
                   "A scalar-only line whose `seq` is not an integer of 0 or more is skipped and counted like a line whose "
                   "key cannot be stored, never sent as a step, and so is a line of schema version 2 with no "
                   '`"record": "scalars"` (Nov 26, 2026).',

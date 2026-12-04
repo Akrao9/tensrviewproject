@@ -1522,10 +1522,13 @@ class FlightSender:
         server to store them. A sender that `sends_end` then sends the rank's end, `end` when given
         (it is kept as `rank_end`), on an empty last batch before it ends the stream; a stream that
         fails during the close and is opened again sends it again after its rows, and one that cannot
-        be opened again before `timeout` sends none, so the server reads that rank as a dropped stream. Returns whether the whole file was acknowledged and no line of this
+        be opened again before `timeout` sends none, so the server reads that rank as a dropped stream. Returns whether the whole file was acknowledged, no line of this
         run in it was left out (`left_out_lines`, counted across senders of the file; wave AO,
-        BUG-24 c); if not, says where the local file is. Call after the local file's writer has
-        been closed.
+        BUG-24 c) and the server refused no batch of this sender for good (`refused_batches`); if not,
+        says where the local file is. A refusal for good was said once when it came, so the close adds
+        no line for it; it is counted by this sender only, so a later sender of the same file, which
+        starts past the refused bytes, does not count it. Call after the local file's writer has been
+        closed.
 
         In a forked child (a `DataLoader` worker, a `multiprocessing` process) this does
         nothing and returns False: a fork copies this object but not its thread, and the
@@ -1566,7 +1569,9 @@ class FlightSender:
                 f"{'it' if left_out == 1 else 'them'} as written; sender.left_out_lines counts them.",
                 file=sys.stderr,
             )
-        return left == 0 and left_out == 0
+        # A batch refused for good is not stored: the server does not hold the whole file, so this is no success
+        # even though the saved offset moved past those bytes. Said once when the refusal came (`_refusal`).
+        return left == 0 and left_out == 0 and self.refused_batches == 0
 
     # Everything below runs on the sender thread.
 
@@ -2261,7 +2266,9 @@ def send_file(
     """Send what a finished run's `.jsonl` file still owes the server. Returns whether the
     server confirmed the whole file and holds every line of this run in it: False while a line of
     this run was left out (`FlightSender.left_out_lines`, which the offset file keeps, so sending the
-    file again says the same). A rank the server refuses (100,000 or more, lane AR-7) is not sent:
+    file again says the same), and False when the server refused a batch of this send for good
+    (`FlightSender.refused_batches`; a later send of the same file starts past those bytes and does not
+    count them). A rank the server refuses (100,000 or more, lane AR-7) is not sent:
     that is said once and False returned at once, with no connection made."""
     return FlightSender(
         path, endpoint, run_id, rank, token=token, tls_root_certs=tls_root_certs, _said_from=2

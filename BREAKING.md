@@ -8,5 +8,6 @@ Against the development builds of protocol 5 (Nov 24, 2026). [CHANGELOG.unreleas
 - **A stall of a 16-bit weight is no incident by default.** It is shown under `kind_checks.stalled_weights.below_precision`; `below_precision="incident"` (`--below-precision incident` on the command line) keeps the earlier behaviour.
 - **A local store syncs every part to disk** before it acknowledges, which is slower; `--no-fsync` keeps the earlier behaviour.
 - **Connections are capped.** By default at the server's descriptor limit less 256. A rank holds two (its stream and its heartbeat), and a connection past the cap is closed as it is accepted.
+- **`FlightSender.close()` and `flight.send_file` return False after a batch refused for good.** The server does not hold that batch, so the file was not all stored; before, they returned True because the saved offset had moved past the refused bytes. The refusal is said once when it comes, as before.
 - **Run IDs of more than 255 bytes** are refused by the server with `INVALID_ARGUMENT`.
 - **`--records` cannot be given with `--listen`**, and a server given `--http-listen` without either refuses the flags only an ingest server reads.

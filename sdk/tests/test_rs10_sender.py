@@ -126,11 +126,15 @@ def the_run(tmp_path: Path, server: Refusing) -> dict:
     return {"path": path, "sender": sender, "after_a": after_a, "after_b": after_b, "after_c": path.stat().st_size}
 
 
-def test_a_confirmed_refusal_moves_the_offset_to_the_end_of_the_refused_bytes(tmp_path, server):
+def test_a_confirmed_refusal_moves_the_offset_to_the_end_of_the_refused_bytes(tmp_path, server, capfd):
+    """The offset moves past B, and the close is no success: B is not stored. Until Dec 4, 2026 the close
+    returned True here. The refusal is said once when it comes, and the close adds no line of its own."""
     one = server("exact")
     run = the_run(tmp_path, one)
     wait_for(lambda: one.held == run["after_c"], timeout=5.0)
-    assert run["sender"].close(timeout=5.0) is True
+    assert run["sender"].close(timeout=5.0) is False     # B is not stored: no success, though the offset moved
+    said = capfd.readouterr().err
+    assert said.count("for good") == 1 and "not confirmed" not in said, said
     assert one.stored == [*A, *C]                       # only A and C are stored
     assert one.seen(B) == 1                             # B was sent once and not again
     assert [b["steps"] for b in one.batches] == [list(A), list(B), list(C)]

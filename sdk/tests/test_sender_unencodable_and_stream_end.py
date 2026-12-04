@@ -257,7 +257,7 @@ def test_rs10_the_answer_is_read_before_the_status_every_time_with_pyarrows_serv
         try:
             run = rs10.the_run(tmp_path / f"run{attempt}", one) if (tmp_path / f"run{attempt}").mkdir() is None else None
             rs10.wait_for(lambda: one.held == run["after_c"], timeout=10.0)
-            assert run["sender"].close(timeout=5.0) is True
+            assert run["sender"].close(timeout=5.0) is False  # a batch refused for good: not all stored
             assert run["sender"].refused_batches == 1 and one.seen(rs10.B) == 1, attempt
             assert read_binding(offset_path(run["path"]))["offset"] == run["after_c"], attempt
             assert run["sender"].last_refused == {"start_byte_offset": run["after_a"],

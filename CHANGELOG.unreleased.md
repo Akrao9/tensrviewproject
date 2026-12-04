@@ -18,6 +18,7 @@ What a user of the SDK or the server sees change since protocol 5 (Nov 24, 2026)
 
 ## SDK
 
+- **`close()` is no success over a refused batch** (Dec 4, 2026): `FlightSender.close()` and `flight.send_file` return False when the server refused a batch of that sender for good, which it does not store; the refusal is still said once, when it comes. [BREAKING.md](BREAKING.md).
 - **Capture off for one run** (Dec 3, 2026): `init(enabled=False)` or `TENSORQUILL_DISABLED=1` returns a session whose every method does nothing; no hook, file or thread. Turn it off on every rank of a job or on none.
 - **The records path said at the start and the end** (Dec 3, 2026), on rank 0's standard error; `init(quiet=True)` or `TENSORQUILL_QUIET=1` turns the lines off. `python -m tensorquill <records folder>` reads the run written to last.
 - **An unknown `TENSORQUILL_*` variable is warned about** once a process, with the closest known name (Dec 3, 2026).
