@@ -187,9 +187,10 @@ async fn the_router_route_gives_each_expert_s_tokens_by_column() {
     );
     assert_eq!(second["tokens"], serde_json::json!([12, 3, 6, 9, 12, 15, 18, 21]));
     assert_eq!(second["no_tokens"], 0);
-    // Step 3's share of expert 1 is 3 / 31, step 5's 5 / 33: the lowest and the highest of the column.
-    assert_eq!(second["low"][0].as_f64().unwrap(), 3.0 / 31.0);
-    assert_eq!(second["high"][0].as_f64().unwrap(), 5.0 / 33.0);
+    // Step 3's share of expert 1 is 3 / 31, step 5's 5 / 33: the lowest and the highest of the column, to six
+    // significant digits.
+    assert_eq!(second["low"][0].as_f64().unwrap(), 0.0967742);
+    assert_eq!(second["high"][0].as_f64().unwrap(), 0.151515);
     // Every step a column of its own: no downsampling, the lowest share is the highest.
     let (_, whole) = get(
         address,

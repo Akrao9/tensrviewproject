@@ -209,7 +209,7 @@ impl Grid {
 
     /// The matrix as JSON (the module's doc), with the read's `stored_through` and `held`.
     pub fn json(&self, router: &str) -> Json {
-        let numbers = |values: &[f64]| Json::Arr(values.iter().map(|value| Json::Float(*value)).collect());
+        let numbers = |values: &[f64]| Json::Arr(values.iter().map(|value| Json::Float(significant(*value))).collect());
         let columns: Vec<Json> = self
             .columns
             .iter()
@@ -250,6 +250,12 @@ impl Grid {
             .with("left_out", self.left_out)
             .with("first_left_out", self.first_left_out)
     }
+}
+
+/// A share to six significant digits, which keeps the body near half the size of the shortest exact form: a share
+/// that is not zero stays above zero, however small, and zero stays zero.
+fn significant(value: f64) -> f64 {
+    format!("{value:.5e}").parse().unwrap_or(value)
 }
 
 /// The router's entry of `moe_counts` at `row`: none when the row has no entry for it.
@@ -437,6 +443,16 @@ mod tests {
         assert_eq!(value["left_out"], 2);
         assert_eq!(value["first_left_out"], 7);
         assert_eq!(value["of"], 2);
+    }
+
+    /// Six significant digits never make a share that is not zero read as zero.
+    #[test]
+    fn a_share_is_rounded_to_six_digits_and_never_to_zero() {
+        assert_eq!(significant(0.0), 0.0);
+        assert_eq!(significant(1.0 / 3.0), 0.333333);
+        assert_eq!(significant(1e-300), 1e-300);
+        assert!(significant(f64::MIN_POSITIVE) > 0.0);
+        assert_eq!(significant(1.0), 1.0);
     }
 
     /// The columns are bounded by `points` and by the cells: 64 experts take at most 512 columns.
