@@ -1265,6 +1265,20 @@ def _older_server_reads(text: str, sent: int = SCHEMA_VERSION) -> str | None:
     return None
 
 
+# The start of the server's refusal of a stream's run ID (`parse_descriptor` in `server/src/ingest.rs`, sent as
+# INVALID_ARGUMENT at the stream's first message): an ID that holds a character other than letters, digits, '-', '_'
+# and '.', or more than the server's limit of bytes. Held equal to the server's text by `test_sender_refused_run_id.py`.
+RUN_ID_REFUSED = "run_id may hold only letters, digits, '-', '_' and '.'"
+
+
+class RunIdRefused(ConnectionError):
+    """The server refused this stream's run ID (`RUN_ID_REFUSED`): a refusal for good, which no retry can change,
+    since every stream of the sender names the same run. The sender's `last_error` once it has stopped: said once on
+    stderr, nothing more is sent, the local file keeps every line, and `close()` returns False and adds no line.
+    Other refusals of the same status (a batch the server cannot decode, a batch metadata version it does not read)
+    are retried as before, and so is every transient failure (UNAVAILABLE, RESOURCE_EXHAUSTED, a wrong token)."""
+
+
 class LocalFileUnreadable(OSError):
     """The local `.jsonl` file cannot be read: it was deleted or moved, or is not readable.
     This is not "nothing left to send": `close()` returns False and says so."""
@@ -1399,6 +1413,7 @@ class FlightSender:
         self._said_refused = False
         self._said_older = False  # a server of an older protocol (`OlderServer`) is said once per sender
         self._said_malformed = False  # a batch the server could not decode (`MalformedBatch`), once per sender
+        self._stopped_for_good: RunIdRefused | None = None  # the server refused the run ID: the sender has stopped
         self._life: dict[str, Any] | None = None  # the stream now open: when, and what it carried
         self._location = _location(endpoint)
         self._token = token if token is not None else os.environ.get(TOKEN_ENV)
@@ -1542,6 +1557,8 @@ class FlightSender:
         self._deadline = time.monotonic() + timeout
         self._closing.set()
         self._thread.join(timeout)
+        if self._stopped_for_good is not None:
+            return False  # the server refused the run ID for good, said once when it did; the local file has it all
         left = self.unacked_bytes()
         if left is None:
             print(
@@ -1610,7 +1627,20 @@ class FlightSender:
                 malformed = self._malformed(error) if older is None else None
                 if malformed is not None:
                     self.last_error = malformed
+                refused_run = self._run_id_refused(error) if older is None and malformed is None else None
+                if refused_run is not None:
+                    self.last_error = refused_run
                 self._note_stream_end(error)
+                if refused_run is not None:
+                    # A refusal for good: no stream of this sender can be taken, so it stops here, said once, and
+                    # nothing more is tried. Training is not told; the local file keeps every line.
+                    self._stopped_for_good = refused_run
+                    try:
+                        print(f"tensorquill: {refused_run}. This sender stops and sends nothing more; {self.path} "
+                              "keeps every line. Training continues; said once.", file=sys.stderr)
+                    except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+                        pass
+                    return
             if self._progress:
                 self._progress = False
                 ceiling = self._backoff_base
@@ -1818,6 +1848,21 @@ class FlightSender:
                                    f"from byte {start} of {self.path}: {MALFORMED_BATCH}")
             found.start = start
             return found
+        except Exception:  # noqa: BLE001  explaining a failure must never be one
+            return None
+
+    def _run_id_refused(self, error: BaseException) -> RunIdRefused | None:
+        """A `RunIdRefused` when the stream that ended with `error` was refused for its run ID (`RUN_ID_REFUSED`, in
+        the error itself or behind another, as `_older` reads them), else None. Never raises."""
+        try:
+            life = self._life or {}
+            texts = [f"{error}", f"{life.get('ack_error') or ''}", f"{life.get('close_error') or ''}"]
+            found = next((text for text in texts if RUN_ID_REFUSED in text), None)
+            if found is None:
+                return None
+            reason = found[found.index(RUN_ID_REFUSED):].splitlines()[0].split(". gRPC client debug context")[0]
+            return RunIdRefused(f"the server at {self.endpoint} refused run ID {self.run_id!r} for good "
+                                f"({self._scrub(reason)[:200]})")
         except Exception:  # noqa: BLE001  explaining a failure must never be one
             return None
 
