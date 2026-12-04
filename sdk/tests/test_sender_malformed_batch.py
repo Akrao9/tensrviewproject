@@ -188,6 +188,7 @@ def test_a_different_outage_after_the_malformed_line_still_gets_the_generic_line
 
 def test_the_sdks_copy_of_the_servers_malformed_batch_message_is_the_servers():
     source = (Path(__file__).resolve().parents[2] / "server" / "src" / "ingest.rs").read_text(encoding="utf-8")
-    (literal,) = re.findall(r'^const MALFORMED_BATCH: &str = "((?:[^"\\]|\\.|\\\n)*)";$', source, re.M | re.S)
+    # One way to match each character: with re.S a backslash and the character after it, a line end too, is one case.
+    (literal,) = re.findall(r'^const MALFORMED_BATCH: &str = "((?:[^"\\]|\\.)*)";$', source, re.M | re.S)
     text = re.sub(r"\\\n\s*", "", literal)  # a Rust string's line continuations
     assert text == flight.MALFORMED_BATCH == MALFORMED

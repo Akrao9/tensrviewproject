@@ -125,8 +125,18 @@ async fn sent_in_part(
             let (_response, mut stream) = client.send_request(request.body(()).unwrap(), false).unwrap();
             let mut header = vec![0u8];
             header.extend(declared.to_be_bytes());
-            stream.send_data(Bytes::from(header), false).unwrap();
-            stream.send_data(sent.clone(), false).unwrap();
+            // Without the token the server refuses the stream and may reset it before these bytes leave (seen on a
+            // GitHub-hosted runner on Dec 3, 2026 as InactiveStreamId): a refused stream holds nothing, which is
+            // what the caller checks. With the token a send that fails is a failure.
+            let frames = [Bytes::from(header), sent.clone()];
+            for frame in frames {
+                let outcome = stream.send_data(frame, false);
+                if token.is_some() {
+                    outcome.unwrap();
+                } else if outcome.is_err() {
+                    break;
+                }
+            }
             sending.push(stream);
             client = client.ready().await.unwrap();
         }

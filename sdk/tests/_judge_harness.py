@@ -300,7 +300,13 @@ class JudgedServer:
         exits with the server's status."""
         self.process.send_signal(signal.SIGTERM)
         try:
-            return self.process.wait(60)
+            status = self.process.wait(60)
+            if status != 0:
+                # Seen once on a GitHub-hosted Linux runner on Dec 3, 2026: status -6 (SIGABRT) with nothing said of
+                # why. What the command and its server wrote goes to stderr, which pytest shows beside the failure.
+                print(f"serve ended with status {status}", "stdout:", *self.out, "stderr:", *self.err,
+                      sep="\n", file=sys.stderr)
+            return status
         except subprocess.TimeoutExpired:
             table = process_table(self.process.pid)
             stack_dump(self.process)
