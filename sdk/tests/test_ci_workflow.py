@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -311,8 +312,8 @@ def ci() -> str:
 
 def test_x11_ci_runs_python_310_at_the_torch_floor_and_torch_29(tmp_path):
     """The floor runs on every change that is not documents only; PyTorch 2.9 in the full matrix."""
-    short = decided(tmp_path / "short", "pull_request", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"]["include"]
-    full = decided(tmp_path / "full", "schedule", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"]["include"]
+    short = cells_of(decided(tmp_path / "short", "pull_request", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"])
+    full = cells_of(decided(tmp_path / "full", "schedule", {"sdk/src/x.py": "x = 2\n"})["cpu_matrix"])
     assert {"python": "3.10", "torch": "2.6"} in short and {"python": "3.10", "torch": "2.6"} in full
     assert any(cell["torch"] == "2.9" for cell in full)
     pyproject = (SDK / "pyproject.toml").read_text(encoding="utf-8")
@@ -428,6 +429,22 @@ def decided(repo: Path, event: str, change: dict[str, str], full: str = "", on_m
     return {**found, "cpu_matrix": json.loads(found["cpu_matrix"])}
 
 
+def cells_of(matrix: dict) -> list[dict]:
+    """The cpu matrix's cells, in order, each once: every entry is one shard of a cell (`shard` of `shards`), and
+    each cell must hold every shard from 1 to its count exactly once, all cells the same count."""
+    cells: dict[str, list[int]] = {}
+    counts = set()
+    for entry in matrix["include"]:
+        cell = {key: value for key, value in entry.items() if key not in ("shard", "shards")}
+        cells.setdefault(json.dumps(cell, sort_keys=True), []).append(entry["shard"])
+        counts.add(entry["shards"])
+    assert len(counts) == 1, counts
+    (count,) = counts
+    for cell, shards in cells.items():
+        assert shards == list(range(1, count + 1)), (cell, shards)
+    return [json.loads(cell) for cell in cells]
+
+
 DOCS = {"sdk/README.md": "b\n", "NEW.md": "c\n"}
 CODE = {"sdk/README.md": "b\n", "sdk/src/x.py": "x = 2\n"}
 
@@ -483,11 +500,11 @@ def test_where_the_base_cannot_be_told_the_change_counts_as_code(tmp_path):
 def test_the_short_run_is_the_floor_and_the_newest_pair_and_the_full_run_is_every_cell(tmp_path):
     short = decided(tmp_path / "short", "pull_request", CODE)
     assert short["full"] == "false"
-    assert short["cpu_matrix"] == {"include": [{"python": "3.10", "torch": "2.6"}, {"python": "3.14", "torch": "2.15"}]}
+    assert cells_of(short["cpu_matrix"]) == [{"python": "3.10", "torch": "2.6"}, {"python": "3.14", "torch": "2.15"}]
     for name, event, full in (("nightly", "schedule", ""), ("asked", "workflow_dispatch", "true")):
         found = decided(tmp_path / name, event, CODE, full=full)
         assert found["full"] == "true"
-        cells = found["cpu_matrix"]["include"]
+        cells = cells_of(found["cpu_matrix"])
         assert len(cells) == len({json.dumps(c, sort_keys=True) for c in cells})
         assert sorted(cells, key=json.dumps) == sorted(EVERY_CELL, key=json.dumps)
 
@@ -524,6 +541,162 @@ def test_the_nightly_run_is_not_cancelled_by_a_push_to_main():
     assert "github.ref" in group and "github.event_name == 'schedule'" in group, group
 
 
+
+# --------------------------------------------------------------------------------------------------
+# Each cell of the SDK matrix in shards (Dec 4, 2026). The cpu job's cells took 27 to 43 minutes of tests each on
+# Dec 3, against a 75-minute limit; each now runs as shards, as the extras and server jobs do (SHARD_PLAN), and
+# shards-check holds every cell's shards to every test exactly once. The plan and the check are run here as the
+# runner runs them, read from the workflow as text.
+# --------------------------------------------------------------------------------------------------
+
+
+def block_after(text: str, opener: str) -> str:
+    """The literal block that follows `opener` (a `key: |` line) in `text`, as YAML hands it over: indentation
+    removed, up to the first line indented less than its first line."""
+    lines = text.split(opener, 1)[1].split("\n", 1)[1].splitlines()
+    first = next(line for line in lines if line.strip())
+    indent = len(first) - len(first.lstrip())
+    body = []
+    for line in lines:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
+            break
+        body.append(line[indent:])
+    return "\n".join(body).rstrip() + "\n"
+
+
+def shard_plan() -> str:
+    return block_after(ci().split("\njobs:\n", 1)[0], "\n  SHARD_PLAN: |")
+
+
+def step_env(job_text: str, step: str) -> dict[str, str]:
+    """The `env:` of one step, its values as written (quotes removed)."""
+    text = job_text.split(f"- name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+    found = {}
+    for line in text.split("        env:\n", 1)[1].splitlines():
+        if not line.startswith("          "):
+            break
+        if not line.strip().startswith("#"):
+            key, value = line.strip().split(":", 1)
+            found[key] = value.strip().strip('"')
+    return found
+
+
+def test_each_cpu_cell_runs_as_shards_and_only_its_first_runs_the_compiler_gate(tmp_path):
+    matrix = decided(tmp_path / "short", "pull_request", CODE)["cpu_matrix"]
+    assert len(cells_of(matrix)) == 2
+    counts = {entry["shards"] for entry in matrix["include"]}
+    assert counts == {3}, counts  # 43 minutes a cell on Dec 3, 2026: about 15 a shard
+    cpu = job("cpu")
+    assert re.search(r"\n    name: (.+)\n", cpu).group(1).endswith(", shard ${{ matrix.shard }} of ${{ matrix.shards }}")
+    plan = step_env(cpu, "Choose this shard's test files")
+    assert plan["SHARD_TOTAL"] == "${{ matrix.shards }}" and plan["SHARD_INDEX"] == "${{ matrix.shard }}"
+    assert 'run: python -c "$SHARD_PLAN"' in cpu
+    tests = cpu.split("- name: Tests\n", 1)[1].split("\n      - ", 1)[0]
+    assert "PYTEST_ADDOPTS: ${{ steps.shard.outputs.addopts }}" in tests
+    assert "set -o pipefail" in tests and re.search(r"pytest -ra 2>&1 \| tee \"\$RUNNER_TEMP/pytest.log\"", tests)
+    for name in ("ids-cpu-${{ matrix.python }}-${{ matrix.torch }}-${{ matrix.shard }}",
+                 "pytest-log-cpu-${{ matrix.python }}-${{ matrix.torch }}-${{ matrix.shard }}"):
+        assert f"name: {name}\n" in cpu, name
+    gate = cpu.split("- name: Compiler gate script, CPU fallback\n", 1)[1]
+    assert "if: matrix.shard == 1" in gate and "python examples/gpu_check.py --skip-overhead" in gate
+
+
+def planned(job_name: str, total: int, tmp_path: Path) -> list[set[str]]:
+    """Each shard's own test files, as the job's plan step chooses them in this checkout: every file pytest would
+    collect, less those its --ignore options name."""
+    settings = step_env(job(job_name), "Choose this shard's test files")
+    owned = []
+    for index in range(1, total + 1):
+        output = tmp_path / f"{job_name}-{index}"
+        output.write_text("")
+        env = {**os.environ, "SHARD_TOTAL": str(total), "SHARD_INDEX": str(index), "GITHUB_OUTPUT": str(output),
+               "SHARD_SECONDS_PER_BYTE": settings["SHARD_SECONDS_PER_BYTE"]}
+        if "SHARD_HEAD_START" in settings:
+            env["SHARD_HEAD_START"] = settings["SHARD_HEAD_START"]
+        done = subprocess.run([sys.executable, "-c", shard_plan()], cwd=SDK, env=env, capture_output=True, text=True,
+                              timeout=120)
+        assert done.returncode == 0, done.stderr
+        (line,) = output.read_text(encoding="utf-8").splitlines()
+        assert line.startswith("addopts=")
+        ignored = {word.split("=", 1)[1] for word in shlex.split(line[len("addopts="):])}
+        every = {path.relative_to(SDK).as_posix() for pattern in ("test_*.py", "*_test.py")
+                 for path in (SDK / "tests").rglob(pattern)}
+        ignored = {Path(path).resolve().relative_to(SDK).as_posix() for path in ignored}
+        assert ignored <= every
+        owned.append(every - ignored)
+    return owned
+
+
+@pytest.mark.skipif(not WORKFLOW.is_file(), reason="no workflow in this checkout")
+@pytest.mark.parametrize("job_name, total", [("cpu", 3), ("extras", 2), ("server", 4)])
+def test_the_plan_puts_every_test_file_in_exactly_one_shard(tmp_path, job_name, total):
+    owned = planned(job_name, total, tmp_path)
+    every = {path.relative_to(SDK).as_posix() for pattern in ("test_*.py", "*_test.py")
+             for path in (SDK / "tests").rglob(pattern)}
+    assert all(owned), [len(files) for files in owned]
+    assert set().union(*owned) == every
+    assert sum(len(files) for files in owned) == len(every)  # no file in two shards
+
+
+def shards_check_script() -> str:
+    return block_after(job("shards-check").split("- name: Compare the shards' lists and runs", 1)[1], "run: |")
+
+
+def _write_shards(root: Path, job_name: str, ids: list[str], total: int) -> None:
+    """A job's shards as its steps leave them: each lists every id and its own share, and its log's closing line
+    counts its share as passed."""
+    every = "\n".join(ids) + f"\n\n{len(ids)} tests collected in 0.10s\n"
+    for shard in range(1, total + 1):
+        own = ids[shard - 1::total]
+        folder = root / "ids" / f"ids-{job_name}-{shard}"
+        folder.mkdir(parents=True)
+        (folder / "all.txt").write_text(every)
+        (folder / "shard.txt").write_text("\n".join(own) + f"\n\n{len(own)} tests collected in 0.10s\n")
+        log = root / "logs" / f"pytest-log-{job_name}-{shard}"
+        log.mkdir(parents=True)
+        (log / "pytest.log").write_text(f"{'.' * len(own)}\n===== {len(own)} passed in 1.00s =====\n")
+
+
+def _shards_check(root: Path, matrix: dict) -> subprocess.CompletedProcess:
+    env = {**os.environ, "SHARD_IDS": str(root / "ids"), "SHARD_LOGS": str(root / "logs"),
+           "CPU_MATRIX": json.dumps(matrix)}
+    return subprocess.run([sys.executable, "-c", shards_check_script()], cwd=root, env=env, capture_output=True,
+                          text=True, timeout=120)
+
+
+def test_shards_check_holds_every_cpu_cell_to_every_test_exactly_once(tmp_path):
+    """shards-check takes the cells and their shard counts from the changes job's cpu_matrix: a cpu shard that
+    lost a test, a cell with a shard missing, and a matrix it cannot read each fail it."""
+    matrix = decided(tmp_path / "short", "pull_request", CODE)["cpu_matrix"]
+    ids = [f"tests/test_{n}.py::test_{n}" for n in range(12)]
+
+    def made(name: str) -> Path:
+        root = tmp_path / name
+        _write_shards(root, "extras", ids, 2)
+        _write_shards(root, "server", ids, 4)
+        for cell in cells_of(matrix):
+            _write_shards(root, f"cpu-{cell['python']}-{cell['torch']}", ids, 3)
+        return root
+
+    done = _shards_check(made("whole"), matrix)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "cpu-3.10-2.6: 12 test ids collected; by shard [4, 4, 4]" in done.stdout
+    assert "cpu-3.14-2.15: 12 test ids collected; by shard [4, 4, 4]" in done.stdout
+
+    lost = made("lost")
+    shard = lost / "ids" / "ids-cpu-3.10-2.6-2" / "shard.txt"
+    kept = [line for line in ids[1::3] if line != ids[1]]
+    shard.write_text("\n".join(kept) + f"\n\n{len(kept)} tests collected in 0.10s\n")
+    done = _shards_check(lost, matrix)
+    assert done.returncode == 1 and f"cpu-3.10-2.6: in no shard: {ids[1]}" in done.stdout, done.stdout
+
+    missing = made("missing")
+    shutil.rmtree(missing / "ids" / "ids-cpu-3.14-2.15-3")
+    done = _shards_check(missing, matrix)
+    assert done.returncode == 1 and "cpu-3.14-2.15: 2 shards listed their tests, not 3" in done.stdout, done.stdout
+
+    done = _shards_check(made("unread"), {"include": []})
+    assert done.returncode == 1 and "the changes job named no cell" in done.stdout, done.stdout
 
 # --------------------------------------------------------------------------------------------------
 # The server wheels' workflow (Dec 3, 2026): each Linux wheel's tag is checked against what auditwheel reads in its

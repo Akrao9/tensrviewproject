@@ -45,8 +45,8 @@ defaults:
 #   where the branch left origin/main. Where that cannot be told (a run on main itself, a base not in the clone)
 #   the change counts as code.
 # - Any other change: the short SDK matrix (cpu: the floor, Python 3.10 with PyTorch 2.6, and the newest pair,
-#   Python 3.14 with PyTorch 2.15), the extras shards, the server binary, the Rust tests and lints, the four server
-#   shards, shards-check and the packaging smoke.
+#   Python 3.14 with PyTorch 2.15; each cell in three shards since Dec 4, 2026), the extras shards, the server
+#   binary, the Rust tests and lints, the four server shards, shards-check and the packaging smoke.
 # - The nightly schedule, and a run started by hand with full=true: the same with the whole matrix (every cell in
 #   FULL_CELLS below), whatever changed. A fault that shows only on a middle version (Python 3.11 to 3.13, PyTorch
 #   2.9 to 2.14) is found there, so on main it waits for the next nightly run, and on a branch for a run asked for
@@ -61,7 +61,7 @@ defaults:
 # self-hosted runner (the GPU job) needs runner version 2.327.1 or later for them.
 
 env:
-  # How the sharded jobs below (extras and server) split the SDK suite, run by each shard before its tests. Every
+  # How the sharded jobs below (cpu, extras and server) split the SDK suite, run by each shard before its tests. Every
   # test file pytest would collect under tests/ (test_*.py or *_test.py, in any folder) is given to one shard, a
   # whole file at a time, the largest first, each to the shard with the least planned time; a file's weight is its
   # size in bytes times the job's seconds a byte. No file is named anywhere, so files renamed, moved or merged are
@@ -128,7 +128,10 @@ jobs:
         run: |
           import json, os, subprocess
 
-          # The SDK matrix. SHORT_CELLS runs by default; FULL_CELLS on the nightly schedule and with full=true.
+          # The SDK matrix. SHORT_CELLS runs by default; FULL_CELLS on the nightly schedule and with full=true. Each
+          # cell runs as CPU_SHARDS jobs, one a shard (the cpu job; SHARD_PLAN, at the top), and shards-check reads the
+          # cells and their shards from this job's cpu_matrix.
+          CPU_SHARDS = 3
           SHORT_CELLS = [
               # The declared floor on both axes (`requires-python = ">=3.10"`, `torch>=2.6`).
               {"python": "3.10", "torch": "2.6"},
@@ -185,14 +188,15 @@ jobs:
           files = None if full else changed()
           docs_only = bool(files) and all(is_page(name) for name in files)
           cells = FULL_CELLS if full else SHORT_CELLS
+          shards = [{**cell, "shard": shard, "shards": CPU_SHARDS} for cell in cells for shard in range(1, CPU_SHARDS + 1)]
           print(f"event {event}; full run: {full}; files changed: {'not told' if files is None else len(files)}; "
-                f"documents only: {docs_only}; SDK cells: {len(cells)}")
+                f"documents only: {docs_only}; SDK cells: {len(cells)}, in {len(shards)} shards")
           for name in (files or [])[:200]:
               print("  " + name)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"docs_only={'true' if docs_only else 'false'}\n")
               out.write(f"full={'true' if full else 'false'}\n")
-              out.write("cpu_matrix=" + json.dumps({"include": cells}) + "\n")
+              out.write("cpu_matrix=" + json.dumps({"include": shards}) + "\n")
 
   docs:
     # A change of documents only: the tests that read the pages, and no other job. Every test file that names one
@@ -225,16 +229,20 @@ jobs:
           pytest -ra tests/test_docs_*.py tests/test_packaging.py tests/test_ci_workflow.py $pages
 
   cpu:
-    name: CPU, Python ${{ matrix.python }}, PyTorch ${{ matrix.torch }}
+    name: CPU, Python ${{ matrix.python }}, PyTorch ${{ matrix.torch }}, shard ${{ matrix.shard }} of ${{ matrix.shards }}
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     # The suite alone took 27 to 43 minutes a cell on Dec 3, 2026 (8,241 tests on a GitHub-hosted runner), and one
-    # cell whose tests had all passed was stopped at 45 minutes during the example scripts that follow them.
-    timeout-minutes: 75
+    # cell whose tests had all passed was stopped at 45 minutes during the example scripts that follow them. Since
+    # Dec 4, 2026 each cell runs as CPU_SHARDS shards (three; the changes job, above), each about a third of the
+    # suite (SHARD_PLAN, at the top): from those figures about 9 to 15 minutes of tests a shard, a projection not yet
+    # measured on a runner, plus the install and the two collections below.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      # SHORT_CELLS by default, FULL_CELLS nightly and with full=true (the changes job, above).
+      # SHORT_CELLS by default, FULL_CELLS nightly and with full=true, each cell once for each of its shards (the
+      # changes job, above).
       matrix: ${{ fromJSON(needs.changes.outputs.cpu_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -254,11 +262,51 @@ jobs:
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
           python -c "import torch; print(torch.__version__)"
+      - name: Choose this shard's test files
+        id: shard
+        env:
+          SHARD_TOTAL: ${{ matrix.shards }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          # Shard 1 also runs the compiler gate script after the tests: 4 s on an 8-core Mac on Dec 4, 2026, so a
+          # minute is allowed here for a slower runner.
+          SHARD_HEAD_START: 60
+          # The slowest cell's suite on Dec 3, 2026 (43 minutes, above) over the test files' bytes on that day (about
+          # 5.9 MB); it only puts the head start on the same scale as the files.
+          SHARD_SECONDS_PER_BYTE: "0.00044"
+        run: python -c "$SHARD_PLAN"
+      - name: List every test and this shard's tests
+        env:
+          SHARD_ADDOPTS: ${{ steps.shard.outputs.addopts }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ids"
+          pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/all.txt"
+          PYTEST_ADDOPTS="$SHARD_ADDOPTS" pytest --collect-only -q -rs > "$RUNNER_TEMP/ids/shard.txt"
+          tail -n 1 "$RUNNER_TEMP/ids/all.txt" "$RUNNER_TEMP/ids/shard.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ids-cpu-${{ matrix.python }}-${{ matrix.torch }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ids/
+          retention-days: 7
+          if-no-files-found: error
+          # A job run again replaces what its first attempt uploaded.
+          overwrite: true
       - name: Tests
-        run: pytest -ra
+        env:
+          PYTEST_ADDOPTS: ${{ steps.shard.outputs.addopts }}
+        run: |
+          set -o pipefail
+          pytest -ra 2>&1 | tee "$RUNNER_TEMP/pytest.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: pytest-log-cpu-${{ matrix.python }}-${{ matrix.torch }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pytest.log
+          retention-days: 7
+          overwrite: true
       - name: Compiler gate script, CPU fallback
         # Without CUDA this runs on aot_eager: it checks graph breaks, recompiles, router
         # counts and the detector, but not Inductor or CUDA graphs. The gpu job does those.
+        if: matrix.shard == 1
         run: python examples/gpu_check.py --skip-overhead
 
   extras:
@@ -527,15 +575,16 @@ jobs:
           overwrite: true
 
   shards-check:
-    # Each shard of the extras and server jobs listed every test pytest collects there (all.txt) and the tests of its
-    # own files (shard.txt), in the same environment as its run, and kept its run's log. This fails unless, for each
-    # job: every shard collected the same tests, and the list is not empty and holds as many ids as pytest's own count
+    # Each shard of the cpu, extras and server jobs listed every test pytest collects there (all.txt) and the tests of
+    # its own files (shard.txt), in the same environment as its run, and kept its run's log. Each cell of the cpu
+    # matrix counts as a job of its own here, its shards read from the changes job's cpu_matrix, so the nightly run's
+    # twelve cells are checked as the short run's two are. This fails unless, for each job: every shard collected the same tests, and the list is not empty and holds as many ids as pytest's own count
     # line says; no shard's own list is empty; the shards' own lists together hold each collected test exactly once,
     # module-level skips included; and each shard's run reports one outcome for each test of its list and each of its
     # module-level skips (passed, failed, skipped, xfailed and xpassed; a test with an error in its setup or teardown
     # may be counted as an error instead or as well, so that equality is exact only when no shard had an error).
     name: Every test of the sharded jobs in exactly one shard
-    needs: [changes, extras, server]
+    needs: [changes, cpu, extras, server]
     # Not on a change of documents only, where the sharded jobs do not run.
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
@@ -554,12 +603,24 @@ jobs:
           path: logs
       - name: Compare the shards' lists and runs
         shell: python
+        env:
+          CPU_MATRIX: ${{ needs.changes.outputs.cpu_matrix }}
         run: |
-          import collections, os, pathlib, re, sys
+          import collections, json, os, pathlib, re, sys
 
           IDS = pathlib.Path(os.environ.get("SHARD_IDS", "ids"))
           LOGS = pathlib.Path(os.environ.get("SHARD_LOGS", "logs"))
           wrong = []
+
+          # Each cell of the cpu job with its number of shards, as the changes job decided them.
+          cells = {}
+          try:
+              for entry in json.loads(os.environ.get("CPU_MATRIX") or "null")["include"]:
+                  cells[f"cpu-{entry['python']}-{entry['torch']}"] = int(entry["shards"])
+          except (TypeError, KeyError, ValueError) as error:
+              wrong.append(f"cpu: the changes job's cpu_matrix could not be read ({error!r})")
+          if not cells:
+              wrong.append("cpu: the changes job named no cell")
 
           def text(path):
               return path.read_text(encoding="utf-8").splitlines()
@@ -580,8 +641,9 @@ jobs:
               found = [int(m.group(1)) for line in text(path) for m in [re.match(r"(\d+) tests? collected", line)] if m]
               return found[-1] if found else None
 
-          for job, total in (("extras", 2), ("server", 4)):
-              folders = sorted(IDS.glob(f"ids-{job}-*"))
+          for job, total in [("extras", 2), ("server", 4), *sorted(cells.items())]:
+              # ids-<job>-<shard>, the shard a number.
+              folders = sorted(f for f in IDS.glob(f"ids-{job}-*") if re.fullmatch(r"\d+", f.name[len(f"ids-{job}-"):]))
               if len(folders) != total:
                   wrong.append(f"{job}: {len(folders)} shards listed their tests, not {total}")
                   continue
