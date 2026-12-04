@@ -32,26 +32,46 @@ def test_every_kind_the_evidence_classes_has_a_row_of_a_known_value():
     assert ks.proven("activation_spike") == "gpu" and ks.proven("made_up") is None and ks.proven(None) is None
 
 
-def test_every_row_but_an_untested_one_names_its_source_and_the_files_it_names_exist():
-    """A row's value rests on what its source says: the file and what it shows. An untested row rests on nothing."""
-    assert set(ks.KIND_SOURCE) == {kind for kind, value in ks.KIND_PROVEN.items() if value != "untested"}
-    blank = [kind for kind, source in ks.KIND_SOURCE.items() if not isinstance(source, str) or len(source.strip()) < 40]
-    assert blank == []
-    missing = []
-    for kind, source in ks.KIND_SOURCE.items():
-        named = re.findall(r"(?:examples/[a-z_]+\.py|GPU_RUN_SHEET\.md|sdk/README\.md)", source)
-        assert named, (kind, source)
-        for name in named:
-            path = ROOT / ("sdk/" + name if name.startswith("examples/") else name)
-            if not path.is_file():
-                missing.append((kind, name))
-    assert missing == []
+# Words that name the GPU a run was on, as the repository's lines write them.
+GPU_WORDS = ("GPU", "A100", "L40S", "CUDA", "RTX PRO 6000")
 
 
-def test_a_row_without_its_source_fails_the_check(monkeypatch):
-    monkeypatch.setattr(ks, "KIND_SOURCE", {k: v for k, v in ks.KIND_SOURCE.items() if k != "activation_spike"})
+def test_every_row_but_an_untested_one_quotes_what_it_rests_on_and_each_phrase_is_in_its_file_today():
+    """A row's value rests on phrases quoted from the repository: one from the check script, which plants the failure,
+    and the lines that record its runs. Each phrase must be in its file as written today, so a line later corrected
+    breaks the row; a "gpu" row must quote a line that names a GPU."""
+    assert set(ks.KIND_EVIDENCE) == set(ks.KIND_SOURCE) == {k for k, v in ks.KIND_PROVEN.items() if v != "untested"}
+    wrong = []
+    for kind, quoted in ks.KIND_EVIDENCE.items():
+        if not any(path.startswith("sdk/examples/") for path, _ in quoted):
+            wrong.append((kind, "no phrase from the check script"))
+        for path, phrase in quoted:
+            file = ROOT / path
+            if len(phrase) < 15:
+                wrong.append((kind, path, "a phrase too short to say anything", phrase))
+            elif not file.is_file():
+                wrong.append((kind, path, "no such file"))
+            elif phrase not in file.read_text(encoding="utf-8"):
+                wrong.append((kind, path, "not in the file", phrase))
+        if ks.KIND_PROVEN[kind] == "gpu" and not any(
+                word in phrase for path, phrase in quoted if not path.startswith("sdk/examples/") for word in GPU_WORDS):
+            wrong.append((kind, "a gpu row that quotes no line naming a GPU"))
+        if not ks.KIND_SOURCE[kind].strip():
+            wrong.append((kind, "no words"))
+    assert wrong == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda e: {**e, "activation_spike": ()},  # a row with nothing quoted
+    lambda e: {**e, "activation_spike": e["activation_spike"][1:]},  # without its check script
+    lambda e: {**e, "activation_spike": (*e["activation_spike"][:1], ("sdk/README.md", "Tested on CPU only"))},  # gpu, no GPU
+    lambda e: {**e, "replica_drift": (*e["replica_drift"], ("sdk/README.md", "a line this file does not hold"))},
+    lambda e: {**e, "replica_drift": (*e["replica_drift"], ("sdk/NO_SUCH_FILE.md", "a line of a file that is gone"))},
+])
+def test_the_check_of_the_quotes_fails_for_each_fault(change, monkeypatch):
+    monkeypatch.setattr(ks, "KIND_EVIDENCE", change(dict(ks.KIND_EVIDENCE)))
     with pytest.raises(AssertionError):
-        test_every_row_but_an_untested_one_names_its_source_and_the_files_it_names_exist()
+        test_every_row_but_an_untested_one_quotes_what_it_rests_on_and_each_phrase_is_in_its_file_today()
 
 
 @pytest.mark.parametrize("table", [
