@@ -1,0 +1,57 @@
+// Reads of the read API, every one relative to the page's own URL ("./v1/..."), so the page works under a proxy's
+// path prefix. GET only.
+
+export class ReadFailure extends Error {
+  constructor(path, status, code, message) {
+    super(message || "the read did not answer");
+    this.path = path;
+    this.status = status;
+    this.code = code || "";
+  }
+}
+
+// A path under the page: each part given is percent-encoded, so a run ID is never read as more than one part.
+export function apiPath(...parts) {
+  return "./v1/" + parts.map((part) => encodeURIComponent(String(part))).join("/");
+}
+
+// The JSON at `path`; null for a 404 when `missing` allows it. A failure names the path and the status.
+export async function read(path, options) {
+  const missing = Boolean(options && options.missing);
+  let answer;
+  try {
+    answer = await fetch(path, { method: "GET", headers: { Accept: "application/json" }, cache: "no-store", credentials: "same-origin" });
+  } catch (error) {
+    throw new ReadFailure(path, 0, "no_answer", "the server did not answer");
+  }
+  let body = null;
+  try {
+    body = await answer.json();
+  } catch (error) {
+    body = null;
+  }
+  if (answer.ok) return body;
+  if (missing && answer.status === 404) return null;
+  const detail = body && body.error ? body.error : {};
+  throw new ReadFailure(path, answer.status, detail.code, detail.message);
+}
+
+// Runs `tasks` (functions that return promises) with at most `width` at once, so a long list does not hold every
+// read permit of the server.
+export async function limited(tasks, width) {
+  const results = new Array(tasks.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < tasks.length) {
+      const at = next;
+      next += 1;
+      try {
+        results[at] = { value: await tasks[at]() };
+      } catch (error) {
+        results[at] = { error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(width, tasks.length) }, worker));
+  return results;
+}

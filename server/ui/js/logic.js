@@ -1,0 +1,629 @@
+// The page's logic that can be wrong, as pure functions: no DOM, no fetch, no clock read here (the time is passed in).
+// server/tests/page/logic.test.mjs holds them; the views only draw what these return.
+
+export const CLASSES = ["invariant", "anomaly", "observation"];
+
+// Each incident kind's class, as the SDK's evidence.INCIDENT_CLASSES gives it (a pytest holds the two equal). Used
+// only where an incident carries no class of its own: the cross-rank and liveness incidents of a run's status.
+export const KIND_CLASS = {
+  moe_imbalance: "anomaly",
+  starved_experts: "anomaly",
+  grad_spike: "anomaly",
+  update_spike: "anomaly",
+  stalled_weights: "invariant",
+  repeated_steps: "invariant",
+  loss_scale_trouble: "invariant",
+  resume_lr_change: "observation",
+  resume_data_mismatch: "observation",
+  resume_incomplete: "observation",
+  data_stalled: "invariant",
+  epoch_order_repeated: "invariant",
+  duplicate_batches: "invariant",
+  activation_spike: "anomaly",
+  activation_drift: "anomaly",
+  dead_activations: "anomaly",
+  attention_collapse: "anomaly",
+  attention_uniform: "anomaly",
+  attention_logit_growth: "anomaly",
+  non_finite: "invariant",
+  replica_drift: "invariant",
+  memory_growth: "anomaly",
+  memory_pressure: "observation",
+  allocator_retries: "observation",
+  hardware_errors: "invariant",
+  gpu_throttled: "observation",
+  input_starvation: "anomaly",
+  memory_imbalance: "observation",
+  job_stalled: "observation",
+  rank_silent: "observation",
+  collective_hang: "invariant",
+  collective_desync: "invariant",
+  traincheck_violation: "invariant",
+  routing_entropy_collapse: "anomaly",
+  replica_activation_mismatch: "invariant",
+};
+
+export function classOf(incident) {
+  const given = incident && incident.class;
+  if (CLASSES.includes(given)) return given;
+  return KIND_CLASS[incident && incident.kind] || "unknown";
+}
+
+// --- routes ---------------------------------------------------------------------------------------------------
+
+// The view a location hash names: #/runs, #/runs/<id>, #/runs/<id>/incidents/<n> (1-based), #/runs/<id>/ranks.
+export function parseRoute(hash) {
+  const path = String(hash || "").replace(/^#/, "");
+  const parts = path.split("/").filter((part) => part !== "");
+  let names;
+  try {
+    names = parts.map((part) => decodeURIComponent(part));
+  } catch (error) {
+    return { view: "missing", path };
+  }
+  if (names.length === 0 || (names.length === 1 && names[0] === "runs")) return { view: "runs" };
+  if (names[0] !== "runs") return { view: "missing", path };
+  const run = names[1];
+  if (names.length === 2) return { view: "run", run };
+  if (names.length === 3 && names[2] === "ranks") return { view: "ranks", run };
+  if (names.length === 4 && names[2] === "incidents" && /^[1-9][0-9]{0,6}$/.test(names[3])) {
+    return { view: "incident", run, n: Number(names[3]) };
+  }
+  return { view: "missing", path };
+}
+
+export function routeHash(route) {
+  const run = route.run === undefined ? "" : encodeURIComponent(route.run);
+  if (route.view === "run") return ["#", "runs", run].join("/");
+  if (route.view === "ranks") return ["#", "runs", run, "ranks"].join("/");
+  if (route.view === "incident") return ["#", "runs", run, "incidents", route.n].join("/");
+  return "#/runs";
+}
+
+// --- words and numbers ----------------------------------------------------------------------------------------
+
+export function formatStep(step) {
+  if (typeof step !== "number" || !Number.isFinite(step)) return "unknown";
+  const whole = Math.round(step);
+  const sign = whole < 0 ? "-" : "";
+  return sign + String(Math.abs(whole)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+export function stepText(first, last) {
+  if (last === undefined || last === null || last === first) return "step " + formatStep(first);
+  return "steps " + formatStep(first) + " to " + formatStep(last);
+}
+
+// A measured value in at most four significant digits; very large and very small ones in exponent form.
+export function formatNumber(value) {
+  if (typeof value !== "number") return String(value);
+  if (Number.isNaN(value)) return "NaN";
+  if (!Number.isFinite(value)) return value > 0 ? "inf" : "-inf";
+  if (value === 0) return "0";
+  if (Number.isInteger(value) && Math.abs(value) < 1e9) return formatStep(value);
+  const size = Math.abs(value);
+  if (size >= 1e5 || size < 1e-3) {
+    const [mantissa, exponent] = value.toExponential(2).split("e");
+    return trimZeros(mantissa) + "e" + Number(exponent);
+  }
+  return trimZeros(value.toPrecision(4));
+}
+
+function trimZeros(text) {
+  return text.includes(".") ? text.replace(/0+$/, "").replace(/\.$/, "") : text;
+}
+
+export function plural(count, one, many) {
+  return formatStep(count) + " " + (count === 1 ? one : many);
+}
+
+// How long ago a time in milliseconds was, from now (both since the epoch).
+export function ago(ms, now) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
+  const seconds = Math.max(0, Math.round((now - ms) / 1000));
+  if (seconds < 60) return seconds + " s ago";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return minutes + " min ago";
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return hours + " h ago";
+  const days = Math.floor(hours / 24);
+  return days + " days ago";
+}
+
+export function kindWords(kind) {
+  const text = String(kind || "incident").replace(/_/g, " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+export function fieldLabel(key) {
+  return kindWords(key);
+}
+
+export const CLASS_WORDS = {
+  invariant: ["invariant broken", "invariants broken"],
+  anomaly: ["anomaly", "anomalies"],
+  observation: ["observation", "observations"],
+  unknown: ["incident of no known class", "incidents of no known class"],
+};
+
+export const CLASS_HEADINGS = {
+  invariant: "An invariant broke",
+  anomaly: "An anomaly",
+  observation: "An observation",
+  unknown: "An incident",
+};
+
+export function joinWords(words) {
+  if (words.length <= 1) return words.join("");
+  return words.slice(0, -1).join(", ") + " and " + words[words.length - 1];
+}
+
+export function countsByClass(incidents) {
+  const counts = { invariant: 0, anomaly: 0, observation: 0, unknown: 0 };
+  for (const incident of incidents) counts[classOf(incident)] += 1;
+  return counts;
+}
+
+export function classWords(counts) {
+  const words = [];
+  for (const cls of [...CLASSES, "unknown"]) {
+    const count = counts[cls] || 0;
+    if (count > 0) words.push(plural(count, CLASS_WORDS[cls][0], CLASS_WORDS[cls][1]));
+  }
+  return joinWords(words);
+}
+
+// --- incidents ------------------------------------------------------------------------------------------------
+
+function numbers(values) {
+  return Array.isArray(values) ? values.filter((value) => typeof value === "number" && Number.isFinite(value)) : [];
+}
+
+// The steps an incident covers: from its step to the latest step any of its own fields names.
+export function incidentSpan(incident) {
+  const first = typeof incident.step === "number" ? incident.step : 0;
+  let last = first;
+  for (const key of ["last_step", "confirmed_step", "through_step", "end_step"]) {
+    if (typeof incident[key] === "number" && Number.isFinite(incident[key])) last = Math.max(last, incident[key]);
+  }
+  for (const key of ["spike_steps", "steps", "affected_step_list"]) {
+    const listed = numbers(incident[key]);
+    if (listed.length) last = Math.max(last, ...listed);
+  }
+  return { first, last };
+}
+
+function firstName(value) {
+  if (typeof value === "string" && value) return value;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const key of ["name", "module", "router", "parameter", "block"]) {
+      if (typeof value[key] === "string" && value[key]) return value[key];
+    }
+  }
+  return null;
+}
+
+// What an incident names (a router, a module, a parameter, a block), and how many more it names beside it.
+export function locate(incident) {
+  for (const key of ["router", "module", "parameter"]) {
+    if (typeof incident[key] === "string" && incident[key]) return { name: incident[key], more: 0 };
+  }
+  for (const key of ["modules", "parameters", "experts", "routers", "layers", "gradients", "blocks"]) {
+    const value = incident[key];
+    if (Array.isArray(value) && value.length) {
+      const names = [...new Set(value.map(firstName).filter(Boolean))];
+      if (names.length) return { name: names[0], more: names.length - 1 };
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+      const names = Object.keys(value);
+      if (names.length) return { name: names[0], more: names.length - 1 };
+    }
+  }
+  return null;
+}
+
+export function locationText(where) {
+  if (!where) return "";
+  return where.more > 0 ? where.name + " and " + plural(where.more, "more", "more") : where.name;
+}
+
+// The incident's sentence: the report's own when it has one (the same words the command line prints), else the
+// kind's name and the fields that locate it: its steps, what it names and, for one of no single rank (the status's
+// liveness and cross-rank incidents, which carry no sentence), its ranks. No kind's sentence is written here.
+export function incidentSentence(incident) {
+  if (typeof incident.sentence === "string" && incident.sentence.trim()) return incident.sentence.trim();
+  const span = incidentSpan(incident);
+  const where = locate(incident);
+  const ranks = typeof incident.rank === "number" ? "" : rankText(incident);
+  return kindWords(incident.kind) + " at " + stepText(span.first, span.last) + (where ? " in " + locationText(where) : "") +
+    (ranks ? " on " + ranks : "") + ".";
+}
+
+function rankOf(incident) {
+  return typeof incident.rank === "number" ? incident.rank : Number.MAX_SAFE_INTEGER;
+}
+
+const CLASS_RANK = { invariant: 0, anomaly: 1, observation: 2, unknown: 3 };
+
+// Every incident of a run, earliest first: the ranks' reports' (`/incidents`), and those only the run's status holds:
+// its liveness incidents and the judge's cross-rank ones (`replica.replica_drift`, `replica.probe.incidents`). Each
+// keeps its fields; a cross-rank one gets its kind where the list leaves it out.
+export function mergeIncidents(rankIncidents, status) {
+  const all = [];
+  for (const incident of rankIncidents || []) if (incident && typeof incident === "object") all.push(incident);
+  const more = (list, kind) => {
+    if (!Array.isArray(list)) return;
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object" || typeof entry.step !== "number") continue;
+      all.push(entry.kind ? entry : Object.assign({ kind }, entry));
+    }
+  };
+  if (status && typeof status === "object") {
+    more(status.incidents, "incident");
+    const replica = status.replica;
+    if (replica && typeof replica === "object") {
+      more(replica.replica_drift, "replica_drift");
+      if (replica.probe && typeof replica.probe === "object") more(replica.probe.incidents, "replica_activation_mismatch");
+    }
+  }
+  return all
+    .map((incident, at) => ({ incident, at }))
+    .sort((a, b) =>
+      a.incident.step - b.incident.step ||
+      CLASS_RANK[classOf(a.incident)] - CLASS_RANK[classOf(b.incident)] ||
+      rankOf(a.incident) - rankOf(b.incident) ||
+      a.at - b.at)
+    .map((entry) => entry.incident);
+}
+
+export function rankText(incident) {
+  if (typeof incident.rank === "number") return "rank " + incident.rank;
+  const ranks = numbers(incident.group).length ? numbers(incident.group) : numbers(incident.ranks);
+  if (ranks.length) return (ranks.length === 1 ? "rank " : "ranks ") + ranks.join(", ");
+  return "";
+}
+
+// --- the series that carries an incident's evidence -----------------------------------------------------------
+
+const NOT_A_SERIES = {
+  attention: "Attention is read on probe steps into the record's own fields, which the read API's series does not read.",
+  memory: "Memory readings are in the record's own fields, which the read API's series does not read.",
+  liveness: "Liveness is judged from what the server receives, not from a stored series.",
+  data: "This kind compares the batches' identities and the resume's state, not a series of numbers.",
+  system: "These readings come from the GPU's counters in the record's own fields, which the read API's series does not read.",
+  collective: "This kind is read from PyTorch's Flight Recorder dumps or TrainCheck's results, which the server does not store.",
+  probe: "This kind compares the ranks' probe outputs, which are not a series.",
+  token_entropy: "Each token's routing entropy is in the record's own fields (token_entropy), which the read API's series does not read; the routers' load entropy is a series, but it is not what this rule reads.",
+};
+
+function param(incident) {
+  const where = locate({ parameters: incident.parameters });
+  return where ? where.name : null;
+}
+
+function moduleStat(incident, fallbackStat) {
+  const first = Array.isArray(incident.modules) ? incident.modules[0] : null;
+  if (!first || typeof first.module !== "string") return null;
+  const stat = typeof first.stat === "string" ? first.stat : fallbackStat;
+  return { module: first.module, stat, baseline: first.baseline };
+}
+
+function finite(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+// The one series that shows an incident, as the read API's `series` takes it ({kind, name}), with a label and a
+// rule to draw (a baseline or threshold the report gives); or {none} with why no series can be shown.
+export function seriesFor(incident) {
+  const kind = incident.kind;
+  if (kind === "grad_spike") {
+    const first = Array.isArray(incident.parameters) ? incident.parameters.find((p) => p && typeof p.name === "string") : null;
+    if (first && (!finite(incident.ratio) || !finite(first.ratio) || first.ratio > incident.ratio)) {
+      return { kind: "param_grad", name: first.name, label: "Gradient norm of " + first.name,
+        rule: finite(first.baseline) ? { value: first.baseline, label: "baseline" } : null };
+    }
+    return { kind: "grad_norm", label: "Total gradient norm",
+      rule: finite(incident.baseline) ? { value: incident.baseline, label: "baseline" } : null };
+  }
+  if (kind === "update_spike") {
+    const name = param(incident);
+    if (name) {
+      return { kind: "param_update", name, label: "Update size (RMS) of " + name,
+        rule: finite(incident.threshold) ? { value: incident.threshold, label: "threshold" } : null };
+    }
+    return { kind: "grad_norm", label: "Total gradient norm", rule: null };
+  }
+  if (kind === "stalled_weights" || kind === "replica_drift") {
+    const name = param(incident);
+    if (name) return { kind: "param_weight", name, label: "Weight norm of " + name, rule: null };
+    return { kind: "weight_norm", label: "Total weight norm", rule: null };
+  }
+  if (kind === "moe_imbalance" || kind === "starved_experts") {
+    const where = locate(incident);
+    const router = typeof incident.router === "string" ? incident.router : where && where.name;
+    if (router) {
+      return { kind: "moe", name: router + ".diversity", label: "Expert diversity of " + router,
+        rule: kind === "moe_imbalance" && finite(incident.diversity) ? { value: incident.diversity, label: "at the incident" } : null };
+    }
+  }
+  if (kind === "activation_spike" || kind === "activation_drift") {
+    const found = moduleStat(incident, "abs_max");
+    if (found) {
+      return { kind: "layer", name: found.module + "." + found.stat, label: kindWords(found.stat) + " of " + found.module,
+        rule: finite(found.baseline) ? { value: found.baseline, label: "baseline" } : null };
+    }
+  }
+  if (kind === "dead_activations") {
+    const found = moduleStat(incident, "zero_frac");
+    if (found) return { kind: "layer", name: found.module + ".zero_frac", label: "Share of zero activations of " + found.module, rule: null };
+  }
+  if (kind === "non_finite") {
+    const gradient = Array.isArray(incident.gradients) && typeof incident.gradients[0] === "string" ? incident.gradients[0] : null;
+    if (gradient) return { kind: "param_grad", name: gradient, label: "Gradient norm of " + gradient, rule: null };
+    const layer = Array.isArray(incident.layers) && typeof incident.layers[0] === "string" ? incident.layers[0] : null;
+    if (layer) return { kind: "layer", name: layer + ".abs_max", label: "Largest activation of " + layer, rule: null };
+    return { kind: "grad_norm", label: "Total gradient norm", rule: null };
+  }
+  if (kind === "loss_scale_trouble") return { kind: "grad_scale", label: "Loss scale", rule: null };
+  if (kind === "data_stalled" || kind === "input_starvation") return { kind: "data_wait", label: "Time waiting for data (s)", rule: null };
+  if (kind === "resume_lr_change") return { kind: "lr", label: "Learning rate", rule: null };
+  if (kind === "routing_entropy_collapse") return { none: NOT_A_SERIES.token_entropy };
+  if (kind && kind.startsWith("attention_")) return { none: NOT_A_SERIES.attention };
+  if (["memory_growth", "memory_pressure", "allocator_retries", "memory_imbalance"].includes(kind)) return { none: NOT_A_SERIES.memory };
+  if (["job_stalled", "rank_silent"].includes(kind)) return { none: NOT_A_SERIES.liveness };
+  if (["repeated_steps", "epoch_order_repeated", "duplicate_batches", "resume_data_mismatch", "resume_incomplete"].includes(kind)) {
+    return { none: NOT_A_SERIES.data };
+  }
+  if (["hardware_errors", "gpu_throttled"].includes(kind)) return { none: NOT_A_SERIES.system };
+  if (["collective_hang", "collective_desync", "traincheck_violation"].includes(kind)) return { none: NOT_A_SERIES.collective };
+  if (kind === "replica_activation_mismatch") return { none: NOT_A_SERIES.probe };
+  return { none: "No series is stored for this kind." };
+}
+
+// The query string of a series read: its kind and name, the step range (to_step is exclusive) and the points.
+export function seriesQuery(spec, range) {
+  const pairs = [["kind", spec.kind]];
+  if (spec.name) pairs.push(["name", spec.name]);
+  if (range && finite(range.from)) pairs.push(["from_step", String(Math.floor(range.from))]);
+  if (range && finite(range.to)) pairs.push(["to_step", String(Math.ceil(range.to))]);
+  pairs.push(["points", String(range && range.points ? range.points : 1000)]);
+  return pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(value)).join("&");
+}
+
+// Whether the incident's band is drawn: not when it would cover more than 90% of the run.
+export function bandDrawn(span, extent) {
+  const run = extent.last - extent.first + 1;
+  if (!(run > 0)) return false;
+  return (span.last - span.first + 1) / run <= 0.9;
+}
+
+// --- the ribbon -----------------------------------------------------------------------------------------------
+
+// Up to about `count` evenly spaced steps inside [first, last].
+export function niceTicks(first, last, count) {
+  if (!(last > first) || count < 1) return [first];
+  const raw = (last - first) / count;
+  const power = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 5, 10].map((m) => m * power).find((size) => size >= raw) || 10 * power;
+  const ticks = [];
+  for (let at = Math.ceil(first / step) * step; at <= last; at += step) ticks.push(Math.round(at));
+  return ticks;
+}
+
+// Where everything of a ribbon is drawn. A step takes [step, step + 1) of the width between x0 and x1, so the first
+// step starts at x0 and the last ends at x1 (a chart below with the same x0 and x1 lines up with it). Each incident is
+// a span in its class's row (rows only for the classes present, at most three, in the order invariant, anomaly,
+// observation; an incident of no known class shares the last row), at least `minWidth` wide; one of a single step
+// is a tick. Steps after `judged` are an open stretch at the right end.
+export function ribbonLayout(options) {
+  const { first, last, judged, incidents, x0, x1 } = options;
+  const rowHeight = options.rowHeight || 12;
+  const rowGap = options.rowGap === undefined ? 4 : options.rowGap;
+  const pad = options.pad === undefined ? 6 : options.pad;
+  const minWidth = options.minWidth || 2;
+  const steps = Math.max(1, last - first + 1);
+  const scale = (x1 - x0) / steps;
+  const x = (step) => x0 + (Math.min(Math.max(step, first), last + 1) - first) * scale;
+  const classes = incidents.map((incident) => classOf(incident));
+  const present = CLASSES.filter((cls) => classes.includes(cls));
+  if (classes.includes("unknown") && present.length < 3) present.push("unknown");
+  const rows = present.length ? present : [null];
+  const rowOf = (cls) => {
+    const at = rows.indexOf(cls);
+    return at >= 0 ? at : rows.length - 1;
+  };
+  const height = pad * 2 + rows.length * rowHeight + (rows.length - 1) * rowGap;
+  const spans = incidents.map((incident, index) => {
+    const span = incidentSpan(incident);
+    const row = rowOf(classes[index]);
+    const left = x(span.first);
+    const right = x(span.last + 1);
+    const tick = span.last === span.first;
+    const width = Math.max(minWidth, right - left);
+    return {
+      index,
+      cls: classes[index],
+      row,
+      tick,
+      first: span.first,
+      last: span.last,
+      x: Math.min(left, x1 - width),
+      w: width,
+      y: pad + row * (rowHeight + rowGap),
+      h: rowHeight,
+    };
+  });
+  let open = null;
+  if (typeof judged === "number" && judged < last) {
+    const from = Math.max(first, judged + 1);
+    open = { first: from, last, x: x(from), w: x1 - x(from) };
+  }
+  return { rows, spans, open, height, x0, x1, scale, rowHeight, rowGap, pad };
+}
+
+// --- runs and ranks -------------------------------------------------------------------------------------------
+
+export const LIVE_STATES = ["active", "starting", "paused"];
+const ATTENTION_STATES = ["silent", "unresponsive", "reconnecting", "lost", "capture_stopped"];
+
+export const STATE_WORDS = {
+  active: "live",
+  starting: "starting",
+  paused: "paused",
+  silent: "silent",
+  unresponsive: "unresponsive",
+  reconnecting: "reconnecting",
+  lost: "lost",
+  finished: "finished",
+  capture_stopped: "capture stopped",
+  abandoned: "abandoned",
+};
+
+export function stateWords(state) {
+  if (typeof state !== "string" || !state) return "unknown";
+  return STATE_WORDS[state] || state.replace(/_/g, " ");
+}
+
+export function isLive(state) {
+  return LIVE_STATES.includes(state) || ["silent", "unresponsive", "reconnecting"].includes(state);
+}
+
+// The runs in the order the list shows them: those that need a look first, then live ones, then the newest.
+export function sortRuns(rows) {
+  return rows
+    .map((row, at) => ({ row, at }))
+    .sort((a, b) =>
+      Number(Boolean(b.row.look)) - Number(Boolean(a.row.look)) ||
+      Number(Boolean(b.row.live)) - Number(Boolean(a.row.live)) ||
+      (b.row.written || 0) - (a.row.written || 0) ||
+      a.at - b.at)
+    .map((entry) => entry.row);
+}
+
+export function runsSentence(rows) {
+  const total = rows.length;
+  const look = rows.filter((row) => row.look).length;
+  const live = rows.filter((row) => row.live).length;
+  const runs = plural(total, "run", "runs");
+  if (look > 0) return formatStep(look) + " of " + runs + (look === 1 ? " needs a look." : " need a look.");
+  return "No run needs a look. " + runs + ", " + formatStep(live) + " live.";
+}
+
+// The sentence at the top of the ranks view, from the status's ranks (or the run's, which carry the same states).
+export function ranksSentence(ranks) {
+  const total = ranks.length;
+  if (total === 0) return "No rank of this run has been seen yet.";
+  const count = (states) => ranks.filter((rank) => states.includes(rank.state)).length;
+  const live = count(LIVE_STATES);
+  const finished = count(["finished"]);
+  const parts = [];
+  if (finished === total) parts.push(total === 1 ? "Its one rank finished" : "All " + formatStep(total) + " ranks finished");
+  else if (live === total) parts.push(total === 1 ? "Its one rank is live" : "All " + formatStep(total) + " ranks are live");
+  else {
+    if (live > 0) parts.push(formatStep(live) + " of " + plural(total, "rank", "ranks") + (live === 1 ? " is live" : " are live"));
+    if (finished > 0) parts.push((live > 0 ? "" : formatStep(finished) + " of " + plural(total, "rank", "ranks") + " ") +
+      (live > 0 ? formatStep(finished) + " finished" : "finished"));
+  }
+  const troubled = ranks.filter((rank) => ATTENTION_STATES.includes(rank.state));
+  const named = troubled.slice(0, 3).map((rank) => {
+    const at = typeof rank.last_step === "number" ? " at step " + formatStep(rank.last_step) : "";
+    const verb = rank.state === "lost" ? " was lost" : rank.state === "capture_stopped" ? "'s capture stopped" : " is " + stateWords(rank.state);
+    return "rank " + rank.rank + verb + at;
+  });
+  if (troubled.length > 3) named.push(plural(troubled.length - 3, "more", "more"));
+  const others = total - live - finished - troubled.length;
+  if (others > 0 && parts.length === 0 && named.length === 0) parts.push(plural(others, "rank is", "ranks are") + " in no state the server names");
+  let sentence = parts.join(", ");
+  if (named.length) sentence = sentence ? sentence + "; " + joinWords(named) : capital(joinWords(named));
+  return sentence + ".";
+}
+
+function capital(text) {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// --- what was checked -----------------------------------------------------------------------------------------
+
+const VALUE_WORDS = {
+  not_configured: "not configured",
+  unavailable: "unavailable",
+  insufficient: "not enough records yet",
+};
+
+function reasonOf(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  for (const key of ["reason", "why", "detail"]) if (typeof entry[key] === "string" && entry[key]) return entry[key];
+  if (typeof entry.needs === "string" && entry.needs) return "needs " + entry.needs;
+  return "";
+}
+
+// The run's kinds in three parts, from each rank's report: fired (a kind with an incident), checked and clear (a kind
+// every report checked and none fired), and not checked (any other kind a report names), each with why in the
+// report's words and the ranks it holds for when not all of them.
+export function checkedParts(reports, incidents) {
+  const firedKinds = new Map();
+  for (const incident of incidents) if (!firedKinds.has(incident.kind)) firedKinds.set(incident.kind, classOf(incident));
+  const kinds = new Map();
+  const note = (kind, rank, value, reason) => {
+    if (!kinds.has(kind)) kinds.set(kind, { kind, values: new Map() });
+    const entry = kinds.get(kind);
+    if (!entry.values.has(rank) || value !== "checked") entry.values.set(rank, { value, reason });
+  };
+  reports.forEach((report, at) => {
+    if (!report || typeof report !== "object") return;
+    const rank = typeof report.rank === "number" ? report.rank : at;
+    const checks = report.kind_checks && typeof report.kind_checks === "object" ? report.kind_checks : {};
+    for (const [kind, check] of Object.entries(checks)) {
+      const value = check && typeof check.value === "string" ? check.value : "unknown";
+      note(kind, rank, value, value === "checked" ? "" : reasonOf(check));
+    }
+    for (const entry of Array.isArray(report.not_checked) ? report.not_checked : []) {
+      for (const kind of Array.isArray(entry && entry.kinds) ? entry.kinds : []) note(kind, rank, "not_checked", reasonOf(entry));
+    }
+  });
+  for (const kind of firedKinds.keys()) if (!kinds.has(kind)) kinds.set(kind, { kind, values: new Map() });
+  const fired = [];
+  const clear = [];
+  const notChecked = [];
+  const ranksSeen = reports.filter(Boolean).length;
+  for (const { kind, values } of kinds.values()) {
+    if (firedKinds.has(kind)) {
+      fired.push({ kind, cls: firedKinds.get(kind) });
+      continue;
+    }
+    const off = [...values.entries()].filter(([, entry]) => entry.value !== "checked");
+    if (off.length === 0) {
+      clear.push(kind);
+      continue;
+    }
+    const reasons = [...new Set(off.map(([, entry]) => entry.reason || VALUE_WORDS[entry.value] || entry.value.replace(/_/g, " ")))];
+    const ranks = off.map(([rank]) => rank).sort((a, b) => a - b);
+    notChecked.push({ kind, reason: reasons.join("; "), value: off[0][1].value, ranks: ranks.length < ranksSeen ? ranks : null });
+  }
+  const byName = (a, b) => (a.kind || a).localeCompare(b.kind || b);
+  return { fired: fired.sort(byName), clear: clear.sort(byName), notChecked: notChecked.sort(byName) };
+}
+
+// The verdict at the top of a run: never "healthy" alone. With incidents, their classes and the first step; with
+// none, how many kinds were checked over which steps and how many were not.
+export function verdictSentence(options) {
+  const { incidents, parts, first, last } = options;
+  if (incidents.length) {
+    const counts = countsByClass(incidents);
+    const firstStep = Math.min(...incidents.map((incident) => incident.step));
+    const lead = counts.invariant + counts.anomaly + counts.unknown > 0 ? "Unhealthy" : "Observations only";
+    return lead + ": " + classWords(counts) + ", the first at step " + formatStep(firstStep) + ".";
+  }
+  const checked = parts.clear.length;
+  const off = parts.notChecked.length;
+  let sentence = "Nothing fired in " + plural(checked, "kind", "kinds") + " checked over " + stepText(first, last);
+  sentence += off ? "; " + plural(off, "kind was", "kinds were") + " not checked." : ".";
+  return sentence;
+}
+
+// The step every judged rank's report covers: the lowest of their last steps; null with no report.
+export function judgedThrough(ranks) {
+  const steps = (ranks || [])
+    .map((rank) => rank && rank.report && rank.report.last_step)
+    .filter((step) => typeof step === "number" && Number.isFinite(step));
+  return steps.length ? Math.min(...steps) : null;
+}

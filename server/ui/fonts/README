@@ -1,0 +1,8 @@
+Recursive, the page's one type family, by the Recursive Project Authors, under the SIL Open Font License 1.1
+(OFL.txt beside this file).
+
+recursive.woff2 is version 1.085 of the variable font, as the Google Fonts service serves its Latin subset
+(Unicode 0000-00FF, 0131, 0152-0153, 02BB-02BC, 02C6, 02DA, 02DC, 0304, 0308, 0329, 2000-206F, 20AC, 2122, 2191,
+2193, 2212, 2215, FEFF, FFFD), fetched on Dec 3, 2026, then cut with fontTools' instancer to the two axes the page
+uses: MONO 0 to 1 and wght 400 to 800, with CASL, slnt and CRSV fixed at 0. 305,428 bytes fetched, 57,416 kept.
+sha256 of recursive.woff2: 59eb41ee4d776d8dcf70365a7a24247c39c28e0661a170119aba2972774ba9a2

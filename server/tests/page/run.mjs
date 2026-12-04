@@ -1,0 +1,17 @@
+// Runs the page's JavaScript tests with no framework: `node server/tests/page/run.mjs`. Prints one line a test and
+// exits 1 when any failed.
+
+import { tests } from "./logic.test.mjs";
+
+let failed = 0;
+for (const [name, test] of Object.entries(tests)) {
+  try {
+    await test();
+    console.log("ok   " + name);
+  } catch (error) {
+    failed += 1;
+    console.log("FAIL " + name + "\n     " + (error && error.message ? error.message : String(error)));
+  }
+}
+console.log(Object.keys(tests).length - failed + " passed, " + failed + " failed");
+if (failed) process.exitCode = 1;

@@ -3,12 +3,35 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>TensorQuill</title>
+<link rel="icon" href="./ui/icon.svg" type="image/svg+xml">
+<link rel="preload" href="./ui/fonts/recursive.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="./ui/app.css">
 <script type="module" src="./ui/js/main.js"></script>
 </head>
 <body>
-<header><p>TensorQuill</p></header>
-<main id="main"><p id="status">Reading the store</p></main>
+<svg class="defs" aria-hidden="true" focusable="false" width="0" height="0">
+  <defs>
+    <pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect class="hatch-ground" width="5" height="5"></rect>
+      <line class="hatch-line" x1="0" y1="0" x2="0" y2="5"></line>
+    </pattern>
+  </defs>
+</svg>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="#/runs">TensorQuill</a>
+    <nav class="crumbs" aria-label="Breadcrumb"><ol id="crumbs"></ol></nav>
+    <span class="bar-end">
+      <span id="store" class="store code"></span>
+      <button id="theme" class="quiet-button" type="button" aria-pressed="false">Dark</button>
+    </span>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <p class="loading">Reading the store</p>
+</main>
+<noscript><p class="noscript">This page reads the store with JavaScript, which is off in this browser. The same reads are at ./v1/runs.</p></noscript>
 </body>
 </html>

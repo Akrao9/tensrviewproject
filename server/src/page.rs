@@ -21,6 +21,9 @@ pub const PAGE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'se
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
+const TEXT: &str = "text/plain; charset=utf-8";
+const SVG: &str = "image/svg+xml";
+const WOFF2: &str = "font/woff2";
 
 /// One file of the page: its name under `server/ui/`, its content type and its bytes.
 pub struct File {
@@ -43,7 +46,19 @@ macro_rules! file {
 pub static FILES: &[File] = &[
     file!("index.html", HTML),
     file!("app.css", CSS),
+    file!("icon.svg", SVG),
+    file!("fonts/recursive.woff2", WOFF2),
+    file!("fonts/OFL.txt", TEXT),
+    file!("fonts/README", TEXT),
     file!("js/main.js", JS),
+    file!("js/api.js", JS),
+    file!("js/dom.js", JS),
+    file!("js/logic.js", JS),
+    file!("js/views/index.js", JS),
+    file!("js/views/runs.js", JS),
+    file!("js/views/run.js", JS),
+    file!("js/views/incident.js", JS),
+    file!("js/views/ranks.js", JS),
 ];
 
 /// The file a request's path names: `/` is `index.html`, `/ui/<name>` the file of that exact name.
