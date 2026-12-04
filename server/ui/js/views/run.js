@@ -2,8 +2,8 @@
 
 import { command, h, on, s, shape, SHAPE_WORDS } from "../dom.js";
 import {
-  checkedParts, classOf, CLASSES, formatStep, incidentSentence, incidentSpan, isLive, locate, locationText,
-  plural, rankText, routeHash, stepText, verdictSentence,
+  checkedParts, classOf, CLASSES, formatStep, groupNotChecked, incidentSentence, incidentSpan, isLive, LIVENESS_KINDS,
+  livenessLead, locate, locationText, plural, rankText, routeHash, stepText, verdictSentence,
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
@@ -50,14 +50,27 @@ export function signature(data) {
 function build(data, route, live) {
   const parts = checkedParts(data.reports, data.incidents);
   const out = [freshness(data.summary.state, live)];
-  if (!data.hasJudge) {
-    out.push(h("h1", { class: "verdict" }, "No judge has reported on this run, so nothing here says whether it is healthy."));
-    out.push(h("div", { class: "commands" },
-      command("Start the server with its judge, with the flags this one was given", "python -m tensorquill serve --ui <this server's flags>")));
+  const noJudge = "No judge has reported on this run, so nothing here says whether it is healthy.";
+  // The server's liveness leads when it says the job stalled or a rank stopped; what the detectors found follows.
+  const statusRanks = data.status && Array.isArray(data.status.ranks) && data.status.ranks.length ? data.status.ranks : data.ranks;
+  const lead = livenessLead(data.status, statusRanks);
+  const detected = data.incidents.filter((incident) => !LIVENESS_KINDS.includes(incident.kind));
+  if (lead) {
+    out.push(h("h1", { class: "verdict" }, lead));
+    out.push(h("p", { class: "verdict-next" }, data.hasJudge
+      ? verdictSentence({ incidents: detected, parts, first: data.first, last: data.last })
+      : noJudge));
+  } else if (!data.hasJudge) {
+    out.push(h("h1", { class: "verdict" }, noJudge));
   } else {
     out.push(h("h1", { class: "verdict" }, verdictSentence({ incidents: data.incidents, parts, first: data.first, last: data.last })));
   }
-  const notes = reasons(data, data.hasJudge ? [] : ["no_steps", "ranks_unknown"]);
+  if (!data.hasJudge) {
+    out.push(h("div", { class: "commands" },
+      command("Start the server with its judge, with the flags this one was given", "python -m tensorquill serve --ui <this server's flags>")));
+  }
+  // Reasons the lead already says (the stall, the liveness observations) are not said again.
+  const notes = reasons(data, [...(data.hasJudge ? [] : ["no_steps", "ranks_unknown"]), ...(lead ? ["status_summary", "observations"] : [])]);
   if (notes.length) out.push(h("div", { class: "under-verdict small" }, notes.map((note) => h("p", null, note))));
   out.push(h("div", { class: "ribbon-wrap" }, h("div", { class: "ribbon-holder" }),
     h("p", { class: "ribbon-caption", "aria-live": "polite" })));
@@ -123,7 +136,9 @@ function incidentRow(incident, index, run) {
   const cls = classOf(incident);
   const span = incidentSpan(incident);
   const where = locate(incident);
-  return h("li", null, h("a", { class: "incident-row", href: routeHash({ view: "incident", run, n: index + 1 }) },
+  // A liveness incident is about the ranks: its row leads to the ranks view.
+  const href = LIVENESS_KINDS.includes(incident.kind) ? routeHash({ view: "ranks", run }) : routeHash({ view: "incident", run, n: index + 1 });
+  return h("li", null, h("a", { class: "incident-row", href },
     shape(cls, SHAPE_WORDS[cls]),
     h("span", { class: "sentence" }, breakable(incidentSentence(incident))),
     h("span", { class: "steps num" }, capital(stepText(span.first, span.last))),
@@ -165,8 +180,13 @@ function checkedPart(parts, data) {
     h("div", null, h("h3", null, shape("clear", null), "Checked and clear"),
       clear ? list(parts.clear, (kind) => h("li", { class: "code" }, kind)) : h("p", { class: "soft small" }, "None.")),
     h("div", { class: "not-checked" }, h("h3", null, shape("not_checked", null), "Not checked"),
-      off ? list(parts.notChecked, (entry) => h("li", { class: "code" }, entry.kind,
-        h("span", { class: "why" }, capital(entry.reason || "not checked") + (entry.ranks ? " (" + (entry.ranks.length === 1 ? "rank " : "ranks ") + entry.ranks.join(", ") + ")" : ""))))
+      off ? list(groupNotChecked(parts.notChecked), (group) => h("li", null,
+        h("span", { class: "why-head" }, capital(group.reason) + (/[.]$/.test(group.reason) ? "" : ".")),
+        h("span", { class: "kinds code" }, group.kinds.map((entry, at) => [
+          at ? ", " : "",
+          entry.kind + (entry.ranks ? " (" + (entry.ranks.length === 1 ? "rank " : "ranks ") + entry.ranks.join(", ") + ")" : ""),
+          h("wbr"),
+        ]))))
         : h("p", { class: "soft small" }, "None."))));
   return section;
 }

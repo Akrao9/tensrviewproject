@@ -5,7 +5,7 @@
 import { apiPath, read } from "../api.js";
 import { h, on, shape } from "../dom.js";
 import {
-  CLASS_HEADINGS, classOf, fieldLabel, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
+  CLASS_HEADINGS, classOf, fieldLabel, recordLabel, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
   locationText, plural, rankText, routeHash, seriesFor, seriesQuery, stepText,
 } from "../logic.js";
 import { drawChart } from "../chart.js";
@@ -229,7 +229,7 @@ function fieldsPart(incident) {
   const list = h("dl", { class: "fields" });
   for (const [key, value] of Object.entries(incident)) {
     if (LEFT_OUT.has(key)) continue;
-    list.append(h("dt", null, fieldLabel(key)), h("dd", null, valueOf(value, 0)));
+    list.append(h("dt", null, recordLabel(incident.kind, key)), h("dd", null, valueOf(value, 0)));
   }
   const raw = h("details", { class: "raw", "data-fold": "raw" }, h("summary", null, "Show the raw record"),
     h("pre", { class: "raw-json" }, JSON.stringify(incident, null, 2)));

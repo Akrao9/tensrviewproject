@@ -131,13 +131,78 @@ export function ago(ms, now) {
   return days + " days ago";
 }
 
-export function kindWords(kind) {
-  const text = String(kind || "incident").replace(/_/g, " ");
+// Each kind's name in words, acronyms kept (a test holds it to KIND_CLASS, so a new kind cannot go unworded).
+export const KIND_WORDS = {
+  moe_imbalance: "MoE imbalance",
+  starved_experts: "Starved experts",
+  grad_spike: "Gradient spike",
+  update_spike: "Update spike",
+  stalled_weights: "Stalled weights",
+  repeated_steps: "Repeated steps",
+  loss_scale_trouble: "Loss scale trouble",
+  resume_lr_change: "Resume LR change",
+  resume_data_mismatch: "Resume data mismatch",
+  resume_incomplete: "Resume incomplete",
+  data_stalled: "Data stalled",
+  epoch_order_repeated: "Epoch order repeated",
+  duplicate_batches: "Duplicate batches",
+  activation_spike: "Activation spike",
+  activation_drift: "Activation drift",
+  dead_activations: "Dead activations",
+  attention_collapse: "Attention collapse",
+  attention_uniform: "Attention uniform",
+  attention_logit_growth: "Attention logit growth",
+  non_finite: "Non-finite values",
+  replica_drift: "Replica drift",
+  memory_growth: "Memory growth",
+  memory_pressure: "Memory pressure",
+  allocator_retries: "Allocator retries",
+  hardware_errors: "Hardware errors",
+  gpu_throttled: "GPU throttled",
+  input_starvation: "Input starvation",
+  memory_imbalance: "Memory imbalance",
+  job_stalled: "Job stalled",
+  rank_silent: "Rank silent",
+  collective_hang: "Collective hang",
+  collective_desync: "Collective desync",
+  traincheck_violation: "TrainCheck violation",
+  routing_entropy_collapse: "Routing entropy collapse",
+  replica_activation_mismatch: "Replica activation mismatch",
+};
+
+// Words of a name from the code that keep their capitals.
+const ACRONYMS = { lr: "LR", gpu: "GPU", moe: "MoE", nan: "NaN", rms: "RMS", ecc: "ECC", ooms: "OOMs", oom: "OOM", id: "ID", sm: "SM", mhz: "MHz", cuda: "CUDA", nvml: "NVML" };
+
+function words(name) {
+  const parts = String(name || "").split("_").filter(Boolean).map((part) => ACRONYMS[part.toLowerCase()] || part);
+  const text = parts.join(" ");
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+export function kindWords(kind) {
+  return KIND_WORDS[kind] || words(kind || "incident");
+}
+
+const FIELD_WORDS = { grad_norm: "Gradient norm", grad_norms: "Gradient norms", n_experts: "Experts", update_rms: "Update RMS" };
+
 export function fieldLabel(key) {
-  return kindWords(key);
+  return FIELD_WORDS[key] || words(key);
+}
+
+// Where a record holds one measure twice (the whole model's and each parameter's), the whole model's is named so.
+const RECORD_LABELS = {
+  grad_spike: {
+    grad_norm: "Gradient norm, whole model",
+    baseline: "Baseline, whole model",
+    ratio: "Ratio to its baseline, whole model",
+    score: "Score, whole model",
+    parameters: "Parameters, each against its own baseline",
+  },
+};
+
+export function recordLabel(kind, key) {
+  const own = RECORD_LABELS[kind];
+  return (own && own[key]) || fieldLabel(key);
 }
 
 export const CLASS_WORDS = {
@@ -232,11 +297,30 @@ export function locationText(where) {
 // liveness and cross-rank incidents, which carry no sentence), its ranks. No kind's sentence is written here.
 export function incidentSentence(incident) {
   if (typeof incident.sentence === "string" && incident.sentence.trim()) return incident.sentence.trim();
+  if (LIVENESS_KINDS.includes(incident.kind)) {
+    const stops = stoppedRanks(incident);
+    if (stops) return kindWords(incident.kind) + " at step " + formatStep(incident.step) + ": " + stops + ".";
+  }
   const span = incidentSpan(incident);
   const where = locate(incident);
   const ranks = typeof incident.rank === "number" ? "" : rankText(incident);
   return kindWords(incident.kind) + " at " + stepText(span.first, span.last) + (where ? " in " + locationText(where) : "") +
     (ranks ? " on " + ranks : "") + ".";
+}
+
+// The kinds the server's liveness judges (the run's status, not a rank's report).
+export const LIVENESS_KINDS = ["job_stalled", "rank_silent"];
+
+// Where each rank a liveness incident names stopped, from its structured `ranks` (objects with rank, last_step and
+// state): "rank 3 stopped at step 17 (lost)", at most three named.
+export function stoppedRanks(incident) {
+  const ranks = Array.isArray(incident.ranks) ? incident.ranks.filter((rank) => rank && typeof rank === "object" && typeof rank.rank === "number") : [];
+  if (!ranks.length) return "";
+  const named = ranks.slice(0, 3).map((rank) => "rank " + rank.rank +
+    (typeof rank.last_step === "number" ? " stopped at step " + formatStep(rank.last_step) : " has stored no step") +
+    (rank.state ? " (" + stateWords(rank.state) + ")" : ""));
+  if (ranks.length > 3) named.push(plural(ranks.length - 3, "more", "more"));
+  return joinWords(named);
 }
 
 function rankOf(incident) {
@@ -276,9 +360,14 @@ export function mergeIncidents(rankIncidents, status) {
     .map((entry) => entry.incident);
 }
 
+function rankNumbers(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((item) => (item && typeof item === "object" ? item.rank : item)).filter((value) => typeof value === "number" && Number.isFinite(value));
+}
+
 export function rankText(incident) {
   if (typeof incident.rank === "number") return "rank " + incident.rank;
-  const ranks = numbers(incident.group).length ? numbers(incident.group) : numbers(incident.ranks);
+  const ranks = rankNumbers(incident.group).length ? rankNumbers(incident.group) : rankNumbers(incident.ranks);
   if (ranks.length) return (ranks.length === 1 ? "rank " : "ranks ") + ranks.join(", ");
   return "";
 }
@@ -520,6 +609,61 @@ export function runsSentence(rows) {
   return "No run needs a look. " + runs + ", " + formatStep(live) + " live.";
 }
 
+// The ranks view's columns: Host only when at least one rank gives a host.
+export function rankColumns(ranks) {
+  const hosts = (ranks || []).some((rank) => rank && typeof rank.host === "string" && rank.host);
+  return ["Rank", "State", "Last step", "Attempt", ...(hosts ? ["Host"] : []), "Last heard"];
+}
+
+const STOPPED_STATES = ["lost", "silent", "unresponsive"];
+
+// The ranks a run's liveness names: "rank 3 was lost at step 17", "rank 5 is silent at step 300".
+function troubleWords(ranks, states) {
+  const troubled = ranks.filter((rank) => states.includes(rank.state));
+  const named = troubled.slice(0, 3).map((rank) => {
+    const at = typeof rank.last_step === "number" ? " at step " + formatStep(rank.last_step) : "";
+    const verb = rank.state === "lost" ? " was lost" : rank.state === "capture_stopped" ? "'s capture stopped" : " is " + stateWords(rank.state);
+    return "rank " + rank.rank + verb + at;
+  });
+  if (troubled.length > 3) named.push(plural(troubled.length - 3, "more", "more"));
+  return named;
+}
+
+// How many ranks are live and how many finished: "7 of 8 ranks finished", "All 2 ranks are live".
+function countWords(ranks) {
+  const total = ranks.length;
+  const live = ranks.filter((rank) => LIVE_STATES.includes(rank.state)).length;
+  const finished = ranks.filter((rank) => rank.state === "finished").length;
+  const parts = [];
+  if (finished === total) parts.push(total === 1 ? "Its one rank finished" : "All " + formatStep(total) + " ranks finished");
+  else if (live === total) parts.push(total === 1 ? "Its one rank is live" : "All " + formatStep(total) + " ranks are live");
+  else {
+    if (live > 0) parts.push(formatStep(live) + " of " + plural(total, "rank", "ranks") + (live === 1 ? " is live" : " are live"));
+    if (finished > 0) parts.push(live > 0 ? formatStep(finished) + " finished" : formatStep(finished) + " of " + plural(total, "rank", "ranks") + " finished");
+  }
+  return parts.join(", ");
+}
+
+// The verdict's lead when the server's liveness says something went wrong (the job stalled, or a rank is lost, silent
+// or unresponsive), in the ranks view's words: "Stalled at step 29: rank 3 was lost at step 17; 7 of 8 ranks
+// finished." Null when it says nothing is wrong.
+export function livenessLead(status, ranks) {
+  const incidents = status && Array.isArray(status.incidents) ? status.incidents : [];
+  const stall = incidents.find((incident) => incident && incident.kind === "job_stalled");
+  const stalled = Boolean(stall) || (status && status.summary === "stalled");
+  const named = troubleWords(ranks || [], STOPPED_STATES);
+  if (!stalled && !named.length) return null;
+  const steps = (ranks || []).map((rank) => rank.last_step).filter((step) => typeof step === "number");
+  const step = stall && typeof stall.step === "number" ? stall.step : steps.length ? Math.max(...steps) : null;
+  const body = [joinWords(named), countWords(ranks || [])].filter(Boolean).join("; ");
+  if (!stalled) return capital(body) + ".";
+  return "Stalled" + (step === null ? "" : " at step " + formatStep(step)) + (body ? ": " + lowerFirst(body) : "") + ".";
+}
+
+function lowerFirst(text) {
+  return /^(All|Its) /.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
+}
+
 // The sentence at the top of the ranks view, from the status's ranks (or the run's, which carry the same states).
 export function ranksSentence(ranks) {
   const total = ranks.length;
@@ -613,6 +757,20 @@ export function checkedParts(reports, incidents) {
   }
   const byName = (a, b) => (a.kind || a).localeCompare(b.kind || b);
   return { fired: fired.sort(byName), clear: clear.sort(byName), notChecked: notChecked.sort(byName) };
+}
+
+// The kinds not checked, one group a reason, the largest group first (then by reason): each group's reason and its
+// kinds, each kind with the ranks it holds for when not all of them.
+export function groupNotChecked(notChecked) {
+  const groups = new Map();
+  for (const entry of notChecked) {
+    const reason = entry.reason || "not checked";
+    if (!groups.has(reason)) groups.set(reason, { reason, kinds: [] });
+    groups.get(reason).kinds.push({ kind: entry.kind, ranks: entry.ranks || null });
+  }
+  return [...groups.values()]
+    .map((group) => Object.assign(group, { kinds: group.kinds.sort((a, b) => a.kind.localeCompare(b.kind)) }))
+    .sort((a, b) => b.kinds.length - a.kinds.length || a.reason.localeCompare(b.reason));
 }
 
 // The verdict at the top of a run: never "healthy" alone. With incidents, their classes and the first step; with

@@ -66,6 +66,31 @@ export const tests = {
     equal(L.ago(undefined, now), "");
   },
 
+  "every kind has words, its acronyms kept"() {
+    equal(Object.keys(L.KIND_WORDS).sort(), Object.keys(L.KIND_CLASS).sort());
+    for (const [kind, text] of Object.entries(L.KIND_WORDS)) {
+      if (text.charAt(0) !== text.charAt(0).toUpperCase()) throw new Error(kind + ": " + text);
+      for (const [part, acronym] of [["moe", "MoE"], ["lr", "LR"], ["gpu", "GPU"], ["nan", "NaN"]]) {
+        if (kind.split("_").includes(part) && !text.includes(acronym)) throw new Error(kind + " lost " + acronym + ": " + text);
+      }
+      equal(L.kindWords(kind), text);
+    }
+    equal(L.kindWords("moe_imbalance"), "MoE imbalance");
+    equal(L.kindWords("resume_lr_change"), "Resume LR change");
+    equal(L.kindWords("a_new_gpu_kind"), "A new GPU kind");
+    equal(L.fieldLabel("median_before"), "Median before");
+    equal(L.fieldLabel("grad_norm"), "Gradient norm");
+    equal(L.fieldLabel("lr"), "LR");
+  },
+
+  "a record that holds a measure twice names the whole model's"() {
+    equal(L.recordLabel("grad_spike", "grad_norm"), "Gradient norm, whole model");
+    equal(L.recordLabel("grad_spike", "baseline"), "Baseline, whole model");
+    equal(L.recordLabel("grad_spike", "parameters"), "Parameters, each against its own baseline");
+    equal(L.recordLabel("grad_spike", "spike_steps"), "Spike steps");
+    equal(L.recordLabel("moe_imbalance", "diversity"), "Diversity");
+  },
+
   "each of the 35 kinds has its class"() {
     equal(Object.keys(L.KIND_CLASS).length, 35);
     equal(L.classOf({ kind: "replica_drift" }), "invariant");
@@ -95,12 +120,12 @@ export const tests = {
   "the report's sentence is used as given, else the kind and what locates it"() {
     equal(L.incidentSentence({ kind: "grad_spike", step: 1, sentence: "  Said by the judge.  " }), "Said by the judge.");
     equal(L.incidentSentence({ kind: "grad_spike", step: 250, spike_steps: [250, 260], parameters: [{ name: "a.<b>" }] }),
-      "Grad spike at steps 250 to 260 in a.<b>.");
+      "Gradient spike at steps 250 to 260 in a.<b>.");
     equal(L.incidentSentence({ kind: "stalled_weights", step: 249, sentence: "" }), "Stalled weights at step 249.");
     equal(L.incidentSentence({ kind: "replica_drift", step: 3, parameters: ["0.weight"], group: [0, 1] }),
       "Replica drift at step 3 in 0.weight on ranks 0, 1.");
     equal(L.incidentSentence({ kind: "job_stalled", step: 976, ranks: [1] }), "Job stalled at step 976 on rank 1.");
-    equal(L.incidentSentence({ kind: "grad_spike", step: 5, rank: 2 }), "Grad spike at step 5.");
+    equal(L.incidentSentence({ kind: "grad_spike", step: 5, rank: 2 }), "Gradient spike at step 5.");
   },
 
   "a run's incidents are the ranks' and the status's, earliest first"() {
@@ -201,6 +226,53 @@ export const tests = {
       { kind: "b", class: "anomaly", step: 1 }, { kind: "c", class: "observation", step: 1 }, { kind: "zz", step: 2 }], x0: 0, x1: 10 });
     equal(four.rows.length, 3, "at most three rows");
     equal(four.spans[3].row, 2, "no known class shares the last row");
+  },
+
+  "a liveness incident names its ranks and where each stopped"() {
+    const stall = { kind: "job_stalled", step: 29, lost_ranks: [3], ranks: [{ rank: 3, last_step: 17, state: "lost" }] };
+    equal(L.incidentSentence(stall), "Job stalled at step 29: rank 3 stopped at step 17 (lost).");
+    equal(L.rankText(stall), "rank 3");
+    const many = { kind: "rank_silent", step: 9, ranks: [0, 1, 2, 3].map((rank) => ({ rank, last_step: 5 + rank, state: "silent" })) };
+    equal(L.stoppedRanks(many), "rank 0 stopped at step 5 (silent), rank 1 stopped at step 6 (silent), rank 2 stopped at step 7 (silent) and 1 more");
+    equal(L.incidentSentence({ kind: "job_stalled", step: 4, ranks: [] }), "Job stalled at step 4.");
+    equal(L.incidentSentence(Object.assign({ sentence: "The judge's words." }, stall)), "The judge's words.");
+  },
+
+  "liveness leads the verdict when the job stalled or a rank stopped"() {
+    const rank = (n, state, last) => ({ rank: n, state, last_step: last });
+    const eight = [0, 1, 2, 4, 5, 6, 7].map((n) => rank(n, "finished", 29)).concat([rank(3, "lost", 17)]).sort((a, b) => a.rank - b.rank);
+    const status = { summary: "stalled", incidents: [{ kind: "job_stalled", step: 29 }] };
+    equal(L.livenessLead(status, eight), "Stalled at step 29: rank 3 was lost at step 17; 7 of 8 ranks finished.");
+    equal(L.livenessLead({ summary: "active", incidents: [] }, [rank(0, "active", 9), rank(1, "silent", 4)]),
+      "Rank 1 is silent at step 4; 1 of 2 ranks is live.");
+    equal(L.livenessLead({ summary: "stalled", incidents: [] }, [rank(0, "active", 9), rank(1, "active", 9)]),
+      "Stalled at step 9: all 2 ranks are live.");
+    equal(L.livenessLead({ summary: "active", incidents: [] }, [rank(0, "active", 9), rank(1, "reconnecting", 9)]), null);
+    equal(L.livenessLead({ summary: "finished", incidents: [] }, [rank(0, "finished", 9)]), null);
+    equal(L.livenessLead(null, []), null);
+  },
+
+  "the ranks view shows a host column only when a rank gives a host"() {
+    equal(L.rankColumns([{ rank: 0 }, { rank: 1, host: "" }]), ["Rank", "State", "Last step", "Attempt", "Last heard"]);
+    equal(L.rankColumns([{ rank: 0 }, { rank: 1, host: "node-7" }]), ["Rank", "State", "Last step", "Attempt", "Host", "Last heard"]);
+  },
+
+  "the kinds not checked are grouped by reason, the largest group first"() {
+    const groups = L.groupNotChecked([
+      { kind: "memory_growth", reason: "needs system.cuda (system=True)", ranks: null },
+      { kind: "attention_collapse", reason: "needs probe with attention (probe=)", ranks: null },
+      { kind: "allocator_retries", reason: "needs system.cuda (system=True)", ranks: null },
+      { kind: "update_spike", reason: "needs update_rms", ranks: [1] },
+      { kind: "memory_pressure", reason: "needs system.cuda (system=True)", ranks: null },
+      { kind: "attention_uniform", reason: "needs probe with attention (probe=)", ranks: null },
+    ]);
+    equal(groups.map((group) => [group.reason, group.kinds.map((entry) => entry.kind)]), [
+      ["needs system.cuda (system=True)", ["allocator_retries", "memory_growth", "memory_pressure"]],
+      ["needs probe with attention (probe=)", ["attention_collapse", "attention_uniform"]],
+      ["needs update_rms", ["update_spike"]],
+    ]);
+    equal(groups[2].kinds[0].ranks, [1]);
+    equal(L.groupNotChecked([]), []);
   },
 
   "runs that need a look come first, then live ones, then the newest"() {

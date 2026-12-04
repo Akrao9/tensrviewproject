@@ -4,7 +4,7 @@
 
 import { apiPath, read } from "../api.js";
 import { h, on, shape } from "../dom.js";
-import { ago, formatStep, isLive, LIVE_STATES, ranksSentence, routeHash, stateWords } from "../logic.js";
+import { ago, formatStep, isLive, LIVE_STATES, rankColumns, ranksSentence, routeHash, stateWords } from "../logic.js";
 import { capital, failed, freshness, loading, unchanged } from "./common.js";
 
 const PAGE = 1000;
@@ -37,11 +37,17 @@ export async function render(target, route, ctx, again) {
   const written = status && typeof status.written_at_ms === "number" ? status.written_at_ms : null;
   const live = ranks.some((rank) => isLive(rank.state));
   const list = h("div", { class: "rank-list", role: "table", "aria-label": "Ranks" });
+  const hostNote = h("p", { class: "soft small host-note" });
   const draw = () => {
     const furthest = Math.max(0, ...ranks.map((rank) => (typeof rank.last_step === "number" ? rank.last_step : 0)));
+    // The host column only when a rank gives one; else said once under the table.
+    const heads = rankColumns(ranks);
+    const hosts = heads.includes("Host");
+    list.classList.toggle("no-host", !hosts);
+    hostNote.textContent = hosts ? "" : "Host not given by any rank.";
     list.replaceChildren(
-      h("div", { class: "rank-row rank-head", role: "row" }, ["Rank", "State", "Last step", "Attempt", "Host", "Last heard"].map((text) => h("span", { role: "columnheader" }, text))),
-      ...ranks.map((rank) => row(rank, statusRanks.get(rank.rank), furthest, written)));
+      h("div", { class: "rank-row rank-head", role: "row" }, heads.map((text) => h("span", { role: "columnheader" }, text))),
+      ...ranks.map((rank) => row(rank, statusRanks.get(rank.rank), furthest, written, hosts)));
   };
   draw();
   const view = [
@@ -49,6 +55,7 @@ export async function render(target, route, ctx, again) {
     h("h1", { class: "headline" }, ranksSentence(ranks.map((rank) => Object.assign({}, rank, { state: (statusRanks.get(rank.rank) || rank).state })))),
     h("p", { class: "prose soft small rank-note" }, "States are the server's, from what it receives: active, starting, paused, silent, unresponsive, reconnecting, lost, finished and capture stopped."),
     list,
+    hostNote,
   ];
   if (token) {
     const more = h("button", { type: "button", class: "more" }, "Show more ranks");
@@ -80,7 +87,7 @@ function mark(state) {
   return shape("unknown", null);
 }
 
-function row(rank, watched, furthest, written) {
+function row(rank, watched, furthest, written, hosts) {
   const state = (watched && watched.state) || rank.state;
   const last = typeof rank.last_step === "number" ? rank.last_step : null;
   const share = last !== null && furthest > 0 ? Math.max(0.004, last / furthest) : last === 0 ? 0.004 : 0;
@@ -99,7 +106,7 @@ function row(rank, watched, furthest, written) {
     h("span", { role: "cell", class: "rank-state" }, mark(state), h("span", null, capital(stateWords(state)) + (notes.length ? ", " + notes.join(", ") : ""))),
     h("span", { role: "cell", class: "step-bar" }, h("span", { class: "bar-track", "aria-hidden": "true" }, fill),
       h("span", { class: "step-num num" }, last === null ? "none" : formatStep(last))),
-    h("span", { role: "cell", class: "soft num", title: typeof rank.attempt === "number" ? "Attempt " + rank.attempt + (rank.attempt > 1e11 ? ", started " + new Date(rank.attempt).toLocaleString() : "") : null }, attemptText),
-    h("span", { role: "cell", class: "host code" }, typeof rank.host === "string" && rank.host ? rank.host : h("span", { class: "soft" }, "not given")),
+    h("span", { role: "cell", class: "soft num attempt", title: typeof rank.attempt === "number" ? "Attempt " + rank.attempt + (rank.attempt > 1e11 ? ", started " + new Date(rank.attempt).toLocaleString() : "") : null }, attemptText),
+    hosts ? h("span", { role: "cell", class: "host code" }, typeof rank.host === "string" && rank.host ? rank.host : h("span", { class: "soft" }, "not given")) : null,
     h("span", { role: "cell", class: "soft", title: since ? new Date(since).toString() : null }, since ? ago(since, Date.now()) : ""));
 }
