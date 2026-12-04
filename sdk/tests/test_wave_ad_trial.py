@@ -198,6 +198,68 @@ def across_a_server_restart(tmp_path_factory, request):
     return seen
 
 
+@pytest.mark.parametrize("memory", ["deleted", "corrupt", "moved"])
+def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_says_false(tmp_path, monkeypatch, memory):
+    """The file of the run above sent again from its first byte to the same server with no memory of the first sends:
+    its offset file deleted, corrupt, or left behind when the file was moved to another folder. The resent batch (bytes
+    0 to the end of C, one batch) is refused for good again, and the server answers
+    `{"end_byte_offset": E, "refused": {"start_byte_offset": E, "end_byte_offset": E}}`: what it holds of the rank,
+    refused bytes included, and an empty range. Until Dec 4, 2026 the sender took E as an ack of the batch refused in
+    the same message, saved it and returned True with steps 3 and 4 never stored. Now a refusal confirms nothing of the
+    batch it refuses; the empty range names no batch of this sender, so nothing moves, the bytes go again at the backoff
+    and send_file returns False. Not covered here, a fault of the server's: the same resend with a schema the server
+    takes is acknowledged whole and its steps 3 and 4 dropped as not newer than step 7 (`rows_not_newer`), and the
+    sender, told nothing, returns True."""
+    import pyarrow as pa
+
+    store, path = tmp_path / "store", tmp_path / "run-a.rank0.jsonl"
+    server = Server(store, 0, *FAST)
+    good_schema, good_rows = flight.flight_schema, flight.rows_to_send
+    text = pa.schema([pa.field("step", pa.string(), nullable=False) if f.name == "step" else f for f in good_schema()])
+
+    def text_rows(records, schema, *more):
+        batch, steps, *rest = good_rows(records, good_schema(), *more)
+        at = batch.schema.get_field_index("step")
+        table = pa.Table.from_batches([batch]).set_column(at, text.field("step"), pa.array([str(s) for s in steps], pa.string()))
+        return (table.to_batches()[0], steps, *rest)
+
+    def sender():
+        return FlightSender(path, server.endpoint, "run-a", 0, batch_seconds=0.05, poll_seconds=0.02, backoff_cap=0.2)
+
+    try:
+        append(path, [sender_record(step) for step in range(0, 3)])                       # A
+        assert sender().close(timeout=10.0) is True
+        monkeypatch.setattr(flight, "flight_schema", lambda: text)                         # B: refused
+        monkeypatch.setattr(flight, "rows_to_send", text_rows)
+        append(path, [sender_record(step) for step in range(3, 5)])
+        second = sender()
+        try:
+            wait_for(lambda: second.refused_batches == 1, timeout=15.0)
+        finally:
+            second.close(timeout=2.0)
+        monkeypatch.setattr(flight, "flight_schema", good_schema)                          # C: stored
+        monkeypatch.setattr(flight, "rows_to_send", good_rows)
+        append(path, [sender_record(step) for step in range(5, 8)])
+        assert sender().close(timeout=10.0) is False
+        if memory == "deleted":
+            offset_path(path).unlink()
+        elif memory == "corrupt":
+            offset_path(path).write_text("{garbage")
+        else:
+            moved = tmp_path / "elsewhere" / path.name
+            moved.parent.mkdir()
+            path.rename(moved)
+            path = moved
+        assert read_binding(offset_path(path)) == {"offset": 0}
+        monkeypatch.setattr(flight, "flight_schema", lambda: text)                         # the same sender's bug, again
+        monkeypatch.setattr(flight, "rows_to_send", text_rows)
+        assert send_file(path, server.endpoint, "run-a", 0, timeout=3.0) is False
+        assert read_binding(offset_path(path))["offset"] == 0                               # nothing of it confirmed
+    finally:
+        server.terminate()
+    assert sorted(int(r["step"]) for r in stored_records(store, "run-a")) == [0, 1, 2, 5, 6, 7]
+
+
 def test_rs10_across_a_server_restart_the_refusal_is_told_and_nothing_is_lost(across_a_server_restart):
     """What holds today across a restart of the server, and must go on holding: A survived the
     restart, the returning sender's query was answered and B's refusal reached it naming B's end

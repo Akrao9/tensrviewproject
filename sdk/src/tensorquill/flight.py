@@ -2057,6 +2057,26 @@ class FlightSender:
         except Exception:  # noqa: BLE001  an error whose str() raises
             return type(error).__name__
 
+    def _refused_floor(self, refused: Any) -> int:
+        """The most a message that refuses a batch may confirm with its `end_byte_offset`: the start of this
+        sender's batch that ends where the refused range ends, and never past the range's own start. The server
+        names as `end_byte_offset` what it holds of the rank, its offset after every earlier stream, refused bytes
+        included; a sender that starts again from byte 0 with no offset file (deleted, corrupt, or left behind when
+        the file was moved) got `{"end_byte_offset": E, "refused": {"start_byte_offset": E, "end_byte_offset": E}}`
+        for its batch from 0 to E, measured on Dec 4, 2026, and took E as an ack of the batch refused in the same
+        message: the refused steps were never stored and the close returned True. Now nothing of that batch is
+        confirmed, the range names no batch of this sender, so nothing moves and the bytes are sent again at the
+        backoff, and the close returns False. 0 for a range that cannot be read. Runs on the ack thread."""
+        try:
+            start, end = refused["start_byte_offset"], refused["end_byte_offset"]
+            if not all(isinstance(v, int) and not isinstance(v, bool) for v in (start, end)):
+                return 0
+            with self._pending_lock:
+                began = self._starts.get(end)
+            return min(start, began) if began is not None else start
+        except Exception:  # noqa: BLE001  not a range: confirm nothing past what was confirmed
+            return 0
+
     def _refusal(self, refused: Any) -> None:
         """A batch the server refused for good (RS10, detector rules contract part 8), told on the
         acknowledgement channel before the status that ends the stream:
@@ -2273,9 +2293,12 @@ class FlightSender:
                             decided.wait()  # its offset is taken once the stream knows where it starts
                             if not chose:
                                 return  # the stream failed before it chose: nothing of this store is taken
+                        refused = document.get("refused")
+                        if refused is not None:
+                            offset = min(offset, self._refused_floor(refused))
                         self._ack(offset, store_id)
-                        if "refused" in document:
-                            self._refusal(document["refused"])
+                        if refused is not None:
+                            self._refusal(refused)
                 except BaseException as error:  # noqa: BLE001
                     failure.append(error)
                     life["ack_error"] = self._brief(error)  # text only: an error's traceback holds this stream
