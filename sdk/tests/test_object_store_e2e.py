@@ -241,6 +241,8 @@ time.sleep(300)
 """
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_the_watchdog_state_in_s3_survives_a_killed_server(tmp_path, bucket):
     prefix = "stall"
     run = "stalled"
@@ -285,6 +287,8 @@ def test_the_watchdog_state_in_s3_survives_a_killed_server(tmp_path, bucket):
     finally:
         if child.poll() is None:
             child.kill()
+            child.wait(20)
+        child.stdout.close()  # left to the collector, an open pipe is a ResourceWarning
         if server.process.poll() is None:
             server.terminate()
     assert SECRET not in server.output()

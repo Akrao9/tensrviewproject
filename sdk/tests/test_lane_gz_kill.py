@@ -255,6 +255,8 @@ def _session(path: Path, first: int, attempt: int, whole: int, cut: int, run_id:
     child.stdout.close()
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_a_member_cut_by_the_writer_s_death_at_each_place(tmp_path):
     """For each place of a member in `CUT_PLACES`: a session writes none or two blocks, then that much of the next
     member, and is killed there; the watcher and the sender look; the file's time moves with no byte added (a
@@ -266,16 +268,17 @@ def test_a_member_cut_by_the_writer_s_death_at_each_place(tmp_path):
     records = tmp_path / "records"
     records.mkdir()
     binary = _server()
-    server, said = None, tmp_path / "server.log"
+    server, said, said_file = None, tmp_path / "server.log", None
     if binary is not None:
         home = tmp_path / "home"
         for name in ("state", "cache", "tmp"):
             (home / name).mkdir(parents=True)
         env = dict(os.environ, XDG_STATE_HOME=str(home / "state"), XDG_CACHE_HOME=str(home / "cache"),
                    TMPDIR=str(home / "tmp"))
+        said_file = said.open("w")  # closed with the server: left to the collector, it is a ResourceWarning
         server = subprocess.Popen([str(binary), "--records", str(records), "--store", str(tmp_path / "store"),
                                    "--flush-seconds", "0.2", "--watchdog-seconds", "0.5"],
-                                  stdout=subprocess.DEVNULL, stderr=said.open("w"), env=env)
+                                  stdout=subprocess.DEVNULL, stderr=said_file, env=env)
     ends = {}
     try:
         for index, cut in enumerate(CUT_PLACES):
@@ -336,6 +339,7 @@ def test_a_member_cut_by_the_writer_s_death_at_each_place(tmp_path):
         if server is not None:
             server.terminate()
             server.wait(30)
+            said_file.close()
     if server is not None:
         text = said.read_text()
         assert "read again from its start" not in text, text[-2000:]

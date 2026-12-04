@@ -204,8 +204,11 @@ def test_a_library_call_keeps_the_python_detectors_and_starts_no_process(tmp_pat
     assert "detectors" not in json.loads(written.read_text())
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_watch_with_detectors_python_runs_without_the_binary(tmp_path, nowhere):
-    """The real command, as a process: it watches, writes the evidence, and is stopped from outside."""
+    """The real command, as a process: it watches, writes the evidence, and is stopped from outside. Both of its
+    pipes are closed once read: one left to the collector is a ResourceWarning, which fails this test."""
     path = capture(tmp_path)
     env = {**os.environ, "PATH": str(nowhere), "PYTHONPATH": os.pathsep.join(
         [str(ROOT / "sdk" / "src"), *filter(None, [os.environ.get("PYTHONPATH")])])}
@@ -224,6 +227,8 @@ def test_watch_with_detectors_python_runs_without_the_binary(tmp_path, nowhere):
         child.terminate()
         child.wait(timeout=30)
         err = child.stderr.read()
+        child.stdout.close()
+        child.stderr.close()
     assert lines[0].startswith("watching ") and "Traceback" not in err and "warning" not in err
     evidence = json.loads(path.with_suffix(".evidence.json").read_text())
     assert "detectors" not in evidence and [i["kind"] for i in evidence["incidents"]] == ["moe_imbalance"]

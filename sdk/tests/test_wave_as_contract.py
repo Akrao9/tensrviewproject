@@ -707,9 +707,11 @@ class _Server:
     """`tensorquill-server --records` in a child process, stopped by `stop()` (SIGTERM, then SIGKILL)."""
 
     def __init__(self, binary, records, store):
+        # Nothing here reads what the server prints: a pipe would be left open to the collector (a ResourceWarning)
+        # and, once full, would stop the server at its next line.
         self.process = subprocess.Popen(
             [binary, "--records", str(records), "--store", str(store), "--flush-seconds", "0.2",
-             "--watchdog-seconds", "0.5"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+             "--watchdog-seconds", "0.5"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def kill(self):
         self.process.kill()
@@ -757,6 +759,8 @@ def test_the_server_reads_a_folder_with_records():
     _has_records_flag(_binary())
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_the_server_stores_each_conversion_case_from_a_folder(tmp_path):
     pytest.importorskip("pyarrow")
     binary = _binary()
@@ -776,6 +780,8 @@ def test_the_server_stores_each_conversion_case_from_a_folder(tmp_path):
         server.stop()
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_the_folder_of_records_is_never_written_into(tmp_path):
     pytest.importorskip("pyarrow")
     binary = _binary()
@@ -792,6 +798,8 @@ def test_the_folder_of_records_is_never_written_into(tmp_path):
     assert _listing(records) == before
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_a_server_restarted_during_a_run_stores_each_step_once(tmp_path):
     """The step's exit check (section 10, F4), and F5's time printed, not judged."""
     pytest.importorskip("pyarrow")

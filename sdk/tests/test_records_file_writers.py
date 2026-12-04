@@ -97,8 +97,10 @@ class Child:
         deadline = time.monotonic() + LIMIT
         while not self.ready.exists() or not self.ready.read_text():
             if self.process.poll() is not None or time.monotonic() > deadline:
-                self.kill()
-                raise AssertionError(f"the child never got ready: {self.process.communicate()[1][-2000:]}")
+                if self.process.poll() is None:
+                    self.process.send_signal(signal.SIGKILL)
+                said = self.process.communicate()[1]  # read to the end, and both pipes closed
+                raise AssertionError(f"the child never got ready: {said[-2000:]}")
             time.sleep(0.01)
         return self.ready.read_text()
 
@@ -113,9 +115,12 @@ class Child:
         return json.loads(out.strip().splitlines()[-1])
 
     def kill(self) -> None:
+        """SIGKILL, and both pipes closed: left to the collector, an open pipe is a ResourceWarning."""
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGKILL)
             self.process.wait()
+        self.process.stdout.close()
+        self.process.stderr.close()
 
 
 def _init(run_id: str, model=None, **options):
@@ -241,6 +246,8 @@ def test_a_resumed_run_appends_to_its_own_file(here):
     assert said_one == said_two == []
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_a_run_resumed_after_its_writer_was_killed_appends_to_its_own_file(here):
     """A process killed with SIGKILL holds no lock any more: the next start takes the file."""
     first = Child(here, "killed", "resumed", 2)

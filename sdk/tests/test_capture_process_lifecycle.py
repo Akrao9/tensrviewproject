@@ -280,9 +280,14 @@ def _sigterm_run(tmp_path: Path, handler: str, every: int):
         if job.poll() is None:
             job.kill()
             job.wait()
+        # Both pipes closed once the job has ended: one left to the collector is a ResourceWarning.
+        job.stdout.close()
+        job.stderr.close()
     return job.returncode, path
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_sigterm_with_no_handler_loses_the_steps_not_yet_written_and_leaves_no_marker(tmp_path):
     """The stated limit: TensorQuill installs no SIGTERM handler and no exit hook, so the job's own
     handling decides. Under the default disposition the process ends at once: no `close()` runs,

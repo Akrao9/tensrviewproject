@@ -1053,6 +1053,8 @@ def test_trial_merge_files_mode(tmp_path, world, hold):
 @NEEDS_PYARROW
 @pytest.mark.parametrize("world", [2, 3])
 @pytest.mark.parametrize("hold", ["none", "after-verdict", "never"])
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 def test_trial_merge_server_mode(tmp_path, world, hold):
     store = tmp_path / "store"
     server = _serve(store)
@@ -1072,3 +1074,4 @@ def test_trial_merge_server_mode(tmp_path, world, hold):
     finally:
         server.terminate()
         server.wait(timeout=30)
+        server.stdout.close()  # left to the collector, an open pipe is a ResourceWarning

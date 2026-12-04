@@ -61,11 +61,17 @@ def test_an_explicit_run_id_that_could_leave_the_folder_is_refused_before_anythi
     assert _files_under(tmp_path) == []
 
 
+@pytest.mark.filterwarnings("error::ResourceWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 @pytest.mark.parametrize("run_id", _LEAVING)
 def test_an_explicit_run_id_that_could_leave_the_folder_is_refused_with_a_sink_given_too(tmp_path, run_id):
     path = tmp_path / "given.rank0.jsonl"
-    with pytest.raises(ValueError, match=r"^run_id .* cannot be used: "):
-        tensorquill.init(nn.Linear(2, 2), run_id=run_id, sink=tensorquill.JsonlSink(path), heartbeat_seconds=None)
+    sink = tensorquill.JsonlSink(path)  # the caller's sink, which the caller closes: init refused it
+    try:
+        with pytest.raises(ValueError, match=r"^run_id .* cannot be used: "):
+            tensorquill.init(nn.Linear(2, 2), run_id=run_id, sink=sink, heartbeat_seconds=None)
+    finally:
+        sink.close()
     assert [p for p in tmp_path.rglob("*") if p.is_file() and p.stat().st_size] == []
 
 
