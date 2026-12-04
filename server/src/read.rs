@@ -50,6 +50,9 @@ use crate::storage::{
 };
 use crate::watchdog::MAX_RANKS;
 
+mod router_counts;
+pub use router_counts::{RouterPrepared, RouterQuery, ROUTER_CELLS, ROUTER_EXPERTS};
+
 /// The read API's path version: `/v1`, and `read_api` in `/v1/status` (section 14: new numbers start at 1).
 pub const READ_API: u32 = 1;
 
@@ -2831,6 +2834,16 @@ pub enum Kind {
     Moe(String, String),
     /// `scalar`: a logged scalar (section 5).
     Scalar(String),
+    /// `attention`: `<module>.<stat>` of a probe's `attention` in `probe_json` (a probe step's row only):
+    /// `entropy_share` the mean of the heads' finite shares, `max_logit` the largest finite logit, as
+    /// `evidence._attention_values` reads them.
+    Attention(String, String),
+    /// `memory` and `gpu`: a number of the `system` object's `cuda` or `nvml` part in `system_json`, which
+    /// the capture writes on the last row of each flush only.
+    System(&'static str, String),
+    /// `token_entropy`: a router's mean token entropy over the step, `token_entropy.<router>.mean`, which has
+    /// no column and travels in `extra_json`.
+    TokenEntropy(String),
 }
 
 impl Kind {
@@ -2872,11 +2885,31 @@ impl Kind {
             "layer" => split("<module>.<field>").map(|(module, field)| Kind::Layer(module, field)),
             "moe" => split("<router>.<field>").map(|(router, field)| Kind::Moe(router, field)),
             "scalar" => Ok(Kind::Scalar(named("the scalar's name")?)),
+            "attention" => {
+                let (module, stat) = split("<module>.<stat>")?;
+                if stat != "entropy_share" && stat != "max_logit" {
+                    return Err(ReadError::bad_parameter(
+                        "name",
+                        format!("{stat:?} is not an attention statistic: give entropy_share or max_logit"),
+                    ));
+                }
+                Ok(Kind::Attention(module, stat))
+            }
+            "memory" => Ok(Kind::System(
+                "cuda",
+                named("a field of the CUDA memory reading, such as allocated")?,
+            )),
+            "gpu" => Ok(Kind::System(
+                "nvml",
+                named("a field of the NVML reading, such as sm_clock_mhz")?,
+            )),
+            "token_entropy" => Ok(Kind::TokenEntropy(named("the router's name")?)),
             other => Err(ReadError::bad_parameter(
                 "kind",
                 format!(
                     "{other:?} is not one of scalar, grad_norm, weight_norm, clip_grad_norm, grad_scale, lr, layer, \
-                     param_grad, param_weight, param_update, moe, data_wait, step_time"
+                     param_grad, param_weight, param_update, moe, data_wait, step_time, attention, memory, gpu, \
+                     token_entropy"
                 ),
             )),
         }
@@ -2891,6 +2924,9 @@ impl Kind {
             Kind::Layer(..) => &["layers", "layers_json"],
             Kind::Moe(..) => &["moe_stats", "moe_stats_json"],
             Kind::Scalar(_) => &["scalars", "extra_json"],
+            Kind::Attention(..) => &["probe_json"],
+            Kind::System(..) => &["system_json"],
+            Kind::TokenEntropy(_) => &["extra_json"],
         };
         std::iter::once("step")
             .chain(names.iter().copied())
@@ -2924,6 +2960,17 @@ impl Kind {
             Kind::Scalar(key) => return scalar_value(batch, row, key),
             Kind::Layer(owner, field) => struct_entry(batch, row, "layers", "layers_json", owner, field),
             Kind::Moe(owner, field) => struct_entry(batch, row, "moe_stats", "moe_stats_json", owner, field),
+            Kind::Attention(module, stat) => attention_value(text(column("probe_json")?, row)?, module, stat),
+            Kind::System(part, field) => {
+                let document: serde_json::Value = serde_json::from_str(text(column("system_json")?, row)?).ok()?;
+                json_number(document.get(*part)?.get(field)?)
+            }
+            Kind::TokenEntropy(router) => {
+                // Most rows' extra_json holds no token entropy: such a row is passed over unparsed.
+                let extra = text(column("extra_json")?, row).filter(|extra| extra.contains("\"token_entropy\""))?;
+                let document: serde_json::Value = serde_json::from_str(extra).ok()?;
+                json_number(document.get("token_entropy")?.get(router)?.get("mean")?)
+            }
         };
         number.map(Json::Float)
     }
@@ -2958,6 +3005,26 @@ fn struct_entry(batch: &RecordBatch, row: usize, typed: &str, json: &str, owner:
     }
     let document: serde_json::Value = serde_json::from_str(text(batch.column_by_name(json)?.as_ref(), row)?).ok()?;
     json_number(document.get(owner)?.get(field)?)
+}
+
+/// An attention module's statistic of a probe's light part (`probe_json`), as `evidence._attention_values` reads
+/// it: the mean of the finite `entropy_share` of its heads, or the largest finite `max_logit`; none when no head
+/// has a finite one (a probe that failed, or rows all masked).
+fn attention_value(probe: &str, module: &str, stat: &str) -> Option<f64> {
+    let document: serde_json::Value = serde_json::from_str(probe).ok()?;
+    let heads = document.get("attention")?.get(module)?.get(stat)?.as_array()?;
+    let finite: Vec<f64> = heads
+        .iter()
+        .filter_map(json_number)
+        .filter(|value| value.is_finite())
+        .collect();
+    if finite.is_empty() {
+        return None;
+    }
+    if stat == "max_logit" {
+        return finite.into_iter().reduce(f64::max);
+    }
+    Some(finite.iter().sum::<f64>() / finite.len() as f64)
 }
 
 /// One point of a series: its attempt, its step, its `seq` (none for a training row) and its value.

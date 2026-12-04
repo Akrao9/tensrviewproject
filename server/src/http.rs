@@ -169,7 +169,8 @@ use tokio::time::Instant;
 use crate::judge::{JudgeIntake, JudgeToken, BODY_CAP};
 use crate::read::{
     parse_rank, possible_run_id, ranks_token, text_off_the_workers, DocumentStream, Held, HeldRows, Index, Json,
-    NoIndex, Pieces, Query, ReadError, RowsQuery, RunsQuery, SeriesQuery, StoreReader, READ_API, STREAM_COST,
+    NoIndex, Pieces, Query, ReadError, RouterQuery, RowsQuery, RunsQuery, SeriesQuery, StoreReader, READ_API,
+    STREAM_COST,
 };
 
 /// The `Host` names that pass with any port or none, compared without regard to case (Q23).
@@ -2549,6 +2550,29 @@ async fn run_path(api: &Api, run_id: &str, rest: &[&str], query: &Query) -> Resu
                         .ok_or_else(|| {
                             ReadError::not_found(format!("rank {rank} of run {run_id:?} has no incidents.json yet"))
                         })
+                },
+            )
+            .await
+        }
+        ["ranks", rank, "router"] => {
+            let rank = parse_rank(rank)?;
+            let router = RouterQuery::parse(query)?;
+            let router = &router;
+            api.read(
+                || async move {
+                    if reader.run_folders(run_id).await?.is_none() {
+                        return Err(ReadError::run_not_found(run_id));
+                    }
+                    if !reader.has_rank(run_id, rank).await? {
+                        return Err(ReadError::rank_not_found(run_id, rank));
+                    }
+                    let prepared = reader.router_estimate(run_id, rank, router).await?;
+                    Ok((prepared.cost(), prepared))
+                },
+                |prepared, _| async move {
+                    Ok(Answer::json(
+                        reader.router_prepared(router, api.held(run_id, rank), prepared).await?,
+                    ))
                 },
             )
             .await

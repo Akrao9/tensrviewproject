@@ -13,6 +13,7 @@ mod judge_intake;
 mod old_engine_report;
 mod page;
 mod records_progress;
+mod router_counts;
 mod serving;
 mod shared_cases;
 mod store_health_and_lines;
