@@ -30,7 +30,7 @@ from .jsontext import loads as _json_loads
 from .identity import (
     BOUNDS, MAX_EXPECTED_RANKS, SCALAR_VERSION, SCHEMA_VERSIONS, MalformedRecordError, _shown, check, is_scalar_record,
 )
-from .manifest import METADATA_KEY as MANIFEST_KEY, _say, manifest_to_send
+from .manifest import METADATA_KEY as MANIFEST_KEY, _say, manifest_to_send, thread_scratch_path
 from .sink import _finite, beside_records, is_gzip_records, is_records_path, read_members, records_file_of
 
 # The numbers of `WAVE_AL_CONTRACT.md` section 3, kept apart. `SCHEMA_VERSION` is the batch metadata's
@@ -994,7 +994,7 @@ def write_offset(path: Path, offset: int, binding: Mapping[str, Any] | None = No
     Without `binding` the offset names no server and no file, and a sender reading it starts
     again from the start of the file."""
     text = json.dumps({"version": OFFSET_VERSION, "offset": offset, **binding}) if binding else f"{offset}"
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp = thread_scratch_path(path)
     try:
         tmp.write_text(text + "\n", encoding="ascii")
         os.replace(tmp, path)

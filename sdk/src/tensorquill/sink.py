@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterator, NamedTuple, Protocol
 
 from .jsontext import loads as _json_loads
-from .manifest import _say
+from .manifest import _say, process_scratch_path, thread_scratch_path
 
 try:  # POSIX only; where there is none, a records file is written unlocked
     import fcntl as _fcntl
@@ -853,7 +853,7 @@ def write_end_marker(
             "outcome": "closed" if exception is None else "raised",
             **({"exception": type(exception).__name__} if exception is not None else {}),
         }
-        scratch = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        scratch = process_scratch_path(path)
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         os.replace(scratch, path)
         return True
@@ -916,7 +916,7 @@ def _write_beside(path: Path, document: dict[str, Any], *, turn: tuple[Any, Any]
     just before it); otherwise `LateWrite` is raised and nothing lands. Raises what the write or the
     rename raised, with the scratch file removed. Never makes a folder: a folder that is gone is a
     failure here, not something to make again."""
-    scratch = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    scratch = thread_scratch_path(path)
     try:
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         if turn is not None and not is_turn_of(*turn):

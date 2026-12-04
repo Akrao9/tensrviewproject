@@ -4227,7 +4227,7 @@ def replace_atomically(path: Path, text: str) -> None:
     and a rename, so a reader never sees half of it and two writers to one path never take each
     other's temporary file (lane U7, Nov 19, 2026: both used `<path>.tmp`, and the second rename
     raised `FileNotFoundError`). The file gets the usual permissions, as `write_text` gives them."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    tmp = _manifest.token_scratch_path(path)
     try:
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)

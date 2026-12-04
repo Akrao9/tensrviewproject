@@ -7673,10 +7673,10 @@ def init(
             `tensorquill.tracker.RUN_ID_WAIT_SECONDS` (300 s, or the group's timeout if
             shorter) writes under an ID of its own, with a warning. It names the run's files
             in the output folder, so it may hold no `/`, `\\`, `:` or control character and may
-            not be `.` or `..`, and it holds at most 179 bytes in UTF-8
-            (`manifest.RUN_ID_MAX_BYTES`), so that every file named for it fits in 255: a
-            `run_id` given here that breaks either rule raises `ValueError`, and one from
-            the environment, a tracker or a launcher is made to fit, each such character
+            not be `.` or `..`, may hold no character UTF-8 cannot encode, and holds at most
+            171 bytes in UTF-8 (`manifest.RUN_ID_MAX_BYTES`), so that every file named for it
+            fits in 255: a `run_id` given here that breaks a rule raises `ValueError`, and one
+            from the environment, a tracker or a launcher is made to fit, each such character
             replaced by `-` and a longer one cut to its first characters and 8 hex digits of
             its hash, with a warning (`manifest.run_id_problem`).
             A `Path` (any `os.PathLike`) is taken by its text, and is that string everywhere;

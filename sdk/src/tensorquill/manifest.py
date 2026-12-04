@@ -27,6 +27,7 @@ from .jsontext import loads as _json_loads
 import math
 import os
 import re
+import secrets
 import sys
 import threading
 import unicodedata
@@ -60,15 +61,48 @@ RUN_ID_FORBIDDEN = "/\\:"
 # widest: a rank to 2**31 - 1 (`identity.BOUNDS`, 10 digits; the server takes fewer), a pid to 2**31 - 1
 # (10 digits; Linux's is at most 7), a thread ident to 2**64 - 1 (20 digits). Beside the ID:
 #   `.rank<N>.<pid>` 5 + 10 + 1 + 10 = 26 bytes, the stem's part, then the longest of
-#   - the compact evidence's scratch file, `<stem>.evidence.compact.json.<pid>.<12 hex>.tmp`
-#     (`evidence.replace_atomically`): 22 + 1 + 10 + 1 + 12 + 4 = 50, so 76 in all;
-#   - the beat file's, the stop notice's or the offset file's, `.<stem>.beat.json.<pid>.<thread>.tmp`:
-#     1 + 10 + 1 + 10 + 1 + 20 + 4 = 47, so 73 (`.stop.json` the same, `.offset` 3 fewer);
-#   - the settings' and the end marker's, `.<stem>.settings.json.<pid>.tmp`: 1 + 14 + 1 + 10 + 4 = 30;
-#   - the gzip records file, `<stem>.jsonl.gz`: 9; the run manifest's, `.<id>.run.json.<pid>.tmp`: 25 in all.
-# So 255 - 76 = 179. `tests/test_run_id_length.py` builds each of these names through the functions that
-# name the files and holds this sum.
-RUN_ID_MAX_BYTES = 179
+#   - the compact copy a `Trigger(compact_window=...)` writes of the compact file `watch(compact_window=...)`
+#     wrote (`compact.compact_path` of `<stem>.evidence.compact.json`, a name kept so that no state file
+#     is renamed: `trigger.state_path_handed`), `<stem>.evidence.compact.compact.json`, and its
+#     scratch file (`token_scratch_path`), `.<pid>.<12 hex>.tmp` after it: 30 + 1 + 10 + 1 + 12 + 4 = 58,
+#     so 84 in all;
+#   - the beat file's, the stop notice's or the offset file's scratch (`thread_scratch_path`),
+#     `.<stem>.beat.json.<pid>.<thread>.tmp`: 1 + 10 + 1 + 10 + 1 + 20 + 4 = 47, so 73;
+#   - the settings' and the end marker's (`process_scratch_path`), `.<stem>.settings.json.<pid>.tmp`:
+#     1 + 14 + 1 + 10 + 4 = 30, so 56;
+#   - the gzip records file, `<stem>.jsonl.gz`: 9; the run manifest's scratch, `.<id>.run.json.<pid>.tmp`: 25
+#     in all; the all-ranks view's, `<id>.all-ranks.evidence.compact.compact.json` and its scratch: 68.
+# So 255 - 84 = 171. `tests/test_run_id_length.py` builds each of these names through the functions that
+# name the files and their scratch files, and holds this sum.
+RUN_ID_MAX_BYTES = 171
+
+
+# --- Scratch files ---------------------------------------------------------------------------------
+#
+# A file beside a run's records is replaced by writing a scratch file beside it and renaming that over
+# it. The scratch names are the longest names made of a run ID (`RUN_ID_MAX_BYTES`), so every writer
+# builds its scratch name through one of these, and the test of the bound calls them too. `pid`,
+# `thread` and `token` default to this process's, this thread's and a fresh random one.
+
+
+def process_scratch_path(path: Path, pid: int | None = None) -> Path:
+    """`.<name>.<pid>.tmp` beside `path`: for a file one thread of a process writes (the run manifest,
+    a rank's settings, the end marker)."""
+    return path.with_name(f".{path.name}.{os.getpid() if pid is None else pid}.tmp")
+
+
+def thread_scratch_path(path: Path, pid: int | None = None, thread: int | None = None) -> Path:
+    """`.<name>.<pid>.<thread>.tmp` beside `path`: for a file several threads of a process may write
+    (the stop notice and the beat file, `sink._write_beside`; the offset file, `flight.write_offset`)."""
+    thread = threading.get_ident() if thread is None else thread
+    return path.with_name(f".{path.name}.{os.getpid() if pid is None else pid}.{thread}.tmp")
+
+
+def token_scratch_path(path: Path, pid: int | None = None, token: str | None = None) -> Path:
+    """`<name>.<pid>.<12 hex digits>.tmp` beside `path`: for a file two writers in one process may
+    write at once (`evidence.replace_atomically`: an evidence file, its compact form, a trigger's state)."""
+    token = secrets.token_hex(6) if token is None else token
+    return path.with_name(f"{path.name}.{os.getpid() if pid is None else pid}.{token}.tmp")
 MANIFEST_SUFFIX = ".run.json"  # local: <run_id>.run.json
 STORE_MANIFEST = "run.json"  # a server's store: runs/<run_id>/run.json
 METADATA_KEY = "run_manifest"  # the key in a Flight batch's app_metadata
@@ -175,7 +209,9 @@ def conform_project(project: str) -> str:
 
 
 def _run_id_forbidden(c: str) -> bool:
-    return c in RUN_ID_FORBIDDEN or unicodedata.category(c) == "Cc"
+    # `Cs`: a lone surrogate, which UTF-8 cannot encode and so names no file (`os.environ` gives one for
+    # each byte of a variable that is not UTF-8: `MLFLOW_RUN_ID=x\xff` raised `OSError` out of `init`).
+    return c in RUN_ID_FORBIDDEN or unicodedata.category(c) in ("Cc", "Cs")
 
 
 def run_id_problem(run_id: str) -> str | None:
@@ -188,7 +224,7 @@ def run_id_problem(run_id: str) -> str | None:
     bad = sorted({c for c in run_id if _run_id_forbidden(c)})
     if bad:
         problems.append("it holds " + ", ".join(repr(c) for c in bad) + " (it names files in the output folder, so "
-                        "it may hold no '/', '\\', ':' or control character)")
+                        "it may hold no '/', '\\', ':', control character or character UTF-8 cannot encode)")
     size = _run_id_bytes(run_id)
     if size > RUN_ID_MAX_BYTES:
         problems.append(f"it is {size} bytes long in UTF-8, over the {RUN_ID_MAX_BYTES} that leave room for the "
@@ -766,7 +802,7 @@ def write_manifest(path: str | Path, manifest: Mapping[str, Any]) -> bool:
             # A run started again keeps its earlier starts' numerical settings that differ.
             document = merge_numerical_settings(earlier, document)
         path.parent.mkdir(parents=True, exist_ok=True)
-        scratch = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        scratch = process_scratch_path(path)
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         os.replace(scratch, path)
         return True
@@ -918,7 +954,7 @@ def write_rank_settings(records_file: str | Path | None, run_id: Any, rank: Any,
         if earlier and earlier.get("run_id") == document["run_id"] and earlier.get("rank") == rank:
             # A rank started again keeps its earlier starts' settings that differ (item 8).
             document = merge_numerical_settings(earlier, document)
-        scratch = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        scratch = process_scratch_path(path)
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         os.replace(scratch, path)
         return True

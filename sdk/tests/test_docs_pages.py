@@ -553,12 +553,14 @@ def test_the_run_id_row_says_what_is_refused_and_what_is_fitted():
             "the whole `.` or `..`, becoming `-`, with a warning. The Lightning callback passes its logger's run ID as "
             "`run_id=`, so there such an ID would be refused; MLflow's and W&B's run IDs hold none of these "
             "characters.") in text
-    assert ("A run ID may hold at most 179 bytes in UTF-8 (`tensorquill.manifest.RUN_ID_MAX_BYTES`), so that every file "
-            "named for it fits in 255 (Dec 4, 2026): a longer `run_id=` is refused at `init` the same way, and a longer "
-            "one from the environment, a tracker or a launcher is cut to its first characters and `-` and 8 hex digits "
-            "of its hash, with a warning.") in text
-    assert manifest.RUN_ID_MAX_BYTES == 179
-    assert manifest.run_id_problem("a" * 180) and manifest.run_id_problem("a" * 179) is None
+    assert ("A run ID may hold at most 171 bytes in UTF-8 (`tensorquill.manifest.RUN_ID_MAX_BYTES`), so that every file "
+            "named for it fits in 255, and no character UTF-8 cannot encode, as an environment variable holding bytes "
+            "that are not UTF-8 gives (Dec 4, 2026): a `run_id=` that breaks either is refused at `init` the same way, "
+            "and one from the environment, a tracker or a launcher is made to fit, each such character becoming `-` and "
+            "a longer one cut to its first characters and `-` and 8 hex digits of its hash, with a warning.") in text
+    assert manifest.RUN_ID_MAX_BYTES == 171
+    assert manifest.run_id_problem("a" * 172) and manifest.run_id_problem("a" * 171) is None
+    assert manifest.run_id_problem("x" + chr(0xDCFF)) and manifest.conform_run_id("x" + chr(0xDCFF)) == "x-"
     for refused, fitted in (("a/b", "a-b"), ("a\\b", "a-b"), ("C:x", "C-x"), ("a\nb", "a-b"), ("a\x00b", "a-b"),
                             (".", "-"), ("..", "-")):
         assert manifest.run_id_problem(refused) and manifest.conform_run_id(refused) == fitted
