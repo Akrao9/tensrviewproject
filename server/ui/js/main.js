@@ -127,7 +127,7 @@ document.addEventListener("visibilitychange", () => {
 setInterval(() => {
   const now = Date.now();
   for (const element of document.querySelectorAll("[data-read-ms]")) {
-    element.textContent = "read " + ago(Number(element.getAttribute("data-read-ms")), now);
+    element.textContent = ago(Number(element.getAttribute("data-read-ms")), now);
   }
 }, 1000);
 

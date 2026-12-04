@@ -1,9 +1,177 @@
-// The runs view: built in a later change; this one says so.
+// The runs: one sentence on how many need a look, then one row a run, those that need a look first, then live ones,
+// then the newest. Each row reads its run's incidents, status and first step, three at a time.
 
-import { h } from "../dom.js";
+import { apiPath, limited, read } from "../api.js";
+import { command, h, on, shape, SHAPE_WORDS } from "../dom.js";
+import { ago, CLASSES, countsByClass, formatStep, isLive, mergeIncidents, routeHash, runsSentence, sortRuns } from "../logic.js";
+import { miniRibbon } from "../ribbon.js";
+import { breakable, failed, freshness, loading } from "./common.js";
 
-export async function render(target, route, ctx) {
-  ctx.crumbs([{ text: "Runs", href: "#/runs" }]);
-  target.replaceChildren(h("p", { class: "loading" }, "This view is not built yet."));
-  ctx.read(false);
+const PAGE = 100;
+const details = new Map();
+let pages = { runs: [], token: null };
+
+export async function render(target, route, ctx, again) {
+  ctx.crumbs([{ text: "Runs" }]);
+  if (!again) {
+    loading(target, "Reading the runs ...");
+    pages = { runs: [], token: null };
+  }
+  let listing;
+  try {
+    listing = await read(apiPath("runs") + "?limit=" + PAGE);
+  } catch (error) {
+    if (ctx.current()) failed(target, "The runs could not be read.", error);
+    ctx.read(false);
+    return;
+  }
+  if (!ctx.current()) return;
+  const runs = Array.isArray(listing.runs) ? listing.runs : [];
+  const known = new Set(runs.map((run) => run.run_id));
+  // A poll reads the first page again and keeps the pages "Show more" added after it.
+  const kept = again && pages.more;
+  pages = {
+    runs: runs.concat(kept ? pages.runs.filter((run) => !known.has(run.run_id)) : []),
+    token: kept ? pages.token : listing.next_page_token || null,
+    more: kept,
+  };
+  await fill(target, ctx);
 }
+
+async function fill(target, ctx) {
+  const runs = pages.runs;
+  draw(target, ctx, runs);
+  await readDetails(runs);
+  if (!ctx.current()) return;
+  draw(target, ctx, runs);
+  ctx.read(runs.some((run) => isLive(run.state)));
+}
+
+function readDetails(runs) {
+  const tasks = runs
+    .filter((run) => {
+      const kept = details.get(run.run_id);
+      return !kept || kept.written !== run.status_written_ms || kept.last !== run.last_step;
+    })
+    .map((run) => async () => {
+      const id = run.run_id;
+      const [status, listed] = await Promise.all([
+        read(apiPath("runs", id, "status"), { missing: true }),
+        read(apiPath("runs", id, "incidents"), { missing: true }),
+      ]);
+      let first = 0;
+      try {
+        const rows = await read(apiPath("runs", id, "ranks", 0, "rows") + "?page_size=1", { missing: true });
+        if (rows && Array.isArray(rows.rows) && rows.rows.length) first = rows.rows[0].step;
+      } catch (error) {
+        first = 0;
+      }
+      details.set(id, {
+        written: run.status_written_ms,
+        last: run.last_step,
+        status,
+        incidents: mergeIncidents(listed && Array.isArray(listed.incidents) ? listed.incidents : [], status),
+        first,
+      });
+    });
+  return limited(tasks, 3);
+}
+
+function rowOf(run) {
+  const kept = details.get(run.run_id);
+  const counted = run.incidents && typeof run.incidents === "object" ? Object.values(run.incidents).reduce((a, b) => a + (Number(b) || 0), 0) : 0;
+  const incidents = kept ? kept.incidents : [];
+  const runState = kept && kept.status && kept.status.run_state ? kept.status.run_state.state : null;
+  const judged = Boolean(run.kind_checks && Object.keys(run.kind_checks).length) || counted > 0;
+  let moved = run.status_written_ms;
+  if (kept && kept.status && Array.isArray(kept.status.ranks) && typeof kept.status.written_at_ms === "number") {
+    const since = kept.status.ranks.map((rank) => rank.seconds_since_progress).filter((value) => typeof value === "number");
+    if (since.length) moved = kept.status.written_at_ms - Math.min(...since) * 1000;
+  }
+  return {
+    run,
+    kept,
+    incidents,
+    judged,
+    look: counted > 0 || incidents.length > 0 || runState === "unhealthy",
+    live: isLive(run.state),
+    written: run.status_written_ms,
+    moved,
+  };
+}
+
+function draw(target, ctx, runs) {
+  const rows = sortRuns(runs.map(rowOf));
+  const view = [freshness(null, rows.some((row) => row.live))];
+  if (!rows.length) {
+    view.push(
+      h("h1", { class: "headline" }, "No runs in this store yet."),
+      h("p", { class: "prose soft", text: "A run appears here once its records reach the server. Two commands make one: the first records a short run on the CPU, the second starts this page's server with its judge on the folder it writes." }),
+      h("div", { class: "commands" },
+        command("Record a run (from the repository's sdk folder)", "python examples/seeded_failures.py --case both --toy --out tensorquill-out"),
+        command("Serve it, with its judge, on this page", "python -m tensorquill serve --records tensorquill-out --ui")),
+    );
+    target.replaceChildren(...view);
+    return;
+  }
+  view.push(h("h1", { class: "headline" }, runsSentence(rows)));
+  const table = h("table", { class: "runs" },
+    h("thead", null, h("tr", null,
+      h("th", { scope: "col" }, h("span", { class: "visually-hidden" }, "State")),
+      h("th", { scope: "col" }, "Run"),
+      h("th", { scope: "col" }, "Steps and incidents"),
+      h("th", { scope: "col" }, "Incidents"),
+      h("th", { scope: "col", class: "num-cell" }, "Last step"),
+      h("th", { scope: "col", class: "num-cell" }, "Ranks"),
+      h("th", { scope: "col" }, "Last moved"))),
+    h("tbody", null, rows.map(rowElement)));
+  view.push(table);
+  if (pages.token) {
+    const more = h("button", { type: "button", class: "more" }, "Show " + PAGE + " more");
+    on(more, "click", async () => {
+      more.disabled = true;
+      more.textContent = "Reading more runs ...";
+      try {
+        const next = await read(apiPath("runs") + "?limit=" + PAGE + "&page_token=" + encodeURIComponent(pages.token));
+        pages = { runs: pages.runs.concat(Array.isArray(next.runs) ? next.runs : []), token: next.next_page_token || null, more: true };
+        await fill(target, ctx);
+      } catch (error) {
+        more.textContent = "Reading more runs failed: " + (error.path || "") + " " + (error.status || "");
+      }
+    });
+    view.push(more);
+  }
+  target.replaceChildren(...view);
+}
+
+function rowElement(row) {
+  const { run, kept, incidents } = row;
+  const counts = countsByClass(incidents);
+  const worst = CLASSES.find((cls) => counts[cls] > 0) || (counts.unknown > 0 ? "unknown" : null);
+  const markKind = worst || (row.judged ? "clear" : "not_checked");
+  const markWords = worst ? SHAPE_WORDS[worst] : row.judged ? "Judged, nothing fired" : "Not judged";
+  const href = routeHash({ view: "run", run: run.run_id });
+  const sub = [run.project, run.name].filter((part) => typeof part === "string" && part).join(", ");
+  const countCell = h("div", { class: "counts" });
+  for (const cls of [...CLASSES, "unknown"]) {
+    if (counts[cls] > 0) countCell.append(h("span", { title: SHAPE_WORDS[cls] }, shape(cls, SHAPE_WORDS[cls]), formatStep(counts[cls])));
+  }
+  if (!countCell.childElementCount) countCell.append(h("span", { class: "soft" }, row.judged ? "none" : kept ? "not judged" : ""));
+  const first = kept ? kept.first : 0;
+  const last = typeof run.last_step === "number" ? run.last_step : first;
+  const judged = row.judged ? last : first - 1;
+  const moved = typeof row.moved === "number" ? row.moved : null;
+  return h("tr", null,
+    h("td", { class: "mark-cell" }, shape(markKind, markWords)),
+    h("td", { class: "run-cell" },
+      h("a", { href, class: "code" }, breakable(run.run_id)),
+      h("span", { class: "sub" }, row.live ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null,
+        (row.live ? " live" : run.state ? String(run.state).replace(/_/g, " ") : "") + (sub ? (run.state ? ", " : "") + sub : ""))),
+    h("td", { class: "ribbon-cell" }, kept ? miniRibbon({ first: Math.min(first, last), last, judged, incidents }) : null),
+    h("td", { "data-label": "Incidents" }, countCell),
+    h("td", { class: "num-cell", "data-label": "Last step" }, formatStep(run.last_step)),
+    h("td", { class: "num-cell", "data-label": "Ranks" }, formatStep(run.ranks)),
+    h("td", { class: "moved", "data-label": "Last moved", title: moved ? new Date(moved).toString() : null }, moved ? ago(moved, Date.now()) : ""),
+  );
+}
+
