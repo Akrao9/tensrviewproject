@@ -48,7 +48,7 @@ def test_the_page_s_pure_functions_pass_their_tests():
     ui_file("js/logic.js")
     node = shutil.which("node")
     if node is None:
-        pytest.skip("node is not installed: the page's JavaScript tests run with it")
+        pytest.skip("node is not installed")
     done = subprocess.run([node, str(ROOT / "server" / "tests" / "page" / "run.mjs")], capture_output=True, text=True,
                           timeout=120)
     assert done.returncode == 0, done.stdout + done.stderr

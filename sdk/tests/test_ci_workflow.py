@@ -330,6 +330,15 @@ def server_rust_job() -> str:
     return ci().split("\n  server-rust:\n", 1)[1].split("\n  server:\n", 1)[0]
 
 
+def test_the_server_shards_set_up_node_for_the_pages_javascript_tests():
+    """The page's JavaScript tests (server/tests/page/, run by test_ui_page.py) skip where Node is missing, so the job that
+    runs the whole suite against the binary sets Node up, pinned by commit like every action here."""
+    job = ci().split("\n  server:\n", 1)[1].split("\n  shards-check:\n", 1)[0]
+    assert re.search(r"- uses: actions/setup-node@[0-9a-f]{40} # v\d", job), job[:400]
+    assert job.index("actions/setup-node@") < job.index("- name: Sender and end-to-end tests")
+    assert (SDK.parent / "server" / "tests" / "page" / "run.mjs").is_file()
+
+
 def test_the_server_job_checks_the_rust_formatting():
     """`cargo fmt --check` ran in no job, so code that rustfmt would change could reach main with every job green.
     It runs in the job that lints the server, after the tests, and even when a step before it failed."""
