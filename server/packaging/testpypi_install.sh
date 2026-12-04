@@ -28,7 +28,7 @@ echo "tensorquill-server==$VERSION from $INDEX"
     /tmp/venv/bin/pip install --no-cache-dir --index-url "$INDEX" "tensorquill-server==$VERSION"
     /tmp/venv/bin/python /check_wheel.py installed "manylinux_2_17_$(uname -m)"
     /tmp/venv/bin/tensorquill-server --help
-    /tmp/venv/bin/tensorquill-server detect --help >/dev/null
+    /tmp/venv/bin/tensorquill-server protocol
     echo "glibc container: the manylinux_2_17 wheel installed and the program ran"
   '
 

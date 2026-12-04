@@ -371,3 +371,24 @@ def test_a_tag_of_another_architecture_or_no_program_fails():
     assert tags.problems(AARCH64, {**REPORT_GOOD, "pure": True}) == ["auditwheel finds no program or library in it"]
     assert tags.problems("tensorquill_server-0.0.1-py3-none-linux_aarch64.whl", REPORT_GOOD) == [
         "its file name's tag linux_aarch64 is no manylinux tag"]
+
+
+
+@needs_server
+def test_the_install_scripts_and_workflows_run_only_subcommands_the_server_has():
+    """`testpypi_install.sh` ran `tensorquill-server detect --help`, a subcommand retired on Nov 30, 2026, so the
+    first install from TestPyPI would have failed after the program had installed and run. Every subcommand a
+    packaging script or a workflow gives the installed program must be one of the server's (its `Command` enum)."""
+    source = (SERVER / "src" / "main.rs").read_text(encoding="utf-8")
+    enum = source.split("enum Command {", 1)[1].split("\n}", 1)[0]
+    known = {re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower() for name in re.findall(r"^    ([A-Z]\w*)", enum, re.M)}
+    assert "protocol" in known, known
+    files = [*sorted((SERVER / "packaging").glob("*.sh")), *sorted((SDK / "packaging").glob("*.sh")),
+             *sorted((ROOT / ".github" / "workflows").glob("*.yml"))]
+    used = []
+    for path in files:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.lstrip().startswith("#"):
+                used += [(path.name, word) for word in re.findall(r"/tensorquill-server\"? ([a-z][\w-]*)", line)]
+    assert used, "no subcommand found: the pattern no longer reads these files"
+    assert [(name, word) for name, word in used if word not in known] == []
