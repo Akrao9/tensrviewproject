@@ -2,7 +2,7 @@
 
 import { command, h, on, s, SHAPE_WORDS } from "../dom.js";
 import {
-  checkedParts, checkedShapes, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentsNote, incidentSentence,
+  checkedParts, checkedShapes, clearStanding, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentsNote, incidentSentence,
   incidentSpan, isLive, judgedFact, LIVENESS_KINDS, locate, locationText, plural, provenLabel, rankText, ribbonCaptionText, routeHash, serverLines,
   stepText, verdictLines, judgeHint, lastKnown, ribbonJudged, reportsReadNote, resumeNotches, captionLastKnown,
 } from "../logic.js";
@@ -183,7 +183,10 @@ function checkedPart(parts, data, known) {
     h("h2", { id: "checked-head" }, "What was checked", h("span", { class: "count" }, plural(total, "kind", "kinds"))));
   const readNote = known.fact(reportsReadNote(data.reading));
   if (readNote) section.append(h("p", { class: "soft small prose reports-read" }, readNote));
-  const bar = s("svg", { class: "checked-bar", role: "img", "aria-label": fired + " fired, " + clear + " checked and clear, " + off + " not checked",
+  // Whether the clear part is drawn whole, and its words, are logic.clearStanding's.
+  const standing = clearStanding({ ranks: data.ranks, first: data.first, last: data.last, omitted: data.summary.ranks_omitted,
+    reading: data.reading, stale: known.stale, count: clear });
+  const bar = s("svg", { class: "checked-bar", role: "img", "aria-label": fired + " fired, " + standing.legend + ", " + off + " not checked",
     preserveAspectRatio: "none", viewBox: "0 0 1000 14" });
   let x = 0;
   const piece = (count, cls) => {
@@ -193,20 +196,19 @@ function checkedPart(parts, data, known) {
     x += width;
   };
   for (const cls of [...CLASSES, "unknown"]) piece(parts.fired.filter((entry) => entry.cls === cls).length, "fill-" + (cls === "unknown" ? "none" : cls));
-  // While last known the clear part is an outline: nothing is said to be clear now.
-  piece(clear, known.stale ? "fill-none" : "fill-clear");
+  piece(clear, standing.fill);
   piece(off, "fill-hatch");
   section.append(bar);
   section.append(h("div", { class: "checked-legend" },
     h("span", null, markShape(known, checkedShapes(parts.fired).fired, null), fired + " fired"),
-    h("span", null, markShape(known, checkedShapes(parts.fired).clear, null), known.fact(clear + " checked and clear")),
+    h("span", null, markShape(known, standing.mark, null), known.fact(standing.legend)),
     h("span", null, markShape(known, checkedShapes(parts.fired).off, null), off + " not checked")));
   const list = (items, text) => h("ul", null, items.map((item) => text(item)));
   const shapes = checkedShapes(parts.fired);
   section.append(h("div", { class: "checked-lists" },
     h("div", null, h("h3", null, markShape(known, shapes.fired, null), "Fired"),
       fired ? list(parts.fired, (entry) => h("li", { class: "code" }, entry.kind)) : h("p", { class: "soft small" }, "None.")),
-    h("div", null, h("h3", null, markShape(known, shapes.clear, null), known.fact("Checked and clear")),
+    h("div", null, h("h3", null, markShape(known, standing.mark, null), known.fact(standing.heading)),
       clear ? list(parts.clear, (kind) => h("li", { class: "code" }, kind)) : h("p", { class: "soft small" }, "None.")),
     h("div", { class: "not-checked" }, h("h3", null, markShape(known, shapes.off, null), "Not checked"),
       off ? list(groupNotChecked(parts.notChecked), (group) => h("li", null,

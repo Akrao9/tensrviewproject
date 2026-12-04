@@ -1114,6 +1114,42 @@ export function checkedShapes(fired) {
   return { fired: CLASSES.find((cls) => fired.some((entry) => entry.cls === cls)) || "unknown", clear: "clear", off: "not_checked" };
 }
 
+// The "checked and clear" part of the run view: a filled bar part and the check only when every rank has a current
+// report that reaches every stored step, no rank is left out of the summary, every report was read and the view is
+// not last known. Otherwise the part is an outline (fill "fill-none", mark "unknown") and its legend and heading say
+// over which steps, or on how many ranks' reports, the kinds were found clear.
+export function clearStanding(options) {
+  const ranks = options.ranks || [];
+  const first = typeof options.first === "number" ? options.first : 0;
+  const last = typeof options.last === "number" ? options.last : first;
+  const omitted = typeof options.omitted === "number" && options.omitted > 0 ? options.omitted : 0;
+  const reading = options.reading || null;
+  const reported = ranks.filter(hasCurrentReport).length;
+  const unreported = unreportedRanks(ranks);
+  const judged = judgedThrough(ranks, last, first);
+  const failed = reading && Array.isArray(reading.failed) ? reading.failed : [];
+  let qualifier = "";
+  if (!reported) qualifier = ", but no rank has a current report";
+  else if (unreported.length) {
+    qualifier = " on " + formatStep(reported) + " of " + plural(ranks.length, "rank's report", "ranks' reports") + "; " + rankList(unreported) + " " +
+      (unreported.length === 1 ? "has" : "have") + " no current report";
+  } else if (omitted) qualifier = " on the " + plural(ranks.length, "rank", "ranks") + " read; " + omittedWords(omitted);
+  else if (reading && reading.total > 0 && (reading.pending > 0 || failed.length)) {
+    qualifier = " on " + formatStep(reading.read) + " of " + plural(reading.total, "rank's report", "ranks' reports") +
+      (reading.pending > 0 ? " read so far" : " read; " + (failed.length === 1 ? "the report of " : "the reports of ") + rankList(failed) + " could not be read");
+  } else if (judged === null) qualifier = " over no known step";
+  else if (judged < last) qualifier = " through step " + formatStep(judged) + "; steps " + formatStep(judged + 1) + " to " + formatStep(last) + " not judged yet";
+  const whole = qualifier === "" && !options.stale;
+  const count = typeof options.count === "number" ? options.count : 0;
+  return {
+    whole,
+    fill: whole ? "fill-clear" : "fill-none",
+    mark: whole ? "clear" : "unknown",
+    legend: count + " checked and clear" + qualifier,
+    heading: "Checked and clear" + qualifier,
+  };
+}
+
 // What a rank's row adds to its state, from the status's entry: liveness not judged, an end that was not a clean close.
 export function rankNotes(watched) {
   const notes = [];

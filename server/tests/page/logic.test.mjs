@@ -19,6 +19,30 @@ function near(actual, expected, what) {
 }
 
 export const tests = {
+  "the clear part is whole only when every rank's current report reaches every stored step, all read, none left out"() {
+    const at = (rank, report, last) => ({ rank, attempt: 1, last_step: last === undefined ? 169 : last, report: report === null ? null : { attempt: 1, last_step: report } });
+    const joined = (list) => L.joinRanks(list, { ranks: list.map((rank) => ({ rank: rank.rank, attempt: 1, state: "finished", last_step: rank.last_step })) });
+    const read = { total: 2, read: 2, failed: [], pending: 0 };
+    const whole = L.clearStanding({ ranks: joined([at(0, 169), at(1, 169)]), first: 0, last: 169, reading: read, count: 3 });
+    equal([whole.whole, whole.fill, whole.mark, whole.legend, whole.heading], [true, "fill-clear", "clear", "3 checked and clear", "Checked and clear"]);
+    const behind = L.clearStanding({ ranks: joined([at(0, 119), at(1, 169)]), first: 0, last: 169, reading: read, count: 3 });
+    equal([behind.whole, behind.fill, behind.mark], [false, "fill-none", "unknown"], "behind");
+    equal(behind.legend, "3 checked and clear through step 119; steps 120 to 169 not judged yet");
+    equal(behind.heading, "Checked and clear through step 119; steps 120 to 169 not judged yet");
+    const missing = L.clearStanding({ ranks: joined([at(0, 169), { rank: 1, attempt: 1, last_step: 169, report: null }]), first: 0, last: 169, reading: read, count: 3 });
+    equal([missing.whole, missing.legend], [false, "3 checked and clear on 1 of 2 ranks' reports; rank 1 has no current report"], "a rank with no current report");
+    const none = L.clearStanding({ ranks: joined([{ rank: 0, attempt: 1, last_step: 169, report: null }]), first: 0, last: 169, count: 3 });
+    equal([none.whole, none.heading], [false, "Checked and clear, but no rank has a current report"], "no current report");
+    const omitted = L.clearStanding({ ranks: joined([at(0, 169), at(1, 169)]), first: 0, last: 169, omitted: 3, reading: read, count: 3 });
+    equal([omitted.whole, omitted.legend], [false, "3 checked and clear on the 2 ranks read; 3 ranks of the run not read"], "ranks left out");
+    const pending = L.clearStanding({ ranks: joined([at(0, 169), at(1, 169)]), first: 0, last: 169, reading: { total: 2, read: 1, failed: [], pending: 1 }, count: 3 });
+    equal([pending.whole, pending.legend], [false, "3 checked and clear on 1 of 2 ranks' reports read so far"], "reports being read");
+    const failed = L.clearStanding({ ranks: joined([at(0, 169), at(1, 169)]), first: 0, last: 169, reading: { total: 2, read: 1, failed: [1], pending: 0 }, count: 3 });
+    equal([failed.whole, failed.legend], [false, "3 checked and clear on 1 of 2 ranks' reports read; the report of rank 1 could not be read"], "a report not read");
+    const stale = L.clearStanding({ ranks: joined([at(0, 169), at(1, 169)]), first: 0, last: 169, reading: read, stale: true, count: 3 });
+    equal([stale.whole, stale.fill, stale.mark, stale.legend], [false, "fill-none", "unknown", "3 checked and clear"], "last known (the view adds its words)");
+  },
+
   "routes parse and are written back, a run ID kept whole"() {
     equal(L.parseRoute(""), { view: "runs" });
     equal(L.parseRoute("#/runs"), { view: "runs" });

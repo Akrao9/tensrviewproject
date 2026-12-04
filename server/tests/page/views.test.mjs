@@ -317,15 +317,26 @@ export const tests = {
     };
     const shell = makeShell({ main, crumbs: element("ol"), forRoute: () => view, visible: () => true, clock: () => "8:00:00 PM" });
     const token = await shell.show({ view: "runs" });
+    // The good read left a timer of its own: what counts is a timer set during the failed read, for the retry's wait.
+    const before = token.timer;
+    const waits = [];
+    const real = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, wait) => {
+      waits.push(wait);
+      return real(fn, wait);
+    };
     let thrown = null;
     try {
       await shell.refresh();
     } catch (error) {
       thrown = error;
+    } finally {
+      globalThis.setTimeout = real;
     }
     check(thrown instanceof TypeError, "the drawing's error is not swallowed");
     check(!token.trouble.hidden && token.trouble.textContent.startsWith("The server did not answer"), "the trouble line is shown");
-    check(token.timer !== null, "the retry is scheduled");
+    const said = Number(token.trouble.textContent.match(/trying again in (\d+) s/)[1]) * 1000;
+    check(token.timer !== null && token.timer !== before && waits.includes(said), "the retry is scheduled for the wait it names: " + waits);
     shell.leave();
   },
 
@@ -371,7 +382,15 @@ export const tests = {
     check(healthy.caption === "Every stored step judged.", healthy.caption);
     check(healthy.text.includes("step 9, up to date"), "the judged fact");
 
+    check(healthy.target.querySelectorAll(".fill-clear").length === 1 && healthy.text.includes("1 checked and clear") &&
+      !healthy.text.includes("checked and clear through"), "the clear part drawn whole when judged whole");
+
     const behind = drawRun(runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 5 } }], HEALTHY, 9));
+    check(behind.target.querySelectorAll(".fill-clear").length === 0, "no filled clear part while the judge is behind");
+    check(behind.target.querySelectorAll(".checked-legend .stroke-clear").length + behind.target.querySelectorAll(".checked-lists .stroke-clear").length === 0 &&
+      healthy.target.querySelectorAll(".checked-legend .stroke-clear").length === 1, "no check by the clear kinds while behind");
+    check(behind.text.includes("1 checked and clear through step 5; steps 6 to 9 not judged yet"), "the legend says over which steps");
+    check(behind.text.includes("Checked and clear through step 5; steps 6 to 9 not judged yet"), "the heading says over which steps");
     check(behind.lead === "Nothing fired in 1 kind checked over steps 0 to 5; steps 6 to 9 not judged yet.", behind.lead);
     check(behind.caption === "Judged through step 5; the dashed outline is not judged yet.", behind.caption);
     check(behind.text.includes("step 5, 4 steps behind the last stored"), "the judged fact when behind");
