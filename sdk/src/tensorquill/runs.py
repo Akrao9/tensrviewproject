@@ -1997,7 +1997,9 @@ def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
     if (clock := _status_clock_cell(view)) is not None:
         row["status_clock"] = clock
     row["ranks"] = sorted(entry["rank"] for entry in view.get("ranks") or () if isinstance(entry.get("rank"), int))
-    row["evidence"] = {"state": "current" if judged and not view.get("unknown_ranks") else "ranks_unknown",
+    # A rank whose capture stopped is judged up to the stop and not since: the run's reports are not all current.
+    row["evidence"] = {"state": "current" if judged and not view.get("unknown_ranks") and not view.get("capture_stopped_ranks")
+                       else "ranks_unknown",
                        "from": "each rank's incidents.json and the run's watchdog.json",
                        "judged_ranks": len(judged), "unknown_ranks": len(view.get("unknown_ranks") or ())}
     last = view.get("last_step")

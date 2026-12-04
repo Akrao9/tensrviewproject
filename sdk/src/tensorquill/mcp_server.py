@@ -963,6 +963,7 @@ def _rank_counts(evidence: Mapping[str, Any]) -> dict[str, Any]:
         "count": evidence.get("rank_count"), "world_size": evidence.get("world_size"),
         "judged": group("judged_ranks"), "unknown": group("unknown_ranks"), "clean": group("clean_ranks"),
         "with_incidents": group("ranks_with_incidents"),
+        **({"capture_stopped": group("capture_stopped_ranks")} if evidence.get("capture_stopped_ranks") else {}),
         "note": "an unknown rank's report is not current: it is not counted as having no incidents",
     }
 

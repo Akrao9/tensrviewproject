@@ -8036,12 +8036,12 @@ def combine_rank_evidence(
             n: _whole_attempt((per_rank[n].get("detection") or {}).get("report_attempt")) for n in per_rank})
         for number, why in earlier.items():
             unknown[number] = f"{EARLIER_ATTEMPT}: {why}"
-        # A rank whose capture stopped while training went on is not judged either (Dec 4, 2026), as `run_state` counts it.
-        stopped = {n for n in _capture_stopped_ranks(status) if n in per_rank and n not in earlier}
-        for number in stopped:
-            unknown[number] = f"{CAPTURE_STOPPED_LOOK}: {CAPTURE_STOPPED_WHY}"
-        per_rank = {n: found for n, found in per_rank.items() if n not in earlier and n not in stopped}
+        per_rank = {n: found for n, found in per_rank.items() if n not in earlier}
     judged = sorted(per_rank)
+    # A rank whose capture stopped while training went on (Dec 4, 2026): its incidents on the steps it stored are judged
+    # and count as any rank's, and it is named apart, since nothing is judged there after the stop (`run_state` counts
+    # it in `ranks_unknown`).
+    stopped = [n for n in _capture_stopped_ranks(status) if n in per_rank] if status is not None else []
     stream = ((list(status["incidents"]) if isinstance(status.get("incidents"), list) else detect_watchdog_incidents(status))
               if status is not None else [])
     looks = {n: {"report": {"incidents": [dict(i) for i in per_rank[n].get("incidents") or ()
@@ -8066,6 +8066,7 @@ def combine_rank_evidence(
         "rank_count": len(set(judged) | set(unknown)),
         "judged_ranks": judged,
         "unknown_ranks": sorted(unknown),
+        **({"capture_stopped_ranks": sorted(stopped)} if stopped else {}),
         "ranks_with_incidents": sorted({n for group in groups for n in group["ranks"]}),
         "last_step": {"min": min(steps), "max": max(steps)} if steps else None,
         **({"thresholds": by_thresholds[0]["thresholds"]}
@@ -8434,7 +8435,10 @@ def _all_ranks_evidence(
     flight_recorder_prefix: str | None,
 ) -> dict[str, Any]:
     """The evidence for the whole run (see `watch_all_ranks`)."""
-    judged = [n for n, look in looks.items() if look["state"] == "current"]
+    # A rank whose capture stopped while training went on (`capture_stopped`) is judged on the steps it stored, and its
+    # incidents count as any rank's; it is named apart and never called clean (Dec 4, 2026).
+    judged = [n for n, look in looks.items() if look["state"] in ("current", CAPTURE_STOPPED_LOOK)]
+    stopped = sorted(n for n in judged if looks[n]["state"] == CAPTURE_STOPPED_LOOK)
     groups = _group_incidents(looks, judged)
     by_rank: dict[int, list[dict[str, Any]]] = {n: [] for n in judged}
     for group in groups:
@@ -8466,7 +8470,7 @@ def _all_ranks_evidence(
                          if isinstance(i, dict) and i.get("check") not in ("flight_recorder", "traincheck")]
             if unchecked:
                 entry["not_checked"] = unchecked
-        elif look["state"] in ("behind", "stale", EARLIER_ATTEMPT, CAPTURE_STOPPED_LOOK) and report:
+        elif look["state"] in ("behind", "stale", EARLIER_ATTEMPT) and report:
             # True when it was written and says nothing of what came after: shown as that, apart from the
             # ranks that are current, and never as the rank's incidents.
             entry["last_report"] = {
@@ -8523,7 +8527,8 @@ def _all_ranks_evidence(
         "world_size": (status or {}).get("world_size"),
         "judged_ranks": judged,
         "unknown_ranks": [n for n in sorted(looks) if n not in by_rank],
-        "clean_ranks": [n for n in judged if not by_rank[n]],
+        "clean_ranks": [n for n in judged if not by_rank[n] and n not in stopped],
+        **({"capture_stopped_ranks": stopped} if stopped else {}),
         "ranks_with_incidents": [n for n in judged if by_rank[n]],
         "never_reporting_ranks": states.get("nothing_stored", []),
         "ranks_by_state": states,
@@ -8767,9 +8772,12 @@ def _look_at_ranks(
 # the server's status shows that the job was started again on it (L6, Nov 19, 2026).
 EARLIER_ATTEMPT = "earlier_attempt"
 # The look state it gives a rank whose report is current while the server's status says its capture stopped while
-# training went on (`_capture_stopped_ranks`): not judged, as `run_state` and the server count it (Dec 4, 2026).
+# training went on (`_capture_stopped_ranks`): its stored steps are judged and its incidents count, and it is named
+# apart (`capture_stopped_ranks`), never called current or clean, as `run_state` and the server count it in
+# `ranks_unknown` (Dec 4, 2026).
 CAPTURE_STOPPED_LOOK = "capture_stopped"
-CAPTURE_STOPPED_WHY = "its capture stopped while training went on: nothing is judged there since"
+CAPTURE_STOPPED_WHY = ("its capture stopped while training went on: its incidents on the steps it stored are listed, and nothing"
+                       " is judged there since")
 
 
 def _earlier_attempt_looks(looks: Mapping[int, Mapping[str, Any]],
@@ -12869,6 +12877,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     unknown = evidence.get("unknown_ranks", [])
     groups = evidence.get("incident_groups", [])
     clean = evidence.get("clean_ranks", [])
+    stopped = evidence.get("capture_stopped_ranks", [])  # judged up to the stop, and not since (Dec 4, 2026)
     span = evidence.get("last_step")
     through = (
         "" if not span else f" through step {span['max']}" if span["min"] == span["max"]
@@ -12877,7 +12886,7 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
     lines: list[str] = []
     if total == 0:
         lines.append("No rank has stored anything for this run yet, so nothing is known about incidents.")
-    elif not unknown:
+    elif not unknown and not stopped:
         if not groups:
             # A stall or a silent rank belongs to the run, not to a rank's steps: say which is empty.
             none = "No incidents in the ranks' step records" if evidence.get("run_incidents") else "No incidents detected"
@@ -12892,11 +12901,18 @@ def _all_ranks_summary(evidence: Mapping[str, Any]) -> str:
                 f" rank{'s' if total != 1 else ''}; every rank's report from tensorquill-server is current{through}."
             )
     else:
-        lines.append(
-            f"{len(judged)} of {total} ranks are judged from tensorquill-server's current reports{through};"
-            f" {len(unknown)} {'is' if len(unknown) == 1 else 'are'} unknown, and nothing is said about incidents on"
-            f" {'it' if len(unknown) == 1 else 'them'}."
-        )
+        current = [n for n in judged if n not in stopped]
+        said = []
+        if unknown:
+            said.append(f"{len(unknown)} {'is' if len(unknown) == 1 else 'are'} unknown, and nothing is said about"
+                        f" incidents on {'it' if len(unknown) == 1 else 'them'}")
+        if stopped:
+            one = len(stopped) == 1
+            said.append(f"rank{'' if one else 's'} {_rank_ranges(stopped, 8)} stopped capturing while training went on:"
+                        f" {'its' if one else 'their'} incidents on the steps stored are listed, and nothing is said of"
+                        f" {'it' if one else 'them'} since")
+        lines.append(f"{len(current)} of {total} ranks are judged from tensorquill-server's current reports{through};"
+                     f" {'; '.join(said)}.")
         if judged and not groups:
             lines.append(f"No incidents on the {len(judged)} judged rank{'s' if len(judged) != 1 else ''}"
                          f" (ranks {_rank_ranges(judged, 8)}).")
