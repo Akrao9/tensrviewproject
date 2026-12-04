@@ -17,6 +17,7 @@ from __future__ import annotations
 import pytest
 import torch
 from torch import nn
+from torch.optim.optimizer import register_optimizer_step_pre_hook
 
 import tensorquill
 from tensorquill.evidence import build_evidence
@@ -496,3 +497,75 @@ def test_weights_stepped_through_master_copies_outside_the_model_are_named():
     evidence = build_evidence(records)
     assert evidence["kind_checks"]["grad_spike"]["value"] == "unavailable"
     assert evidence["run_state"]["state"] == "degraded"
+
+
+
+def _given_back(how: str) -> list[dict]:
+    """Each .grad is moved off after backward and set again between the session's read and the step: by the
+    optimizer's own step pre-hook, or a global step pre-hook registered after the session's. A PyTorch SGD
+    steps on it, so every weight moves on a gradient never read."""
+    model = _net()
+    trained = [p for name, p in model.named_parameters() if not name.startswith("unused")]
+    _move_off(trained)
+    opt = torch.optim.SGD(trained, lr=1e-2)
+
+    def give_back(*_args) -> None:  # noqa: ANN002
+        for p in trained:
+            p.grad = p.moved_grad.clone()
+
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    handle = None
+    if how == "instance hook":
+        opt.register_step_pre_hook(give_back)
+    elif how == "global hook":
+        handle = register_optimizer_step_pre_hook(give_back)
+    torch.manual_seed(1)
+    try:
+        for _ in range(STEPS):
+            model(torch.randn(8, 4)).pow(2).mean().backward()
+            opt.step()
+            opt.zero_grad()
+            for p in trained:
+                p.moved_grad.zero_()
+    finally:
+        if handle is not None:
+            handle.remove()
+        session.close()
+    return [r for r in sink.records if "step" in r]
+
+
+@pytest.mark.parametrize("how", ["instance hook", "global hook"])
+def test_a_gradient_given_back_after_the_read_is_named(how):
+    records = _given_back(how)
+    assert all(r["grad_norms"] == {} for r in records)
+    assert sorted(_said(records)) == sorted(TRAINED)
+    evidence = build_evidence(records)
+    assert evidence["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert evidence["run_state"]["state"] == "degraded"
+
+
+@pytest.mark.filterwarnings("ignore:TensorQuill has recorded no steps")  # the other session's model never steps
+def test_a_second_session_does_not_count_as_a_hook_that_gives_back():
+    # Another session started after this one registers a global step pre-hook after this one's; it sets no
+    # gradient, so the codebook run stays unnamed.
+    torch.manual_seed(0)
+    model = Quantizer()
+    opt = torch.optim.Adam(model.parameters(), lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    other = tensorquill.init(nn.Linear(2, 2), sink=tensorquill.MemorySink(), heartbeat_seconds=None)
+    torch.manual_seed(1)
+    try:
+        for _ in range(STEPS):
+            model(torch.randn(8, 4)).pow(2).mean().backward()
+            opt.step()
+            opt.zero_grad()
+            with torch.no_grad():
+                z, index = model.last
+                for code in index.unique():
+                    model.codebook.weight[code].lerp_(z[index == code].mean(dim=0), 0.1)
+    finally:
+        other.close()
+        session.close()
+    _healthy_and_unnamed([r for r in sink.records if "step" in r])

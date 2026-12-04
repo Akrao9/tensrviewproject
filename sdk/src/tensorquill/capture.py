@@ -2789,6 +2789,8 @@ class Session:
                 (register_optimizer_step_post_hook, torch.compiler.disable(self._after_optimizer_step)),
             ):
                 handle = register(hook)
+                if register is register_optimizer_step_pre_hook:
+                    _PRE_HOOK_IDS.add(handle.id)  # every session's, for `_may_give_back`
                 self._optimizer_handles.append(handle)
                 undo.append(handle.remove)
         if data_wait:
@@ -2881,7 +2883,7 @@ class Session:
             foreign = True
         try:
             lead = self._lead() if self._lead is not None else None
-            if self.auto_step and lead is not None and _torch_step(type(lead)):
+            if self.auto_step and lead is not None and _torch_step(type(lead)) and not self._may_give_back(lead):
                 others: set[int] = set()
                 for optimizer, (owned, _) in list(self._owned.items()):
                     if owned and optimizer is not lead:
@@ -2894,6 +2896,27 @@ class Session:
             read_at_step = frozenset()
         return {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit,
                 "holders": holders, "foreign": foreign, "read_at_step": read_at_step}
+
+    def _may_give_back(self, optimizer: Any) -> bool:
+        """Whether something could set a gradient on `optimizer`'s parameters between this session's read
+        (its global step pre-hook) and the step itself, so that a parameter with no `.grad` at the read may
+        still be stepped on one: the optimizer's own step pre-hooks (PyTorch runs the global ones first, then
+        the instance's `_optimizer_step_pre_hooks`, on 2.6 and 2.15 alike), or a global step pre-hook registered
+        after this session's that is not another session's. A `step` set on the instance that wraps the class's
+        runs before every hook, so before the read, and is no such case. Not covered: another thread setting a
+        gradient during the step. Read on the host at weight checks only; True when it cannot be read."""
+        try:
+            if getattr(optimizer, "_optimizer_step_pre_hooks", None):
+                return True
+            ours = self._optimizer_handles[0].id if self._optimizer_handles else None
+            hooks = getattr(sys.modules.get("torch.optim.optimizer"), "_global_optimizer_pre_hooks", None)
+            if ours is None or hooks is None:
+                return True
+            keys = list(hooks)
+            later = keys[keys.index(ours) + 1:] if ours in keys else keys
+            return any(key not in _PRE_HOOK_IDS for key in later)
+        except Exception:  # noqa: BLE001
+            return True
 
     def _should_record_grads(self) -> bool:
         # Weight checks need the step's gradient norms, so they also turn gradients on. So does
@@ -3511,7 +3534,10 @@ class Session:
         have been changed outside an optimizer: the gradient check could not be made for it, and it is not
         passed as made. Nor is a parameter held only by the optimizer whose step ends each step named, when
         that step is PyTorch's own, at both checks (`read_at_step`, `_weight_seen_now`): gradients are read at
-        its step, and it leaves a parameter with no `.grad` alone.
+        its step, and it leaves a parameter with no `.grad` alone. Not when something could set a gradient
+        between the read and the step (`_may_give_back`: the optimizer's own step pre-hooks, or a later global
+        step pre-hook); then such a parameter is named, and a healthy one changed
+        by the job's own code is named too.
         A parameter held by an optimizer whose step is its own, or by another optimizer too, that gets no
         gradient and is changed by the job's own code is still named. A gradient that was there and is gone was cleared or moved before it was read: a loop that calls
         `session.step()` after `zero_grad()`, or a framework that adds `param.grad` into another tensor
@@ -7227,6 +7253,10 @@ def _own_step(cls: type) -> bool:
         return False
     inherited = next((vars(base)["step"] for base in cls.__mro__[1:] if "step" in vars(base)), None)
     return inherited is None or _bare_step(step) is not _bare_step(inherited)
+
+
+# The ids of the global optimizer step pre-hooks TensorQuill sessions registered (`_may_give_back`).
+_PRE_HOOK_IDS: set[int] = set()
 
 
 def _torch_step(cls: type) -> bool:
