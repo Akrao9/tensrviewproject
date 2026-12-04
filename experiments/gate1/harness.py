@@ -45,9 +45,9 @@ ARMS = {
 }
 
 # Frozen on Nov 16, 2026 from the SDK's 32 incident kinds (every kind `build_evidence`, the server
-# and the watcher can report). The list is the same for every fixture and arm, so it says nothing
-# about any one run.
-KINDS = (
+# and the watcher can report), as PREREGISTRATION.md's prompt lists them. Not to be changed: a kind
+# that joins later goes in ADDED_KINDS.
+PREREGISTERED_KINDS = (
     "activation_drift", "activation_spike", "allocator_retries", "attention_collapse",
     "attention_logit_growth", "attention_uniform", "collective_desync", "collective_hang", "data_stalled",
     "dead_activations", "duplicate_batches", "epoch_order_repeated", "gpu_throttled", "grad_spike",
@@ -56,6 +56,15 @@ KINDS = (
     "repeated_steps", "replica_drift", "resume_data_mismatch", "resume_incomplete",
     "resume_lr_change", "stalled_weights", "starved_experts", "traincheck_violation",
 )
+# Added on Dec 4, 2026, after the preregistration was written: the kinds that joined the detectors
+# since (`update_spike` on Nov 17, 2026; `routing_entropy_collapse` and `replica_activation_mismatch`
+# on Dec 1, 2026), so that the prompt lists every kind the SDK can report (35). No key holds one of
+# them: every held-out fixture's kind is among the preregistered 32, so an answer naming an added
+# kind is wrong under either list, and `results_table` counts such answers apart.
+ADDED_KINDS = ("replica_activation_mismatch", "routing_entropy_collapse", "update_spike")
+# The prompt's list: both, in one alphabetical order, so that it marks no kind as new. The list is
+# the same for every fixture and arm, so it says nothing about any one run.
+KINDS = tuple(sorted(PREREGISTERED_KINDS + ADDED_KINDS))
 NO_INCIDENT = "none"
 
 QUESTIONS = (
@@ -438,8 +447,37 @@ def score(key: dict, answers: list[tuple[str, dict]]) -> list[dict]:
             "seconds": (end - start).total_seconds() if start and end else None,
             "tool_calls": answer.get("tool_calls"),
             "marks": marks, "right": sum(scored), "scored": len(scored), "correct": all(scored),
+            "added_kind": _added_kind(answer["answers"].get("kind")),
         })
     return rows
+
+
+def _added_kind(kind) -> str | None:
+    """The kind an answer names when it is one of `ADDED_KINDS` (the kinds added to the prompt after the
+    preregistration), read as `score_answer` reads a kind; else None."""
+    if not isinstance(kind, str):
+        return None
+    kind = kind.strip().lower()
+    return kind if kind in ADDED_KINDS else None
+
+
+def added_kind_lines(rows: list[dict]) -> list[str]:
+    """What the answers on held-out fixtures did with the kinds added after the preregistration, by arm. The
+    scores above are the preregistered analysis's either way: every key's kind is among the preregistered 32,
+    so an answer naming an added kind already scores its kind (and questions 4 to 6) wrong."""
+    added = ", ".join(f"`{k}`" for k in ADDED_KINDS)
+    lines = [f"The prompt lists {len(KINDS)} kinds: the {len(PREREGISTERED_KINDS)} of the preregistration and "
+             f"{len(ADDED_KINDS)} added on Dec 4, 2026 ({added}). No key's kind is an added one, so the scores above "
+             "are unchanged by them."]
+    for arm in ARMS:
+        mine = [r for r in rows if r["arm"] == arm]
+        if not mine:
+            continue
+        named = [r for r in mine if r.get("added_kind")]
+        files = "; ".join(f"{r['file']} ({r['added_kind']})" for r in named)
+        lines.append(f"Arm {arm}: {len(named)} of {len(mine)} answer files name an added kind"
+                     + (f": {files}." if named else "."))
+    return lines
 
 
 # --- The results table -----------------------------------------------------------------
@@ -668,6 +706,8 @@ def results_table(rows: list[dict]) -> str:
             marks = [r["marks"][qid] for r in mine if r["marks"][qid] is not None]
             cells.append(f"{sum(marks)} / {len(marks)}" if marks else "–")
         out.append(f"| {arm} | " + " | ".join(cells) + " |")
+    out += ["", "## Kinds added to the prompt after the preregistration (held-out fixtures)", ""]
+    out += [f"- {line}" for line in added_kind_lines(held)]
     out += ["", "## Gate 1: arm C against arm R (amendment of Nov 17, 2026; agent trials only)", ""]
     out += [f"- {line}" for line in evidence_gate_checks(held)]
     out += ["", "## Gate 1 checks (plan Step 9)", ""]

@@ -10,6 +10,7 @@ experiments/moe-bakeoff/generate.py, never with the detectors' output.
 
 import copy
 import csv
+import hashlib
 import io
 import json
 import random
@@ -88,6 +89,30 @@ def test_every_planted_kind_is_in_the_prompts_list():
     assert {f.answer["kind"] for f in generate.FIXTURES} <= set(harness.KINDS)
     assert harness.NO_INCIDENT not in harness.KINDS
     assert len(set(harness.KINDS)) == len(harness.KINDS)
+
+
+# The 32 kinds the prompt listed when the preregistration was written (Nov 16, 2026), joined by commas in
+# order: the digest of `KINDS` at that time, which the prompt's list kept until Dec 4, 2026.
+PREREGISTERED_DIGEST = "565ca8b1b5de43158013756960cdefcab5ee764f3fb8de6cdd901ac58764e472"
+
+
+def test_the_preregistered_kinds_are_kept_apart_from_the_three_added_since():
+    """The prompt lists every kind the SDK can report: the preregistration's 32, unchanged, and the three that
+    joined the detectors after it, in one alphabetical order that marks none of them as new."""
+    from tensorquill.evidence import INCIDENT_CLASSES  # the SDK's table of kinds; `build` needs the SDK too
+
+    assert len(harness.PREREGISTERED_KINDS) == 32
+    assert hashlib.sha256(",".join(harness.PREREGISTERED_KINDS).encode()).hexdigest() == PREREGISTERED_DIGEST
+    assert harness.ADDED_KINDS == ("replica_activation_mismatch", "routing_entropy_collapse", "update_spike")
+    assert not set(harness.PREREGISTERED_KINDS) & set(harness.ADDED_KINDS)
+    assert set(harness.KINDS) == set(INCIDENT_CLASSES) and len(harness.KINDS) == 35
+    assert list(harness.KINDS) == sorted(harness.KINDS)
+    assert harness.prompt_text().splitlines()[-1] == ", ".join(f"`{k}`" for k in sorted(INCIDENT_CLASSES)) + \
+        f", or `{harness.NO_INCIDENT}`."
+
+
+def test_every_key_kind_is_one_of_the_preregistered_32():
+    assert {f.answer["kind"] for f in generate.FIXTURES} <= set(harness.PREREGISTERED_KINDS)
 
 
 # --- What each arm is given ------------------------------------------------------------
@@ -247,6 +272,30 @@ def test_the_command_line_writes_the_results_table(built, tmp_path):
     assert "Arm B: not run." in text
     # The validation sets are human trials in arms C and A, so the amended gate is not checked.
     assert "- C against R: not checked; arms C and R have no agent trials on held-out fixtures." in text
+
+
+def test_an_answer_naming_an_added_kind_is_counted_apart(built):
+    """An answer that names a kind added to the prompt after the preregistration scores as any wrong kind does, and
+    the results table counts it by arm, with its file, so the preregistered analysis can be told from it."""
+    out, key = built
+    perfect = harness.load_answers([VALIDATION / "perfect"])
+    named = [(where, {**a, "answers": {**a["answers"], "kind": " Routing_Entropy_Collapse"}}) if a["fixture"] == "unseen-1"
+             else (where, a) for where, a in perfect]
+    rows = harness.score(key, named)
+    first = next(r for r in rows if r["fixture"] == "unseen-1")
+    assert first["added_kind"] == "routing_entropy_collapse" and first["marks"]["kind"] is False
+    assert {q for q, m in first["marks"].items() if m is False} == {"kind", "overloaded_experts", "dead_experts",
+                                                                       "magnitude"}
+    assert [r["added_kind"] for r in rows if r["fixture"] != "unseen-1"] == [None] * 5
+    table = harness.results_table(rows)
+    assert ("- The prompt lists 35 kinds: the 32 of the preregistration and 3 added on Dec 4, 2026 "
+            "(`replica_activation_mismatch`, `routing_entropy_collapse`, `update_spike`). No key's kind is an added "
+            "one, so the scores above are unchanged by them.") in table
+    assert f"- Arm C: 1 of 6 answer files name an added kind: {first['file']} (routing_entropy_collapse)." in table
+    # The validation sets name none.
+    plain = harness.results_table(harness.score(key, harness.load_answers([VALIDATION])))
+    assert "- Arm C: 0 of 6 answer files name an added kind." in plain
+    assert "- Arm A: 0 of 6 answer files name an added kind." in plain
 
 
 def test_finding_nothing_scores_nothing(built):
