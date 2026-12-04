@@ -305,3 +305,15 @@ def test_the_installed_pair_check_needs_the_standard_library_only():
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level == 0}
     assert imported - {"__future__"} <= set(sys.stdlib_module_names), imported - set(sys.stdlib_module_names)
+
+
+
+def test_the_linux_install_script_runs_the_pair_check_on_the_floor_and_the_newest_python_by_digest():
+    """`packaging/linux_pair.sh` runs `installed_pair.py` in fresh containers of the SDK's floor and its newest
+    Python, each run by the digest it names (a tag moved later cannot change what was checked), offering pip the
+    folder of server wheels so that it must choose the platform's own."""
+    text = (SDK / "packaging" / "linux_pair.sh").read_text(encoding="utf-8")
+    assert 'IMAGES="${IMAGES:-python:3.10-slim python:3.14-slim}"' in text
+    assert "{{index .RepoDigests 0}}" in text and '"$digest" bash -ec' in text
+    assert 'python /in/installed_pair.py --server-wheel /in/server --sdk-wheel "/in/$SDK_WHEEL"' in text
+    assert 'cp "$HERE/installed_pair.py" "$STAGE/"' in text
