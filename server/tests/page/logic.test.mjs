@@ -20,13 +20,12 @@ export const tests = {
     equal(L.parseRoute("#/runs"), { view: "runs" });
     equal(L.parseRoute("#/runs/abc"), { view: "run", run: "abc" });
     equal(L.parseRoute("#/runs/abc/ranks"), { view: "ranks", run: "abc" });
-    equal(L.parseRoute("#/runs/abc/incidents/3"), { view: "incident", run: "abc", n: 3 });
-    equal(L.parseRoute("#/runs/abc/incidents/0").view, "missing");
-    equal(L.parseRoute("#/runs/abc/incidents/x").view, "missing");
+    equal(L.parseRoute("#/runs/abc/incidents/rank0%3Agrad_spike%3A250%3Aw"), { view: "incident", run: "abc", key: "rank0:grad_spike:250:w" });
+    equal(L.parseRoute("#/runs/abc/incidents/").view, "missing");
     equal(L.parseRoute("#/elsewhere").view, "missing");
     equal(L.parseRoute("#/runs/%E0%A4%A").view, "missing");
     for (const run of ["a.b-c_d", "with/slash", "<img src=x onerror=alert(1)>", "run 1"]) {
-      for (const route of [{ view: "run", run }, { view: "ranks", run }, { view: "incident", run, n: 12 }]) {
+      for (const route of [{ view: "run", run }, { view: "ranks", run }, { view: "incident", run, key: "rank0:grad_spike:12:a/b c" }]) {
         equal(L.parseRoute(L.routeHash(route)), route, run);
       }
     }
@@ -275,6 +274,77 @@ export const tests = {
     equal(L.groupNotChecked([]), []);
   },
 
+  "a failed read is tried again sooner first, then every 30 s at most"() {
+    equal([1, 2, 3, 4, 5, 9].map((n) => L.retryDelay(n, 5000)), [5000, 10000, 20000, 30000, 30000, 30000]);
+  },
+
+  "an incident's key stays its own when an earlier incident comes"() {
+    const a = { kind: "grad_spike", rank: 0, step: 250, parameters: [{ name: "w" }] };
+    const b = { kind: "moe_imbalance", rank: 0, step: 450, router: "r" };
+    const early = { kind: "stalled_weights", rank: 1, step: 10, parameters: ["v"] };
+    const key = L.incidentKeys([a, b])[1];
+    equal(key, "rank0:moe_imbalance:450:r");
+    equal(L.findIncident([early, a, b], key), 2, "found where it moved to");
+    equal(L.findIncident([a], key), -1, "gone: not another incident");
+    equal(L.incidentKey({ kind: "job_stalled", step: 29, assessment: "lost_connection", ranks: [] }), "run:job_stalled:lost_connection");
+    equal(L.incidentKey({ kind: "job_stalled", step: 31, assessment: "lost_connection", ranks: [] }), "run:job_stalled:lost_connection", "the step moves, the key does not");
+    equal(L.incidentKeys([a, Object.assign({}, a)]), ["rank0:grad_spike:250:w", "rank0:grad_spike:250:w~2"]);
+  },
+
+  "a report's sentence longer than 1,000 characters is cut"() {
+    const long = "x".repeat(5000);
+    const shown = L.incidentSentence({ kind: "grad_spike", step: 1, sentence: long });
+    equal(Array.from(shown).length, 1000);
+    equal(shown.endsWith("…"), true);
+    equal(L.incidentSentence({ kind: "grad_spike", step: 1, sentence: "y".repeat(1000) }).length, 1000);
+  },
+
+  "the verdict never claims more than the judge and the server say"() {
+    const parts = { fired: [], clear: ["a", "b", "c", "d", "e", "f", "g", "h"], notChecked: [] };
+    const healthy = { run_state: { state: "healthy", reasons: [] }, ranks: [] };
+    const rank = (n, last, judged) => ({ rank: n, state: "finished", last_step: last, report: judged === null ? null : { last_step: judged } });
+    const base = { incidents: [], parts, first: 0, last: 349 };
+    // The judge behind: the range is the judged one.
+    let v = L.verdictLines(Object.assign({ ranks: [rank(0, 349, 200)], status: healthy }, base));
+    equal(v.lead, "Nothing fired in 8 kinds checked over steps 0 to 200; steps 201 to 349 not judged yet.");
+    equal([v.standing.look, v.standing.partial, v.standing.mark], [false, true, "not_checked"]);
+    v = L.verdictLines(Object.assign({ ranks: [rank(0, 349, 200)], status: { run_state: { state: "unknown", reasons: [{ state: "unknown", detail: "no step has been judged yet" }] } } }, base));
+    equal(v.lead, "Nothing fired in 8 kinds checked over steps 0 to 200; steps 201 to 349 not judged yet.", "the judged range leads");
+    equal(v.second, "The server does not call this run healthy (unknown): no step has been judged yet.");
+    // A rank with no report.
+    const unknown = { run_state: { state: "unknown", reasons: [{ state: "unknown", code: "ranks_unknown", detail: "1 rank without a current report" }] }, ranks: [] };
+    v = L.verdictLines(Object.assign({ ranks: [rank(0, 349, 349), rank(1, 349, null)], status: unknown }, base));
+    equal(v.lead, "1 of 2 ranks has no report from the judge (rank 1), so nothing here says whether the run is healthy.");
+    equal([v.standing.judged, v.standing.partial, v.standing.mark], [-1, true, "not_checked"]);
+    // Every run state the server gives (watchdog.rs RUN_STATES: healthy, degraded, unknown, unhealthy), all ranks judged.
+    const whole = [rank(0, 349, 349)];
+    const state = (name, detail) => ({ run_state: { state: name, reasons: detail ? [{ state: name, code: "x", detail }] : [] }, ranks: [] });
+    v = L.verdictLines(Object.assign({ ranks: whole, status: state("healthy") }, base));
+    equal([v.lead, v.second, v.standing.mark], ["Nothing fired in 8 kinds checked over steps 0 to 349.", null, "clear"]);
+    v = L.verdictLines(Object.assign({ ranks: whole, status: state("degraded", "rank_silent and job_stalled not checked on 1 rank") }, base));
+    equal(v.lead, "The server does not call this run healthy (degraded): rank_silent and job_stalled not checked on 1 rank.");
+    equal([v.second, v.standing.mark], ["Nothing fired in 8 kinds checked over steps 0 to 349.", "not_checked"]);
+    v = L.verdictLines(Object.assign({ ranks: whole, status: state("unknown", "the server's status says \"stalled\"") }, base));
+    equal(v.lead.startsWith("The server does not call this run healthy (unknown)"), true, v.lead);
+    v = L.verdictLines(Object.assign({ ranks: whole, status: state("unhealthy", "2 incidents listed") }, base));
+    equal([v.standing.look, v.standing.mark], [true, "unknown"]);
+    if (/^Nothing fired/.test(v.lead) && v.second === null) throw new Error("unhealthy read as clear");
+    v = L.verdictLines(Object.assign({ ranks: whole, status: null }, base));
+    equal(v.standing.mark, "not_checked", "no status: not called healthy");
+    // Incidents lead as before.
+    v = L.verdictLines(Object.assign({ ranks: whole, status: state("unhealthy") }, base, { incidents: [{ kind: "grad_spike", class: "anomaly", step: 5 }] }));
+    equal(v.lead, "Unhealthy: 1 anomaly, the first at step 5.");
+    // No judge at all.
+    v = L.verdictLines(Object.assign({ ranks: [rank(0, 349, null)], status: null }, base));
+    equal(v.lead, "No judge has reported on this run, so nothing here says whether it is healthy.");
+  },
+
+  "the runs list counts runs not judged whole and not read apart from those that need a look"() {
+    equal(L.runsSentence([{ partial: true }, { partial: true }, {}]), "No run is known to need a look, but of 3 runs 2 are not judged whole.");
+    equal(L.runsSentence([{ look: true }, { partial: true }, { unread: true }]), "1 of 3 runs needs a look; 1 is not judged whole and 1 is not read yet.");
+    equal(L.runsSentence([{ live: true }, {}]), "No run needs a look. 2 runs, 1 live.");
+  },
+
   "runs that need a look come first, then live ones, then the newest"() {
     const rows = [
       { id: "old", written: 1 }, { id: "live", live: true, written: 2 }, { id: "bad", look: true, written: 0 },
@@ -329,7 +399,8 @@ export const tests = {
 
   "the judged step is held back only by a rank whose report is behind its own steps"() {
     const rank = (last, judged) => ({ last_step: last, report: judged === null ? null : { last_step: judged } });
-    equal(L.judgedThrough([rank(649, 649), rank(649, 400), rank(649, null)], 649), 400);
+    equal(L.judgedThrough([rank(649, 649), rank(649, 400)], 649), 400);
+    equal(L.judgedThrough([rank(649, 649), rank(649, null)], 649, 0), -1, "a rank with no report: no step of the run is judged");
     equal(L.judgedThrough([rank(29, 29), rank(17, 17), rank(29, 29)], 29), 29, "a rank that stopped early is judged through its end");
     equal(L.judgedThrough([rank(29, 29), rank(17, 12)], 29), 12);
     equal(L.judgedThrough([rank(5, null)], 5), null);

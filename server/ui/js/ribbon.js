@@ -14,7 +14,7 @@ export function gutter() {
 }
 
 // Draws the ribbon into `holder` at its width, and again when that width changes. `options`: run (its ID), first,
-// last, judged (the last step judged, or null), incidents (in the order they are numbered), emphasis (an index or
+// last, judged (the last step judged, or null), incidents, keys (each incident's key, logic.incidentKeys), emphasis (an index or
 // null), caption (the element that says the span under the pointer or the focus), zoom ({from, to} or null).
 export function drawRibbon(holder, options) {
   const draw = () => {
@@ -34,7 +34,7 @@ export function drawRibbon(holder, options) {
 }
 
 function ribbonSvg(width, options) {
-  const { run, first, last, judged, incidents, emphasis, caption, zoom } = options;
+  const { run, first, last, judged, incidents, keys, emphasis, caption, zoom } = options;
   const x0 = gutter();
   const x1 = width - RIGHT;
   const layout = ribbonLayout({ first, last, judged, incidents, x0, x1, rowHeight: 18, rowGap: 6, pad: 8, minWidth: 3 });
@@ -77,7 +77,7 @@ function ribbonSvg(width, options) {
     const incident = incidents[span.index];
     const sentence = incidentSentence(incident);
     const words = stepText(span.first, span.last) + ": " + sentence;
-    const link = s("a", { href: routeHash({ view: "incident", run, n: span.index + 1 }), "aria-label": "Incident " + (span.index + 1) + ", " + words });
+    const link = s("a", { href: routeHash({ view: "incident", run, key: keys[span.index] }), "aria-label": "Incident " + (span.index + 1) + ", " + words });
     if (span.index === emphasis) link.setAttribute("class", "em");
     link.append(s("title", null, words));
     const hitWidth = Math.max(span.w, 9);

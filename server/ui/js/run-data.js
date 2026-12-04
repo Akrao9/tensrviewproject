@@ -24,7 +24,7 @@ export async function loadRun(runId, options) {
     reports = await Promise.all(asked.map((rank) => read(apiPath("runs", runId, "ranks", rank.rank, "report"), { missing: true })));
   }
   const incidents = mergeIncidents(listed && Array.isArray(listed.incidents) ? listed.incidents : [], status);
-  const judged = judgedThrough(ranks, lastStep);
+  const judged = judgedThrough(ranks, lastStep, Math.min(firstStep, lastStep));
   return {
     runId,
     summary,

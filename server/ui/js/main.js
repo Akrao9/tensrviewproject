@@ -2,7 +2,7 @@
 
 import { h } from "./dom.js";
 import { apiPath, read } from "./api.js";
-import { ago, parseRoute } from "./logic.js";
+import { ago, parseRoute, retryDelay } from "./logic.js";
 import * as views from "./views/index.js";
 
 const THEME_KEY = "tensorquill-theme";
@@ -63,8 +63,10 @@ read(apiPath("status")).then((status) => {
 
 const main = document.getElementById("main");
 const crumbs = document.getElementById("crumbs");
+// The view shown: one owner of its reads and its timers. A view gives the shell what it must release when it is left
+// (ctx.onTeardown); the shell calls that when the route changes, and drops any read that answers after.
 let shown = null;
-let timer = null;
+
 
 function setCrumbs(items) {
   crumbs.replaceChildren(...items.map((item, at) => {
@@ -75,42 +77,90 @@ function setCrumbs(items) {
   }));
 }
 
-// What a view tells the shell after each read: whether the run is live (read again every 5 s while the tab shows)
-// and when it read.
+// What a view tells the shell after each read: that it read (and whether the run is live, read again every 5 s
+// while the tab shows), or that a read failed: then the shell says so above the view, keeps what the view last drew,
+// and tries again, 5 s after the first failure and twice as long after each next one, at most 30 s, until a read
+// succeeds, whether or not the run was live.
 function context(token) {
-  return {
+  const ctx = {
     crumbs: setCrumbs,
-    current: () => shown === token,
+    current: () => shown === token && token.alive,
     read: (live) => {
-      if (shown !== token) return;
+      if (!ctx.current()) return;
       token.live = live;
-      token.readAt = Date.now();
-      schedule();
+      token.drawn = true;
+      token.failures = 0;
+      token.lastGood = Date.now();
+      trouble(token, null);
+      schedule(token, POLL_MS);
     },
+    failedRead: (error) => {
+      if (!ctx.current()) return;
+      token.failures += 1;
+      const wait = retryDelay(token.failures, POLL_MS);
+      trouble(token, error, wait);
+      schedule(token, wait);
+    },
+    onTeardown: (release) => token.teardowns.push(release),
   };
+  return ctx;
 }
 
-function schedule() {
-  clearTimeout(timer);
-  timer = null;
-  if (shown && shown.live && document.visibilityState === "visible") timer = setTimeout(() => refresh(shown), POLL_MS);
+function trouble(token, error, wait) {
+  if (!error) {
+    token.trouble.hidden = true;
+    token.trouble.textContent = "";
+    return;
+  }
+  const what = error.path ? error.path + (error.status ? " answered " + error.status : " had no answer") : "a read failed";
+  const last = token.lastGood ? "the last good read was at " + new Date(token.lastGood).toLocaleTimeString() : "no read has succeeded yet";
+  token.trouble.textContent = "The server did not answer (" + what + "); trying again in " + Math.round(wait / 1000) + " s. What is shown is from before: " + last + ".";
+  token.trouble.hidden = false;
 }
 
+function schedule(token, wait) {
+  clearTimeout(token.timer);
+  token.timer = null;
+  if (!token.alive || document.visibilityState !== "visible") return;
+  if (!token.live && !token.failures) return;
+  token.timer = setTimeout(() => refresh(token), wait);
+}
+
+// One read at a time for a view: a refresh asked while one runs (the tab shown again, a timer) is dropped.
 async function refresh(token) {
-  if (shown !== token) return;
-  await token.view.render(token.target, token.route, token.ctx, true);
+  if (!token.alive || token.reading) return;
+  token.reading = true;
+  try {
+    await token.view.render(token.target, token.route, token.ctx, token.drawn);
+  } finally {
+    token.reading = false;
+  }
+}
+
+function leave(token) {
+  token.alive = false;
+  clearTimeout(token.timer);
+  for (const release of token.teardowns.splice(0)) {
+    try {
+      release();
+    } catch (error) {
+      // A view's release that fails leaves nothing the next view reads.
+    }
+  }
 }
 
 async function show() {
-  clearTimeout(timer);
+  if (shown) leave(shown);
   const route = parseRoute(location.hash);
   const view = views.forRoute(route);
-  const token = { route, view, live: false, readAt: null };
+  const token = { route, view, live: false, drawn: false, failures: 0, lastGood: null, alive: true, reading: false, timer: null,
+    teardowns: [] };
   token.ctx = context(token);
+  token.trouble = h("p", { class: "read-trouble", role: "status", hidden: true });
   token.target = h("div", { class: "view" });
   shown = token;
-  main.replaceChildren(token.target);
-  await view.render(token.target, route, token.ctx, false);
+  main.replaceChildren(token.trouble, token.target);
+  await refresh(token);
   if (shown === token && !main.contains(document.activeElement)) main.focus({ preventScroll: true });
 }
 
@@ -119,8 +169,9 @@ window.addEventListener("hashchange", () => {
   show();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && shown && shown.live) refresh(shown);
-  else schedule();
+  if (!shown) return;
+  if (document.visibilityState === "visible" && (shown.live || shown.failures)) refresh(shown);
+  else clearTimeout(shown.timer);
 });
 
 // The "read 3 s ago" lines count on by themselves.

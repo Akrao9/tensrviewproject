@@ -12,7 +12,7 @@ const PAGE = 1000;
 export async function render(target, route, ctx, again) {
   ctx.crumbs([{ text: "Runs", href: "#/runs" }, { text: route.run, code: true, href: routeHash({ view: "run", run: route.run }), title: route.run },
     { text: "Ranks" }]);
-  if (!again) loading(target, "Reading the ranks of run " + route.run + " ...");
+  if (!again && !target.childElementCount) loading(target, "Reading the ranks of run " + route.run + " ...");
   let listed;
   let status;
   try {
@@ -21,8 +21,8 @@ export async function render(target, route, ctx, again) {
       read(apiPath("runs", route.run, "status"), { missing: true }),
     ]);
   } catch (error) {
-    if (ctx.current()) failed(target, "The ranks of run " + route.run + " could not be read.", error);
-    ctx.read(false);
+    if (ctx.current() && !again) failed(target, "The ranks of run " + route.run + " could not be read.", error);
+    ctx.failedRead(error);
     return;
   }
   if (!ctx.current()) return;

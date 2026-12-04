@@ -2,8 +2,8 @@
 
 import { command, h, on, s, shape, SHAPE_WORDS } from "../dom.js";
 import {
-  checkedParts, classOf, CLASSES, formatStep, groupNotChecked, incidentSentence, incidentSpan, isLive, LIVENESS_KINDS,
-  livenessLead, locate, locationText, plural, rankText, routeHash, stepText, verdictSentence,
+  checkedParts, classOf, CLASSES, formatStep, groupNotChecked, incidentKeys, incidentSentence, incidentSpan, isLive,
+  LIVENESS_KINDS, locate, locationText, plural, rankText, routeHash, stepText, verdictLines,
 } from "../logic.js";
 import { drawRibbon } from "../ribbon.js";
 import { loadRun } from "../run-data.js";
@@ -14,13 +14,13 @@ const opened = new Set();
 
 export async function render(target, route, ctx, again) {
   ctx.crumbs([{ text: "Runs", href: "#/runs" }, { text: route.run, code: true, title: route.run }]);
-  if (!again) loading(target, "Reading run " + route.run + " ...");
+  if (!again && !target.childElementCount) loading(target, "Reading run " + route.run + " ...");
   let data;
   try {
     data = await loadRun(route.run);
   } catch (error) {
-    if (ctx.current()) failed(target, "Run " + route.run + " could not be read.", error);
-    ctx.read(false);
+    if (ctx.current() && !again) failed(target, "Run " + route.run + " could not be read.", error);
+    ctx.failedRead(error);
     return;
   }
   if (!ctx.current()) return;
@@ -34,7 +34,7 @@ export async function render(target, route, ctx, again) {
   const holder = target.querySelector(".ribbon-holder");
   if (holder) {
     drawRibbon(holder, { run: route.run, first: data.first, last: data.last, judged: data.hasJudge ? data.judged : data.first - 1,
-      incidents: data.incidents, emphasis: null, caption: ribbonCaption(target, data) });
+      incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: null, caption: ribbonCaption(target, data) });
   }
   ctx.read(live);
 }
@@ -50,27 +50,18 @@ export function signature(data) {
 function build(data, route, live) {
   const parts = checkedParts(data.reports, data.incidents);
   const out = [freshness(data.summary.state, live)];
-  const noJudge = "No judge has reported on this run, so nothing here says whether it is healthy.";
-  // The server's liveness leads when it says the job stalled or a rank stopped; what the detectors found follows.
-  const statusRanks = data.status && Array.isArray(data.status.ranks) && data.status.ranks.length ? data.status.ranks : data.ranks;
-  const lead = livenessLead(data.status, statusRanks);
-  const detected = data.incidents.filter((incident) => !LIVENESS_KINDS.includes(incident.kind));
-  if (lead) {
-    out.push(h("h1", { class: "verdict" }, lead));
-    out.push(h("p", { class: "verdict-next" }, data.hasJudge
-      ? verdictSentence({ incidents: detected, parts, first: data.first, last: data.last })
-      : noJudge));
-  } else if (!data.hasJudge) {
-    out.push(h("h1", { class: "verdict" }, noJudge));
-  } else {
-    out.push(h("h1", { class: "verdict" }, verdictSentence({ incidents: data.incidents, parts, first: data.first, last: data.last })));
-  }
+  // One rule for the verdict and the runs list's mark (logic.runStanding): liveness leads when the job stalled or a
+  // rank stopped, the server's run state is never contradicted, and the detectors' range is the judged one.
+  const verdict = verdictLines({ incidents: data.incidents, parts, first: data.first, last: data.last, ranks: data.ranks,
+    status: data.status });
+  out.push(h("h1", { class: "verdict" }, verdict.lead));
+  if (verdict.second) out.push(h("p", { class: "verdict-next" }, verdict.second));
   if (!data.hasJudge) {
     out.push(h("div", { class: "commands" },
       command("Start the server with its judge, with the flags this one was given", "python -m tensorquill serve --ui <this server's flags>")));
   }
   // Reasons the lead already says (the stall, the liveness observations) are not said again.
-  const notes = reasons(data, [...(data.hasJudge ? [] : ["no_steps", "ranks_unknown"]), ...(lead ? ["status_summary", "observations"] : [])]);
+  const notes = reasons(data, [...(data.hasJudge ? [] : ["no_steps", "ranks_unknown"]), ...(verdict.standing.stopped ? ["status_summary", "observations"] : [])]);
   if (notes.length) out.push(h("div", { class: "under-verdict small" }, notes.map((note) => h("p", null, note))));
   out.push(h("div", { class: "ribbon-wrap" }, h("div", { class: "ribbon-holder" }),
     h("p", { class: "ribbon-caption", "aria-live": "polite" })));
@@ -95,7 +86,10 @@ export function ribbonCaption(target, data) {
   const caption = target.querySelector(".ribbon-caption");
   if (!caption) return null;
   let text = "";
+  const unreported = data.ranks.filter((rank) => !rank.report && typeof rank.last_step === "number").map((rank) => rank.rank);
   if (!data.hasJudge) text = "No step judged yet (the dashed outline).";
+  else if (unreported.length) text = "No step is judged for every rank: " + (unreported.length === 1 ? "rank " : "ranks ") + unreported.join(", ") +
+    " " + (unreported.length === 1 ? "has" : "have") + " no report (the dashed outline).";
   else if (data.judged !== null && data.judged < data.last) text = "Judged through step " + formatStep(data.judged) + "; the dashed outline is not judged yet.";
   else text = "Every stored step judged.";
   if (data.incidents.length) text += " Point at or tab to a span to read it.";
@@ -116,13 +110,14 @@ function incidentsPart(data, route) {
   const list = h("ol", { class: "rows" });
   const key = route.run;
   const shown = opened.has(key) ? data.incidents.length : Math.min(FIRST_ROWS, data.incidents.length);
-  data.incidents.slice(0, shown).forEach((incident, index) => list.append(incidentRow(incident, index, route.run)));
+  const keys = incidentKeys(data.incidents);
+  data.incidents.slice(0, shown).forEach((incident, index) => list.append(incidentRow(incident, keys[index], route.run)));
   section.append(list);
   if (shown < data.incidents.length) {
     const more = h("button", { type: "button", class: "more" }, "Show " + formatStep(data.incidents.length - shown) + " more");
     on(more, "click", () => {
       opened.add(key);
-      data.incidents.slice(shown).forEach((incident, at) => list.append(incidentRow(incident, shown + at, route.run)));
+      data.incidents.slice(shown).forEach((incident, at) => list.append(incidentRow(incident, keys[shown + at], route.run)));
       more.remove();
       const next = list.children[shown] && list.children[shown].querySelector("a");
       if (next) next.focus();
@@ -132,12 +127,12 @@ function incidentsPart(data, route) {
   return section;
 }
 
-function incidentRow(incident, index, run) {
+function incidentRow(incident, key, run) {
   const cls = classOf(incident);
   const span = incidentSpan(incident);
   const where = locate(incident);
   // A liveness incident is about the ranks: its row leads to the ranks view.
-  const href = LIVENESS_KINDS.includes(incident.kind) ? routeHash({ view: "ranks", run }) : routeHash({ view: "incident", run, n: index + 1 });
+  const href = LIVENESS_KINDS.includes(incident.kind) ? routeHash({ view: "ranks", run }) : routeHash({ view: "incident", run, key });
   return h("li", null, h("a", { class: "incident-row", href },
     shape(cls, SHAPE_WORDS[cls]),
     h("span", { class: "sentence" }, breakable(incidentSentence(incident))),
@@ -215,6 +210,9 @@ function factsPart(data, route) {
 
 function judgedWords(data) {
   if (!data.hasJudge) return "not judged: no judge has reported";
+  const unreported = data.ranks.filter((rank) => !rank.report && typeof rank.last_step === "number").map((rank) => rank.rank);
+  if (unreported.length) return "no step for every rank: " + (unreported.length === 1 ? "rank " : "ranks ") + unreported.join(", ") + " " +
+    (unreported.length === 1 ? "has" : "have") + " no report";
   if (data.judged === null) return "unknown";
   const behind = data.last - data.judged;
   return "step " + formatStep(data.judged) + (behind > 0 ? ", " + plural(behind, "step", "steps") + " behind the last stored" : ", up to date");

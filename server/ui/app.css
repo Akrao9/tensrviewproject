@@ -344,6 +344,9 @@ pre.raw-json { background: var(--surface); border: 1px solid var(--rule); border
 .rank-list .rank-head + .rank-row { border-top: none; }
 .rank-note { margin-top: 10px; }
 
+.read-trouble { border-left: 2px solid var(--anomaly); padding: 6px 0 6px 14px; margin: 0 0 18px; max-width: var(--measure); font-size: var(--s-small); }
+.read-trouble[hidden] { display: none; }
+table.runs .failed-read { color: var(--anomaly); }
 .error { border-left: 2px solid var(--invariant); padding: 6px 0 6px 14px; max-width: var(--measure); }
 .error .code { overflow-wrap: anywhere; }
 

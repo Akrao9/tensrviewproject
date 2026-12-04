@@ -5,7 +5,7 @@
 import { apiPath, read } from "../api.js";
 import { h, on, shape } from "../dom.js";
 import {
-  CLASS_HEADINGS, classOf, fieldLabel, recordLabel, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
+  CLASS_HEADINGS, classOf, fieldLabel, findIncident, incidentKeys, recordLabel, formatNumber, formatStep, incidentSentence, incidentSpan, isLive, locate,
   locationText, plural, rankText, routeHash, seriesFor, seriesQuery, stepText,
 } from "../logic.js";
 import { drawChart } from "../chart.js";
@@ -15,42 +15,78 @@ import { breakable, capital, failed, freshness, loading, unchanged } from "./com
 import { ribbonCaption, signature } from "./run.js";
 
 const LIST_CAP = 20;
-// What a reader set on this incident's page, kept while its page is read again: the zoom and the open folds.
-let kept = { key: null, zoom: null, open: new Set(), plot: null };
+// What the page holds while one incident is shown (one owner, released when the route changes): the zoom and the open
+// folds a reader set, the chart drawn, a count of the series reads (an answer to an older read is dropped) and the
+// redraw a change of theme calls.
+let mount = null;
+
+function mountFor(key, ctx) {
+  if (mount && mount.key === key && mount.ctx === ctx) return mount;
+  release(mount);
+  const own = { key, ctx, zoom: null, open: new Set(), plot: null, seq: 0, redraw: null };
+  const onTheme = () => {
+    if (own.redraw) own.redraw();
+  };
+  window.addEventListener("tensorquill-theme", onTheme);
+  ctx.onTeardown(() => {
+    window.removeEventListener("tensorquill-theme", onTheme);
+    release(own);
+    if (mount === own) mount = null;
+  });
+  mount = own;
+  return own;
+}
+
+// Every read of the series in flight is dropped and the chart let go of (uPlot's own listeners removed).
+function release(own) {
+  if (!own) return;
+  own.seq += 1;
+  own.redraw = null;
+  dropPlot(own);
+}
+
+function dropPlot(own) {
+  if (own && own.plot) {
+    own.plot.stopObserving();
+    own.plot.destroy();
+    own.plot = null;
+  }
+}
 
 export async function render(target, route, ctx, again) {
-  const key = route.run + "/" + route.n;
-  if (kept.key !== key) {
-    dropPlot();
-    kept = { key, zoom: null, open: new Set(), plot: null };
-  }
+  const kept = mountFor(route.key, ctx);
   ctx.crumbs([{ text: "Runs", href: "#/runs" }, { text: route.run, code: true, href: routeHash({ view: "run", run: route.run }), title: route.run },
-    { text: "Incident " + route.n }]);
-  if (!again) loading(target, "Reading incident " + route.n + " of run " + route.run + " ...");
+    { text: "Incident" }]);
+  if (!again && !target.childElementCount) loading(target, "Reading the incident of run " + route.run + " ...");
   let data;
   try {
     data = await loadRun(route.run, { reports: false });
   } catch (error) {
-    if (ctx.current()) failed(target, "Run " + route.run + " could not be read.", error);
-    ctx.read(false);
+    if (ctx.current() && !again) failed(target, "Run " + route.run + " could not be read.", error);
+    ctx.failedRead(error);
     return;
   }
   if (!ctx.current()) return;
   const live = isLive(data.summary.state);
-  const seen = unchanged(target, "incident/" + key, signature(data));
+  const seen = unchanged(target, "incident/" + route.run + "/" + route.key, signature(data));
   if (again && seen) {
     ctx.read(live);
     return;
   }
-  const incident = data.incidents[route.n - 1];
+  // The incident is found by its identity, never by its place in the list: when no incident has it now (its report
+  // changed), the page says so and shows no other.
+  const index = findIncident(data.incidents, route.key);
+  const incident = index >= 0 ? data.incidents[index] : null;
+  release(kept);
   if (!incident) {
     target.replaceChildren(freshness(data.summary.state, live),
-      h("h1", { class: "headline" }, "This run has " + plural(data.incidents.length, "incident", "incidents") + "; there is no incident " + route.n + "."),
-      h("p", { class: "prose" }, h("a", { href: routeHash({ view: "run", run: route.run }) }, "The run's verdict")));
+      h("h1", { class: "headline" }, "No incident of this run has this identity now."),
+      h("p", { class: "prose soft" }, "It was ", h("span", { class: "code" }, breakable(route.key)),
+        ". The run's reports may have changed since this address was made; this page shows no other incident in its place."),
+      h("p", { class: "prose" }, h("a", { href: routeHash({ view: "run", run: route.run }) }, "The run's incidents (" + plural(data.incidents.length, "incident", "incidents") + ")")));
     ctx.read(live);
     return;
   }
-  dropPlot();
   const cls = classOf(incident);
   const span = incidentSpan(incident);
   const where = locate(incident);
@@ -74,14 +110,14 @@ export async function render(target, route, ctx, again) {
   const caption = ribbonCaption(target, data);
   const ribbon = (zoom) => drawRibbon(target.querySelector(".ribbon-holder"), {
     run: route.run, first: data.first, last: data.last, judged: data.hasJudge ? data.judged : data.first - 1,
-    incidents: data.incidents, emphasis: route.n - 1, caption, zoom });
+    incidents: data.incidents, keys: incidentKeys(data.incidents), emphasis: index, caption, zoom });
   ribbon(kept.zoom);
   for (const fold of target.querySelectorAll("details[data-fold]")) {
     if (kept.open.has(fold.getAttribute("data-fold"))) fold.open = true;
     on(fold, "toggle", () => (fold.open ? kept.open.add(fold.getAttribute("data-fold")) : kept.open.delete(fold.getAttribute("data-fold"))));
   }
   fillScalars(target, route.run, rank, incident);
-  await chart(chartPart, { route, data, incident, cls, span, spec, rank, ribbon, ctx });
+  await chart(chartPart, { route, data, incident, cls, span, spec, rank, ribbon, ctx, kept });
   ctx.read(live);
 }
 
@@ -93,7 +129,7 @@ function firstRank(incident, data) {
 }
 
 async function chart(part, state) {
-  const { route, data, incident, cls, span, spec, rank, ribbon, ctx } = state;
+  const { route, data, incident, cls, span, spec, rank, ribbon, ctx, kept } = state;
   if (spec.none) {
     part.replaceChildren(h("p", { class: "no-series" }, "No series is stored for this kind. ", spec.none));
     return;
@@ -105,6 +141,7 @@ async function chart(part, state) {
   const table = h("details", { class: "points", "data-fold": "points" }, h("summary", null, "Show the points as a table"));
   part.replaceChildren(head, holder, note, table);
   const drawWith = async (zoom) => {
+    const seq = ++kept.seq;
     const range = zoom ? { first: zoom.from, last: zoom.to } : { first: data.first, last: data.last };
     const width = holder.clientWidth || 800;
     const query = seriesQuery(spec, { from: range.first, to: range.last + 1, points: Math.max(50, Math.min(2000, Math.round(width))) });
@@ -112,14 +149,15 @@ async function chart(part, state) {
     try {
       series = await read(apiPath("runs", route.run, "ranks", rank, "series") + "?" + query);
     } catch (error) {
+      if (seq !== kept.seq || !ctx.current()) return;
       holder.replaceChildren(h("div", { class: "error" }, h("p", null, h("span", { class: "code" }, error.path || "the series"),
         " " + (error.status ? "answered " + error.status + (error.code ? " (" + error.code + ")" : "") : "did not answer") + "."),
         error.message ? h("p", { class: "soft" }, error.message) : null));
       return;
     }
-    if (!ctx.current()) return;
+    if (seq !== kept.seq || !ctx.current()) return;
     const points = Array.isArray(series.points) ? series.points : [];
-    dropPlot();
+    dropPlot(kept);
     if (!points.length) {
       holder.replaceChildren(h("p", { class: "no-series" }, "The store holds no value of this series in " + stepText(range.first, range.last) + " on rank " + rank +
         ": the capture did not record it for this run."));
@@ -138,25 +176,9 @@ async function chart(part, state) {
     pointsTable(table, points);
   };
   on(reset, "click", () => { kept.zoom = null; ribbon(null); drawWith(null); });
-  // The chart's colours are read when it is drawn: a change of theme draws it again, for as long as it is shown.
-  const redraw = () => {
-    if (!part.isConnected) {
-      window.removeEventListener("tensorquill-theme", redraw);
-      return;
-    }
-    drawWith(kept.zoom);
-  };
-  window.addEventListener("tensorquill-theme", redraw);
+  // The chart's colours are read when it is drawn: a change of theme draws it again (the mount's one listener).
+  kept.redraw = () => drawWith(kept.zoom);
   await drawWith(kept.zoom);
-}
-
-// The chart drawn last, let go of (uPlot's own listeners removed) before another is drawn.
-function dropPlot() {
-  if (kept.plot) {
-    kept.plot.stopObserving();
-    kept.plot.destroy();
-    kept.plot = null;
-  }
 }
 
 function noteWords(series, spec, span, incident, data, zoom) {

@@ -66,8 +66,8 @@ export function parseRoute(hash) {
   const run = names[1];
   if (names.length === 2) return { view: "run", run };
   if (names.length === 3 && names[2] === "ranks") return { view: "ranks", run };
-  if (names.length === 4 && names[2] === "incidents" && /^[1-9][0-9]{0,6}$/.test(names[3])) {
-    return { view: "incident", run, n: Number(names[3]) };
+  if (names.length === 4 && names[2] === "incidents" && names[3]) {
+    return { view: "incident", run, key: names[3] };
   }
   return { view: "missing", path };
 }
@@ -76,8 +76,14 @@ export function routeHash(route) {
   const run = route.run === undefined ? "" : encodeURIComponent(route.run);
   if (route.view === "run") return ["#", "runs", run].join("/");
   if (route.view === "ranks") return ["#", "runs", run, "ranks"].join("/");
-  if (route.view === "incident") return ["#", "runs", run, "incidents", route.n].join("/");
+  if (route.view === "incident") return ["#", "runs", run, "incidents", encodeURIComponent(route.key)].join("/");
   return "#/runs";
+}
+
+// How long the page waits before reading again after `failures` failed reads in a row: the poll's own wait, twice as
+// long after each next failure, at most 30 s.
+export function retryDelay(failures, poll) {
+  return Math.min(30000, poll * Math.pow(2, Math.max(0, failures - 1)));
 }
 
 // --- words and numbers ----------------------------------------------------------------------------------------
@@ -295,8 +301,16 @@ export function locationText(where) {
 // The incident's sentence: the report's own when it has one (the same words the command line prints), else the
 // kind's name and the fields that locate it: its steps, what it names and, for one of no single rank (the status's
 // liveness and cross-rank incidents, which carry no sentence), its ranks. No kind's sentence is written here.
+// A report's sentence is cut to this many characters on the page (the intake takes longer ones as they are).
+export const SENTENCE_CAP = 1000;
+
+export function capSentence(text) {
+  const chars = Array.from(text);
+  return chars.length > SENTENCE_CAP ? chars.slice(0, SENTENCE_CAP - 1).join("").trimEnd() + "…" : text;
+}
+
 export function incidentSentence(incident) {
-  if (typeof incident.sentence === "string" && incident.sentence.trim()) return incident.sentence.trim();
+  if (typeof incident.sentence === "string" && incident.sentence.trim()) return capSentence(incident.sentence.trim());
   if (LIVENESS_KINDS.includes(incident.kind)) {
     const stops = stoppedRanks(incident);
     if (stops) return kindWords(incident.kind) + " at step " + formatStep(incident.step) + ": " + stops + ".";
@@ -363,6 +377,43 @@ export function mergeIncidents(rankIncidents, status) {
 function rankNumbers(list) {
   if (!Array.isArray(list)) return [];
   return list.map((item) => (item && typeof item === "object" ? item.rank : item)).filter((value) => typeof value === "number" && Number.isFinite(value));
+}
+
+// An incident's identity in its page's address, stable while the run's reports change: where it was raised (its
+// rank, or "run" for the run's own incidents), its kind and what names it, after what the SDK's compare uses as an
+// incident's identity (compare.incident_identity): the step and the names for a rank's incident, and for the run's
+// liveness incidents how it stopped, not the step (which moves while the run stays stalled). Names are the ones the
+// incident gives (parameters, modules, routers, experts' routers, layers, blocks), sorted, at most eight.
+export function incidentKey(incident) {
+  const where = typeof incident.rank === "number" ? "rank" + incident.rank : "run";
+  if (LIVENESS_KINDS.includes(incident.kind)) {
+    return [where, incident.kind, String(incident.assessment || "")].join(":");
+  }
+  const names = new Set();
+  for (const key of ["router", "module", "parameter"]) if (typeof incident[key] === "string") names.add(incident[key]);
+  for (const key of ["parameters", "modules", "experts", "routers", "layers", "gradients", "blocks"]) {
+    const value = incident[key];
+    if (Array.isArray(value)) value.map(firstName).filter(Boolean).forEach((name) => names.add(name));
+    else if (value && typeof value === "object") Object.keys(value).forEach((name) => names.add(name));
+  }
+  const sorted = [...names].sort().slice(0, 8);
+  return [where, incident.kind, String(incident.step), ...sorted].join(":");
+}
+
+// Each incident's key in the run, in the list's order; a key met again gets "~2", "~3" after it.
+export function incidentKeys(incidents) {
+  const seen = new Map();
+  return incidents.map((incident) => {
+    const key = incidentKey(incident);
+    const count = (seen.get(key) || 0) + 1;
+    seen.set(key, count);
+    return count === 1 ? key : key + "~" + count;
+  });
+}
+
+// The index of the incident a key names, or -1 when no incident of the run has it now.
+export function findIncident(incidents, key) {
+  return incidentKeys(incidents).indexOf(key);
 }
 
 export function rankText(incident) {
@@ -600,12 +651,111 @@ export function sortRuns(rows) {
     .map((entry) => entry.row);
 }
 
+// How far a run can be trusted, from its incidents, its ranks' reports and the server's run state together, for the
+// run view's verdict and the runs list's mark alike. `ranks` are the run's (each with its report or none), `status`
+// its status (run_state, liveness) or null, `first` and `last` its stored steps.
+//   look: something needs a look (an incident, the server's "unhealthy", or a stalled job or stopped rank);
+//   partial: nothing needs a look, but the run is not judged whole (no report, a rank with none, the judge behind,
+//     or a run state other than "healthy", which the page never contradicts);
+//   mark and words: the class's shape when it needs a look, a hatch when partial, the check only when judged whole
+//     and the server says "healthy".
+export function runStanding(options) {
+  const incidents = options.incidents || [];
+  const ranks = options.ranks || [];
+  const status = options.status || null;
+  const first = typeof options.first === "number" ? options.first : 0;
+  const last = typeof options.last === "number" ? options.last : first;
+  const runState = status && status.run_state && typeof status.run_state.state === "string" ? status.run_state.state : null;
+  const reasons = status && status.run_state && Array.isArray(status.run_state.reasons) ? status.run_state.reasons : [];
+  const reported = ranks.filter((rank) => rank && rank.report);
+  const unreported = ranks.filter((rank) => rank && !rank.report && typeof rank.last_step === "number").map((rank) => rank.rank);
+  const judged = judgedThrough(ranks, last, first);
+  const stopped = livenessLead(status, status && Array.isArray(status.ranks) && status.ranks.length ? status.ranks : ranks);
+  const counts = countsByClass(incidents);
+  const worst = CLASSES.find((cls) => counts[cls] > 0) || (counts.unknown > 0 ? "unknown" : null);
+  const look = incidents.length > 0 || runState === "unhealthy" || stopped !== null;
+  let why = "";
+  if (!reported.length) why = "no judge has reported";
+  else if (unreported.length) why = plural(unreported.length, "rank has", "ranks have") + " no report";
+  else if (judged !== null && judged < last) why = "steps " + formatStep(judged + 1) + " to " + formatStep(last) + " not judged yet";
+  else if (runState !== "healthy") {
+    const reason = reasons.find((entry) => entry && entry.state === runState && typeof entry.detail === "string");
+    why = "the server says " + (runState || "nothing of its state") + (reason ? ": " + reason.detail : "");
+  }
+  const partial = !look && why !== "";
+  let mark = "clear";
+  let words = "Judged, nothing fired";
+  if (look) {
+    mark = worst || "unknown";
+    words = worst ? "Needs a look" : "Needs a look: " + (stopped ? "the job stalled or a rank stopped" : "the server says unhealthy");
+  } else if (partial) {
+    mark = "not_checked";
+    words = "Not judged whole: " + why;
+  }
+  return { look, partial, why, judged, reported: reported.length, unreported, runState, stopped, mark, words };
+}
+
+// The run view's verdict: the lead sentence and the one under it. Liveness leads when the job stalled or a rank
+// stopped; with no incident the detectors' sentence covers only the steps every rank's report reached, and a rank
+// with no report, a judge behind, or a run state that is not "healthy" is said, never passed over.
+export function verdictLines(options) {
+  const { incidents, parts, first, last } = options;
+  const standing = runStanding(options);
+  const detected = incidents.filter((incident) => !LIVENESS_KINDS.includes(incident.kind));
+  const noJudge = "No judge has reported on this run, so nothing here says whether it is healthy.";
+  let detector;
+  if (!standing.reported) detector = noJudge;
+  else if (detected.length) {
+    detector = verdictSentence({ incidents: detected, parts, first, last });
+    if (standing.unreported.length) detector += " " + capital(plural(standing.unreported.length, "rank has", "ranks have")) +
+      " no report (" + rankList(standing.unreported) + "), so there may be more.";
+  } else if (standing.unreported.length) {
+    detector = formatStep(standing.unreported.length) + " of " + plural(options.ranks.length, "rank", "ranks") +
+      (standing.unreported.length === 1 ? " has" : " have") + " no report from the judge (" + rankList(standing.unreported) + "), so nothing here says whether the run is healthy.";
+  } else if (standing.judged !== null && standing.judged < last) {
+    detector = verdictSentence({ incidents: [], parts, first, last: standing.judged }).replace(/[.]$/, "") +
+      "; steps " + formatStep(standing.judged + 1) + " to " + formatStep(last) + " not judged yet.";
+  } else {
+    detector = verdictSentence({ incidents: [], parts, first, last });
+  }
+  const unknownWords = standing.runState !== "healthy" && !detected.length && standing.reported && !standing.unreported.length
+    ? serverStateSentence(options.status) : null;
+  if (standing.stopped) return { lead: standing.stopped, second: detector, standing };
+  // The judge behind leads with the steps it reached; the server's own word on the run follows.
+  if (unknownWords && standing.judged !== null && standing.judged < last) return { lead: detector, second: unknownWords, standing };
+  if (unknownWords) return { lead: unknownWords, second: detector, standing };
+  return { lead: detector, second: null, standing };
+}
+
+function rankList(ranks) {
+  const shown = ranks.slice(0, 5).map((rank) => String(rank));
+  return (ranks.length === 1 ? "rank " : "ranks ") + shown.join(", ") + (ranks.length > 5 ? " and " + plural(ranks.length - 5, "more", "more") : "");
+}
+
+// The server's own words when its run state is not "healthy" and nothing fired: "The server does not call this run
+// healthy (degraded): rank_silent and job_stalled not checked on 1 rank."
+export function serverStateSentence(status) {
+  const state = status && status.run_state ? status.run_state : null;
+  if (state && state.state === "healthy") return null;
+  const reasons = (state && Array.isArray(state.reasons) ? state.reasons : [])
+    .filter((entry) => entry && entry.state === state.state && typeof entry.detail === "string" && entry.detail);
+  const detail = reasons.length ? reasons[0].detail.replace(/[.]$/, "") : state ? "it gives no reason" : "the run has no status yet";
+  const word = state && typeof state.state === "string" ? state.state : "no state";
+  return "The server does not call this run healthy (" + word + "): " + detail + ".";
+}
+
 export function runsSentence(rows) {
   const total = rows.length;
   const look = rows.filter((row) => row.look).length;
+  const partial = rows.filter((row) => !row.look && row.partial).length;
+  const unread = rows.filter((row) => !row.look && !row.partial && row.unread).length;
   const live = rows.filter((row) => row.live).length;
   const runs = plural(total, "run", "runs");
-  if (look > 0) return formatStep(look) + " of " + runs + (look === 1 ? " needs a look." : " need a look.");
+  const rest = [];
+  if (partial) rest.push(formatStep(partial) + (partial === 1 ? " is" : " are") + " not judged whole");
+  if (unread) rest.push(formatStep(unread) + (unread === 1 ? " is" : " are") + " not read yet");
+  if (look > 0) return formatStep(look) + " of " + runs + (look === 1 ? " needs a look" : " need a look") + (rest.length ? "; " + joinWords(rest) : "") + ".";
+  if (rest.length) return "No run is known to need a look, but of " + runs + " " + joinWords(rest) + ".";
   return "No run needs a look. " + runs + ", " + formatStep(live) + " live.";
 }
 
@@ -793,9 +943,12 @@ export function verdictSentence(options) {
 // The run's step through which every judged rank's report is up to date with that rank's own stored steps: the
 // lowest report step of a rank whose report is behind its stored steps, else `last`; null with no report. A rank that
 // stopped early (its report as far as its own last step) holds nothing back.
-export function judgedThrough(ranks, last) {
+export function judgedThrough(ranks, last, first) {
   const judged = (ranks || []).filter((rank) => rank && rank.report && typeof rank.report.last_step === "number" && Number.isFinite(rank.report.last_step));
   if (!judged.length) return null;
+  // A rank that has stored steps and no report holds the whole run back: none of its steps is judged.
+  const unreported = (ranks || []).filter((rank) => rank && !rank.report && typeof rank.last_step === "number");
+  if (unreported.length) return (typeof first === "number" ? first : 0) - 1;
   const behind = judged
     .filter((rank) => typeof rank.last_step === "number" && rank.report.last_step < rank.last_step)
     .map((rank) => rank.report.last_step);

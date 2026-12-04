@@ -3,11 +3,12 @@
 import { h } from "../dom.js";
 import { stateWords } from "../logic.js";
 
-export function freshness(state, live) {
+export function freshness(state, live, note) {
   const line = h("p", { class: "freshness" });
   if (live) line.append(h("span", { class: "live-dot", "aria-hidden": "true" }));
   const words = h("span", null, (state ? capital(stateWords(state)) + ", read " : "Read "),
-    h("span", { "data-read-ms": String(Date.now()) }, "0 s ago"), live ? ", read again every 5 s while this tab shows" : "");
+    h("span", { "data-read-ms": String(Date.now()) }, "0 s ago"), live ? ", read again every 5 s while this tab shows" : "",
+    note ? "; " + note : "");
   line.append(words);
   return line;
 }
