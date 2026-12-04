@@ -2,7 +2,8 @@
 `evidence.INCIDENT_CLASSES`, its value one of `PROVEN_VALUES` and, for every row not "untested", its source: what the
 check does and phrases quoted from the files the row rests on (`KIND_EVIDENCE`, as one text in `KIND_SOURCE`). Each
 phrase is in its file as written, so a line that is later corrected breaks the row's test; a "gpu" row quotes a line
-that names the GPU it ran on. A check counts only where it fails without the incident: by its exit status where it
+that names the GPU it ran on, and no sentence or table cell it quotes from says it did not run there ("not ... on a
+GPU", "never run", "CPU only"). A check counts only where it fails without the incident: by its exit status where it
 exits non-zero then, else by a PASS line it printed that the repository records.
 
 - `"gpu"`: the repository shows a run on a GPU in which a check script planted a failure of the kind and asserted its
@@ -29,39 +30,42 @@ PROVEN_VALUES = ("gpu", "cpu", "untested")
 _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     "moe_imbalance": (
         "gpu",
-        "moe_dogfood.py raises unless the first moe_imbalance sample names the collapsed step, layer, router and experts, so its exit 0 says it was found",
+        "moe_dogfood.py raises unless the first incident is the collapse at the seeded step, layer and router with the expected overloaded and dead experts, so its exit 0 says it was found",
         (
-            ("sdk/examples/moe_dogfood.py", "hit = tensorquill.first_incident(evidence)"),
+            ("sdk/examples/moe_dogfood.py", "f\"{capture_path}: expected collapse at step {collapse_step}, layer {collapse_layer} \""),
             ("sdk/README.md", "Again on an A100 at `87dbd39` (Dec 3, 2026): `granite-collapse` exited 0"),
             ("GPU_RUN_SHEET.md", "| Cell 6 at `87dbd39` | 7 lines exit 0."),
         ),
     ),
     "starved_experts": ("untested", "", ()),
     "grad_spike": (
-        "cpu",
-        "seeded_failures.py exits 1 unless the incident is found; CI runs its --toy form on the CPU. Its GPU runs are not counted: the README says the spike and stalled-weight detectors have not run against a planted failure of their own kind on a GPU",
+        "gpu",
+        "seeded_failures.py exits 1 unless the incident starts within 50 steps of the seed and lists the planted parameter; on an A100 its grad_spike lines exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == \"grad_spike\"), None)"),
-            (".github/workflows/ci.yml", "python examples/seeded_failures.py --toy --case both"),
-            ("sdk/README.md", "but not against a planted failure of their own kind on a GPU"),
+            ("sdk/README.md", "Run on a GPU: the six `seeded_failures.py` lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
+            ("GPU_RUN_SHEET.md", "| Cell 5 at `89a1884` | 17 of 17 lines exit 0."),
+            ("sdk/README.md", "the gradient spike, the stalled weights and the update spike, each of which exits 1 unless its incident names the seeded parameter near the seeded step, exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and again at `89a1884` (Dec 2, 2026)"),
         ),
     ),
     "update_spike": (
-        "cpu",
-        "seeded_failures.py exits 1 unless the incident is found; its --toy form ran on the CPU (the run sheet's update-spike line). Its GPU run is not counted: the README's line on the spike detectors does not say which, and the lower reading wins",
+        "gpu",
+        "seeded_failures.py exits 1 unless the incident is at the seeded step on the seeded parameter; on an A100 its update-spike line exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == UPDATE), None)"),
-            ("GPU_RUN_SHEET.md", "| the incident at the seeded step on the seeded parameter | dry-run |"),
-            ("sdk/README.md", "but not against a planted failure of their own kind on a GPU"),
+            ("sdk/README.md", "Run on a GPU: the six `seeded_failures.py` lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
+            ("GPU_RUN_SHEET.md", "| Cell 5 at `89a1884` | 17 of 17 lines exit 0."),
+            ("sdk/README.md", "the gradient spike, the stalled weights and the update spike, each of which exits 1 unless its incident names the seeded parameter near the seeded step, exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and again at `89a1884` (Dec 2, 2026)"),
         ),
     ),
     "stalled_weights": (
-        "cpu",
-        "seeded_failures.py exits 1 unless the incident is found; CI runs its --toy form on the CPU. Its GPU runs are not counted, as for grad_spike",
+        "gpu",
+        "seeded_failures.py exits 1 unless the incident lists the planted parameter with an onset within 50 steps of the first step the freeze could show; on an A100 its stalled-weight lines exited 0 at a2e652d (Nov 23, 2026) and at 89a1884 (Dec 2, 2026)",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == \"stalled_weights\"), None)"),
-            (".github/workflows/ci.yml", "python examples/seeded_failures.py --toy --case both"),
-            ("sdk/README.md", "but not against a planted failure of their own kind on a GPU"),
+            ("sdk/README.md", "Run on a GPU: the six `seeded_failures.py` lines of cell 5 exited 0 at `89a1884` (Dec 2, 2026)"),
+            ("GPU_RUN_SHEET.md", "| Cell 5 at `89a1884` | 17 of 17 lines exit 0."),
+            ("sdk/README.md", "the gradient spike, the stalled weights and the update spike, each of which exits 1 unless its incident names the seeded parameter near the seeded step, exited 0 on an A100 at `a2e652d` (Nov 23, 2026) and again at `89a1884` (Dec 2, 2026)"),
         ),
     ),
     "repeated_steps": ("untested", "", ()),
@@ -69,18 +73,20 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     "resume_lr_change": ("untested", "", ()),
     "resume_data_mismatch": (
         "cpu",
-        "data_checkpoint_check.py exits 1 unless its bad case raises the three kinds; it trains on the CPU",
+        "data_checkpoint_check.py exits 1 unless its bad case raises exactly the three kinds at the planted epoch and resume; it trains on the CPU wherever it is run (it holds no device), so its exit 0 in the A100 cells is a CPU result",
         (
-            ("sdk/examples/data_checkpoint_check.py", "wanted = {\"epoch_order_repeated\", \"resume_data_mismatch\", \"resume_incomplete\"}"),
-            ("sdk/README.md", "`python examples/data_checkpoint_check.py` shows all of it on CPU."),
+            ("sdk/examples/data_checkpoint_check.py", "ok = set(found) == wanted"),
+            ("sdk/examples/data_checkpoint_check.py", "return 1 if failed else 0"),
+            ("GPU_RUN_SHEET.md", "| \"PASS\" for the bad and the good case | dry-run |"),
         ),
     ),
     "resume_incomplete": (
         "cpu",
         "as resume_data_mismatch",
         (
-            ("sdk/examples/data_checkpoint_check.py", "wanted = {\"epoch_order_repeated\", \"resume_data_mismatch\", \"resume_incomplete\"}"),
-            ("sdk/README.md", "`python examples/data_checkpoint_check.py` shows all of it on CPU."),
+            ("sdk/examples/data_checkpoint_check.py", "ok = set(found) == wanted"),
+            ("sdk/examples/data_checkpoint_check.py", "return 1 if failed else 0"),
+            ("GPU_RUN_SHEET.md", "| \"PASS\" for the bad and the good case | dry-run |"),
         ),
     ),
     "data_stalled": ("untested", "", ()),
@@ -88,8 +94,9 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
         "cpu",
         "as resume_data_mismatch",
         (
-            ("sdk/examples/data_checkpoint_check.py", "wanted = {\"epoch_order_repeated\", \"resume_data_mismatch\", \"resume_incomplete\"}"),
-            ("sdk/README.md", "`python examples/data_checkpoint_check.py` shows all of it on CPU."),
+            ("sdk/examples/data_checkpoint_check.py", "ok = set(found) == wanted"),
+            ("sdk/examples/data_checkpoint_check.py", "return 1 if failed else 0"),
+            ("GPU_RUN_SHEET.md", "| \"PASS\" for the bad and the good case | dry-run |"),
         ),
     ),
     "duplicate_batches": (
@@ -102,11 +109,9 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "activation_spike": (
         "gpu",
-        "dense_outlier_check.py prints PASS only when the spike is at the seeded step and leads with the seeded block, and exits 0 either way, so the row rests on the PASS lines the README records",
+        "dense_outlier_check.py prints PASS only when the spike is at the seeded step and leads with the seeded block, and exits 0 either way, so the row rests on a PASS line the README records: the RTX PRO 6000 run at 2b56eac. The A100 PASS at d987509 is not counted: that form of the check asked only that the spike include the seeded block, and the run led with block 31",
         (
             ("sdk/examples/dense_outlier_check.py", "first in {seeded_block}: {'PASS' if hit else 'FAIL'}"),
-            ("sdk/README.md", "**A100 result** (Colab, A100-SXM4-80GB"),
-            ("sdk/README.md", "- **`PASS`.** The first activation spike is at step 250"),
             ("sdk/README.md", "**RTX PRO 6000 result, block 8** (Colab, PyTorch `2.14.1+cu130`, commit `2b56eac`, `--layer 8`, the case Gate 2 names; the same channels 87 and 398): **`PASS`**"),
         ),
     ),
@@ -118,11 +123,12 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     "attention_logit_growth": ("untested", "", ()),
     "non_finite": ("untested", "", ()),
     "replica_drift": (
-        "cpu",
-        "replica_check.py exits 1 unless a planted step raises one replica_drift naming it; the support table says tested on CPU only, so the two-L40S run of the paragraph under it is not counted",
+        "gpu",
+        "replica_check.py (with replica_proof.py) exits 1 unless each planted step raises one replica_drift naming the planted parameter; its control arm passed on two L40S over NCCL at ec089de (Nov 24, 2026)",
         (
-            ("sdk/examples/replica_check.py", "raises one `replica_drift` naming"),
-            ("sdk/README.md", "| CPU, Gloo, 2, 3 and 8 processes | Tested on CPU only"),
+            ("sdk/examples/replica_proof.py", "failures.append(f\"step {step}: replica_drift on {due[step]} is due and was not raised\")"),
+            ("sdk/README.md", "Run on a GPU on Nov 24, 2026 (`ec089de`), not since: two ranks over NCCL"),
+            ("sdk/README.md", "On two L40S over NCCL the control arm passed (Nov 24, 2026, `ec089de`)"),
         ),
     ),
     "memory_growth": ("untested", "", ()),
@@ -148,18 +154,25 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
             ("sdk/README.md", "every row passed in each"),
         ),
     ),
-    # flight_recorder_hang_check.py checks it, but GPU_RUN_SHEET.md says its NCCL path has never run and its CPU
-    # form reads not proven (exit 3)
-    "collective_hang": ("untested", "", ()),
+    "collective_hang": (
+        "gpu",
+        "flight_recorder_hang_check.py makes one rank skip an all_reduce so the others hang, and exits 1 unless the evidence holds collective_hang (3, not proven, without every rank's dump); it passed on two L40S over NCCL at ec089de (Nov 24, 2026). Its CPU form reads not proven (exit 3)",
+        (
+            ("sdk/examples/flight_recorder_hang_check.py", "return [f\"no collective_hang in the evidence (incidents: {kinds or 'none'})\"], [], None"),
+            ("GPU_RUN_SHEET.md", "**The NCCL path ran once:** `fr-hang` passed on two L40S at `ec089de` (Nov 24, 2026)"),
+            ("sdk/README.md", "and the Flight Recorder hang check each passed their own checks"),
+        ),
+    ),
     "collective_desync": ("untested", "", ()),
     "traincheck_violation": ("untested", "", ()),
     "routing_entropy_collapse": (
-        "cpu",
-        "seeded_failures.py exits 1 unless the incident is at the seeded step; its --toy form exited 0 on the CPU. Its GPU run is not counted: the README says the rule's thresholds were tried on CPU toys only",
+        "gpu",
+        "seeded_failures.py exits 1 unless the incident names the gate at the seeded step; on an A100 at 89a1884 (Dec 2, 2026) it found the planted collapse on a toy router at step 250. The thresholds were tried on CPU toys only, which says how they were chosen, not whether the rule caught a planted failure",
         (
             ("sdk/examples/seeded_failures.py", "incident = next((i for i in evidence[\"incidents\"] if i[\"kind\"] == ROUTING), None)"),
-            ("GPU_RUN_SHEET.md", "dry-run with `--toy` (Dec 2, exit 0)"),
-            ("sdk/README.md", "so they were tried on CPU toys only"),
+            ("sdk/README.md", "Run on a GPU: `routing-entropy` found the seeded collapse at step 250"),
+            ("GPU_RUN_SHEET.md", "First GPU runs: `routing-entropy` (collapse found at step 250, where it was seeded)"),
+            ("sdk/README.md", "On an A100 at `89a1884` (Dec 2, 2026) it found that collapse at step 250, where it was seeded"),
         ),
     ),
     "replica_activation_mismatch": (

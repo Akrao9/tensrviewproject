@@ -39,7 +39,8 @@ GPU_WORDS = ("GPU", "A100", "L40S", "CUDA", "RTX PRO 6000")
 def test_every_row_but_an_untested_one_quotes_what_it_rests_on_and_each_phrase_is_in_its_file_today():
     """A row's value rests on phrases quoted from the repository: one from the check script, which plants the failure,
     and the lines that record its runs. Each phrase must be in its file as written today, so a line later corrected
-    breaks the row; a "gpu" row must quote a line that names a GPU."""
+    breaks the row; a "gpu" row must quote a line that names a GPU, and no sentence or table cell holding one of its
+    phrases may say that it did not run there."""
     assert set(ks.KIND_EVIDENCE) == set(ks.KIND_SOURCE) == {k for k, v in ks.KIND_PROVEN.items() if v != "untested"}
     wrong = []
     for kind, quoted in ks.KIND_EVIDENCE.items():
@@ -58,7 +59,37 @@ def test_every_row_but_an_untested_one_quotes_what_it_rests_on_and_each_phrase_i
             wrong.append((kind, "a gpu row that quotes no line naming a GPU"))
         if not ks.KIND_SOURCE[kind].strip():
             wrong.append((kind, "no words"))
+        if ks.KIND_PROVEN[kind] == "gpu":
+            for path, phrase in quoted:
+                if path.startswith("sdk/examples/") or not (ROOT / path).is_file():
+                    continue
+                for said in _sentences_around(phrase, (ROOT / path).read_text(encoding="utf-8")):
+                    if any(re.search(pattern, said, re.I) for pattern in NOT_ON_A_GPU):
+                        wrong.append((kind, path, "a gpu row quoting a sentence that says it did not run there", said))
     assert wrong == []
+
+
+# Words that say a thing did not run on a GPU: a negation before "on a GPU", "never run", "CPU only", or "not run",
+# "not tested" or "not verified" followed by a GPU's name, within one sentence or table cell.
+NOT_ON_A_GPU = (
+    r"\b(?:not|never|none|nothing|neither)\b[^.;|]{0,80}?\bon (?:a|any|the|one) GPU\b",
+    r"\bnever (?:been )?run\b",
+    r"\bCPU only\b",
+    r"\bnot (?:yet )?(?:been )?(?:run|tested|verified)\b[^.;|]{0,40}?(?:GPU|A100|L40S|CUDA|NCCL|RTX PRO 6000)",
+)
+
+
+def _sentences_around(phrase, text):
+    """Each sentence or table cell of `text` that holds `phrase`: from the boundary before it (". ", ";", "|" or a line's
+    start) to the one after it."""
+    found, start = [], text.find(phrase)
+    while start >= 0:
+        end = start + len(phrase)
+        before = max(text.rfind(mark, 0, start) for mark in (". ", ";", "|", "\n"))
+        after = [at for at in (text.find(mark, end) for mark in (". ", ";", "|", "\n")) if at >= 0]
+        found.append(text[before + 1:min(after, default=len(text))])
+        start = text.find(phrase, start + 1)
+    return found
 
 
 @pytest.mark.parametrize("change", [
@@ -67,6 +98,11 @@ def test_every_row_but_an_untested_one_quotes_what_it_rests_on_and_each_phrase_i
     lambda e: {**e, "activation_spike": (*e["activation_spike"][:1], ("sdk/README.md", "Tested on CPU only"))},  # gpu, no GPU
     lambda e: {**e, "replica_drift": (*e["replica_drift"], ("sdk/README.md", "a line this file does not hold"))},
     lambda e: {**e, "replica_drift": (*e["replica_drift"], ("sdk/NO_SUCH_FILE.md", "a line of a file that is gone"))},
+    # a gpu row quoting a line that names a GPU and says it did not run there
+    lambda e: {**e, "activation_spike": (*e["activation_spike"],
+                                         ("sdk/README.md", "Not run on a GPU; tested on CPU only where PyTorch can train it there"))},
+    # ... or whose sentence says so around a phrase that does not
+    lambda e: {**e, "collective_hang": (*e["collective_hang"], ("GPU_RUN_SHEET.md", "and everything after `87dbd39`"))},
 ])
 def test_the_check_of_the_quotes_fails_for_each_fault(change, monkeypatch):
     monkeypatch.setattr(ks, "KIND_EVIDENCE", change(dict(ks.KIND_EVIDENCE)))
@@ -101,7 +137,7 @@ def test_an_incident_of_a_kind_the_table_does_not_hold_is_reported_without_the_k
     incidents = [{"kind": "non_finite", "step": 4, "layers": ["a"], "gradients": []},
                  {"kind": "grad_spike", "step": 3}]
     report = jd.report_from_evidence({"run_id": "r", "rank": 0, "incidents": incidents}, attempt=1, last_step=4, steps=5)
-    assert [i.get("proven") for i in report["incidents"]] == [None, "cpu"]
+    assert [i.get("proven") for i in report["incidents"]] == [None, "gpu"]
     assert "proven" not in report["incidents"][0]
 
 
@@ -186,7 +222,7 @@ def test_the_mcp_server_gives_it_beside_the_class(tmp_path):
     source = mcp_server.Source(path)
     listed = mcp_server.list_incidents(source, {})
     assert [(i["id"], i.get("proven")) for i in listed["incidents"]] == [
-        ("replica_drift@5", "cpu"), ("non_finite@6", "untested"), ("made_up@9", None)]
+        ("replica_drift@5", "gpu"), ("non_finite@6", "untested"), ("made_up@9", None)]
     assert "proven" not in listed["incidents"][2]
     got = mcp_server.get_incident(source, {"id": "non_finite@6"})
     assert got["proven"] == "untested" and got["proven_meaning"] == ks.PROVEN_WORDS["untested"]
