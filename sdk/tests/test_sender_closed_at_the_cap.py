@@ -7,7 +7,8 @@ server's README said so), so the server could not tell the rank alive from froze
 said why; a stream closed there was said with gRPC's own text ("failed to connect to all addresses ... Socket
 closed") as its `last_error`, which reads as a server that is down. The real binary is started with
 `--max-connections 1` and a plain Flight client holds the one place; nothing here raises into training, also with
-warnings as errors.
+warnings as errors
+(`nothing_said`).
 """
 
 from __future__ import annotations
@@ -84,10 +85,12 @@ def capped(tmp_path):
     assert "a Flight connection was closed at once" in (tmp_path / "server-stderr.txt").read_text()
 
 
-def _wait(condition, seconds: float = DEADLINE) -> None:
+def _wait(condition, seconds: float = DEADLINE, kept=lambda: None) -> None:
+    """Until `condition()`; a failure names what `kept()` holds (a `last_error`), so gRPC's own words on another
+    platform are seen."""
     deadline = time.monotonic() + seconds
     while not condition():
-        assert time.monotonic() < deadline, "timed out waiting"
+        assert time.monotonic() < deadline, f"timed out waiting; last_error is {kept()!r}"
         time.sleep(0.02)
 
 
@@ -95,7 +98,6 @@ def _ours(text: str) -> list[str]:
     return [line for line in text.splitlines() if line.startswith("tensorquill:")]
 
 
-@pytest.mark.filterwarnings("error")
 def test_a_heartbeat_closed_at_the_cap_is_said_once_kept_as_last_error_and_tried_again(capped, capsys):
     from tensorquill.flight import Heartbeat
 
@@ -103,7 +105,7 @@ def test_a_heartbeat_closed_at_the_cap_is_said_once_kept_as_last_error_and_tried
     with nothing_said():
         beat = Heartbeat(endpoint, "capped-run", 0, token="", interval=0.1)
         try:
-            _wait(lambda: isinstance(beat.last_error, ConnectionClosedAtOnce))
+            _wait(lambda: isinstance(beat.last_error, ConnectionClosedAtOnce), kept=lambda: beat.last_error)
             time.sleep(1.0)  # about ten beats more, each closed at once
             assert beat.sent == 0
             assert isinstance(beat.last_error, ConnectionClosedAtOnce)
@@ -113,14 +115,13 @@ def test_a_heartbeat_closed_at_the_cap_is_said_once_kept_as_last_error_and_tried
                                        f"server at {endpoint} closed the connection as soon as it was accepted")
             assert "--max-connections" in lines[0] and lines[0].endswith("said once.")
             release()  # a place is free: the next beat is taken, and its failure is no longer kept
-            _wait(lambda: beat.sent > 0)
-            _wait(lambda: beat.last_error is None)
+            _wait(lambda: beat.sent > 0, kept=lambda: beat.last_error)
+            _wait(lambda: beat.last_error is None, kept=lambda: beat.last_error)
         finally:
             beat.close()
     assert _ours(capsys.readouterr().err) == []  # said once, not again when a beat is taken
 
 
-@pytest.mark.filterwarnings("error")
 def test_a_stream_closed_at_the_cap_is_said_once_as_what_it_is_and_sent_once_a_place_is_free(
         capped, capsys, tmp_path, monkeypatch):
     from tensorquill.flight import FlightSender
@@ -136,7 +137,7 @@ def test_a_stream_closed_at_the_cap_is_said_once_as_what_it_is_and_sent_once_a_p
     with nothing_said():
         sender = FlightSender(path, endpoint, "capped-run", 0, token="", backoff_base=0.05, backoff_cap=0.2,
                               poll_seconds=0.02)
-        _wait(lambda: isinstance(sender.last_error, ConnectionClosedAtOnce))
+        _wait(lambda: isinstance(sender.last_error, ConnectionClosedAtOnce), kept=lambda: sender.last_error)
         time.sleep(1.0)  # several streams more at the backoff, each closed at once
         assert isinstance(sender.last_error, ConnectionClosedAtOnce)
         lines = _ours(capsys.readouterr().err)
