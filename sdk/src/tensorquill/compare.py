@@ -545,6 +545,8 @@ def _open_store_all_ranks(run: Mapping[str, Any], folder: Path, folders: Mapping
         "read_from": {"path": str(folder), "kind": "server store", "rank": None,
                       "ranks": sorted(set(folders) | set(unknown_now)), "all_ranks": True,
                       "judged_ranks": list(combined.get("judged_ranks") or ()), "unknown_ranks": unknown_now,
+                      **({"capture_stopped": dict(combined["capture_stopped"])}
+                         if isinstance(combined.get("capture_stopped"), Mapping) and combined["capture_stopped"] else {}),
                       **({"judged_here": judged_here} if judged_here else {}),
                       **({"unknown_why": {n: unknown.get(n) for n in unknown_now}} if unknown_now else {}),
                       "judged_by": judged},
@@ -593,6 +595,8 @@ def _open_all_ranks_file(path: Path, view: Mapping[str, Any]) -> dict[str, Any]:
         "read_from": {"path": str(path), "kind": "evidence file", "rank": None, "ranks": ranks, "all_ranks": True,
                       "judged_ranks": list(view.get("judged_ranks") or ()),
                       "unknown_ranks": list(view.get("unknown_ranks") or ()),
+                      **({"capture_stopped": dict(view["capture_stopped"])}
+                         if isinstance(view.get("capture_stopped"), Mapping) and view["capture_stopped"] else {}),
                       "judged_by": "whatever wrote the file (the all-ranks view)"},
         "records": None,
     }
@@ -1210,8 +1214,10 @@ def compare_incidents(opened: list[Mapping[str, Any]], labels: list[str]) -> dic
     for label, run in zip(labels, opened):
         read = run["read_from"]
         if read.get("all_ranks"):
-            if read.get("unknown_ranks"):
-                other[label] = list(read["unknown_ranks"])
+            # A rank whose capture stopped is compared on the steps it stored (`read_from.capture_stopped`).
+            unread = [n for n in read.get("unknown_ranks") or () if str(n) not in (read.get("capture_stopped") or {})]
+            if unread:
+                other[label] = unread
         elif (read.get("ranks") and len(read["ranks"]) > 1) or read.get("unknown_ranks"):
             # One rank read (`rank=`): the others, and that rank itself when it could not be judged.
             other[label] = sorted({r for r in read.get("ranks") or () if r != read["rank"]} | set(read.get("unknown_ranks") or ()))
@@ -1635,8 +1641,14 @@ def summary_text(result: Mapping[str, Any]) -> str:
         read = run["read_from"]
         if read.get("all_ranks"):
             judged, unknown = read.get("judged_ranks") or [], read.get("unknown_ranks") or []
+            from .evidence import capture_stopped_words
+
+            stopped = read.get("capture_stopped") or {}
+            others = [n for n in unknown if str(n) not in stopped]
             rank = (f"all {len(read['ranks'])} ranks" if not unknown
-                    else f"{len(judged)} of {len(read['ranks'])} ranks ({_rank_text(unknown)} not judged)")
+                    else f"{len(judged)} of {len(read['ranks'])} ranks ("
+                    + "; ".join([*([f"{_rank_text(others)} not judged"] if others else []),
+                                 *([capture_stopped_words(stopped)] if stopped else [])]) + ")")
             if read.get("ranks_not_counted"):
                 rank = (f"{len(judged)} of {len(read['ranks']) + read['ranks_not_counted']:,} ranks "
                         f"({read['ranks_not_counted']:,} beyond the ranks read are not judged)")

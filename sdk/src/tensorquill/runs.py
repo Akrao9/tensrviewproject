@@ -1997,11 +1997,12 @@ def _store_row(run: Mapping[str, Any]) -> dict[str, Any]:
     if (clock := _status_clock_cell(view)) is not None:
         row["status_clock"] = clock
     row["ranks"] = sorted(entry["rank"] for entry in view.get("ranks") or () if isinstance(entry.get("rank"), int))
-    # A rank whose capture stopped is judged up to the stop and not since: the run's reports are not all current.
-    row["evidence"] = {"state": "current" if judged and not view.get("unknown_ranks") and not view.get("capture_stopped_ranks")
-                       else "ranks_unknown",
+    # A rank whose capture stopped (`evidence.capture_stopped_in`) is among the unknown ranks, its incidents counted.
+    stopped = view.get("capture_stopped") if isinstance(view.get("capture_stopped"), Mapping) else {}
+    row["evidence"] = {"state": "current" if judged and not view.get("unknown_ranks") else "ranks_unknown",
                        "from": "each rank's incidents.json and the run's watchdog.json",
-                       "judged_ranks": len(judged), "unknown_ranks": len(view.get("unknown_ranks") or ())}
+                       "judged_ranks": len(judged), "unknown_ranks": len(view.get("unknown_ranks") or ()),
+                       **({"capture_stopped": {n: dict(stop) for n, stop in stopped.items()}} if stopped else {})}
     last = view.get("last_step")
     if isinstance(last, Mapping):
         row["last_step"] = last.get("max")
@@ -2209,8 +2210,11 @@ def listing_text(rows: list[Mapping[str, Any]], source: str | Path, project: str
             if evidence.get("detail"):
                 notes.append(f"{row['run_id']}: {evidence['detail']}")
             elif evidence.get("state") == "ranks_unknown":
+                from .evidence import capture_stopped_words
+
+                stopped = capture_stopped_words(evidence.get("capture_stopped") or {})
                 notes.append(f"{row['run_id']}: {evidence.get('unknown_ranks')} of its ranks have no current report "
-                             f"({evidence.get('judged_ranks')} judged)")
+                             f"({evidence.get('judged_ranks')} judged)" + (f"; {stopped}" if stopped else ""))
             if isinstance(row.get("other_form"), dict):
                 notes.append(f"{row['run_id']}: {row['other_form']['detail']}")
             if isinstance(row.get("status_clock"), dict):

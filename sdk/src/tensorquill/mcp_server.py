@@ -68,6 +68,7 @@ from .evidence import (
     _parquet_parts,
     _router_total,  # the detectors' rule for a router's counts on a record (wave AP, AO-05)
     routers_refused,  # the judge's rule for a router whose counts hold a negative number
+    capture_stopped_words,  # the one sentence for ranks whose capture stopped
     rank_number,  # the one reader of `rank=<n>`: ASCII digits (lane X5, DET-17: `isdecimal()` took `rank=٣`)
     all_ranks_evidence,
     all_ranks_kinds,
@@ -963,7 +964,10 @@ def _rank_counts(evidence: Mapping[str, Any]) -> dict[str, Any]:
         "count": evidence.get("rank_count"), "world_size": evidence.get("world_size"),
         "judged": group("judged_ranks"), "unknown": group("unknown_ranks"), "clean": group("clean_ranks"),
         "with_incidents": group("ranks_with_incidents"),
-        **({"capture_stopped": group("capture_stopped_ranks")} if evidence.get("capture_stopped_ranks") else {}),
+        # Ranks whose capture stopped (`evidence.capture_stopped_in`): among the unknown ones, their incidents counted.
+        **({"capture_stopped": {**group("capture_stopped_ranks"), "stops": dict(evidence["capture_stopped"]),
+                                "said": capture_stopped_words(evidence["capture_stopped"])}}
+           if isinstance(evidence.get("capture_stopped"), Mapping) and evidence["capture_stopped"] else {}),
         "note": "an unknown rank's report is not current: it is not counted as having no incidents",
     }
 
@@ -1225,7 +1229,10 @@ def list_incidents(source: Source, arguments: Mapping[str, Any]) -> dict[str, An
                 "reason": detection.get("reason"),
                 "note": "only this rank's incidents are listed; incidents of the run as a whole are left out",
             }
-            if not detection.get("judged"):
+            if isinstance(detection.get("capture_stopped"), Mapping):  # `evidence.capture_stopped_in`
+                answer["rank"]["note"] = (capture_stopped_words({rank: detection["capture_stopped"]})
+                                          + "; only this rank's incidents are listed")
+            elif not detection.get("judged"):
                 answer["rank"]["note"] = (
                     "this rank's report is not current, so nothing is said about incidents on it; an empty list"
                     " here does not mean it has none (get_all_ranks_status with rank= gives its last report)"
