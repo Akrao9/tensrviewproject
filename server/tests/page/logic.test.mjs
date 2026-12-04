@@ -264,6 +264,16 @@ export const tests = {
       equal(L.HEATMAP_EMPTY, { idle: "hatch", absent: "dots" });
     }
     if (L.heatmapColour(-1, true) === L.heatmapColour(-1, false)) throw new Error("the dark theme has its own ends");
+    // The dark middle is a grey with no tint, apart from the black ground (#000000), the surface (#111111) and the rule
+    // (#2B2B2B) of the dark theme, and far from both ends.
+    const even = L.HEATMAP_SCALE.dark.even;
+    check(/^#([0-9a-f]{2})\1\1$/.test(even), "the dark middle is a neutral grey: " + even);
+    check(!["#000000", "#111111", "#2b2b2b"].includes(even), "the dark middle is none of the ground, the surface and the rule");
+    const lum = (hex) => [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16) / 255)
+      .map((c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4))).reduce((sum, c, at) => sum + c * [0.2126, 0.7152, 0.0722][at], 0);
+    const ratio = (a, b) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
+    check(ratio(even, "#111111") >= 1.4 && ratio(even, "#2b2b2b") >= 1.1, "the dark middle stands apart from the surface and the rule");
+    check(ratio(even, L.HEATMAP_SCALE.dark.fewer) >= 4.5 && ratio(even, L.HEATMAP_SCALE.dark.more) >= 4.5, "the dark middle stands apart from both ends");
   },
 
   "a share in words is never rounded to nothing"() {

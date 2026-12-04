@@ -95,6 +95,22 @@ export function routeHash(route) {
   return "#/runs";
 }
 
+// --- the top bar ---------------------------------------------------------------------------------------------
+
+// The theme button's words for the theme shown ("dark" or "light"): the button names that theme, its label adds what
+// a press does, and it reads pressed while dark is shown.
+export function themeButton(theme) {
+  const dark = theme === "dark";
+  const shown = "Theme: " + (dark ? "dark" : "light");
+  return { text: shown, label: shown + ". Use the " + (dark ? "light" : "dark") + " theme", pressed: dark ? "true" : "false" };
+}
+
+// The store's ID in the bar: its first 8 characters, the whole ID as the title; nothing when the status gave none.
+export function storeLabel(id) {
+  if (typeof id !== "string" || !id) return { text: "", title: null };
+  return { text: "store " + id.slice(0, 8), title: "Store " + id };
+}
+
 // How long the page waits before reading again after `failures` failed reads in a row: the poll's own wait, twice as
 // long after each next failure, at most 30 s.
 export function retryDelay(failures, poll) {
@@ -1547,7 +1563,7 @@ function oklabToHex([L, a, b]) {
 // ground and lighter on the dark one.
 export const HEATMAP_SCALE = {
   light: { fewer: "#0f4a96", even: "#e9ecf1", more: "#a8400c" },
-  dark: { fewer: "#8cc4ff", even: "#2c3650", more: "#ffad66" },
+  dark: { fewer: "#8cc4ff", even: "#333333", more: "#ffad66" },
 };
 
 // A cell's colour for `value` (-1 to 1) in a theme, in HEATMAP_STEPS steps each way from the middle.

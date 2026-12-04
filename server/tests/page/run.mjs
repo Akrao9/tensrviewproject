@@ -5,8 +5,9 @@ import { tests as logic } from "./logic.test.mjs";
 import { tests as proven } from "./proven.test.mjs";
 import { tests as views } from "./views.test.mjs";
 import { tests as attempts } from "./attempts.test.mjs";
+import { tests as style } from "./style.test.mjs";
 
-const tests = { ...logic, ...proven, ...views, ...attempts };
+const tests = { ...logic, ...proven, ...views, ...attempts, ...style };
 
 let failed = 0;
 for (const [name, test] of Object.entries(tests)) {

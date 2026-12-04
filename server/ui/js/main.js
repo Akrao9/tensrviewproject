@@ -1,7 +1,7 @@
 // The page's entry: the theme, the top bar, the hash routes and the reads again while a run is live.
 
 import { apiPath, read } from "./api.js";
-import { parseRoute } from "./logic.js";
+import { parseRoute, storeLabel, themeButton } from "./logic.js";
 import { makeShell } from "./shell.js";
 import * as views from "./views/index.js";
 
@@ -38,10 +38,10 @@ function setTheme(theme, keep) {
     }
   }
   const button = document.getElementById("theme");
-  const dark = shownTheme() === "dark";
-  button.textContent = dark ? "Light" : "Dark";
-  button.setAttribute("aria-pressed", String(dark));
-  button.setAttribute("aria-label", dark ? "Use the light theme" : "Use the dark theme");
+  const words = themeButton(shownTheme());
+  button.textContent = words.text;
+  button.setAttribute("aria-pressed", words.pressed);
+  button.setAttribute("aria-label", words.label);
   window.dispatchEvent(new Event("tensorquill-theme"));
 }
 
@@ -52,10 +52,10 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => setT
 // --- the store's ID in the bar --------------------------------------------------------------------------------
 
 read(apiPath("status")).then((status) => {
-  const id = status && typeof status.store_id === "string" ? status.store_id : "";
+  const label = storeLabel(status ? status.store_id : null);
   const store = document.getElementById("store");
-  store.textContent = id ? "store " + id.slice(0, 8) : "";
-  if (id) store.setAttribute("title", "Store " + id);
+  store.textContent = label.text;
+  if (label.title) store.setAttribute("title", label.title);
 }, () => {});
 
 // --- routes and reads -----------------------------------------------------------------------------------------
