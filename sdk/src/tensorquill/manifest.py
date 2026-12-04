@@ -20,6 +20,7 @@ This module imports nothing else of the package, so `capture`, `evidence`, `runs
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 from .jsontext import loads as _json_loads
@@ -49,8 +50,25 @@ PROJECT_FORBIDDEN = "/\\#?%:"
 # folder, `sweep1/trial2` into a subfolder whose manifest landed in a doubled one). Narrower than the
 # server's rule for the folder it makes of the ID (`possible_run_id` in `server/src/read.rs`: letters,
 # digits, `-`, `_` and `.` only, at most 255 bytes): an ID such as `exp 1` stays in the folder and is still
-# taken here.
+# taken here. Its length is bounded too, more tightly than the server's 255 bytes (`RUN_ID_MAX_BYTES`).
 RUN_ID_FORBIDDEN = "/\\:"
+# The most bytes (UTF-8) a run ID may hold, so that every file name the SDK builds from it fits in 255
+# bytes, the most a file name may hold on Linux's and macOS's file systems (before Dec 4, 2026 a run ID of
+# 240 bytes started a run whose manifest, beat file and end marker could not be written, and one of 250
+# raised `OSError: File name too long` out of `init`). The longest such name is a scratch file beside a
+# second writer's records (`<id>.rank<N>.<pid>.jsonl`), with the rank, the pid and the thread at their
+# widest: a rank to 2**31 - 1 (`identity.BOUNDS`, 10 digits; the server takes fewer), a pid to 2**31 - 1
+# (10 digits; Linux's is at most 7), a thread ident to 2**64 - 1 (20 digits). Beside the ID:
+#   `.rank<N>.<pid>` 5 + 10 + 1 + 10 = 26 bytes, the stem's part, then the longest of
+#   - the compact evidence's scratch file, `<stem>.evidence.compact.json.<pid>.<12 hex>.tmp`
+#     (`evidence.replace_atomically`): 22 + 1 + 10 + 1 + 12 + 4 = 50, so 76 in all;
+#   - the beat file's, the stop notice's or the offset file's, `.<stem>.beat.json.<pid>.<thread>.tmp`:
+#     1 + 10 + 1 + 10 + 1 + 20 + 4 = 47, so 73 (`.stop.json` the same, `.offset` 3 fewer);
+#   - the settings' and the end marker's, `.<stem>.settings.json.<pid>.tmp`: 1 + 14 + 1 + 10 + 4 = 30;
+#   - the gzip records file, `<stem>.jsonl.gz`: 9; the run manifest's, `.<id>.run.json.<pid>.tmp`: 25 in all.
+# So 255 - 76 = 179. `tests/test_run_id_length.py` builds each of these names through the functions that
+# name the files and holds this sum.
+RUN_ID_MAX_BYTES = 179
 MANIFEST_SUFFIX = ".run.json"  # local: <run_id>.run.json
 STORE_MANIFEST = "run.json"  # a server's store: runs/<run_id>/run.json
 METADATA_KEY = "run_manifest"  # the key in a Flight batch's app_metadata
@@ -166,17 +184,39 @@ def run_id_problem(run_id: str) -> str | None:
         return "it is empty"
     if run_id in (".", ".."):
         return f"it is {run_id!r}, which names a folder, not a run"
+    problems = []
     bad = sorted({c for c in run_id if _run_id_forbidden(c)})
     if bad:
-        return ("it holds " + ", ".join(repr(c) for c in bad) + " (it names files in the output folder, so it may "
-                "hold no '/', '\\', ':' or control character)")
-    return None
+        problems.append("it holds " + ", ".join(repr(c) for c in bad) + " (it names files in the output folder, so "
+                        "it may hold no '/', '\\', ':' or control character)")
+    size = _run_id_bytes(run_id)
+    if size > RUN_ID_MAX_BYTES:
+        problems.append(f"it is {size} bytes long in UTF-8, over the {RUN_ID_MAX_BYTES} that leave room for the "
+                        "longest file name TensorQuill makes of it within 255 bytes")
+    return "; ".join(problems) or None
+
+
+def _run_id_bytes(text: str) -> int:
+    # `surrogatepass`: an ID from the environment can hold a lone surrogate (`os.environ` decodes with
+    # `surrogateescape`), and counting it must not raise where a run ID is made to fit.
+    return len(text.encode("utf-8", "surrogatepass"))
 
 
 def conform_run_id(run_id: str) -> str:
     """`run_id` with each character `run_id_problem` refuses replaced by `-`, and `-` for `.` or `..`.
-    It depends on `run_id` alone, so every rank makes the same ID of the one rank 0 shared."""
+    One over `RUN_ID_MAX_BYTES` keeps its first whole characters and ends in `-` and 8 hex digits of the
+    SHA-256 of the whole ID, `RUN_ID_MAX_BYTES` bytes at most, so two long IDs that share their start are
+    still two runs. It depends on `run_id` alone, so every rank makes the same ID of the one rank 0 shared."""
     cleaned = "".join("-" if _run_id_forbidden(c) else c for c in run_id)
+    if _run_id_bytes(cleaned) > RUN_ID_MAX_BYTES:
+        mark = "-" + hashlib.sha256(run_id.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+        room, kept = RUN_ID_MAX_BYTES - len(mark), []
+        for c in cleaned:
+            room -= _run_id_bytes(c)
+            if room < 0:
+                break
+            kept.append(c)
+        cleaned = "".join(kept) + mark
     return "-" if cleaned in ("", ".", "..") else cleaned
 
 
