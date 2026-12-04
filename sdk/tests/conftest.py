@@ -1,4 +1,7 @@
+import functools
+import gc
 import os
+import warnings
 from pathlib import Path
 
 import pytest
@@ -29,6 +32,28 @@ def name_built_server(environ=os.environ, target: Path = _TARGET) -> Path | None
     if chosen is not None:
         environ[SERVER_BIN_ENV] = str(chosen)
     return chosen
+
+
+def closes_its_files(test):
+    """A test that fails when a file or pipe it opened (its processes' pipes among them) is left to the collector.
+    Garbage left by earlier tests is collected before the test starts, then every ResourceWarning raised while it
+    runs, and in a collection right after it, is recorded and must be none. Only this test's own body is judged,
+    whatever ran before it in the process."""
+
+    @functools.wraps(test)
+    def judged(*args, **kwargs):
+        gc.collect()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            try:
+                result = test(*args, **kwargs)
+            finally:
+                gc.collect()
+        left = [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)]
+        assert not left, "left open: " + "; ".join(left)
+        return result
+
+    return judged
 
 
 # Before any test module is imported, so the tests' skip decision and the binary `serve` starts agree for the run.

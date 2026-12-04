@@ -38,6 +38,8 @@ from tensorquill.flight import FlightSender, offset_path, row_to_record  # noqa:
 
 from test_flight_e2e import BINARY  # noqa: E402
 
+from conftest import closes_its_files
+
 pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
 
 KEY_ID = "tensorquill-test-key-id"
@@ -241,8 +243,7 @@ time.sleep(300)
 """
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_the_watchdog_state_in_s3_survives_a_killed_server(tmp_path, bucket):
     prefix = "stall"
     run = "stalled"

@@ -21,6 +21,8 @@ from torch import nn
 import tensorquill
 from tensorquill.sink import JsonlSink, end_marker_path, read_end_marker
 
+from conftest import closes_its_files
+
 
 # ==== Lane AF-B (wave AF): the capture's integrity ================================================
 # - Capture on and capture off give the same training: final parameters, each step's update, the
@@ -286,8 +288,7 @@ def _sigterm_run(tmp_path: Path, handler: str, every: int):
     return job.returncode, path
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_sigterm_with_no_handler_loses_the_steps_not_yet_written_and_leaves_no_marker(tmp_path):
     """The stated limit: TensorQuill installs no SIGTERM handler and no exit hook, so the job's own
     handling decides. Under the default disposition the process ends at once: no `close()` runs,

@@ -41,6 +41,8 @@ import pytest
 import conftest
 from tensorquill import evidence, flight, sink
 
+from conftest import closes_its_files
+
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parent / "src"
 KILLS = 200
@@ -255,8 +257,7 @@ def _session(path: Path, first: int, attempt: int, whole: int, cut: int, run_id:
     child.stdout.close()
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_a_member_cut_by_the_writer_s_death_at_each_place(tmp_path):
     """For each place of a member in `CUT_PLACES`: a session writes none or two blocks, then that much of the next
     member, and is killed there; the watcher and the sender look; the file's time moves with no byte added (a

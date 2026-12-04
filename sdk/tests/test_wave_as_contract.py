@@ -47,6 +47,8 @@ import conftest
 import tensorquill
 from tensorquill import flight, manifest, sink
 
+from conftest import closes_its_files
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FOLDER = HERE / "fixtures" / "folder_route"
@@ -759,8 +761,7 @@ def test_the_server_reads_a_folder_with_records():
     _has_records_flag(_binary())
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_the_server_stores_each_conversion_case_from_a_folder(tmp_path):
     pytest.importorskip("pyarrow")
     binary = _binary()
@@ -780,8 +781,7 @@ def test_the_server_stores_each_conversion_case_from_a_folder(tmp_path):
         server.stop()
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_the_folder_of_records_is_never_written_into(tmp_path):
     pytest.importorskip("pyarrow")
     binary = _binary()
@@ -798,8 +798,7 @@ def test_the_folder_of_records_is_never_written_into(tmp_path):
     assert _listing(records) == before
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_a_server_restarted_during_a_run_stores_each_step_once(tmp_path):
     """The step's exit check (section 10, F4), and F5's time printed, not judged."""
     pytest.importorskip("pyarrow")

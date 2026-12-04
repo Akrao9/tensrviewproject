@@ -38,6 +38,8 @@ from tensorquill import capture
 from tensorquill import manifest as mf
 from tensorquill import sink as _sink
 
+from conftest import closes_its_files
+
 
 LIMIT = 120.0
 
@@ -246,8 +248,7 @@ def test_a_resumed_run_appends_to_its_own_file(here):
     assert said_one == said_two == []
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_a_run_resumed_after_its_writer_was_killed_appends_to_its_own_file(here):
     """A process killed with SIGKILL holds no lock any more: the next start takes the file."""
     first = Child(here, "killed", "resumed", 2)

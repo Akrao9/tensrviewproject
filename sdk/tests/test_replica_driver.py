@@ -39,6 +39,8 @@ from tensorquill.sink import JsonlSink  # noqa: E402
 from test_replica_attribution_contract import attribution  # noqa: E402
 from test_replica_contract import CASES, reference  # noqa: E402
 
+from conftest import closes_its_files
+
 LAUNCH = "2f6c1a9e4b7d4c1e9a3f6b8d0e1c2a47"
 OTHER_LAUNCH = "b09d7e6f5a4c4b3a8f2e1d0c9b8a7f65"
 SDK = Path(__file__).resolve().parents[1]
@@ -1053,8 +1055,7 @@ def test_trial_merge_files_mode(tmp_path, world, hold):
 @NEEDS_PYARROW
 @pytest.mark.parametrize("world", [2, 3])
 @pytest.mark.parametrize("hold", ["none", "after-verdict", "never"])
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_trial_merge_server_mode(tmp_path, world, hold):
     store = tmp_path / "store"
     server = _serve(store)

@@ -22,6 +22,8 @@ from tensorquill import manifest as _manifest
 from tensorquill.manifest import find_manifest
 from _said import nothing_said
 
+from conftest import closes_its_files
+
 
 # ==== Wave AO, lane AO-1: BUG-06 ==================================================================
 # Committed failing before its fix on `453f1e2`.
@@ -61,9 +63,8 @@ def test_an_explicit_run_id_that_could_leave_the_folder_is_refused_before_anythi
     assert _files_under(tmp_path) == []
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 @pytest.mark.parametrize("run_id", _LEAVING)
+@closes_its_files
 def test_an_explicit_run_id_that_could_leave_the_folder_is_refused_with_a_sink_given_too(tmp_path, run_id):
     path = tmp_path / "given.rank0.jsonl"
     sink = tensorquill.JsonlSink(path)  # the caller's sink, which the caller closes: init refused it

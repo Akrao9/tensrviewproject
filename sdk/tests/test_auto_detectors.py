@@ -32,6 +32,8 @@ import tensorquill
 import tensorquill.evidence as ev
 from tensorquill import judge
 
+from conftest import closes_its_files
+
 ROOT = Path(__file__).resolve().parents[2]
 REAL = judge.find_binary()
 stand_ins = pytest.mark.skipif(os.name == "nt", reason="the stand-in binaries are shell scripts")
@@ -204,8 +206,7 @@ def test_a_library_call_keeps_the_python_detectors_and_starts_no_process(tmp_pat
     assert "detectors" not in json.loads(written.read_text())
 
 
-@pytest.mark.filterwarnings("error::ResourceWarning")
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@closes_its_files
 def test_watch_with_detectors_python_runs_without_the_binary(tmp_path, nowhere):
     """The real command, as a process: it watches, writes the evidence, and is stopped from outside. Both of its
     pipes are closed once read: one left to the collector is a ResourceWarning, which fails this test."""
