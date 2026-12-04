@@ -374,16 +374,17 @@ def _topk_records(steps=40, shift_at=30):
     # 32 experts, top-8, 1024 tokens (8192 assignments) per step. Expert 1 is picked by
     # every token throughout, as some Granite experts are, and expert 20 jumps to 90% of
     # tokens for single steps, as small batches make some experts do. At `shift_at`,
-    # experts 9-15 take nearly every token while every other expert keeps a few.
+    # experts 9-15 take nearly every token while every other expert keeps a few (996 each, so that no count is below 0).
     records = []
     for step in range(steps):
         counts = [1024] + [231] * 31
         if step % 7 == 3:
+            counts = [1024] + [208] * 31  # the others give up the tokens expert 20 takes
             counts[19] = 922
         if step >= shift_at:
             counts = [1024] + [8] * 31
             for e in range(9, 16):
-                counts[e - 1] = 1000
+                counts[e - 1] = 996
         counts[1] += 8192 - sum(counts)
         records.append({"run_id": "topk", "step": step, "moe": {"r": counts}, "moe_top_k": {"r": 8}})
     return records

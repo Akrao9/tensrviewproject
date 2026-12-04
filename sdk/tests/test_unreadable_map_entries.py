@@ -46,7 +46,7 @@ def checks_of(ev, name):
 
 # --- A2: a router is read when the sum of its counts is above 0 -----------------------------------
 
-@pytest.mark.parametrize("counts", [[5, -5], [1, -5], [0, 0]])
+@pytest.mark.parametrize("counts", [[0, 0], [0]])
 def test_a_router_whose_counts_sum_to_zero_or_less_is_not_read(counts):
     records = [rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})]
     assert evidence.routers_not_read_not_checked(records)["routers"] == ["r0"]
@@ -56,12 +56,52 @@ def test_a_router_whose_counts_sum_to_zero_or_less_is_not_read(counts):
     assert evidence.input_counts(records)["moe"] == 0
 
 
-def test_a_positive_sum_with_a_negative_count_is_read_as_today():
-    """`[5, -3]` sums to 2: read, and nothing raised (pinned as it is on 212205d)."""
-    records = [rec(0, moe={"r0": [5, -3]}, moe_top_k={"r0": 1})]
-    assert evidence.routers_not_read_not_checked(records) is None
+def _negative_mid_run() -> list[dict]:
+    """Two top-1 routers of 4 experts: r0's counts hold a negative number at step 5 and collapse onto one expert from
+    step 6; r1 collapses from step 10."""
+    even, collapsed = [10, 10, 10, 10], [40, 0, 0, 0]
+    out = []
+    for step in range(30):
+        r0 = even if step < 5 else [5, -3, 4, 4] if step == 5 else collapsed
+        r1 = even if step < 10 else collapsed
+        out.append(rec(step, moe={"r0": r0, "r1": r1}, moe_top_k={"r0": 1, "r1": 1},
+                       moe_stats={"r0": {"entropy": 1.0}, "r1": {"entropy": 1.0}}))
+    return out
+
+
+def test_a_negative_count_refuses_its_router_from_that_record_on_and_the_others_are_judged():
+    ev = evidence.build_evidence(_negative_mid_run(), detectors="python")
+    assert {i["router"] for i in ev["incidents"] if i["kind"] == "moe_imbalance"} == {"r1"}
+    assert [(n["routers"], n["step"]) for n in checks_of(ev, "router")] == [(["r0"], 5)]
+    samples = [s for s in ev["samples"] if s["router"] == "r0"]
+    assert [s["step"] for s in samples if not s.get("missing")] == [0, 1, 2, 3, 4]
+    assert all(s["routed_tokens"] == 0 and not s["overloaded"] for s in samples if s["step"] >= 5)
+    assert ev["router_names"] == ["r0", "r1"] and ev["run_state"]["state"] == "unhealthy"
+    assert [ev["kind_checks"][k]["value"] for k in ("moe_imbalance", "starved_experts")] == ["unavailable"] * 2
+
+
+def test_a_negative_count_changes_no_record_handed_in():
+    records = _negative_mid_run()
+    held = copy.deepcopy(records)
+    evidence.build_evidence(records, detectors="python")
+    judge = evidence.RankJudge()
+    for start in range(0, 30, 4):
+        judge.feed(records[start:start + 4])
+    judge.evidence()
+    assert records == held
+
+
+@pytest.mark.parametrize("counts", [[5, -3], [5, -5], [1, -5], [-1, 3]])
+def test_a_router_with_a_negative_count_is_refused_by_name_and_not_judged(counts):
+    """Since Dec 4, 2026 a negative count refuses its router from that record on, whatever the sum (`[5, -3]`, summing
+    to 2, was judged as a sample of 2 tokens, and `[5, -5]` read as a router with no tokens): `not_checked` names it
+    under `router`, as a router the capture refused, never `moe_routing`."""
+    records = [rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})]
     ev = evidence.build_evidence(records, detectors="python")
-    assert ev["incidents"] == [] and ev["run_state"]["state"] == "healthy"
+    assert ev["incidents"] == [] and ev["run_state"]["state"] == "degraded"
+    assert ev["kind_checks"]["moe_imbalance"]["records"] == 0
+    assert [(n["routers"], n["step"]) for n in checks_of(ev, "router")] == [(["r0"], 0)]
+    assert checks_of(ev, "moe_routing") == []
 
 
 # --- A5: a router entry the column cannot carry is absent on that record -------------------------

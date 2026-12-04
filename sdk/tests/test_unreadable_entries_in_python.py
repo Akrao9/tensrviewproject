@@ -92,7 +92,7 @@ def test_an_unreadable_router_beside_a_collapsed_one_leaves_the_kinds_checked(ba
 # --- A2: a router whose counts sum to 0 or less ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("counts", [[5, -5], [1, -5], [0, 0]])
+@pytest.mark.parametrize("counts", [[0, 0]])
 def test_a_router_whose_counts_do_not_sum_above_zero_is_unavailable(counts):
     built = evidence.build_evidence([rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})], detectors="python")
     assert built["incidents"] == [] and built["run_state"]["state"] == "degraded"
@@ -102,10 +102,18 @@ def test_a_router_whose_counts_do_not_sum_above_zero_is_unavailable(counts):
     assert [built["kind_checks"][k]["value"] for k in ("moe_imbalance", "starved_experts")] == ["unavailable"] * 2
 
 
-def test_a_positive_sum_with_a_negative_count_is_checked():
-    built = evidence.build_evidence([rec(0, moe={"r0": [5, -3]}, moe_top_k={"r0": 1})], detectors="python")
-    assert built["incidents"] == [] and built["run_state"]["state"] == "healthy" and "not_checked" not in built
-    assert [built["kind_checks"][k]["value"] for k in ("moe_imbalance", "starved_experts")] == ["checked"] * 2
+@pytest.mark.parametrize("counts", [[5, -3], [5, -5], [1, -5]])
+def test_a_negative_count_refuses_its_router_and_the_moe_kinds_are_unavailable(counts):
+    """Since Dec 4, 2026 (before, `[5, -3]` read healthy and checked, and `[5, -5]` as a router with no tokens)."""
+    built = evidence.build_evidence([rec(0, moe={"r0": counts}, moe_top_k={"r0": 1})], detectors="python")
+    shown = ", ".join(map(str, counts))
+    assert built["incidents"] == [] and built["run_state"]["state"] == "degraded"
+    assert built["not_checked"] == [{"check": "router", "kinds": ["moe_imbalance", "starved_experts"], "routers": ["r0"],
+                                     "reason": f"router r0 is not counted: its expert counts on step 0 hold a negative"
+                                               f" number ([{shown}]); a count of tokens is 0 or more, so the router is"
+                                               " not judged from that step on",
+                                     "step": 0}]
+    assert [built["kind_checks"][k]["value"] for k in ("moe_imbalance", "starved_experts")] == ["unavailable"] * 2
 
 
 # --- BUG-10: a probe whose attention is not an object ---------------------------------------------------------

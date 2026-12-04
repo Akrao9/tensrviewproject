@@ -242,6 +242,21 @@ def _weight_resume_lists() -> dict[str, list[dict]]:
     }
 
 
+def test_a_router_refused_for_a_negative_count_holds_the_prefix_rule_and_feed_all():
+    """A router whose counts hold a negative number is refused from that record on (Dec 4, 2026): the refusal is
+    running state, so at every look of a judge fed in pieces the evidence is what `build_evidence` gives on the records
+    so far, before, at and after the refused record, and `feed_all` in every chunking gives what one feed gives."""
+    from test_unreadable_map_entries import _negative_mid_run
+
+    records = [{"schema_version": 1, **r, "ts": float(r["step"])} for r in _negative_mid_run()]
+    built = ev.build_evidence([dict(r) for r in records])
+    assert [(n["check"], n["step"]) for n in built["not_checked"]] == [("router", 5)]
+    assert _hold_the_prefix_rule("a negative count at step 5", records) > 40
+    want = _one_feed(records)
+    for size in (1, 7, 64, "attempt"):
+        assert _feed_all(records, size)[0] == want, size
+
+
 def test_weight_trends_start_again_at_a_reload_and_hold_the_prefix_rule_and_feed_all():
     """`weight_trends` compares each kind's norm with the first weight check of the latest attempt: at every look of a
     judge fed in pieces it is what `build_evidence` gives on the records so far, never a ratio across the reload,

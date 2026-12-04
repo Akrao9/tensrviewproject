@@ -9108,6 +9108,69 @@ class _Said:
 
 MOE_ROUTING_CHECK = "moe_routing"
 
+NEGATIVE_COUNTS_SHOWN = 8  # the counts a negative-count refusal quotes
+
+
+class _NegativeCounts:
+    """Routers whose expert counts held a negative number, refused from that record on (Dec 4, 2026; before, `[5, -3]`
+    was judged as a sample of 2 tokens and `[5, -5]` read as a router with no tokens). A count of tokens is 0 or more,
+    so such counts are not counts: the router is refused by name, as the capture refuses a router it cannot read
+    (`moe_refused`), never written or judged as zeros. `feed` takes the records that count, in step order, and gives
+    them back with each refused router's `moe`, `moe_stats` and `moe_top_k` entries taken out from the record whose
+    counts held the negative number on, as a router the capture refused leaves none; that record also gains the
+    router under `moe_refused` with why, which `refused_routers_entry` lists under `not_checked` (`check: "router"`),
+    so `moe_imbalance` and `starved_experts` read `unavailable` and the run `degraded`. A record that needs a change is
+    copied: the caller's records are never changed. An entry the column cannot carry (`_router_counts`) is no entry,
+    as before. The router keeps its place among the routers (a whole-run fact read from every record that counts)
+    and its earlier samples; its later samples are `missing`, as for a router the capture refused. The whole-run
+    helpers `input_counts` and `routers_not_read_not_checked` read the counts as given (the second keeps its cost of
+    one look a record at a router once read); `RankJudge` feeds their states the records this gives back."""
+
+    __slots__ = ("refused",)
+
+    def __init__(self) -> None:
+        self.refused: dict[str, int] = {}  # each refused router and the step it was refused at
+
+    def feed(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        refused = self.refused
+        out: list[dict[str, Any]] = []
+        for record in records:
+            moe = record.get("moe")
+            if not isinstance(moe, Mapping):
+                out.append(record)
+                continue
+            said: dict[str, str] = {}
+            for name, value in moe.items():
+                if str(name) in refused or not isinstance(value, list):
+                    continue
+                try:
+                    if min(value) >= 0:  # in one pass at C speed: most entries hold no negative number
+                        continue
+                except (TypeError, ValueError):  # empty, or not numbers: no counts the column carries
+                    continue
+                counts = _router_counts(value)
+                if counts is None:  # a bool or a float among them, or past Int64: no entry, as before
+                    continue
+                step = int(record["step"])
+                refused[str(name)] = step
+                shown = ", ".join(str(c) for c in counts[:NEGATIVE_COUNTS_SHOWN]) + (
+                    ", ..." if len(counts) > NEGATIVE_COUNTS_SHOWN else "")
+                said[str(name)] = (f"its expert counts on step {step} hold a negative number ([{shown}]); a count of"
+                                   " tokens is 0 or more, so the router is not judged from that step on")
+            if not refused or not any(str(name) in refused for name in moe):
+                out.append(record)
+                continue
+            record = dict(record)
+            for key in ("moe", "moe_stats", "moe_top_k"):
+                entries = record.get(key)
+                if isinstance(entries, Mapping):
+                    record[key] = {name: value for name, value in entries.items() if str(name) not in refused}
+            if said:
+                earlier = record.get("moe_refused")
+                record["moe_refused"] = {**said, **(earlier if isinstance(earlier, Mapping) else {})}
+            out.append(record)
+        return out
+
 
 def routers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
     """The `moe_routing` entry of `not_checked` (WAVE_AF_CONTRACT.md, section 8): routers the records
@@ -9125,7 +9188,8 @@ def routers_not_read_not_checked(records: Iterable[Mapping[str, Any]]) -> dict[s
     enough, so `[5, -5]` read as read here and as not read in Rust). An entry the column cannot carry
     (`_router_counts`) names no router on that record (A5)."""
     # Each router named, and whether a sum above 0 was seen for it. A router once seen read is not
-    # looked at again: a whole run of a read router costs one dictionary lookup a record.
+    # looked at again: a whole run of a read router costs one dictionary lookup a record. The counts are read as given:
+    # a router whose counts held a negative number is refused by `RankJudge` (`_NegativeCounts`), before this state.
     return routers_not_read_entry(_RoutersRead().feed(records).read)
 
 
@@ -10986,6 +11050,7 @@ class RankJudge:
         self.said = {field: _Said(field) for field in ("moe_refused", "update_not_read", "grads_not_read",
                                                        "layers_not_read")}
         self.routers_read = _RoutersRead()
+        self.negative = _NegativeCounts()
         self.moe_source = _MoeSource()
         self.skipped = _SkippedUpdates()
         self.memory = _LatestMemory()
@@ -11234,6 +11299,7 @@ class RankJudge:
 
     def _feed_rules(self, records: list[dict[str, Any]]) -> None:
         """Feeds the rules kept in states the records that count, in step order."""
+        records = self.negative.feed(records)  # a router whose counts held a negative number, refused from there on
         self.count += len(records)
         for record in records:
             self.max_step = max(self.max_step, int(record["step"]))

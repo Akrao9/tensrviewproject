@@ -75,7 +75,8 @@ EFFECTS = [
     ({"starve_window": 1}, "everything", "starved_experts", (52, None), (0, None)),
     ({"starve_window": 10}, "everything", "starved_experts", (52, None), (10, None)),
     ({"starve_window": 20}, "everything", "starved_experts", (52, None), (20, None)),
-    ({"starve_ratio": 0.0}, "everything", "starved_experts", (52, None), (106, None)),
+    # No share is below 0 (until Dec 4, 2026 router a's expert 2 held -16 tokens from step 60, flagged at 106).
+    ({"starve_ratio": 0.0}, "everything", "starved_experts", (52, None), None),
     ({"top_k": 1}, "everything", "moe_imbalance", (60, list(range(9, 16))), (250, [1])),
     ({"top_k": 2}, "everything", "moe_imbalance", (60, list(range(9, 16))), (250, [1])),
     ({"top_k": 1}, "moe edges", "moe_imbalance", (3, [1, 2, 3, 4]), (3, [])),
@@ -140,7 +141,7 @@ def test_every_option_value_has_an_effect_held():
 
 
 STARVED_AT = {  # router a's experts are flagged when their share falls below `ratio` times an even share
-    None: (106, 101), 0.5: (83, 81), 0.9: (60, 61),
+    None: (106, 106), 0.5: (83, 84), 0.9: (60, 61),
 }
 
 

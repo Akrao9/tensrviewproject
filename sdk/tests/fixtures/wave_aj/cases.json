@@ -2290,7 +2290,7 @@
   },
   {
    "name": "moe_counts_summing_to_zero",
-   "about": "A2: [5, -5] is stored (int64 holds it) but not judged (its counts sum to 0)",
+   "about": "A2: [5, -5] is stored (int64 holds it) but not judged. Its counts summed to 0 and read as a router with no tokens (moe_routing) until Dec 4, 2026; its negative count now refuses the router by name (not_checked router)",
    "paths": [
     "row",
     "python",
@@ -2857,9 +2857,7 @@
    "expect": {
     "incidents": [],
     "run_state": "degraded",
-    "moe_routing_not_checked": [
-     "r0"
-    ],
+    "moe_routing_not_checked": null,
     "raises": false
    },
    "needs": {

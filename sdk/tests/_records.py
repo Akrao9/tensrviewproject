@@ -70,12 +70,13 @@ def everything(steps: int = 300) -> list[dict]:
     no statistics, weight checks that find nothing and a replica check within tolerance."""
     out = []
     for step in range(steps):
-        # Router a: top-8 of 32. Experts 9-15 take nearly every token from step 60 to 199.
+        # Router a: top-8 of 32. Experts 9-15 take nearly every token from step 60 to 199. They take 996 each, so
+        # the counts sum to 8192 with none below 0 (until Dec 4, 2026 they took 1000 and expert 2's count was -16).
         a = [1024] + [231] * 31
         if 60 <= step < 200:
             a = [1024] + [8] * 31
             for expert in range(9, 16):
-                a[expert - 1] = 1000
+                a[expert - 1] = 996
         a[1] += 8192 - sum(a)
         moe = {"a": a}
         stats = {}
