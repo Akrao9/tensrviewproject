@@ -1,5 +1,5 @@
 """How each incident kind's rule has been proven (`kind_support`), and where that is said: a row for every kind the
-evidence classes, from the three values only; each incident of a judge's report carries it as `proven`, which the
+evidence classes, from the three values only, each not "untested" naming its source; each incident of a judge's report carries it as `proven`, which the
 readers of the evidence leave out, as they do `sentence`; the command line prints it under each incident in one
 rank's summary and the all-ranks summary; the MCP server gives it beside the class; and the page's words cover exactly
 the three values.
@@ -29,7 +29,29 @@ def test_every_kind_the_evidence_classes_has_a_row_of_a_known_value():
     assert wrong == {}
     assert ks.PROVEN_VALUES == ("gpu", "cpu", "untested")
     assert set(ks.PROVEN_WORDS) == set(ks.PROVEN_VALUES)
-    assert ks.proven("grad_spike") == "gpu" and ks.proven("made_up") is None and ks.proven(None) is None
+    assert ks.proven("activation_spike") == "gpu" and ks.proven("made_up") is None and ks.proven(None) is None
+
+
+def test_every_row_but_an_untested_one_names_its_source_and_the_files_it_names_exist():
+    """A row's value rests on what its source says: the file and what it shows. An untested row rests on nothing."""
+    assert set(ks.KIND_SOURCE) == {kind for kind, value in ks.KIND_PROVEN.items() if value != "untested"}
+    blank = [kind for kind, source in ks.KIND_SOURCE.items() if not isinstance(source, str) or len(source.strip()) < 40]
+    assert blank == []
+    missing = []
+    for kind, source in ks.KIND_SOURCE.items():
+        named = re.findall(r"(?:examples/[a-z_]+\.py|GPU_RUN_SHEET\.md|sdk/README\.md)", source)
+        assert named, (kind, source)
+        for name in named:
+            path = ROOT / ("sdk/" + name if name.startswith("examples/") else name)
+            if not path.is_file():
+                missing.append((kind, name))
+    assert missing == []
+
+
+def test_a_row_without_its_source_fails_the_check(monkeypatch):
+    monkeypatch.setattr(ks, "KIND_SOURCE", {k: v for k, v in ks.KIND_SOURCE.items() if k != "activation_spike"})
+    with pytest.raises(AssertionError):
+        test_every_row_but_an_untested_one_names_its_source_and_the_files_it_names_exist()
 
 
 @pytest.mark.parametrize("table", [
@@ -59,7 +81,7 @@ def test_an_incident_of_a_kind_the_table_does_not_hold_is_reported_without_the_k
     incidents = [{"kind": "non_finite", "step": 4, "layers": ["a"], "gradients": []},
                  {"kind": "grad_spike", "step": 3}]
     report = jd.report_from_evidence({"run_id": "r", "rank": 0, "incidents": incidents}, attempt=1, last_step=4, steps=5)
-    assert [i.get("proven") for i in report["incidents"]] == [None, "gpu"]
+    assert [i.get("proven") for i in report["incidents"]] == [None, "cpu"]
     assert "proven" not in report["incidents"][0]
 
 
@@ -89,8 +111,8 @@ def _evidence(incidents):
     return {"schema_version": 1, "run_id": "r", "rank": 0, "incidents": incidents, "samples": []}
 
 
-# An incident as a detector gives it, with the keys its line reads: here a gradient spike (gpu) and a repeated epoch
-# order (cpu); a non-finite value (untested) needs only its layers.
+# An incident as a detector gives it, with the keys its line reads: here an activation spike (gpu) and a repeated
+# epoch order (cpu); a non-finite value (untested) needs only its layers.
 def _incident(kind):
     for _, records in _every_rank_set():
         found = next((i for i in ev.build_evidence(records)["incidents"] if i["kind"] == kind), None)
@@ -104,7 +126,7 @@ NAN = {"kind": "non_finite", "step": 6, "class": "invariant", "layers": ["blocks
 
 
 def test_one_ranks_summary_prints_how_the_rule_was_proven_under_each_incident():
-    incidents = [_incident("grad_spike"), NAN, _incident("epoch_order_repeated")]
+    incidents = [_incident("activation_spike"), NAN, _incident("epoch_order_repeated")]
     lines = ev.incident_summary(_evidence(incidents)).splitlines()
     for incident in incidents:
         at = lines.index(ev.incident_line(incident))
@@ -144,7 +166,7 @@ def test_the_mcp_server_gives_it_beside_the_class(tmp_path):
     source = mcp_server.Source(path)
     listed = mcp_server.list_incidents(source, {})
     assert [(i["id"], i.get("proven")) for i in listed["incidents"]] == [
-        ("replica_drift@5", "gpu"), ("non_finite@6", "untested"), ("made_up@9", None)]
+        ("replica_drift@5", "cpu"), ("non_finite@6", "untested"), ("made_up@9", None)]
     assert "proven" not in listed["incidents"][2]
     got = mcp_server.get_incident(source, {"id": "non_finite@6"})
     assert got["proven"] == "untested" and got["proven_meaning"] == ks.PROVEN_WORDS["untested"]
