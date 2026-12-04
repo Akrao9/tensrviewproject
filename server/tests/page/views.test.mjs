@@ -117,8 +117,9 @@ function strip(text) {
 export const tests = {
   async "every view drawn as last known shows no check, no live dot and no unqualified judgement"() {
     serveRun();
-    // The age is taken afresh at each draw, 0.4 s into its second, so a slow machine between two draws still reads 30 s.
-    const stale = { get lastGood() { return Date.now() - 30400; } };
+    // The age is taken afresh at each draw and the words round it: 29.6 s reads 30 s for the next 0.9 s, so a slow
+    // machine between a draw and its check still reads 30 s.
+    const stale = { get lastGood() { return Date.now() - 29600; } };
     const live = runData([{ rank: 0, attempt: 1, last_step: 9, report: { attempt: 1, last_step: 9 } }], HEALTHY, 9, "active");
     let target = element("div");
     run.draw(target, live, { view: "run", run: "r" }, null);
@@ -442,7 +443,7 @@ export const tests = {
     check(drawn.caption.includes("The attempts of rank 1 could not be read"), drawn.caption);
     check(drawn.target.querySelectorAll(".stroke-clear").length === 0 || !drawn.text.includes("Nothing fired"), "no clean verdict");
     // Drawn again from the reader's pages, the read line keeps the time the run was read.
-    data.readAt = Date.now() - 30400;
+    data.readAt = Date.now() - 29600;
     drawn = drawRun(data);
     check(drawn.target.querySelector(".freshness").textContent.includes("read 30 s ago"), drawn.target.querySelector(".freshness").textContent);
   },
@@ -466,7 +467,7 @@ export const tests = {
     check(target.querySelectorAll(".stroke-clear").length === 1, "the check when judged whole");
     check(target.querySelectorAll("td .live-dot").length === 1, "the row's live dot");
     target = element("div");
-    runs.draw(target, ctx, listing, { lastGood: Date.now() - 30400 }, reads);
+    runs.draw(target, ctx, listing, { lastGood: Date.now() - 29600 }, reads);
     check(target.querySelectorAll(".stroke-clear").length === 0, "no check while the latest read failed");
     check(target.querySelectorAll(".live-dot").length === 0, "no live dot while the latest read failed");
     check(target.querySelector("h1").textContent.startsWith("Last known, read 30 s ago: "), target.querySelector("h1").textContent);
