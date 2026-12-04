@@ -223,8 +223,8 @@ A write to a local store goes into a staging file beside the object (`<object na
 a server killed in the middle of one leaves the staging file, which nothing lists or reads. From Dec 4, 2026 the
 ingest server that takes the lock on a filesystem read as local removes them at start, before it writes, and says so
 in one line on standard error with their count and the first three names. It reads only the folders it writes in
-(the root, `runs/` down to each attempt's folder, and `folder/`), once, so a store with many parts adds that one
-read of its `runs` folder to the start, and removes only `<object>#<n>` for an object it writes there
+(the root, `runs/` down to each attempt's folder, and `folder/`), once, so the start lists every run, rank and
+attempt folder of the store once, and removes only `<object>#<n>` for an object it writes there
 (`store.json`, `watchdog.json`, `run.json`, `incidents.json`, `attempts.json`, `part-*.parquet`,
 `scalars-*.parquet`, a records file's offset `.json`): another program's files in or beside the store, a folder, a
 link, and a store nested inside this one (a folder holding its own `ingest.lock` or `store.json`) are left. A

@@ -1300,10 +1300,10 @@ pub const MANIFEST_FILE: &str = "run.json";
 /// The object a staging file was made for, from its name: what a store on local disk writes an object into before it
 /// renames it to the object's own name (`object_store`'s `LocalFileSystem`, 0.14: `<object name>#<n>`, `n` a whole
 /// number from 1). A write stopped part-way (the server killed with SIGKILL, the machine powered off) leaves it there,
-/// and nothing lists or reads it. Split at the last `#`: the object's own name may hold one (a records file
-/// `exp#1.rank0.jsonl` has the offset object `folder/exp#1.rank0.jsonl.json`), and `object_store` writes
-/// `<object name>#<n>` whatever the name holds. (`LocalFileSystem` itself splits at the first `#` to leave a name out
-/// of a listing, a different question.) None for any other name.
+/// and nothing lists or reads it. No object name the server writes holds a `#` on disk: `object_store` writes one in
+/// a name as `%23` (a records file `exp#1.rank0.jsonl` has the offset object `folder/exp%231.rank0.jsonl.json`), so the
+/// `#` of a staging file of the server's objects is the only one in its name, and splitting at the last `#` or at the
+/// first, as `LocalFileSystem` does to leave a name out of a listing, finds the same object. None for any other name.
 pub fn staged_object(name: &str) -> Option<&str> {
     let (object, number) = name.rsplit_once('#')?;
     (!object.is_empty() && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(object)
@@ -1338,11 +1338,11 @@ impl Written {
             Written::Runs => crate::read::possible_run_id(name).then_some(Written::Run),
             Written::Run => name
                 .strip_prefix("rank=")
-                .and_then(|rank| rank.parse::<i32>().ok())
+                .filter(|rank| written_number(rank) && rank.parse::<i32>().is_ok())
                 .map(|_| Written::Rank),
             Written::Rank => name
                 .strip_prefix("attempt=")
-                .and_then(|attempt| attempt.parse::<i64>().ok())
+                .filter(|attempt| written_number(attempt) && attempt.parse::<i64>().is_ok())
                 .map(|_| Written::Attempt),
             Written::Attempt | Written::Offsets => None,
         }
@@ -1365,12 +1365,20 @@ impl Written {
     }
 }
 
-/// Whether `folder` holds a store of its own (its lock file or its `store.json`): a store nested in this one, whose
-/// staging files are its own server's.
+/// Whether `text` is a number as the server writes a rank or an attempt in a folder's name (`rank={rank}`,
+/// `attempt={attempt}`, Rust's `Display` of a number ingest takes only when it is not negative): ASCII digits, no sign,
+/// and no leading zero but `0` itself. `rank=007`, `rank=+0` and `attempt=-1` are no folder the server writes.
+fn written_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) && (text == "0" || !text.starts_with('0'))
+}
+
+/// Whether `folder` holds a store of its own (its lock file or its `store.json`, each a regular file): a store nested
+/// in this one, whose staging files are its own server's. A folder of such a name (a run named `store.json` is a run
+/// ID the server takes) is no marker.
 fn holds_a_store(folder: &std::path::Path) -> bool {
     [crate::store_lock::LOCK_FILE, STORE_FILE]
         .iter()
-        .any(|marker| std::fs::symlink_metadata(folder.join(marker)).is_ok())
+        .any(|marker| std::fs::symlink_metadata(folder.join(marker)).is_ok_and(|found| found.is_file()))
 }
 
 /// The staging files [`remove_staging`] removed and those it could not, and the folders it could not list, each with
@@ -1452,7 +1460,12 @@ impl StagingSwept {
 /// (`failed`) are said and change nothing else.
 pub fn remove_staging(root: &std::path::Path) -> StagingSwept {
     let mut swept = StagingSwept::default();
-    let shown = |path: &std::path::Path| path.strip_prefix(root).unwrap_or(path).to_path_buf();
+    // A path under the root as said in the line: the root itself as `.`.
+    let shown = |path: &std::path::Path| match path.strip_prefix(root) {
+        Ok(under) if under.as_os_str().is_empty() => std::path::PathBuf::from("."),
+        Ok(under) => under.to_path_buf(),
+        Err(_) => path.to_path_buf(),
+    };
     let mut folders = vec![(root.to_path_buf(), Written::Root)];
     while let Some((folder, written)) = folders.pop() {
         if written != Written::Root && holds_a_store(&folder) {
@@ -1497,7 +1510,7 @@ mod staging_tests {
         for (staging, object) in [
             ("part-00000000-00000004.parquet#1", "part-00000000-00000004.parquet"),
             ("watchdog.json#12", "watchdog.json"),
-            ("exp#1.rank0.jsonl.json#3", "exp#1.rank0.jsonl.json"),
+            ("exp%231.rank0.jsonl.json#3", "exp%231.rank0.jsonl.json"),
             ("store.json#0", "store.json"),
         ] {
             assert_eq!(staged_object(staging), Some(object), "{staging}");
@@ -1537,7 +1550,11 @@ mod staging_tests {
             "runs/r/rank=0/attempt=1/part-00000005-00000009.parquet#1",
             "runs/r/rank=0/attempt=1/scalars-00000000-00000004.parquet#2",
             "folder/r.rank0.jsonl.json#1",
-            "folder/exp#1.rank0.jsonl.gz.json#5",
+            "folder/exp%231.rank0.jsonl.gz.json#5",
+            // Runs named as a store's markers are runs, not nested stores.
+            "runs/store.json/watchdog.json#1",
+            "runs/ingest.lock/rank=0/incidents.json#1",
+            "runs/r/rank=10/attempt=0/part-00000000-00000004.parquet#1",
         ];
         let left = [
             "runs/r/rank=0/attempt=1/part-00000000-00000004.parquet",
@@ -1545,6 +1562,16 @@ mod staging_tests {
             "docs/sub/notes.txt#1",
             "docs/a#b#3",
             "runs/r/notes.txt#1",
+            // Only store.json is written at the root, and nothing directly in runs/.
+            "Invoice#2",
+            "part-0-9.parquet#1",
+            "runs/watchdog.json#1",
+            "runs/r/incidents.json#1",
+            // Ranks and attempts as the server never writes them.
+            "runs/r/rank=007/incidents.json#1",
+            "runs/r/rank=+0/incidents.json#1",
+            "runs/r/rank=0/attempt=-1/part-00000000-00000004.parquet#1",
+            "runs/r/rank=0/attempt=01/part-00000000-00000004.parquet#1",
             "runs/r/rank=0/attempt=1/legacy.parquet#1",
             "runs/r/rank=0/attempt=1/part-00000000-00000004.json#1",
             "runs/r/rank=0/watchdog.json#1",
@@ -1579,7 +1606,7 @@ mod staging_tests {
         assert!(std::fs::symlink_metadata(root.join("runs/r/run.json#7")).is_ok());
         let line = swept.line().unwrap();
         assert!(
-            line.contains("removed 9 staging files") && line.contains("and 6 more"),
+            line.contains("removed 12 staging files") && line.contains("and 9 more"),
             "{line}"
         );
         assert_eq!(remove_staging(root).line(), None);
@@ -1630,6 +1657,42 @@ mod staging_tests {
         assert!(swept.removed.is_empty() && swept.failed.is_empty(), "{swept:?}");
         assert_eq!(swept.unlisted.len(), 1, "{swept:?}");
         assert!(swept.line().unwrap().contains("1 folder could not be listed"));
+    }
+
+    /// A root that cannot be listed is said as `.`, not as an empty path.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_cannot_be_listed_is_said_as_a_dot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let swept = remove_staging(&root);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if swept.unlisted.is_empty() {
+            return; // run as root, which lists any folder: nothing to see here
+        }
+        let line = swept.line().unwrap();
+        assert!(line.contains("(.: ") && !line.contains("(: "), "{line}");
+    }
+
+    /// What lands on disk for a records file whose name holds a `#`: `object_store` writes it as `%23`, so the
+    /// offset object's name holds none, and its staging file's `#` is the only one.
+    #[tokio::test]
+    async fn an_offset_object_of_a_name_with_a_hash_holds_none_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let offsets = crate::folder::offset::OffsetStore::new(Arc::new(store), Path::default());
+        let location = offsets.location("exp#1.rank0.jsonl");
+        let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        local.put(&location, PutPayload::from_static(b"{}")).await.unwrap();
+        let names: Vec<String> = std::fs::read_dir(dir.path().join("folder"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["exp%231.rank0.jsonl.json"]);
+        assert!(Written::Offsets.writes(&names[0]));
     }
 }
 
