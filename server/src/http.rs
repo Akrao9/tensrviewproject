@@ -135,6 +135,11 @@
 //! process stayed at 1.0 to 1.8 GB after. The text alone (64 MiB) and the kinds are what the intake adds; the rest is
 //! what the status passes and the catalog spend on any report with that many incidents.
 //!
+//! **The page.** With `--ui` (`HttpConfig::ui`) the same handler serves the page's files (`crate::page`): `/` and
+//! `/ui/<name>`, after the `Host` and `Origin` checks, `GET` and `HEAD` only, each with the page's
+//! Content-Security-Policy in place of the bare `frame-ancestors 'none'` one. Without it those paths are `404` as
+//! before.
+//!
 //! The stack is axum 0.8.9 with `http1` and `tokio` only (D9): one fallback handler routes every request
 //! by its path, the query string is read with `url::form_urlencoded` and JSON is written by `read::Json`.
 //! A request hyper cannot parse at all is answered by hyper itself, without the JSON error or the framing
@@ -242,6 +247,9 @@ pub struct HttpConfig {
     pub store_id: Option<String>,
     /// `/v1/status`'s `protocol`: the binary's `PROTOCOL`.
     pub protocol: u32,
+    /// `--ui`: serve the page (`crate::page`) at `/` and its files under `/ui/`. Off by default, and then those paths
+    /// are answered as before the page existed.
+    pub ui: bool,
 }
 
 impl Default for HttpConfig {
@@ -261,6 +269,7 @@ impl Default for HttpConfig {
             worker_threads: 2,
             store_id: None,
             protocol: 0,
+            ui: false,
         }
     }
 }
@@ -322,6 +331,12 @@ pub fn start_lines(bound: SocketAddr, env: impl Fn(&str) -> Option<String>) -> V
         ));
     }
     lines
+}
+
+/// The line after the start lines when `--ui` serves the page: its address, with the slash the page's relative
+/// paths need.
+pub fn page_line(bound: SocketAddr) -> String {
+    format!("tensorquill-server page on http://{bound}/")
 }
 
 /// A host as a `Host` header or a target's authority gives it, lowercased, an IPv6 address in its
@@ -1714,6 +1729,10 @@ struct Answer {
     status: u16,
     content_type: &'static str,
     body: Pieces,
+    /// A body compiled into the binary (a file of the page), sent in place of `body`.
+    bytes: Option<&'static [u8]>,
+    /// Headers of its own beside the content type and length (the page's).
+    headers: Vec<(&'static str, String)>,
     /// A body written as it is read from the store (a status, a report): sent in chunks, with no
     /// `Content-Length`, its share of the budget a few pieces.
     stream: Option<(DocumentStream, u64)>,
@@ -1726,6 +1745,8 @@ impl Answer {
             status: 200,
             content_type: "application/json",
             body: body.into(),
+            bytes: None,
+            headers: Vec::new(),
             stream: None,
             budget: None,
         }
@@ -1756,10 +1777,13 @@ impl Answer {
                 .body(body)
                 .unwrap_or_else(|_| Response::new(Body::empty()));
         }
-        let length = self.body.len();
+        let pieces: Vec<Bytes> = match self.bytes {
+            Some(bytes) => vec![Bytes::from_static(bytes)],
+            None => self.body.into_strings().into_iter().map(Bytes::from).collect(),
+        };
+        let length: usize = pieces.iter().map(Bytes::len).sum();
         let mut chunks = VecDeque::new();
-        for piece in self.body.into_strings() {
-            let bytes = Bytes::from(piece);
+        for bytes in pieces {
             for at in (0..bytes.len()).step_by(BODY_CHUNK) {
                 chunks.push_back(bytes.slice(at..(at + BODY_CHUNK).min(bytes.len())));
             }
@@ -1772,12 +1796,17 @@ impl Answer {
             _budget: self.budget,
             _request: request,
         });
-        Response::builder()
+        let mut builder = Response::builder()
             .status(self.status)
-            .header(header::CONTENT_TYPE, self.content_type)
-            .header(header::CONTENT_LENGTH, length)
-            .body(body)
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+            .header(header::CONTENT_TYPE, self.content_type);
+        // A 304 has no body, and a length there would name the file's (RFC 9110, section 8.6): none is sent.
+        if self.status != 304 {
+            builder = builder.header(header::CONTENT_LENGTH, length);
+        }
+        for (name, value) in self.headers {
+            builder = builder.header(name, value);
+        }
+        builder.body(body).unwrap_or_else(|_| Response::new(Body::empty()))
     }
 }
 
@@ -1831,6 +1860,10 @@ async fn handle(
     };
     let headers = response.headers_mut();
     for (name, value) in FRAME_HEADERS {
+        // The page's own policy holds `frame-ancestors 'none'` and is kept; every other answer has none of its own.
+        if name == "content-security-policy" && headers.contains_key(name) {
+            continue;
+        }
         headers.insert(name, HeaderValue::from_static(value));
     }
     response
@@ -1841,6 +1874,8 @@ fn error_response(error: &ReadError, request: Option<InFlight>) -> Response {
         status: error.status,
         content_type: "application/json",
         body: error.body().into(),
+        bytes: None,
+        headers: Vec::new(),
         stream: None,
         budget: None,
     }
@@ -2307,6 +2342,8 @@ async fn health_answer(api: &Api) -> Result<Answer, ReadError> {
         status: 200,
         content_type: "text/plain; charset=utf-8",
         body: Pieces::from("ok".to_string()),
+        bytes: None,
+        headers: Vec::new(),
         stream: None,
         budget: None,
     })
@@ -2326,6 +2363,9 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
     }
     check_host(request, &api.names)?;
     check_origin(&request.headers, &api.names)?;
+    if api.config.ui && crate::page::is_page_path(path) {
+        return page_answer(path, &request.headers);
+    }
     let query = Query::parse(request.uri.query());
     let not_found = || ReadError::not_found("the read API has no such path");
     let segments: Vec<String> = path
@@ -2393,6 +2433,33 @@ async fn answer(api: &Api, request: &Parts) -> Result<Answer, ReadError> {
         }
         _ => Err(not_found()),
     }
+}
+
+/// A file of the page (`--ui`, `crate::page`), or `404` for a path under `/ui/` that names none; `304` with no body
+/// when `If-None-Match` names its tag. The query string is not read.
+fn page_answer(path: &str, headers: &HeaderMap) -> Result<Answer, ReadError> {
+    let file = crate::page::file_for(path).ok_or_else(|| ReadError::not_found("the page has no such file"))?;
+    let tag = crate::page::etag(file);
+    let unchanged = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| crate::page::matches(value, tag));
+    Ok(Answer {
+        status: if unchanged { 304 } else { 200 },
+        content_type: file.content_type,
+        body: Pieces::new(),
+        bytes: if unchanged { None } else { Some(file.bytes) },
+        headers: vec![
+            ("cache-control", "no-cache".to_string()),
+            ("etag", tag.to_string()),
+            ("content-security-policy", crate::page::PAGE_CSP.to_string()),
+            ("x-content-type-options", "nosniff".to_string()),
+            ("referrer-policy", "no-referrer".to_string()),
+        ],
+        stream: None,
+        budget: None,
+    })
 }
 
 /// What a read of a run's summary reserves: nothing (its digests' buffers are under its permit, the

@@ -10,6 +10,7 @@ pub mod http;
 pub mod ingest;
 pub mod judge;
 mod lock;
+pub mod page;
 pub mod read;
 pub mod server;
 pub mod storage;

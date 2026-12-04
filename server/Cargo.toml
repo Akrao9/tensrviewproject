@@ -18,6 +18,8 @@ include = [
     "src/**/*.rs",
     "tests/**/*.rs",
     "examples/**/*.rs",
+    # The page --ui serves, compiled into the binary (src/page.rs), with its vendored files' licences.
+    "ui/**/*",
     "Cargo.toml",
     "Cargo.lock",
     "LICENSE-APACHE",

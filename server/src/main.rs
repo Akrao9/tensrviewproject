@@ -83,6 +83,11 @@ struct Args {
     /// ingest server started beside it, before or after, takes the store.
     #[arg(long, value_name = "ADDR")]
     http_listen: Option<SocketAddr>,
+    /// Serve the page: a read-only web page of the runs, their incidents and ranks, at the read API's address
+    /// (http://<ADDR>/). Turns on --http-listen 127.0.0.1:50052 when no --http-listen is given, and is then that
+    /// flag in every other way (without --listen or --records the server is a viewer).
+    #[arg(long)]
+    ui: bool,
     /// A Host name the read API answers besides localhost, 127.0.0.1 and [::1] (with any port), such
     /// as the name a proxy or a tunnel sends; give it once a name, without a port.
     #[arg(long = "allow-host", value_name = "NAME")]
@@ -535,7 +540,15 @@ fn store_name(store: &str) -> String {
     }
 }
 
-async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Result<(), Error> {
+async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Result<(), Error> {
+    // --ui turns on the read API at its own port when no address is given (D16, D17), and is --http-listen from here.
+    if args.ui && args.http_listen.is_none() {
+        args.http_listen = Some(
+            http::DEFAULT_ADDRESS
+                .parse()
+                .map_err(|_| "the read API's default address")?,
+        );
+    }
     // The stop signals first of all: a SIGTERM at any moment of the start is then an ordinary stop, never the
     // default action (exit 143 to a supervisor). Every step of the start below that writes is followed by a look
     // at them, and a signal seen there ends the start cleanly, with nothing half-written.
@@ -748,7 +761,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
             if stop.came() {
                 return Ok(());
             }
-            return run_read_only(Some(http_listener), allow_hosts, &store, &options, stop, true).await;
+            return run_read_only(Some(http_listener), allow_hosts, &store, &options, stop, true, args.ui).await;
         }
     }
     // Every other server is asked to ingest: --listen given, --records given, or neither --listen nor --http-listen
@@ -831,7 +844,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
     if read_only {
         // A read-only server took no Flight listener (`flight` above).
         drop(listener);
-        return run_read_only(http_listener, allow_hosts, &store, &options, stop, false).await;
+        return run_read_only(http_listener, allow_hosts, &store, &options, stop, false, args.ui).await;
     }
     // The lock is held for the server's life wherever it was taken (dropped when `run` returns); it is watched only
     // where it is enforced, on a filesystem read as local.
@@ -908,6 +921,7 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
                 store_retry: options.retry_timeout,
                 store_id: Some(store_id.clone()),
                 protocol: PROTOCOL,
+                ui: args.ui,
                 ..HttpConfig::default()
             };
             let index: Arc<dyn Index> = match &catalog {
@@ -938,6 +952,9 @@ async fn run(args: Args, listen_given: bool, ingest_flags: Vec<String>) -> Resul
             }
             for line in http::start_lines(bound, |key| std::env::var(key).ok()) {
                 say_out(&line);
+            }
+            if args.ui {
+                say_out(&http::page_line(bound));
             }
             Some(started)
         }
@@ -1070,6 +1087,7 @@ async fn run_read_only(
     options: &StoreOptions,
     mut stop: StopSignals,
     viewer: bool,
+    ui: bool,
 ) -> Result<(), Error> {
     let http_server = match http_listener {
         Some(http_listener) => {
@@ -1080,6 +1098,7 @@ async fn run_read_only(
                 store_retry: options.retry_timeout,
                 store_id: None,
                 protocol: PROTOCOL,
+                ui,
                 ..HttpConfig::default()
             };
             // A local store folder not made yet is read where it will be, and never made here: a read-only server
@@ -1104,6 +1123,9 @@ async fn run_read_only(
             // The start lines once the read API serves, so none is printed by a server that then fails to start.
             for line in http::start_lines(bound, |key| std::env::var(key).ok()) {
                 say_out(&line);
+            }
+            if ui {
+                say_out(&http::page_line(bound));
             }
             if viewer {
                 say_err!(

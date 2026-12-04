@@ -11,6 +11,7 @@ mod catalog_and_store;
 mod catalog_type_list;
 mod judge_intake;
 mod old_engine_report;
+mod page;
 mod records_progress;
 mod serving;
 mod shared_cases;
