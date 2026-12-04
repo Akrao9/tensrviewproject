@@ -510,7 +510,9 @@ its own (`#/runs`, `#/runs/<id>`, `#/runs/<id>/incidents/<n>`, `#/runs/<id>/rank
   with a small ribbon of its incidents, its counts by class, last step, ranks and when it last moved.
 - **A run**: one sentence (the classes of its incidents and the first step, or how many kinds were checked over which
   steps and how many were not; never "healthy" alone), then the step ribbon: the run from its first stored step to
-  its last, each incident a span in its class's row, the steps not judged yet an open outline. Then the incidents,
+  its last, each incident a span in its class's row, the steps not judged yet an open outline, and a notch where a
+  later attempt of a rank begins (a resume), which says on point and on tab its ranks and the steps of an earlier
+  attempt it replaced. Then the incidents,
   earliest first, the ranks' and those only the run's status holds (its liveness incidents and the judge's
   cross-rank replica drift); what was checked, fired, checked and clear, and not checked with each reason; and the
   run's facts. A run no judge has reported on says that nothing on the page says whether it is healthy.
@@ -521,8 +523,9 @@ its own (`#/runs`, `#/runs/<id>`, `#/runs/<id>/incidents/<n>`, `#/runs/<id>/rank
   expert comes first, on the same x extent: one row an expert, each cell the step of its column farthest from an even
   share (blue fewer tokens, orange more, grey even; its own ends in each theme), the incident's steps marked, the
   experts the report names labelled, with a legend, the cell under the pointer in words and a text summary of the
-  named experts' lowest and highest shares and of what is not drawn. Then the scalars logged at its step, its fields
-  and its raw record.
+  named experts' lowest and highest shares and of what is not drawn. Then the command that writes its rank to a Rerun
+  recording (`python -m tensorquill <store>/runs/<run_id> --rank N --rerun ./<run_id>.rankN.rrd`, with a copy button),
+  the scalars logged at its step, its fields and its raw record.
 - **Ranks**: each rank's state as the status gives it, its last step against the furthest rank, its attempt, host
   and when it was last heard from.
 
@@ -539,7 +542,7 @@ Content-Security-Policy that allows nothing but this server (`default-src 'self'
 (`304` when the browser holds the same file). The page asks for every file and every read relative to its own
 address (`./v1/runs`), so it works under a proxy's path prefix; it loads nothing from the network: its one type
 family (Recursive, SIL Open Font License, `ui/fonts/`) and its chart library (uPlot 1.6.32, MIT, `ui/vendor/`) are
-served from the binary with their licences, 318 KB of files in all. Text from a run (an ID, a parameter's name, a
+served from the binary with their licences, 348 KB of files in all. Text from a run (an ID, a parameter's name, a
 sentence) is put in the page as text only, never parsed as markup.
 
 Its limits: it shows what the read API serves and no more. An incident whose kind has no series of the read API
@@ -547,8 +550,20 @@ Its limits: it shows what the read API serves and no more. An incident whose kin
 (no router, no attention module), says so. The heatmap draws one router: a `starved_experts` incident over several
 draws the first it names and says how many it leaves to the record, and a router the report names only by its
 layer's place (`layer-03`) is said to hold no counts. Past about 360 experts a row is thinner than a pixel; the
-summary still names the extremes. What was checked is read from the reports of the first 16 ranks. A resumed
-attempt is not marked on the ribbon. Checked in headless Chrome on macOS only, at 1280 and 390 pixels wide.
+summary still names the extremes. What was checked is read from every rank's report, 16 ranks a page and two
+reads at once beside the view's own: until every report is read the bar says from how many and the run is not
+judged whole, and a report that could not be read is named and keeps it so (it is tried again after 10 s, three
+times). A rank's report is read again when the run's summary says it changed; until that read answers, the report
+read before, of the same attempt, stands. A rank's attempts are found from pages of one row of `.../rows`, halving
+over the steps: one read for a rank of one attempt, about twenty for one that resumed and two to four for a rank
+that resumed where another did; they are read again only when the rank's attempt changes, so rows an earlier
+attempt stores after that are not seen until the page is loaded again, and the incident view's ribbon shows no
+notch. The Rerun command records every stored step of the one rank, since the command has no option for a range of
+steps, reads a store from a folder (`<store>` stands for it: the page does not know where the store is) and also
+writes `<run_id>.evidence.json` where it runs. Checked in headless Chrome on macOS at 1280 and 390 pixels wide; the resumes, the reports read and the Rerun
+command also in Playwright's builds of WebKit (27.2) and Firefox (159.0) on macOS (Dec 3, 2026, before the
+last-known state was added: no error from the page, the notch reached with the keyboard); not in Safari itself, whose
+WebDriver needs its remote automation setting turned on.
 
 ## The judge's intake
 

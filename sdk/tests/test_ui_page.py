@@ -157,6 +157,12 @@ READS = {
                                "ranks.[].state", "incidents"],
     f"/v1/runs/{RUN}/incidents": ["incidents.[].kind", "incidents.[].class", "incidents.[].step", "incidents.[].rank"],
     f"/v1/runs/{RUN}/ranks/0/rows?page_size=1": ["rows.[].step"],
+    # A rank's attempts (run-data.js, rowsProbe): the first row of its first attempt and the newest attempt stored, the
+    # resolved row from a step on, and the first row in the attempts' order within a range of steps.
+    f"/v1/runs/{RUN}/ranks/0/rows?page_size=1&attempts=all": ["rows.[].attempt", "rows.[].step", "stored_through.attempt",
+                                                              "stored_through.step"],
+    f"/v1/runs/{RUN}/ranks/0/rows?page_size=1&from_step=5": ["rows.[].attempt", "rows.[].step"],
+    f"/v1/runs/{RUN}/ranks/0/rows?page_size=1&attempts=all&from_step=5&to_step=160": ["rows.[].attempt", "rows.[].step"],
     f"/v1/runs/{RUN}/ranks/0/report": ["kind_checks.grad_spike.value", "not_checked", "rank"],
     f"/v1/runs/{RUN}/ranks/0/series?kind=grad_norm&points=1000": ["points.[]", "downsampled", "of"],
     f"/v1/runs/{RUN}/ranks/0/rows?columns=scalars&page_size=1&from_step=120&to_step=121": ["rows.[].step"],
