@@ -96,7 +96,7 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
         elif offset == before:
             # A write that does not move the offset, which confirms nothing: since the upload proof (Dec 5, 2026) the
             # sender writes its offset file again at the offset it holds to save its counts (`rows`, `accounted`, `refused`);
-            # seen here after a refusal, twice, with the contents unchanged. Harmless: nothing moves.
+            # seen here after a refusal, twice (their contents are not compared here). Harmless: nothing moves.
             why = "not moved"
         else:
             why = "UNCONFIRMED"

@@ -165,8 +165,8 @@ def test_a_positive_interval_below_1_s_is_raised_to_1_s_and_said(tmp_path, monke
         assert flight.keepalive_seconds_from_env() == 1.0
 
 
-def test_a_dead_stream_is_let_go_three_intervals_after_the_last_write(tmp_path):
-    """Two keep-alives unanswered: the first goes one interval after the last write, the second one interval later,
+def test_a_dead_stream_is_let_go_three_intervals_after_the_servers_last_answer(tmp_path):
+    """Two keep-alives unanswered: the first goes one interval after the server's last answer, the second one interval later,
     and one interval after that the stream is let go; the next opens once the old writer is ended or parked."""
     path = _file(tmp_path)
     with _Serving(ProofServer(answer_keepalive="none")) as server:

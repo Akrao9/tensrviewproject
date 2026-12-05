@@ -146,7 +146,8 @@ def test_a_folder_of_two_ranks_is_sent_whole_and_a_second_send_sends_nothing(tmp
         assert not (store / "runs" / "later" / "run.json").exists()
         assert "manifest" in line0 and "not sent" in line0 and "manifest" not in line1
         # Rank 0's end marker is told to the server as its live sender would have told it at close. (Rank 1, which has
-        # none, is sent with no end, as flight.send_file sends a file; what the server then reads of it is not held here.)
+        # none, is sent with its end declared not known, so the server reads it ended without notice: held by
+        # test_a_rank_with_no_end_marker below and, branch by branch, by test_send_end_told_or_not.py.)
         status = wait_for_status(store / "runs" / "later", lambda s: any(r["rank"] == 0 and r.get("ended")
                                                                          for r in s["ranks"]))
         assert {r["rank"]: r.get("ended") for r in status["ranks"]}[0] == {"state": "closed", "outcome": "closed"}

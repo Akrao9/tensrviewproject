@@ -432,6 +432,14 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         of_newest = (isinstance(attempt, int) and not isinstance(attempt, bool) and newest is not None
                      and attempt == newest)
         told = _rank_end(end) if of_newest else None
+        if told is None and _rank_end(end) is not None:
+            # A marker that holds, of another attempt than the rank's newest or beside records that name none: the
+            # line says its end is not told, or it would read as a finished run the server shows ended without notice.
+            why = ("its records name no attempt" if newest is None
+                   else f"the newest attempt among the rank's files sent is {newest}")
+            notes.append(f"its end marker's end (attempt {attempt}) was not told to the server: {why}, and an end is "
+                         "told only for that attempt, so the server shows this rank ended without notice unless "
+                         "another file tells its end")
         # The sender's first connection waits for `hold`, so the offset file it reads is the scratch one, set here.
         hold = threading.Event()
         sender = FlightSender(path, endpoint, file.run_id, file.rank, tls_root_certs=tls_root_certs,

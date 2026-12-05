@@ -383,22 +383,26 @@ def test_a_proxy_that_is_not_listening_reads_as_a_refused_connection_to_its_addr
     assert NAME not in found["error"]
 
 
-PROXY_NAMED = (
-    "recommended, not made (flight.py is lane P's): when gRPC will send an endpoint through a proxy, the sender's "
-    "outage line and close()'s line say so, naming the variable and the proxy's host and port without its "
-    "credentials, e.g. 'through the HTTP proxy 127.0.0.1:3128 named by https_proxy (no_proxy does not name "
-    "this host)'. A helper in flight.py that reads the variables as gRPC 1.81 does (grpc_proxy, https_proxy, "
-    "http_proxy, lower case; no_grpc_proxy else no_proxy, suffix and CIDR) would give it to both lines")
-
-
-@pytest.mark.xfail(strict=True, reason=PROXY_NAMED)
 def test_the_sender_says_when_the_proxy_is_the_one_that_failed(tmp_path, server):
-    """What is recommended: a user whose proxy is down is told the stream goes through a proxy, and which variable
-    named it, not only an address they may not recognise. Fails today: no line of the SDK's says "proxy"."""
+    """A user whose proxy is down is told the stream goes through a proxy, which variable named it and its host and
+    port, not only an address they may not recognise (since Dec 5, 2026: `flight.proxy_named`, whose reading of the
+    variables `test_proxy_named_in_the_outage_line.py` holds against the cases measured in this file). The line says
+    the failure may be the proxy's; it does not say it is."""
     dead = refused_port()
     _, stderr, _ = run_child(tmp_path, f"grpc://{NAME}:{server.port}", {"https_proxy": f"http://127.0.0.1:{dead}"},
                              timeout=2.0)
-    assert any("https_proxy" in line for line in told(stderr, tmp_path))
+    lines = [line for line in told(stderr, tmp_path) if "https_proxy" in line]
+    assert lines and all(f"HTTP proxy 127.0.0.1:{dead}" in line and "may be the proxy's" in line for line in lines)
+
+
+def test_a_stream_that_goes_direct_names_no_proxy_in_its_outage_line(tmp_path, server):
+    """With no proxy variable set and nothing listening, the lines are as before and hold no word of a proxy; nor do
+    they for a loopback endpoint with a proxy variable set, which this SDK never sends through one."""
+    for env in ({}, {"https_proxy": f"http://127.0.0.1:{refused_port()}"}):
+        _, stderr, _ = run_child(tmp_path, f"grpc://127.0.0.1:{refused_port()}", env, timeout=2.0)
+        lines = told(stderr, tmp_path)
+        assert any("not confirmed" in line for line in lines), lines
+        assert not any("proxy" in line.lower() for line in lines), lines
 
 
 def test_a_tunnel_the_proxy_closes_when_quiet_is_opened_again_and_nothing_is_lost(tmp_path, server):

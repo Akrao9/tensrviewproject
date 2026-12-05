@@ -1714,6 +1714,55 @@ def _no_proxy_for_loopback(location: str) -> list[tuple[str, int]]:
     return [("grpc.enable_http_proxy", 0)] if _is_loopback(host) else []
 
 
+PROXY_VARIABLES = ("grpc_proxy", "https_proxy", "http_proxy")
+
+
+def proxy_named(location: str, environ: Mapping[str, str] | None = None) -> tuple[str, str] | None:
+    """The HTTP proxy gRPC will send a stream to `location` through, as `(variable, "host:port")` without the
+    proxy URL's user and password, or None when it goes direct. It reads the environment as gRPC 1.81 does
+    (`tests/test_sender_behind_http_proxy.py` holds each rule by a run against a real proxy, pyarrow 26.0.1, Dec 2026):
+    the first of `grpc_proxy`, `https_proxy`, `http_proxy` that is set, in lower case only, an empty one meaning no
+    proxy; only an `http://` URL is taken; the exceptions are `no_grpc_proxy` when set, else `no_proxy`, each entry
+    matched as a suffix of the host as written or as a CIDR block against an IPv4 address written as one ("*" is no
+    wildcard). A loopback host is never proxied (`_no_proxy_for_loopback`). It only names the proxy for a line a
+    person reads: nothing is decided by it, and a location or variable it cannot read gives None."""
+    try:
+        import os
+
+        env = os.environ if environ is None else environ
+        host = _host_and_port(location)[0]
+        if not host or _is_loopback(host):
+            return None
+        variable = next((name for name in PROXY_VARIABLES if name in env), None)
+        if variable is None:
+            return None
+        url = env[variable]
+        if not url.startswith("http://"):
+            return None
+        where = url[len("http://"):].split("/", 1)[0].rpartition("@")[2]
+        if not where:
+            return None
+        listed = env["no_grpc_proxy"] if "no_grpc_proxy" in env else env.get("no_proxy", "")
+        name = host.lower()
+        four = _ipv4(name)
+        for entry in (item.strip().lower() for item in listed.split(",")):
+            if not entry:
+                continue
+            block, slash, bits = entry.partition("/")
+            if slash:
+                base = _ipv4(block)
+                if four is not None and base is not None and bits.isdigit() and int(bits) <= 32:
+                    shift = 32 - int(bits)
+                    number = lambda parts: (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]  # noqa: E731
+                    if number(four) >> shift == number(base) >> shift:
+                        return None
+            elif name.endswith(entry):
+                return None
+        return variable, where
+    except Exception:  # noqa: BLE001  it only words a line
+        return None
+
+
 # The token `python -m tensorquill serve` gives the server it starts and hands to the senders of the same user on
 # the same host (`judge.serve_main`): a file of one line, `<state>/tensorquill/serve/serve-<port>.token`, with
 # <state> `$XDG_STATE_HOME` or `~/.local/state` (where the server keeps its catalog). `serve/` is a folder of serve's
@@ -2118,6 +2167,15 @@ class FlightSender:
         returns False."""
         return self._rows_acked - self._accounted
 
+    def _through_proxy(self) -> str:
+        """A sentence for a line about a failing stream when gRPC sends it through an HTTP proxy (`proxy_named`),
+        else nothing: behind a proxy that is down, gRPC's error names the proxy's address and not the endpoint's."""
+        through = proxy_named(self.endpoint)
+        if through is None:
+            return ""
+        return (f" gRPC sends this stream through the HTTP proxy {through[1]} named by {through[0]}, so the failure "
+                "may be the proxy's.")
+
     def unacked_bytes(self) -> int | None:
         """Bytes of the local file the server has not confirmed; None when the file cannot be
         read, which is not "nothing left to send"."""
@@ -2164,10 +2222,11 @@ class FlightSender:
             return False
         if left:
             reason = f" ({self.last_error})" if self.last_error is not None else ""
+            through = self._through_proxy() if self.last_error is not None else ""
             print(
                 f"tensorquill: {left} bytes of {self.path} were not confirmed by "
                 f"{self.endpoint}{reason}. The local file is complete; streaming resumes from "
-                f"{self.offset_path.name} the next time this run ID streams.",
+                f"{self.offset_path.name} the next time this run ID streams.{through}",
                 file=sys.stderr,
             )
         left_out = self._left_out_acked
@@ -2312,6 +2371,7 @@ class FlightSender:
                 else:
                     message = (f"tensorquill: streaming to {self.endpoint} is failing ({self.last_error}). Training "
                                f"continues and {self.path} stays complete; the sender keeps retrying.")
+                    message += self._through_proxy()
                 print(message, file=sys.stderr)
             if self._closing.is_set():
                 if time.monotonic() >= self._deadline or isinstance(self.last_error, LocalFileUnreadable):
