@@ -415,7 +415,7 @@ def test_capture_never_raises_under_warnings_as_errors(place):
             _train(model, opt)
             session.close()
         assert _steps(temp / "tensorquill-out" / NAME) == [0, 1, 2]
-        with denied(temp, 0o555):
+        with denied(temp / "tensorquill-out", 0o555):
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
                 session = tensorquill.init(model, run_id="fb2", every=1, quiet=True)

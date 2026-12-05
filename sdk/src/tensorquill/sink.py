@@ -8,8 +8,10 @@ import json
 import math
 import os
 import re
+import stat as _stat
 import struct
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -551,6 +553,67 @@ def resolve_records_path(path: str | Path, compress: str | None) -> tuple[Path, 
                     "appends gzip members to it although compress= was not given: a rank's file keeps one form.")
     return wanted, None
 
+
+
+# --- Where init's default records file goes ------------------------------------------------
+#
+# `init` writes `tensorquill-out/<run_id>.rank<N>.jsonl` under the working folder. In containers
+# and on managed services that folder is often read-only, and a records file there cannot be made.
+# Then, at the start of a run only, `init` writes the same file name under a folder of the
+# temporary folder (`fallback_folder`) and says so once; a failure once the file is open is not
+# answered here (capture stops, as before). TensorQuill has no setting of its own for the folder:
+# `sink=tensorquill.JsonlSink(path)` chooses any file, and TMPDIR moves the fall back.
+
+OUTPUT_FOLDER = "tensorquill-out"
+
+# What opening a records file can raise that the fall back answers: no permission (EACCES, EPERM;
+# Python's PermissionError) and a read-only file system (EROFS, a plain OSError, not a
+# PermissionError, as transformers' utils/hub.py notes beside its own handling of it, read Dec 4, 2026).
+# Any other error (a full disk, a name that is a file, not a folder) is raised as before.
+NOT_WRITABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
+def not_writable(error: BaseException) -> bool:
+    """Whether `error` says a place cannot be written for a permission or a read-only file system."""
+    return isinstance(error, OSError) and error.errno in NOT_WRITABLE_ERRNOS
+
+
+def fallback_folder() -> Path:
+    """The folder a records file goes to when its own cannot be written: `<tempfile.gettempdir()>/tensorquill-out`,
+    made with mode 0700 when it is not there. A shared temporary folder (`/tmp`) is writable by every user,
+    so a folder found there is taken only when it is a real folder (not a link), belongs to this user and no
+    one else may write it; otherwise `tensorquill-out-<uid>` beside it, under the same rule. The name is fixed,
+    not made up at each start, so a run started again falls back to the same file and appends to it.
+
+    `tempfile.gettempdir()` reads TMPDIR, TEMP and TMP, then the platform's places (`/tmp`, `/var/tmp`,
+    `/usr/tmp` on POSIX), then the working folder, taking the first it can make a file in (Python's
+    documentation of `tempfile.gettempdir`, read Dec 4, 2026). PyTorch's compile cache makes
+    `torchinductor_<user>` under it for the same reason (`torch/_inductor/runtime/cache_dir_utils.py`); the
+    uid is used here, not the user name, which can fail to resolve in a container that runs under a uid with
+    no entry in its password file.
+
+    Raises the `OSError` that stops it (no temporary folder, one that cannot be written, or a
+    `PermissionError` when neither name is this user's own folder). Where Python has no `os.getuid`
+    (Windows), the user's temporary folder is the user's own, and `tensorquill-out` there is taken."""
+    base = Path(tempfile.gettempdir())
+    shared = base / OUTPUT_FOLDER
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:  # pragma: no cover  Windows
+        shared.mkdir(mode=0o700, exist_ok=True)
+        return shared
+    uid = getuid()
+    own = base / f"{OUTPUT_FOLDER}-{uid}"
+    for folder in (shared, own):
+        try:
+            folder.mkdir(mode=0o700)
+            return folder
+        except FileExistsError:
+            pass
+        info = os.lstat(folder)
+        if _stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o022:
+            return folder
+    raise PermissionError(errno.EACCES, f"neither {shared} nor {own} is a folder of this user's own that no one "
+                                        "else may write (each is another user's, a link, or writable by others)")
 
 
 def _try_lock(file: Any) -> tuple[str, BaseException | None]:

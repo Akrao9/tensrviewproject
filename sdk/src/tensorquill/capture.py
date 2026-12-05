@@ -24,6 +24,7 @@ import queue
 import shlex
 import shutil
 import signal
+import tempfile
 import sys
 import threading
 import time
@@ -79,9 +80,13 @@ from .beatfile import BeatFile
 from .sink import (
     COMPRESS_ENV,
     COMPRESS_FORMS,
+    OUTPUT_FOLDER,
     JsonlSink,
+    MemorySink,
     Sink,
     clear_end_marker,
+    fallback_folder,
+    not_writable,
     records_file_name,
     records_file_of,
     resolve_records_path,
@@ -6035,7 +6040,8 @@ class Session:
             )
         return rows
 
-    def _stop(self, cause: BaseException, what: str | None = None, reason: str | None = None) -> None:
+    def _stop(self, cause: BaseException, what: str | None = None, reason: str | None = None, *,
+              said: str | None = None) -> None:
         """Stop capture for the rest of the session, on the training thread, and say so once.
 
         The author's decision on C03: a sink that fails, or a writer a full queue behind, stops
@@ -6053,7 +6059,10 @@ class Session:
 
         A streamed session's heartbeat is told (contract 3): every later beat carries
         `capture_stopped` with `reason`, a short word (`sink_error`, `writer_behind`, `close_timeout`,
-        `flush_error`, `disk_reserve`), and the next beat goes at once."""
+        `flush_error`, `disk_reserve`), and the next beat goes at once.
+
+        `said` replaces the whole warning: `init` gives its own when no records file could be opened
+        (`_open_records_file`), since there is then no file for an end marker or a stop notice to go beside."""
         if self._stopped:
             return
         if cause is self._error and self._error_said is not None and what is None:
@@ -6114,6 +6123,7 @@ class Session:
         else:
             kept = "the steps already handed to the writer are still written while the sink takes them"
         _warn(
+            said if said is not None else
             f"TensorQuill stopped capturing for this session: {what}. Training goes on and does not wait; {kept}, "
             + STOP_SAID,
             stacklevel=4,
@@ -7383,7 +7393,15 @@ def _open_default_sink(path: Path, undo: list[Callable[[], Any]]) -> JsonlSink:
     of its own, `sink.path`), with what undoes it: closed, and the file and the folders made for it
     removed when they did not exist before and are still empty."""
     made = [folder for folder in (path.parent, *path.parent.parents) if not folder.exists()]
-    sink = JsonlSink(path, lock=True)
+    try:
+        sink = JsonlSink(path, lock=True)
+    except BaseException:
+        for folder in made:  # a folder made before the file failed to open is not left behind
+            try:
+                folder.rmdir()
+            except OSError:
+                break
+        raise
 
     def remove() -> None:
         sink.close()
@@ -7397,6 +7415,63 @@ def _open_default_sink(path: Path, undo: list[Callable[[], Any]]) -> JsonlSink:
 
     undo.append(remove)
     return sink
+
+
+def _open_records_file(run: RunInfo, compress: str | None,
+                       undo: list[Callable[[], Any]]) -> tuple[JsonlSink | None, str | None, BaseException | None]:
+    """`init`'s default records file, `tensorquill-out/<run_id>.rank<N>.jsonl` under the working folder, opened
+    (`_open_default_sink`): `(sink, None, None)`. When that file or its folder cannot be made or opened for a
+    permission or a read-only file system (`sink.not_writable`), the same file name under `sink.fallback_folder()`,
+    said in one warning that names the place that could not be written, the reason, the file now written and
+    that a temporary folder is usually not kept after the job. When the fall back cannot be opened either:
+    `(None, message, error)`, the one warning `init` gives as it stops capture, and the fall back's error.
+    Any other error opening the first file (a full disk, say) is raised, as before."""
+    name = records_file_name(run.run_id, run.rank)
+    path, said = resolve_records_path(Path(OUTPUT_FOLDER) / name, compress)
+    try:
+        sink = _open_default_sink(path, undo)
+    except OSError as error:
+        if not not_writable(error):
+            raise
+        first = error
+    else:
+        if said:  # said once the file is open, so it is said of the file written
+            _manifest._say(said, stacklevel=3)
+        return sink, None, None
+    where = os.path.abspath(path.parent)
+    try:
+        base: str | None = tempfile.gettempdir()
+    except Exception:  # noqa: BLE001  no temporary folder: said below as the fall back's error
+        base = None
+    try:
+        path, said = resolve_records_path(fallback_folder() / name, compress)
+        sink = _open_default_sink(path, undo)
+    except Exception as error:  # noqa: BLE001  capture stops; nothing is raised into training
+        temporary = f"under the temporary folder {base}" if base else "under a temporary folder (none was found)"
+        return None, (
+            f"TensorQuill stopped capturing for this session: tensorquill.init could not write {name} in {where} "
+            f"({_brief_error(first)}), nor in its fall back folder {temporary} ({_brief_error(error)}). Nothing of this "
+            "session is recorded or sent, and training goes on and does not wait. To record it, give it a folder it "
+            "can write: start the job in a writable working folder, pass sink=tensorquill.JsonlSink(path) to "
+            "tensorquill.init, or set TMPDIR to a writable folder. The cause is session.writer_error."), error
+    if said:
+        _manifest._say(said, stacklevel=3)
+    _manifest._say(
+        f"tensorquill.init could not write {name} in {where} ({_brief_error(first)}), so this session writes its "
+        f"records to {os.path.abspath(sink.path)} instead, and capture goes on. That folder is under the temporary "
+        f"folder {base}, which is usually not kept after the job (a container's /tmp, a Kubernetes emptyDir and a "
+        "Slurm job's private /tmp go with the job): copy the file out before the job ends, or choose a folder that "
+        "is kept by starting the job in a writable working folder or passing sink=tensorquill.JsonlSink(path) to "
+        "tensorquill.init. TMPDIR moves this fall back.", stacklevel=3)
+    return sink, None, None
+
+
+def _brief_error(error: BaseException) -> str:
+    """`error` in one bounded line, for a warning. Never raises."""
+    try:
+        return " ".join(f"{type(error).__name__}: {error}".split())[:300]
+    except Exception:  # noqa: BLE001  an error whose str() raises
+        return type(error).__name__
 
 
 def _restore_file(path: Path) -> Callable[[], None]:
@@ -8027,12 +8102,16 @@ def init(
         fitted = _manifest.fit_run_id(run.run_id, run.source)  # one TensorQuill was not given (BUG-06)
         if fitted != run.run_id:
             run = _replace(run, run_id=fitted)
+        # Set when the default records file could not be opened in the working folder nor in the fall back
+        # (`_open_records_file`): the session is made with a sink that has no file and stopped at once.
+        unwritable: tuple[str, BaseException] | None = None
         if sink is None:
-            path, said = resolve_records_path(Path("tensorquill-out") / records_file_name(run.run_id, run.rank),
-                                              compress)
-            if said:
-                _manifest._say(said, stacklevel=4)
-            sink = _open_default_sink(path, undo)
+            opened, message, error = _open_records_file(run, compress, undo)
+            if opened is None:
+                unwritable = (message or "", error or OSError("no records file"))
+                sink = MemorySink()
+            else:
+                sink = opened
         # A second writer of the rank (its file was held: `<run_id>.rank<N>.<pid>.jsonl`) is not a start
         # of the run: at rank 0 it writes no run manifest (item 8, lane AR-7), and its settings go
         # beside its own file, as a second writer's of any rank.
@@ -8061,10 +8140,11 @@ def init(
         from .flight import attach  # a no-op unless endpoint= or TENSORQUILL_ENDPOINT is set
 
         given = sink
-        sink = attach(
-            sink, run.run_id, run.rank, endpoint, world_size=_world_size(), heartbeat_seconds=heartbeat_seconds,
-            stack_seconds=stack_seconds, manifest=run_manifest, attempt=_coming_attempt(),
-        )
+        if unwritable is None:  # with no records file there is nothing to stream
+            sink = attach(
+                sink, run.run_id, run.rank, endpoint, world_size=_world_size(), heartbeat_seconds=heartbeat_seconds,
+                stack_seconds=stack_seconds, manifest=run_manifest, attempt=_coming_attempt(),
+            )
         if sink is not given:
             undo.append(lambda: _close_stream(sink))
         session = Session(
@@ -8103,6 +8183,8 @@ def init(
         _undo(undo)
         raise
     session.manifest = run_manifest  # the run manifest rank 0 wrote; None on every other rank and a second writer
+    if unwritable is not None:
+        session._stop(unwritable[1], reason="sink_error", said=unwritable[0])
     if records_file is not None and run.rank == 0 and not _environment.quiet(quiet):
         try:
             starting, session._closing_line = _records_lines(records_file, run.run_id, _world_size())
