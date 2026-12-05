@@ -469,3 +469,52 @@ def test_every_reader_gives_the_distributed_optimizers_reason(tmp_path):
     got, built, _ = _read_back(tmp_path, records)
     assert [i for i in got.get("not_checked", []) if i["check"] == "gradients"] == want
     assert got["kind_checks"]["grad_spike"]["value"] == built["kind_checks"]["grad_spike"]["value"] == "unavailable"
+
+
+def _shard_run(model: nn.Module, *, copies: bool) -> list[dict]:
+    """auto_step=False, as the guide's Megatron block: an inner torch optimizer that holds, for each weight, either
+    a view of a part of the weight's own storage (the distributed optimizer's float32 shard,
+    `model_param.detach().view(-1)[start:end]` at `distrib_optimizer.py` line 629) or a float32 copy of it (the
+    mixed-precision optimizer's main parameter), its gradient taken from main_grad as Megatron copies it."""
+    params = list(model.parameters())
+    flat = _megatron_buffer(params)
+    held = [p.detach().clone() if copies else p.detach().view(-1)[: max(1, p.numel() // 2)] for p in params]
+    opt = torch.optim.SGD(held, lr=1e-2)
+    sink = tensorquill.MemorySink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, auto_step=False,
+                                   heartbeat_seconds=None)
+        torch.manual_seed(1)
+        for _ in range(STEPS):
+            model(torch.randn(8, 4)).pow(2).mean().backward()
+            for p, h in zip(params, held):
+                h.grad = p.main_grad.reshape(-1)[: h.numel()].reshape(h.shape).clone()
+            opt.step()
+            if copies:
+                with torch.no_grad():
+                    for p, h in zip(params, held):
+                        p.copy_(h)
+            session.step()
+            opt.zero_grad()
+            flat.zero_()
+        session.close()
+    return [r for r in sink.records if "step" in r]
+
+
+def test_an_optimizer_holding_shards_of_the_weights_is_found_without_the_wrapper():
+    # A model of float32 weights given to init without Megatron's wrapper carries no mark and no ddp_config. The
+    # optimizer that steps holds views of parts of the weights' own storage, as the distributed optimizer's float32
+    # shards are: the global optimizer hook sees it step, and no main_grad is read.
+    records = _shard_run(_net(), copies=False)
+    assert all(r["grad_norms"] == {} for r in records)
+    named = {name: why for r in records for name, why in (r.get("grads_not_read") or {}).items()}
+    assert named == {name: MIXED for name in TRAINED + UNUSED}
+    assert build_evidence(records)["kind_checks"]["grad_spike"]["value"] == "unavailable"
+
+
+def test_an_optimizer_holding_copies_of_the_weights_is_read_as_before():
+    # The mixed-precision optimizer's float32 copies share no storage with the weights: main_grad is read.
+    records = _shard_run(_net(), copies=True)
+    assert all(set(r["grad_norms"]) == set(TRAINED + UNUSED) for r in records)
+    assert not any(r.get("grads_not_read") for r in records)
