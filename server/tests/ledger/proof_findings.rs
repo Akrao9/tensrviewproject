@@ -138,18 +138,31 @@ async fn twenty_thousand_findings_keep_each_entry_and_the_state_near_one_append(
         let bytes = crate::support::bytes_of(double.as_ref(), &object_store::path::Path::from(name.as_str())).await;
         largest = largest.max(bytes.len());
     }
-    assert!(largest < 3 * one_batch, "largest entry {largest} bytes, one append's findings {one_batch}");
+    assert!(
+        largest < 3 * one_batch,
+        "largest entry {largest} bytes, one append's findings {one_batch}"
+    );
     let first: f64 = times[..5].iter().sum();
     let last: f64 = times[35..].iter().sum();
-    assert!(last < 4.0 * first + 0.05, "appends grew from {first:.4} s to {last:.4} s (5 each)");
+    assert!(
+        last < 4.0 * first + 0.05,
+        "appends grew from {first:.4} s to {last:.4} s (5 each)"
+    );
     let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
-    assert!(reopened.state().findings.len() <= 1_500, "{}", reopened.state().findings.len());
+    assert!(
+        reopened.state().findings.len() <= 1_500,
+        "{}",
+        reopened.state().findings.len()
+    );
     assert_eq!(reopened.state().totals.findings.dropped, 20_000);
     let entries = names.len();
     let mut reopened = reopened;
     for at in 0..40 {
         let appended = reopened.append(batch(at)).await.unwrap();
-        assert!(matches!(appended, tensorquill_server::ledger::Appended::Unchanged { .. }), "{appended:?}");
+        assert!(
+            matches!(appended, tensorquill_server::ledger::Appended::Unchanged { .. }),
+            "{appended:?}"
+        );
     }
     let after = crate::support::names_under(double.as_ref(), "root/runs/r/rank=0/attempt=1/ledger").await;
     assert_eq!(after.len(), entries);
@@ -187,7 +200,10 @@ async fn a_ledger_whose_checkpoints_hold_every_finding_still_dedupes() {
         })
         .await
         .unwrap();
-    assert!(matches!(appended, tensorquill_server::ledger::Appended::Unchanged { .. }), "{appended:?}");
+    assert!(
+        matches!(appended, tensorquill_server::ledger::Appended::Unchanged { .. }),
+        "{appended:?}"
+    );
 }
 
 /// A gzip member's line count, fixed by the first batch that names it (decided Dec 5, 2026), is kept in
@@ -237,7 +253,10 @@ async fn an_unreadable_object_is_named_and_passed_over_at_open_and_by_orphans() 
         .unwrap();
     let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
     assert!(ledger.state().adopt.is_empty());
-    assert_eq!(ledger.state().unreadable, vec!["part-00000000-00000004.parquet".to_string()]);
+    assert_eq!(
+        ledger.state().unreadable,
+        vec!["part-00000000-00000004.parquet".to_string()]
+    );
     ledger.append(Additions::default()).await.unwrap();
     let (orphans, unreadable) = ledger.orphans_and_unreadable().await.unwrap();
     assert!(orphans.is_empty());

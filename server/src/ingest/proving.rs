@@ -1370,7 +1370,7 @@ impl Ingest {
             let held = proofs.attempts.get_mut(&attempt).expect("listed above");
             let additions = held.pending.clone();
             match held.ledger.append(additions).await {
-                Ok(Appended::Written { .. }) => {
+                Ok(Appended::Written { .. } | Appended::Unchanged { .. }) => {
                     held.pending = Additions::default();
                     proofs.touch(attempt);
                 }

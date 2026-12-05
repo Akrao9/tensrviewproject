@@ -18,17 +18,24 @@
 //! A checkpoint adds `"prev"` (the previous checkpoint's number, `null` for the first) and `"totals"`:
 //! `{"part":{"files":f,"rows":r,"bytes":b,"first":i,"last":j},"scalars":{...}}` over every file listed.
 //!
-//! A **delta** holds only what it adds. A **checkpoint** holds receipts, unplaced ranges and findings whole (ranges
-//! joined where they adjoin or overlap) and the totals, but only the **files listed since the previous checkpoint**
-//! (those of the deltas between, and its own): every file is read on demand by walking `prev`
+//! A **delta** holds only what it adds. A **checkpoint** holds receipts (with `receipt_lines` and `member_lines`, a
+//! gzip member taken in part) and unplaced ranges whole (ranges joined where they adjoin or overlap) and the totals
+//! (files by family, findings by kind), but only the **files listed and the findings recorded since the previous
+//! checkpoint** (those of the deltas between, and its own; findings so since Dec 5, 2026): every file and finding is
+//! read on demand by walking `prev` ([`Ledger::all_findings`] for findings)
 //! ([`Ledger::all_files`]). Until the review of Dec 5, 2026 a checkpoint held every file, so one-part appends wrote
 //! bytes that grew with the square of the parts (100.8 MB for a state of 2.4 MB at 20,000 parts); now they grow with
 //! the run. A file's `key` is its name within the attempt's folder; `"adopted": true` marks a file taken from the
 //! store rather than written through an entry. `folds`: for a checkpoint, the highest entry it folds in (`n - 1`);
 //! for a delta, the checkpoint it extends, so that a reader of the newest entry knows which one to read.
 //!
-//! **Limit.** Findings are folded whole into every checkpoint: a run with very many conflicts grows each checkpoint,
-//! and the bytes written grow with findings times checkpoints. Not solved in wave 1.
+//! **Findings** are deduplicated by a 16-byte digest of each ([`digest`]), held for every finding recorded (the older
+//! checkpoints' read once, at the first append that adds findings), never the findings themselves; additions that
+//! hold only what the ledger has write no entry ([`Appended::Unchanged`]). Until Dec 5, 2026 every checkpoint held every
+//! finding, and the state held them all: such a ledger opens and dedupes the same way. Measured in memory on an Apple
+//! M1 Pro, Dec 5, 2026: 20,000 findings in 40 appends of 500 wrote no entry over three appends' findings
+//! (`tests/ledger/proof_findings.rs`). An object of the attempt that cannot be read is passed over by the first open
+//! and by [`Ledger::orphans_and_unreadable`], named, not adopted.
 //!
 //! **When a checkpoint is written.** Entry 1 is always one, and so is the first entry of an attempt stored before the
 //! ledger. Otherwise an append is a checkpoint when 256 entries ([`CHECKPOINT_EVERY`]) would otherwise lie between the
@@ -181,11 +188,42 @@ pub struct KindTotals {
     pub last: Option<i64>,
 }
 
-/// The totals of every file listed, by family: what a checkpoint holds in place of the whole file list.
+/// The count of every finding recorded, by kind (lane S2, Dec 5, 2026): a checkpoint holds only the findings since the
+/// previous one, so these say how many there are in all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingTotals {
+    #[serde(default)]
+    pub conflict: u64,
+    #[serde(default)]
+    pub gap: u64,
+    #[serde(default)]
+    pub late: u64,
+    #[serde(default)]
+    pub unproven: u64,
+    #[serde(default)]
+    pub dropped: u64,
+}
+
+impl FindingTotals {
+    fn add(&mut self, kind: FindingKind) {
+        match kind {
+            FindingKind::Conflict => self.conflict += 1,
+            FindingKind::Gap => self.gap += 1,
+            FindingKind::Late => self.late += 1,
+            FindingKind::Unproven => self.unproven += 1,
+            FindingKind::Dropped => self.dropped += 1,
+        }
+    }
+}
+
+/// The totals of every file listed, by family, and of every finding, by kind: what a checkpoint holds in place of the
+/// whole lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
     pub part: KindTotals,
     pub scalars: KindTotals,
+    #[serde(default)]
+    pub findings: FindingTotals,
 }
 
 impl Totals {
@@ -257,6 +295,9 @@ pub struct Additions {
     /// Receipts of single lines of a gzip member, `[start, end, line]` by source (lane S2): a member taken in part.
     /// A line covered by a receipt of its whole member is dropped.
     pub receipt_lines: BTreeMap<String, Vec<[i64; 3]>>,
+    /// The line counts of gzip members taken in part, `[start, end, lines]` by source; one covered by a receipt of its
+    /// whole member is dropped.
+    pub member_lines: BTreeMap<String, Vec<[i64; 3]>>,
     pub unplaced: Vec<[i64; 2]>,
     pub findings: Vec<Finding>,
 }
@@ -276,6 +317,9 @@ pub enum Appended {
     /// Entry `n` is another writer's: nothing of the additions is published, and this handle publishes nothing
     /// more for the attempt (every later append answers the same without writing).
     LostRace { n: u64, winner: Writer },
+    /// The additions held nothing the ledger had not (findings already recorded, files already listed): no entry is
+    /// written, and `n` is the newest entry, which holds them already (lane S2, Dec 5, 2026).
+    Unchanged { n: u64 },
 }
 
 /// The state of an attempt's ledger as of its newest entry.
@@ -292,8 +336,14 @@ pub struct LedgerState {
     pub receipts: BTreeMap<String, Vec<[i64; 2]>>,
     /// Receipts of single lines by source ID, sorted, once each, none covered by a receipt in `receipts`.
     pub receipt_lines: BTreeMap<String, Vec<[i64; 3]>>,
+    /// The line count of each gzip member taken in part, `[start, end, lines]` by source, fixed by the first batch that
+    /// named it; gone once a receipt of the whole member covers it.
+    pub member_lines: BTreeMap<String, Vec<[i64; 3]>>,
     pub unplaced: Vec<[i64; 2]>,
-    /// The findings, in the order they were added.
+    /// The findings of the newest checkpoint (those added since the checkpoint before it) and of the deltas after it,
+    /// in the order they were added: **not every finding** once there is more than one checkpoint (since Dec 5, 2026;
+    /// [`Ledger::all_findings`] reads every one, [`Totals::findings`] counts them). A ledger written before then holds
+    /// every finding in each checkpoint, and is read the same way.
     pub findings: Vec<Finding>,
     /// The newest entry's number; 0 when there is none.
     pub last: u64,
@@ -307,6 +357,10 @@ pub struct LedgerState {
     /// The parts and scalars objects of an attempt that has no entry (a store from before the ledger), in key order,
     /// marked adopted: the first entry, a checkpoint, lists them. Empty once an entry exists.
     pub adopt: Vec<FileEntry>,
+    /// The objects of an attempt with no entry that could not be read as a part or scalars object (fetched, but not
+    /// readable: not Parquet, or no key column), by name: not adopted, so that the attempt's ledger goes on; a caller
+    /// records each as a finding `unproven` (lane S2, Dec 5, 2026).
+    pub unreadable: Vec<String>,
 }
 
 /// One entry as stored.
@@ -329,6 +383,8 @@ struct Entry {
     receipts: BTreeMap<String, Vec<[i64; 2]>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     receipt_lines: BTreeMap<String, Vec<[i64; 3]>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    member_lines: BTreeMap<String, Vec<[i64; 3]>>,
     #[serde(default)]
     unplaced: Vec<[i64; 2]>,
     #[serde(default)]
@@ -396,6 +452,43 @@ fn settle_all_lines(lines: &mut BTreeMap<String, Vec<[i64; 3]>>, receipts: &BTre
     lines.retain(|_, held| !held.is_empty());
 }
 
+/// Whether `error` is of an object that was fetched and cannot be read (not Parquet, a footer or column that does
+/// not parse, no key column): no `object_store` error anywhere in its chain. A failure to fetch (the store down, a
+/// timeout, a missing object) is not: it is to be tried again (lane S2, Dec 5, 2026).
+pub fn is_unreadable(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = at {
+        if error.downcast_ref::<object_store::Error>().is_some() {
+            return false;
+        }
+        at = error.source();
+    }
+    true
+}
+
+/// A finding's digest for deduplication (lane S2, Dec 5, 2026): the first 16 bytes of SHA-256 over its kind, attempt,
+/// key, place, hashes, file and reason, as one JSON text, so that the ledger holds 16 bytes a finding in memory, not
+/// the finding.
+pub fn digest(finding: &Finding) -> [u8; 16] {
+    let text = serde_json::json!([
+        finding.kind,
+        finding.attempt,
+        finding.step,
+        finding.seq,
+        finding.place,
+        finding.source_id,
+        finding.sent_sha256,
+        finding.stored_sha256,
+        finding.file,
+        finding.reason,
+    ])
+    .to_string();
+    let full = crate::proof::sha256(text.as_bytes());
+    let mut digest = [0u8; 16];
+    digest.copy_from_slice(&full[..16]);
+    digest
+}
+
 /// One attempt's ledger, opened by one writer.
 pub struct Ledger {
     storage: Storage,
@@ -410,7 +503,12 @@ pub struct Ledger {
     /// deltas after the newest checkpoint start.
     window: HashMap<String, usize>,
     since: usize,
-    seen: HashSet<Finding>,
+    /// A digest of every finding recorded (`digest`), for deduplication without holding the findings; complete once
+    /// the older checkpoints' findings were read (`load_seen`), done at the first append that adds findings.
+    seen: HashSet<[u8; 16]>,
+    seen_complete: bool,
+    /// Where in `state.findings` the findings of the deltas after the newest checkpoint start.
+    findings_since: usize,
     /// The bytes of the newest checkpoint, and of the deltas written after it.
     checkpoint_bytes: u64,
     deltas_bytes: u64,
@@ -449,6 +547,8 @@ impl Ledger {
             window: HashMap::new(),
             since: 0,
             seen: HashSet::new(),
+            seen_complete: false,
+            findings_since: 0,
             checkpoint_bytes: 0,
             deltas_bytes: 0,
             lost: None,
@@ -464,7 +564,10 @@ impl Ledger {
         numbers.sort_unstable();
         numbers.dedup();
         let Some(&newest) = numbers.last() else {
-            ledger.state.adopt = ledger.stored_files().await?;
+            let (adopt, unreadable) = ledger.stored_files().await?;
+            ledger.state.adopt = adopt;
+            ledger.state.unreadable = unreadable;
+            ledger.seen_complete = true;
             return Ok(ledger);
         };
         if newest == u64::MAX {
@@ -531,6 +634,8 @@ impl Ledger {
         for (entry, size) in entries {
             ledger.take(entry, size);
         }
+        // The newest checkpoint is the first: every finding is in the state, and so in `seen`.
+        ledger.seen_complete = ledger.state.prev.is_none();
         Ok(ledger)
     }
 
@@ -587,6 +692,40 @@ impl Ledger {
         Ok(entry)
     }
 
+    /// Reads the findings of the checkpoints before the newest into `seen` (their digests only), so that a finding
+    /// recorded before them is not recorded again: once, at the first append that adds findings.
+    async fn load_seen(&mut self) -> Result<(), Error> {
+        for n in self.older_checkpoints().await? {
+            let (entry, _) = self.read_entry(n).await?;
+            self.seen.extend(entry.findings.iter().map(digest));
+        }
+        self.seen_complete = true;
+        Ok(())
+    }
+
+    /// Every finding the ledger holds, once each, in the order recorded: the older checkpoints' by walking `prev`,
+    /// then the state's. Reads each older checkpoint once.
+    pub async fn all_findings(&self) -> Result<Vec<Finding>, Error> {
+        let mut chain = self.older_checkpoints().await?;
+        chain.reverse();
+        let mut seen = HashSet::new();
+        let mut all = Vec::new();
+        for n in chain {
+            let (entry, _) = self.read_entry(n).await?;
+            for finding in entry.findings {
+                if seen.insert(digest(&finding)) {
+                    all.push(finding);
+                }
+            }
+        }
+        for finding in &self.state.findings {
+            if seen.insert(digest(finding)) {
+                all.push(finding.clone());
+            }
+        }
+        Ok(all)
+    }
+
     /// The checkpoints before the newest, newest first, by walking `prev`.
     async fn older_checkpoints(&self) -> Result<Vec<u64>, Error> {
         let mut chain = Vec::new();
@@ -612,6 +751,9 @@ impl Ledger {
         let at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
+        if !additions.findings.is_empty() && !self.seen_complete {
+            self.load_seen().await?;
+        }
         loop {
             if let Some((n, winner)) = &self.lost {
                 return Ok(Appended::LostRace {
@@ -626,7 +768,12 @@ impl Ledger {
                     self.entry_path(last)
                 )
             })?;
-            let (entry, bytes) = self.make_entry(n, at_ms, &additions)?;
+            let (entry, bytes, adds_nothing) = self.make_entry(n, at_ms, &additions)?;
+            // Additions that held something, all of it held already: nothing is written (an empty append still writes
+            // an entry, as before).
+            if adds_nothing && additions != Additions::default() {
+                return Ok(Appended::Unchanged { n: last });
+            }
             let size = bytes.len() as u64;
             let path = self.entry_path(n);
             if self.storage.create_ledger_entry(&path, Bytes::from(bytes)).await? {
@@ -663,6 +810,12 @@ impl Ledger {
     /// are looked for in the older checkpoints, walking `prev` until all are found or the chain ends (at worst every
     /// checkpoint read once), and each orphan's footer is read.
     pub async fn orphans(&self) -> Result<Vec<FileEntry>, Error> {
+        Ok(self.orphans_and_unreadable().await?.0)
+    }
+
+    /// [`Ledger::orphans`], and the names of the unlisted objects that could not be read (fetched, but not readable:
+    /// [`is_unreadable`]), passed over rather than failing (lane S2, Dec 5, 2026); a failure to fetch is still an error.
+    pub async fn orphans_and_unreadable(&self) -> Result<(Vec<FileEntry>, Vec<String>), Error> {
         let listed = self.storage.list_folder(&self.attempt_dir).await?;
         let stored: Vec<&ObjectMeta> = listed
             .iter()
@@ -676,7 +829,7 @@ impl Ledger {
             && self.window.len() == self.state.files.len()
             && self.window.keys().all(|key| names.contains(key.as_str()))
         {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let adopt: HashSet<&str> = self.state.adopt.iter().map(|file| file.key.as_str()).collect();
         let mut unlisted: BTreeMap<String, &ObjectMeta> = stored
@@ -702,14 +855,19 @@ impl Ledger {
             }
         }
         let mut orphans = Vec::new();
-        for meta in unlisted.into_values() {
-            orphans.push(self.describe(meta).await?);
+        let mut unreadable = Vec::new();
+        for (name, meta) in unlisted {
+            match self.describe(meta).await {
+                Ok(file) => orphans.push(file),
+                Err(error) if is_unreadable(error.as_ref()) => unreadable.push(name),
+                Err(error) => return Err(error),
+            }
         }
-        Ok(orphans)
+        Ok((orphans, unreadable))
     }
 
     /// The entry `n`, as it would be written now: a delta of what the additions add, or a checkpoint when one is due.
-    fn make_entry(&self, n: u64, at_ms: i64, additions: &Additions) -> Result<(Entry, Vec<u8>), Error> {
+    fn make_entry(&self, n: u64, at_ms: i64, additions: &Additions) -> Result<(Entry, Vec<u8>, bool), Error> {
         let mut receipts = additions.receipts.clone();
         receipts.retain(|_, ranges| !ranges.is_empty());
         for ranges in receipts.values_mut() {
@@ -748,13 +906,26 @@ impl Ledger {
                 }
             }
         }
-        let mut new_findings = HashSet::new();
+        let mut new_findings: HashSet<[u8; 16]> = HashSet::new();
         let findings: Vec<Finding> = additions
             .findings
             .iter()
-            .filter(|finding| !self.seen.contains(*finding) && new_findings.insert((*finding).clone()))
+            .filter(|finding| {
+                let digest = digest(finding);
+                !self.seen.contains(&digest) && new_findings.insert(digest)
+            })
             .cloned()
             .collect();
+        // Member line counts: those this entry adds, none the state holds or a range covers.
+        let mut member_lines = additions.member_lines.clone();
+        for (source, members) in member_lines.iter_mut() {
+            settle_lines(members, receipts.get(source));
+            settle_lines(members, self.state.receipts.get(source));
+            if let Some(held) = self.state.member_lines.get(source) {
+                members.retain(|member| !held.iter().any(|known| known[0] == member[0] && known[1] == member[1]));
+            }
+        }
+        member_lines.retain(|_, members| !members.is_empty());
         let delta = Entry {
             ledger: LEDGER_VERSION,
             n,
@@ -767,16 +938,23 @@ impl Ledger {
             files,
             receipts,
             receipt_lines,
+            member_lines,
             unplaced,
             findings,
         };
         let delta_bytes = serde_json::to_vec(&delta)?;
+        let adds_nothing = delta.files.is_empty()
+            && delta.receipts.is_empty()
+            && delta.receipt_lines.is_empty()
+            && delta.member_lines.is_empty()
+            && delta.unplaced.is_empty()
+            && delta.findings.is_empty();
         let due = self.state.checkpoint == 0
             || !self.state.adopt.is_empty()
             || n - self.state.checkpoint >= CHECKPOINT_EVERY
             || self.deltas_bytes + delta_bytes.len() as u64 > self.checkpoint_bytes.max(DELTAS_FLOOR_BYTES);
         if !due {
-            return Ok((delta, delta_bytes));
+            return Ok((delta, delta_bytes, adds_nothing));
         }
         // The files since the previous checkpoint: those taken from the store first, then the deltas' since the newest
         // checkpoint, then this entry's.
@@ -817,8 +995,21 @@ impl Ledger {
         let mut unplaced = self.state.unplaced.clone();
         unplaced.extend_from_slice(&delta.unplaced);
         join(&mut unplaced);
-        let mut findings = self.state.findings.clone();
+        let mut member_lines = self.state.member_lines.clone();
+        for (source, members) in &delta.member_lines {
+            member_lines
+                .entry(source.clone())
+                .or_default()
+                .extend_from_slice(members);
+        }
+        settle_all_lines(&mut member_lines, &receipts);
+        // The findings since the previous checkpoint: the deltas' since the newest checkpoint, then this entry's; the
+        // older ones are read by walking `prev` (`all_findings`), and the totals count them all.
+        let mut findings = self.state.findings[self.findings_since.min(self.state.findings.len())..].to_vec();
         findings.extend_from_slice(&delta.findings);
+        for finding in &delta.findings {
+            totals.findings.add(finding.kind);
+        }
         let checkpoint = Entry {
             kind: EntryKind::Checkpoint,
             folds: n - 1,
@@ -827,12 +1018,13 @@ impl Ledger {
             files,
             receipts,
             receipt_lines,
+            member_lines,
             unplaced,
             findings,
             ..delta
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
-        Ok((checkpoint, bytes))
+        Ok((checkpoint, bytes, adds_nothing))
     }
 
     /// Takes a written or read entry of `size` bytes into the state.
@@ -842,9 +1034,11 @@ impl Ledger {
                 self.state.totals = entry.totals.unwrap_or_default();
                 self.state.receipts = entry.receipts;
                 self.state.receipt_lines = entry.receipt_lines;
+                self.state.member_lines = entry.member_lines;
                 self.state.unplaced = entry.unplaced;
-                self.seen = entry.findings.iter().cloned().collect();
+                self.seen.extend(entry.findings.iter().map(digest));
                 self.state.findings = entry.findings;
+                self.findings_since = self.state.findings.len();
                 self.window = HashMap::new();
                 for (at, file) in entry.files.iter().enumerate() {
                     self.window.entry(file.key.clone()).or_insert(at);
@@ -874,15 +1068,22 @@ impl Ledger {
                 for (source, lines) in entry.receipt_lines {
                     self.state.receipt_lines.entry(source).or_default().extend(lines);
                 }
+                for (source, members) in entry.member_lines {
+                    self.state.member_lines.entry(source).or_default().extend(members);
+                }
                 if lines_or_ranges && !self.state.receipt_lines.is_empty() {
                     settle_all_lines(&mut self.state.receipt_lines, &self.state.receipts);
+                }
+                if !self.state.member_lines.is_empty() {
+                    settle_all_lines(&mut self.state.member_lines, &self.state.receipts);
                 }
                 if !entry.unplaced.is_empty() {
                     self.state.unplaced.extend_from_slice(&entry.unplaced);
                     join(&mut self.state.unplaced);
                 }
                 for finding in entry.findings {
-                    if self.seen.insert(finding.clone()) {
+                    if self.seen.insert(digest(&finding)) {
+                        self.state.totals.findings.add(finding.kind);
                         self.state.findings.push(finding);
                     }
                 }
@@ -969,16 +1170,22 @@ impl Ledger {
     }
 
     /// Every part and scalars object in the attempt's folder, described and marked adopted, in key order.
-    async fn stored_files(&self) -> Result<Vec<FileEntry>, Error> {
+    async fn stored_files(&self) -> Result<(Vec<FileEntry>, Vec<String>), Error> {
         let listed = self.storage.list_folder(&self.attempt_dir).await?;
         let mut files = Vec::new();
+        let mut unreadable = Vec::new();
         for meta in &listed {
-            if self.stored_name(&meta.location).is_some() {
-                files.push(self.describe(meta).await?);
+            if let Some(name) = self.stored_name(&meta.location) {
+                match self.describe(meta).await {
+                    Ok(file) => files.push(file),
+                    Err(error) if is_unreadable(error.as_ref()) => unreadable.push(name.to_string()),
+                    Err(error) => return Err(error),
+                }
             }
         }
         files.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(files)
+        unreadable.sort();
+        Ok((files, unreadable))
     }
 
     /// A stored part or scalars object as an entry lists it when it is taken from the store (`adopted`): its rows
