@@ -46,6 +46,11 @@ until the server is upgraded. A protocol 4 server started on a store that holds 
 reads them without their layers, MoE statistics and scalar-only records: once a store holds
 protocol 5 parts, keep the server and the package at protocol 5 or later.
 
+Since protocol 8 (Dec 5, 2026) the same holds one step on: a sender of protocols 5 to 7 (batch metadata
+version 1 or 2) streams to this server and its batches are stored as sent, with no hash or place, so a
+replay of its rows is compared row by row; a server of protocol 7 or before refuses a protocol 8 sender's
+batch metadata version 3 and stores nothing, and the sender does not fall back to an older version.
+
 **No detectors in the server.** Since Nov 30, 2026 (protocol 6) the detectors run in Python only, in
 the judge that `python -m tensorquill serve` runs beside this server: it reads the stored parts,
 judges each rank, and hands the server each rank's report and the run's cross-rank object over the
@@ -74,7 +79,8 @@ the others in `missing_ranks_omitted` (absent when none is left out), and the ru
 
 At the store root the server keeps `store.json`, which names the store with a random ID written
 once, by the first server to find none. Every acknowledgement carries it,
-`{"end_byte_offset": N, "store_id": "..."}`, so a sender can tell a store wiped and made again
+`{"end_byte_offset": N, "store_id": "..."}` (and since protocol 8 `verdicts`, `ledger` and `ledgers`: "The
+ledger", below), so a sender can tell a store wiped and made again
 behind the same address from the one its saved offset belongs to; a restarted server, and any
 other address that reaches the same store, return the same ID. Do not copy `store.json` from one
 store to another.
@@ -90,6 +96,45 @@ steps/s to 8,500 to 9,300 (acknowledgements 44 to 51 ms at the median and 125 to
 before, 110 to 118 ms and 2.0 to 2.9 s after), and one rank alone from 8,900 to 9,500 steps/s (3.8
 ms an acknowledgement) to 3,500 to 3,800 (11.5 to 12.3 ms). Linux was not measured. S3 and GCS are
 not affected.
+
+**The ledger** (since Dec 5, 2026, protocol 8). For each run, rank and attempt the server keeps a numbered record
+of what it stored and what it found, `runs/<run_id>/rank=<r>/attempt=<a>/ledger/<n:020>.json`, `n` from 1,
+zero-padded so that a listing's order is the entries' order. Each entry is created once (create-only, as parts
+are), never rewritten or deleted, and written before the acknowledgement of the rows it records. An entry holds
+the files stored (`files`: each part or scalars object's name, kind, first and last step or `seq`, rows, bytes,
+and whether it has the hash column), the byte ranges of each source file received (`receipts`, by `source_id`,
+with `receipt_lines` and `member_lines` for a gzip member taken in part), the ranges of senders that send no
+places (`unplaced`), the `findings`, and its `writer` (the server process's token, the store's ID and the
+handle that wrote it). Most entries are a **delta**, holding only what it adds; a **checkpoint** (entry 1, and then
+at least one in 256 entries, or sooner when the deltas since the last one outgrow it) holds the receipts and
+unplaced ranges whole, `totals` (files by family, findings by kind) and `prev`, the previous checkpoint, with the
+files and findings since that one. A batch that records nothing new writes no entry.
+
+A **finding** is a record the store does not hold as it was sent: `conflict` (its key stored with another hash or
+place), `gap` (not stored though its place lies inside a range received), `late` (not stored, at or below the
+stored steps and outside every range received), `unproven` (it cannot be compared with what is stored, or a stored
+object cannot be read) and `dropped` (a row of a version 3 batch that could not be stored, with the key it
+lacked). Each names its source, place, attempt and step, and for a conflict both hashes and the stored file. Every
+record of an acknowledgement is counted under one of seven kinds in its `verdicts` (`stored`, `replayed` and the
+five above), with `ledger`, the entry written (null when none was), and `ledgers` (`{attempt: entry}`) when more than
+one attempt was touched. The SDK's README says what a sender does with them ("What the server proves about an
+upload"). An attempt stored before the ledger is taken as it is: its first entry lists its parts as `adopted`, with
+no check of their hashes.
+
+Parts written by a sender of protocol 8 and by the folder route carry five more columns: `record_sha256`
+(FixedSizeBinary(32), the SHA-256 of the record's line without its newline) and the record's place in its file,
+`source_start`, `source_end` (Int64), `source_line` and `source_lines` (Int32). Parts from older senders have
+none, and their replays are compared row by row.
+
+Its cost on a local store is one synced ledger entry for each part stored: measured on an Apple M-series SSD on
+Dec 5, 2026, 100,000 rows sent in 500-row batches on loopback were stored at 21 to 28 thousand rows a second with
+sync, against 41 to 47 thousand before the ledger, about 11 ms an entry. What a rank holds in memory for the proof,
+beside its buffered rows: per attempt seen, its ledger's state (the files of at most 256 entries, and the receipts,
+unplaced ranges and findings whole) and the names and ranges of the attempt's stored objects once listed; the
+proofs of at most two stored objects read (key, hash and place, about 120 bytes a row: about 60 KB for a part of 500
+rows, an estimate); the decoded rows of one object only while one batch's comparisons run; and, per row judged
+against rows not yet stored, its key, hashes and place (and a copy of the row when a side has no hash), charged to
+the ingest quota.
 
 The ID is written with a create that fails if the file already exists, so servers that start at
 once on an empty store agree on one. Local disk and GCS always support that, and so does S3 unless
