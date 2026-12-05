@@ -1,13 +1,16 @@
 """What the judge's PUTs and the trigger's webhook POST do behind an HTTP proxy: the judge never goes through one, by
 design; the trigger goes through the one urllib finds in the environment.
 
-Lane X of the first release's small items (Dec 4, 2026). What was read, on Dec 4, 2026, in Python's documentation and
-the source of the installed Python (3.12; the same in 3.10's): http.client.HTTPConnection opens a socket to the host
-it is given and reads no environment variable; urllib.request.build_opener adds a ProxyHandler, which takes its
-proxies from urllib.request.getproxies() when the opener is built (every <scheme>_proxy variable, in either case, the
-lower-case one winning; on macOS and Windows, when no such variable is set, the system's proxy settings) and leaves a
-host out when no_proxy (either case) names it as a suffix or is "*". An http:// URL is sent to the proxy whole, as an
-absolute-form request; an https:// one through a CONNECT tunnel.
+Lane X of the first release's small items (Dec 4, 2026). What was read, on Dec 4, 2026, in the source of the
+installed Python 3.12 (urllib/request.py, http/client.py) and of CPython's 3.10 branch on GitHub (Lib/urllib/request.py,
+whose getproxies_environment and proxy_bypass_environment are the same): http/client.py reads no environment variable,
+so HTTPConnection connects to the host it is given; urllib.request.build_opener adds a ProxyHandler, which takes its
+proxies from urllib.request.getproxies() when the opener is built: every <scheme>_proxy variable, in either case, the
+lower-case one winning when both are set, and only when none is set the system's settings (SystemConfiguration on macOS,
+the registry on Windows). A host is left out when the whole of no_proxy (either case) is "*", or when one of its
+entries is the host or a domain above it (matched at a dot: unlike gRPC's, "remote.invalid" does not cover
+"tensorquill-remote.invalid"). An http:// URL is sent to the proxy whole, as an absolute-form request; an https:// one
+through a CONNECT tunnel.
 
 Measured with pyarrow 26.0.1 and Python 3.12 on an Apple M1 Pro (macOS), Dec 2026, against the real server binary
 and the tests' own proxy (connect_proxy.py). The trigger runs in a child process with no proxy variable but the one
