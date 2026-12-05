@@ -60,6 +60,34 @@ async fn read_folder(records: &Path, store: &Path, offsets: &Path, bytes: u64) {
     flusher.abort();
 }
 
+/// A gzip member of no text (a `gzip` tool's, between two of records) is a unit with no line: skipped whole, so
+/// the batch's places still tile its bytes and the records after it are stored.
+#[tokio::test]
+async fn a_gzip_file_with_an_empty_member_is_read_through() {
+    use std::io::Write;
+    let gz = |text: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text).unwrap();
+        encoder.finish().unwrap()
+    };
+    let records = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let source = Source::plain((0..4).map(|n| step(n, 0.5)).collect());
+    let mut bytes = gz(&source.lines[..2].concat());
+    bytes.extend(gz(b""));
+    bytes.extend(gz(&source.lines[2..].concat()));
+    std::fs::write(records.path().join(format!("{RUN}.rank0.jsonl.gz")), &bytes).unwrap();
+    read_folder(
+        records.path(),
+        store.path(),
+        &store.path().join("offsets"),
+        bytes.len() as u64,
+    )
+    .await;
+    let stored: Vec<String> = objects(store.path(), ATTEMPT);
+    assert_eq!(stored, vec!["part-00000000-00000003.parquet".to_string()]);
+}
+
 #[tokio::test]
 async fn a_file_read_again_is_replayed_and_a_changed_value_is_a_conflict() {
     let records = tempfile::tempdir().unwrap();

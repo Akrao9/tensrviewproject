@@ -563,6 +563,12 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_that_claims_more_lines_than_it_has_is_refused_without_holding_them() {
+        let refused = check_tiling([member(0, 50, 0, i32::MAX)], &[], 0, 50).unwrap_err();
+        assert!(refused.contains("not each of 0 to 2147483646 once"), "{refused}");
+    }
+
+    #[test]
     fn skipped_reads_pairs_and_triples_and_refuses_anything_else() {
         let value = serde_json::json!([[0, 5], [5, 9, 2]]);
         assert_eq!(
