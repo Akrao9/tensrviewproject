@@ -192,11 +192,8 @@ async fn rows_still_in_the_buffer_are_compared_in_the_buffer() {
         (found[0]["kind"].clone(), found[0]["step"].clone()),
         (json!("conflict"), json!(2))
     );
-    assert_eq!(
-        found[0].get("file"),
-        None,
-        "a row in the buffer is in no file yet: {found:?}"
-    );
+    // Judged against the buffer, the conflict is recorded once the buffered rows are stored, naming their part.
+    assert_eq!(found[0]["file"], json!("part-00000000-00000004.parquet"), "{found:?}");
 }
 
 #[tokio::test]
@@ -249,4 +246,76 @@ async fn scalar_rows_are_judged_on_their_seq() {
     let mut put = open(&server, true).await;
     let reply = sent(&mut put, &other, 0, 5).await;
     assert_eq!(verdicts(&reply), [0, 4, 1, 0, 0, 0], "{reply}");
+}
+
+/// A gzip member taken in part (lines 0 and 2 sent, line 1 skipped) is receipted line by line, not whole: line 1
+/// sent later, never stored, is late, not a gap; once every line of a member is received its receipt is the
+/// member's range. From the review of lane S2, where the member's whole range was receipted.
+#[tokio::test]
+async fn a_skipped_line_of_a_gzip_member_sent_later_is_late_not_a_gap() {
+    use tensorquill_server::proof::Place;
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = source(3);
+    let source_id = source.source_id();
+    let member = |line: i32| Place {
+        start: 0,
+        end: 50,
+        line,
+        lines: 3,
+    };
+    let row = |i: usize| Row {
+        rec: source.recs[i].clone(),
+        hash: Some(source.hash(i)),
+        place: Some(member(i as i32)),
+    };
+    let mut put = open(&server, true).await;
+    put.send_meta(
+        batch(&[row(0), row(2)]),
+        &v3_metadata(0, 50, &source_id, json!([[0, 50, 1]])),
+    )
+    .await;
+    assert_eq!(verdicts(&put.reply().await.unwrap()), [2, 0, 0, 0, 0, 0]);
+    let entries = ledger_entries(dir.path(), ATTEMPT);
+    assert_eq!(
+        entries.last().unwrap()["receipt_lines"][&source_id],
+        json!([[0, 50, 0], [0, 50, 2]])
+    );
+    assert_eq!(entries.last().unwrap()["receipts"], json!({}));
+    put.send_meta(
+        batch(&[row(1)]),
+        &v3_metadata(0, 50, &source_id, json!([[0, 50, 0], [0, 50, 2]])),
+    )
+    .await;
+    let reply = put.reply().await.unwrap();
+    assert_eq!(
+        verdicts(&reply),
+        [0, 0, 0, 0, 1, 0],
+        "a record never taken is late: {reply}"
+    );
+    // Lines 0 and 2 sent again: replayed, and the member's receipt stays by line, line 1 never received.
+    put.send_meta(
+        batch(&[row(0), row(2)]),
+        &v3_metadata(0, 50, &source_id, json!([[0, 50, 1]])),
+    )
+    .await;
+    assert_eq!(verdicts(&put.reply().await.unwrap()), [0, 2, 0, 0, 0, 0]);
+}
+
+/// The limit of a replay on the Flight route, decided on Dec 5, 2026 (`proof::Verdict`): the server has no line to
+/// hash there, so a row sent again with the stored hash and place and another value reads replayed. It proves that
+/// the sender claims the same line, not that the row sent equals the row stored. Held here so that the limit is
+/// seen, from the review of lane S2; the folder route hashes the line itself (`folder_replay.rs`).
+#[tokio::test]
+async fn a_row_sent_again_with_the_stored_hash_and_another_value_reads_replayed_on_the_flight_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = source(5);
+    let mut put = open(&server, true).await;
+    sent(&mut put, &source, 0, 5).await;
+    let mut rows = source.rows(0..5);
+    rows[2].rec.loss = 0.9; // the value changed, the hash and place as stored
+    put.send_meta(batch(&rows), &source.metadata(0, 5, &[])).await;
+    let reply = put.reply().await.unwrap();
+    assert_eq!(verdicts(&reply), [0, 5, 0, 0, 0, 0], "{reply}");
 }

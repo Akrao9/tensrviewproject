@@ -328,14 +328,23 @@ pub(crate) fn findings(root: &Path, attempt: i64) -> Vec<Value> {
     found
 }
 
-/// The verdicts of an acknowledgement, as `[stored, replayed, conflict, gap, late, unproven]`.
+/// The verdicts of an acknowledgement, as `[stored, replayed, conflict, gap, late, unproven]`; its seventh count,
+/// `dropped`, is read by `dropped` (and must be there).
 pub(crate) fn verdicts(reply: &Value) -> [u64; 6] {
     let verdicts = &reply["verdicts"];
+    dropped(reply);
     ["stored", "replayed", "conflict", "gap", "late", "unproven"].map(|kind| {
         verdicts[kind]
             .as_u64()
             .unwrap_or_else(|| panic!("no {kind} in the verdicts of {reply}"))
     })
+}
+
+/// The seventh count of an acknowledgement's verdicts: the rows of its batches dropped (lane S2, Dec 5, 2026).
+pub(crate) fn dropped(reply: &Value) -> u64 {
+    reply["verdicts"]["dropped"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no dropped in the verdicts of {reply}"))
 }
 
 /// The replies of a stream ended by the client: every acknowledgement to the end.

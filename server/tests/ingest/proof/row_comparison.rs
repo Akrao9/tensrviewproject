@@ -95,28 +95,46 @@ fn protocol_4(recs: &[Rec]) -> RecordBatch {
     .unwrap()
 }
 
+/// Rows of protocol 5's layout against a part of protocol 4's cannot be compared: unproven, changed or not, never
+/// a conflict or a replay. Each is a finding `unproven` (decided Dec 5, 2026, after the review of lane S2, where they
+/// were counted and recorded nowhere), with no stored hash (the part has none), still there after a restart.
 #[tokio::test]
-async fn a_part_without_hashes_in_the_other_layout_is_unproven() {
+async fn a_part_without_hashes_in_the_other_layout_is_unproven_and_recorded() {
     let dir = tempfile::tempdir().unwrap();
-    let server = lane_aa3_support::start(dir.path()).await;
     let source = five(0.5);
-    let batch4 = protocol_4(&source.recs);
-    let mut old = lane_aa3_support::open(&server.address, RUN, 0, batch4.schema()).await;
-    let metadata = json!({"schema_version": 1, "run_id": RUN, "rank": 0, "end_byte_offset": source.starts[5]});
-    old.send_meta(batch4, &metadata.to_string()).await;
-    old.reply().await.unwrap();
-    // Changed or not, rows of protocol 5's layout cannot be compared with protocol 4's: unproven.
     let mut recs = source.recs.clone();
     recs[1].loss = 0.7;
     let changed = Source::plain(recs);
+    {
+        let server = lane_aa3_support::start(dir.path()).await;
+        let batch4 = protocol_4(&source.recs);
+        let mut old = lane_aa3_support::open(&server.address, RUN, 0, batch4.schema()).await;
+        let metadata = json!({"schema_version": 1, "run_id": RUN, "rank": 0, "end_byte_offset": source.starts[5]});
+        old.send_meta(batch4, &metadata.to_string()).await;
+        old.reply().await.unwrap();
+        let mut put = open(&server, true).await;
+        source.send(&mut put, 0, 5).await;
+        let reply = put.reply().await.unwrap();
+        assert_eq!(verdicts(&reply), [0, 0, 0, 0, 0, 5], "{reply}");
+        changed.send(&mut put, 0, 5).await;
+        let reply = put.reply().await.unwrap();
+        assert_eq!(verdicts(&reply), [0, 0, 0, 0, 0, 5], "{reply}");
+    }
+    // Five records sent, then one of them with another hash: six findings, each once.
+    let found = findings(dir.path(), ATTEMPT);
+    assert_eq!(found.len(), 6, "{found:?}");
+    assert!(found
+        .iter()
+        .all(|finding| finding["kind"] == json!("unproven") && finding.get("stored_sha256").is_none()));
+    assert!(found
+        .iter()
+        .all(|finding| finding["file"] == json!("part-00000000-00000004.parquet")));
+    // After a restart the ledger still names them, and the same replay is judged the same, recorded no second time.
+    let server = lane_aa3_support::start(dir.path()).await;
     let mut put = open(&server, true).await;
-    source.send(&mut put, 0, 5).await;
-    let reply = put.reply().await.unwrap();
-    assert_eq!(verdicts(&reply), [0, 0, 0, 0, 0, 5], "{reply}");
     changed.send(&mut put, 0, 5).await;
-    let reply = put.reply().await.unwrap();
-    assert_eq!(verdicts(&reply), [0, 0, 0, 0, 0, 5], "{reply}");
-    assert!(findings(dir.path(), ATTEMPT).is_empty());
+    assert_eq!(verdicts(&put.reply().await.unwrap()), [0, 0, 0, 0, 0, 5]);
+    assert_eq!(findings(dir.path(), ATTEMPT).len(), 6);
 }
 
 /// A version 2 sender against this server, end to end: its batches are stored and acknowledged as before, its

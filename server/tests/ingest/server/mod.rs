@@ -705,6 +705,7 @@ mod keepalive;
 mod keepalive_answer;
 mod ledger_once;
 mod limits;
+mod memory_bounds;
 mod reports;
 mod store_writes;
 mod streams;

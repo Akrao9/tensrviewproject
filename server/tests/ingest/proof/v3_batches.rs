@@ -187,3 +187,121 @@ async fn the_read_api_reads_a_part_with_the_five_columns() {
         );
     }
 }
+
+/// The refusal message a batch refused for good is answered with, then the status that ends the stream: the bytes
+/// are named as refused (`refused`, with the column), and none is acknowledged (`end_byte_offset` stays 0 here).
+async fn refused_as(put: &mut lane_aa3_support::Put) -> (serde_json::Value, tonic::Status) {
+    let said = put.reply().await.expect("the refusal before the status");
+    let status = put.reply().await.expect_err("the stream ends refused");
+    (said, status)
+}
+
+/// A batch's `source_base` (how far its offsets are past the source's bytes) is the sender's number: a negative one,
+/// one above the batch's start, or one whose subtraction overflows (the review of lane S2 found i64::MIN panicked in a
+/// build with overflow checks) refuses the batch with INVALID_ARGUMENT naming it, and nothing is stored.
+#[tokio::test]
+async fn a_source_base_negative_above_the_start_or_out_of_range_is_refused_naming_it() {
+    for base in [i64::MIN, -1, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = lane_aa3_support::start(dir.path()).await;
+        let source = five();
+        let mut metadata: Value = serde_json::from_str(&source.metadata(0, 5, &[])).unwrap();
+        metadata["source_base"] = json!(base);
+        let mut put = open(&server, true).await;
+        put.send_meta(batch(&source.rows(0..5)), &metadata.to_string()).await;
+        let (said, status) = refused_as(&mut put).await;
+        assert_eq!(said["refused"]["column"], json!("source_base"), "{said}");
+        assert_eq!(said["end_byte_offset"], json!(0), "{said}");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(status.message().contains("source_base"), "{}", status.message());
+        assert!(objects(dir.path(), ATTEMPT).is_empty());
+    }
+}
+
+/// A version 3 batch of no rows over a range it does not tile (nothing skipped) is refused like any other: only a
+/// batch that claims no bytes (no start, or a start equal to its end) is taken without the check. From the review
+/// of lane S2, where it was acknowledged to its end.
+#[tokio::test]
+async fn an_empty_version_3_batch_over_a_range_it_does_not_tile_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    let mut put = open(&server, true).await;
+    send_empty(&mut put, &source.metadata(0, 5, &[]));
+    let (said, status) = refused_as(&mut put).await;
+    assert_eq!(said["refused"]["column"], json!("source_start"), "{said}");
+    assert_eq!(said["end_byte_offset"], json!(0), "nothing is acknowledged: {said}");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    // The same range skipped whole tiles, and is acknowledged.
+    let mut put = open(&server, true).await;
+    send_empty(&mut put, &source.metadata(0, 5, &[0, 1, 2, 3, 4]));
+    let reply = put.reply().await.unwrap();
+    assert_eq!(reply["end_byte_offset"], json!(source.starts[5]), "{reply}");
+    assert_eq!(verdicts(&reply), [0; 6]);
+}
+
+/// An empty batch with `metadata` (`FlightDataEncoder` sends nothing for a batch of no rows).
+fn send_empty(put: &mut lane_aa3_support::Put, metadata: &str) {
+    let empty = arrow::record_batch::RecordBatch::new_empty(schema(true));
+    for mut message in arrow_flight::utils::batches_to_flight_data(&empty.schema(), [&empty])
+        .unwrap()
+        .into_iter()
+        .skip(1)
+    {
+        message.app_metadata = metadata.to_string().into();
+        put.push(message);
+    }
+}
+
+/// A row of a version 3 batch that cannot be stored (here its step is null) is dropped as before (RS10), and now
+/// counted in the acknowledgement's seventh count, `dropped`, and recorded as a finding `dropped` with its place,
+/// its hash and the key it lacked; the batch is taken and the stream goes on. From the review of lane S2, where it
+/// was counted nowhere.
+#[tokio::test]
+async fn a_row_dropped_from_a_version_3_batch_is_counted_and_recorded() {
+    use arrow::array::ArrayRef;
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    let whole = batch(&source.rows(0..5));
+    let mut columns: Vec<ArrayRef> = whole.columns().to_vec();
+    columns[4] = std::sync::Arc::new(Int64Array::from(vec![Some(0), Some(1), None, Some(3), Some(4)]));
+    let with_null = arrow::record_batch::RecordBatch::try_new(whole.schema(), columns).unwrap();
+    let mut put = open(&server, true).await;
+    put.send_meta(with_null, &source.metadata(0, 5, &[])).await;
+    let reply = put.reply().await.unwrap();
+    assert_eq!(reply["end_byte_offset"], json!(source.starts[5]), "{reply}");
+    assert_eq!((verdicts(&reply), dropped(&reply)), ([4, 0, 0, 0, 0, 0], 1), "{reply}");
+    let found = findings(dir.path(), ATTEMPT);
+    let place = source.place(2);
+    assert_eq!(
+        found,
+        vec![json!({
+            "kind": "dropped", "source_id": source.source_id(), "place": [place.start, place.end, 0],
+            "attempt": ATTEMPT, "sent_sha256": tensorquill_server::proof::hex(&source.hash(2)), "reason": "step",
+        })]
+    );
+    // The stream goes on.
+    let more = Source::plain((0..7).map(|n| step(n, 0.5)).collect());
+    more.send(&mut put, 5, 7).await;
+    assert_eq!(verdicts(&put.reply().await.unwrap()), [2, 0, 0, 0, 0, 0]);
+}
+
+/// A version 1 or 2 batch has no place: its rows dropped are counted under `dropped` too, and recorded in no
+/// finding (`watchdog.json` counts them as before).
+#[tokio::test]
+async fn a_row_dropped_from_a_version_2_batch_is_counted_without_a_finding() {
+    use arrow::array::ArrayRef;
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    let whole = plain_batch(&source.recs);
+    let mut columns: Vec<ArrayRef> = whole.columns().to_vec();
+    columns[4] = std::sync::Arc::new(Int64Array::from(vec![Some(0), None, Some(2), Some(3), Some(4)]));
+    let with_null = arrow::record_batch::RecordBatch::try_new(whole.schema(), columns).unwrap();
+    let mut put = open(&server, false).await;
+    put.send_meta(with_null, &v2_metadata(0, source.starts[5])).await;
+    let reply = put.reply().await.unwrap();
+    assert_eq!((verdicts(&reply), dropped(&reply)), ([4, 0, 0, 0, 0, 0], 1), "{reply}");
+    assert!(findings(dir.path(), ATTEMPT).is_empty());
+}

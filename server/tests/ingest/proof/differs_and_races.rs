@@ -138,3 +138,76 @@ async fn a_ledger_entry_of_another_writer_stops_the_acknowledgements_and_says_wh
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
     assert_eq!(ledger_entries(dir.path(), ATTEMPT).len(), 2);
 }
+
+/// Rows sent again while their twins wait in the buffer are held with them: when the part's create then meets
+/// other rows under its name (`Differs`), they are judged against the object found there, never counted replayed
+/// against rows that are not stored, and receipt nothing (from the review of lane S2, where they were counted
+/// replayed and receipted). Here the object holds every key with other values: ten conflicts, the five buffered and
+/// the five sent again.
+#[tokio::test]
+async fn a_replay_of_buffered_rows_that_end_in_differs_is_judged_against_the_object_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let source = Source::plain((0..5).map(|n| step(n, 0.5)).collect());
+    let other = Source::plain((0..5).map(|n| step(n, 0.9)).collect());
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 5).await;
+    while server.ingest.held(RUN, 0).is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    source.send(&mut put, 0, 5).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    plant(dir.path(), "part-00000000-00000004.parquet", &other.rows(0..5));
+    let replies = finish(put).await;
+    assert_eq!(summed(&replies), [0, 0, 10, 0, 0, 0], "{replies:?}");
+    let receipts: Vec<serde_json::Value> = ledger_entries(dir.path(), ATTEMPT)
+        .iter()
+        .map(|entry| entry["receipts"].clone())
+        .filter(|receipts| receipts != &json!({}))
+        .collect();
+    assert!(receipts.is_empty(), "{receipts:?}");
+}
+
+/// On `Differs` not every buffered row is a conflict: a row the object found holds with the same hash and place is
+/// stored there (replayed, receipted), one it holds with another is a conflict, and a key it does not hold is late
+/// (not stored, never receipted).
+#[tokio::test]
+async fn on_differs_each_buffered_row_is_judged_against_the_object_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let source = Source::plain((0..5).map(|n| step(n, 0.5)).collect());
+    let other = Source::plain((0..5).map(|n| step(n, 0.9)).collect());
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 5).await;
+    while server.ingest.held(RUN, 0).is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // The object holds step 0 as sent, step 1 with another value, and no step 2 to 4.
+    plant(
+        dir.path(),
+        "part-00000000-00000004.parquet",
+        &[source.row(0), other.row(1)],
+    );
+    let replies = finish(put).await;
+    assert_eq!(summed(&replies), [0, 1, 1, 0, 3, 0], "{replies:?}");
+    let found = findings(dir.path(), ATTEMPT);
+    let kinds: Vec<(serde_json::Value, serde_json::Value)> = found
+        .iter()
+        .map(|finding| (finding["kind"].clone(), finding["step"].clone()))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (json!("conflict"), json!(1)),
+            (json!("late"), json!(2)),
+            (json!("late"), json!(3)),
+            (json!("late"), json!(4))
+        ]
+    );
+    let place = source.place(0);
+    let entries = ledger_entries(dir.path(), ATTEMPT);
+    assert_eq!(
+        entries.last().unwrap()["receipts"][source.source_id()],
+        json!([[place.start, place.end]])
+    );
+}

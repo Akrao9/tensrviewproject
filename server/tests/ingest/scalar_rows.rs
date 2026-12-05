@@ -822,11 +822,11 @@ async fn a_create_that_meets_an_object_of_the_same_seq_range_counts_the_rows_sto
 /// was (the server never replaces or deletes one). Here another writer put `scalars-00000001-00000002.parquet`
 /// holding `seq` 7 and 8 after the server read the attempt's watermark. Fails on the base: no `scalars-*`
 /// object is written, and the offset is acknowledged with the rows in a part. Until lane S2 (Dec 2026) the rows
-/// were then kept buffered and nothing was acknowledged, for ever; since, each row is a conflict recorded in the
-/// attempt's ledger, the rows are let go and the offset is acknowledged with the conflicts counted (contract
-/// point 8, `proof/differs_and_races.rs`).
+/// were then kept buffered and nothing was acknowledged, for ever; since, each row is judged against the object
+/// found and recorded in the attempt's ledger (late here: the object holds neither key), the rows are let go and the
+/// offset is acknowledged (contract point 8, `proof/differs_and_races.rs`).
 #[tokio::test]
-async fn a_create_that_meets_an_object_of_another_seq_range_records_the_rows_as_conflicts() {
+async fn a_create_that_meets_an_object_of_another_seq_range_records_the_rows() {
     let run = "al2b_other_range";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -847,17 +847,18 @@ async fn a_create_that_meets_an_object_of_another_seq_range_records_the_rows_as_
         files(root, run, "scalars-"),
         ["scalars-00000000-00000000.parquet", "scalars-00000001-00000002.parquet"]
     );
+    // The object found holds seq 7 and 8, not 1 and 2: those rows are not stored, each a finding late (decided Dec 5,
+    // 2026: on Differs a key the object does not hold is late, never a conflict and never receipted).
     let ledger = attempt_dir(root, run).join("ledger");
-    let mut conflicts = 0;
+    let mut late = 0;
     for entry in std::fs::read_dir(&ledger).unwrap() {
         let entry: Value = serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap();
         for finding in entry["findings"].as_array().cloned().unwrap_or_default() {
-            assert_eq!(finding["kind"], "conflict", "{finding}");
-            assert_eq!(finding["file"], "scalars-00000001-00000002.parquet", "{finding}");
-            conflicts += 1;
+            assert_eq!(finding["kind"], "late", "{finding}");
+            late += 1;
         }
     }
-    assert_eq!(conflicts, 2);
+    assert_eq!(late, 2);
     server.ingest.shutdown().await.unwrap();
 }
 

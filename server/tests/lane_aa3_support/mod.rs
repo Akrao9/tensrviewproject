@@ -158,6 +158,11 @@ impl Put {
         }
     }
 
+    /// Sends one Flight message as it is (lane S2: an empty batch, which `FlightDataEncoder` does not send).
+    pub fn push(&mut self, message: FlightData) {
+        let _ = self.messages.send(Ok(message));
+    }
+
     /// The next acknowledgement as the JSON it carries, or the status that ended the stream.
     pub async fn reply(&mut self) -> Result<serde_json::Value, tonic::Status> {
         match tokio::time::timeout(Duration::from_secs(20), self.acks.next())

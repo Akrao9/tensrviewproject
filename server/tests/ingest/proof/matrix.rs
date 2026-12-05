@@ -119,3 +119,36 @@ async fn the_read_api_carries_or_passes_over_record_sha256() {
     assert_eq!(rows[0]["grad_norm"], json!(0.5), "{page}");
     eprintln!("record_sha256 as the read API gives it: {}", rows[0]["record_sha256"]);
 }
+
+/// The counts of an acknowledgement are of the batches its offset covers (decided Dec 5, 2026): a batch that fails
+/// partway (here its second attempt's ledger cannot be opened) has its counts dropped, and its rows already kept stay
+/// in the buffer uncounted; the batch sent again judges them against the buffer, so each record is counted once.
+#[tokio::test]
+async fn a_batch_that_fails_partway_and_is_sent_again_is_counted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let later = ATTEMPT + 1;
+    let recs: Vec<Rec> = (0..3)
+        .map(|n| step(n, 0.5))
+        .chain((0..3).map(|n| Rec {
+            attempt: later,
+            ..step(n, 0.5)
+        }))
+        .collect();
+    let source = Source::plain(recs);
+    let broken = attempt_dir(dir.path(), later).join("ledger");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("00000000000000000001.json"), b"not json").unwrap();
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 6).await;
+    let refused = put
+        .reply()
+        .await
+        .expect_err("the second attempt's ledger cannot be opened");
+    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+    std::fs::remove_dir_all(&broken).unwrap();
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 6).await;
+    let replies = finish(put).await;
+    assert_eq!(summed(&replies), [3, 3, 0, 0, 0, 0], "{replies:?}");
+}
