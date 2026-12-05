@@ -6,6 +6,7 @@ mod create_only;
 mod log;
 mod log_local;
 mod probe;
+mod proof_findings;
 mod proofs;
 mod review;
 mod review2;

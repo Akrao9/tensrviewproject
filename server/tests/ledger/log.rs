@@ -88,6 +88,7 @@ async fn entries_are_numbered_objects_and_a_reopened_ledger_holds_what_was_appen
         sent_sha256: Some("ab".repeat(32)),
         stored_sha256: None,
         file: None,
+        reason: None,
     });
     assert_eq!(
         ledger.append(second).await.unwrap(),
