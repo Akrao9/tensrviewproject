@@ -63,7 +63,8 @@ def _file(tmp_path: Path, steps=range(2)) -> Path:
 
 @pytest.mark.parametrize("answer", ["new", "old"])
 def test_a_quiet_stream_sends_keepalives_and_an_answer_keeps_it(tmp_path, answer):
-    """A new server's answer names the keep-alive; an old server answers it as the store question. Either keeps the
+    """A new server's answer names the keep-alive (`{"keepalive": k, "store_id"}`, no offset, as the server of the
+    proof was built); an old server answers it as the store question. Either keeps the
     stream: it stays the one stream, and the offset stays where the data's ack put it."""
     path = _file(tmp_path)
     with _Serving(ProofServer(answer_keepalive=answer)) as server:

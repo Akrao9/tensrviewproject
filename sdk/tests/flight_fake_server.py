@@ -127,8 +127,8 @@ class ProofServer(flight.FlightServerBase):
     checked (`problems`), and its rows are judged by `(attempt, step)` against what it holds: a step above the
     attempt's highest is stored; one at or below it is replayed when the same hash is held at that step, a conflict
     when another is, late when none is. `extra_verdicts`, when set, is a callable of `(metadata, rows)` whose
-    dict of counts is added to the answer's. `answer_keepalive`: "new" answers `{"end_byte_offset": 0, "store_id",
-    "keepalive": k}`, "old" answers as a server before keep-alives answers the store question, "none" does not
+    dict of counts is added to the answer's. `answer_keepalive`: "new" answers `{"keepalive": k, "store_id"}`, with no
+    offset, as the server of the proof was built (lane S2, Dec 4, 2026), "old" answers as a server before keep-alives answers the store question, "none" does not
     answer. `with_verdicts=False` answers as a server before the proof does (no `verdicts`, no `ledger`)."""
 
     def __init__(self, store_id="store-proof", answer_keepalive="new", with_verdicts=True, reads=(3,)):
@@ -156,7 +156,7 @@ class ProofServer(flight.FlightServerBase):
         return f"grpc://127.0.0.1:{self.port}"
 
     def _judge(self, rows):
-        counts = dict.fromkeys(("stored", "replayed", "conflict", "gap", "late", "unproven"), 0)
+        counts = dict.fromkeys(("stored", "replayed", "conflict", "gap", "late", "unproven", "dropped"), 0)
         for row in rows:
             key = (row.get("attempt", 0), row["step"], row.get("seq"))
             digest = row.get("record_sha256")
@@ -199,9 +199,10 @@ class ProofServer(flight.FlightServerBase):
                         self.keepalive_streams.append(number)
                     if self.answer_keepalive == "none":
                         continue
-                    answer = {"end_byte_offset": 0, "store_id": self.store_id}
-                    if self.answer_keepalive == "new":
-                        answer["keepalive"] = metadata["keepalive"]
+                    if self.answer_keepalive == "new":  # the server of the proof's answer, as built (lane S2)
+                        answer = {"keepalive": metadata["keepalive"], "store_id": self.store_id}
+                    else:  # a server before keep-alives answers it as the store question
+                        answer = {"end_byte_offset": 0, "store_id": self.store_id}
                 else:
                     with self.lock:
                         self.questions += 1

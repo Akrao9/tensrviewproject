@@ -86,8 +86,8 @@ def test_the_schema_sent_is_the_stored_one_and_five_columns(tmp_path):
         ("record_sha256", pa.binary(32), True), ("source_start", pa.int64(), True), ("source_end", pa.int64(), True),
         ("source_line", pa.int32(), True), ("source_lines", pa.int32(), True)]
     assert flight.SCHEMA_VERSION == 3 and flight.ROW_VERSION == 2
-    assert flight.VERDICTS == ("stored", "replayed", "conflict", "gap", "late", "unproven")
-    assert flight.NOT_PROVEN == ("conflict", "gap", "late", "unproven")
+    assert flight.VERDICTS == ("stored", "replayed", "conflict", "gap", "late", "unproven", "dropped")
+    assert flight.NOT_PROVEN == ("conflict", "gap", "late", "unproven", "dropped")
 
 
 def test_a_plain_file_with_blank_torn_and_other_lines_reaches_the_server_with_its_proof(tmp_path):
@@ -189,7 +189,7 @@ def _said(err: str, kind: str) -> list[str]:
     return [line for line in err.splitlines() if line.startswith("tensorquill:") and f"({kind})" in line]
 
 
-@pytest.mark.parametrize("kind", ("conflict", "gap", "late", "unproven"))
+@pytest.mark.parametrize("kind", ("conflict", "gap", "late", "unproven", "dropped"))
 def test_a_verdict_that_is_not_stored_or_replayed_is_counted_kept_said_once_and_closes_false(tmp_path, capfd, kind):
     path = tmp_path / "r.rank0.jsonl"
     path.write_bytes(b"".join(step(n) for n in range(4)))
