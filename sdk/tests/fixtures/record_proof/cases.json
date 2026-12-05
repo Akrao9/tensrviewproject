@@ -1,0 +1,284 @@
+{
+ "about": "Writes cases.json: records files as bytes (base64), plain and gzip, each with the place and the hash",
+ "run_id": "r",
+ "cases": [
+  {
+   "name": "plain_five",
+   "note": "five records, nothing skipped",
+   "gzip": false,
+   "bytes": "eyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MCwibG9zcyI6MC41fQp7InJ1bl9pZCI6InIiLCJyYW5rIjowLCJhdHRlbXB0IjoxLCJzdGVwIjoxLCJsb3NzIjowLjV9CnsicnVuX2lkIjoiciIsInJhbmsiOjAsImF0dGVtcHQiOjEsInN0ZXAiOjIsImxvc3MiOjAuNX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MywibG9zcyI6MC41fQp7InJ1bl9pZCI6InIiLCJyYW5rIjowLCJhdHRlbXB0IjoxLCJzdGVwIjo0LCJsb3NzIjowLjV9Cg==",
+   "source_id": "dada9c8c9bac34d2c5343e3b00ca3355f06013ed0d5f7eb7c94543d9de9f12fd",
+   "places": [
+    {
+     "start": 0,
+     "end": 56,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "2bf165bd9eed761fdc0f35953b5cf83fd74884f2614089923fb23359db5fcd7a"
+    },
+    {
+     "start": 56,
+     "end": 112,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "6afe7bbad50ff51a346a2fab31cc08b645b195378705ead8e6bcb610a43a8a0a"
+    },
+    {
+     "start": 112,
+     "end": 168,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "9e2a61f6d177d5a4a1f7cee5a70375bb6c5f50814d1d99b8a4e0c1effffc7ffb"
+    },
+    {
+     "start": 168,
+     "end": 224,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "13cc8d7e36f97327fb6de78f87fa02e40033a2043dda3f67f3f9f931e051c911"
+    },
+    {
+     "start": 224,
+     "end": 280,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "4ff795252fd3c30827f3cfb380dcd73d851ae20730801d517909d47b3be53c0d"
+    }
+   ]
+  },
+  {
+   "name": "plain_blank_and_torn",
+   "note": "a blank line and a line that is not JSON between records: both skipped, the places still tile",
+   "gzip": false,
+   "bytes": "eyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MCwibG9zcyI6MC41fQoKeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MSwibG9zcyI6MC41fQp7InJ1bl9pZCI6InIiLCJyYW5rIjowLCJhdHQKeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MiwibG9zcyI6MC41fQo=",
+   "source_id": "dada9c8c9bac34d2c5343e3b00ca3355f06013ed0d5f7eb7c94543d9de9f12fd",
+   "places": [
+    {
+     "start": 0,
+     "end": 56,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "2bf165bd9eed761fdc0f35953b5cf83fd74884f2614089923fb23359db5fcd7a"
+    },
+    {
+     "start": 56,
+     "end": 57,
+     "line": 0,
+     "lines": 1,
+     "kind": "skipped",
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+     "start": 57,
+     "end": 113,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "6afe7bbad50ff51a346a2fab31cc08b645b195378705ead8e6bcb610a43a8a0a"
+    },
+    {
+     "start": 113,
+     "end": 141,
+     "line": 0,
+     "lines": 1,
+     "kind": "skipped",
+     "sha256": "f8e2f714da62156d3a9d545db536a77de9a249632da9f3cd2cf26f469ede7aff"
+    },
+    {
+     "start": 141,
+     "end": 197,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "9e2a61f6d177d5a4a1f7cee5a70375bb6c5f50814d1d99b8a4e0c1effffc7ffb"
+    }
+   ]
+  },
+  {
+   "name": "plain_other_run",
+   "note": "a line of another run: skipped",
+   "gzip": false,
+   "bytes": "eyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MCwibG9zcyI6MC41fQp7InJ1bl9pZCI6Im90aGVyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MiwibG9zcyI6MC41fQo=",
+   "source_id": "dada9c8c9bac34d2c5343e3b00ca3355f06013ed0d5f7eb7c94543d9de9f12fd",
+   "places": [
+    {
+     "start": 0,
+     "end": 56,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "2bf165bd9eed761fdc0f35953b5cf83fd74884f2614089923fb23359db5fcd7a"
+    },
+    {
+     "start": 56,
+     "end": 105,
+     "line": 0,
+     "lines": 1,
+     "kind": "skipped",
+     "sha256": "26baf76ed5b5631167c00171b5ee7a279167628134958c469e8279d202b5fd83"
+    },
+    {
+     "start": 105,
+     "end": 161,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "9e2a61f6d177d5a4a1f7cee5a70375bb6c5f50814d1d99b8a4e0c1effffc7ffb"
+    }
+   ]
+  },
+  {
+   "name": "plain_changed_value",
+   "note": "plain_five with another value at step 2: the same places, another hash for that line only",
+   "gzip": false,
+   "bytes": "eyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6MCwibG9zcyI6MC41fQp7InJ1bl9pZCI6InIiLCJyYW5rIjowLCJhdHRlbXB0IjoxLCJzdGVwIjoxLCJsb3NzIjowLjV9CnsicnVuX2lkIjoiciIsInJhbmsiOjAsImF0dGVtcHQiOjEsInN0ZXAiOjIsImxvc3MiOjAuMjV9CnsicnVuX2lkIjoiciIsInJhbmsiOjAsImF0dGVtcHQiOjEsInN0ZXAiOjMsImxvc3MiOjAuNX0KeyJydW5faWQiOiJyIiwicmFuayI6MCwiYXR0ZW1wdCI6MSwic3RlcCI6NCwibG9zcyI6MC41fQo=",
+   "source_id": "dada9c8c9bac34d2c5343e3b00ca3355f06013ed0d5f7eb7c94543d9de9f12fd",
+   "places": [
+    {
+     "start": 0,
+     "end": 56,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "2bf165bd9eed761fdc0f35953b5cf83fd74884f2614089923fb23359db5fcd7a"
+    },
+    {
+     "start": 56,
+     "end": 112,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "6afe7bbad50ff51a346a2fab31cc08b645b195378705ead8e6bcb610a43a8a0a"
+    },
+    {
+     "start": 112,
+     "end": 169,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "61551ef626a3f76039b365dfed5a0da8e70726b1675dc2be4b304e850972de33"
+    },
+    {
+     "start": 169,
+     "end": 225,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "13cc8d7e36f97327fb6de78f87fa02e40033a2043dda3f67f3f9f931e051c911"
+    },
+    {
+     "start": 225,
+     "end": 281,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "4ff795252fd3c30827f3cfb380dcd73d851ae20730801d517909d47b3be53c0d"
+    }
+   ]
+  },
+  {
+   "name": "gzip_three_members",
+   "note": "members of three, one and two lines: every line of a member has the member's range",
+   "gzip": true,
+   "bytes": "H4sIBAAAAAAA/wgAVFEEAFsAAACrVioqzYvPTFGyUipS0lEqSszLVrIy0FFKLClJzS0oUbIy1FEqLkktAAvm5BcXAxl6prVc1UTrMyRTnxGKPgBf5+b4qAAAAB+LCAQAAAAAAP8IAFRRBABVAAAAq1YqKs2Lz0xRslIqUtJRKkrMy1ayMtBRSiwpSc0tKFGyMtRRKi5JLVCyMtZRyskvLgbK6pnWcgEAX3eMuDgAAAAfiwgEAAAAAAD/CABUUQQAWwAAAKtWKirNi89MUbJSKlLSUSpKzMtWsjLQUUosKUnNLShRsjLUUSouSS1QsjLRUcrJLy4GyuqZ1nJVE63PFEUfABB/e21wAAAA",
+   "source_id": "76aa17d7d6c1159a1c908469ebb5cf547ec9fb98678e4dedf6244dc1207f1095",
+   "places": [
+    {
+     "start": 0,
+     "end": 91,
+     "line": 0,
+     "lines": 3,
+     "kind": "record",
+     "sha256": "2bf165bd9eed761fdc0f35953b5cf83fd74884f2614089923fb23359db5fcd7a"
+    },
+    {
+     "start": 0,
+     "end": 91,
+     "line": 1,
+     "lines": 3,
+     "kind": "record",
+     "sha256": "6afe7bbad50ff51a346a2fab31cc08b645b195378705ead8e6bcb610a43a8a0a"
+    },
+    {
+     "start": 0,
+     "end": 91,
+     "line": 2,
+     "lines": 3,
+     "kind": "record",
+     "sha256": "9e2a61f6d177d5a4a1f7cee5a70375bb6c5f50814d1d99b8a4e0c1effffc7ffb"
+    },
+    {
+     "start": 91,
+     "end": 176,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "13cc8d7e36f97327fb6de78f87fa02e40033a2043dda3f67f3f9f931e051c911"
+    },
+    {
+     "start": 176,
+     "end": 267,
+     "line": 0,
+     "lines": 2,
+     "kind": "record",
+     "sha256": "4ff795252fd3c30827f3cfb380dcd73d851ae20730801d517909d47b3be53c0d"
+    },
+    {
+     "start": 176,
+     "end": 267,
+     "line": 1,
+     "lines": 2,
+     "kind": "record",
+     "sha256": "1f00b1dd46dd4dbac5d0d301fc5eee28b21217e170618a45d653d420faa6dc70"
+    }
+   ]
+  },
+  {
+   "name": "gzip_skipped_line",
+   "note": "a blank line inside a member: skipped by its line index in the member",
+   "gzip": true,
+   "bytes": "H4sIBAAAAAAA/wgAVFEEAFkAAACrVioqzYvPTFGyUipS0lEqSszLVrIy0FFKLClJzS0oUbIy1FEqLkktAAvm5BcXAxl6prVcXNVEazRE0QgAlvexuXEAAAAfiwgEAAAAAAD/CABUUQQAVQAAAKtWKirNi89MUbJSKlLSUSpKzMtWsjLQUUosKUnNLShRsjLUUSouSS1QsjLSUcrJLy4GyuqZ1nIBACmWgyU4AAAA",
+   "source_id": "8ee7083e7a0af86e6f722e98cb50025b7e0ea243f8f7711a81961043815cb552",
+   "places": [
+    {
+     "start": 0,
+     "end": 89,
+     "line": 0,
+     "lines": 3,
+     "kind": "record",
+     "sha256": "2bf165bd9eed761fdc0f35953b5cf83fd74884f2614089923fb23359db5fcd7a"
+    },
+    {
+     "start": 0,
+     "end": 89,
+     "line": 1,
+     "lines": 3,
+     "kind": "skipped",
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+     "start": 0,
+     "end": 89,
+     "line": 2,
+     "lines": 3,
+     "kind": "record",
+     "sha256": "6afe7bbad50ff51a346a2fab31cc08b645b195378705ead8e6bcb610a43a8a0a"
+    },
+    {
+     "start": 89,
+     "end": 174,
+     "line": 0,
+     "lines": 1,
+     "kind": "record",
+     "sha256": "9e2a61f6d177d5a4a1f7cee5a70375bb6c5f50814d1d99b8a4e0c1effffc7ffb"
+    }
+   ]
+  }
+ ]
+}

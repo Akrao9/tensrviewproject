@@ -9,9 +9,13 @@ pub mod folder;
 pub mod http;
 pub mod ingest;
 pub mod judge;
+pub mod ledger;
 mod lock;
 pub mod page;
+pub mod proof;
 pub mod read;
+#[cfg(feature = "query")]
+pub mod scan;
 pub mod server;
 pub mod storage;
 pub mod store_lock;
