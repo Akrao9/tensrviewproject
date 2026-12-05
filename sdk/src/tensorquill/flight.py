@@ -1717,9 +1717,10 @@ def _no_proxy_for_loopback(location: str) -> list[tuple[str, int]]:
 PROXY_VARIABLES = ("grpc_proxy", "https_proxy", "http_proxy")
 
 
-def proxy_named(location: str, environ: Mapping[str, str] | None = None) -> tuple[str, str] | None:
-    """The HTTP proxy gRPC will send a stream to `location` through, as `(variable, "host:port")` without the
-    proxy URL's user and password, or None when it goes direct. It reads the environment as gRPC 1.81 does
+def proxy_named(location: str, environ: Mapping[str, str] | None = None) -> str | None:
+    """The name of the environment variable whose HTTP proxy gRPC will send a stream to `location` through, or None
+    when it goes direct. Only the name: no part of the variable's value is returned or printed, since a proxy URL
+    can hold a user and password in any part of it (shown on Dec 5, 2026 with a `/` in a password). It reads the environment as gRPC 1.81 does
     (`tests/test_sender_behind_http_proxy.py` and `tests/test_review_proxy_named_against_grpc.py` hold each rule by
     a run against a real proxy, pyarrow 26.0.1, Dec 2026): the first of `grpc_proxy`, `https_proxy`, `http_proxy`
     that is set, in lower case only, an empty one meaning no proxy; only an `http://` URL is taken, its scheme in
@@ -1729,7 +1730,7 @@ def proxy_named(location: str, environ: Mapping[str, str] | None = None) -> tupl
     as one, with more bits than the address has read as all of them ("*" is no wildcard). A loopback host is never
     proxied (`_no_proxy_for_loopback`). A URL with an `@` after its address ended (a `/`, `?` or `#` in the
     password, not percent-encoded) names nothing: gRPC then takes part of the user and password for the proxy's
-    address, which this must never print. It only names the proxy for a line a person reads: nothing is decided by
+    address and never reaches the proxy. It only names the variable for a line a person reads: nothing is decided by
     it, and a location or variable it cannot read gives None."""
     try:
         import ipaddress
@@ -1775,7 +1776,7 @@ def proxy_named(location: str, environ: Mapping[str, str] | None = None) -> tupl
                         return None
             elif name.endswith(entry):
                 return None
-        return variable, where
+        return variable
     except Exception:  # noqa: BLE001  it only words a line
         return None
 
@@ -2190,8 +2191,7 @@ class FlightSender:
         through = proxy_named(self.endpoint)
         if through is None:
             return ""
-        return (f" gRPC sends this stream through the HTTP proxy {through[1]} named by {through[0]}, so the failure "
-                "may be the proxy's.")
+        return f" gRPC sends this stream through the HTTP proxy named by {through}, so the failure may be the proxy's."
 
     def unacked_bytes(self) -> int | None:
         """Bytes of the local file the server has not confirmed; None when the file cannot be
@@ -2322,7 +2322,7 @@ class FlightSender:
             except BaseException as error:  # noqa: BLE001  the stream must never raise into training
                 # What the failure is, worked out first and set once: a reader of `last_error` (a test, a close on
                 # another thread) never sees the raw error that one of the readings below replaces.
-                found: BaseException = _without_traceback(error)
+                found: BaseException = _without_proxy_credentials(_without_traceback(error))
                 if self.refused_batches != refused and self.last_refused is not None:
                     # RS10: the stream ended because the server refused a batch for good, and said so.
                     named = self.last_refused
@@ -3334,6 +3334,34 @@ def _scrubbed(error: BaseException, token: str | None) -> BaseException:
     return ConnectionError(f"{type(error).__name__}: {text.replace(token, '<token>')}")
 
 
+def _without_proxy_credentials(error: BaseException, environ: Mapping[str, str] | None = None) -> BaseException:
+    """`error`, or when its text holds the user and password of a proxy variable's URL, or the part of them gRPC
+    took for a host (a `/`, `?` or `#` in a password that is not percent-encoded makes gRPC say "errors resolving
+    user:pa", measured with pyarrow 26.0.1 on Dec 5, 2026), a `ConnectionError` naming its type with them cut out,
+    so a kept or printed error never holds them. Only what stands before the URL's last `@` is looked for."""
+    try:
+        import os
+        import re
+
+        env = os.environ if environ is None else environ
+        cut: set[str] = set()
+        for name in PROXY_VARIABLES:
+            before, at, _ = env.get(name, "").partition("://")[2].rpartition("@")
+            if at and before:
+                cut.update(piece for piece in (before, re.split(r"[/?#]", before, maxsplit=1)[0],
+                                               before.partition(":")[2]) if piece)
+        if not cut:
+            return error
+        text = f"{error}"
+        if not any(piece in text for piece in cut):
+            return error
+        for piece in sorted(cut, key=len, reverse=True):
+            text = text.replace(piece, "<proxy credentials>")
+        return ConnectionError(f"{type(error).__name__}: {text}")
+    except Exception:  # noqa: BLE001  an error that cannot be read: its type alone
+        return ConnectionError(type(error).__name__)
+
+
 def _close_quietly(client: Any) -> None:
     if client is None:
         return
@@ -3610,7 +3638,7 @@ class Heartbeat:
         says nothing, while the server cannot tell this rank alive from frozen. Never raises."""
         try:
             closed = _closed_at_once(self._location, f"{error}")  # its words name the endpoint, never the error's text
-            self.last_error = closed or _scrubbed(_without_traceback(error), self._token)
+            self.last_error = closed or _without_proxy_credentials(_scrubbed(_without_traceback(error), self._token))
             if closed is not None and not self._said_closed and not self._stopped.is_set():
                 self._said_closed = True
                 print(f"tensorquill: the heartbeat of rank {self._rank} of run {self._run_id!r} is not taken: {closed}. "

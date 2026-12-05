@@ -392,7 +392,22 @@ def test_the_sender_says_when_the_proxy_is_the_one_that_failed(tmp_path, server)
     _, stderr, _ = run_child(tmp_path, f"grpc://{NAME}:{server.port}", {"https_proxy": f"http://127.0.0.1:{dead}"},
                              timeout=2.0)
     lines = [line for line in told(stderr, tmp_path) if "https_proxy" in line]
-    assert lines and all(f"HTTP proxy 127.0.0.1:{dead}" in line and "may be the proxy's" in line for line in lines)
+    assert lines and all("HTTP proxy named by https_proxy" in line and "may be the proxy's" in line for line in lines)
+
+
+@pytest.mark.parametrize("url", ["http://alice:s3cr3t@127.0.0.1:{port}", "http://alice:s3/cr3t@127.0.0.1:{port}",
+                                 "http://alice:s3?cr3t@127.0.0.1:{port}", "http://alice:s3#cr3t@127.0.0.1:{port}",
+                                 "http://127.0.0.1:{port}/?key=s3cr3t#s3cr3t"])
+def test_no_part_of_the_proxys_url_reaches_standard_error(tmp_path, server, url):
+    """Dummy credentials in the proxy variable, in each place a URL can hold them, behind a proxy that is down: no
+    line the sender prints holds the user, the password or a part of either. The sentence names the variable only
+    (it named the host and port at b583cce2, and with a "/" in the password that was the user and the start of the
+    password, shown on Dec 5, 2026 before the commit reached main), and gRPC's own error, which says "errors
+    resolving alice:s3" for such a URL, has them cut out (`flight._without_proxy_credentials`)."""
+    _, stderr, _ = run_child(tmp_path, f"grpc://{NAME}:{server.port}", {"https_proxy": url.format(port=refused_port())},
+                             timeout=2.0)
+    assert "tensorquill:" in stderr
+    assert not any(piece in stderr for piece in ("alice", "s3", "cr3t")), stderr
 
 
 def test_a_stream_that_goes_direct_names_no_proxy_in_its_outage_line(tmp_path, server):

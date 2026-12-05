@@ -10,7 +10,7 @@ import pytest
 from tensorquill import flight
 
 NAME, TEST_NET, PROXY = "remote.invalid", "192.0.2.7", "http://127.0.0.1:3128"
-THROUGH, AROUND = ("https_proxy", "127.0.0.1:3128"), None
+THROUGH, AROUND = "https_proxy", None
 
 
 @pytest.mark.parametrize("host, env, way", [
@@ -43,14 +43,14 @@ def test_the_proxy_named_is_the_one_grpc_was_measured_to_use(host, env, way):
 
 
 @pytest.mark.parametrize("env, named", [
-    ({"http_proxy": PROXY}, ("http_proxy", "127.0.0.1:3128")),
-    ({"grpc_proxy": PROXY, "https_proxy": "http://other:1"}, ("grpc_proxy", "127.0.0.1:3128")),
-    ({"https_proxy": PROXY, "http_proxy": "http://other:1"}, ("https_proxy", "127.0.0.1:3128")),
-    ({"https_proxy": "HTTP://127.0.0.1:3128"}, ("https_proxy", "127.0.0.1:3128")),  # the scheme in either case
+    ({"http_proxy": PROXY}, "http_proxy"),
+    ({"grpc_proxy": PROXY, "https_proxy": "http://other:1"}, "grpc_proxy"),
+    ({"https_proxy": PROXY, "http_proxy": "http://other:1"}, "https_proxy"),
+    ({"https_proxy": "HTTP://127.0.0.1:3128"}, "https_proxy"),  # the scheme in either case
     ({"https_proxy": "http://user:p?ss@127.0.0.1:3128"}, None),  # gRPC ends the address at the "?": not this proxy
     ({"https_proxy": "http://user:pa/ss@127.0.0.1:3128"}, None),  # and at the "/": the user is never printed
     ({"https_proxy": "http://user:pa#ss@127.0.0.1:3128"}, None),
-    ({"https_proxy": "http://127.0.0.1:3128/path?x=1"}, ("https_proxy", "127.0.0.1:3128")),
+    ({"https_proxy": "http://127.0.0.1:3128/path?x=1"}, "https_proxy"),
     ({"HTTPS_PROXY": PROXY}, None),  # upper case is not read
     ({"https_proxy": "127.0.0.1:3128"}, None),  # only an http:// URL is taken
     ({"https_proxy": "https://127.0.0.1:3128"}, None),
@@ -61,9 +61,14 @@ def test_the_first_variable_set_wins_and_only_an_http_url_is_taken(env, named):
     assert flight.proxy_named(f"grpcs://{NAME}:443", env) == named
 
 
-def test_the_proxys_user_and_password_are_never_in_the_line():
-    named = flight.proxy_named(f"grpc://{NAME}:1", {"https_proxy": "http://user:secret@proxy.example:3128/path"})
-    assert named == ("https_proxy", "proxy.example:3128")
+def test_no_part_of_the_proxys_url_is_ever_returned():
+    """Only the variable's name: a user and password can sit in any part of a proxy URL (a "/" in a password put the
+    user and the start of the password in the line at b583cce2, found on Dec 5, 2026 before it reached main)."""
+    for url in ("http://user:secret@proxy.example:3128/path", "http://user:se/cret@proxy.example:3128",
+                "http://proxy.example:3128/?token=secret#secret", "http://secret"):
+        named = flight.proxy_named(f"grpc://{NAME}:1", {"https_proxy": url})
+        assert named in (None, "https_proxy")
+    assert flight.proxy_named(f"grpc://{NAME}:1", {"https_proxy": "http://user:secret@proxy.example:3128"}) == "https_proxy"
 
 
 def test_what_cannot_be_read_names_no_proxy():

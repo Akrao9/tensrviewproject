@@ -40,4 +40,4 @@ def test_a_slash_in_the_password_puts_the_user_in_the_line():
     # Not a mismatch with gRPC (whose URI parser also ends the authority at the first '/', and then tries to reach a
     # proxy named "user:pa"), but the sentence then prints the user and the start of the password.
     named = flight.proxy_named(f"grpc://{NAME}:1", {"https_proxy": "http://user:pa/ss@proxy.example:3128"})
-    assert named is None or "user" not in named[1], named
+    assert named is None or "user" not in named, named
