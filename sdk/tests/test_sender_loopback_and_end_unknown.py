@@ -129,6 +129,28 @@ def test_the_sender_and_the_heartbeat_turn_the_proxy_off_for_loopback_alone(tmp_
         assert (NO_PROXY in options) is loopback, (location, options)
 
 
+@pytest.mark.parametrize("host", ["localhost", "LocalHost", "localhost.", "[localhost]", "127.0.0.1", "127.255.255.254",
+                                  "127.0.0.1.", "::1", "[::1]", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1",
+                                  "[::ffff:7f00:1]", "::FFFF:127.1.2.3"])
+def test_these_hosts_are_loopback(host, monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _no_lookup)
+    monkeypatch.setattr(socket, "gethostbyname", _no_lookup)
+    assert flight._is_loopback(host) is True
+
+
+@pytest.mark.parametrize("host", ["localhost.example", "127.0.0.1.example", "127.0.0.1@evil", "128.0.0.1",
+                                  "0.0.0.0", "::", "::2", "::ffff:128.0.0.1", "::1%lo0", "0127.0.0.1", "127.1",
+                                  "2130706433", "127.0.0.256", "loopback-only.test", "", "[::1"])
+def test_these_hosts_are_not_and_no_name_is_looked_up(host, monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _no_lookup)
+    monkeypatch.setattr(socket, "gethostbyname", _no_lookup)
+    assert flight._is_loopback(host) is False
+
+
+def _no_lookup(*args, **kwargs):
+    raise AssertionError("a name was looked up")
+
+
 def _ends(server: ProofServer) -> list[dict]:
     return [metadata for metadata, _ in server.batches if "rank_end" in metadata]
 
@@ -143,6 +165,17 @@ def test_end_unknown_declares_the_end_message_and_sends_no_end_at_a_bare_close(t
     assert _ends(server) == []
     data = [metadata for metadata, _ in server.batches if "start_byte_offset" in metadata]
     assert data and all(metadata["end_version"] == 1 for metadata in data)
+
+
+def test_end_unknown_alone_declares_the_end_message(tmp_path):
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(step(0))
+    with _Serving(ProofServer()) as server:
+        sender = flight.FlightSender(path, server.endpoint, RUN, 0, batch_seconds=0.05, poll_seconds=0.02,
+                                     keepalive_seconds=0, end_unknown=True)
+        assert sender.close(timeout=10) is True
+    data = [metadata for metadata, _ in server.batches if "start_byte_offset" in metadata]
+    assert data and _ends(server) == [] and all(metadata.get("end_version") == 1 for metadata in data)
 
 
 def test_end_unknown_still_sends_an_end_it_is_given(tmp_path):

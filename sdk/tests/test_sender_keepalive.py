@@ -3,7 +3,7 @@ proxy's idle timers although gRPC PINGs it every 30 s; only a frame the server a
 `keepalive_seconds` without a write on the stream the sender writes an empty batch whose metadata is the store
 question's with `"keepalive": k`; any answer after it counts as alive, and two in a row with none end the stream,
 which the sender opens again through its usual path. Held against `flight_fake_server.ProofServer` with short
-intervals; the tests that expect none use an interval far above how long they watch. Added by lane P of wave 1.
+intervals (1 s, the floor); the tests that expect none use an interval far above how long they watch. Added by lane P of wave 1.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ def test_a_quiet_stream_sends_keepalives_and_an_answer_keeps_it(tmp_path, answer
     stream: it stays the one stream, and the offset stays where the data's ack put it."""
     path = _file(tmp_path)
     with _Serving(ProofServer(answer_keepalive=answer)) as server:
-        sender = _sender(path, server.endpoint, keepalive_seconds=0.25)
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
         _wait(lambda: sender.acked_offset == path.stat().st_size)
         _wait(lambda: len(server.keepalives) >= 4)
         assert sender.close(timeout=10) is True
@@ -85,7 +85,7 @@ def test_a_quiet_stream_sends_keepalives_and_an_answer_keeps_it(tmp_path, answer
 def test_two_keepalives_with_no_answer_open_the_stream_again(tmp_path, capfd):
     path = _file(tmp_path)
     with _Serving(ProofServer(answer_keepalive="none")) as server:
-        sender = _sender(path, server.endpoint, keepalive_seconds=0.5)
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
         _wait(lambda: sender.acked_offset == path.stat().st_size)
         _wait(lambda: server.streams >= 2)
         acked = sender.acked_offset
@@ -121,7 +121,7 @@ def test_an_interval_of_0_sends_none(tmp_path):
 
 
 def test_the_interval_comes_from_the_environment_and_a_bad_value_is_said_and_passed_over(tmp_path, monkeypatch):
-    monkeypatch.setenv(flight.KEEPALIVE_ENV, "0.25")
+    monkeypatch.setenv(flight.KEEPALIVE_ENV, "1")
     path = _file(tmp_path)
     with _Serving(ProofServer()) as server:
         sender = _sender(path, server.endpoint)
@@ -142,9 +142,35 @@ def test_the_store_question_comes_first_and_keepalives_do_not_move_a_resumed_off
     with _Serving(ProofServer()) as server:
         assert _sender(path, server.endpoint, keepalive_seconds=0).close(timeout=10) is True
         saved = json.loads(flight.offset_path(path).read_text())
-        sender = _sender(path, server.endpoint, keepalive_seconds=0.2)
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
         _wait(lambda: len(server.keepalives) >= 2)
         assert sender.acked_offset == saved["offset"]
         assert sender.close(timeout=10) is True
     assert server.questions == 1
     assert json.loads(flight.offset_path(path).read_text()) == saved
+
+
+def test_a_positive_interval_below_1_s_is_raised_to_1_s_and_said(tmp_path, monkeypatch):
+    path = _file(tmp_path)
+    with pytest.warns(RuntimeWarning, match="1 s"):
+        sender = _sender(path, "grpc://127.0.0.1:9", keepalive_seconds=0.2)
+    assert sender._keepalive == flight.KEEPALIVE_FLOOR == 1.0
+    sender.close(timeout=0.2)
+    monkeypatch.setenv(flight.KEEPALIVE_ENV, "0.5")
+    with pytest.warns(RuntimeWarning, match="1 s"):
+        assert flight.keepalive_seconds_from_env() == 1.0
+
+
+def test_a_dead_stream_is_let_go_three_intervals_after_the_last_write(tmp_path):
+    """Two keep-alives unanswered: the first goes one interval after the last write, the second one interval later,
+    and one interval after that the stream is let go; the next opens once the old writer is ended or parked."""
+    path = _file(tmp_path)
+    with _Serving(ProofServer(answer_keepalive="none")) as server:
+        server.hold_open = True
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
+        _wait(lambda: sender.acked_offset == path.stat().st_size)
+        acked = time.monotonic()
+        _wait(lambda: server.streams >= 2)
+        took = time.monotonic() - acked
+        assert sender.close(timeout=10) is True
+    assert 2.5 <= took <= 3 + flight.CALL_END_SECONDS + 1.0, took

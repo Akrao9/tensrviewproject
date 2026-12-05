@@ -17,6 +17,7 @@ does, answers `verdicts` and `ledger`, and answers a keep-alive.
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pyarrow as pa
@@ -118,18 +119,38 @@ class FakeServer(flight.FlightServerBase):
             if metadata.get("schema_version", 0) >= 3 and "start_byte_offset" in metadata:
                 with (self.store / "tiles.jsonl").open("a") as file:
                     file.write(json.dumps(tiling_problem(metadata, rows)) + "\n")  # null: the batch tiles
-            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"]}).encode()))
+            answer = {"end_byte_offset": metadata["end_byte_offset"]}
+            if metadata.get("schema_version", 0) >= 3 and "start_byte_offset" in metadata:
+                # Every row accounted for, as a server of the proof does: a row it keeps is stored, one at or below
+                # its watermark a replay (this stand-in compares no hash).
+                answer["verdicts"] = {"stored": len(kept), "replayed": len(rows) - len(kept), "conflict": 0, "gap": 0,
+                                      "late": 0, "unproven": 0, "dropped": 0}
+                answer["ledger"] = None
+            writer.write(pa.py_buffer(json.dumps(answer).encode()))
 
 
 class ProofServer(flight.FlightServerBase):
     """An in-process server of the proof for the sender's tests (`grpc://127.0.0.1:<port>`, port chosen by the
-    system). Each data batch's metadata and rows are kept (`batches`, as `(metadata, rows)`), its tiling is
-    checked (`problems`), and its rows are judged by `(attempt, step)` against what it holds: a step above the
-    attempt's highest is stored; one at or below it is replayed when the same hash is held at that step, a conflict
-    when another is, late when none is. `extra_verdicts`, when set, is a callable of `(metadata, rows)` whose
-    dict of counts is added to the answer's. `answer_keepalive`: "new" answers `{"keepalive": k, "store_id"}`, with no
-    offset, as the server of the proof was built (lane S2, Dec 4, 2026), "old" answers as a server before keep-alives answers the store question, "none" does not
-    answer. `with_verdicts=False` answers as a server before the proof does (no `verdicts`, no `ledger`)."""
+    system), answering as the server of the proof was built (lane S2, Dec 4, 2026) where the sender's tests need it.
+
+    Each data batch's metadata and rows are kept (`batches`, as `(metadata, rows)`). A version-3 data batch with no
+    `source_id` or without one of the proof's columns is refused (INVALID_ARGUMENT); one whose places and `skipped` do
+    not tile its range is refused for good as the server refuses it: its range on the ack channel (`"refused"`), then
+    INVALID_ARGUMENT with the server's words (`problems` keeps what was wrong). Rows are judged by `(attempt, step,
+    seq)` against what it holds: a step above the attempt's highest is stored; one at or below it is replayed when the
+    same hash and place are held, a conflict when another hash or place is, late when nothing is. Each answer has
+    all seven counts and `ledger`. `extra_verdicts`, when set, is a callable of `(metadata, rows)` whose counts are
+    added to the answer's (a count that is not an integer replaces the kind's).
+
+    Modes: `answer_keepalive` "new" answers `{"keepalive": k, "store_id"}` with no offset, "old" answers it as the store
+    question (a server before keep-alives), "none" does not answer; `with_verdicts=False` answers as a server before
+    the proof (no `verdicts`, no `ledger`); `defer_replays` counts replayed rows on the next answer instead (the
+    server's rows that replay rows still in its buffer), and on a last answer when the sender ends its side;
+    `delay` seconds before each data answer; `unavailable` ends each call with UNAVAILABLE at its first data batch;
+    `hold_open` keeps a call open after the sender ends its side, until `release` is set (shutdown sets it)."""
+
+    KINDS = ("stored", "replayed", "conflict", "gap", "late", "unproven", "dropped")
+    UNTILED = "the rows' places and the skipped units do not tile bytes {start} to {end} of the source"
 
     def __init__(self, store_id="store-proof", answer_keepalive="new", with_verdicts=True, reads=(3,)):
         super().__init__("grpc://127.0.0.1:0")
@@ -138,52 +159,71 @@ class ProofServer(flight.FlightServerBase):
         self.with_verdicts = with_verdicts
         self.reads = reads
         self.extra_verdicts = None
+        self.defer_replays = False
+        self.delay = 0.0
+        self.unavailable = False
+        self.hold_open = False
+        self.release = threading.Event()
         self.lock = threading.Lock()
         self.batches = []
         self.keepalives = []
         self.keepalive_streams = []  # the stream (1, 2, ...) each keep-alive came on
         self.refused_versions = []
+        self.refused = []  # what was refused, as text
         self.questions = 0
         self.streams = 0
         self.problems = []
         self.held = {}
         self.highest = {}
         self.ledger = 0
+        self.acked = 0
+        self.deferred = 0
         self.schemas = []
 
     @property
     def endpoint(self):
         return f"grpc://127.0.0.1:{self.port}"
 
+    def shutdown(self):
+        self.release.set()
+        super().shutdown()
+
     def _judge(self, rows):
-        counts = dict.fromkeys(("stored", "replayed", "conflict", "gap", "late", "unproven", "dropped"), 0)
+        counts = dict.fromkeys(self.KINDS, 0)
         for row in rows:
             key = (row.get("attempt", 0), row["step"], row.get("seq"))
-            digest = row.get("record_sha256")
-            if key in self.held or (row.get("seq") is None and row["step"] <= self.highest.get(row.get("attempt", 0), -1)):
+            seen = (row.get("record_sha256"), row.get("source_start"), row.get("source_end"), row.get("source_line"))
+            highest = self.highest.get(row.get("attempt", 0), -1)
+            if key in self.held or (row.get("seq") is None and row["step"] <= highest):
                 if key not in self.held:
                     counts["late"] += 1
-                elif self.held[key] == digest:
+                elif self.held[key] == seen:
                     counts["replayed"] += 1
                 else:
                     counts["conflict"] += 1
                 continue
-            self.held[key] = digest
+            self.held[key] = seen
             if row.get("seq") is None:
                 self.highest[row.get("attempt", 0)] = row["step"]
             counts["stored"] += 1
         return counts
+
+    def _refuse(self, text):
+        with self.lock:
+            self.refused.append(text)
+        raise pa.ArrowInvalid(text)
 
     def do_put(self, context, descriptor, reader, writer):
         with self.lock:
             self.streams += 1
             number = self.streams
             self.schemas.append(reader.schema)
+        last_end = None
         while True:
             try:
                 chunk = reader.read_chunk()
             except StopIteration:
-                return
+                break
             metadata = json.loads(chunk.app_metadata.to_pybytes())
             if metadata.get("schema_version") not in self.reads:
                 with self.lock:
@@ -209,23 +249,51 @@ class ProofServer(flight.FlightServerBase):
                     answer = {"end_byte_offset": 0, "store_id": self.store_id}
                 writer.write(pa.py_buffer(json.dumps(answer).encode()))
                 continue
+            data = "start_byte_offset" in metadata
+            if data and metadata.get("schema_version") == 3:
+                names = set(chunk.data.schema.names) if chunk.data is not None else set()
+                if not isinstance(metadata.get("source_id"), str) or not set(PROOF_COLUMNS) <= names:
+                    self._refuse("a version-3 batch needs source_id and the columns " + ", ".join(PROOF_COLUMNS))
+                problem = tiling_problem(metadata, rows)
+                if problem is not None:
+                    start = metadata["start_byte_offset"]
+                    with self.lock:
+                        self.problems.append(problem)
+                    refusal = {"end_byte_offset": self.acked, "store_id": self.store_id,
+                               "refused": {"start_byte_offset": start, "end_byte_offset": end}}
+                    writer.write(pa.py_buffer(json.dumps(refusal).encode()))
+                    self._refuse(self.UNTILED.format(start=start, end=end) + f": {problem}")
+            if data and self.unavailable:
+                raise flight.FlightUnavailableError("the stand-in is unavailable")
+            if self.delay:
+                time.sleep(self.delay)
             with self.lock:
                 self.batches.append((metadata, rows))
                 answer = {"end_byte_offset": end, "store_id": self.store_id}
-                if "start_byte_offset" in metadata:
-                    problem = tiling_problem(metadata, rows)
-                    if problem is not None:
-                        self.problems.append(problem)
+                if data:
                     counts = self._judge(rows)
+                    if self.defer_replays:
+                        counts["replayed"], self.deferred = self.deferred, counts["replayed"]
                     if self.extra_verdicts is not None:
                         for kind, n in (self.extra_verdicts(metadata, rows) or {}).items():
-                            # A count that is not an integer replaces the kind's, as a broken server's answer would.
                             whole = isinstance(n, int) and not isinstance(n, bool)
                             counts[kind] = counts.get(kind, 0) + n if whole else n
                     if self.with_verdicts:
                         self.ledger += 1
                         answer.update(verdicts=counts, ledger=self.ledger)
+                    self.acked = max(self.acked, end)
+                    last_end = end
             writer.write(pa.py_buffer(json.dumps(answer).encode()))
+        with self.lock:
+            last = None
+            if self.defer_replays and self.deferred and last_end is not None and self.with_verdicts:
+                counts = dict.fromkeys(self.KINDS, 0)
+                counts["replayed"], self.deferred = self.deferred, 0
+                last = {"end_byte_offset": last_end, "store_id": self.store_id, "verdicts": counts, "ledger": None}
+        if last is not None:
+            writer.write(pa.py_buffer(json.dumps(last).encode()))
+        if self.hold_open:
+            self.release.wait(60)
 
 
 if __name__ == "__main__":

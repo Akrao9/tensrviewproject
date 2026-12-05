@@ -83,7 +83,7 @@ def test_the_version_numbers_are_kept_apart():
     wave AL this asserted that the metadata version was one of the record versions.)"""
     from tensorquill import flight
 
-    assert (flight.SCHEMA_VERSION, flight.ROW_VERSION) == (2, 2)
+    assert (flight.SCHEMA_VERSION, flight.ROW_VERSION) == (3, 2)  # the metadata is 3 since the upload proof, Dec 4, 2026
     assert identity.SCHEMA_VERSIONS == (0, 1, 2)
     assert flight.SCHEMA_VERSIONS is identity.SCHEMA_VERSIONS  # what the sender checks a record against
 

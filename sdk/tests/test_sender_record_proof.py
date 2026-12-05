@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 pa = pytest.importorskip("pyarrow")
-pytest.importorskip("pyarrow.flight")
+pa_flight = pytest.importorskip("pyarrow.flight")
 pq = pytest.importorskip("pyarrow.parquet")
 
 from flight_fake_server import ProofServer, tiling_problem  # noqa: E402
@@ -223,30 +223,36 @@ def test_a_changed_line_sent_again_from_byte_0_is_a_conflict(tmp_path, capfd):
         path.write_bytes(b"".join(step(n, 0.25 if n == 2 else 0.5) for n in range(5)))
         sender = _sender(path, server.endpoint)
         assert sender.close(timeout=20) is False
-    assert (sender.verdicts["replayed"], sender.verdicts["conflict"]) == (4, 1)
-    assert sender.verdicts_in_file == {"conflict": 1}
+    # Step 2's line is a byte longer, so steps 3 and 4 sit a byte later: the same hash at another place is a
+    # conflict too (the stand-in judges as the server of the proof was built, Dec 5, 2026).
+    assert (sender.verdicts["replayed"], sender.verdicts["conflict"]) == (2, 3)
+    assert sender.verdicts_in_file == {"conflict": 3}
     assert len(_said(capfd.readouterr().err, "conflict")) == 1
 
 
-def test_an_answer_without_verdicts_changes_nothing(tmp_path, capfd):
+def test_an_answer_without_verdicts_leaves_the_rows_unaccounted(tmp_path, capfd):
+    """Changed on Dec 5, 2026 (the coordinator's decision after the review of e6309675): an acknowledgement on a
+    version-3 stream that says nothing of its rows no longer counts as a whole file."""
     path = tmp_path / "r.rank0.jsonl"
     path.write_bytes(b"".join(step(n) for n in range(4)))
     with _Serving(ProofServer(with_verdicts=False)) as server:
         sender = _sender(path, server.endpoint, batch_steps=2)
-        assert sender.close(timeout=20) is True
+        assert sender.close(timeout=20) is False
     assert sender.verdicts == dict.fromkeys(flight.VERDICTS, 0) and sender.verdicts_in_file == {}
-    assert sender.last_ledger is None
+    assert sender.last_ledger is None and sender.acked_offset == path.stat().st_size
     assert "verdicts" not in json.loads(flight.offset_path(path).read_text())
-    assert "tensorquill:" not in capfd.readouterr().err
+    err = capfd.readouterr().err
+    assert "acknowledged 4 records without saying what it did with them" in err
 
 
-def test_verdicts_that_cannot_be_read_are_passed_over(tmp_path):
+def test_verdicts_that_cannot_be_read_leave_the_rows_unaccounted(tmp_path):
+    """Changed on Dec 5, 2026, as above: counts that cannot be read are not counted, and close() is False."""
     path = tmp_path / "r.rank0.jsonl"
     path.write_bytes(step(0))
     with _Serving(ProofServer()) as server:
-        server.extra_verdicts = lambda metadata, rows: {"conflict": True, "gap": -3, "late": "x", "nothing": 5}
+        server.extra_verdicts = lambda metadata, rows: {"stored": True, "gap": -3, "late": "x"}
         sender = _sender(path, server.endpoint)
-        assert sender.close(timeout=20) is True
+        assert sender.close(timeout=20) is False
     assert sender.verdicts_in_file == {} and sender.last_ledger == 1
 
 
@@ -345,3 +351,115 @@ def test_a_part_holding_the_proof_columns_reads_back_as_the_records_written(tmp_
     assert [flight.row_to_record(row) for row in table.to_pylist()] == records
     assert judge._read_records(part) == records
     assert evidence._read_part(part) == records
+
+
+# --- lines the shared cases do not hold, and what the stand-in refuses ------------------------------------------------
+
+
+def _places(data: bytes) -> list[tuple[int, int, bytes]]:
+    """Each complete line of a plain file: its byte range, newline included, and the SHA-256 of its bytes without
+    the final newline, worked out here from the file's bytes."""
+    out, at = [], 0
+    while True:
+        cut = data.find(b"\n", at)
+        if cut < 0:
+            return out
+        out.append((at, cut + 1, hashlib.sha256(data[at:cut]).digest()))
+        at = cut + 1
+
+
+def test_a_crlf_line_is_placed_with_its_carriage_return_and_hashed_with_it(tmp_path):
+    data = step(0) + b'{"run_id":"r","rank":0,"attempt":1,"step":1,"loss":0.5}\r\n' + step(2)
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(data)
+    with _Serving(ProofServer()) as server:
+        assert _sender(path, server.endpoint).close(timeout=20) is True
+    rows = [row for _, batch in _check_wire(server, path, data) for row in batch]
+    assert [(r["source_start"], r["source_end"], r["record_sha256"]) for r in rows] == _places(data)
+    assert rows[1]["record_sha256"] != hashlib.sha256(data[rows[1]["source_start"]:rows[1]["source_end"] - 2]).digest()
+
+
+def test_a_file_without_a_final_newline_sends_its_complete_lines_and_waits_on_the_last(tmp_path):
+    data = step(0) + step(1) + b'{"run_id":"r","rank":0,"attempt":1,"step":2,"loss":0.5}'
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(data)
+    with _Serving(ProofServer()) as server:
+        sender = _sender(path, server.endpoint)
+        assert sender.close(timeout=5) is False  # the last line is not complete, so not confirmed
+        batches = _data_batches(server)
+    rows = [row for _, batch in batches for row in batch]
+    assert [(r["source_start"], r["source_end"], r["record_sha256"]) for r in rows] == _places(data)
+    assert sender.acked_offset == len(step(0) + step(1)) and server.problems == []
+
+
+def test_the_same_line_at_another_place_is_a_conflict(tmp_path):
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(step(0) + step(1))
+    with _Serving(ProofServer()) as server:
+        assert _sender(path, server.endpoint).close(timeout=20) is True
+        flight.offset_path(path).unlink()
+        path.write_bytes(b"\n" + step(0) + step(1))  # the same lines, one byte later
+        sender = _sender(path, server.endpoint)
+        assert sender.close(timeout=20) is False
+    assert sender.verdicts["conflict"] == 2
+
+
+def test_a_batch_that_does_not_tile_is_refused_for_good_as_the_server_refuses_it(tmp_path, monkeypatch, capfd):
+    real = flight.prove_batch
+
+    def without_a_skipped_entry(units, run_id, schema=None):
+        proof = real(units, run_id, schema)
+        return proof._replace(skipped_units=proof.skipped_units[1:])
+
+    monkeypatch.setattr(flight, "prove_batch", without_a_skipped_entry)
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(b"\n" + step(0))
+    with _Serving(ProofServer()) as server:
+        sender = _sender(path, server.endpoint)
+        assert sender.close(timeout=10) is False
+    assert server.refused and server.refused[0].startswith(
+        "the rows' places and the skipped units do not tile bytes 0 to %d of the source" % path.stat().st_size)
+    assert sender.refused_batches == 1 and sender.acked_offset == path.stat().st_size
+
+
+def _put(endpoint: str, metadata: dict, batch) -> str:
+    client = pa_flight.FlightClient(endpoint)
+    try:
+        writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", RUN, "rank=0"), batch.schema)
+        writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
+        writer.done_writing()
+        try:
+            writer.close()
+        except pa.ArrowException as error:
+            return str(error)
+        return ""
+    finally:
+        client.close()
+
+
+def test_the_stand_in_refuses_a_version_3_batch_without_its_source_or_columns(tmp_path):
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(step(0))
+    units, end, _ = flight.read_units(path, 0, BIG, BIG)
+    proof = flight.prove_batch(units, RUN)
+    base = {"schema_version": 3, "run_id": RUN, "rank": 0, "min_step": 0, "max_step": 0, "start_byte_offset": 0,
+            "end_byte_offset": end, "skipped": []}
+    with _Serving(ProofServer()) as server:
+        assert "needs source_id" in _put(server.endpoint, base, proof.batch)
+        bare = pa.RecordBatch.from_arrays(proof.batch.columns[:len(flight.flight_schema())],
+                                          schema=flight.flight_schema())
+        assert "needs source_id" in _put(server.endpoint, {**base, "source_id": "0" * 64}, bare)
+        assert _put(server.endpoint, {**base, "source_id": "0" * 64}, proof.batch) == ""
+
+
+def test_how_large_skipped_gets_for_a_member_of_100000_lines_with_one_row_sent():
+    """Measured on an Apple M1 Pro, Dec 5, 2026: a gzip member of 100,000 lines of which one is a record of the run
+    gives 99,999 `[start, end, line]` entries, about 2.1 MB of metadata as JSON: under gRPC's default 4 MiB message
+    limit, which a member of about 200,000 such lines would pass (a member's rows are never split across batches)."""
+    text = step(0) + b"x\n" * 99_999
+    member = sink.gzip_member(text)
+    units = [flight.Unit(0, len(member), text.split(b"\n")[:-1])]
+    proof = flight.prove_batch(units, RUN)
+    size = len(json.dumps({"skipped": proof.skipped_units}))
+    assert len(proof.skipped_units) == 99_999
+    assert 1_500_000 < size < 4 << 20, size
