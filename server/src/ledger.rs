@@ -214,6 +214,11 @@ pub enum FindingKind {
     Conflict,
     Gap,
     Late,
+    /// Stored, but neither the hashes nor the rows could be compared (lane S2, Dec 5, 2026).
+    Unproven,
+    /// A row of a version 3 batch that could not be stored (a key null or unreadable, a version not read): its
+    /// place, its hash and `reason`, the key it lacked (lane S2, Dec 5, 2026).
+    Dropped,
 }
 
 /// One finding of the proof (contract point 3). `place` is `[start, end, line]`; a step row has `step`, a
@@ -236,6 +241,9 @@ pub struct Finding {
     pub stored_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// Why a row was dropped (`dropped`): the key it lacked, as ingest counts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// What one append adds: files committed, receipts (source ranges `[start, end)` by source ID), unplaced ranges (an
@@ -246,6 +254,9 @@ pub struct Finding {
 pub struct Additions {
     pub files: Vec<FileEntry>,
     pub receipts: BTreeMap<String, Vec<[i64; 2]>>,
+    /// Receipts of single lines of a gzip member, `[start, end, line]` by source (lane S2): a member taken in part.
+    /// A line covered by a receipt of its whole member is dropped.
+    pub receipt_lines: BTreeMap<String, Vec<[i64; 3]>>,
     pub unplaced: Vec<[i64; 2]>,
     pub findings: Vec<Finding>,
 }
@@ -279,6 +290,8 @@ pub struct LedgerState {
     pub totals: Totals,
     /// Receipts by source ID, each a sorted list of joined `[start, end)` ranges.
     pub receipts: BTreeMap<String, Vec<[i64; 2]>>,
+    /// Receipts of single lines by source ID, sorted, once each, none covered by a receipt in `receipts`.
+    pub receipt_lines: BTreeMap<String, Vec<[i64; 3]>>,
     pub unplaced: Vec<[i64; 2]>,
     /// The findings, in the order they were added.
     pub findings: Vec<Finding>,
@@ -314,6 +327,8 @@ struct Entry {
     files: Vec<FileEntry>,
     #[serde(default)]
     receipts: BTreeMap<String, Vec<[i64; 2]>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    receipt_lines: BTreeMap<String, Vec<[i64; 3]>>,
     #[serde(default)]
     unplaced: Vec<[i64; 2]>,
     #[serde(default)]
@@ -359,6 +374,26 @@ fn join(ranges: &mut Vec<[i64; 2]>) {
         }
     }
     *ranges = joined;
+}
+
+/// Sorts `lines`, keeps each once, and drops those a range of `ranges` (sorted, joined) covers.
+fn settle_lines(lines: &mut Vec<[i64; 3]>, ranges: Option<&Vec<[i64; 2]>>) {
+    lines.sort_unstable();
+    lines.dedup();
+    if let Some(ranges) = ranges {
+        lines.retain(|line| {
+            let at = ranges.partition_point(|range| range[0] <= line[0]);
+            !(at > 0 && ranges[at - 1][1] >= line[1])
+        });
+    }
+}
+
+/// `lines` by source, each settled against `receipts`, sources left with none taken out.
+fn settle_all_lines(lines: &mut BTreeMap<String, Vec<[i64; 3]>>, receipts: &BTreeMap<String, Vec<[i64; 2]>>) {
+    for (source, held) in lines.iter_mut() {
+        settle_lines(held, receipts.get(source));
+    }
+    lines.retain(|_, held| !held.is_empty());
 }
 
 /// One attempt's ledger, opened by one writer.
@@ -682,6 +717,16 @@ impl Ledger {
         }
         let mut unplaced = additions.unplaced.clone();
         join(&mut unplaced);
+        // Line receipts: those this entry adds, none the state holds or a range of the state or of this entry covers.
+        let mut receipt_lines = additions.receipt_lines.clone();
+        for (source, lines) in receipt_lines.iter_mut() {
+            settle_lines(lines, receipts.get(source));
+            settle_lines(lines, self.state.receipts.get(source));
+            if let Some(held) = self.state.receipt_lines.get(source) {
+                lines.retain(|line| held.binary_search(line).is_err());
+            }
+        }
+        receipt_lines.retain(|_, lines| !lines.is_empty());
         // A key the window holds, or one these additions hold already, is dropped when its facts are the same and
         // refused when they are not.
         let mut files: Vec<FileEntry> = Vec::new();
@@ -721,6 +766,7 @@ impl Ledger {
             totals: None,
             files,
             receipts,
+            receipt_lines,
             unplaced,
             findings,
         };
@@ -760,6 +806,14 @@ impl Ledger {
             held.extend_from_slice(ranges);
             join(held);
         }
+        let mut receipt_lines = self.state.receipt_lines.clone();
+        for (source, lines) in &delta.receipt_lines {
+            receipt_lines
+                .entry(source.clone())
+                .or_default()
+                .extend_from_slice(lines);
+        }
+        settle_all_lines(&mut receipt_lines, &receipts);
         let mut unplaced = self.state.unplaced.clone();
         unplaced.extend_from_slice(&delta.unplaced);
         join(&mut unplaced);
@@ -772,6 +826,7 @@ impl Ledger {
             totals: Some(totals),
             files,
             receipts,
+            receipt_lines,
             unplaced,
             findings,
             ..delta
@@ -786,6 +841,7 @@ impl Ledger {
             EntryKind::Checkpoint => {
                 self.state.totals = entry.totals.unwrap_or_default();
                 self.state.receipts = entry.receipts;
+                self.state.receipt_lines = entry.receipt_lines;
                 self.state.unplaced = entry.unplaced;
                 self.seen = entry.findings.iter().cloned().collect();
                 self.state.findings = entry.findings;
@@ -809,10 +865,17 @@ impl Ledger {
                         self.state.files.push(file);
                     }
                 }
+                let lines_or_ranges = !entry.receipt_lines.is_empty() || !entry.receipts.is_empty();
                 for (source, ranges) in entry.receipts {
                     let held = self.state.receipts.entry(source).or_default();
                     held.extend_from_slice(&ranges);
                     join(held);
+                }
+                for (source, lines) in entry.receipt_lines {
+                    self.state.receipt_lines.entry(source).or_default().extend(lines);
+                }
+                if lines_or_ranges && !self.state.receipt_lines.is_empty() {
+                    settle_all_lines(&mut self.state.receipt_lines, &self.state.receipts);
                 }
                 if !entry.unplaced.is_empty() {
                     self.state.unplaced.extend_from_slice(&entry.unplaced);

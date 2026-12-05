@@ -71,9 +71,15 @@ async fn line_receipts_are_kept_until_a_receipt_of_their_member_covers_them() {
         })
         .await
         .unwrap();
-    assert_eq!(ledger.state().receipt_lines["s"], vec![[0, 50, 0], [0, 50, 2], [60, 90, 1]]);
+    assert_eq!(
+        ledger.state().receipt_lines["s"],
+        vec![[0, 50, 0], [0, 50, 2], [60, 90, 1]]
+    );
     let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
-    assert_eq!(reopened.state().receipt_lines["s"], vec![[0, 50, 0], [0, 50, 2], [60, 90, 1]]);
+    assert_eq!(
+        reopened.state().receipt_lines["s"],
+        vec![[0, 50, 0], [0, 50, 2], [60, 90, 1]]
+    );
     // The whole member [0, 50) received: its lines are covered and go; the other member's line stays.
     let mut receipts = BTreeMap::new();
     receipts.insert("s".to_string(), vec![[0, 50]]);

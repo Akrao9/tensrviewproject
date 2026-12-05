@@ -697,6 +697,7 @@ impl Ingest {
                 sent_sha256: judged.sent.as_ref().map(proof::hex),
                 stored_sha256: judged.stored.as_ref().map(proof::hex),
                 file: judged.file,
+                reason: None,
             };
             if held.known.insert(finding.clone()) {
                 held.pending.findings.push(finding);
@@ -778,6 +779,7 @@ impl Ingest {
                             .map(proof::hex),
                         stored_sha256: stored_hash(value).as_ref().map(proof::hex),
                         file: Some(name.clone()),
+                        reason: None,
                     };
                     if held.known.insert(finding.clone()) {
                         held.pending.findings.push(finding);
