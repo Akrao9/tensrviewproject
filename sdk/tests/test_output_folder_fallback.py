@@ -4,8 +4,8 @@ The records file is the source of truth, and in containers and on managed servic
 is often read-only. Read on the base of this lane (4bad9d3), on an Apple M1 Pro, macOS, Dec 4, 2026:
 with the default sink, an output folder that cannot be made (its parent read-only), a folder that
 exists and is read-only, and a records file that exists and is not writable each made
-`tensorquill.init` raise `PermissionError` into the training script, with nothing written anywhere
-(a folder made before the failure stayed behind, empty). A disk that is full at the first write (a
+`tensorquill.init` raise `PermissionError` into the training script, with no records file written
+anywhere. A disk that is full at the first write (a
 write raising ENOSPC, simulated: no disk was filled) was already handled: `init` returned, capture
 stopped at the next step with one warning, the file stayed without its end marker and a stop notice
 was written beside it.
