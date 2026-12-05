@@ -3680,8 +3680,9 @@ class Session:
             if ring.dtype != torch.float32 or ring.shape[1] != len(self._params):
                 return False
             views = self._one_views = (ring, {}, {})
-        # A parameter's gradient keeps its dtype, layout and device: judged at its first read here, then by dtype.
-        if views[2].get(position) is not grad.dtype:
+        # A parameter's gradient keeps its dtype and device: judged at its first read here, then by dtype. Its layout
+        # is looked at every time: an embedding switched to sparse gradients mid-run goes to the general read.
+        if views[2].get(position) is not grad.dtype or grad.layout is not torch.strided:
             if grad.dtype not in _ONE_DTYPES or grad.layout != torch.strided or grad.device != ring.device:
                 return False
             views[2][position] = grad.dtype
