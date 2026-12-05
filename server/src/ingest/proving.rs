@@ -777,6 +777,26 @@ impl Ingest {
             proofs.touch(attempt);
             return Ok(false);
         }
+        if created.outcome == Outcome::Same
+            && !held.ledger.state().files.iter().any(|file| file.key == name)
+            && !held.pending.files.iter().any(|file| file.key == name)
+        {
+            // Rows met under their own name: an earlier create of them landed and its reply was lost, so nothing
+            // listed them (a file is listed on `New` alone). The ledger's state and the pending entry do not name
+            // it here, so the attempt's unlisted objects are listed (`Ledger::orphans`, which walks the older
+            // checkpoints too): the part is then in the ledger once, as an adopted file.
+            let orphans = held.ledger.orphans().await.map_err(|error| {
+                Status::unavailable(format!(
+                    "cannot list the files of {} rank {} attempt {attempt} for its ledger: {error}",
+                    key.0, key.1
+                ))
+            })?;
+            for orphan in orphans {
+                if !held.pending.files.iter().any(|file| file.key == orphan.key) {
+                    held.pending.files.push(orphan);
+                }
+            }
+        }
         if created.outcome == Outcome::New {
             held.pending.files.push(FileEntry {
                 key: name,
