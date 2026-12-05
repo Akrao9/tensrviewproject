@@ -18,7 +18,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use object_store::path::Path;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::async_reader::{MetadataFetch, MetadataSuffixFetch};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
@@ -190,8 +190,9 @@ pub struct PartProofs {
     pub hashed: bool,
     /// Whether the object has all four place columns.
     pub placed: bool,
-    /// The columns of `record_sha256`, `source_start`, `source_end`, `source_line` and `source_lines` the object
-    /// does not have, in that order: empty for an object written with the proof.
+    /// The columns of `attempt`, `record_sha256`, `source_start`, `source_end`, `source_line` and `source_lines` the
+    /// object does not have (`attempt` also when it is not Int64; the folder's attempt is then taken), in that
+    /// order: empty for an object written with the proof.
     pub missing: Vec<&'static str>,
 }
 
@@ -1239,12 +1240,18 @@ impl Storage {
         };
         let payload = || PutPayload::from(Bytes::from_static(b"{\"probe\": \"tensorquill-server\"}"));
         let first = self.store.put_opts(&path, payload(), create()).await;
-        if let Err(error) = first {
-            return Err(probe_refusal(&path, error).into());
-        }
-        let second = self.store.put_opts(&path, payload(), create()).await;
-        // Removed whatever the second create gave: a probe left behind is harmless, but not to be left on purpose.
+        let second = match first {
+            Ok(_) => Some(self.store.put_opts(&path, payload(), create()).await),
+            Err(_) => None,
+        };
+        // Removed on every way out, also when the first create's reply was lost after it landed: a probe left
+        // behind is harmless, but not to be left on purpose. A removal that fails is not said.
         let _ = self.store.delete(&path).await;
+        let second = match (first, second) {
+            (Err(error), _) => return Err(probe_refusal(&path, error).into()),
+            (Ok(_), Some(second)) => second,
+            (Ok(_), None) => unreachable!("a second create follows a first that succeeded"),
+        };
         match second {
             Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
             Ok(_) => Err(format!(
@@ -1255,6 +1262,48 @@ impl Storage {
             )
             .into()),
             Err(error) => Err(probe_refusal(&path, error).into()),
+        }
+    }
+
+    /// Creates the ledger entry at `path` from `bytes` (`PutMode::Create`), for `ledger.rs`, so that every object under
+    /// an attempt's folder is written here: true when it is created, false when an object of that name exists (its
+    /// caller reads it). A backend that cannot create conditionally is [`CreateRefused::NotSupported`].
+    pub(crate) async fn create_ledger_entry(&self, path: &Path, bytes: Bytes) -> Result<bool, Error> {
+        let create = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        match self.store.put_opts(path, PutPayload::from(bytes), create).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(object_store::Error::NotImplemented { .. }) => Err(Box::new(CreateRefused::NotSupported {
+                location: path.clone(),
+                said: format!(
+                    "cannot write the ledger entry {path}: the store cannot create an object only when no object of \
+                     its name exists (a conditional create is not supported); on S3 turn conditional puts on \
+                     (AWS_CONDITIONAL_PUT=etag, its default, on a service that honours If-None-Match), or keep the \
+                     store on a local filesystem with hard links"
+                ),
+            })),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every object under `prefix`, or, with `after`, those whose name sorts after it (`list_with_offset`), in no
+    /// particular order: the ledger's listings of its folder and of its attempt's folder.
+    pub(crate) async fn list_under(&self, prefix: &Path, after: Option<&Path>) -> Result<Vec<ObjectMeta>, Error> {
+        Ok(match after {
+            Some(offset) => self.store.list_with_offset(Some(prefix), offset).try_collect().await?,
+            None => self.store.list(Some(prefix)).try_collect().await?,
+        })
+    }
+
+    /// The bytes of the object at `path`; none when there is none.
+    pub(crate) async fn read_object(&self, path: &Path) -> Result<Option<Bytes>, Error> {
+        match self.store.get(path).await {
+            Ok(got) => Ok(Some(got.bytes().await?)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1481,11 +1530,32 @@ fn probe_refusal(path: &Path, error: object_store::Error) -> String {
         object_store::Error::Generic {
             store: "LocalFileSystem",
             ref source,
-        } if source.to_string().starts_with("Unable to rename file") => format!(
-            "the store's local filesystem cannot make the hard link that a create-only write needs (the probe {path} \
-             gave \"{source}\", as an exFAT volume did on Dec 4, 2026): keep the store on a filesystem with hard links, \
-             such as APFS, ext4 or XFS"
-        ),
+        } if source.to_string().starts_with("Unable to rename file") => {
+            // `LocalFileSystem` gives this text for any failure of its hard link but an existing name: a filesystem
+            // without hard links, and a refusal of permission alike. The operating system's error number, which its
+            // error keeps as its source, tells them apart where it is there.
+            let io = source
+                .source()
+                .and_then(|inner| inner.downcast_ref::<std::io::Error>())
+                .or_else(|| source.downcast_ref::<std::io::Error>());
+            match io.and_then(std::io::Error::raw_os_error) {
+                Some(errno) if [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&errno) => format!(
+                    "the store's local filesystem has no hard links, which a create-only write needs (the probe \
+                     {path} gave \"{source}\", as an exFAT volume did on Dec 4, 2026): keep the store on a \
+                     filesystem with hard links, such as APFS, ext4 or XFS"
+                ),
+                Some(errno) if [libc::EACCES, libc::EROFS].contains(&errno) => format!(
+                    "the server may not write the probe {path} in the store's folder (\"{source}\"): give the server's \
+                     user write access to the store's folder, or keep the store where it may write"
+                ),
+                _ => format!(
+                    "the store's local filesystem refused the hard link that a create-only write needs (the probe \
+                     {path} gave \"{source}\"), either because it has no hard links (an exFAT volume answered so on \
+                     Dec 4, 2026) or because the server may not write there: keep the store on a filesystem with hard \
+                     links, such as APFS, ext4 or XFS, in a folder the server's user may write"
+                ),
+            }
+        }
         other => format!("the store could not be tried for create-only writes: the probe {path} gave {other}"),
     }
 }
@@ -1607,16 +1677,32 @@ mod proofs {
         }
         let hashed = has(RECORD_SHA256);
         let placed = PLACE_COLUMNS.iter().all(|name| has(name));
-        let missing: Vec<&'static str> = std::iter::once(RECORD_SHA256)
+        let mut missing: Vec<&'static str> = std::iter::once(RECORD_SHA256)
             .chain(PLACE_COLUMNS)
             .filter(|name| !has(name))
             .collect();
+        let has_attempt = has("attempt");
         let mask = ProjectionMask::leaves(schema, leaves);
         let batches: Vec<RecordBatch> = builder.with_projection(mask).build()?.try_collect().await?;
         let attempt_here = folder_attempt(location);
+        // An `attempt` column that is absent or not Int64 is reported missing and the folder's attempt taken: the
+        // folder names the attempt the object was written for, so nothing of the proof rests on the column.
+        let attempt_typed = batches
+            .first()
+            .and_then(|batch| batch.column_by_name("attempt"))
+            .map_or(has_attempt, |column| {
+                column.as_any().downcast_ref::<Int64Array>().is_some()
+            });
+        if !has_attempt || !attempt_typed {
+            missing.insert(0, "attempt");
+        }
         let mut rows = Vec::new();
         for batch in &batches {
-            let attempts = int64(batch, "attempt", location)?;
+            let attempts = if attempt_typed {
+                int64(batch, "attempt", location)?
+            } else {
+                None
+            };
             let keys = int64(batch, key, location)?.ok_or_else(|| format!("{location} has no {key} column"))?;
             let shas = match batch.column_by_name(RECORD_SHA256) {
                 None => None,

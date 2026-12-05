@@ -1,10 +1,11 @@
 //! The ledger: for each run, rank and attempt, the numbered record in the store of the files committed, the
 //! source ranges received and the findings (conflicts, gaps, late rows), as point 5 of the wave-1 contract (Dec 4,
-//! 2026) sets it out. "Manifest" already means `run.json`, hence the name.
+//! 2026) sets it out, with the changes of the review of Dec 5, 2026. "Manifest" already means `run.json`, hence the
+//! name.
 //!
 //! **Objects.** `runs/<run>/rank=<r>/attempt=<a>/ledger/<n:020>.json`, `n` from 1, each created once
-//! (`PutMode::Create`) and never rewritten or deleted: zero-padded so that a listing's order is the entries' order,
-//! as influxdb3's catalog log names its files. One entry:
+//! (`PutMode::Create`, through [`Storage`], the only writer under an attempt's folder) and never rewritten or deleted:
+//! zero-padded so that a listing's order is the entries' order, as influxdb3's catalog log names its files. A delta:
 //!
 //! ```json
 //! {"ledger":1,"n":7,"kind":"delta","folds":1,"writer":{"server":"<32 hex>","store_id":"<32 hex>"},"at_ms":0,
@@ -14,38 +15,62 @@
 //!               "sent_sha256":"...","stored_sha256":"...","file":"part-00000000-00000049.parquet"}]}
 //! ```
 //!
-//! A **delta** holds only what it adds; a **checkpoint** holds the whole state as of itself, its receipt ranges and
-//! unplaced ranges joined where they adjoin or overlap. A file's `key` is its name within the attempt's folder.
-//! `folds`: for a checkpoint, the highest entry it folds in (`n - 1`; it also holds what it adds itself); for a
-//! delta, the checkpoint it extends, so that a reader of the newest entry knows which one to read without walking
-//! back (an addition to the contract's entry, which named `folds` without saying what a delta holds in it).
+//! A checkpoint adds `"prev"` (the previous checkpoint's number, `null` for the first) and `"totals"`:
+//! `{"part":{"files":f,"rows":r,"bytes":b,"first":i,"last":j},"scalars":{...}}` over every file listed.
 //!
-//! **Bounded reads.** Entry 1 is always a checkpoint. An append is written as a checkpoint when 256 entries
-//! ([`CHECKPOINT_EVERY`]) would otherwise lie between the newest and its checkpoint, or when the deltas since the
-//! checkpoint, this one included, would hold more bytes than the checkpoint itself. [`Ledger::open`] lists the
-//! folder (from a checkpoint the caller knows, with `list_with_offset`, or whole) and reads the newest entry, then
-//! its checkpoint and the deltas between: at most 256 objects and at most twice the checkpoint's bytes. The listing
-//! itself still names every entry (no entry is deleted in wave 1).
+//! A **delta** holds only what it adds. A **checkpoint** holds receipts, unplaced ranges and findings whole (ranges
+//! joined where they adjoin or overlap) and the totals, but only the **files listed since the previous checkpoint**
+//! (those of the deltas between, and its own): every file is read on demand by walking `prev`
+//! ([`Ledger::all_files`]). Until the review of Dec 5, 2026 a checkpoint held every file, so one-part appends wrote
+//! bytes that grew with the square of the parts (100.8 MB for a state of 2.4 MB at 20,000 parts); now they grow with
+//! the run. A file's `key` is its name within the attempt's folder; `"adopted": true` marks a file taken from the
+//! store rather than written through an entry. `folds`: for a checkpoint, the highest entry it folds in (`n - 1`);
+//! for a delta, the checkpoint it extends, so that a reader of the newest entry knows which one to read.
+//!
+//! **Limit.** Findings are folded whole into every checkpoint: a run with very many conflicts grows each checkpoint,
+//! and the bytes written grow with findings times checkpoints. Not solved in wave 1.
+//!
+//! **When a checkpoint is written.** Entry 1 is always one, and so is the first entry of an attempt stored before the
+//! ledger. Otherwise an append is a checkpoint when 256 entries ([`CHECKPOINT_EVERY`]) would otherwise lie between the
+//! newest and its checkpoint, or when the deltas since the checkpoint, this one included, would hold more bytes than
+//! the larger of the checkpoint and [`DELTAS_FLOOR_BYTES`] (64 KiB). The floor keeps checkpoints, and so the walk of
+//! `prev`, to about one in 256 entries for small deltas; the size rule bounds what an open reads.
+//!
+//! **Bounded reads.** [`Ledger::open`] lists the folder (from a checkpoint the caller knows, with `list_with_offset`,
+//! or whole), reads the newest entry, then its checkpoint and the deltas between: at most 256 objects, and at most the
+//! checkpoint plus the larger of it and 64 KiB plus one delta in bytes. A checkpoint is bounded apart from its
+//! findings and receipts: its files are those of at most 256 entries. The in-memory state holds the files of the
+//! newest checkpoint and of the deltas after it, never every file.
 //!
 //! **Writers.** Each entry names its writer: a 128-bit token drawn once per process and the store's ID. When the
 //! create of entry `n` meets an existing one, entry `n` is read: another writer's is a lost race
 //! ([`Appended::LostRace`]), after which this handle publishes nothing more for the attempt; this writer's own is an
 //! earlier put whose reply was lost, success when it holds the same content (the time apart), and otherwise taken as
-//! written, with the new additions going into the next entry.
+//! written, with the new additions going into the next entry, so the number returned can be more than `last + 1`.
+//! The token tells processes apart, not two handles in one process.
 //!
-//! **A store from before the ledger.** An attempt with parts or scalars objects and no entry opens with those objects
-//! in [`LedgerState::adopt`]; the first entry written is a checkpoint that lists them (`hashed` where the object has
-//! the `record_sha256` column), with no receipt for them, so nothing stored before the change is lost or called a gap.
-//! A part stored after the last entry and in no entry (a crash between the two) is listed by [`Ledger::orphans`].
+//! **Files taken from the store.** An attempt with parts or scalars objects and no entry opens with those objects in
+//! [`LedgerState::adopt`]; the first entry written is a checkpoint that lists them, marked `adopted` (`hashed` where
+//! the object has the `record_sha256` column). An adopted file makes no receipt and no unplaced range: a gap is only
+//! a key not stored whose place lies inside a receipt, so it cannot make one (the coordinator's word of Dec 5, 2026,
+//! in place of the contract's "source ranges unplaced"). A part stored after the last entry and in no entry (a crash
+//! between the two) is listed by [`Ledger::orphans`], also marked adopted; one whose first entry was lost is taken as
+//! a store from before the ledger is, with no check of its hashes.
+//!
+//! **Files listed once.** An append drops a file whose key the files since the previous checkpoint already list (the
+//! window the state holds); a key listed before that would be listed again, so a caller adds a file only when it is
+//! not listed: a part just created (`Outcome::New`) or an orphan.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
+use bytes::Bytes;
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::ObjectMeta;
 use parquet::file::metadata::ParquetMetaDataReader;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::storage::{
     is_part, is_scalars, leaf_index, name_seqs, name_steps, new_store_id, Error, FooterSuffixFetch, Storage,
@@ -62,7 +87,11 @@ pub const LEDGER_VERSION: u32 = 1;
 /// every 256 entries.
 pub const CHECKPOINT_EVERY: u64 = 256;
 
-/// How many entries [`Ledger::open`] reads at once.
+/// The bytes of deltas after a checkpoint below which no checkpoint is written for their size, whatever the
+/// checkpoint's own size (module doc).
+pub const DELTAS_FLOOR_BYTES: u64 = 64 * 1024;
+
+/// How many entries are read at once.
 const READ_AT_ONCE: usize = 8;
 
 /// The entry number of a ledger object's name: `00000000000000000007.json` is 7. Exactly 20 digits and `.json`.
@@ -135,7 +164,8 @@ pub struct FileEntry {
     pub adopted: bool,
 }
 
-/// The totals of one family of files: how many, their rows and bytes, and the lowest first and highest last key.
+/// The totals of one family of files: how many, their rows and bytes, and the lowest first and highest last key
+/// (none before the first file).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KindTotals {
     pub files: u64,
@@ -150,6 +180,26 @@ pub struct KindTotals {
 pub struct Totals {
     pub part: KindTotals,
     pub scalars: KindTotals,
+}
+
+impl Totals {
+    /// Counts one more file.
+    fn add(&mut self, file: &FileEntry) {
+        let kind = match file.kind {
+            FileKind::Part => &mut self.part,
+            FileKind::Scalars => &mut self.scalars,
+        };
+        kind.files += 1;
+        kind.rows += file.rows;
+        kind.bytes += file.bytes;
+        kind.first = Some(kind.first.map_or(file.first, |first| first.min(file.first)));
+        kind.last = Some(kind.last.map_or(file.last, |last| last.max(file.last)));
+    }
+
+    /// Every file counted.
+    pub fn files(&self) -> u64 {
+        self.part.files + self.scalars.files
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -214,12 +264,13 @@ pub enum Appended {
 /// The state of an attempt's ledger as of its newest entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LedgerState {
-    /// The files committed, in the order they were listed.
+    /// The files the newest checkpoint lists (those listed since the checkpoint before it) and those the deltas after
+    /// it list, in the order they were listed: **not every file** once there is more than one checkpoint
+    /// ([`Ledger::all_files`] reads every one, [`LedgerState::totals`] counts them). At most the files of the entries
+    /// from the previous checkpoint to the newest entry, so it does not grow with the run.
     pub files: Vec<FileEntry>,
-    /// The totals of every file listed.
+    /// The totals of every file listed, by family.
     pub totals: Totals,
-    /// The newest checkpoint's previous checkpoint; none for the first.
-    pub prev: Option<u64>,
     /// Receipts by source ID, each a sorted list of joined `[start, end)` ranges.
     pub receipts: BTreeMap<String, Vec<[i64; 2]>>,
     pub unplaced: Vec<[i64; 2]>,
@@ -232,8 +283,10 @@ pub struct LedgerState {
     /// The number of the newest checkpoint; 0 when there is none. A caller can keep it to open later with
     /// `known_checkpoint`.
     pub checkpoint: u64,
-    /// The parts and scalars objects of an attempt that has no entry (a store from before the ledger), in key order:
-    /// the first entry, a checkpoint, lists them. Empty once an entry exists.
+    /// The newest checkpoint's previous checkpoint; none for the first.
+    pub prev: Option<u64>,
+    /// The parts and scalars objects of an attempt that has no entry (a store from before the ledger), in key order,
+    /// marked adopted: the first entry, a checkpoint, lists them. Empty once an entry exists.
     pub adopt: Vec<FileEntry>,
 }
 
@@ -244,8 +297,13 @@ struct Entry {
     n: u64,
     kind: EntryKind,
     folds: u64,
+    /// A checkpoint's previous checkpoint: `Some(None)` is `"prev": null` (the first), `None` no key (a delta).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    prev: Option<Option<u64>>,
     writer: Writer,
     at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totals: Option<Totals>,
     #[serde(default)]
     files: Vec<FileEntry>,
     #[serde(default)]
@@ -254,6 +312,11 @@ struct Entry {
     unplaced: Vec<[i64; 2]>,
     #[serde(default)]
     findings: Vec<Finding>,
+}
+
+/// A key that is there, `null` or a number, as `Some`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(deserializer).map(Some)
 }
 
 /// Only the version, read before the rest.
@@ -275,64 +338,16 @@ fn join(ranges: &mut Vec<[i64; 2]>) {
     *ranges = joined;
 }
 
-impl LedgerState {
-    /// Adds files, ranges and findings; `seen` is the set of findings held.
-    fn add(
-        &mut self,
-        seen: &mut HashSet<Finding>,
-        files: &[FileEntry],
-        receipts: &BTreeMap<String, Vec<[i64; 2]>>,
-        unplaced: &[[i64; 2]],
-        findings: &[Finding],
-    ) {
-        for file in files {
-            if !self.files.iter().any(|held| held.key == file.key) {
-                self.files.push(file.clone());
-            }
-        }
-        for (source, ranges) in receipts {
-            let held = self.receipts.entry(source.clone()).or_default();
-            held.extend_from_slice(ranges);
-            join(held);
-        }
-        if !unplaced.is_empty() {
-            self.unplaced.extend_from_slice(unplaced);
-            join(&mut self.unplaced);
-        }
-        for finding in findings {
-            if seen.insert(finding.clone()) {
-                self.findings.push(finding.clone());
-            }
-        }
-    }
-
-    /// The state replaced by a checkpoint's.
-    fn replace_with(&mut self, seen: &mut HashSet<Finding>, checkpoint: &Entry) {
-        self.files.clear();
-        self.receipts.clear();
-        self.unplaced.clear();
-        self.findings.clear();
-        self.adopt.clear();
-        seen.clear();
-        self.add(
-            seen,
-            &checkpoint.files,
-            &checkpoint.receipts,
-            &checkpoint.unplaced,
-            &checkpoint.findings,
-        );
-        self.checkpoint = checkpoint.n;
-    }
-}
-
 /// One attempt's ledger, opened by one writer.
 pub struct Ledger {
-    store: Arc<dyn ObjectStore>,
     storage: Storage,
     attempt_dir: Path,
     folder: Path,
     writer: Writer,
     state: LedgerState,
+    /// The keys of `state.files`, and where in it the files of the deltas after the newest checkpoint start.
+    window: HashSet<String>,
+    since: usize,
     seen: HashSet<Finding>,
     /// The bytes of the newest checkpoint, and of the deltas written after it.
     checkpoint_bytes: u64,
@@ -346,8 +361,12 @@ impl Ledger {
     /// `known_checkpoint`'s entry, with `list_with_offset`, when the caller knows one; otherwise whole), reads the
     /// newest entry and, unless it is a checkpoint, the checkpoint it extends and the deltas between. An attempt with
     /// no entry is read for its parts and scalars objects (footers only), which the first entry will list
-    /// ([`LedgerState::adopt`]). Nothing is written. An entry that cannot be read, is of another version, is missing
-    /// between a checkpoint and the newest, or does not hold the number of its name is an error naming the object.
+    /// ([`LedgerState::adopt`]). Nothing is written.
+    ///
+    /// An error names the object: a hole in the numbering the listing shows, an entry numbered so that no number
+    /// follows it, an entry that cannot be read or is not JSON (empty, cut short), of another version, holding
+    /// another number than its name, a checkpoint without `prev` or whose `prev` is not before it, a delta whose
+    /// `folds` is 0, after it, 256 or more entries before it or not a checkpoint.
     pub async fn open(
         storage: &Storage,
         run_id: &str,
@@ -356,51 +375,78 @@ impl Ledger {
         writer: Writer,
         known_checkpoint: Option<u64>,
     ) -> Result<Ledger, Error> {
-        let (store, _) = storage.object_store();
         let attempt_dir = storage.attempt_dir(run_id, rank, attempt);
         let folder = attempt_dir.clone().join(LEDGER_FOLDER);
         let mut ledger = Ledger {
-            store,
             storage: storage.clone(),
             attempt_dir,
             folder,
             writer,
             state: LedgerState::default(),
+            window: HashSet::new(),
+            since: 0,
             seen: HashSet::new(),
             checkpoint_bytes: 0,
             deltas_bytes: 0,
             lost: None,
         };
         let known = known_checkpoint.filter(|n| *n > 0);
-        let listed: Vec<ObjectMeta> = match known {
-            Some(n) => {
-                let offset = ledger.entry_path(n);
-                ledger
-                    .store
-                    .list_with_offset(Some(&ledger.folder), &offset)
-                    .try_collect()
-                    .await?
-            }
-            None => ledger.store.list(Some(&ledger.folder)).try_collect().await?,
-        };
-        let newest = listed
+        let offset = known.map(|n| ledger.entry_path(n));
+        let listed = ledger.storage.list_under(&ledger.folder, offset.as_ref()).await?;
+        let mut numbers: Vec<u64> = listed
             .iter()
             .filter_map(|meta| ledger.number_of(&meta.location))
             .chain(known)
-            .max();
-        let Some(newest) = newest else {
+            .collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let Some(&newest) = numbers.last() else {
             ledger.state.adopt = ledger.stored_files().await?;
             return Ok(ledger);
         };
+        if newest == u64::MAX {
+            return Err(format!(
+                "ledger entry {} is numbered {newest}, which leaves no number for the next entry",
+                ledger.entry_path(newest)
+            )
+            .into());
+        }
+        let first = known.unwrap_or(1);
+        // The listing is the numbers from the first (1, or the known checkpoint) to the newest, each once: a number
+        // missing is a hole.
+        let hole = if numbers[0] != first {
+            Some(first)
+        } else {
+            numbers
+                .windows(2)
+                .find(|pair| pair[1] != pair[0] + 1)
+                .map(|pair| pair[0] + 1)
+        };
+        if let Some(missing) = hole {
+            return Err(format!(
+                "ledger entry {} is missing, though a later entry follows it (no entry is ever deleted)",
+                ledger.entry_path(missing)
+            )
+            .into());
+        }
         let (last, last_size) = ledger.read_entry(newest).await?;
         let base = match last.kind {
             EntryKind::Checkpoint => newest,
             EntryKind::Delta => last.folds,
         };
-        if base == 0 || base > newest || newest - base >= CHECKPOINT_EVERY {
+        if base == 0 || base > newest {
             return Err(format!(
                 "ledger entry {} is a delta that names entry {base} as its checkpoint, which cannot be one",
                 ledger.entry_path(newest)
+            )
+            .into());
+        }
+        if newest - base >= CHECKPOINT_EVERY {
+            return Err(format!(
+                "ledger entry {} lies {} entries after its checkpoint {base}, where a checkpoint is written at least \
+                 every {CHECKPOINT_EVERY}",
+                ledger.entry_path(newest),
+                newest - base
             )
             .into());
         }
@@ -425,26 +471,62 @@ impl Ledger {
         Ok(ledger)
     }
 
+    /// What the newest entry and the entries it rests on say; its `files` are not every file (see there).
     pub fn state(&self) -> &LedgerState {
         &self.state
-    }
-
-    /// Every file the ledger lists, once each, in the order they were listed. Not built yet.
-    pub async fn all_files(&self) -> Result<futures::stream::BoxStream<'_, Result<FileEntry, Error>>, Error> {
-        Err("all_files is not built yet".into())
     }
 
     pub fn writer(&self) -> &Writer {
         &self.writer
     }
 
+    /// Every file the ledger lists, once each, in the order they were listed: the checkpoints' files from the first
+    /// checkpoint on, found by walking `prev` from the newest, then those of the deltas after the newest. The walk
+    /// reads each older checkpoint twice (once to find the chain, once as the stream reaches it), one at a time, and
+    /// holds only their numbers and the checkpoint being streamed: about two in 256 entries' bytes. A `prev` that is
+    /// missing, names a delta or is not before its checkpoint is an error naming the object, before or during the
+    /// stream.
+    pub async fn all_files(&self) -> Result<BoxStream<'_, Result<FileEntry, Error>>, Error> {
+        let older = self.older_checkpoints().await?;
+        let read = futures::stream::iter(older.into_iter().rev())
+            .then(move |n| async move {
+                let (entry, _) = self.read_entry(n).await?;
+                Ok::<_, Error>(futures::stream::iter(entry.files.into_iter().map(Ok)))
+            })
+            .try_flatten();
+        let held = futures::stream::iter(self.state.files.clone().into_iter().map(Ok));
+        Ok(read.chain(held).boxed())
+    }
+
+    /// The checkpoints before the newest, newest first, by walking `prev`.
+    async fn older_checkpoints(&self) -> Result<Vec<u64>, Error> {
+        let mut chain = Vec::new();
+        let mut at = self.state.checkpoint;
+        let mut prev = self.state.prev;
+        while let Some(p) = prev {
+            let (entry, _) = self.read_entry(p).await?;
+            if entry.kind != EntryKind::Checkpoint {
+                return Err(format!(
+                    "ledger entry {} is named as the previous checkpoint by {} but is a delta",
+                    self.entry_path(p),
+                    self.entry_path(at)
+                )
+                .into());
+            }
+            chain.push(p);
+            at = p;
+            prev = entry.prev.flatten();
+        }
+        Ok(chain)
+    }
+
     /// Appends `additions` as entry `last + 1`, created only if there is none of that number: a delta, or a
-    /// checkpoint when one is due (module doc) or when the attempt's first entry lists the objects of a store from
-    /// before the ledger. One object is created per entry written. An entry met under the number is read: another
-    /// writer's is [`Appended::LostRace`] (and every later append answers it again without writing); this writer's
-    /// own with the same content, the time apart, is `Written` (an earlier put whose reply was lost); this writer's
-    /// own with other content is taken as written and the additions go into the next number. A store error leaves
-    /// the state as it was, so the same append can be tried again.
+    /// checkpoint when one is due (module doc). One object is created per entry written. An entry met under the
+    /// number is read: another writer's is [`Appended::LostRace`] (and every later append answers it again without
+    /// writing); this writer's own with the same content, the time apart, is `Written` (an earlier put whose reply
+    /// was lost); this writer's own with other content is taken as written and the additions go into the next number.
+    /// A store error leaves the state as it was, so the same append can be tried again. A newest entry numbered so
+    /// that no number follows is an error naming it.
     pub async fn append(&mut self, additions: Additions) -> Result<Appended, Error> {
         let at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -456,69 +538,102 @@ impl Ledger {
                     winner: winner.clone(),
                 });
             }
-            let n = self.state.last + 1;
+            let last = self.state.last;
+            let n = last.checked_add(1).ok_or_else(|| {
+                format!(
+                    "ledger entry {} is numbered {last}, which leaves no number for the next entry",
+                    self.entry_path(last)
+                )
+            })?;
             let (entry, bytes) = self.make_entry(n, at_ms, &additions)?;
             let size = bytes.len() as u64;
-            let create = PutOptions {
-                mode: PutMode::Create,
-                ..PutOptions::default()
-            };
-            match self
-                .store
-                .put_opts(&self.entry_path(n), PutPayload::from(bytes), create)
-                .await
-            {
-                Ok(_) => {
-                    let kind = entry.kind;
-                    self.take(entry, size);
-                    return Ok(Appended::Written { n, kind });
-                }
-                Err(object_store::Error::AlreadyExists { .. }) => {
-                    let (found, found_size) = self.read_entry(n).await?;
-                    if found.writer != self.writer {
-                        self.lost = Some((n, found.writer));
-                        continue;
-                    }
-                    let same = Entry {
-                        at_ms: 0,
-                        ..found.clone()
-                    } == Entry { at_ms: 0, ..entry };
-                    let kind = found.kind;
-                    self.take(found, found_size);
-                    if same {
-                        return Ok(Appended::Written { n, kind });
-                    }
-                }
-                Err(error) => return Err(error.into()),
+            let path = self.entry_path(n);
+            if self.storage.create_ledger_entry(&path, Bytes::from(bytes)).await? {
+                let kind = entry.kind;
+                self.take(entry, size);
+                return Ok(Appended::Written { n, kind });
+            }
+            let (found, found_size) = self.read_entry(n).await?;
+            if found.writer != self.writer {
+                self.lost = Some((n, found.writer));
+                continue;
+            }
+            let same = Entry {
+                at_ms: 0,
+                ..found.clone()
+            } == Entry { at_ms: 0, ..entry };
+            let kind = found.kind;
+            self.take(found, found_size);
+            if same {
+                return Ok(Appended::Written { n, kind });
             }
         }
     }
 
     /// The parts and scalars objects stored in the attempt's folder that no entry lists and that are not waiting to
-    /// be listed by the first one ([`LedgerState::adopt`]), in key order: those stored after the newest entry with
-    /// no entry of their own (a crash between the object and its entry). Each is described from its name and footer,
-    /// as an entry would list it; an entry that lists it adopts it. One listing of the folder and one footer read
-    /// per orphan.
+    /// be listed by the first one ([`LedgerState::adopt`]), in key order, marked adopted: those stored after an entry
+    /// with no entry of their own (a crash between the object and its entry). An entry that lists one adopts it.
+    ///
+    /// Cost: one listing of the attempt's folder, and nothing more when it holds as many parts and scalars objects as
+    /// the totals count and every file the state holds is among them. That rests on each file being listed once
+    /// (module doc) and every listed file being stored, which the order of writes gives (an object before its entry,
+    /// and nothing deletes either). Otherwise the objects the state's files do not name
+    /// are looked for in the older checkpoints, walking `prev` until all are found or the chain ends (at worst every
+    /// checkpoint read once), and each orphan's footer is read.
     pub async fn orphans(&self) -> Result<Vec<FileEntry>, Error> {
-        let listed: Vec<ObjectMeta> = self.store.list(Some(&self.attempt_dir)).try_collect().await?;
-        let mut orphans = Vec::new();
-        for meta in listed {
-            let Some(name) = self.stored_name(&meta.location) else {
-                continue;
-            };
-            if self.state.files.iter().any(|file| file.key == name)
-                || self.state.adopt.iter().any(|file| file.key == name)
-            {
-                continue;
-            }
-            orphans.push(self.describe(&meta).await?);
+        let listed = self.storage.list_under(&self.attempt_dir, None).await?;
+        let stored: Vec<&ObjectMeta> = listed
+            .iter()
+            .filter(|meta| self.stored_name(&meta.location).is_some())
+            .collect();
+        let names: HashSet<&str> = stored
+            .iter()
+            .filter_map(|meta| self.stored_name(&meta.location))
+            .collect();
+        if stored.len() as u64 == self.state.totals.files() + self.state.adopt.len() as u64
+            && self.window.iter().all(|key| names.contains(key.as_str()))
+        {
+            return Ok(Vec::new());
         }
-        orphans.sort_by(|a, b| a.key.cmp(&b.key));
+        let adopt: HashSet<&str> = self.state.adopt.iter().map(|file| file.key.as_str()).collect();
+        let mut unlisted: BTreeMap<String, &ObjectMeta> = stored
+            .into_iter()
+            .filter_map(|meta| {
+                let name = self.stored_name(&meta.location)?;
+                (!self.window.contains(name) && !adopt.contains(name)).then(|| (name.to_string(), meta))
+            })
+            .collect();
+        if !unlisted.is_empty() {
+            let mut at = self.state.checkpoint;
+            let mut prev = self.state.prev;
+            while let Some(p) = prev {
+                if unlisted.is_empty() {
+                    break;
+                }
+                let (entry, _) = self.read_entry(p).await?;
+                if entry.kind != EntryKind::Checkpoint {
+                    return Err(format!(
+                        "ledger entry {} is named as the previous checkpoint by {} but is a delta",
+                        self.entry_path(p),
+                        self.entry_path(at)
+                    )
+                    .into());
+                }
+                for file in &entry.files {
+                    unlisted.remove(&file.key);
+                }
+                at = p;
+                prev = entry.prev.flatten();
+            }
+        }
+        let mut orphans = Vec::new();
+        for meta in unlisted.into_values() {
+            orphans.push(self.describe(meta).await?);
+        }
         Ok(orphans)
     }
 
-    /// The entry `n`, as it would be written now: a delta of what the additions add to the state, or a checkpoint of
-    /// the state with them, when one is due.
+    /// The entry `n`, as it would be written now: a delta of what the additions add, or a checkpoint when one is due.
     fn make_entry(&self, n: u64, at_ms: i64, additions: &Additions) -> Result<(Entry, Vec<u8>), Error> {
         let mut receipts = additions.receipts.clone();
         receipts.retain(|_, ranges| !ranges.is_empty());
@@ -527,14 +642,13 @@ impl Ledger {
         }
         let mut unplaced = additions.unplaced.clone();
         join(&mut unplaced);
-        let mut files: Vec<FileEntry> = Vec::new();
-        for file in &additions.files {
-            if !self.state.files.iter().any(|held| held.key == file.key)
-                && !files.iter().any(|held| held.key == file.key)
-            {
-                files.push(file.clone());
-            }
-        }
+        let mut keys: HashSet<&str> = HashSet::new();
+        let files: Vec<FileEntry> = additions
+            .files
+            .iter()
+            .filter(|file| !self.window.contains(&file.key) && keys.insert(file.key.as_str()))
+            .cloned()
+            .collect();
         let mut new_findings = HashSet::new();
         let findings: Vec<Finding> = additions
             .findings
@@ -547,8 +661,10 @@ impl Ledger {
             n,
             kind: EntryKind::Delta,
             folds: self.state.checkpoint,
+            prev: None,
             writer: self.writer.clone(),
             at_ms,
+            totals: None,
             files,
             receipts,
             unplaced,
@@ -558,28 +674,52 @@ impl Ledger {
         let due = self.state.checkpoint == 0
             || !self.state.adopt.is_empty()
             || n - self.state.checkpoint >= CHECKPOINT_EVERY
-            || self.deltas_bytes + delta_bytes.len() as u64 > self.checkpoint_bytes;
+            || self.deltas_bytes + delta_bytes.len() as u64 > self.checkpoint_bytes.max(DELTAS_FLOOR_BYTES);
         if !due {
             return Ok((delta, delta_bytes));
         }
-        let mut whole = self.state.clone();
-        let mut seen = self.seen.clone();
-        let adopt = std::mem::take(&mut whole.adopt);
-        whole.add(&mut seen, &adopt, &BTreeMap::new(), &[], &[]);
-        whole.add(
-            &mut seen,
-            &delta.files,
-            &delta.receipts,
-            &delta.unplaced,
-            &delta.findings,
-        );
+        // The files since the previous checkpoint: those taken from the store first, then the deltas' since the newest
+        // checkpoint, then this entry's.
+        let mut totals = self.state.totals;
+        let mut taken: HashSet<&str> = HashSet::new();
+        let mut files: Vec<FileEntry> = Vec::new();
+        for file in &self.state.adopt {
+            if taken.insert(file.key.as_str()) {
+                totals.add(file);
+                files.push(file.clone());
+            }
+        }
+        for file in &self.state.files[self.since..] {
+            if taken.insert(file.key.as_str()) {
+                files.push(file.clone());
+            }
+        }
+        for file in &delta.files {
+            if taken.insert(file.key.as_str()) {
+                totals.add(file);
+                files.push(file.clone());
+            }
+        }
+        let mut receipts = self.state.receipts.clone();
+        for (source, ranges) in &delta.receipts {
+            let held = receipts.entry(source.clone()).or_default();
+            held.extend_from_slice(ranges);
+            join(held);
+        }
+        let mut unplaced = self.state.unplaced.clone();
+        unplaced.extend_from_slice(&delta.unplaced);
+        join(&mut unplaced);
+        let mut findings = self.state.findings.clone();
+        findings.extend_from_slice(&delta.findings);
         let checkpoint = Entry {
             kind: EntryKind::Checkpoint,
             folds: n - 1,
-            files: whole.files,
-            receipts: whole.receipts,
-            unplaced: whole.unplaced,
-            findings: whole.findings,
+            prev: Some((self.state.checkpoint > 0).then_some(self.state.checkpoint)),
+            totals: Some(totals),
+            files,
+            receipts,
+            unplaced,
+            findings,
             ..delta
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
@@ -590,18 +730,41 @@ impl Ledger {
     fn take(&mut self, entry: Entry, size: u64) {
         match entry.kind {
             EntryKind::Checkpoint => {
-                self.state.replace_with(&mut self.seen, &entry);
+                self.state.totals = entry.totals.unwrap_or_default();
+                self.state.receipts = entry.receipts;
+                self.state.unplaced = entry.unplaced;
+                self.seen = entry.findings.iter().cloned().collect();
+                self.state.findings = entry.findings;
+                self.window = entry.files.iter().map(|file| file.key.clone()).collect();
+                self.state.files = entry.files;
+                self.since = self.state.files.len();
+                self.state.adopt.clear();
+                self.state.checkpoint = entry.n;
+                self.state.prev = entry.prev.flatten();
                 self.checkpoint_bytes = size;
                 self.deltas_bytes = 0;
             }
             EntryKind::Delta => {
-                self.state.add(
-                    &mut self.seen,
-                    &entry.files,
-                    &entry.receipts,
-                    &entry.unplaced,
-                    &entry.findings,
-                );
+                for file in entry.files {
+                    if self.window.insert(file.key.clone()) {
+                        self.state.totals.add(&file);
+                        self.state.files.push(file);
+                    }
+                }
+                for (source, ranges) in entry.receipts {
+                    let held = self.state.receipts.entry(source).or_default();
+                    held.extend_from_slice(&ranges);
+                    join(held);
+                }
+                if !entry.unplaced.is_empty() {
+                    self.state.unplaced.extend_from_slice(&entry.unplaced);
+                    join(&mut self.state.unplaced);
+                }
+                for finding in entry.findings {
+                    if self.seen.insert(finding.clone()) {
+                        self.state.findings.push(finding);
+                    }
+                }
                 self.deltas_bytes += size;
             }
         }
@@ -628,19 +791,16 @@ impl Ledger {
         (direct && (is_part(location) || is_scalars(location))).then_some(name)
     }
 
-    /// Entry `n` and its size in bytes.
+    /// Entry `n` and its size in bytes, checked: JSON of this version, the number of its name, and for a checkpoint a
+    /// `prev` before it.
     async fn read_entry(&self, n: u64) -> Result<(Entry, u64), Error> {
         let path = self.entry_path(n);
         let said = |error: &dyn std::fmt::Display| format!("ledger entry {path} cannot be read: {error}");
-        let bytes = match self.store.get(&path).await {
-            Ok(got) => got.bytes().await.map_err(|error| said(&error))?,
-            Err(object_store::Error::NotFound { .. }) => {
-                return Err(format!(
-                    "ledger entry {path} is missing, though a later entry needs it (no entry is ever deleted)"
-                )
-                .into())
-            }
-            Err(error) => return Err(said(&error).into()),
+        let Some(bytes) = self.storage.read_object(&path).await.map_err(|error| said(&error))? else {
+            return Err(format!(
+                "ledger entry {path} is missing, though a later entry needs it (no entry is ever deleted)"
+            )
+            .into());
         };
         let version: Version = serde_json::from_slice(&bytes).map_err(|error| said(&error))?;
         if version.ledger != LEDGER_VERSION {
@@ -654,24 +814,37 @@ impl Ledger {
         if entry.n != n {
             return Err(format!("ledger entry {path} holds the number {}", entry.n).into());
         }
+        if entry.kind == EntryKind::Checkpoint {
+            match entry.prev {
+                None => return Err(format!("ledger entry {path} is a checkpoint without prev").into()),
+                Some(Some(prev)) if prev >= n => {
+                    return Err(format!(
+                        "ledger entry {path} names entry {prev} as its previous checkpoint, which is not before it"
+                    )
+                    .into())
+                }
+                Some(_) => {}
+            }
+        }
         Ok((entry, bytes.len() as u64))
     }
 
-    /// Every part and scalars object in the attempt's folder, described, in key order.
+    /// Every part and scalars object in the attempt's folder, described and marked adopted, in key order.
     async fn stored_files(&self) -> Result<Vec<FileEntry>, Error> {
-        let listed: Vec<ObjectMeta> = self.store.list(Some(&self.attempt_dir)).try_collect().await?;
+        let listed = self.storage.list_under(&self.attempt_dir, None).await?;
         let mut files = Vec::new();
-        for meta in listed {
+        for meta in &listed {
             if self.stored_name(&meta.location).is_some() {
-                files.push(self.describe(&meta).await?);
+                files.push(self.describe(meta).await?);
             }
         }
         files.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(files)
     }
 
-    /// A stored part or scalars object as an entry lists it: its rows and whether it has `record_sha256` from its
-    /// footer, its first and last key from its name (or, for a name that gives none, from its key column).
+    /// A stored part or scalars object as an entry lists it when it is taken from the store (`adopted`): its rows
+    /// and whether it has `record_sha256` from its footer, its first and last key from its name (or, for a name that
+    /// gives none, from its key column).
     async fn describe(&self, meta: &ObjectMeta) -> Result<FileEntry, Error> {
         let location = &meta.location;
         let key = location.filename().unwrap_or_default().to_string();
@@ -680,10 +853,11 @@ impl Ledger {
         } else {
             (FileKind::Scalars, name_seqs(location))
         };
+        let (store, _) = self.storage.object_store();
         let metadata = ParquetMetaDataReader::new()
             .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
             .load_via_suffix_and_finish(FooterSuffixFetch {
-                store: self.store.as_ref(),
+                store: store.as_ref(),
                 path: location,
                 size: meta.size,
             })
@@ -711,7 +885,7 @@ impl Ledger {
             rows,
             bytes: meta.size,
             hashed,
-            adopted: false,
+            adopted: true,
         })
     }
 }
