@@ -382,6 +382,10 @@ struct BatchMetadata {
     /// Version 3: the units of `[start_byte_offset, end_byte_offset)` not sent as rows (`proof::parse_skipped`).
     #[serde(default)]
     skipped: Option<serde_json::Value>,
+    /// The keep-alive (lane S2, contract point 9): on an empty batch, an integer the answer gives back. A batch with
+    /// rows, or a value that is not an integer, is no keep-alive.
+    #[serde(default)]
+    keepalive: Option<serde_json::Value>,
     // The end message's keys (`end_version`, `rank_end`) are not read here: this pass reads the metadata
     // as a server older than them does, so nothing in them can refuse a batch. [`end_keys`] reads them.
 }
@@ -2164,17 +2168,31 @@ impl Ingest {
         // are stored, below; on any error before that the stream is no end.
         let (mut declared, mut rank_end) = (false, None);
         let tally = &ack.tally;
-        while let Some(data) = stream.next().await {
-            // A message is read from the transport first, then decoded on its own, so the guard around
-            // the decode covers Arrow's reader and nothing of the transport (`Decoder`). A malformed
-            // batch ends the stream here with `INVALID_ARGUMENT`, before anything of it is counted,
-            // placed or kept, and `do_put` cleans up as for any stream that ends in an error.
-            let Some(message) = decoder.decode(data?)? else {
-                continue;
+        // A message read while the batch before it is still being taken (`queued`), and whether the request ended
+        // then: the take is never dropped half done, and only one message is read ahead of it, so a keep-alive behind
+        // a batch waiting on a slow store is answered at once (lane S2, contract point 9) and anything else waits its
+        // turn in order.
+        let mut queued: Option<Result<DecodedFlightData, Status>> = None;
+        let mut ended = false;
+        loop {
+            let message = match queued.take() {
+                Some(message) => message?,
+                None if ended => break,
+                None => {
+                    let Some(data) = stream.next().await else { break };
+                    // A message is read from the transport first, then decoded on its own, so the guard around
+                    // the decode covers Arrow's reader and nothing of the transport (`Decoder`). A malformed
+                    // batch ends the stream here with `INVALID_ARGUMENT`, before anything of it is counted,
+                    // placed or kept, and `do_put` cleans up as for any stream that ends in an error.
+                    let Some(message) = decoder.decode(data?)? else {
+                        continue;
+                    };
+                    let inner = &message.inner;
+                    let bytes = inner.data_header.len() + inner.data_body.len() + inner.app_metadata.len();
+                    tally.bytes.fetch_add(bytes as u64, Ordering::SeqCst);
+                    message
+                }
             };
-            let inner = &message.inner;
-            let bytes = inner.data_header.len() + inner.data_body.len() + inner.app_metadata.len();
-            tally.bytes.fetch_add(bytes as u64, Ordering::SeqCst);
             if key.is_none() {
                 if let Some(descriptor) = &message.inner.flight_descriptor {
                     let parsed = parse_descriptor(descriptor)?;
@@ -2204,16 +2222,40 @@ impl Ingest {
             let key = key
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("the first message needs a FlightDescriptor"))?;
-            let (declares, end) = self
-                .take_batch(
-                    key,
-                    Some(stream_id),
-                    &mut named,
-                    batch,
-                    &message.inner.app_metadata,
-                    ack,
-                )
-                .await?;
+            let take = self.take_batch(
+                key,
+                Some(stream_id),
+                &mut named,
+                batch,
+                &message.inner.app_metadata,
+                ack,
+            );
+            tokio::pin!(take);
+            let (declares, end) = loop {
+                tokio::select! {
+                    biased;
+                    taken = &mut take => break taken?,
+                    next = stream.next(), if queued.is_none() && !ended => match next {
+                        None => ended = true,
+                        Some(data) => match data.and_then(|data| decoder.decode(data)) {
+                            Ok(None) => {}
+                            Ok(Some(message)) => {
+                                let inner = &message.inner;
+                                let bytes = inner.data_header.len() + inner.data_body.len() + inner.app_metadata.len();
+                                tally.bytes.fetch_add(bytes as u64, Ordering::SeqCst);
+                                match self.keepalive_ahead(key, &message) {
+                                    Some(keepalive) => {
+                                        tally.batches.fetch_add(1, Ordering::SeqCst);
+                                        self.answer_keepalive(keepalive, ack);
+                                    }
+                                    None => queued = Some(Ok(message)),
+                                }
+                            }
+                            Err(status) => queued = Some(Err(status)),
+                        },
+                    },
+                }
+            };
             declared |= declares;
             if let Some(end) = end {
                 rank_end = Some(end);
@@ -2247,6 +2289,12 @@ impl Ingest {
         ack: &AckSender,
     ) -> Result<(bool, Option<RankEnd>), Status> {
         let mut metadata = batch_metadata(key, app_metadata)?;
+        // A keep-alive is answered here, before anything of the batch is placed or taken: no lock, no store, no
+        // watermark, and nothing told to the watchdog beyond the message having been received.
+        if let Some(keepalive) = keepalive_of(&batch, &metadata) {
+            self.answer_keepalive(keepalive, ack);
+            return Ok((false, None));
+        }
         if let (false, Some(sender)) = (*named, metadata.sender_attempt) {
             // The first batch names the attempt whose process sends the stream: a claim, placed in the rank's
             // order and then told to the watchdog as a heartbeat's attempt is (`attempt_seen`), so a newer
@@ -2280,6 +2328,31 @@ impl Ingest {
             self.store_manifest(&key.0, manifest).await;
         }
         Ok(end_keys(app_metadata))
+    }
+
+    /// The keep-alive a message read ahead of a batch still being taken is (`run_stream`): a batch of no rows whose
+    /// metadata is the rank's and names an integer `keepalive`. Anything else, a metadata that cannot be read among
+    /// it, waits its turn and is read then as before.
+    fn keepalive_ahead(&self, key: &Key, message: &DecodedFlightData) -> Option<i64> {
+        let DecodedPayload::RecordBatch(batch) = &message.payload else {
+            return None;
+        };
+        if batch.num_rows() != 0 {
+            return None;
+        }
+        let metadata = batch_metadata(key, &message.inner.app_metadata).ok()?;
+        keepalive_of(batch, &metadata)
+    }
+
+    /// Answers a keep-alive on its stream: `{"keepalive": k, "store_id"}`, the store's ID when this server has read
+    /// it already (never read for this). Not an acknowledgement: no offset, and nothing counted as acknowledged.
+    fn answer_keepalive(&self, keepalive: i64, ack: &AckSender) {
+        let mut reply = serde_json::json!({"keepalive": keepalive});
+        if let Some(id) = self.store_id.get() {
+            reply["store_id"] = serde_json::json!(id);
+        }
+        // The sender may be gone; it asks again on its next stream.
+        let _ = ack.responses.send(Ok(put_result(&reply)));
     }
 
     /// The rank buffer `buffer`, locked, set back to what a restart leaves if a panic unwinds while it
@@ -4191,6 +4264,14 @@ fn keep_new_seqs(key: &Key, batch: RecordBatch, watermark: Option<i64>) -> Resul
         filter_record_batch(&batch, &keep).map_err(|error| Status::internal(error.to_string()))?
     };
     Ok((batch, first.unwrap_or(0), mark.unwrap_or(0), discarded, discarded_rows))
+}
+
+/// The keep-alive of a batch: its `keepalive` when it has no rows and the value is an integer.
+fn keepalive_of(batch: &RecordBatch, metadata: &BatchMetadata) -> Option<i64> {
+    if batch.num_rows() != 0 {
+        return None;
+    }
+    metadata.keepalive.as_ref().and_then(serde_json::Value::as_i64)
 }
 
 /// `reply` as an acknowledgement's `PutResult`.

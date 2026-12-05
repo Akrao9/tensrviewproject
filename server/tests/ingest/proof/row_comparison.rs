@@ -23,7 +23,8 @@ async fn a_part_without_hashes_in_the_same_layout_is_compared_row_by_row() {
     let source = five(0.5);
     // A version 2 sender stores the rows with no hash.
     let mut old = open(&server, false).await;
-    old.send_meta(plain_batch(&source.recs), &v2_metadata(0, source.starts[5])).await;
+    old.send_meta(plain_batch(&source.recs), &v2_metadata(0, source.starts[5]))
+        .await;
     old.reply().await.unwrap();
     assert!(read_object(dir.path(), ATTEMPT, "part-00000000-00000004.parquet")
         .column_by_name("record_sha256")
@@ -41,7 +42,10 @@ async fn a_part_without_hashes_in_the_same_layout_is_compared_row_by_row() {
     assert_eq!(verdicts(&reply), [0, 1, 1, 0, 0, 0], "{reply}");
     let found = findings(dir.path(), ATTEMPT);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!((found[0]["kind"].clone(), found[0]["step"].clone()), (json!("conflict"), json!(3)));
+    assert_eq!(
+        (found[0]["kind"].clone(), found[0]["step"].clone()),
+        (json!("conflict"), json!(3))
+    );
     assert_eq!(found[0].get("stored_sha256"), None, "the part has no hash: {found:?}");
 }
 
@@ -51,7 +55,8 @@ async fn a_nan_stored_without_a_hash_equals_itself() {
     let server = lane_aa3_support::start(dir.path()).await;
     let source = five(f64::NAN);
     let mut old = open(&server, false).await;
-    old.send_meta(plain_batch(&source.recs), &v2_metadata(0, source.starts[5])).await;
+    old.send_meta(plain_batch(&source.recs), &v2_metadata(0, source.starts[5]))
+        .await;
     old.reply().await.unwrap();
     let mut put = open(&server, true).await;
     source.send(&mut put, 0, 5).await;
@@ -80,7 +85,9 @@ fn protocol_4(recs: &[Rec]) -> RecordBatch {
             Arc::new(Int32Array::from(vec![0; n])),
             Arc::new(Int64Array::from(recs.iter().map(|rec| rec.attempt).collect::<Vec<_>>())),
             Arc::new(Int64Array::from(recs.iter().map(|rec| rec.step).collect::<Vec<_>>())),
-            Arc::new(Float64Array::from(recs.iter().map(|rec| rec.step as f64).collect::<Vec<_>>())),
+            Arc::new(Float64Array::from(
+                recs.iter().map(|rec| rec.step as f64).collect::<Vec<_>>(),
+            )),
             Arc::new(Float64Array::from(recs.iter().map(|rec| rec.loss).collect::<Vec<_>>())),
             Arc::new(StringArray::from(vec!["{}"; n])),
         ],
@@ -121,8 +128,11 @@ async fn a_version_2_sender_is_stored_with_an_unplaced_receipt_and_its_replays_c
     let source = Source::plain((0..10).map(|n| step(n, 0.5)).collect());
     let mut put = open(&server, false).await;
     for (from, to) in [(0, 5), (5, 10)] {
-        put.send_meta(plain_batch(&source.recs[from..to]), &v2_metadata(source.starts[from], source.starts[to]))
-            .await;
+        put.send_meta(
+            plain_batch(&source.recs[from..to]),
+            &v2_metadata(source.starts[from], source.starts[to]),
+        )
+        .await;
         let reply = put.reply().await.unwrap();
         assert_eq!(reply["end_byte_offset"], json!(source.starts[to]), "{reply}");
         assert_eq!(verdicts(&reply), [5, 0, 0, 0, 0, 0], "{reply}");
@@ -132,12 +142,22 @@ async fn a_version_2_sender_is_stored_with_an_unplaced_receipt_and_its_replays_c
         .iter()
         .flat_map(|entry| entry["unplaced"].as_array().cloned().unwrap_or_default())
         .collect();
-    assert_eq!(unplaced, vec![json!([0, source.starts[5]]), json!([source.starts[5], source.starts[10]])]);
-    assert!(entries.iter().all(|entry| entry["receipts"] == json!({})), "{entries:?}");
+    assert_eq!(
+        unplaced,
+        vec![
+            json!([0, source.starts[5]]),
+            json!([source.starts[5], source.starts[10]])
+        ]
+    );
+    assert!(
+        entries.iter().all(|entry| entry["receipts"] == json!({})),
+        "{entries:?}"
+    );
     // Sent again from byte 0 in one batch: replayed, row by row; one changed value is a conflict.
     let mut recs = source.recs.clone();
     recs[7].loss = 0.25;
-    put.send_meta(plain_batch(&recs), &v2_metadata(0, source.starts[10])).await;
+    put.send_meta(plain_batch(&recs), &v2_metadata(0, source.starts[10]))
+        .await;
     let reply = put.reply().await.unwrap();
     assert_eq!(verdicts(&reply), [0, 9, 1, 0, 0, 0], "{reply}");
     let found = findings(dir.path(), ATTEMPT);
