@@ -9,7 +9,10 @@ import pytest
 
 from connect_proxy import ConnectProxy
 from tensorquill import flight
-from test_sender_behind_http_proxy import NAME, STEPS, TEST_NET, run_child, server  # noqa: F401
+from test_sender_behind_http_proxy import BINARY, NAME, STEPS, TEST_NET, run_child, server  # noqa: F401
+
+# The cases run against the real server, as that file's do, and are skipped with them where it is not built.
+needs_server = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
 
 
 @pytest.mark.parametrize("host, env, proxy_url", [
@@ -26,6 +29,7 @@ from test_sender_behind_http_proxy import NAME, STEPS, TEST_NET, run_child, serv
     # "user:p" (and it never reaches this one); the helper ends it at '/' only and names this one.
     (NAME, {}, "http://user:p?ss@{address}"),
 ], ids=["blank-no_proxy-entry", "upper-case-scheme", "cidr-over-32", "ipv6-cidr", "question-mark-in-password"])
+@needs_server
 def test_the_proxy_named_is_the_one_grpc_used(tmp_path, server, host, env, proxy_url):  # noqa: F811
     with ConnectProxy(route_to="127.0.0.1") as proxy:
         url = proxy_url.format(url=proxy.url(), address=proxy.address)
