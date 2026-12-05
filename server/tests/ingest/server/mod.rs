@@ -419,6 +419,9 @@ mod store {
         pub max_in_flight: AtomicUsize,
         /// While set, every read of an object fails.
         pub fail_gets: AtomicBool,
+        /// While set, a folder's listing (`list_with_delimiter`) leaves out its part and scalars objects, as a listing
+        /// that passes over what it cannot stat does (lane S2, round 5, Dec 5, 2026); reads of each object still work.
+        pub short_listings: AtomicBool,
         /// Whole-object reads in progress, and the most at once.
         pub gets_in_flight: AtomicUsize,
         pub max_gets_in_flight: AtomicUsize,
@@ -655,7 +658,14 @@ mod store {
             async move {
                 self.knobs.lists.fetch_add(1, Ordering::SeqCst);
                 self.wait().await;
-                self.inner.list_with_delimiter(prefix).await
+                let mut listed = self.inner.list_with_delimiter(prefix).await?;
+                if self.knobs.short_listings.load(Ordering::SeqCst) {
+                    listed.objects.retain(|object| {
+                        let name = object.location.filename().unwrap_or_default();
+                        !(name.ends_with(".parquet") && (name.starts_with("part-") || name.starts_with("scalars-")))
+                    });
+                }
+                Ok(listed)
             }
             .boxed()
         }
@@ -709,6 +719,7 @@ mod limits;
 mod memory_bounds;
 mod reports;
 mod round3_store;
+mod round5_store;
 mod store_writes;
 mod streams;
 mod watchdog;
