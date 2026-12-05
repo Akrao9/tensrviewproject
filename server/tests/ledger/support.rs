@@ -37,7 +37,7 @@ pub struct Knobs {
     pub land_then_fail: AtomicUsize,
     pub only_paths_with: std::sync::Mutex<String>,
     pub puts: AtomicUsize,
-    /// Reads of objects (whole or ranges) and the bytes they returned.
+    /// Reads of objects (whole or ranges, not a `head`) and the bytes they returned.
     pub gets: AtomicUsize,
     pub got_bytes: AtomicU64,
 }
@@ -173,8 +173,10 @@ impl ObjectStore for Double {
         Self: 'async_trait,
     {
         async move {
+            // A `head` is a `get_opts` too, with no body: not a read of the object's bytes.
+            let head = options.head;
             let result = self.inner.get_opts(location, options).await;
-            if let Ok(got) = &result {
+            if let (Ok(got), false) = (&result, head) {
                 self.knobs.gets.fetch_add(1, Ordering::SeqCst);
                 self.knobs
                     .got_bytes

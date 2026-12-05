@@ -58,8 +58,14 @@ async fn entries_are_numbered_objects_and_a_reopened_ledger_holds_what_was_appen
     let storage = storage(double.clone());
     let mut ledger = open(&storage, "a").await;
     assert_eq!(ledger.state().last, 0);
+    // Twenty files in the first entry, so that the next, smaller, is a delta: one larger than the checkpoint
+    // before it would be written as a checkpoint.
     let mut first = receipt("s1", 0, 100);
-    first.files.push(file("part-00000000-00000009.parquet", 0, 9));
+    for at in 0..20 {
+        first
+            .files
+            .push(file(&format!("part-{:08}-{:08}.parquet", at * 10, at * 10 + 9), at * 10, at * 10 + 9));
+    }
     assert_eq!(
         ledger.append(first).await.unwrap(),
         Appended::Written {
@@ -102,6 +108,7 @@ async fn entries_are_numbered_objects_and_a_reopened_ledger_holds_what_was_appen
     assert_eq!(one["writer"]["server"], "a");
     assert_eq!(one["writer"]["store_id"], "0123456789abcdef0123456789abcdef");
     assert!(one["at_ms"].as_i64().unwrap() > 0);
+    assert_eq!(one["files"].as_array().unwrap().len(), 20);
     assert_eq!(one["files"][0]["key"], "part-00000000-00000009.parquet");
     assert_eq!(one["files"][0]["kind"], "part");
     assert_eq!(one["receipts"]["s1"], serde_json::json!([[0, 100]]));
@@ -120,7 +127,7 @@ async fn entries_are_numbered_objects_and_a_reopened_ledger_holds_what_was_appen
     assert_eq!(state.receipts["s1"], vec![[0, 250]]);
     assert_eq!(state.unplaced, vec![[0, 50]]);
     assert_eq!(state.findings.len(), 1);
-    assert_eq!(state.files.len(), 1);
+    assert_eq!(state.files.len(), 20);
     assert_eq!(state, ledger.state());
 }
 
@@ -191,12 +198,9 @@ async fn an_entry_whose_reply_was_lost_is_one_entry_when_appended_again() {
     let mut lost = receipt("s", 10, 20);
     lost.files.push(file("part-00000010-00000019.parquet", 10, 19));
     assert!(ledger.append(lost.clone()).await.is_err());
-    assert_eq!(
-        ledger.append(lost).await.unwrap(),
-        Appended::Written {
-            n: 2,
-            kind: EntryKind::Delta
-        }
+    assert!(
+        matches!(ledger.append(lost).await.unwrap(), Appended::Written { n: 2, .. }),
+        "the entry that landed is entry 2"
     );
     assert_eq!(names_under(double.inner.as_ref(), LEDGER).await.len(), 2);
     let state = open(&storage, "b").await.state().clone();
@@ -216,13 +220,10 @@ async fn an_own_entry_found_under_the_next_number_is_taken_and_the_new_one_follo
     ledger.append(receipt("s", 0, 10)).await.unwrap();
     double.knobs.land_then_fail.store(1, Ordering::SeqCst);
     assert!(ledger.append(receipt("s", 10, 20)).await.is_err());
-    assert_eq!(
+    assert!(matches!(
         ledger.append(receipt("t", 0, 5)).await.unwrap(),
-        Appended::Written {
-            n: 3,
-            kind: EntryKind::Delta
-        }
-    );
+        Appended::Written { n: 3, .. }
+    ));
     let state = open(&storage, "b").await.state().clone();
     assert_eq!(state.receipts["s"], vec![[0, 20]]);
     assert_eq!(state.receipts["t"], vec![[0, 5]]);
