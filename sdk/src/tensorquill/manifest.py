@@ -85,6 +85,30 @@ RUN_ID_MAX_BYTES = 171
 # `thread` and `token` default to this process's, this thread's and a fresh random one.
 
 
+# Folders this process writes for one user alone (`init`'s fall back folder, `sink.fallback_folder`): a file
+# written there beside the records (the run manifest, a rank's settings, the end marker, the stop notice, the
+# beat file) is made 0600 whatever the umask (`keep_private`). Compared by the folder's path as written,
+# since those files are named beside the records file's own path.
+_private_folders: set[str] = set()
+
+
+def mark_private(folder: Path) -> None:
+    """Files written beside the records in `folder` from now on are 0600 (`keep_private`)."""
+    _private_folders.add(str(folder))
+
+
+def keep_private(path: Path) -> None:
+    """`path` (a scratch file about to be renamed into place) made 0600 when its folder is one `mark_private`
+    named; nothing otherwise. Never raises."""
+    if not _private_folders:
+        return
+    try:
+        if str(Path(path).parent) in _private_folders:
+            os.chmod(path, 0o600)
+    except Exception:  # noqa: BLE001  the folder itself is 0700: a mode left as the umask gave is no failure
+        pass
+
+
 def process_scratch_path(path: Path, pid: int | None = None) -> Path:
     """`.<name>.<pid>.tmp` beside `path`: for a file one thread of a process writes (the run manifest,
     a rank's settings, the end marker)."""
@@ -804,6 +828,7 @@ def write_manifest(path: str | Path, manifest: Mapping[str, Any]) -> bool:
         path.parent.mkdir(parents=True, exist_ok=True)
         scratch = process_scratch_path(path)
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        keep_private(scratch)
         os.replace(scratch, path)
         return True
     except Exception as error:  # noqa: BLE001  nothing here may stop a run
@@ -956,6 +981,7 @@ def write_rank_settings(records_file: str | Path | None, run_id: Any, rank: Any,
             document = merge_numerical_settings(earlier, document)
         scratch = process_scratch_path(path)
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        keep_private(scratch)
         os.replace(scratch, path)
         return True
     except Exception as error:  # noqa: BLE001  nothing here may stop a run

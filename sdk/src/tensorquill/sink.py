@@ -20,7 +20,7 @@ from typing import Any, Iterator, NamedTuple, Protocol
 
 from .identity import is_scalar_record
 from .jsontext import loads as _json_loads
-from .manifest import _say, process_scratch_path, thread_scratch_path
+from .manifest import _say, keep_private, process_scratch_path, thread_scratch_path
 
 try:  # POSIX only; where there is none, a records file is written unlocked
     import fcntl as _fcntl
@@ -566,16 +566,25 @@ def resolve_records_path(path: str | Path, compress: str | None) -> tuple[Path, 
 
 OUTPUT_FOLDER = "tensorquill-out"
 
-# What opening a records file can raise that the fall back answers: no permission (EACCES, EPERM;
-# Python's PermissionError) and a read-only file system (EROFS, a plain OSError, not a
-# PermissionError, as transformers' utils/hub.py notes beside its own handling of it, read Dec 4, 2026).
-# Any other error (a full disk, a name that is a file, not a folder) is raised as before.
+# What making or opening the working folder's records file can raise that the fall back answers: no
+# permission (EACCES, EPERM; Python's PermissionError), a read-only file system (EROFS, a plain OSError,
+# not a PermissionError, as transformers' utils/hub.py notes beside its own handling of it, read Dec 4,
+# 2026), and a place that is not there or not a folder (ENOENT: a working folder deleted under the job,
+# where os.getcwd() fails too; ENOTDIR; EEXIST: a file named tensorquill-out). Any other error (a full
+# disk, ENOSPC) is raised out of init as before.
 NOT_WRITABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+FALLBACK_ERRNOS = NOT_WRITABLE_ERRNOS | {errno.ENOENT, errno.ENOTDIR, errno.EEXIST}
 
 
 def not_writable(error: BaseException) -> bool:
     """Whether `error` says a place cannot be written for a permission or a read-only file system."""
     return isinstance(error, OSError) and error.errno in NOT_WRITABLE_ERRNOS
+
+
+def falls_back(error: BaseException) -> bool:
+    """Whether `init` answers `error`, raised making or opening its default records file in the working folder,
+    with the fall back folder (`FALLBACK_ERRNOS`)."""
+    return isinstance(error, OSError) and error.errno in FALLBACK_ERRNOS
 
 
 def fallback_folder() -> tuple[Path, tuple[int, int]]:
@@ -611,9 +620,10 @@ def fallback_folder() -> tuple[Path, tuple[int, int]]:
         shared.mkdir(mode=0o700, exist_ok=True)
         return shared, _identity(os.lstat(shared))
     held = os.stat(base)
-    if held.st_mode & _stat.S_IWOTH and not held.st_mode & _stat.S_ISVTX:
-        raise PermissionError(errno.EACCES, f"the temporary folder {base} can be written by every user and has no "
-                                            "sticky bit, so any user could remove or replace a folder made there")
+    if held.st_mode & 0o022 and not held.st_mode & _stat.S_ISVTX:
+        raise PermissionError(errno.EACCES, f"the temporary folder {base} can be written by others (its group or "
+                                            "every user) and has no sticky bit, so they could remove or replace a "
+                                            "folder made there")
     uid = getuid()
     own = base / f"{OUTPUT_FOLDER}-{uid}"
     for folder in (shared, own):
@@ -622,8 +632,11 @@ def fallback_folder() -> tuple[Path, tuple[int, int]]:
         except FileExistsError:
             info = os.lstat(folder)
             if _stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o077:
-                return folder, _identity(info)
+                return folder, _identity(info)  # its mode is left as found: one its owner cannot write stops
         else:
+            # The umask applies to mkdir's mode (0277 gives 0500, which its owner cannot write), so the mode is
+            # set once made. The folder was made here, in a folder others cannot rename in (checked above).
+            os.chmod(folder, 0o700)
             return folder, _identity(os.lstat(folder))
     raise PermissionError(errno.EACCES, f"neither {shared} nor {own} is a folder of this user's own that no one "
                                         "else may read or write (each is another user's, a link, or open to others)")
@@ -645,6 +658,31 @@ def fallback_folder_unchanged(folder: Path, identity: tuple[int, int]) -> bool:
 
 def _identity(info: os.stat_result) -> tuple[int, int]:
     return info.st_dev, info.st_ino
+
+
+def fallen_back_files(name: str) -> list[Path]:
+    """The records files of `name` (`records_file_name`, in either form) that this user has under the fall back
+    folders (`fallback_folder`'s two names), for `init` to name when it can write the working folder: a run
+    that fell back at an earlier start writes a second file in another place at this one. Looks only; makes
+    nothing. Never raises (an empty list when it cannot look)."""
+    found: list[Path] = []
+    try:
+        getuid = getattr(os, "getuid", None)
+        base = Path(tempfile.gettempdir())
+        folders = [base / OUTPUT_FOLDER] + ([base / f"{OUTPUT_FOLDER}-{getuid()}"] if getuid else [])
+        stem = records_stem(name)
+        for folder in folders:
+            for ending in (RECORDS_SUFFIX, GZIP_SUFFIX):
+                candidate = folder / (stem + ending)
+                try:
+                    info = os.lstat(candidate)
+                except OSError:
+                    continue
+                if _stat.S_ISREG(info.st_mode) and (getuid is None or info.st_uid == getuid()):
+                    found.append(candidate)
+    except Exception:  # noqa: BLE001  a look that fails names nothing
+        pass
+    return found
 
 
 def _try_lock(file: Any) -> tuple[str, BaseException | None]:
@@ -950,6 +988,7 @@ def write_end_marker(
         }
         scratch = process_scratch_path(path)
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        keep_private(scratch)
         os.replace(scratch, path)
         return True
     except Exception as error:  # noqa: BLE001  nothing here may fail a finished run
@@ -1014,6 +1053,7 @@ def _write_beside(path: Path, document: dict[str, Any], *, turn: tuple[Any, Any]
     scratch = thread_scratch_path(path)
     try:
         scratch.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        keep_private(scratch)
         if turn is not None and not is_turn_of(*turn):
             raise LateWrite(f"{path.name}: another session of this process has taken {Path(turn[0]).name}")
         os.replace(scratch, path)

@@ -88,7 +88,8 @@ from .sink import (
     clear_end_marker,
     fallback_folder,
     fallback_folder_unchanged,
-    not_writable,
+    fallen_back_files,
+    falls_back,
     records_file_name,
     records_file_of,
     resolve_records_path,
@@ -7422,23 +7423,32 @@ def _open_default_sink(path: Path, undo: list[Callable[[], Any]]) -> JsonlSink:
 def _open_records_file(run: RunInfo, compress: str | None,
                        undo: list[Callable[[], Any]]) -> tuple[JsonlSink | None, str | None, BaseException | None]:
     """`init`'s default records file, `tensorquill-out/<run_id>.rank<N>.jsonl` under the working folder, opened
-    (`_open_default_sink`): `(sink, None, None)`. When that file or its folder cannot be made or opened for a
-    permission or a read-only file system (`sink.not_writable`), the same file name under `sink.fallback_folder()`,
+    (`_open_default_sink`): `(sink, None, None)`, with one warning when a file of the same run and rank is under a
+    fall back folder from an earlier start (`sink.fallen_back_files`). When that file or its folder cannot be made or
+    opened for a permission, a read-only file system, or a place that is not there or not a folder
+    (`sink.falls_back`: also a working folder deleted under the job), the same file name under `sink.fallback_folder()`,
     said in one warning that names the place that could not be written, the reason, the file now written and
     that a temporary folder is usually not kept after the job. When the fall back cannot be opened either:
     `(None, message, error)`, the one warning `init` gives as it stops capture, and the fall back's error.
-    Any other error opening the first file (a full disk, say) is raised, as before."""
+    Any other error opening the first file (a full disk, ENOSPC) is raised, as before."""
     name = records_file_name(run.run_id, run.rank)
     path, said = resolve_records_path(Path(OUTPUT_FOLDER) / name, compress)
     try:
         sink = _open_default_sink(path, undo)
     except OSError as error:
-        if not not_writable(error):
+        if not falls_back(error):
             raise
         first = error
     else:
         if said:  # said once the file is open, so it is said of the file written
             _manifest._say(said, stacklevel=3)
+        earlier = fallen_back_files(name)
+        if earlier:
+            _manifest._say(
+                f"tensorquill.init can write {_shown(sink.path)}, but an earlier start of run {run.run_id!r} (rank "
+                f"{run.rank}) fell back to {', '.join(_shown(p) for p in earlier)} when it could not write the working "
+                "folder, so this run's records are now in two files in two places. Nothing is moved or merged: read "
+                "each file, or copy the earlier one out of the temporary folder before it is removed.", stacklevel=3)
         return sink, None, None
     where = _shown(path.parent)
     try:
@@ -7461,6 +7471,7 @@ def _open_records_file(run: RunInfo, compress: str | None,
                 os.chmod(sink.path, 0o600)
             except OSError:
                 pass
+        _manifest.mark_private(folder)  # the files written beside the records there are 0600 too
     except Exception as error:  # noqa: BLE001  capture stops; nothing is raised into training
         temporary = f"under the temporary folder {base}" if base else "under a temporary folder (none was found)"
         return None, (
