@@ -94,7 +94,8 @@ def test_without_pyarrow_one_line_names_the_extra_and_exit_2(tmp_path):
 def test_help_names_the_command_and_its_options(tmp_path):
     done = run(tmp_path, "--help")
     assert done.returncode == 0, done.stderr
-    for word in ("--endpoint", "--timeout", "--run-id", "--tls-ca", "TENSORQUILL_TOKEN", "tensorquill-out"):
+    for word in ("--endpoint", "--timeout", "--run-id", "--tls-ca", "TENSORQUILL_TOKEN", "tensorquill-out",
+                 "--from-start", "--offsets"):
         assert word in done.stdout, word
 
 
@@ -105,3 +106,13 @@ def test_timeout_and_jobs_are_bounded(tmp_path):
         done = run(tmp_path, str(path), "--endpoint", "grpc://127.0.0.1:1", option, value)
         assert done.returncode == 2, (option, value, done.stdout + done.stderr)
         assert option in done.stderr and "Traceback" not in done.stderr and done.stdout == ""
+
+
+def test_an_offsets_folder_that_cannot_be_made_is_a_usage_error(tmp_path):
+    path = records(tmp_path / "r.rank0.jsonl")
+    blocker = tmp_path / "a-file"
+    blocker.write_text("not a folder", encoding="utf-8")
+    done = run(tmp_path, str(path), "--endpoint", "grpc://127.0.0.1:1", "--offsets", str(blocker / "below"))
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "--offsets" in done.stderr and "unrecognized" not in done.stderr
+    assert "Traceback" not in done.stderr and done.stdout == ""

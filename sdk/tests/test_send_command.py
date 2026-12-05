@@ -12,6 +12,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -480,3 +481,146 @@ def test_an_earlier_attempts_end_sent_alone_is_told_as_its_own_attempts(tmp_path
     finally:
         server.terminate()
     assert not (rank.get("attempt") == 2000 and (rank.get("ended") or {}).get("state") == "closed"), rank
+
+
+# --- The second review (at 8118db3b, Dec 5, 2026): the decided behaviour, written before it.
+
+
+def test_a_saved_offset_is_named_and_from_start_sends_the_run_again(tmp_path):
+    out = tmp_path / "out"
+    by_hand(out / "lost.rank0.jsonl", "lost", 0, range(20))
+    store = tmp_path / "store"
+    server = Server(store)
+    try:
+        assert send(tmp_path, str(out), "--endpoint", server.endpoint).returncode == 0
+    finally:
+        assert server.terminate() == 0
+    shutil.rmtree(store / "runs")  # the run is removed; store.json, the store ID, stays
+    server = Server(store)
+    try:
+        again = send(tmp_path, str(out), "--endpoint", server.endpoint)
+        anew = send(tmp_path, str(out), "--from-start", "--endpoint", server.endpoint)
+        time.sleep(0.6)  # past the server's flush interval
+        held = stored_steps(store, "lost", 0)
+    finally:
+        assert server.terminate() == 0
+    # Without --from-start the file is not sent: its line says that rests on the offset saved beside it, names the
+    # option, and the summary counts it apart from the files sent whole. Exit 0 stays (the store ID matched).
+    assert again.returncode == 0, again.stdout + again.stderr
+    [line] = lines_of(again.stdout, "lost.rank0.jsonl")
+    assert "offset saved beside it" in line and "--from-start" in line and "sent whole" not in line
+    assert again.stdout.splitlines()[-1].endswith(": 1 resting on a saved offset")
+    # With it, every byte goes again from the first, the server answers for every record, and the store has the run.
+    assert anew.returncode == 0, anew.stdout + anew.stderr
+    assert "sent whole" in lines_of(anew.stdout, "lost.rank0.jsonl")[0]
+    assert held == list(range(20))
+
+
+def test_an_offset_that_cannot_be_saved_beside_the_file_and_offsets_elsewhere(tmp_path):
+    out = tmp_path / "ro"
+    path = out / "ro.rank0.jsonl"
+    by_hand(path, "ro", 0, range(15))
+    os.chmod(out, 0o555)  # a read-only folder or mount: the records can be read, nothing can be written beside them
+    kept = tmp_path / "kept"
+    server = Server(tmp_path / "store")
+    try:
+        first = send(tmp_path, str(out), "--endpoint", server.endpoint, "--timeout", "20")
+        elsewhere = send(tmp_path, str(out), "--offsets", str(kept), "--endpoint", server.endpoint)
+        again = send(tmp_path, str(out), "--offsets", str(kept), "--endpoint", server.endpoint)
+    finally:
+        os.chmod(out, 0o755)
+        assert server.terminate() == 0
+    # Confirmed whole by the server: it counts so for the exit code, and the line says the offset was not saved.
+    assert first.returncode == 0, first.stdout + first.stderr
+    [line] = lines_of(first.stdout, path.name)
+    assert "confirmed whole by the server" in line and "could not be saved" in line and "--offsets" in line
+    assert stored_steps(tmp_path / "store", "ro", 0) == list(range(15))
+    # --offsets keeps the offset files in another folder, named by the file's name and a hash of its path.
+    assert elsewhere.returncode == 0, elsewhere.stdout + elsewhere.stderr
+    [saved] = list(kept.glob("ro.rank0.jsonl.*.offset"))
+    assert json.loads(saved.read_text())["offset"] == path.stat().st_size
+    assert "offset saved" in lines_of(again.stdout, path.name)[0] and again.returncode == 0
+    assert not (out / "ro.rank0.offset").exists()
+
+
+def test_a_damaged_gzip_file_is_said_damaged_and_a_folder_named_like_a_records_file_is_passed_over(tmp_path):
+    from tensorquill.sink import gzip_member
+
+    out = tmp_path / "out"
+    out.mkdir()
+    good = "".join(json.dumps({"schema_version": 1, "run_id": "z", "rank": 0, "step": s, "ts": 1.0}) + "\n"
+                   for s in range(5))
+    # A whole member, then bytes that begin as a gzip member and are not one.
+    (out / "z.rank0.jsonl.gz").write_bytes(gzip_member(good.encode()) + b"\x1f\x8b\x08\x00" + bytes(range(256)) * 4)
+    (out / "y.rank0.jsonl.gz").write_bytes(b"this is not gzip at all\n" * 20)  # no gzip member anywhere
+    (out / "d.rank0.jsonl").mkdir()  # a folder named like a records file
+    server = Server(tmp_path / "store")
+    try:
+        done = send(tmp_path, str(out), "--endpoint", server.endpoint, "--timeout", "10")
+    finally:
+        assert server.terminate() == 0
+    assert done.returncode == 1, done.stdout + done.stderr
+    for name in ("z.rank0.jsonl.gz", "y.rank0.jsonl.gz"):
+        [line] = lines_of(done.stdout, name)
+        assert "not confirmed" in line and "damaged" in line and "no newline" not in line, line
+    [folder] = lines_of(done.stdout, "d.rank0.jsonl")
+    assert "passed over" in folder and "folder" in folder
+    assert stored_steps(tmp_path / "store", "z", 0) == list(range(5))
+
+
+def test_a_server_that_never_answers_ends_the_files_in_flight_at_the_first_verdict(tmp_path):
+    out = tmp_path / "out"
+    for rank in range(4):
+        by_hand(out / f"mute.rank{rank}.jsonl", "mute", rank, range(5))
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)  # takes the connection, never speaks HTTP/2
+    try:
+        started = time.monotonic()
+        done = send(tmp_path, str(out), "--endpoint", f"grpc://127.0.0.1:{listener.getsockname()[1]}",
+                    "--timeout", "5", "--jobs", "2")
+        took = time.monotonic() - started
+    finally:
+        listener.close()
+    assert done.returncode == 1, done.stdout + done.stderr
+    lines = [line for line in done.stdout.splitlines() if ": run mute, rank" in line]
+    assert sum("not tried" in line for line in lines) >= 2, done.stdout
+    assert any("answered nothing" in line for line in lines), done.stdout
+    assert took < 5 + 20, took  # one timeout, not two rounds of two; the rest is starting Python
+
+
+def big(folder: Path, run_id: str, steps: int = 150_000) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / f"{run_id}.rank0.jsonl", "w", encoding="utf-8") as file:
+        for step in range(steps):
+            file.write(json.dumps({"schema_version": 1, "run_id": run_id, "rank": 0, "step": step, "ts": 1.0,
+                                   "grad_norm": 0.5, "loss": 1.0}) + "\n")
+
+
+def test_ctrl_c_with_jobs_ends_within_seconds_keeps_what_was_confirmed_and_exits_130(tmp_path):
+    folder = tmp_path / "big"
+    big(folder, "big1")
+    big(folder, "big2")
+    server = Server(tmp_path / "store")
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
+        env["PYTHONPATH"] = os.pathsep.join([str(SRC), *filter(None, [os.environ.get("PYTHONPATH")])])
+        child = subprocess.Popen([sys.executable, "-m", "tensorquill", "send", str(folder), "--jobs", "2",
+                                  "--endpoint", server.endpoint], cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 60
+        while not (folder / "big1.rank0.offset").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child.poll() is None, "the send ended before it could be interrupted"
+        child.send_signal(signal.SIGINT)
+        stopped = time.monotonic()
+        out, err = child.communicate(timeout=120)
+        took = time.monotonic() - stopped
+    finally:
+        assert server.terminate() == 0
+    assert child.returncode == 130, (child.returncode, out, err[-2000:])
+    assert "Traceback" not in err, err[-2000:]
+    assert took < 8, took
+    said = [line for line in (out + err).splitlines() if "interrupted" in line]
+    assert len(said) == 1 and "kept" in said[0] and "again" in said[0], out + err
+    assert json.loads((folder / "big1.rank0.offset").read_text())["offset"] > 0  # what was confirmed is kept
