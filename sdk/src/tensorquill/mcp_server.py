@@ -2726,18 +2726,73 @@ def _sdk_server(source: Source) -> Any:
                   on_list_tools=list_tools, on_call_tool=answer)
 
 
+# How long, once the client has closed its input, the server still waits to send the answers to the requests it
+# was given before it stops (see `serve`).
+ANSWER_WAIT_SECONDS = 60.0
+
+
 def serve(source: Source) -> None:
     """Serve `source` over this process's standard input and output until the input ends. While it serves,
     the SDK points the descriptors of standard input and output at the null device and at standard error, so
-    nothing a library prints can reach the client. Raises ImportError without the `mcp` package."""
+    nothing a library prints can reach the client. Raises ImportError without the `mcp` package.
+
+    The end of the input is passed on to the SDK only once every request read before it has been answered (or
+    cancelled by the client), for at most `ANSWER_WAIT_SECONDS`: the SDK on its own cancels whatever is still
+    running when the input ends, so a client that writes its requests and closes its side at once, as a script
+    piping lines does, lost the answers still being worked on (measured on an Apple M1 Pro, Dec 4, 2026: with
+    initialize, notifications/initialized and tools/list piped, tools/list was answered in 3 of 20 runs). The
+    hand-written server answered every line it had read before it stopped."""
     import anyio
+    import mcp.types as types
     from mcp.server.stdio import stdio_server
 
     server = _sdk_server(source)
+    unanswered: set = set()
+    input_ended: list = []  # the event the relay waits on once the input has ended
+
+    class Replies:
+        """The SDK's way out, which crosses each answered request off `unanswered`."""
+
+        def __init__(self, write: Any) -> None:
+            self.write = write
+
+        async def send(self, item: Any) -> None:
+            await self.write.send(item)
+            if isinstance(item.message, (types.JSONRPCResponse, types.JSONRPCError)):
+                unanswered.discard(item.message.id)
+                if not unanswered and input_ended:
+                    input_ended[0].set()
+
+        async def aclose(self) -> None:
+            await self.write.aclose()
+
+        async def __aenter__(self) -> "Replies":
+            return self
+
+        async def __aexit__(self, *exc_info: Any) -> None:
+            await self.aclose()
 
     async def run() -> None:
         async with stdio_server() as (read, write):
-            await server.run(read, write, server.create_initialization_options())
+            requests_in, requests = anyio.create_memory_object_stream(0)
+
+            async def relay() -> None:
+                async with requests_in, read:
+                    async for item in read:
+                        message = getattr(item, "message", None)
+                        if isinstance(message, types.JSONRPCRequest):
+                            unanswered.add(message.id)
+                        elif isinstance(message, types.JSONRPCNotification) and message.method == "notifications/cancelled":
+                            unanswered.discard((message.params or {}).get("requestId"))
+                        await requests_in.send(item)
+                    if unanswered:
+                        input_ended.append(anyio.Event())
+                        with anyio.move_on_after(ANSWER_WAIT_SECONDS):
+                            await input_ended[0].wait()
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(relay)
+                await server.run(requests, Replies(write), server.create_initialization_options())
 
     anyio.run(run)
 
