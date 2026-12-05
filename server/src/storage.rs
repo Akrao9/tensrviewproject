@@ -4,6 +4,10 @@
 //! section 4.5): `scalars-<first_seq:08>-<last_seq:08>.parquet`, each created once and never replaced.
 //! They are their own family: `is_part`, `rank_parts` and `max_step` never list them, so a scalar row never
 //! raises the step watermark (D8).
+//!
+//! Since Dec 4, 2026 (lane S1) parts and scalars objects are created only (`PutMode::Create`), never replaced: a name met
+//! is compared row by row ([`Outcome`], [`CreateRefused`]). The attempt's ledger (`ledger.rs`) sits in the same
+//! folder under `ledger/`; nothing here that lists a rank's parts or scalars objects takes one of its entries.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -48,7 +52,7 @@ fn no_conditional_create(path: &Path) -> String {
 }
 
 /// A new store ID: 128 bits from the operating system's random source, as 32 lowercase hex digits.
-fn new_store_id() -> Result<String, Error> {
+pub(crate) fn new_store_id() -> Result<String, Error> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| format!("cannot draw a store ID: {error}"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -997,7 +1001,7 @@ impl Storage {
         Ok(reader.collect::<Result<Vec<_>, _>>()?)
     }
 
-    fn attempt_dir(&self, run_id: &str, rank: i32, attempt: i64) -> Path {
+    pub(crate) fn attempt_dir(&self, run_id: &str, rank: i32, attempt: i64) -> Path {
         self.root
             .clone()
             .join("runs")
@@ -1006,7 +1010,11 @@ impl Storage {
             .join(format!("attempt={attempt}"))
     }
 
-    /// Writes `batches` as one immutable part and returns its path. All batches share a schema.
+    /// Writes `batches` as one immutable part, `attempt=<a>/part-<min_step:08>-<max_step:08>.parquet`, and returns its
+    /// path. All batches share a schema. The part is created only if no object has its name ([`Storage::create_part`]):
+    /// one met there that holds the same rows is these rows stored by an earlier put and is `Ok`; one that holds other
+    /// rows is the error [`CreateRefused::Differs`], and the stored part stays as it was. Until Dec 4, 2026 this was a
+    /// plain put, and a second write of a name replaced the part, also with other values or fewer rows.
     pub async fn write_part(
         &self,
         run_id: &str,
@@ -1016,39 +1024,23 @@ impl Storage {
         min_step: i64,
         max_step: i64,
     ) -> Result<Path, Error> {
-        let bytes = parquet_bytes(batches)?;
-        let size = bytes.len() as u64;
-        let path = self
-            .attempt_dir(run_id, rank, attempt)
-            .join(format!("part-{min_step:08}-{max_step:08}.parquet"));
-        self.store.put(&path, PutPayload::from(Bytes::from(bytes))).await?;
-        self.offer(|| CatalogEvent::Part {
-            run_id: run_id.to_string(),
-            rank,
-            attempt,
-            key: path.to_string(),
-            first_step: min_step,
-            last_step: max_step,
-            rows: batches.iter().map(|batch| batch.num_rows() as u64).sum(),
-            bytes: size,
-            layout: batches.first().and_then(|batch| layout_of(&batch.schema())),
-        });
-        Ok(path)
+        let created = self
+            .create_part(run_id, rank, attempt, batches, min_step, max_step)
+            .await?;
+        created.into_written()
     }
 
     /// Writes `batches`, scalar-only rows of one attempt whose `seq` rises from `first_seq` to
     /// `last_seq`, as `attempt=<a>/scalars-<first_seq:08>-<last_seq:08>.parquet` (`WAVE_AL_CONTRACT.md`
     /// section 4.5), and returns its path. All batches share a schema.
     ///
-    /// The object is created only if there is none of that name (`PutMode::Create`: a hard link on
-    /// local disk, `If-None-Match` on S3, a generation match on GCS), so a stored object is never
-    /// replaced. A create that meets an existing object reads it for its `seq` range: the same range
-    /// means these rows are stored (a `PUT` that reported failure after storing them, tried again
-    /// under the same name), and is `Ok`; another range, or an object that is not one of these, is an
-    /// error, and the caller keeps the rows. A backend that cannot create conditionally (S3 with
-    /// `AWS_CONDITIONAL_PUT` set to `disabled`, on a store whose `store.json` was provisioned) is
-    /// asked whether the object exists and then written plainly: the server holds one buffer per rank,
-    /// so only another server on the same rank could write between the two.
+    /// The object is created only if there is none of that name ([`Storage::create_scalars`]), so a stored object is
+    /// never replaced. A create that meets an existing object compares its rows with these: the same rows are these
+    /// rows stored (a `PUT` that reported failure after storing them, tried again under the same name), and `Ok`;
+    /// other rows are the error [`CreateRefused::Differs`], and the caller keeps the rows. Until Dec 4, 2026 only the
+    /// first and last `seq` were compared, so changed values or a missing middle row passed; and a backend that
+    /// cannot create conditionally was asked whether the object existed and then written plainly, which is now the
+    /// error [`CreateRefused::NotSupported`].
     pub async fn write_scalars(
         &self,
         run_id: &str,
@@ -1058,68 +1050,16 @@ impl Storage {
         first_seq: i64,
         last_seq: i64,
     ) -> Result<Path, Error> {
-        let bytes = Bytes::from(parquet_bytes(batches)?);
-        let path = self
-            .attempt_dir(run_id, rank, attempt)
-            .join(format!("{SCALARS_PREFIX}{first_seq:08}-{last_seq:08}.parquet"));
-        let written = || {
-            Some((
-                batches.iter().map(|batch| batch.num_rows() as u64).sum::<u64>(),
-                bytes.len() as u64,
-            ))
-        };
-        let offer = |written: Option<(u64, u64)>| {
-            self.offer(|| CatalogEvent::Scalars {
-                run_id: run_id.to_string(),
-                rank,
-                attempt,
-                key: path.to_string(),
-                first_seq,
-                last_seq,
-                rows: written.map(|(rows, _)| rows),
-                bytes: written.map(|(_, bytes)| bytes),
-            })
-        };
-        let create = PutOptions {
-            mode: PutMode::Create,
-            ..PutOptions::default()
-        };
-        let met = match self
-            .store
-            .put_opts(&path, PutPayload::from(bytes.clone()), create)
-            .await
-        {
-            Ok(_) => {
-                offer(written());
-                return Ok(path);
-            }
-            Err(object_store::Error::AlreadyExists { .. }) => true,
-            Err(object_store::Error::NotImplemented { .. }) => match self.store.head(&path).await {
-                Ok(_) => true,
-                Err(object_store::Error::NotFound { .. }) => false,
-                Err(error) => return Err(error.into()),
-            },
-            Err(error) => return Err(error.into()),
-        };
-        if !met {
-            self.store.put(&path, PutPayload::from(bytes.clone())).await?;
-            offer(written());
-            return Ok(path);
-        }
-        match self.seq_range(&path).await? {
-            Some(range) if range == (first_seq, last_seq) => {
-                offer(None);
-                Ok(path)
-            }
-            held => Err(format!(
-                "{path} already exists and holds {}, not the rows of seq {first_seq} to {last_seq}; the rows are kept and nothing is replaced",
-                held.map_or_else(|| "no seq".to_string(), |(first, last)| format!("seq {first} to {last}"))
-            )
-            .into()),
-        }
+        let created = self
+            .create_scalars(run_id, rank, attempt, batches, first_seq, last_seq)
+            .await?;
+        created.into_written()
     }
 
-    /// Writes `batches` as one part, created only if no object has its name; see [`Outcome`].
+    /// Writes `batches` as one part, created only if no object has its name, and says what it found there
+    /// ([`Outcome`]): `New`, `Same` (an earlier put of these rows landed) or `Differs` (nothing written). The
+    /// catalog is offered the part for `New` and `Same`. An error is a store error, or
+    /// [`CreateRefused::NotSupported`] for a backend that cannot create conditionally.
     pub async fn create_part(
         &self,
         run_id: &str,
@@ -1129,11 +1069,30 @@ impl Storage {
         min_step: i64,
         max_step: i64,
     ) -> Result<Created, Error> {
-        let _ = (run_id, rank, attempt, batches, min_step, max_step);
-        Err("create_part is not built yet".into())
+        let path = self
+            .attempt_dir(run_id, rank, attempt)
+            .join(format!("part-{min_step:08}-{max_step:08}.parquet"));
+        let these = format!("step {min_step} to {max_step}");
+        let created = self.create_object(&path, ObjectFamily::Part, batches, &these).await?;
+        if !matches!(created.outcome, Outcome::Differs(_)) {
+            self.offer(|| CatalogEvent::Part {
+                run_id: run_id.to_string(),
+                rank,
+                attempt,
+                key: path.to_string(),
+                first_step: min_step,
+                last_step: max_step,
+                rows: created.rows,
+                bytes: created.bytes,
+                layout: batches.first().and_then(|batch| layout_of(&batch.schema())),
+            });
+        }
+        Ok(created)
     }
 
-    /// Writes `batches` as one scalars object, created only if no object has its name; see [`Outcome`].
+    /// Writes `batches` as one scalars object, created only if no object has its name, and says what it found there
+    /// ([`Outcome`]), as [`Storage::create_part`] does. The catalog is offered the object with its rows and bytes
+    /// for `New`, and without them for `Same` (nothing new to count).
     pub async fn create_scalars(
         &self,
         run_id: &str,
@@ -1143,41 +1102,169 @@ impl Storage {
         first_seq: i64,
         last_seq: i64,
     ) -> Result<Created, Error> {
-        let _ = (run_id, rank, attempt, batches, first_seq, last_seq);
-        Err("create_scalars is not built yet".into())
-    }
-
-    /// Whether the store refuses a second create of one name.
-    pub async fn probe_create_only(&self) -> Result<(), Error> {
-        Err("probe_create_only is not built yet".into())
-    }
-
-    /// The key, hash and place columns of one part or scalars object.
-    pub async fn part_proofs(&self, location: &Path) -> Result<PartProofs, Error> {
-        Err(format!("part_proofs of {location} is not built yet").into())
-    }
-
-    /// The lowest and highest `seq` in an object of scalar-only rows, read from its `seq` column
-    /// alone; none when it has no such column or no `seq` in it.
-    async fn seq_range(&self, path: &Path) -> Result<Option<(i64, i64)>, Error> {
-        use arrow::array::{Array, Int64Array};
-        let bytes = self.store.get(path).await?.bytes().await?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
-        let Some(column) = leaf_index(builder.parquet_schema(), SEQ) else {
-            return Ok(None);
+        let path = self
+            .attempt_dir(run_id, rank, attempt)
+            .join(format!("{SCALARS_PREFIX}{first_seq:08}-{last_seq:08}.parquet"));
+        let these = format!("seq {first_seq} to {last_seq}");
+        let created = self
+            .create_object(&path, ObjectFamily::Scalars, batches, &these)
+            .await?;
+        let counted = match created.outcome {
+            Outcome::New => Some((created.rows, created.bytes)),
+            Outcome::Same => None,
+            Outcome::Differs(_) => return Ok(created),
         };
-        let mask = ProjectionMask::leaves(builder.parquet_schema(), [column]);
-        let mut range: Option<(i64, i64)> = None;
-        for batch in builder.with_projection(mask).build()? {
-            let batch = batch?;
-            let Some(seqs) = batch.column(0).as_any().downcast_ref::<Int64Array>() else {
-                return Ok(None);
-            };
-            for seq in seqs.iter().flatten() {
-                range = Some(range.map_or((seq, seq), |(low, high)| (low.min(seq), high.max(seq))));
+        self.offer(|| CatalogEvent::Scalars {
+            run_id: run_id.to_string(),
+            rank,
+            attempt,
+            key: path.to_string(),
+            first_seq,
+            last_seq,
+            rows: counted.map(|(rows, _)| rows),
+            bytes: counted.map(|(_, bytes)| bytes),
+        });
+        Ok(created)
+    }
+
+    /// Creates the object `path` of `family` from `batches` (`PutMode::Create`: a hard link on local disk,
+    /// `If-None-Match: *` on S3, a generation match on GCS). On `AlreadyExists` the stored object is read and its
+    /// rows compared with these, decoded from the bytes this write would have stored so that both sides go through
+    /// the same Parquet round trip: names, types and values of every column, row by row (a NaN equals itself, as
+    /// Arrow compares values by their bits). `these` says the rows' range in the refusal.
+    async fn create_object(
+        &self,
+        path: &Path,
+        family: ObjectFamily,
+        batches: &[RecordBatch],
+        these: &str,
+    ) -> Result<Created, Error> {
+        let bytes = Bytes::from(parquet_bytes(batches)?);
+        let rows: u64 = batches.iter().map(|batch| batch.num_rows() as u64).sum();
+        let hashed = batches
+            .first()
+            .is_some_and(|batch| batch.schema().field_with_name(RECORD_SHA256).is_ok());
+        let create = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        match self.store.put_opts(path, PutPayload::from(bytes.clone()), create).await {
+            Ok(_) => {
+                return Ok(Created {
+                    location: path.clone(),
+                    outcome: Outcome::New,
+                    rows,
+                    bytes: bytes.len() as u64,
+                    hashed,
+                })
             }
+            Err(object_store::Error::AlreadyExists { .. }) => {}
+            Err(object_store::Error::NotImplemented { .. }) => {
+                return Err(Box::new(CreateRefused::NotSupported {
+                    location: path.clone(),
+                    said: format!(
+                        "cannot write {path}: the store cannot create an object only when no object of its name \
+                         exists (a conditional create is not supported), and the server never replaces a stored \
+                         part or scalars object; on S3 turn conditional puts on (AWS_CONDITIONAL_PUT=etag, its \
+                         default, on a service that honours If-None-Match), or keep the store on a local filesystem \
+                         with hard links"
+                    ),
+                }))
+            }
+            Err(error) => return Err(error.into()),
         }
-        Ok(range)
+        let stored = self.store.get(path).await?.bytes().await?;
+        let stored_size = stored.len() as u64;
+        let (held, stored_rows) = match decode_whole(stored) {
+            Ok(held) => {
+                let count = held.num_rows() as u64;
+                (Ok(held), count)
+            }
+            Err(error) => (Err(error), 0),
+        };
+        let written = decode_whole(bytes)?;
+        let differs = match &held {
+            Ok(held) => rows_differ(held, &written),
+            Err(error) => Some(format!("it cannot be read as Parquet: {error}")),
+        };
+        let outcome = match differs {
+            None => Outcome::Same,
+            Some(reason) => {
+                let holds = match family {
+                    ObjectFamily::Part => "other rows".to_string(),
+                    ObjectFamily::Scalars => held
+                        .as_ref()
+                        .ok()
+                        .and_then(|held| key_range(held, SEQ))
+                        .map_or_else(|| "no seq".to_string(), |(first, last)| format!("seq {first} to {last}")),
+                };
+                Outcome::Differs(CreateRefused::Differs {
+                    location: path.clone(),
+                    family,
+                    said: format!(
+                        "{path} already exists and holds {holds}, not these rows of {these} ({reason}); the rows \
+                         are kept and nothing is replaced"
+                    ),
+                })
+            }
+        };
+        Ok(Created {
+            location: path.clone(),
+            outcome,
+            rows: stored_rows,
+            bytes: stored_size,
+            hashed,
+        })
+    }
+
+    /// Whether the store refuses to create an object whose name is taken, which every part, scalars object and
+    /// ledger entry is written by: one probe object, `create-probe-<32 hex digits>.json` at the store's root, is
+    /// created twice under one fresh name, and the store passes only if the first create succeeds and the second is
+    /// refused with `AlreadyExists`. The probe is removed afterwards when the store lets it be (a removal that fails
+    /// is not an error: the object is a few bytes, and a later sweep of staging files never takes it for one).
+    ///
+    /// Fails with one sentence that says why and the way out for a store that answers `NotImplemented` (S3 with
+    /// conditional puts off), for one whose second create succeeds (a service that ignores `If-None-Match`, or the
+    /// GCS emulator, which ignores the generation precondition), and for a local filesystem whose hard link fails (an
+    /// exFAT volume answered "Unable to rename file: Operation not supported" on Dec 4, 2026). Any other error is the
+    /// store's own, said as such. Meant for the start, before the first write; nothing calls it yet.
+    pub async fn probe_create_only(&self) -> Result<(), Error> {
+        let name = format!("{PROBE_PREFIX}{}.json", new_store_id()?);
+        let path = self.root.clone().join(name.as_str());
+        let create = || PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        let payload = || PutPayload::from(Bytes::from_static(b"{\"probe\": \"tensorquill-server\"}"));
+        let first = self.store.put_opts(&path, payload(), create()).await;
+        if let Err(error) = first {
+            return Err(probe_refusal(&path, error).into());
+        }
+        let second = self.store.put_opts(&path, payload(), create()).await;
+        // Removed whatever the second create gave: a probe left behind is harmless, but not to be left on purpose.
+        let _ = self.store.delete(&path).await;
+        match second {
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+            Ok(_) => Err(format!(
+                "the store let a second create of the probe {path} succeed over the first, so it cannot keep a stored \
+                 part from being replaced (a service that ignores If-None-Match, or the GCS emulator, which ignores \
+                 the generation precondition, does this): use a service that honours conditional writes (on S3 \
+                 AWS_CONDITIONAL_PUT=etag on one that honours If-None-Match) or a local filesystem with hard links"
+            )
+            .into()),
+            Err(error) => Err(probe_refusal(&path, error).into()),
+        }
+    }
+
+    /// The key, hash and place columns of one part or scalars object, read alone (a footer read and the column
+    /// chunks of those columns, through Parquet's async reader): `attempt`, `step` (a part) or `seq` (a scalars
+    /// object), `record_sha256` and `source_start`, `source_end`, `source_line`, `source_lines`. An object without
+    /// the hash or place columns (every part stored before the proof) gives its keys with `hashed` or `placed` false
+    /// and the columns it lacks in `missing`. An object without an `attempt` column takes its folder's attempt. An
+    /// object whose name is neither a part's nor a scalars object's, or whose key or proof column has another type, is
+    /// an error that names it.
+    pub async fn part_proofs(&self, location: &Path) -> Result<PartProofs, Error> {
+        proofs::read(self.store.clone(), location).await
     }
 
     /// The highest step already stored for this attempt of this rank, from the `step` column statistics in
@@ -1278,6 +1365,312 @@ impl Storage {
     }
 }
 
+/// The column of a record's SHA-256 (contract point 1): `FixedSizeBinary(32)`, nullable.
+pub const RECORD_SHA256: &str = "record_sha256";
+
+/// The four place columns (contract point 2), in the order [`PartProofs::missing`] names them after
+/// [`RECORD_SHA256`].
+pub const PLACE_COLUMNS: [&str; 4] = ["source_start", "source_end", "source_line", "source_lines"];
+
+/// The name every probe object of [`Storage::probe_create_only`] starts with; the rest is 32 lowercase hex digits
+/// and `.json`.
+pub const PROBE_PREFIX: &str = "create-probe-";
+
+/// Whether `name` is a probe object's: `create-probe-<32 lowercase hex digits>.json`.
+fn is_probe(name: &str) -> bool {
+    name.strip_prefix(PROBE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+impl Created {
+    /// The location for `New` and `Same`; the refusal, boxed, for `Differs`: what `write_part` and
+    /// `write_scalars` return.
+    pub fn into_written(self) -> Result<Path, Error> {
+        match self.outcome {
+            Outcome::Differs(refused) => Err(Box::new(refused)),
+            Outcome::New | Outcome::Same => Ok(self.location),
+        }
+    }
+}
+
+/// The rows of a Parquet file, every column, as one batch.
+fn decode_whole(bytes: Bytes) -> Result<RecordBatch, Error> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+    let schema = builder.schema().clone();
+    let batches = builder.build()?.collect::<Result<Vec<_>, _>>()?;
+    Ok(arrow::compute::concat_batches(&schema, &batches)?)
+}
+
+/// How `stored` differs from `written`, first difference only: other columns (by name and type), another number of
+/// rows, or the first column and row whose values differ (Arrow's equality: nulls and values, floats by their bits).
+/// None when they are the same rows.
+fn rows_differ(stored: &RecordBatch, written: &RecordBatch) -> Option<String> {
+    let columns = |batch: &RecordBatch| -> Vec<String> {
+        batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| format!("{} {}", field.name(), field.data_type()))
+            .collect()
+    };
+    let (held, these) = (columns(stored), columns(written));
+    if held != these {
+        return Some(format!(
+            "other columns: stored {}; written {}",
+            held.join(", "),
+            these.join(", ")
+        ));
+    }
+    if stored.num_rows() != written.num_rows() {
+        return Some(format!(
+            "{} rows stored, {} written",
+            stored.num_rows(),
+            written.num_rows()
+        ));
+    }
+    let schema = stored.schema();
+    for (index, field) in schema.fields().iter().enumerate() {
+        let (held, these) = (stored.column(index), written.column(index));
+        if held.to_data() == these.to_data() {
+            continue;
+        }
+        let row = (0..held.len())
+            .find(|&row| held.slice(row, 1).to_data() != these.slice(row, 1).to_data())
+            .unwrap_or(0);
+        let key = [SEQ, "step"]
+            .iter()
+            .find_map(|name| key_at(written, name, row).map(|value| format!(", {name} {value}")))
+            .unwrap_or_default();
+        return Some(format!("column {} differs first at row {row}{key}", field.name()));
+    }
+    None
+}
+
+/// The value of the Int64 column `name` at `row`, if the batch has it and it is not null there.
+fn key_at(batch: &RecordBatch, name: &str, row: usize) -> Option<i64> {
+    use arrow::array::{Array, Int64Array};
+    let column = batch.column_by_name(name)?.as_any().downcast_ref::<Int64Array>()?;
+    (!column.is_null(row)).then(|| column.value(row))
+}
+
+/// The lowest and highest value of the Int64 column `name`; none without the column or a value in it.
+fn key_range(batch: &RecordBatch, name: &str) -> Option<(i64, i64)> {
+    use arrow::array::Int64Array;
+    let column = batch.column_by_name(name)?.as_any().downcast_ref::<Int64Array>()?;
+    let values = column.iter().flatten();
+    values.fold(None, |range, value| {
+        Some(range.map_or((value, value), |(low, high): (i64, i64)| (low.min(value), high.max(value))))
+    })
+}
+
+/// The sentence of a probe that failed with `error`: why, and the way out.
+fn probe_refusal(path: &Path, error: object_store::Error) -> String {
+    match error {
+        object_store::Error::NotImplemented { .. } => format!(
+            "the store cannot create an object only when no object of its name exists (it answered the probe {path} \
+             that a conditional create is not supported), and every part, scalars object and ledger entry is written \
+             that way so that nothing stored is ever replaced: on S3 turn conditional puts on \
+             (AWS_CONDITIONAL_PUT=etag, its default, on a service that honours If-None-Match), or keep the store on a \
+             local filesystem with hard links"
+        ),
+        object_store::Error::Generic {
+            store: "LocalFileSystem",
+            ref source,
+        } if source.to_string().starts_with("Unable to rename file") => format!(
+            "the store's local filesystem cannot make the hard link that a create-only write needs (the probe {path} \
+             gave \"{source}\", as an exFAT volume did on Dec 4, 2026): keep the store on a filesystem with hard links, \
+             such as APFS, ext4 or XFS"
+        ),
+        other => format!("the store could not be tried for create-only writes: the probe {path} gave {other}"),
+    }
+}
+
+/// [`Storage::part_proofs`]: an object's key, hash and place columns, read alone.
+mod proofs {
+    use std::sync::Arc;
+
+    use arrow::array::{Array, FixedSizeBinaryArray, Int32Array, Int64Array, RecordBatch};
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use futures::{FutureExt, TryStreamExt};
+    use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
+    use parquet::arrow::async_reader::AsyncFileReader;
+    use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
+    use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+
+    use super::{
+        is_part, is_scalars, leaf_index, Error, FooterSuffixFetch, ObjectFamily, PartProofs, ProofPlace, ProofRow,
+        FOOTER_PREFETCH_BYTES, PLACE_COLUMNS, RECORD_SHA256, SEQ,
+    };
+
+    /// An object read by ranges, for Parquet's stream reader.
+    struct ObjectFile {
+        store: Arc<dyn ObjectStore>,
+        path: Path,
+        size: u64,
+    }
+
+    impl AsyncFileReader for ObjectFile {
+        fn get_bytes(&mut self, range: std::ops::Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            async move {
+                self.store
+                    .get_range(&self.path, range)
+                    .await
+                    .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))
+            }
+            .boxed()
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            _options: Option<&'a parquet::arrow::arrow_reader::ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            async move {
+                let metadata = ParquetMetaDataReader::new()
+                    .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
+                    .load_via_suffix_and_finish(FooterSuffixFetch {
+                        store: self.store.as_ref(),
+                        path: &self.path,
+                        size: self.size,
+                    })
+                    .await?;
+                Ok(Arc::new(metadata))
+            }
+            .boxed()
+        }
+    }
+
+    /// The attempt of the folder an object is in (`attempt=<a>/<name>`), 0 when its folder is no attempt's.
+    fn folder_attempt(location: &Path) -> i64 {
+        let parts: Vec<_> = location.parts().collect();
+        parts
+            .len()
+            .checked_sub(2)
+            .and_then(|at| parts[at].as_ref().strip_prefix("attempt=")?.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The Int64 or Int32 column `name` of `batch`, by position in the projection; an error naming the object if
+    /// it has another type.
+    fn int64<'b>(batch: &'b RecordBatch, name: &str, location: &Path) -> Result<Option<&'b Int64Array>, Error> {
+        match batch.column_by_name(name) {
+            None => Ok(None),
+            Some(column) => column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map(Some)
+                .ok_or_else(|| format!("{location}: its column {name} is {}, not Int64", column.data_type()).into()),
+        }
+    }
+
+    fn int32<'b>(batch: &'b RecordBatch, name: &str, location: &Path) -> Result<Option<&'b Int32Array>, Error> {
+        match batch.column_by_name(name) {
+            None => Ok(None),
+            Some(column) => column
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .map(Some)
+                .ok_or_else(|| format!("{location}: its column {name} is {}, not Int32", column.data_type()).into()),
+        }
+    }
+
+    pub(super) async fn read(store: Arc<dyn ObjectStore>, location: &Path) -> Result<PartProofs, Error> {
+        let (family, key) = if is_part(location) {
+            (ObjectFamily::Part, "step")
+        } else if is_scalars(location) {
+            (ObjectFamily::Scalars, SEQ)
+        } else {
+            return Err(format!("{location} is neither a part nor a scalars object").into());
+        };
+        let size = store.head(location).await?.size;
+        let file = ObjectFile {
+            store,
+            path: location.clone(),
+            size,
+        };
+        let builder = ParquetRecordBatchStreamBuilder::new(file).await?;
+        let wanted: Vec<&str> = ["attempt", key, RECORD_SHA256]
+            .into_iter()
+            .chain(PLACE_COLUMNS)
+            .collect();
+        let schema = builder.parquet_schema();
+        let leaves: Vec<usize> = wanted.iter().filter_map(|name| leaf_index(schema, name)).collect();
+        let has = |name: &str| leaf_index(schema, name).is_some();
+        if !has(key) {
+            return Err(format!("{location} has no {key} column").into());
+        }
+        let hashed = has(RECORD_SHA256);
+        let placed = PLACE_COLUMNS.iter().all(|name| has(name));
+        let missing: Vec<&'static str> = std::iter::once(RECORD_SHA256)
+            .chain(PLACE_COLUMNS)
+            .filter(|name| !has(name))
+            .collect();
+        let mask = ProjectionMask::leaves(schema, leaves);
+        let batches: Vec<RecordBatch> = builder.with_projection(mask).build()?.try_collect().await?;
+        let attempt_here = folder_attempt(location);
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let attempts = int64(batch, "attempt", location)?;
+            let keys = int64(batch, key, location)?.ok_or_else(|| format!("{location} has no {key} column"))?;
+            let shas = match batch.column_by_name(RECORD_SHA256) {
+                None => None,
+                Some(column) => Some(
+                    column
+                        .as_any()
+                        .downcast_ref::<FixedSizeBinaryArray>()
+                        .filter(|shas| shas.value_length() == 32)
+                        .ok_or_else(|| {
+                            format!("{location}: its column {RECORD_SHA256} is {}, not FixedSizeBinary(32)", column.data_type())
+                        })?,
+                ),
+            };
+            let starts = int64(batch, PLACE_COLUMNS[0], location)?;
+            let ends = int64(batch, PLACE_COLUMNS[1], location)?;
+            let lines = int32(batch, PLACE_COLUMNS[2], location)?;
+            let counts = int32(batch, PLACE_COLUMNS[3], location)?;
+            for row in 0..batch.num_rows() {
+                let attempt = attempts
+                    .filter(|attempts| !attempts.is_null(row))
+                    .map_or(attempt_here, |attempts| attempts.value(row));
+                let sha256 = shas.filter(|shas| !shas.is_null(row)).map(|shas| {
+                    let mut sha = [0u8; 32];
+                    sha.copy_from_slice(shas.value(row));
+                    sha
+                });
+                let place = match (starts, ends, lines, counts) {
+                    (Some(starts), Some(ends), Some(lines), Some(counts))
+                        if !(starts.is_null(row) || ends.is_null(row) || lines.is_null(row) || counts.is_null(row)) =>
+                    {
+                        Some(ProofPlace {
+                            start: starts.value(row),
+                            end: ends.value(row),
+                            line: lines.value(row),
+                            lines: counts.value(row),
+                        })
+                    }
+                    _ => None,
+                };
+                rows.push(ProofRow {
+                    attempt,
+                    key: (!keys.is_null(row)).then(|| keys.value(row)),
+                    sha256,
+                    place,
+                });
+            }
+        }
+        Ok(PartProofs {
+            location: location.clone(),
+            family,
+            rows,
+            hashed,
+            placed,
+            missing,
+        })
+    }
+}
+
 /// The name every object of scalar-only rows starts with (section 4.5).
 pub const SCALARS_PREFIX: &str = "scalars-";
 
@@ -1299,7 +1692,7 @@ fn parquet_bytes(batches: &[RecordBatch]) -> Result<Vec<u8>, Error> {
 }
 
 /// The leaf of a Parquet schema whose path is `name`, a top-level column.
-fn leaf_index(schema: &parquet::schema::types::SchemaDescriptor, name: &str) -> Option<usize> {
+pub(crate) fn leaf_index(schema: &parquet::schema::types::SchemaDescriptor, name: &str) -> Option<usize> {
     schema
         .columns()
         .iter()
@@ -1371,7 +1764,7 @@ fn distinct_attempts(parts: &[StoredPart]) -> Vec<i64> {
     attempts
 }
 
-fn is_part(path: &Path) -> bool {
+pub(crate) fn is_part(path: &Path) -> bool {
     path.extension() == Some("parquet") && path.filename().is_some_and(|name| name.starts_with("part-"))
 }
 
@@ -1386,7 +1779,7 @@ pub(crate) fn name_steps(path: &Path) -> Option<(i64, i64)> {
 
 /// Whether `path` is an object of scalar-only rows: a `scalars-*.parquet` file (section 4.5). Never a
 /// part.
-fn is_scalars(path: &Path) -> bool {
+pub(crate) fn is_scalars(path: &Path) -> bool {
     path.extension() == Some("parquet") && path.filename().is_some_and(|name| name.starts_with(SCALARS_PREFIX))
 }
 
@@ -1447,6 +1840,8 @@ enum Written {
     Rank,
     /// `runs/<run_id>/rank=<rank>/attempt=<attempt>/`: `part-*.parquet` and `scalars-*.parquet`.
     Attempt,
+    /// `runs/<run_id>/rank=<rank>/attempt=<attempt>/ledger/`: the ledger's entries, `<n:020>.json` (`ledger.rs`).
+    Ledger,
     /// `folder/`: the folder reader's offsets, `<records file name>.json` (`folder::offset`).
     Offsets,
 }
@@ -1469,20 +1864,22 @@ impl Written {
                 .strip_prefix("attempt=")
                 .filter(|attempt| written_number(attempt) && attempt.parse::<i64>().is_ok())
                 .map(|_| Written::Attempt),
-            Written::Attempt | Written::Offsets => None,
+            Written::Attempt => (name == crate::ledger::LEDGER_FOLDER).then_some(Written::Ledger),
+            Written::Ledger | Written::Offsets => None,
         }
     }
 
     /// Whether the server writes an object named `object` in a folder of this kind.
     fn writes(self, object: &str) -> bool {
         match self {
-            Written::Root => object == STORE_FILE,
+            Written::Root => object == STORE_FILE || is_probe(object),
             Written::Runs => false,
             Written::Run => object == STATUS_FILE || object == MANIFEST_FILE,
             Written::Rank => object == INCIDENTS_FILE || object == ATTEMPTS_FILE,
             Written::Attempt => {
                 object.ends_with(".parquet") && (object.starts_with("part-") || object.starts_with(SCALARS_PREFIX))
             }
+            Written::Ledger => crate::ledger::entry_number(object).is_some(),
             Written::Offsets => object
                 .strip_suffix(".json")
                 .is_some_and(|records| crate::folder::names::records_name(records).is_some()),
@@ -1572,8 +1969,9 @@ impl StagingSwept {
 /// Removes the staging files a write stopped part-way left under `root`, a store on local disk, and says which. Only
 /// the folders the server writes objects in are read (the root, `runs/` down to each attempt's folder, and the folder
 /// reader's `folder/`), each once, and only a regular file whose name is `<object>#<n>` for an object the server
-/// writes in that folder is removed ([`Written::writes`]): `store.json`, `watchdog.json`, `run.json`,
-/// `incidents.json`, `attempts.json`, `part-*.parquet`, `scalars-*.parquet` and `<records file>.json`. Anything
+/// writes in that folder is removed ([`Written::writes`]): `store.json`, the probe `create-probe-<hex>.json`,
+/// `watchdog.json`, `run.json`, `incidents.json`, `attempts.json`, `part-*.parquet`, `scalars-*.parquet`, a
+/// ledger entry `ledger/<n:020>.json` and `<records file>.json`. Anything
 /// else is left and never counted: another program's files beside the store, a folder or a link, and every folder
 /// below the root that holds a store of its own ([`holds_a_store`]). No link is followed. Until a check of Dec 4,
 /// 2026 the walk read every folder under the root and removed any `<anything>#<n>`, so a store given as a folder
@@ -2683,8 +3081,10 @@ mod tests {
         assert_eq!(storage.stored_attempts("r", 0).await.unwrap(), [1]);
     }
 
+    /// Lane S1 (Dec 4, 2026): a create that meets an object compares its rows, not only its `seq` range (until then
+    /// `a_scalars_object_is_created_once_and_a_create_that_meets_one_reads_its_seq_range`, which held the range).
     #[tokio::test]
-    async fn a_scalars_object_is_created_once_and_a_create_that_meets_one_reads_its_seq_range() {
+    async fn a_scalars_object_is_created_once_and_a_create_that_meets_one_compares_its_rows() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let storage = Storage::new(store.clone(), Path::from("root"));
         let path = storage
@@ -2693,16 +3093,14 @@ mod tests {
             .unwrap();
         assert_eq!(path.filename(), Some("scalars-00000000-00000001.parquet"));
         let before = store.get(&path).await.unwrap().bytes().await.unwrap();
-        // The same rows again: the same range, stored.
-        storage
-            .write_scalars("r", 0, 1, &[seq_batch(0..2)], 0, 1)
-            .await
-            .unwrap();
-        // The range is what is compared, as section 4.5 says, and the object is never replaced.
-        storage
-            .write_scalars("r", 0, 1, &[seq_batch(0..2)], 0, 1)
-            .await
-            .unwrap();
+        // The same rows again: stored, and the object is never replaced.
+        for _ in 0..2 {
+            let created = storage
+                .create_scalars("r", 0, 1, &[seq_batch(0..2)], 0, 1)
+                .await
+                .unwrap();
+            assert_eq!(created.outcome, Outcome::Same);
+        }
         assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap(), before);
         // An object under the rows' name that holds another range: refused, and left as it was.
         let mismatched = Path::from("root/runs/r/rank=0/attempt=1/scalars-00000005-00000006.parquet");
@@ -2712,6 +3110,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(refused.to_string().contains("holds seq 7 to 8"), "{refused}");
+        assert!(refused.downcast_ref::<CreateRefused>().is_some());
         assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap(), before);
         // An object with no `seq` column under such a name is not these rows either.
         let foreign = Path::from("root/runs/r/rank=0/attempt=1/scalars-00000010-00000011.parquet");
@@ -2723,29 +3122,32 @@ mod tests {
         assert!(refused.to_string().contains("holds no seq"), "{refused}");
     }
 
+    /// Lane S1 (Dec 4, 2026): a backend that cannot create conditionally gets no scalars object and no part, with an
+    /// error that says so. Until then (`without_a_conditional_create_a_scalars_object_is_written_once_and_never_replaced`)
+    /// the object was looked for with `head` and then written plainly, so two writers could both write.
     #[tokio::test]
-    async fn without_a_conditional_create_a_scalars_object_is_written_once_and_never_replaced() {
+    async fn without_a_conditional_create_a_scalars_object_or_a_part_is_refused_and_nothing_is_written() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let store = Arc::new(SpyStore::without_conditional_create(inner.clone()));
         let storage = Storage::new(store, Path::from("root"));
-        let path = storage
-            .write_scalars("r", 0, 1, &[seq_batch(0..2)], 0, 1)
-            .await
-            .unwrap();
-        let before = inner.get(&path).await.unwrap().bytes().await.unwrap();
-        storage
-            .write_scalars("r", 0, 1, &[seq_batch(0..2)], 0, 1)
-            .await
-            .unwrap();
-        assert_eq!(inner.get(&path).await.unwrap().bytes().await.unwrap(), before);
-        let mismatched = Path::from("root/runs/r/rank=0/attempt=1/scalars-00000005-00000006.parquet");
-        put_parquet(inner.as_ref(), &mismatched, &seq_batch(7..9), true).await;
-        let held = inner.get(&mismatched).await.unwrap().bytes().await.unwrap();
         let refused = storage
-            .write_scalars("r", 0, 1, &[seq_batch(5..7)], 5, 6)
+            .write_scalars("r", 0, 1, &[seq_batch(0..2)], 0, 1)
             .await
             .unwrap_err();
-        assert!(refused.to_string().contains("holds seq 7 to 8"), "{refused}");
-        assert_eq!(inner.get(&mismatched).await.unwrap().bytes().await.unwrap(), held);
+        assert!(
+            matches!(refused.downcast_ref::<CreateRefused>(), Some(CreateRefused::NotSupported { .. })),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("conditional create"), "{refused}");
+        let refused = storage
+            .write_part("r", 0, 1, &[make_batch(0..2, 4)], 0, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused.downcast_ref::<CreateRefused>(),
+            Some(CreateRefused::NotSupported { .. })
+        ));
+        let written: Vec<_> = inner.list(None).try_collect().await.unwrap();
+        assert!(written.is_empty(), "{written:?}");
     }
 }
