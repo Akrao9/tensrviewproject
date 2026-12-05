@@ -334,7 +334,7 @@ jobs:
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev lightning huggingface rerun flight nvml > "$RUNNER_TEMP/requirements.txt"
+          python packaging/requirements.py dev lightning huggingface rerun flight nvml mcp > "$RUNNER_TEMP/requirements.txt"
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
           # peft, for tests/test_peft_lora.py only, so not an extra of the package. Its requirements are lower bounds
@@ -520,7 +520,8 @@ jobs:
           pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu
           # tensorquill-server is not on PyPI before the first release, so pip cannot resolve it yet:
           # everything else tensorquill requires, then tensorquill alone (packaging/requirements.py).
-          python packaging/requirements.py dev flight > "$RUNNER_TEMP/requirements.txt"
+          # The mcp extra too: without it every test that starts the MCP server skips, and no job would run the server.
+          python packaging/requirements.py dev flight mcp > "$RUNNER_TEMP/requirements.txt"
           pip install -r "$RUNNER_TEMP/requirements.txt"
           pip install --no-deps -e .
           pip install 'moto[server]' boto3  # the S3 emulator for test_object_store_e2e.py
@@ -749,3 +750,4 @@ jobs:
         env:
           TORCH_LOGS: graph_breaks,recompiles,cudagraphs
         run: python examples/gpu_check.py --skip-overhead
+

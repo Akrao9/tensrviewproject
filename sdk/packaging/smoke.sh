@@ -37,6 +37,22 @@ else
   "$VPY" -m pip install -q --disable-pip-version-check -r "$WORK/requirements.txt"
   "$VPY" -m pip install -q --disable-pip-version-check --no-deps "$WHEEL"
 fi
+# The MCP server needs the wheel's mcp extra (it prints one line and exits 2 without it). The requirement is read
+# from the wheel's own metadata, so the smoke test installs what a user's `pip install 'tensorquill[mcp]'` would.
+MCP_REQUIREMENT=$("$PYTHON" - "$WHEEL" <<'PYMCP'
+import sys, zipfile
+wheel = zipfile.ZipFile(sys.argv[1])
+metadata = next(name for name in wheel.namelist() if name.endswith(".dist-info/METADATA"))
+for line in wheel.read(metadata).decode("utf-8").splitlines():
+    if line.startswith("Requires-Dist:") and 'extra == "mcp"' in line.replace("'", '"'):
+        print(line.split(":", 1)[1].split(";")[0].strip())
+PYMCP
+)
+if [ -z "$MCP_REQUIREMENT" ]; then
+  echo "smoke: the wheel declares no requirement for its mcp extra" >&2
+  exit 1
+fi
+"$VPY" -m pip install -q --disable-pip-version-check "$MCP_REQUIREMENT"
 
 # The hook goes in after pip has finished, so pip itself is not blocked.
 mkdir "$WORK/hook" "$WORK/proj"

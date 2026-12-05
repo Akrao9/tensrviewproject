@@ -48,7 +48,7 @@ mcp = ["mcp>=2.3.0,<2.4"]
 
 [project.scripts]
 tensorquill = "tensorquill.evidence:main"
-# The read-only MCP server (stdio): `uvx --from tensorquill tensorquill-mcp PATH`.
+# The read-only MCP server (stdio), which needs the mcp extra: `uvx --from 'tensorquill[mcp]' tensorquill-mcp PATH`.
 tensorquill-mcp = "tensorquill.mcp_server:main"
 
 [tool.setuptools.packages.find]

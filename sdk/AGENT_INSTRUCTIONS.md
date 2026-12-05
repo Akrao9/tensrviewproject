@@ -4,7 +4,7 @@ Give this page to your team's coding agent, in its instructions file or its syst
 
 ## Setup
 
-Start the server on one run's evidence. It speaks MCP over stdio and needs nothing beyond the SDK:
+Start the server on one run's evidence. It speaks MCP over stdio and needs the SDK's `mcp` extra (`pip install 'tensorquill[mcp]'`):
 
 ```sh
 python -m tensorquill.mcp_server PATH

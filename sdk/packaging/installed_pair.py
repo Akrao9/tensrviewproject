@@ -233,10 +233,10 @@ def check(args: argparse.Namespace, work: Path) -> None:
         # is then resolved against the one installed.
         run([*pip, "--no-index", "--find-links", server_wheel, "tensorquill-server"], env, work,
             "pip install of tensorquill-server from the folder")
-        run([*pip, "--find-links", server_wheel, f"{sdk_wheel}[flight]"], env, work, "pip install of the SDK wheel")
+        run([*pip, "--find-links", server_wheel, f"{sdk_wheel}[flight,mcp]"], env, work, "pip install of the SDK wheel")
     else:
-        run([*pip, server_wheel, f"{sdk_wheel}[flight]"], env, work, "pip install of the two wheels")
-    say(f"installed {server_wheel.name} and {sdk_wheel.name}[flight] into {work / 'venv'}")
+        run([*pip, server_wheel, f"{sdk_wheel}[flight,mcp]"], env, work, "pip install of the two wheels")
+    say(f"installed {server_wheel.name} and {sdk_wheel.name}[flight,mcp] into {work / 'venv'}")
 
     proj = work / "proj"
     proj.mkdir()

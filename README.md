@@ -59,7 +59,7 @@ python -m tensorquill ./store/runs/<run_id> --rank all --watch      # every rank
 
 In a web page the server serves itself: add `--ui` to `python -m tensorquill serve` and open the address it prints (port 50052 on 127.0.0.1 unless `--http-listen` names another). It says whether each run needs a look and leads from the verdict to each incident, drawn on its run's steps with the series that shows it; it only reads, loads nothing from the network and listens on loopback, so from another machine you reach it through the SSH tunnel the server prints ("The page" in [server/README.md](server/README.md)).
 
-With a coding agent, through the read-only MCP server over standard input and output: `python -m tensorquill.mcp_server PATH` (installed, also `tensorquill-mcp PATH`), where `PATH` is a records file, an evidence file or a run folder in a store. On a cluster that lets you in by SSH, the agent's client starts it on the head node through `ssh` ([RUN_ON_YOUR_JOB.md](sdk/RUN_ON_YOUR_JOB.md), "A coding agent on a cluster, through SSH"). Give the agent [AGENT_INSTRUCTIONS.md](sdk/AGENT_INSTRUCTIONS.md).
+With a coding agent, through the read-only MCP server over standard input and output: `python -m tensorquill.mcp_server PATH` (installed, also `tensorquill-mcp PATH`; it needs the SDK's `mcp` extra, `tensorquill[mcp]`), where `PATH` is a records file, an evidence file or a run folder in a store. On a cluster that lets you in by SSH, the agent's client starts it on the head node through `ssh` ([RUN_ON_YOUR_JOB.md](sdk/RUN_ON_YOUR_JOB.md), "A coding agent on a cluster, through SSH"). Give the agent [AGENT_INSTRUCTIONS.md](sdk/AGENT_INSTRUCTIONS.md).
 
 ## More
 

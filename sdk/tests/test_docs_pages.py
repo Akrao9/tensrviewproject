@@ -692,7 +692,10 @@ def test_the_mcp_section_says_what_bounds_an_answer_and_a_value_too_large_for_a_
     from tensorquill import mcp_server
 
     text = _readme(*MCP)
-    assert ("No answer is longer than 50,000 bytes, errors included; in a batch, each answer is held to that. A long "
+    assert ("No answer is longer than 50,000 bytes, errors included, on every revision. Two reply lines can be longer, "
+            "both made so by the client's own request: one that carries a request id of thousands of bytes, and the "
+            "error for an unknown method with a name that long. A batch is answered with one error (-32600): the "
+            "revisions served have no batches. A long "
             "series is thinned to 200 points with the stride reported, and the minimum, maximum and median are still "
             "taken over every recorded step; a value too large for a float is shown as recorded and left out of them, "
             "counted as `too_large_for_a_float` with `first_too_large_step` (Nov 26, 2026).") in text

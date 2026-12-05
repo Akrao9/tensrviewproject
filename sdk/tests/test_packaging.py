@@ -234,7 +234,7 @@ def test_sdk_console_scripts_are_the_reader_and_the_mcp_server():
 
 def test_the_readme_documents_uvx_for_the_mcp_server_and_the_new_defaults():
     readme = (SDK / "README.md").read_text(encoding="utf-8")
-    assert "uvx --from tensorquill tensorquill-mcp" in readme
+    assert "uvx --from 'tensorquill[mcp]' tensorquill-mcp" in readme
     assert "--detectors python" in readme and "`auto`" in readme
 
 
