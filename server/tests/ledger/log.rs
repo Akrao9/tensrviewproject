@@ -40,6 +40,7 @@ fn file(key: &str, first: i64, last: i64) -> FileEntry {
         rows: (last - first + 1) as u64,
         bytes: 1000,
         hashed: true,
+        adopted: false,
     }
 }
 

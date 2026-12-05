@@ -27,6 +27,7 @@ fn file(key: &str, first: i64, last: i64, rows: u64) -> FileEntry {
         rows,
         bytes: 1000,
         hashed: true,
+        adopted: false,
     }
 }
 

@@ -128,6 +128,28 @@ pub struct FileEntry {
     pub rows: u64,
     pub bytes: u64,
     pub hashed: bool,
+    /// Taken from the store without having been written through an entry: a part or scalars object of a store from
+    /// before the ledger, or one whose entry was lost to a crash ([`Ledger::orphans`]). Left out of the entry when
+    /// false. An adopted file makes no receipt and no unplaced range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
+}
+
+/// The totals of one family of files: how many, their rows and bytes, and the lowest first and highest last key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindTotals {
+    pub files: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub first: Option<i64>,
+    pub last: Option<i64>,
+}
+
+/// The totals of every file listed, by family: what a checkpoint holds in place of the whole file list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totals {
+    pub part: KindTotals,
+    pub scalars: KindTotals,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -192,8 +214,12 @@ pub enum Appended {
 /// The state of an attempt's ledger as of its newest entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LedgerState {
-    /// The files committed, by key.
-    pub files: BTreeMap<String, FileEntry>,
+    /// The files committed, in the order they were listed.
+    pub files: Vec<FileEntry>,
+    /// The totals of every file listed.
+    pub totals: Totals,
+    /// The newest checkpoint's previous checkpoint; none for the first.
+    pub prev: Option<u64>,
     /// Receipts by source ID, each a sorted list of joined `[start, end)` ranges.
     pub receipts: BTreeMap<String, Vec<[i64; 2]>>,
     pub unplaced: Vec<[i64; 2]>,
@@ -260,7 +286,9 @@ impl LedgerState {
         findings: &[Finding],
     ) {
         for file in files {
-            self.files.entry(file.key.clone()).or_insert_with(|| file.clone());
+            if !self.files.iter().any(|held| held.key == file.key) {
+                self.files.push(file.clone());
+            }
         }
         for (source, ranges) in receipts {
             let held = self.receipts.entry(source.clone()).or_default();
@@ -401,6 +429,11 @@ impl Ledger {
         &self.state
     }
 
+    /// Every file the ledger lists, once each, in the order they were listed. Not built yet.
+    pub async fn all_files(&self) -> Result<futures::stream::BoxStream<'_, Result<FileEntry, Error>>, Error> {
+        Err("all_files is not built yet".into())
+    }
+
     pub fn writer(&self) -> &Writer {
         &self.writer
     }
@@ -473,7 +506,9 @@ impl Ledger {
             let Some(name) = self.stored_name(&meta.location) else {
                 continue;
             };
-            if self.state.files.contains_key(name) || self.state.adopt.iter().any(|file| file.key == name) {
+            if self.state.files.iter().any(|file| file.key == name)
+                || self.state.adopt.iter().any(|file| file.key == name)
+            {
                 continue;
             }
             orphans.push(self.describe(&meta).await?);
@@ -494,7 +529,9 @@ impl Ledger {
         join(&mut unplaced);
         let mut files: Vec<FileEntry> = Vec::new();
         for file in &additions.files {
-            if !self.state.files.contains_key(&file.key) && !files.iter().any(|held| held.key == file.key) {
+            if !self.state.files.iter().any(|held| held.key == file.key)
+                && !files.iter().any(|held| held.key == file.key)
+            {
                 files.push(file.clone());
             }
         }
@@ -539,7 +576,7 @@ impl Ledger {
         let checkpoint = Entry {
             kind: EntryKind::Checkpoint,
             folds: n - 1,
-            files: whole.files.into_values().collect(),
+            files: whole.files,
             receipts: whole.receipts,
             unplaced: whole.unplaced,
             findings: whole.findings,
@@ -674,6 +711,7 @@ impl Ledger {
             rows,
             bytes: meta.size,
             hashed,
+            adopted: false,
         })
     }
 }

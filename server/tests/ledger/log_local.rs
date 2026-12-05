@@ -122,6 +122,7 @@ async fn on_a_local_folder_a_known_checkpoint_opens_the_same_state() {
             rows: 1,
             bytes: 100,
             hashed: false,
+            adopted: false,
         });
         ledger.append(additions).await.unwrap();
     }
