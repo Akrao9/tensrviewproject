@@ -624,3 +624,79 @@ def test_ctrl_c_with_jobs_ends_within_seconds_keeps_what_was_confirmed_and_exits
     said = [line for line in (out + err).splitlines() if "interrupted" in line]
     assert len(said) == 1 and "kept" in said[0] and "again" in said[0], out + err
     assert json.loads((folder / "big1.rank0.offset").read_text())["offset"] > 0  # what was confirmed is kept
+
+
+def test_a_send_in_flight_ends_when_another_files_verdict_comes(tmp_path):
+    # In process: the stop that another file's verdict sets ends this file's send where it is, long before its own
+    # --timeout, against a server that takes the connection and never answers.
+    import threading
+
+    from tensorquill.send import find_files, send_one
+
+    by_hand(tmp_path / "out" / "held.rank0.jsonl", "held", 0, range(5))
+    [file] = find_files([tmp_path / "out"], None)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    stop = threading.Event()
+    timer = threading.Timer(1.0, stop.set)
+    try:
+        timer.start()
+        started = time.monotonic()
+        result = send_one(file, f"grpc://127.0.0.1:{listener.getsockname()[1]}", 60.0, None, stop=stop)
+        took = time.monotonic() - started
+    finally:
+        timer.cancel()
+        listener.close()
+    assert took < 10, took
+    assert result["outcome"] == "not_confirmed" and "ended" in result["words"], result
+
+
+# --- Moved from the second review's file (test_send_and_fallback_review.py, at 8118db3b): its first case, a store
+# that lost the run, is held as decided by test_a_saved_offset_is_named_and_from_start_sends_the_run_again (exit 0
+# stays, the line names the saved offset and --from-start, and --from-start makes the store whole again).
+
+
+def test_a_server_that_never_answers_costs_one_timeout_not_one_a_file(tmp_path):
+    out = tmp_path / "out"
+    for rank in range(3):
+        by_hand(out / f"mute.rank{rank}.jsonl", "mute", rank, range(5))
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)  # takes the connection, never speaks HTTP/2
+    try:
+        started = time.monotonic()
+        done = send(tmp_path, str(out), "--endpoint", f"grpc://127.0.0.1:{listener.getsockname()[1]}",
+                    "--timeout", "2")
+        took = time.monotonic() - started
+    finally:
+        listener.close()
+    assert done.returncode == 1
+    later = [line for line in done.stdout.splitlines() if "mute.rank1" in line or "mute.rank2" in line]
+    assert len(later) == 2 and all("not tried" in line for line in later), (took, done.stdout)
+
+
+def test_ctrl_c_ends_a_send_without_a_traceback(tmp_path):
+    folder = tmp_path / "big"
+    folder.mkdir()
+    with open(folder / "big.rank0.jsonl", "w", encoding="utf-8") as file:
+        for step in range(150_000):
+            file.write(json.dumps({"schema_version": 1, "run_id": "big", "rank": 0, "step": step, "ts": 1.0,
+                                   "grad_norm": 0.5, "loss": 1.0}) + "\n")
+    server = Server(tmp_path / "store")
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
+        env["PYTHONPATH"] = os.pathsep.join([str(SRC), *filter(None, [os.environ.get("PYTHONPATH")])])
+        child = subprocess.Popen([sys.executable, "-m", "tensorquill", "send", str(folder), "--endpoint",
+                                  server.endpoint], cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 60
+        while not (folder / "big.rank0.offset").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child.poll() is None, "the send ended before it could be interrupted"
+        child.send_signal(signal.SIGINT)
+        out, err = child.communicate(timeout=120)
+    finally:
+        assert server.terminate() == 0
+    assert child.returncode == 130
+    assert "Traceback" not in err, err[-2000:]
