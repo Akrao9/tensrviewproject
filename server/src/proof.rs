@@ -1,2 +1,581 @@
-//! The proof that a record sent again is the record stored: its hash and its place in the source, compared
-//! on the path where ingest drops a row it already has. Empty until the proof lane fills it.
+//! The proof that a record sent again is the record stored (lane S2 of wave 1, the contract of Dec 4, 2026): each
+//! record's hash and its place in its source, the check that a batch's places leave no gap, and the verdict on a
+//! record at or below the stored watermark. Pure: no store, no lock and no I/O here; `ingest.rs` gathers what is
+//! stored and calls these.
+//!
+//! **The columns** a batch of metadata version 3 carries beside the rows, and a part keeps as received:
+//! `record_sha256` (FixedSizeBinary(32), nullable), SHA-256 over the record's line without its final newline (the
+//! decompressed line of a `.jsonl.gz`), and the place: `source_start`, `source_end` (Int64), `source_line`,
+//! `source_lines` (Int32). In a plain file a record's place is its line's byte range, newline included, line 0 of 1;
+//! in a gzip file it is the member's range in the file's compressed bytes, the line's index in the member's text
+//! and the member's count of lines.
+//!
+//! **The metadata** of version 3 adds `source_id` (hex SHA-256 of the file's first unit: its first line with its
+//! newline for a plain file, as `sdk/tests/fixtures/record_proof/cases.json` has it, or its first member's
+//! compressed bytes) and `skipped`, the units the batch does not send as rows: `[start, end]` for a whole unit,
+//! `[start, end, line]` for one line of a gzip member. The rows' places and `skipped` tile
+//! `[start_byte_offset, end_byte_offset)` exactly ([`check_tiling`]), or the batch is refused whole.
+//!
+//! **The verdict** on a record at or below the watermark ([`Verdict`]), on its key `(attempt, step)` or
+//! `(attempt, seq)`: stored with the same hash and place, replayed; with another, a conflict; not stored with its
+//! place inside a receipt, a gap; not stored and outside every receipt, late; stored but neither side's hash at hand
+//! and the rows of two layouts that cannot be compared, unproven. Where one side has no hash the rows themselves are
+//! compared ([`compare_rows`]).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, FixedSizeBinaryArray, Int32Array, Int64Array};
+use arrow::datatypes::DataType;
+use arrow::record_batch::RecordBatch;
+
+pub use crate::storage::{PLACE_COLUMNS, RECORD_SHA256};
+
+/// The batch metadata version that carries the proof.
+pub const PROOF_SCHEMA_VERSION: i64 = 3;
+
+/// The five columns of the proof, in the order a batch carries them.
+pub const PROOF_COLUMNS: [&str; 5] = [
+    RECORD_SHA256,
+    PLACE_COLUMNS[0],
+    PLACE_COLUMNS[1],
+    PLACE_COLUMNS[2],
+    PLACE_COLUMNS[3],
+];
+
+/// A record's place in its source (module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Place {
+    pub start: i64,
+    pub end: i64,
+    pub line: i32,
+    pub lines: i32,
+}
+
+impl Place {
+    /// The place as a finding holds it: `[start, end, line]`.
+    pub fn triple(&self) -> [i64; 3] {
+        [self.start, self.end, i64::from(self.line)]
+    }
+}
+
+impl From<crate::storage::ProofPlace> for Place {
+    fn from(place: crate::storage::ProofPlace) -> Self {
+        Place {
+            start: place.start,
+            end: place.end,
+            line: place.line,
+            lines: place.lines,
+        }
+    }
+}
+
+/// What one record at or below the watermark, or above it, was found to be (contract point 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Above the watermark: taken to be stored.
+    Stored,
+    /// Stored with the same hash and place, or the same row where a side has no hash.
+    Replayed,
+    /// Stored with another hash or place, or another row.
+    Conflict,
+    /// Not stored, its place inside a receipt: the store lost what a receipt says it took.
+    Gap,
+    /// Not stored, its place outside every receipt.
+    Late,
+    /// Stored, but neither the hashes nor the rows can be compared.
+    Unproven,
+}
+
+/// The counts of an acknowledgement's verdicts, every one always present in its JSON.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Verdicts {
+    pub stored: u64,
+    pub replayed: u64,
+    pub conflict: u64,
+    pub gap: u64,
+    pub late: u64,
+    pub unproven: u64,
+}
+
+impl Verdicts {
+    pub fn add(&mut self, verdict: Verdict, rows: u64) {
+        match verdict {
+            Verdict::Stored => self.stored += rows,
+            Verdict::Replayed => self.replayed += rows,
+            Verdict::Conflict => self.conflict += rows,
+            Verdict::Gap => self.gap += rows,
+            Verdict::Late => self.late += rows,
+            Verdict::Unproven => self.unproven += rows,
+        }
+    }
+
+    /// `{"stored", "replayed", "conflict", "gap", "late", "unproven"}`, all six.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "stored": self.stored,
+            "replayed": self.replayed,
+            "conflict": self.conflict,
+            "gap": self.gap,
+            "late": self.late,
+            "unproven": self.unproven,
+        })
+    }
+}
+
+/// One unit a batch does not send as a row (`skipped` in its metadata).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skipped {
+    /// `[start, end]`: a whole line of a plain file, or a whole gzip member.
+    Unit { start: i64, end: i64 },
+    /// `[start, end, line]`: one line of a gzip member.
+    Line { start: i64, end: i64, line: i32 },
+}
+
+/// The `skipped` of a batch's metadata: a list of `[start, end]` and `[start, end, line]`; absent or null is
+/// none. Anything else is an error that says what.
+pub fn parse_skipped(value: Option<&serde_json::Value>) -> Result<Vec<Skipped>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| "skipped is not a list of [start, end] and [start, end, line]".to_string())?;
+    let mut skipped = Vec::with_capacity(items.len());
+    for item in items {
+        let numbers: Option<Vec<i64>> = item
+            .as_array()
+            .map(|numbers| numbers.iter().map(serde_json::Value::as_i64).collect())
+            .and_then(|numbers: Vec<Option<i64>>| numbers.into_iter().collect());
+        match numbers.as_deref() {
+            Some([start, end]) => skipped.push(Skipped::Unit {
+                start: *start,
+                end: *end,
+            }),
+            Some([start, end, line]) => skipped.push(Skipped::Line {
+                start: *start,
+                end: *end,
+                line: i32::try_from(*line).map_err(|_| format!("skipped holds the line {line}, past an Int32"))?,
+            }),
+            _ => return Err(format!("skipped holds {item}, which is neither [start, end] nor [start, end, line]")),
+        }
+    }
+    Ok(skipped)
+}
+
+/// The proof columns of a batch as received: the hash and the four place columns, each of its type.
+#[derive(Clone, Debug)]
+pub struct ProofColumns {
+    hashes: FixedSizeBinaryArray,
+    starts: Int64Array,
+    ends: Int64Array,
+    lines: Int32Array,
+    counts: Int32Array,
+}
+
+impl ProofColumns {
+    /// Row `row`'s hash, none where it is null.
+    pub fn hash(&self, row: usize) -> Option<[u8; 32]> {
+        (!self.hashes.is_null(row)).then(|| {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(self.hashes.value(row));
+            hash
+        })
+    }
+
+    /// Row `row`'s place, none where any of its four columns is null.
+    pub fn place(&self, row: usize) -> Option<Place> {
+        let null = self.starts.is_null(row) || self.ends.is_null(row) || self.lines.is_null(row) || self.counts.is_null(row);
+        (!null).then(|| Place {
+            start: self.starts.value(row),
+            end: self.ends.value(row),
+            line: self.lines.value(row),
+            lines: self.counts.value(row),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+}
+
+/// Why a batch's proof columns cannot be read: the column, and the sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnRefused {
+    pub column: &'static str,
+    pub said: String,
+}
+
+/// The proof columns of `batch`: none when it has none of the five (a sender before the proof); an error naming
+/// the column when it has some and not all, or one of another type.
+pub fn proof_columns(batch: &RecordBatch) -> Result<Option<ProofColumns>, ColumnRefused> {
+    let present: Vec<bool> = PROOF_COLUMNS
+        .iter()
+        .map(|name| batch.column_by_name(name).is_some())
+        .collect();
+    if present.iter().all(|present| !present) {
+        return Ok(None);
+    }
+    let wanted = [
+        DataType::FixedSizeBinary(32),
+        DataType::Int64,
+        DataType::Int64,
+        DataType::Int32,
+        DataType::Int32,
+    ];
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(5);
+    for (name, wanted) in PROOF_COLUMNS.iter().zip(wanted) {
+        let Some(column) = batch.column_by_name(name) else {
+            return Err(ColumnRefused {
+                column: name,
+                said: format!("column `{name}` is missing beside the other proof columns; the batch is refused"),
+            });
+        };
+        if *column.data_type() != wanted {
+            return Err(ColumnRefused {
+                column: name,
+                said: format!("column `{name}` is {}, not {wanted}; the batch is refused", column.data_type()),
+            });
+        }
+        columns.push(column.clone());
+    }
+    let int64 = |column: &ArrayRef| column.as_any().downcast_ref::<Int64Array>().cloned();
+    let int32 = |column: &ArrayRef| column.as_any().downcast_ref::<Int32Array>().cloned();
+    let read = || -> Option<ProofColumns> {
+        Some(ProofColumns {
+            hashes: columns[0].as_any().downcast_ref::<FixedSizeBinaryArray>()?.clone(),
+            starts: int64(&columns[1])?,
+            ends: int64(&columns[2])?,
+            lines: int32(&columns[3])?,
+            counts: int32(&columns[4])?,
+        })
+    };
+    read().map(Some).ok_or_else(|| ColumnRefused {
+        column: RECORD_SHA256,
+        said: "the proof columns cannot be read as their types; the batch is refused".to_string(),
+    })
+}
+
+/// How one unit of the source is covered in a batch: skipped whole, or line by line.
+#[derive(Default)]
+struct Cover {
+    whole: bool,
+    lines: Option<i32>,
+    seen: Vec<i32>,
+    skipped_lines: usize,
+}
+
+/// Whether the rows' places and `skipped` tile `[start, end)` exactly (contract point 3): every unit is a whole
+/// unit skipped or a gzip member (or a plain line) whose lines `0..lines` are each a row or a line skipped exactly
+/// once, the units joined end to end from `start` to `end` with no hole and no overlap. A unit holding no row is to
+/// be skipped whole. The sentence of the first fault otherwise. A batch's boundaries are never compared with
+/// another's.
+pub fn check_tiling(
+    places: impl IntoIterator<Item = Option<Place>>,
+    skipped: &[Skipped],
+    start: i64,
+    end: i64,
+) -> Result<(), String> {
+    let mut units: BTreeMap<(i64, i64), Cover> = BTreeMap::new();
+    for (row, place) in places.into_iter().enumerate() {
+        let place = place.ok_or_else(|| format!("row {row} has no place (a proof column is null there)"))?;
+        if place.start >= place.end || place.lines < 1 || place.line < 0 || place.line >= place.lines {
+            return Err(format!(
+                "row {row} has the place [{}, {}) line {} of {}, which no unit can be",
+                place.start, place.end, place.line, place.lines
+            ));
+        }
+        let cover = units.entry((place.start, place.end)).or_default();
+        if cover.whole {
+            return Err(format!("row {row} is in [{}, {}), which is skipped whole", place.start, place.end));
+        }
+        if cover.lines.is_some_and(|lines| lines != place.lines) {
+            return Err(format!(
+                "the rows of [{}, {}) give it {} and {} lines",
+                place.start,
+                place.end,
+                cover.lines.unwrap_or_default(),
+                place.lines
+            ));
+        }
+        cover.lines = Some(place.lines);
+        cover.seen.push(place.line);
+    }
+    for item in skipped {
+        match *item {
+            Skipped::Unit { start: from, end: to } => {
+                if from >= to {
+                    return Err(format!("skipped holds the empty or reversed unit [{from}, {to}]"));
+                }
+                let cover = units.entry((from, to)).or_default();
+                if cover.whole || !cover.seen.is_empty() || cover.skipped_lines > 0 {
+                    return Err(format!("[{from}, {to}) is skipped whole and also sent or skipped by line"));
+                }
+                cover.whole = true;
+            }
+            Skipped::Line { start: from, end: to, line } => {
+                if from >= to || line < 0 {
+                    return Err(format!("skipped holds [{from}, {to}, {line}], which no line can be"));
+                }
+                let cover = units.entry((from, to)).or_default();
+                if cover.whole {
+                    return Err(format!("[{from}, {to}) is skipped whole and also skipped by line"));
+                }
+                cover.seen.push(line);
+                cover.skipped_lines += 1;
+            }
+        }
+    }
+    let mut at = start;
+    for ((from, to), cover) in &mut units {
+        if *from != at {
+            return Err(if *from > at {
+                format!("bytes {at} to {from} are neither a row's place nor skipped")
+            } else {
+                format!("[{from}, {to}) overlaps what comes before it, which ends at {at}")
+            });
+        }
+        if !cover.whole {
+            let Some(lines) = cover.lines else {
+                return Err(format!(
+                    "[{from}, {to}) has lines skipped and no row: a unit with no row is skipped whole"
+                ));
+            };
+            cover.seen.sort_unstable();
+            let whole: Vec<i32> = (0..lines).collect();
+            if cover.seen != whole {
+                return Err(format!(
+                    "the lines of [{from}, {to}) sent and skipped are {:?}, not each of 0 to {} once",
+                    cover.seen,
+                    lines - 1
+                ));
+            }
+        }
+        at = *to;
+    }
+    if at != end {
+        return Err(format!("the places end at byte {at}, not at the batch's end {end}"));
+    }
+    Ok(())
+}
+
+/// Whether `[start, end)` lies inside one of `ranges` (sorted, joined `[start, end)` ranges, as a ledger holds a
+/// source's receipts).
+pub fn inside(ranges: &[[i64; 2]], start: i64, end: i64) -> bool {
+    let at = ranges.partition_point(|range| range[0] <= start);
+    at > 0 && ranges[at - 1][1] >= end
+}
+
+/// `hash` as 64 lowercase hex digits.
+pub fn hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// SHA-256 of `bytes`, by the crate's own (`folder::sha256`).
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut digest = crate::folder::sha256::Sha256::new();
+    digest.update(bytes);
+    digest.finish()
+}
+
+/// What a comparison of two rows found ([`compare_rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compared {
+    Same,
+    Differs,
+    /// Of two layouts, or a column of one name with two types: the rows cannot be compared.
+    Incomparable,
+}
+
+/// Compares row `stored_row` of `stored` with row `sent_row` of `sent` (contract point 5), both taken through
+/// one Parquet round trip first ([`round_trip`]) so that a row read from a part and one received are of one
+/// type: of two layouts (protocol 4's JSON-text columns against protocol 5's typed ones, told by the columns
+/// present, `catalog::events::layout_of`) they cannot be compared; otherwise every column but the five of the
+/// proof, by name: a column only one side has is the same where that side's value is null; values by Arrow's
+/// equality, floats by their bits, so a NaN equals itself.
+pub fn compare_rows(stored: &RecordBatch, stored_row: usize, sent: &RecordBatch, sent_row: usize) -> Compared {
+    use crate::catalog::events::layout_of;
+    if layout_of(&stored.schema()) != layout_of(&sent.schema()) {
+        return Compared::Incomparable;
+    }
+    let names = |batch: &RecordBatch| -> Vec<String> {
+        batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .filter(|name| !PROOF_COLUMNS.contains(&name.as_str()))
+            .collect()
+    };
+    let mut all = names(stored);
+    for name in names(sent) {
+        if !all.contains(&name) {
+            all.push(name);
+        }
+    }
+    for name in &all {
+        match (stored.column_by_name(name), sent.column_by_name(name)) {
+            (Some(held), Some(these)) => {
+                if held.data_type() != these.data_type() {
+                    return Compared::Incomparable;
+                }
+                if held.slice(stored_row, 1).to_data() != these.slice(sent_row, 1).to_data() {
+                    return Compared::Differs;
+                }
+            }
+            (Some(only), None) => {
+                if only.is_valid(stored_row) {
+                    return Compared::Differs;
+                }
+            }
+            (None, Some(only)) => {
+                if only.is_valid(sent_row) {
+                    return Compared::Differs;
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    Compared::Same
+}
+
+/// `batch` written as Parquet and read back, as a part's rows are: the types a stored row reads as.
+pub fn round_trip(batch: &RecordBatch) -> Result<RecordBatch, String> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::ArrowWriter;
+    let said = |error: &dyn std::fmt::Display| format!("rows cannot be taken through Parquet: {error}");
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).map_err(|error| said(&error))?;
+    writer.write(batch).map_err(|error| said(&error))?;
+    writer.close().map_err(|error| said(&error))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).map_err(|error| said(&error))?;
+    let schema = builder.schema().clone();
+    let batches: Vec<RecordBatch> = builder
+        .build()
+        .map_err(|error| said(&error))?
+        .collect::<Result<_, _>>()
+        .map_err(|error| said(&error))?;
+    arrow::compute::concat_batches(&schema, &batches).map_err(|error| said(&error))
+}
+
+/// The rows of `batch` at `rows`, in that order, as one batch.
+pub fn take_rows(batch: &RecordBatch, rows: &[usize]) -> Result<RecordBatch, String> {
+    let indices = arrow::array::UInt32Array::from(rows.iter().map(|row| *row as u32).collect::<Vec<u32>>());
+    let columns: Result<Vec<ArrayRef>, _> = batch
+        .columns()
+        .iter()
+        .map(|column| arrow::compute::take(column.as_ref(), &indices, None))
+        .collect();
+    let columns = columns.map_err(|error| error.to_string())?;
+    RecordBatch::try_new(Arc::clone(&batch.schema()), columns).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(start: i64, end: i64) -> Option<Place> {
+        Some(Place {
+            start,
+            end,
+            line: 0,
+            lines: 1,
+        })
+    }
+
+    fn member(start: i64, end: i64, line: i32, lines: i32) -> Option<Place> {
+        Some(Place {
+            start,
+            end,
+            line,
+            lines,
+        })
+    }
+
+    #[test]
+    fn plain_lines_and_skipped_lines_tile_the_batch() {
+        let skipped = [Skipped::Unit { start: 10, end: 11 }];
+        assert_eq!(check_tiling([plain(0, 10), plain(11, 20)], &skipped, 0, 20), Ok(()));
+        // Rows out of order still tile: the units are put in order first.
+        assert_eq!(check_tiling([plain(11, 20), plain(0, 10)], &skipped, 0, 20), Ok(()));
+    }
+
+    #[test]
+    fn a_hole_an_overlap_a_short_end_and_a_unit_sent_twice_do_not_tile() {
+        let hole = check_tiling([plain(0, 10), plain(11, 20)], &[], 0, 20).unwrap_err();
+        assert!(hole.contains("bytes 10 to 11 are neither"), "{hole}");
+        let overlap = check_tiling([plain(0, 10), plain(5, 20)], &[], 0, 20).unwrap_err();
+        assert!(overlap.contains("overlaps"), "{overlap}");
+        let short = check_tiling([plain(0, 10)], &[], 0, 20).unwrap_err();
+        assert!(short.contains("not at the batch's end 20"), "{short}");
+        let twice = check_tiling([plain(0, 10), plain(0, 10)], &[], 0, 10).unwrap_err();
+        assert!(twice.contains("not each of 0 to 0 once"), "{twice}");
+        let late_start = check_tiling([plain(5, 10)], &[], 0, 10).unwrap_err();
+        assert!(late_start.contains("bytes 0 to 5"), "{late_start}");
+        assert!(check_tiling([None], &[], 0, 10).unwrap_err().contains("has no place"));
+    }
+
+    #[test]
+    fn a_gzip_member_tiles_when_each_of_its_lines_is_a_row_or_skipped_once() {
+        let skipped = [Skipped::Line {
+            start: 0,
+            end: 50,
+            line: 1,
+        }];
+        assert_eq!(
+            check_tiling([member(0, 50, 0, 3), member(0, 50, 2, 3), member(50, 60, 0, 1)], &skipped, 0, 60),
+            Ok(())
+        );
+        let missing = check_tiling([member(0, 50, 0, 3), member(0, 50, 2, 3)], &[], 0, 50).unwrap_err();
+        assert!(missing.contains("[0, 2]"), "{missing}");
+        let lines = check_tiling([member(0, 50, 0, 3), member(0, 50, 1, 2)], &[], 0, 50).unwrap_err();
+        assert!(lines.contains("3 and 2 lines"), "{lines}");
+        let only_skipped = check_tiling([], &skipped, 0, 50).unwrap_err();
+        assert!(only_skipped.contains("skipped whole"), "{only_skipped}");
+        assert_eq!(check_tiling([], &[Skipped::Unit { start: 0, end: 50 }], 0, 50), Ok(()));
+        assert_eq!(check_tiling(Vec::<Option<Place>>::new(), &[], 7, 7), Ok(()));
+    }
+
+    #[test]
+    fn skipped_reads_pairs_and_triples_and_refuses_anything_else() {
+        let value = serde_json::json!([[0, 5], [5, 9, 2]]);
+        assert_eq!(
+            parse_skipped(Some(&value)).unwrap(),
+            vec![
+                Skipped::Unit { start: 0, end: 5 },
+                Skipped::Line {
+                    start: 5,
+                    end: 9,
+                    line: 2
+                }
+            ]
+        );
+        assert_eq!(parse_skipped(None).unwrap(), vec![]);
+        assert_eq!(parse_skipped(Some(&serde_json::Value::Null)).unwrap(), vec![]);
+        for bad in [serde_json::json!({}), serde_json::json!([[1]]), serde_json::json!([["a", 2]])] {
+            assert!(parse_skipped(Some(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_place_is_inside_a_receipt_only_whole() {
+        let receipts = [[0, 100], [200, 300]];
+        assert!(inside(&receipts, 0, 100));
+        assert!(inside(&receipts, 210, 220));
+        assert!(!inside(&receipts, 90, 110));
+        assert!(!inside(&receipts, 100, 101));
+        assert!(!inside(&[], 0, 1));
+    }
+
+    #[test]
+    fn the_hash_is_fips_180_4_s() {
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
