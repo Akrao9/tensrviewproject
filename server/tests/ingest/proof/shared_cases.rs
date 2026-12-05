@@ -71,7 +71,10 @@ fn line_text(case: &Value, data: &[u8], place: Place) -> Vec<u8> {
     } else {
         data[place.start as usize..place.end as usize].to_vec()
     };
-    let line = unit.split_inclusive(|byte| *byte == b'\n').nth(place.line as usize).unwrap();
+    let line = unit
+        .split_inclusive(|byte| *byte == b'\n')
+        .nth(place.line as usize)
+        .unwrap();
     line.strip_suffix(b"\n").unwrap_or(line).to_vec()
 }
 
@@ -109,7 +112,10 @@ fn rows_and_skipped(case: &Value) -> (Vec<Row>, Value) {
 }
 
 fn hex_bytes(text: &str) -> Vec<u8> {
-    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect()
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
 }
 
 fn case_metadata(case: &Value, skipped: Value) -> String {
@@ -124,12 +130,26 @@ async fn every_case_fed_with_its_places_is_stored_and_sent_again_is_replayed() {
         let server = lane_aa3_support::start(dir.path()).await;
         let (rows, skipped) = rows_and_skipped(&case);
         let mut put = open(&server, true).await;
-        put.send_meta(batch(&rows), &case_metadata(&case, skipped.clone())).await;
-        let reply = put.reply().await.unwrap_or_else(|status| panic!("{}: {status:?}", case["name"]));
-        assert_eq!(verdicts(&reply), [rows.len() as u64, 0, 0, 0, 0, 0], "{}: {reply}", case["name"]);
+        put.send_meta(batch(&rows), &case_metadata(&case, skipped.clone()))
+            .await;
+        let reply = put
+            .reply()
+            .await
+            .unwrap_or_else(|status| panic!("{}: {status:?}", case["name"]));
+        assert_eq!(
+            verdicts(&reply),
+            [rows.len() as u64, 0, 0, 0, 0, 0],
+            "{}: {reply}",
+            case["name"]
+        );
         put.send_meta(batch(&rows), &case_metadata(&case, skipped)).await;
         let reply = put.reply().await.unwrap();
-        assert_eq!(verdicts(&reply), [0, rows.len() as u64, 0, 0, 0, 0], "{}: {reply}", case["name"]);
+        assert_eq!(
+            verdicts(&reply),
+            [0, rows.len() as u64, 0, 0, 0, 0],
+            "{}: {reply}",
+            case["name"]
+        );
         assert!(findings(dir.path(), 1).is_empty(), "{}", case["name"]);
     }
 }
@@ -173,8 +193,24 @@ fn stored_proof(root: &Path, run: &str) -> Vec<(i64, Place, String)> {
             .unwrap();
         for batch in reader {
             let batch = batch.unwrap();
-            let get64 = |name: &str| batch.column_by_name(name).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().clone();
-            let get32 = |name: &str| batch.column_by_name(name).unwrap().as_any().downcast_ref::<Int32Array>().unwrap().clone();
+            let get64 = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .clone()
+            };
+            let get32 = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .clone()
+            };
             let hashes = batch
                 .column_by_name("record_sha256")
                 .unwrap_or_else(|| panic!("{} has no record_sha256", path.display()))
@@ -182,8 +218,13 @@ fn stored_proof(root: &Path, run: &str) -> Vec<(i64, Place, String)> {
                 .downcast_ref::<FixedSizeBinaryArray>()
                 .unwrap()
                 .clone();
-            let (steps, starts, ends, lines, counts) =
-                (get64("step"), get64("source_start"), get64("source_end"), get32("source_line"), get32("source_lines"));
+            let (steps, starts, ends, lines, counts) = (
+                get64("step"),
+                get64("source_start"),
+                get64("source_end"),
+                get32("source_line"),
+                get32("source_lines"),
+            );
             for row in 0..batch.num_rows() {
                 let mut hash = [0u8; 32];
                 hash.copy_from_slice(hashes.value(row));
@@ -214,7 +255,11 @@ async fn the_folder_route_stores_each_case_with_its_places_hashes_and_source() {
     for case in cases() {
         let records = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
-        let name = if case["gzip"] == json!(true) { "r.rank0.jsonl.gz" } else { "r.rank0.jsonl" };
+        let name = if case["gzip"] == json!(true) {
+            "r.rank0.jsonl.gz"
+        } else {
+            "r.rank0.jsonl"
+        };
         std::fs::write(records.path().join(name), bytes(&case)).unwrap();
         let config = IngestConfig {
             flush_steps: 1,
@@ -246,7 +291,11 @@ async fn the_folder_route_stores_each_case_with_its_places_hashes_and_source() {
             if snapshot.ranks.first().is_some_and(|rank| rank.bytes_stored == size) {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "{}: not stored: {snapshot:?}", case["name"]);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}: not stored: {snapshot:?}",
+                case["name"]
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let _ = stop.send(());
@@ -261,7 +310,10 @@ async fn the_folder_route_stores_each_case_with_its_places_hashes_and_source() {
         assert_eq!(stored_proof(store.path(), "r"), expected, "{}", case["name"]);
         let entries = {
             let dir = store.path().join("runs/r/rank=0/attempt=1/ledger");
-            let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+            let mut paths: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
             paths.sort();
             paths
                 .iter()

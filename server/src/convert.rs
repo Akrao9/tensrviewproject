@@ -101,6 +101,9 @@ pub struct Converted {
     /// `(step, key)` for each key of a row sent whose value travels in `extra_json` because its column
     /// refuses it by its size or by Arrow, in row order and the record's key order (the sender's `moved`).
     pub moved: Vec<(i64, &'static str)>,
+    /// The line each row was made from, by its place among the lines given, in row order (lane S2: the folder route
+    /// gives each row its line's place and hash, and every other line is skipped).
+    pub row_lines: Vec<usize>,
 }
 
 /// The lines of a records file of run `run_id`, converted as the sender converts them (see the module).
@@ -142,6 +145,7 @@ fn convert_lines_within<'l>(
         lines_left_out: 0,
         left_out: Vec::new(),
         moved: Vec::new(),
+        row_lines: Vec::new(),
     };
     for (index, line) in lines.into_iter().enumerate() {
         if json::blank(line) {
@@ -190,6 +194,7 @@ fn convert_lines_within<'l>(
                 }
                 converted.moved.extend(moved.into_iter().map(|key| (row.step, key)));
                 columns.push(&row, run_id, &sizes);
+                converted.row_lines.push(index);
             }
         }
     }

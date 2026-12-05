@@ -110,6 +110,7 @@ use super::offset::{self, read_full, Fingerprint, Identity, Offsets, Resume, Sav
 use super::sink::{FolderSink, RankKey, RankRows, SinkError};
 use super::{is_racy, Progress, StampFn};
 use crate::convert::{convert_chunk, Chunk, BATCH_SCHEMA_VERSION};
+use crate::proof::{hex, sha256, PROOF_SCHEMA_VERSION};
 
 /// The end message's version on every batch of the folder's rows (section 9, Q15 a).
 pub const END_VERSION: i64 = 1;
@@ -298,6 +299,8 @@ pub struct Follower<S: FolderSink, O: Offsets> {
     first_line: Option<FirstLine>,
     /// The records file is in the gzip form (`super::gz`).
     gzip: bool,
+    /// The records file's `source_id` (lane S2, the record proof) and the epoch it was read in.
+    source: Option<(u64, String)>,
     /// How many times the first line was read for that (for a test).
     first_line_reads: u64,
     ended: Option<u64>,
@@ -592,25 +595,147 @@ fn read_manifest(path: &std::path::Path) -> Small {
     }
 }
 
-/// The rows of `batch` whose `rank` is `rank`, and how many others there were.
-fn rows_of_rank(batch: RecordBatch, rank: i32) -> (RecordBatch, u64) {
-    let Some(ranks) = batch
+/// One line of a records file as the record proof places it (lane S2, `proof.rs`): a plain file's line is its byte
+/// range, newline included, line 0 of 1; a gzip member's line has the member's range, its index in the member's
+/// text and the member's count of lines. Its hash is SHA-256 of its bytes without the newline.
+#[derive(Clone, Copy, Debug)]
+struct LinePlace {
+    start: u64,
+    end: u64,
+    line: i32,
+    lines: i32,
+    hash: [u8; 32],
+}
+
+/// The places of the lines of `data` (whole lines) of a plain file, read from the file's offset `from`.
+fn plain_places(data: &[u8], from: u64) -> Vec<LinePlace> {
+    let mut at = from;
+    data.split_inclusive(|byte| *byte == b'\n')
+        .map(|line| {
+            let start = at;
+            at += line.len() as u64;
+            LinePlace {
+                start,
+                end: at,
+                line: 0,
+                lines: 1,
+                hash: sha256(line.strip_suffix(b"\n").unwrap_or(line)),
+            }
+        })
+        .collect()
+}
+
+/// The places of the lines of a read of gzip members: each line of `read.data` with its unit's range.
+fn member_places(read: &gz::MembersRead) -> Vec<LinePlace> {
+    let mut lines = read.data.split_inclusive(|byte| *byte == b'\n');
+    let mut places = Vec::with_capacity(read.units.iter().map(|unit| unit.lines).sum());
+    for unit in &read.units {
+        for index in 0..unit.lines {
+            let line = lines.next().unwrap_or_default();
+            places.push(LinePlace {
+                start: unit.start,
+                end: unit.end,
+                line: index as i32,
+                lines: unit.lines as i32,
+                hash: sha256(line.strip_suffix(b"\n").unwrap_or(line)),
+            });
+        }
+    }
+    places
+}
+
+/// The rows of `batch` of rank `rank` with the five proof columns added, each row's from the line it was made from
+/// (`row_lines`, by its place among the lines given, which are `given` of `places`); the rows of another rank left out
+/// (counted; ingest refuses such a row); and the units of `places` no row was kept from, as a version 3 batch's
+/// `skipped` says them: a unit with no row whole (`[start, end]`), a line of a unit that has rows by its index
+/// (`[start, end, line]`).
+fn with_proof(
+    batch: RecordBatch,
+    row_lines: &[usize],
+    places: &[LinePlace],
+    given: &[usize],
+    rank: i32,
+) -> (RecordBatch, u64, Value) {
+    use arrow::array::{ArrayRef, FixedSizeBinaryArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    let ranks = batch
         .column_by_name("rank")
-        .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-    else {
-        return (batch, 0);
-    };
-    let keep: BooleanArray = (0..ranks.len())
-        .map(|row| Some(ranks.is_null(row) || ranks.value(row) == rank))
+        .and_then(|column| column.as_any().downcast_ref::<Int32Array>());
+    let keep: Vec<bool> = (0..batch.num_rows())
+        .map(|row| ranks.is_none_or(|ranks| ranks.is_null(row) || ranks.value(row) == rank))
         .collect();
-    let others = keep.iter().filter(|kept| *kept == Some(false)).count() as u64;
-    if others == 0 {
-        return (batch, 0);
+    let others = keep.iter().filter(|kept| !**kept).count() as u64;
+    let batch = if others == 0 {
+        batch
+    } else {
+        arrow::compute::filter_record_batch(&batch, &BooleanArray::from(keep.clone())).unwrap_or(batch)
+    };
+    let rows: Vec<&LinePlace> = row_lines
+        .iter()
+        .zip(&keep)
+        .filter(|(_, kept)| **kept)
+        .map(|(line, _)| &places[given[*line]])
+        .collect();
+    let mut used = vec![false; places.len()];
+    for (line, kept) in row_lines.iter().zip(&keep) {
+        if *kept {
+            used[given[*line]] = true;
+        }
     }
-    match arrow::compute::filter_record_batch(&batch, &keep) {
-        Ok(kept) => (kept, others),
-        Err(_) => (batch, 0),
+    let mut skipped = Vec::new();
+    let mut at = 0;
+    while at < places.len() {
+        let unit = (places[at].start, places[at].end);
+        let next = at
+            + places[at..]
+                .iter()
+                .take_while(|place| (place.start, place.end) == unit)
+                .count();
+        if used[at..next].iter().any(|used| *used) {
+            for (index, place) in places[at..next].iter().enumerate() {
+                if !used[at + index] {
+                    skipped.push(json!([place.start, place.end, place.line]));
+                }
+            }
+        } else {
+            skipped.push(json!([unit.0, unit.1]));
+        }
+        at = next;
     }
+    let hashes = FixedSizeBinaryArray::try_from_iter(rows.iter().map(|place| place.hash)).ok();
+    let columns: Vec<ArrayRef> = vec![
+        std::sync::Arc::new(hashes.unwrap_or_else(|| FixedSizeBinaryArray::new_null(32, 0))),
+        std::sync::Arc::new(Int64Array::from(
+            rows.iter().map(|place| place.start as i64).collect::<Vec<_>>(),
+        )),
+        std::sync::Arc::new(Int64Array::from(
+            rows.iter().map(|place| place.end as i64).collect::<Vec<_>>(),
+        )),
+        std::sync::Arc::new(Int32Array::from(
+            rows.iter().map(|place| place.line).collect::<Vec<_>>(),
+        )),
+        std::sync::Arc::new(Int32Array::from(
+            rows.iter().map(|place| place.lines).collect::<Vec<_>>(),
+        )),
+    ];
+    let mut fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.extend([
+        Field::new(crate::proof::PROOF_COLUMNS[0], DataType::FixedSizeBinary(32), true),
+        Field::new(crate::proof::PROOF_COLUMNS[1], DataType::Int64, true),
+        Field::new(crate::proof::PROOF_COLUMNS[2], DataType::Int64, true),
+        Field::new(crate::proof::PROOF_COLUMNS[3], DataType::Int32, true),
+        Field::new(crate::proof::PROOF_COLUMNS[4], DataType::Int32, true),
+    ]);
+    let mut all = batch.columns().to_vec();
+    all.extend(columns);
+    let proved = RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), all)
+        .expect("one row of the proof columns per row kept");
+    (proved, others, Value::Array(skipped))
 }
 
 /// The training steps of a batch (rows whose `seq` is null), for its metadata's `min_step` and `max_step`.
@@ -675,6 +800,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             wait: None,
             first_line: None,
             gzip,
+            source: None,
             first_line_reads: 0,
             ended: None,
             caught_up_once: false,
@@ -876,6 +1002,46 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             "start_byte_offset": self.position(start),
             "end_version": END_VERSION,
         })
+    }
+
+    /// A version 3 batch's metadata (lane S2): `metadata`'s, with the record proof's `source_id`, `skipped` and
+    /// `source_base`, the base the positions have over the file's offsets, which the places are (`position`).
+    fn proof_metadata(&self, start: u64, end: u64, steps: &[i64], source_id: &str, skipped: Value) -> Value {
+        let mut metadata = self.metadata(start, end, steps);
+        metadata["schema_version"] = json!(PROOF_SCHEMA_VERSION);
+        metadata["source_id"] = json!(source_id);
+        metadata["skipped"] = skipped;
+        metadata["source_base"] = json!(self.base);
+        metadata
+    }
+
+    /// The records file's `source_id` (lane S2, `proof.rs`): the hex SHA-256 of its first unit, its first line with
+    /// its newline (plain) or its first member's bytes (gzip), read once per epoch.
+    async fn source_id(&mut self) -> Result<String, String> {
+        if let Some((epoch, source)) = &self.source {
+            if *epoch == self.epoch {
+                return Ok(source.clone());
+            }
+        }
+        let (path, gzip) = (self.path.clone(), self.gzip);
+        let source = self
+            .blocking(move || -> std::io::Result<Option<String>> {
+                let mut file = std::fs::File::open(&path)?;
+                let size = file.metadata()?.len();
+                let end = if gzip {
+                    let read = gz::read_members(&mut file, 0, size, None, Some(1), false, gz::MEMBER_MOST_BYTES)?;
+                    read.units.first().map(|unit| unit.end)
+                } else {
+                    find_newline(&mut file, 0, size)?.map(|at| at + 1)
+                };
+                let Some(end) = end else { return Ok(None) };
+                Ok(Some(hex(&sha256(&read_range(&mut file, 0, end)?))))
+            })
+            .await?
+            .map_err(|error| format!("{}: {error}", self.name.file))?
+            .ok_or_else(|| format!("{}: its first unit is not complete yet", self.name.file))?;
+        self.source = Some((self.epoch, source.clone()));
+        Ok(source)
     }
 
     /// Its bytes of the read-ahead budget, waiting while it is spent (and storing what this rank holds first).
@@ -1327,7 +1493,17 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     async fn send_lines(&mut self, chunk: Chunk, data: Vec<u8>) -> Result<Result<u64, SinkError>, String> {
         let start = self.read_to;
         let end = start + chunk.consumed as u64;
-        let (batch, others) = rows_of_rank(chunk.converted.batch, self.key.rank);
+        // The record proof (lane S2): each row with its line's place and hash, every other line skipped.
+        let source_id = self.source_id().await?;
+        let places = plain_places(&data, start);
+        let given: Vec<usize> = (0..places.len()).collect();
+        let (batch, others, skipped) = with_proof(
+            chunk.converted.batch,
+            &chunk.converted.row_lines,
+            &places,
+            &given,
+            self.key.rank,
+        );
         if others > 0 {
             self.say(
                 "other-rank",
@@ -1340,7 +1516,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             chunk.converted.training_steps
         };
         let budget = self.budget(data.len()).await?;
-        let metadata = self.metadata(start, end, &steps);
+        let metadata = self.proof_metadata(start, end, &steps, &source_id, skipped);
         if let Err(error) = self.put(batch, metadata).await {
             return Ok(Err(error));
         }
@@ -1541,7 +1717,20 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             return Ok(Step::CaughtUp);
         }
         let end = read.end;
-        let (data, long) = gz::without_long_lines(read.data, max_line);
+        // The record proof (lane S2): every line's place and hash, the lines past `max_line` left out of what is
+        // converted (as `gz::without_long_lines` leaves them out) and skipped.
+        let places = member_places(&read);
+        let mut data = Vec::with_capacity(read.data.len());
+        let mut given = Vec::with_capacity(places.len());
+        let mut long = 0u64;
+        for (index, line) in read.data.split_inclusive(|byte| *byte == b'\n').enumerate() {
+            if line.len() as u64 > max_line {
+                long += 1;
+            } else {
+                data.extend_from_slice(line);
+                given.push(index);
+            }
+        }
         if long > 0 {
             self.say(
                 "oversize",
@@ -1555,7 +1744,14 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         let count = data.iter().filter(|byte| **byte == b'\n').count();
         let (chunk, data) = self.convert(data, count.max(1)).await?;
         let start = self.read_to;
-        let (batch, others) = rows_of_rank(chunk.converted.batch, self.key.rank);
+        let source_id = self.source_id().await?;
+        let (batch, others, skipped) = with_proof(
+            chunk.converted.batch,
+            &chunk.converted.row_lines,
+            &places,
+            &given,
+            self.key.rank,
+        );
         if others > 0 {
             self.say(
                 "other-rank",
@@ -1568,13 +1764,14 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             chunk.converted.training_steps
         };
         let budget = self.budget(data.len()).await?;
-        let metadata = self.metadata(start, end, &steps);
+        let metadata = self.proof_metadata(start, end, &steps, &source_id, skipped);
         match self.put(batch, metadata).await {
             Ok(()) => {}
             Err(SinkError::Refused(why)) => {
+                let lines: Vec<LinePlace> = given.iter().map(|index| places[*index]).collect();
                 return self
-                    .members_line_by_line(start, end, data, fingerprint, long, &why)
-                    .await
+                    .members_line_by_line(start, end, data, &lines, fingerprint, long, &why)
+                    .await;
             }
             Err(_) => return Ok(Step::IngestWaits),
         }
@@ -1595,11 +1792,13 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
     /// offset moved), one refused alone left out and counted, then the offset moved to the members' end on an empty
     /// batch stored at once. Any other refusal on the way is ingest not taking rows: the rank waits, and the members
     /// are read again from the offset stored (the step watermark drops what was taken).
+    #[allow(clippy::too_many_arguments)]
     async fn members_line_by_line(
         &mut self,
         start: u64,
         end: u64,
         data: Vec<u8>,
+        places: &[LinePlace],
         fingerprint: Fingerprint,
         long: u64,
         why: &str,
@@ -1618,7 +1817,15 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         for (index, line) in data.split_inclusive(|byte| *byte == b'\n').enumerate() {
             let within = (index as u64 + 1).min(span - 1);
             let (chunk, _) = self.convert(line.to_vec(), 1).await?;
-            let (batch, others) = rows_of_rank(chunk.converted.batch, self.key.rank);
+            // Each line alone carries its place and hash, but in a batch of metadata version 2: its end is a
+            // position inside the members' span, which no place of a member's line can tile (lane S2).
+            let (batch, others, _) = with_proof(
+                chunk.converted.batch,
+                &chunk.converted.row_lines,
+                &places[index..=index],
+                &[0],
+                self.key.rank,
+            );
             skipped += chunk.converted.lines_skipped;
             left_out += chunk.converted.lines_left_out + others;
             if batch.num_rows() == 0 {

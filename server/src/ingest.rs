@@ -386,6 +386,10 @@ struct BatchMetadata {
     /// rows, or a value that is not an integer, is no keep-alive.
     #[serde(default)]
     keepalive: Option<serde_json::Value>,
+    /// Version 3: how far the batch's offsets are past the source's own byte offsets, which its places are (0 when
+    /// absent). The folder route's reader counts positions that only grow when it reads a file again (`follow.rs`).
+    #[serde(default)]
+    source_base: Option<i64>,
     // The end message's keys (`end_version`, `rank_end`) are not read here: this pass reads the metadata
     // as a server older than them does, so nothing in them can refuse a batch. [`end_keys`] reads them.
 }

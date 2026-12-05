@@ -313,7 +313,24 @@ async fn a_gzip_file_stores_the_rows_its_plain_twin_stores_with_members_off_the_
     }
     let (plain, gz) = (stored_rows(&stores[0], "gz-eq"), stored_rows(&stores[1], "gz-eq"));
     assert_eq!(plain.len(), 53);
-    assert_eq!(plain, gz);
+    // Since lane S2 (Dec 2026) each row also carries its place in its file, which is the form's own (a plain line's
+    // byte range, a gzip member's range and the line's index in it): the rows, their hashes among them, are the
+    // same but for the place.
+    let without_place = |rows: Vec<String>| -> Vec<String> {
+        let mut rows: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let mut row: Value = serde_json::from_str(row).unwrap();
+                for key in ["source_start", "source_end", "source_line", "source_lines"] {
+                    row.as_object_mut().unwrap().remove(key);
+                }
+                row.to_string()
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(without_place(plain), without_place(gz));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -51,6 +51,17 @@ pub struct MembersRead {
     pub members: u64,
     /// The read stopped at a member that is not complete and may still be.
     pub waiting: bool,
+    /// The units of `data`, in order (lane S2, the record proof): each complete member's range in the file's bytes
+    /// with its count of lines, and each run of cut members passed over as one unit of one line (its [`CUT_LINE`]).
+    pub units: Vec<MemberUnit>,
+}
+
+/// One unit of the members read: `[start, end)` of the file's bytes and the lines of its text in `data`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberUnit {
+    pub start: u64,
+    pub end: u64,
+    pub lines: usize,
 }
 
 enum Header {
@@ -223,13 +234,13 @@ fn member_at<R: Read + Seek>(file: &mut R, at: u64, size: u64, most: usize) -> s
     Ok(Member::Done(text, stop + 8))
 }
 
-/// The first complete member with the SDK's fixed header that starts at or after `after`.
+/// The first complete member with the SDK's fixed header that starts at or after `after`: its text, start and end.
 fn next_member<R: Read + Seek>(
     file: &mut R,
     after: u64,
     size: u64,
     most: usize,
-) -> std::io::Result<Option<(Vec<u8>, u64)>> {
+) -> std::io::Result<Option<(Vec<u8>, u64, u64)>> {
     let mut pos = after;
     while pos < size {
         let window = read_at(file, pos, (size - pos).min(READ_BLOCK))?;
@@ -244,7 +255,7 @@ fn next_member<R: Read + Seek>(
             let header = read_at(file, start, TQ_HEADER as u64)?;
             if header.len() == TQ_HEADER && header[10..16] == TQ_EXTRA {
                 if let Member::Done(text, end) = member_at(file, start, size, most)? {
-                    return Ok(Some((text, end)));
+                    return Ok(Some((text, start, end)));
                 }
             }
         }
@@ -275,6 +286,7 @@ pub fn read_members<R: Read + Seek>(
         cut: 0,
         members: 0,
         waiting: false,
+        units: Vec::new(),
     };
     let mut lines = 0usize;
     while read.end < size {
@@ -283,19 +295,29 @@ pub fn read_members<R: Read + Seek>(
         {
             break;
         }
-        let (mut text, end) = match member_at(file, read.end, size, most)? {
-            Member::Done(text, end) => (text, end),
+        let (mut text, start, end) = match member_at(file, read.end, size, most)? {
+            Member::Done(text, end) => (text, read.end, end),
             Member::Short | Member::Bad => match next_member(file, read.end + 1, size, most)? {
-                Some((text, end)) => {
+                Some((text, start, end)) => {
                     read.data.extend_from_slice(CUT_LINE);
                     read.cut += 1;
                     lines += 1;
-                    (text, end)
+                    read.units.push(MemberUnit {
+                        start: read.end,
+                        end: start,
+                        lines: 1,
+                    });
+                    (text, start, end)
                 }
                 None => {
                     if whole {
                         read.data.extend_from_slice(CUT_LINE);
                         read.cut += 1;
+                        read.units.push(MemberUnit {
+                            start: read.end,
+                            end: size,
+                            lines: 1,
+                        });
                         read.end = size;
                     } else {
                         read.waiting = true;
@@ -307,7 +329,13 @@ pub fn read_members<R: Read + Seek>(
         if text.last().is_some_and(|byte| *byte != b'\n') {
             text.push(b'\n');
         }
-        lines += text.iter().filter(|byte| **byte == b'\n').count();
+        let count = text.iter().filter(|byte| **byte == b'\n').count();
+        lines += count;
+        read.units.push(MemberUnit {
+            start,
+            end,
+            lines: count,
+        });
         read.data.extend_from_slice(&text);
         read.members += 1;
         read.end = end;

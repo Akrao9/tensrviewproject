@@ -131,7 +131,8 @@ pub(super) fn batch_proof(batch: &RecordBatch, metadata: &BatchMetadata) -> Resu
         ));
     };
     let places = (0..rows).map(|row| columns.as_ref().and_then(|columns| columns.place(row)));
-    proof::check_tiling(places, &skipped, start, metadata.end_byte_offset).map_err(|reason| {
+    let base = metadata.source_base.unwrap_or(0);
+    proof::check_tiling(places, &skipped, start - base, metadata.end_byte_offset - base).map_err(|reason| {
         refuse(
             proof::PLACE_COLUMNS[0],
             format!(
