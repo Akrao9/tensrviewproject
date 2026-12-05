@@ -2629,9 +2629,11 @@ def fit(payload: dict[str, Any], fits: Callable[[dict[str, Any]], bool]) -> dict
     )
 
 
-def call_tool(source: Source, request_id: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+def call_tool(source: Source, request_id: Any, params: Mapping[str, Any], margin: int = 0) -> dict[str, Any]:
     """Answer `tools/call`. A tool that cannot answer replies with `isError` and the reason; an
-    unknown tool is a protocol error, as the specification has it."""
+    unknown tool is a protocol error, as the specification has it. The answer is cut to fit a reply line of
+    `MAX_ANSWER_BYTES` less `margin`, the bytes the transport adds to this envelope (the SDK's on the
+    2026-07-28 revision)."""
     name = params.get("name")
     if not isinstance(name, str) or name not in _HANDLERS:
         return _error(request_id, INVALID_PARAMS, f"Unknown tool: {name!r}. The tools are: {', '.join(_HANDLERS)}.")
@@ -2642,7 +2644,7 @@ def call_tool(source: Source, request_id: Any, params: Mapping[str, Any]) -> dic
         return _error(request_id, INVALID_PARAMS, "`arguments` must be an object.")
 
     def fits(payload: dict[str, Any]) -> bool:
-        return len(_line(_tool_reply(request_id, _text(_strict(payload)), False))) + 1 <= MAX_ANSWER_BYTES
+        return len(_line(_tool_reply(request_id, _text(_strict(payload)), False))) + 1 + margin <= MAX_ANSWER_BYTES
 
     try:
         allowed = next(tool for tool in TOOLS if tool["name"] == name)["inputSchema"]["properties"]
@@ -2691,64 +2693,185 @@ def handle_line(source: Source, line: bytes) -> bytes:
 # --- The server, on the MCP Python SDK --------------------------------------------------------
 
 NEEDS_PACKAGE = "tensorquill: the MCP server needs the mcp package: pip install 'tensorquill[mcp]'"
+# The versions of `mcp` the server runs on, as the extra declares them (`mcp>=2.3.0,<2.4`): (major, minor), the
+# first included and the second not.
+MCP_VERSIONS = ((2, 3), (2, 4))
+# How long, once the client has closed its input, the server still waits to send the answers to the requests it
+# was given before it ends the process (see `serve`).
+ANSWER_WAIT_SECONDS = 60.0
+
+
+def mcp_package_problem() -> str | None:
+    """The one line that says why the installed `mcp` cannot serve, or None when it can: none installed, or a version
+    outside `MCP_VERSIONS`. Read from the package's distribution record, before anything of it is imported, since an
+    mcp 1.x imports and then fails inside."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        found = version("mcp")
+    except PackageNotFoundError:
+        return NEEDS_PACKAGE
+
+    def number(part: str) -> int:
+        digits = ""
+        for character in part:
+            if not character.isdigit():
+                break
+            digits += character
+        return int(digits or 0)
+
+    major_minor = tuple(number(part) for part in (found.split(".") + ["0"])[:2])
+    if not MCP_VERSIONS[0] <= major_minor < MCP_VERSIONS[1]:
+        return f"{NEEDS_PACKAGE} (mcp>=2.3.0,<2.4; found mcp {found})"
+    return None
+
+
+def _refusal(error: BaseException) -> tuple[int, Any, str] | None:
+    """For a line the SDK's transport could not read as a JSON-RPC message (it hands on the validation error and
+    drops the line): the error to answer it with, `(code, id, message)`, in the hand-written server's words, or None
+    where nothing is answered (an empty line, a notification, a reply). The line's value is read back from the
+    validation error, which holds it."""
+    errors = error.errors() if callable(getattr(error, "errors", None)) else []
+    if not errors:
+        return None
+    if errors[0].get("type") == "json_invalid":
+        text = errors[0].get("input")
+        if isinstance(text, str) and not text.strip():
+            return None  # an empty line, skipped as it always was
+        return PARSE_ERROR, None, f"Parse error: the line is not JSON ({errors[0].get('msg')})."
+    tops = [e.get("input") for e in errors if len(e.get("loc", ())) == 1]
+    tops += [e.get("input") for e in errors if len(e.get("loc", ())) == 2 and e.get("type") == "missing"]
+    if not tops:
+        return None
+    top = tops[0]
+    if isinstance(top, list):
+        return (INVALID_REQUEST, None, "A batch is not accepted: revision 2025-06-18 of the protocol removed batches."
+                " Send each request on a line of its own.")
+    if not isinstance(top, dict):
+        return INVALID_REQUEST, None, "A message must be a JSON object."
+    has_id, method = "id" in top, top.get("method")
+    request_id = top.get("id")
+    if not ((isinstance(request_id, str) or isinstance(request_id, int)) and not isinstance(request_id, bool)):
+        request_id = None  # the id of an error is a string, an integer or null
+    if not isinstance(method, str):
+        if has_id and ("result" in top or "error" in top):
+            return None  # a reply to a request; this server sends none
+        return INVALID_REQUEST, request_id, "A request needs a `method`."
+    if not has_id:
+        return None  # a notification: never answered
+    if request_id is None:
+        return INVALID_REQUEST, None, "A request's `id` must be a string or an integer."
+    if top.get("jsonrpc") != "2.0":
+        return INVALID_REQUEST, request_id, 'A request needs "jsonrpc": "2.0".'
+    if top.get("params") is not None and not isinstance(top.get("params"), dict):
+        return INVALID_PARAMS, request_id, "`params` must be an object."
+    return INVALID_REQUEST, request_id, "The request is not one this server can read."
 
 
 def _sdk_server(source: Source) -> Any:
     """The SDK's low-level `Server` with the two handlers this server has: `tools/list` gives `TOOLS` as
     written, and `tools/call` gives `call_tool`'s text, or its protocol error (an unknown tool) as the
     same code and message. The SDK serves `initialize`, `server/discover`, `ping` and the revisions; a tool's
-    answer is text only (no structured content, no output schema). `call_tool` runs in a worker thread, one
-    call at a time, so a long read does not hold up the SDK's own work on the connection. Raises ImportError
-    without the `mcp` package."""
-    import anyio
-    import anyio.to_thread
+    answer is text only (no structured content, no output schema).
+
+    `call_tool` runs on a daemon thread of its own, one call at a time (a lock the thread takes), so a long read
+    does not hold up the SDK's work on the connection, and the process can end with a call still running (after
+    SIGINT, or once `ANSWER_WAIT_SECONDS` are over). On the 2026-07-28 revision the SDK adds `resultType` and its
+    `_meta` server stamp to each answer, so `call_tool` is given that many bytes as a margin there, and the reply
+    line holds to `MAX_ANSWER_BYTES` on every revision. Raises ImportError without the `mcp` package."""
+    import asyncio
+    import threading
+
     import mcp.types as types
     from mcp.server.lowlevel import Server
     from mcp.shared.exceptions import MCPError
+    from mcp_types import SERVER_INFO_META_KEY
+    from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
     tools = [types.Tool.model_validate(tool) for tool in TOOLS]
-    one_at_a_time = anyio.Lock()
+    one_at_a_time = threading.Lock()
+    envelope: list[int] = []
+
+    async def on_a_daemon_thread(*args: Any) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        def settle(outcome: tuple[bool, Any]) -> None:
+            if not future.done():
+                future.set_result(outcome[1]) if outcome[0] else future.set_exception(outcome[1])
+
+        def work() -> None:
+            try:
+                with one_at_a_time:
+                    outcome: tuple[bool, Any] = (True, call_tool(*args))
+            except KeyboardInterrupt:  # inside a tool: the process ends, as at Ctrl-C
+                _stop_now()
+            except BaseException as error:
+                outcome = (False, error)
+            try:
+                loop.call_soon_threadsafe(settle, outcome)
+            except RuntimeError:
+                pass  # the event loop has ended: nothing waits for this call any more
+
+        threading.Thread(target=work, name="tensorquill-mcp tool call", daemon=True).start()
+        return await future
 
     async def list_tools(ctx: Any, params: Any) -> Any:
         return types.ListToolsResult(tools=tools)
 
     async def answer(ctx: Any, params: Any) -> Any:
         asked = {"name": params.name, "arguments": params.arguments}
-        async with one_at_a_time:
-            reply = await anyio.to_thread.run_sync(call_tool, source, ctx.request_id, asked)
+        margin = envelope[0] if ctx.protocol_version in MODERN_PROTOCOL_VERSIONS else 0
+        reply = await on_a_daemon_thread(source, ctx.request_id, asked, margin)
         if "error" in reply:  # an unknown tool: cut as a tool's error is, since the message repeats the name asked for
             raise MCPError(code=reply["error"]["code"], message=reply["error"]["message"][:4000])
         result = reply["result"]
         return types.CallToolResult(content=[types.TextContent(text=block["text"]) for block in result["content"]],
                                     is_error=result["isError"])
 
-    return Server(SERVER_NAME, version=__version__, title="TensorQuill evidence (read-only)", instructions=INSTRUCTIONS,
-                  on_list_tools=list_tools, on_call_tool=answer)
+    server = Server(SERVER_NAME, version=__version__, title="TensorQuill evidence (read-only)", instructions=INSTRUCTIONS,
+                    on_list_tools=list_tools, on_call_tool=answer)
+    # The keys the SDK adds inside a 2026-07-28 result, with the comma before them.
+    added = {"resultType": "complete", "_meta": {SERVER_INFO_META_KEY: server.server_info_stamp}}
+    envelope.append(len(json.dumps(added, separators=(",", ":"), ensure_ascii=False).encode()) - 1)
+    return server
 
 
-# How long, once the client has closed its input, the server still waits to send the answers to the requests it
-# was given before it stops (see `serve`).
-ANSWER_WAIT_SECONDS = 60.0
+def serve(source: Source) -> list[Any]:
+    """Serve `source` over this process's standard input and output until the input ends; the ids of the requests
+    left unanswered, if any. While it serves, the SDK points the descriptors of standard input and output at the
+    null device and at standard error, so nothing a library prints can reach the client; what a tool printed is
+    flushed there before they are pointed back, and `sys.stdout` is standard error from then on. Raises ImportError
+    without the `mcp` package.
 
-
-def serve(source: Source) -> None:
-    """Serve `source` over this process's standard input and output until the input ends. While it serves,
-    the SDK points the descriptors of standard input and output at the null device and at standard error, so
-    nothing a library prints can reach the client. Raises ImportError without the `mcp` package.
-
-    The end of the input is passed on to the SDK only once every request read before it has been answered (or
-    cancelled by the client), for at most `ANSWER_WAIT_SECONDS`: the SDK on its own cancels whatever is still
-    running when the input ends, so a client that writes its requests and closes its side at once, as a script
-    piping lines does, lost the answers still being worked on (measured on an Apple M1 Pro, Dec 4, 2026: with
-    initialize, notifications/initialized and tools/list piped, tools/list was answered in 3 of 20 runs). The
-    hand-written server answered every line it had read before it stopped."""
+    Between the SDK's transport and its server a relay reads each message. A line the transport could not read is
+    answered here with its JSON-RPC error where it has one (`_refusal`). The end of the input is passed on to the
+    SDK only once every request read before it has been answered or cancelled by the client, or once
+    `ANSWER_WAIT_SECONDS` have passed: the SDK on its own cancels whatever is still running when the input ends,
+    so a client that writes its requests and closes its side at once, as a script piping lines does, lost the
+    answers still being worked on (measured on an Apple M1 Pro, Dec 4, 2026: with initialize,
+    notifications/initialized and tools/list piped, tools/list was answered in 3 of 20 runs). The wait bounds how
+    long the process outlives its client: when it is over, the requests still being answered are given up (the
+    SDK answers each with its error "Connection closed") and their ids returned. Ids are compared as the SDK compares them, `"7"` and `7` as one."""
     import anyio
     import mcp.types as types
     from mcp.server.stdio import stdio_server
+    from mcp.shared.dispatcher import coerce_request_id
+    from mcp.shared.jsonrpc_dispatcher import cancelled_request_id_from_params
+    from mcp.shared.message import SessionMessage
 
     server = _sdk_server(source)
     unanswered: set = set()
+    left: list[Any] = []
     input_ended: list = []  # the event the relay waits on once the input has ended
+
+    def key(request_id: Any) -> Any:
+        return coerce_request_id(request_id) if isinstance(request_id, (str, int)) else None
+
+    def cross_off(request_id: Any) -> None:
+        unanswered.discard(key(request_id))
+        if not unanswered and input_ended:
+            input_ended[0].set()
 
     class Replies:
         """The SDK's way out, which crosses each answered request off `unanswered`."""
@@ -2759,9 +2882,7 @@ def serve(source: Source) -> None:
         async def send(self, item: Any) -> None:
             await self.write.send(item)
             if isinstance(item.message, (types.JSONRPCResponse, types.JSONRPCError)):
-                unanswered.discard(item.message.id)
-                if not unanswered and input_ended:
-                    input_ended[0].set()
+                cross_off(item.message.id)
 
         async def aclose(self) -> None:
             await self.write.aclose()
@@ -2774,27 +2895,72 @@ def serve(source: Source) -> None:
 
     async def run() -> None:
         async with stdio_server() as (read, write):
-            requests_in, requests = anyio.create_memory_object_stream(0)
+            try:
+                requests_in, requests = anyio.create_memory_object_stream(0)
 
-            async def relay() -> None:
-                async with requests_in, read:
-                    async for item in read:
-                        message = getattr(item, "message", None)
-                        if isinstance(message, types.JSONRPCRequest):
-                            unanswered.add(message.id)
-                        elif isinstance(message, types.JSONRPCNotification) and message.method == "notifications/cancelled":
-                            unanswered.discard((message.params or {}).get("requestId"))
-                        await requests_in.send(item)
-                    if unanswered:
-                        input_ended.append(anyio.Event())
-                        with anyio.move_on_after(ANSWER_WAIT_SECONDS):
-                            await input_ended[0].wait()
+                async def relay() -> None:
+                    async with requests_in, read:
+                        async for item in read:
+                            if isinstance(item, BaseException):
+                                refused = _refusal(item)
+                                if refused is not None:
+                                    code, request_id, message = refused
+                                    await write.send(SessionMessage(types.JSONRPCError(
+                                        jsonrpc="2.0", id=request_id, error=types.ErrorData(code=code, message=message))))
+                                continue
+                            message = getattr(item, "message", None)
+                            if isinstance(message, types.JSONRPCRequest) and key(message.id) is not None:
+                                unanswered.add(key(message.id))
+                            elif isinstance(message, types.JSONRPCNotification) and message.method == "notifications/cancelled":
+                                cross_off(cancelled_request_id_from_params(message.params))
+                            await requests_in.send(item)
+                        if unanswered:
+                            input_ended.append(anyio.Event())
+                            with anyio.move_on_after(ANSWER_WAIT_SECONDS):
+                                await input_ended[0].wait()
+                            left.extend(sorted(unanswered, key=str))
 
-            async with anyio.create_task_group() as group:
-                group.start_soon(relay)
-                await server.run(requests, Replies(write), server.create_initialization_options())
+                async with anyio.create_task_group() as group:
+                    group.start_soon(relay)
+                    await server.run(requests, Replies(write), server.create_initialization_options())
+            finally:
+                sys.stdout.flush()  # descriptor 1 is still standard error here
+        sys.stdout = sys.stderr  # the protocol's stream is closed: whatever prints later must not reach the client
 
-    anyio.run(run)
+    import signal
+    import threading
+
+    # Ctrl-C ends the process at once (`_stop_now`); only the main thread can set a handler.
+    interrupt = threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGINT, lambda number, frame: _stop_now()) if interrupt else None
+    try:
+        anyio.run(run)
+    finally:
+        if interrupt:
+            signal.signal(signal.SIGINT, previous)
+    return left
+
+
+def _stop_now() -> None:
+    """End the process at once with code 0, as the hand-written server ended at Ctrl-C: what was printed is flushed
+    first. Used for SIGINT while the server runs and for a KeyboardInterrupt inside a tool, since the SDK's transport
+    reads the input on a thread that cannot be stopped while it waits, and a tool's thread may never return."""
+    import os
+
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os._exit(0)
+
+
+def _only(error: BaseException, kinds: tuple[type[BaseException], ...]) -> bool:
+    """Whether `error`, or every exception in it when it is a group (as anyio raises them), is one of `kinds`."""
+    inner = getattr(error, "exceptions", None)
+    if isinstance(inner, (list, tuple)) and inner:
+        return all(_only(item, kinds) for item in inner)
+    return isinstance(error, kinds)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2820,15 +2986,28 @@ def main(argv: list[str] | None = None) -> None:
         "PATH is in, or the runs/ folder of the store for a run folder)",
     )
     args = parser.parse_args(argv)
+    problem = mcp_package_problem()
+    if problem is None:
+        try:
+            import mcp.server.lowlevel  # noqa: F401  (only to fail here, in one line, when the package is missing)
+        except ImportError:
+            problem = NEEDS_PACKAGE
+    if problem is not None:
+        print(problem, file=sys.stderr)
+        raise SystemExit(2)
     try:
-        import mcp.server.lowlevel  # noqa: F401  (only to fail here, in one line, when the package is missing)
-    except ImportError:
-        print(NEEDS_PACKAGE, file=sys.stderr)
-        raise SystemExit(2) from None
-    try:
-        serve(Source(args.path, args.records, args.runs))
-    except (BrokenPipeError, KeyboardInterrupt):
-        pass
+        left = serve(Source(args.path, args.records, args.runs))
+    except BaseException as error:
+        # The client went away (its end of our output closed) or the user pressed Ctrl-C, inside anyio's groups or
+        # not: end quietly with code 0, as the hand-written server did. Anything else is raised as it is.
+        if isinstance(error, SystemExit) or not _only(error, (BrokenPipeError, KeyboardInterrupt)):
+            raise
+        raise SystemExit(0) from None
+    if left:
+        print(f"tensorquill: the client closed its input and {len(left)} request(s) were still being answered after"
+              f" {ANSWER_WAIT_SECONDS:g} s; ending without their answers (the SDK sends each the error"
+              f" 'Connection closed'): {', '.join(map(repr, left))}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

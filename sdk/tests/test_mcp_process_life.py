@@ -2,9 +2,10 @@
 
 `call_tool` runs on a daemon thread of its own, so that the process can end while a tool is still running:
 
-- once the client has closed its input and `ANSWER_WAIT_SECONDS` have passed with a request still unanswered
-  (a tool that hangs, say), the server writes one line on standard error naming the ids left unanswered and
-  exits with code 1, with no traceback; with every request answered it exits 0 at once;
+- once the client has closed its input and `ANSWER_WAIT_SECONDS` have passed with a request still being answered
+  (a tool that hangs, say), the SDK answers it with its error "Connection closed" (-32000), and the server writes
+  one line on standard error naming those ids and exits with code 1, with no traceback; with every request
+  answered it exits 0 at once;
 - SIGINT during a long call ends the process within a second or two (exit code 0, nothing printed), as the
   hand-written server did, and a KeyboardInterrupt raised inside a tool ends it the same way.
 
@@ -72,10 +73,11 @@ def test_a_tool_that_never_returns_ends_the_process_once_the_wait_after_the_inpu
     replies, stderr, code, took = piped(child("time.sleep(600)\nreturn original(source, arguments)", wait=2.0),
                                         HELLO + [call(2), {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}], tmp_path)
     assert code == 1 and took < 30, (code, took, stderr[-1500:])
-    assert sorted(reply["id"] for reply in replies) == [1, 3]
+    assert [(reply["id"], "result" in reply) for reply in sorted(replies, key=lambda reply: reply["id"])] == [(1, True), (2, False), (3, True)]
+    assert next(reply for reply in replies if reply["id"] == 2)["error"]["code"] == -32000
     assert "Traceback" not in stderr
     [said] = stderr.strip().splitlines()[-1:]
-    assert said.startswith("tensorquill: ") and "unanswered" in said and "2" in said.split("unanswered")[-1], said
+    assert said.startswith("tensorquill: the client closed its input") and said.rsplit(": ", 1)[-1] == "2", said
 
 
 def test_a_keyboard_interrupt_inside_a_tool_ends_the_server_quietly(tmp_path):

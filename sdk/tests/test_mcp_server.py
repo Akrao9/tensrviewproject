@@ -802,14 +802,18 @@ def test_bad_requests_get_clear_errors_and_the_server_keeps_answering(start, tmp
     wrong = client.error("get_incident", id="grad_spike@41")
     assert "no incident has the id 'grad_spike@41'" in wrong and listed["incidents"][0]["id"] in wrong
 
-    # Lines that are not requests, a notification, a reply to nothing, an empty line and a batch: since the server
-    # moved onto the MCP SDK (Dec 4, 2026) none of them is answered (the hand-written server answered the first six
-    # with -32700, -32600 or -32602 and the batch with a list), and the server goes on.
-    for line in (b"{not json", b'"text"', b"[]", b'{"jsonrpc":"2.0","id":null,"method":"ping"}', b'{"id":5,"method":"ping"}',
-                 b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":[]}',
+    # Lines that are not requests: each gets the JSON-RPC error for it, or silence for a notification, a reply or an
+    # empty line. Since the server moved onto the MCP SDK (Dec 4, 2026) two differ from the hand-written server: a
+    # null id is read by the SDK as a notification and gets nothing (it was -32600), and a batch gets one -32600
+    # (each of its requests was answered). test_mcp_malformed_lines.py holds the rest of these cases.
+    for line, code in ((b"{not json", -32700), (b'"text"', -32600), (b"[]", -32600), (b'{"id":5,"method":"ping"}', -32600),
+                       (b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":[]}', -32602),
+                       (b'[{"jsonrpc":"2.0","id":8,"method":"ping"},{"jsonrpc":"2.0","id":9,"method":"nothing"}]', -32600)):
+        client.send_line(line)
+        assert client.read()["error"]["code"] == code, line
+    for line in (b'{"jsonrpc":"2.0","id":null,"method":"ping"}',
                  b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}',
-                 b'{"jsonrpc":"2.0","id":7,"result":{}}', b"",
-                 b'[{"jsonrpc":"2.0","id":8,"method":"ping"},{"jsonrpc":"2.0","id":9,"method":"nothing"}]'):
+                 b'{"jsonrpc":"2.0","id":7,"result":{}}', b""):
         client.send_line(line)
     assert client.request("ping") == {"jsonrpc": "2.0", "id": client.last_id, "result": {}}  # the first thing said since
 
