@@ -26,7 +26,10 @@ async fn rows_whose_flush_failed_and_were_sent_again_are_counted_once() {
     assert_eq!(put.ack().await, Err(Code::Unavailable));
     let mut put = open(&server, 0).await;
     put.send(batch(0, 0..5), 5).await;
-    let reply = match tokio::time::timeout(Duration::from_secs(20), put.acks.next()).await.expect("a reply") {
+    let reply = match tokio::time::timeout(Duration::from_secs(20), put.acks.next())
+        .await
+        .expect("a reply")
+    {
         Some(Ok(result)) => serde_json::from_slice::<serde_json::Value>(&result.app_metadata).unwrap(),
         other => panic!("{other:?}"),
     };

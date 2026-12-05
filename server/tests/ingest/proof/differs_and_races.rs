@@ -226,12 +226,18 @@ async fn an_unreadable_object_under_the_part_s_name_makes_unproven_rows_and_no_r
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     std::fs::create_dir_all(attempt_dir(dir.path(), ATTEMPT)).unwrap();
-    std::fs::write(attempt_dir(dir.path(), ATTEMPT).join("part-00000000-00000004.parquet"), b"not parquet").unwrap();
+    std::fs::write(
+        attempt_dir(dir.path(), ATTEMPT).join("part-00000000-00000004.parquet"),
+        b"not parquet",
+    )
+    .unwrap();
     let replies = finish(put).await;
     assert_eq!(summed(&replies), [0, 0, 0, 0, 0, 5], "{replies:?}");
     let found = findings(dir.path(), ATTEMPT);
     assert_eq!(found.len(), 5, "{found:?}");
-    assert!(found.iter().all(|finding| finding["kind"] == json!("unproven")
-        && finding["file"] == json!("part-00000000-00000004.parquet")));
+    assert!(found
+        .iter()
+        .all(|finding| finding["kind"] == json!("unproven")
+            && finding["file"] == json!("part-00000000-00000004.parquet")));
     server.ingest.shutdown().await.unwrap();
 }

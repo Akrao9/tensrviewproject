@@ -1408,7 +1408,8 @@ impl Ingest {
         let mut checked = if question {
             proving::BatchProof::default()
         } else {
-            match proving::batch_proof(&batch, metadata) {
+            let accepted = ack.tally.accepted.load(Ordering::SeqCst);
+            match proving::batch_proof(&batch, metadata, (accepted >= 0).then_some(accepted)) {
                 Ok(checked) => checked,
                 Err(proving::ProofRefused { refused, rows }) => {
                     if let Some(column) = refused.column {
@@ -1475,7 +1476,7 @@ impl Ingest {
         // The verdicts held for an acknowledgement on another stream go with that stream's offset (below): they
         // were another sender's. Forgotten before this batch's are counted.
         if !question && !buffer.ack.as_ref().is_some_and(|held| held.same_channel(ack)) {
-            buffer.proofs.forget_verdicts();
+            proving::forget(&mut buffer);
         }
         // The batch counts under its own number until it is taken whole (`proving::Proofs`); first its rows dropped.
         if !question {
@@ -2203,7 +2204,7 @@ impl Ingest {
         if buffer.ack.as_ref().is_some_and(|held| held.same_channel(ack)) {
             buffer.ack = None;
             buffer.pending_offset = None;
-            buffer.proofs.forget_verdicts();
+            proving::forget(&mut buffer);
         }
     }
 

@@ -29,8 +29,9 @@
 //!
 //! **What a rank holds in memory for the proof**, beside its buffered rows: per attempt seen, its ledger's state (the
 //! files of at most 256 entries, the receipts, unplaced ranges and findings whole) and the names and ranges of the
-//! attempt's objects once listed; the proofs of at most two stored objects read (key, hash and place: about 80
-//! bytes a row, 40 KB for a part of 500 rows, held in `Proofs::recent` across attempts); the decoded rows of one
+//! attempt's objects once listed; the proofs of at most two stored objects read (key, hash and place: 96 bytes a row by `size_of` on an Apple M1
+//! Pro, Dec 2026, and about 24 more in its index by key: about 60 KB for a part of 500 rows, an estimate; held in
+//! `Proofs::recent` across attempts); the decoded rows of one
 //! object, only while one batch's row comparisons run (`Ingest::judge`), released at its end; per row replayed
 //! against the buffer, its key, hashes and place, and, only when the row sent has no hash, the row itself (one row
 //! of its batch, which keeps that batch's message in memory until the flush).
@@ -83,11 +84,16 @@ pub(super) struct ProofRefused {
 /// their types where there are rows, `source_id` as 64 hex digits, `start_byte_offset`, `skipped` readable,
 /// `source_base` (0 when absent) neither negative nor above the start, and the rows' places with the skipped units
 /// tiling `[start_byte_offset - source_base, end_byte_offset - source_base)` exactly; else a refusal naming the
-/// column or key. Only a batch that claims no bytes (no rows, nothing skipped, and no start or a start equal to its
-/// end) is not checked for its tiling: an empty batch over a range nothing tiles is refused like any other (decided
-/// Dec 5, 2026). A batch of version 1 or 2 is not checked: its proof columns, if it has some, are read where they can
+/// column or key. Only a batch that claims no bytes (no rows, nothing skipped, and a start equal to its end) is not
+/// checked for its tiling: an empty batch over a range nothing tiles is refused like any other (decided Dec 5, 2026).
+/// An empty batch that names no start starts at `accepted`, the end of its stream's last batch taken, and with none
+/// is refused naming `start_byte_offset`. A batch of version 1 or 2 is not checked: its proof columns, if it has some, are read where they can
 /// be and passed over where they cannot.
-pub(super) fn batch_proof(batch: &RecordBatch, metadata: &BatchMetadata) -> Result<BatchProof, ProofRefused> {
+pub(super) fn batch_proof(
+    batch: &RecordBatch,
+    metadata: &BatchMetadata,
+    accepted: Option<i64>,
+) -> Result<BatchProof, ProofRefused> {
     let mut checked = BatchProof {
         proved: false,
         source_id: None,
@@ -122,7 +128,13 @@ pub(super) fn batch_proof(batch: &RecordBatch, metadata: &BatchMetadata) -> Resu
         checked.source_id = Some(Arc::from(source_id.as_str()));
     }
     let end = metadata.end_byte_offset;
-    if rows == 0 && skipped.is_empty() && metadata.start_byte_offset.is_none_or(|start| start == end) {
+    // An empty batch that names no start starts where the stream's last batch taken ended (`accepted`): the end batch
+    // of a stream that sent rows claims no bytes. With no start to take, it is refused below.
+    let start = match metadata.start_byte_offset {
+        None if rows == 0 && skipped.is_empty() => accepted,
+        start => start,
+    };
+    if rows == 0 && skipped.is_empty() && start == Some(end) {
         return Ok(checked);
     }
     let columns = match columns {
@@ -146,11 +158,11 @@ pub(super) fn batch_proof(batch: &RecordBatch, metadata: &BatchMetadata) -> Resu
             false,
         ));
     }
-    let Some(start) = metadata.start_byte_offset else {
+    let Some(start) = start else {
         return Err(refuse(
             "start_byte_offset",
-            "a batch of metadata version 3 with rows or skipped units names its start_byte_offset; this one does \
-             not; the batch is refused"
+            "a batch of metadata version 3 names its start_byte_offset (an empty one that names none starts where \
+             its stream's last batch ended); this one does not, and its stream has sent none; the batch is refused"
                 .to_string(),
             false,
         ));
@@ -380,6 +392,22 @@ impl Proofs {
     #[cfg(test)]
     pub(super) fn recent_len(&self) -> usize {
         self.recent.len()
+    }
+}
+
+/// The verdicts held for an acknowledgement that will not be sent (its stream ended, or another stream took the rank)
+/// are forgotten, and the rows waiting in the buffer, and the replays held with them, will be recorded but counted
+/// in no acknowledgement: the offsets that covered them were another stream's, whose sender sends them again and has
+/// them judged then (so a record is never counted both stored and replayed).
+pub(super) fn forget(buffer: &mut RankBuffer) {
+    buffer.proofs.forget_verdicts();
+    for buffered in [&mut buffer.buffered, &mut buffer.scalars.buffered] {
+        for info in &mut buffered.batches {
+            info.batch = 0;
+        }
+        for held in &mut buffered.held {
+            held.batch = 0;
+        }
     }
 }
 
@@ -796,7 +824,7 @@ impl Ingest {
                 .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
                 .cloned()
         };
-        let (attempts, steps, seqs) = (int64("attempt"), int64("step"), int64(super::SEQ_COLUMN));
+        let (steps, seqs) = (int64("step"), int64(super::SEQ_COLUMN));
         let value = |column: &Option<Int64Array>, row: usize| {
             column
                 .as_ref()
@@ -804,7 +832,9 @@ impl Ingest {
                 .map(|column| column.value(row))
         };
         for &(row, reason) in dropped {
-            let of = value(&attempts, row).unwrap_or(attempt);
+            // Filed under the batch's attempt (placed before anything of the batch was taken), never one a dropped row
+            // names: that number is the sender's, unplaced, and may be anything.
+            let of = attempt;
             let seq = value(&seqs, row);
             let (family, number) = match seq {
                 Some(seq) => (ObjectFamily::Scalars, Some(seq)),
@@ -1067,10 +1097,15 @@ impl Ingest {
                 key.0,
                 key.1
             );
-            let object = self.storage.part_proofs(&created.location).await.map_err(status)?;
-            let object = Held::of(&created.location, object);
+            // The object found, read for its keys; one that cannot be read leaves every row unproven (lane S1 calls
+            // an unreadable object Differs too), so nothing here can fail and the flush is never tried again for it.
+            let object = self
+                .storage
+                .part_proofs(&created.location)
+                .await
+                .ok()
+                .map(|object| Held::of(&created.location, object));
             let mut read: Option<(Path, RecordBatch)> = None;
-            let buffered = std::mem::take(buffered);
             // Each buffered row, by its batch.
             let mut verdicts: Vec<(u64, Verdict)> = Vec::new();
             for (index, batch) in batches.iter().enumerate() {
@@ -1087,8 +1122,17 @@ impl Ingest {
                     let place = columns.as_ref().and_then(|columns| columns.place(row));
                     let one = batch.slice(row, 1);
                     let (verdict, stored) = self
-                        .against_object(&object, family, attempt, value, sent, place, Some(&one), &mut read)
-                        .await?;
+                        .against_object(
+                            object.as_ref(),
+                            family,
+                            attempt,
+                            value,
+                            sent,
+                            place,
+                            Some(&one),
+                            &mut read,
+                        )
+                        .await;
                     self.settle(
                         held,
                         family,
@@ -1112,7 +1156,7 @@ impl Ingest {
             for judged in &buffered.held {
                 let (verdict, stored) = self
                     .against_object(
-                        &object,
+                        object.as_ref(),
                         family,
                         attempt,
                         judged.key,
@@ -1121,7 +1165,7 @@ impl Ingest {
                         judged.row.as_ref(),
                         &mut read,
                     )
-                    .await?;
+                    .await;
                 self.settle(
                     held,
                     family,
@@ -1140,6 +1184,8 @@ impl Ingest {
                 verdicts.push((judged.batch, verdict));
             }
             drop(read);
+            // Nothing above could fail: what waited with the rows is let go now.
+            std::mem::take(buffered);
             for (batch, verdict) in verdicts {
                 proofs_count(&mut proofs.counts, proofs.current, batch, verdict);
             }
@@ -1233,7 +1279,7 @@ impl Ingest {
     #[allow(clippy::too_many_arguments)]
     async fn against_object(
         &self,
-        object: &Held,
+        object: Option<&Held>,
         family: ObjectFamily,
         attempt: i64,
         key: i64,
@@ -1241,31 +1287,38 @@ impl Ingest {
         place: Option<Place>,
         row: Option<&RecordBatch>,
         read: &mut Option<(Path, RecordBatch)>,
-    ) -> Result<(Verdict, Option<[u8; 32]>), Status> {
+    ) -> (Verdict, Option<[u8; 32]>) {
+        // An object that cannot be read: its keys cannot be compared.
+        let Some(object) = object else {
+            return (Verdict::Unproven, None);
+        };
         let Some(&at) = object.by_key.get(&(attempt, key)) else {
-            return Ok((Verdict::Late, None));
+            return (Verdict::Late, None);
         };
         let proof_row = &object.proofs.rows[at];
         let stored = proof_row.sha256;
         if let (Some(sent), Some(stored)) = (sent, stored) {
             let same = sent == stored && place == proof_row.place.map(Place::from);
-            return Ok((if same { Verdict::Replayed } else { Verdict::Conflict }, Some(stored)));
+            return (if same { Verdict::Replayed } else { Verdict::Conflict }, Some(stored));
         }
         let Some(row) = row else {
-            return Ok((Verdict::Unproven, stored));
+            return (Verdict::Unproven, stored);
         };
-        let rows = self.object_rows(&object.proofs.location, read).await?;
+        let Ok(rows) = self.object_rows(&object.proofs.location, read).await else {
+            return (Verdict::Unproven, stored);
+        };
         let Some(stored_row) = row_of(&rows, family, attempt, key) else {
-            return Ok((Verdict::Unproven, stored));
+            return (Verdict::Unproven, stored);
         };
-        let internal = |error: String| Status::internal(error);
-        let sent_row = proof::round_trip(row).map_err(internal)?;
+        let Ok(sent_row) = proof::round_trip(row) else {
+            return (Verdict::Unproven, stored);
+        };
         let verdict = match proof::compare_rows(&rows, stored_row, &sent_row, 0) {
             Compared::Same => Verdict::Replayed,
             Compared::Differs => Verdict::Conflict,
             Compared::Incomparable => Verdict::Unproven,
         };
-        Ok((verdict, stored))
+        (verdict, stored)
     }
 
     /// Records the finding of a row settled against an object (`Differs`).
@@ -1398,6 +1451,15 @@ mod tests {
         assert!(nothing(&additions));
         additions.unplaced.push([0, 1]);
         assert!(!nothing(&additions));
+    }
+
+    /// What one row of an object's proofs held in memory costs: the row (measured here by `size_of`) and its entry in
+    /// the object's index by key (a `(i64, i64)` key and a `usize`, 24 bytes before the map's own overhead).
+    #[test]
+    fn a_row_of_proofs_held_is_of_a_known_size() {
+        let row = std::mem::size_of::<crate::storage::ProofRow>();
+        assert!(row <= 104, "{row}");
+        eprintln!("ProofRow: {row} bytes");
     }
 
     #[test]
