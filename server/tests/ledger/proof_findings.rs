@@ -96,3 +96,150 @@ async fn line_receipts_are_kept_until_a_receipt_of_their_member_covers_them() {
     assert_eq!(reopened.state().receipt_lines["s"], vec![[60, 90, 1]]);
     assert_eq!(reopened.state().receipts["s"], vec![[0, 50]]);
 }
+
+fn dropped_finding(step: i64) -> Finding {
+    Finding {
+        kind: FindingKind::Dropped,
+        source_id: Some("s".into()),
+        place: Some([step * 100, step * 100 + 100, 0]),
+        attempt: 1,
+        step: None,
+        seq: None,
+        sent_sha256: Some(format!("{step:064x}")),
+        stored_sha256: None,
+        file: None,
+        reason: Some("step".into()),
+    }
+}
+
+/// The ledger stays bounded with many findings as it does with files (decided Dec 5, 2026): 20,000 findings in 40
+/// appends of 500 write no entry much larger than one append's findings, an append's time does not grow, the state
+/// holds the findings of about one checkpoint, the totals count them by kind, and after an open the same 20,000
+/// appended again add no entry.
+#[tokio::test]
+async fn twenty_thousand_findings_keep_each_entry_and_the_state_near_one_append() {
+    let double = Double::memory();
+    let storage = storage(double.clone());
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let batch = |at: i64| Additions {
+        findings: (at * 500..at * 500 + 500).map(dropped_finding).collect(),
+        ..Additions::default()
+    };
+    let one_batch = serde_json::to_vec(&batch(0).findings).unwrap().len();
+    let mut times = Vec::new();
+    for at in 0..40 {
+        let started = std::time::Instant::now();
+        ledger.append(batch(at)).await.unwrap();
+        times.push(started.elapsed().as_secs_f64());
+    }
+    let names = crate::support::names_under(double.as_ref(), "root/runs/r/rank=0/attempt=1/ledger").await;
+    let mut largest = 0;
+    for name in &names {
+        let bytes = crate::support::bytes_of(double.as_ref(), &object_store::path::Path::from(name.as_str())).await;
+        largest = largest.max(bytes.len());
+    }
+    assert!(largest < 3 * one_batch, "largest entry {largest} bytes, one append's findings {one_batch}");
+    let first: f64 = times[..5].iter().sum();
+    let last: f64 = times[35..].iter().sum();
+    assert!(last < 4.0 * first + 0.05, "appends grew from {first:.4} s to {last:.4} s (5 each)");
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    assert!(reopened.state().findings.len() <= 1_500, "{}", reopened.state().findings.len());
+    assert_eq!(reopened.state().totals.findings.dropped, 20_000);
+    let entries = names.len();
+    let mut reopened = reopened;
+    for at in 0..40 {
+        let appended = reopened.append(batch(at)).await.unwrap();
+        assert!(matches!(appended, tensorquill_server::ledger::Appended::Unchanged { .. }), "{appended:?}");
+    }
+    let after = crate::support::names_under(double.as_ref(), "root/runs/r/rank=0/attempt=1/ledger").await;
+    assert_eq!(after.len(), entries);
+}
+
+/// A ledger whose checkpoints hold every finding whole (lane S2's rounds before Dec 5, 2026) still opens and dedupes:
+/// the same findings appended again add no entry.
+#[tokio::test]
+async fn a_ledger_whose_checkpoints_hold_every_finding_still_dedupes() {
+    use object_store::ObjectStoreExt;
+    let double = Double::memory();
+    let storage = storage(double.clone());
+    let findings: Vec<serde_json::Value> = (0..3)
+        .map(|step| serde_json::to_value(dropped_finding(step)).unwrap())
+        .collect();
+    let writer_json = serde_json::json!({"server": "a", "store_id": "0123456789abcdef0123456789abcdef"});
+    for (n, prev) in [(1u64, serde_json::Value::Null), (2, serde_json::json!(1))] {
+        let entry = serde_json::json!({"ledger": 1, "n": n, "kind": "checkpoint", "folds": n - 1, "prev": prev,
+            "writer": writer_json, "at_ms": 0, "totals": {"part": {"files": 0, "rows": 0, "bytes": 0, "first": null,
+            "last": null}, "scalars": {"files": 0, "rows": 0, "bytes": 0, "first": null, "last": null}},
+            "files": [], "receipts": {}, "unplaced": [], "findings": findings});
+        double
+            .put(
+                &object_store::path::Path::from(format!("root/runs/r/rank=0/attempt=1/ledger/{n:020}.json")),
+                serde_json::to_vec(&entry).unwrap().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let appended = ledger
+        .append(Additions {
+            findings: (0..3).map(dropped_finding).collect(),
+            ..Additions::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(appended, tensorquill_server::ledger::Appended::Unchanged { .. }), "{appended:?}");
+}
+
+/// A gzip member's line count, fixed by the first batch that names it (decided Dec 5, 2026), is kept in
+/// member_lines while the member is taken in part, read back after an open, and goes with its lines once a receipt
+/// of the whole member covers it.
+#[tokio::test]
+async fn member_line_counts_are_kept_until_their_member_is_received_whole() {
+    let storage = storage(Double::memory());
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let mut members = BTreeMap::new();
+    members.insert("s".to_string(), vec![[0, 50, 3], [60, 90, 2]]);
+    ledger
+        .append(Additions {
+            member_lines: members,
+            ..Additions::default()
+        })
+        .await
+        .unwrap();
+    let mut reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    assert_eq!(reopened.state().member_lines["s"], vec![[0, 50, 3], [60, 90, 2]]);
+    let mut receipts = BTreeMap::new();
+    receipts.insert("s".to_string(), vec![[0, 50]]);
+    reopened
+        .append(Additions {
+            receipts,
+            ..Additions::default()
+        })
+        .await
+        .unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    assert_eq!(reopened.state().member_lines["s"], vec![[60, 90, 2]]);
+}
+
+/// An object of the attempt that cannot be read (not Parquet) does not stop the ledger (decided Dec 5, 2026): an
+/// attempt with no entry opens with it named in `unreadable` and not adopted, and `orphans` names it there too.
+#[tokio::test]
+async fn an_unreadable_object_is_named_and_passed_over_at_open_and_by_orphans() {
+    use object_store::ObjectStoreExt;
+    let double = Double::memory();
+    let storage = storage(double.clone());
+    double
+        .put(
+            &object_store::path::Path::from("root/runs/r/rank=0/attempt=1/part-00000000-00000004.parquet"),
+            bytes::Bytes::from_static(b"not parquet").into(),
+        )
+        .await
+        .unwrap();
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    assert!(ledger.state().adopt.is_empty());
+    assert_eq!(ledger.state().unreadable, vec!["part-00000000-00000004.parquet".to_string()]);
+    ledger.append(Additions::default()).await.unwrap();
+    let (orphans, unreadable) = ledger.orphans_and_unreadable().await.unwrap();
+    assert!(orphans.is_empty());
+    assert_eq!(unreadable, vec!["part-00000000-00000004.parquet".to_string()]);
+}
