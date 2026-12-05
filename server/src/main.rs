@@ -41,6 +41,10 @@ use tokio::net::TcpListener;
 /// (`watchdog::INCIDENT_CLASSES`, 35 kinds). A binary of 6 classes neither, and its run state counts a kind it does
 /// not know as an incident.
 ///
+/// 8 since Dec 5, 2026: the upload proof (batch metadata version 3, the record's hash and place, the ledger, seven
+/// verdict counts in the acknowledgement). A sender of 8 sends metadata version 3, which a binary of 7 refuses, and
+/// reads the seven counts a binary of 7 does not give.
+///
 /// 3 (Nov 19, 2026, lanes W2 and W3, once for both): attempts are ordered by when each was first
 /// seen, not by number (contract 1: `attempts.json`, the report's `attempt_order`, rows grouped in
 /// order of first appearance), and a capture that stopped has a watchdog state of its own
@@ -56,7 +60,7 @@ use tokio::net::TcpListener;
 /// `probe_maps` and `probe_histograms` (no detector reads the last two), and a row carries
 /// row version 2 with the record's own version in `record_version`. An SDK built for 5 sends
 /// row version 2, which a binary of 4 refuses.
-const PROTOCOL: u32 = 7;
+const PROTOCOL: u32 = 8;
 
 /// Self-hosted TensorQuill ingest: Arrow Flight DoPut in, partitioned Parquet out.
 #[derive(Parser)]

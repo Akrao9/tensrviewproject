@@ -4,6 +4,7 @@ What a user of the SDK or the server sees change since protocol 5 (Nov 24, 2026)
 
 ## Server
 
+- **The server proves every upload; protocol 8** (Dec 5, 2026): every record sent is stored or proven an identical replay, and what is missing, conflicting or cannot be proven stays visible across restarts. The SDK and the server go to protocol 8 together.
 - **A store that cannot refuse a second write of one name is refused at start** (Dec 5, 2026): every part and scalars object is now created once and never replaced, so the server tries its store before the first write (one small object created twice; the second must be refused) and stops with one sentence and the way out where that fails: S3 with conditional writes turned off, a service that ignores the condition, a local filesystem without hard links (exFAT), or a folder it may not write. A part or scalars object sent again under a stored name is compared row by row with what is stored: the same rows are a success, other rows are refused by name and nothing is replaced. [BREAKING.md](BREAKING.md) has what to do.
 - **The default cap on Flight connections is at most 8,192** (Dec 4, 2026): the descriptor limit less 256 as before, but no more than 8,192 (it was 65,536); `--max-connections` may still go up to the limit, and the start line says how high. [BREAKING.md](BREAKING.md).
 - **A Flight message larger than `--receive-mib` is said** (Dec 4, 2026): it is read as before, and the server now says so on standard error once a stream, with its size and the budget.

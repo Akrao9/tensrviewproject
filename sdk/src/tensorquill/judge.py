@@ -98,7 +98,10 @@ INSTALL_HINT = "pip install tensorquill-server"
 # 7 (Nov 30, 2026): two more incident kinds, `routing_entropy_collapse` and `replica_activation_mismatch`. The
 # server's class table (`INCIDENT_CLASSES` in server/src/watchdog.rs) holds 35 kinds, and its run state counts a
 # kind it does not know as an incident: a binary of 6 would class neither kind.
-PROTOCOL = 7
+# 8 since Dec 5, 2026: the upload proof (batch metadata version 3, the record's hash and place, the ledger, seven
+# verdict counts in the acknowledgement). A sender of this package sends metadata version 3, which a binary of 7
+# refuses.
+PROTOCOL = 8
 _PROTOCOL_TIMEOUT = 10.0
 # What each binary answered, by path, modification time and size: one probe per binary and process.
 _protocols: dict[tuple[str, int, int], int | str] = {}

@@ -60,10 +60,10 @@ needs_binary = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is 
 # --- 1. The protocol ---------------------------------------------------------------------------
 
 
-def test_the_sdk_and_the_server_source_speak_protocol_7():
-    assert judge.PROTOCOL == 7
+def test_the_sdk_and_the_server_source_speak_protocol_8():
+    assert judge.PROTOCOL == 8
     [number] = re.findall(r"^const PROTOCOL: u32 = (\d+);$", server_source("main.rs"), re.M)
-    assert int(number) == 7
+    assert int(number) == 8
     # The SDK's line for 6 says what changed: the detectors left the server.
     sdk = flat((SDK / "src" / "tensorquill" / "judge.py").read_text(encoding="utf-8").replace("\n# ", "\n"))
     six = sdk[sdk.index("6 (Nov 30, 2026"):][:400]
@@ -71,6 +71,9 @@ def test_the_sdk_and_the_server_source_speak_protocol_7():
     # And the line for 7: the two kinds the server's class table gained.
     seven = sdk[sdk.index("7 (Nov 30, 2026"):][:400]
     assert "routing_entropy_collapse" in seven and "replica_activation_mismatch" in seven and "35 kinds" in seven, seven
+    # And the line for 8: the upload proof.
+    eight = sdk[sdk.index("8 since Dec 5, 2026"):][:400]
+    assert "the upload proof" in eight and "batch metadata version 3" in eight and "seven" in eight, eight
 
 
 def test_each_side_says_what_protocol_5_changed():
@@ -84,20 +87,21 @@ def test_each_side_says_what_protocol_5_changed():
 
 
 @needs_binary
-def test_this_trees_binary_prints_protocol_7():
+def test_this_trees_binary_prints_protocol_8():
     done = subprocess.run([BINARY, "protocol"], capture_output=True, text=True, timeout=30)
-    assert (done.returncode, done.stdout, done.stderr) == (0, "7\n", "")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "8\n", "")
     assert judge.binary_protocol(BINARY) == judge.PROTOCOL and judge.protocol_problem(BINARY) is None
 
 
-def test_the_pages_give_protocol_7_and_quote_a_binary_of_protocol_6():
+def test_the_pages_give_protocol_8_and_quote_a_binary_of_protocol_7():
     readme, guide = flat(README), flat(GUIDE)
-    assert "both speak protocol 7 since Nov 30, 2026, when the server's table of incident classes grew to 35 kinds" in readme
-    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 7)." in guide
-    assert ("`python -m tensorquill serve: <binary> speaks protocol 6 and this tensorquill needs protocol 7: install"
+    assert "both speak protocol 8 since Dec 5, 2026, when the server began to prove uploads" in readme
+    assert "7 from Nov 30, 2026, when the server's table of incident classes grew to 35 kinds" in readme
+    assert "The SDK and `tensorquill-server` must be built from the same version (protocol 8)." in guide
+    assert ("`python -m tensorquill serve: <binary> speaks protocol 7 and this tensorquill needs protocol 8: install"
             in readme)
     for page in (readme, guide):
-        assert "needs protocol 6" not in page and "needs protocol 5" not in page and "needs protocol 4" not in page
+        assert "needs protocol 7" not in page and "needs protocol 6" not in page and "needs protocol 5" not in page and "needs protocol 4" not in page
         assert "same version (protocol 5)" not in page  # history ("Since Nov 24, 2026 ... protocol 5") stays
 
 
@@ -422,7 +426,8 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     assert list(table) == ["The protocol", "Batch metadata `schema_version`", "Row `schema_version`",
                            "Record `schema_version`"]
     protocol, metadata, row, record = table.values()
-    assert "`judge.PROTOCOL`" in protocol[0] and protocol[1].startswith(f"{judge.PROTOCOL} (6 earlier on Nov 30, 2026; 5 from Nov 24; 4 before)")
+    assert "`judge.PROTOCOL`" in protocol[0] and protocol[1].startswith(
+        f"{judge.PROTOCOL} (7 from Nov 30, 2026; 6 earlier that day; 5 from Nov 24; 4 before)")
     assert "`flight.SCHEMA_VERSION`" in metadata[0] and metadata[1].startswith(f"{flight.SCHEMA_VERSION} (1)")
     assert "`flight.ROW_VERSION`" in row[0] and row[1].startswith(f"{flight.ROW_VERSION} (0 or 1: the record's own), with the record's own version in `record_version`")
     assert "`identity.SCHEMA_VERSIONS`" in record[0]
