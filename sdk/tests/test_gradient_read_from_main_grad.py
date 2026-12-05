@@ -536,3 +536,19 @@ def test_an_optimizer_holding_copies_of_the_weights_is_read_as_before():
     records = _shard_run(_net(), copies=True)
     assert all(set(r["grad_norms"]) == set(TRAINED + UNUSED) for r in records)
     assert not any(r.get("grads_not_read") for r in records)
+
+
+
+def test_under_an_all_reduce_wrapper_a_marked_weight_is_read_too():
+    # ddp_config decides where it is visible (Dec 5, 2026, round 2): use_distributed_optimizer False is an all-reduce
+    # (param_and_grad_buffer.py line 772), so main_grad is the whole reduced gradient, marked weight or not (Megatron's
+    # LayerWiseDistributedOptimizer marks 16-bit weights while DDP all-reduces).
+    inner = _net()
+    model = Wrapped(inner, distributed=False)
+    flat = _megatron_buffer(model.parameters())
+    for p in inner.b.parameters():
+        p.main_param_sharded = True
+    records, _ = _train(model, flat)
+    for got, want in zip(records, _reference()):
+        assert {k.removeprefix("module."): v for k, v in got["grad_norms"].items() if k[7:] in TRAINED} == want["grad_norms"]
+    assert not any(r.get("grads_not_read") for r in records)

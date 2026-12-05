@@ -570,3 +570,143 @@ def test_a_gan_under_warnings_as_errors():
     for record, want in zip(records, generator):
         _read_as(record, want)
     _healthy(records)
+
+
+
+# ---- Round 2 (Dec 5, 2026): an independent review of 175e54e2 ------------------------------------------------------
+
+
+def _count_device_tensors(monkeypatch):
+    made: list[object] = []
+    real = torch.tensor
+
+    def counting(*args, **kwargs):  # noqa: ANN002, ANN003
+        if kwargs.get("device") is not None:
+            made.append(kwargs["device"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "tensor", counting)
+    return made, real
+
+
+@pytest.mark.parametrize("count", [33, 200])
+@pytest.mark.parametrize("in_backward", [True, False])
+def test_an_optimizer_per_parameter_makes_no_device_index_after_warm_up(count, in_backward, monkeypatch):
+    # The review's file holds 48; here 33 (one past the session's 32 kept index sets) and 200. On CUDA a device index
+    # made from host integers is a blocking copy, a sync per optimizer per step.
+    torch.manual_seed(0)
+    model = nn.Sequential(*[nn.Linear(4, 4, bias=False) for _ in range(count)])
+    params = list(model.parameters())
+    optimizers = {p: torch.optim.SGD([p], lr=1e-3) for p in params}
+    names = {id(p): name for name, p in model.named_parameters()}
+    stepped: dict[str, float] = {}
+
+    def step(p: torch.Tensor) -> None:
+        stepped[names[id(p)]] = float(torch.linalg.vector_norm(p.grad))
+        optimizers[p].step()
+        optimizers[p].zero_grad()
+
+    if in_backward:
+        for p in params:
+            p.register_post_accumulate_grad_hook(step)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=8, heartbeat_seconds=None)
+    wanted, made, real = [], None, torch.tensor
+    torch.manual_seed(1)
+    for i in range(12):
+        if i == 6:
+            made, real = _count_device_tensors(monkeypatch)
+        stepped.clear()
+        model(torch.randn(2, 4)).pow(2).mean().backward()
+        if not in_backward:
+            for p in params:
+                step(p)
+        wanted.append(dict(stepped))
+    monkeypatch.setattr(torch, "tensor", real)
+    session.close()
+    assert made == []
+    records = _records(sink)
+    for record, want in zip(records, wanted):
+        assert record["grad_norms"] == pytest.approx(want, rel=1e-6)
+
+
+def test_an_optimizer_step_in_a_compiled_function_adds_no_frame_under_manual_steps():
+    # auto_step=False: the hook that learns what an optimizer holds returns at once while Dynamo traces, so a
+    # compiled function that calls opt.step() compiles as many frames as with no session at all.
+    def run(with_session: bool) -> int:
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        torch.manual_seed(0)
+        model = nn.Linear(4, 4)
+        opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+        session = (tensorquill.init(model, sink=tensorquill.MemorySink(), auto_step=False, heartbeat_seconds=None)
+                   if with_session else None)
+
+        @torch.compile(backend="aot_eager")
+        def train_step(x: torch.Tensor) -> None:
+            model(x).pow(2).mean().backward()
+            opt.step()
+            opt.zero_grad()
+
+        for _ in range(3):
+            train_step(torch.randn(8, 4))
+            if session is not None:
+                session.step()
+        if session is not None:
+            session.close()
+        return int(torch._dynamo.utils.counters["frames"]["total"])
+
+    assert run(True) == run(False)
+
+
+def test_a_second_optimizer_the_scaler_skips_twice_is_read_unscaled():
+    # No explicit unscale_: scaler.step unscales each optimizer's gradients just before its step. The second
+    # optimizer's first weight gets an Inf at steps 5 and 6, so the scaler skips that optimizer twice in a row; its
+    # second weight's finite gradient is recorded as scaler.step left it, unscaled, on both steps (before, at the
+    # second skip it was read at the first optimizer's step, still scaled).
+    torch.manual_seed(0)
+    model = Three()
+    first = torch.optim.SGD(model.a.parameters(), lr=1e-2)
+    second = torch.optim.SGD([model.b.weight, model.c.weight], lr=1e-2)
+    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None,
+                               scaler=scaler)
+    torch.manual_seed(1)
+    wanted = []
+    for step in range(10):
+        first.zero_grad()
+        second.zero_grad()
+        scaler.scale(model.c(model.b(model.a(torch.randn(8, 4)))).pow(2).mean()).backward()
+        if step in (5, 6):
+            model.b.weight.grad.view(-1)[0] = float("inf")
+        scaler.step(first)
+        scaler.step(second)
+        wanted.append(float(torch.linalg.vector_norm(model.c.weight.grad)))
+        scaler.update()
+    session.close()
+    records = _records(sink)
+    assert [r["grad_norms"]["c.weight"] for r in records] == pytest.approx(wanted, rel=1e-6)
+
+
+def test_a_later_optimizer_observed_again_makes_no_device_index_after_warm_up(world1, monkeypatch):
+    torch.manual_seed(0)
+    model = Three()
+    first = torch.optim.SGD([*model.a.parameters()], lr=0.1)
+    second = torch.optim.SGD([*model.b.parameters(), *model.c.parameters()], lr=0.1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        session = tensorquill.init(model, run_id="g2r", sink=tensorquill.MemorySink(), replica_group=world1,
+                                   heartbeat_seconds=None, stack_seconds=None, every=2, replica_every=1)
+    made, real = None, torch.tensor
+    for i in range(8):
+        if i == 4:
+            made, real = _count_device_tensors(monkeypatch)
+        model.c(model.b(model.a(torch.randn(8, 4)))).pow(2).mean().backward()
+        first.step()
+        second.step()
+        first.zero_grad()
+        second.zero_grad()
+    monkeypatch.setattr(torch, "tensor", real)
+    session.close()
+    assert made == []
