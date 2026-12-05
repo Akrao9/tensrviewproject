@@ -5,6 +5,7 @@ mod differs_and_races;
 mod folder_replay;
 mod matrix;
 mod review2;
+mod review5;
 mod round3;
 mod round4;
 mod row_comparison;
