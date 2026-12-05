@@ -117,14 +117,14 @@ def test_a_second_writer_with_an_endpoint_starts_no_sender_and_no_heartbeat(here
     options = {"endpoint": NOWHERE} if given == "endpoint=" else {}
     if given == "TENSORQUILL_ENDPOINT":
         monkeypatch.setenv("TENSORQUILL_ENDPOINT", NOWHERE)
-    before = _stream_threads()
+    before = set(threading.enumerate())  # as in the test of a writer with no file of its own, below
     two, said_two, model_two, caught = _init("same", **options)
     try:
         pid_file = Path("tensorquill-out") / f"same.rank0.{os.getpid()}.jsonl"
         assert two._sink.path == pid_file
         assert type(two._sink) is tensorquill.JsonlSink, type(two._sink)
         assert not _streams(two)
-        assert _stream_threads() == before == {"flight": 0, "heartbeat": 0}
+        assert _new_stream_threads(before) == {"flight": 0, "heartbeat": 0}
         # Two statements at init: the sink's (which file, and why), and the stream's (nothing of
         # the file is streamed). The stream's points where the sink's does (`init`'s caller, or the
         # `torch.compiler.disable` frame around `init`, as every warning of `init` does).
@@ -252,7 +252,9 @@ def test_a_second_writer_that_cannot_open_a_file_of_its_own_writes_the_first_unl
         return real(self, path)
 
     monkeypatch.setattr(_sink.JsonlSink, "_open", no_file_of_its_own)
-    before = _stream_threads()
+    # Only the threads this start makes are counted: the sender thread of the test before can still be ending
+    # (it was, in 1 run of 10 and 2 of 7 on a busy Apple M1 Pro on Dec 5, 2026, when all threads were counted).
+    before = set(threading.enumerate())
     two, said_two, model_two, _ = _init("same", endpoint=NOWHERE)
     try:
         assert two._sink.path == Path("tensorquill-out") / "same.rank0.jsonl"
@@ -260,7 +262,7 @@ def test_a_second_writer_that_cannot_open_a_file_of_its_own_writes_the_first_unl
         assert two._sink.shared_with_another is True and two._sink.other_writer is None
         assert not two._sink.locked
         assert not _streams(two)
-        assert _stream_threads() == before == {"flight": 0, "heartbeat": 0}
+        assert _new_stream_threads(before) == {"flight": 0, "heartbeat": 0}
         assert said_one == [] and len(said_two) == 2, said_two
         assert "held by another writer" in said_two[0] and "could not open a file of its own" in said_two[0]
         assert "nothing of it is streamed" in said_two[1] and "same.rank0.jsonl" in said_two[1]
