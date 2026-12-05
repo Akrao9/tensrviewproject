@@ -10,6 +10,7 @@ mod attempt_order;
 mod finished_run_state;
 mod key_columns;
 mod liveness_reason;
+mod proof;
 mod rank_limit;
 mod refusals_in_a_row;
 mod refused_after_restart;

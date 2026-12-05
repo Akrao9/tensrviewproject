@@ -61,6 +61,29 @@ pub async fn start(root: &Path) -> TestServer {
     }
 }
 
+/// A server in this process, storing under `root`, with `config` (lane S2: a test that holds rows in the buffer).
+pub async fn start_with(root: &Path, config: IngestConfig) -> TestServer {
+    let store = LocalFileSystem::new_with_prefix(root).unwrap();
+    let ingest = Ingest::new(Storage::new(Arc::new(store), "".into()), config);
+    ingest.spawn_flusher();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = ingest.clone();
+    tokio::spawn(async move {
+        serve(listener, served, None, None, async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    TestServer {
+        address,
+        ingest,
+        _stop: stop,
+    }
+}
+
 /// One open `DoPut` stream.
 pub struct Put {
     run_id: String,
@@ -117,6 +140,20 @@ impl Put {
         // Each encoder starts with a schema message; the stream already has one.
         for mut message in encoded.into_iter().skip(1) {
             message.app_metadata = metadata.clone().into();
+            let _ = self.messages.send(Ok(message));
+        }
+    }
+
+    /// Sends one batch with `metadata` as its `app_metadata`, whatever it holds (lane S2: version 3 batches).
+    pub async fn send_meta(&mut self, batch: RecordBatch, metadata: &str) {
+        let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new()
+            .with_max_flight_data_size(usize::MAX)
+            .build(futures::stream::iter([Ok(batch)]))
+            .try_collect()
+            .await
+            .unwrap();
+        for mut message in encoded.into_iter().skip(1) {
+            message.app_metadata = metadata.to_string().into();
             let _ = self.messages.send(Ok(message));
         }
     }

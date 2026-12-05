@@ -1,0 +1,5 @@
+//! Lane S2 (Dec 2026): the proof on the drop path and the new acknowledgement. Each module's own doc says which
+//! rule of the wave-1 contract its tests hold.
+
+mod support;
+mod v3_batches;
