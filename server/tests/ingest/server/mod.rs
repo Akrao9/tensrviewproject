@@ -718,6 +718,7 @@ mod ledger_once;
 mod limits;
 mod memory_bounds;
 mod reports;
+mod review6_store;
 mod round3_store;
 mod round5_store;
 mod store_writes;

@@ -7,6 +7,7 @@ mod matrix;
 mod refusal_offsets;
 mod review2;
 mod review5;
+mod review6;
 mod round3;
 mod round4;
 mod row_comparison;
