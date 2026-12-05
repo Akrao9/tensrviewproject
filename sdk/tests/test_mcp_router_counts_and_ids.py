@@ -9,8 +9,9 @@
    evidence holds a sample at. A negative count refuses its router from that record on (Dec 4, 2026),
    by the judge's rule (`evidence.routers_refused`), in the evidence and the series alike, and the series
    says why it ends there.
-2. One rule says what a JSON-RPC id is (a string, or a finite number that is not a bool), so a
-   reply of any kind echoes exactly the ids a normal reply carries, and null otherwise.
+2. (Until Dec 4, 2026) one rule said what a JSON-RPC id is, so a reply of any kind echoed exactly the ids
+   a normal reply carries. The MCP SDK reads and echoes ids since the server moved onto it, and the tests of
+   that rule went with the hand-written transport.
 
 They need what the SDK needs.
 """
@@ -258,57 +259,3 @@ def test_records_that_changed_after_the_file_are_still_said_to_differ(tmp_path):
     answer = json.loads(_ask(mcp_server.Source(report, records=capture))["content"][0]["text"])
     assert answer["steps"] == list(range(STEPS - 1))
     assert "differ from what it judged" in answer["evidence_file"]
-
-
-# --- 2. One rule for a JSON-RPC id ----------------------------------------------------------
-
-IDS = {
-    "a string": ("s", "s"), "an empty string": ("", ""), "an integer": (1, 1), "zero": (0, 0), "a negative": (-3, -3),
-    "a fraction": (1.5, 1.5), "an integer too large for a float": (10**400, 10**400),
-    "true": (True, None), "false": (False, None), "null": (None, None), "a list": ([1], None), "an object": ({"a": 1}, None),
-}
-
-
-def _reply(source: mcp_server.Source, message: dict) -> dict:
-    return json.loads(mcp_server.handle_line(source, json.dumps(message).encode()))
-
-
-@pytest.fixture
-def source(tmp_path):
-    return mcp_server.Source(_write(tmp_path / "r.jsonl", _records(GOOD, ())))
-
-
-@pytest.mark.parametrize("given, echoed", list(IDS.values()), ids=list(IDS))
-def test_every_reply_echoes_the_ids_a_normal_reply_carries(source, monkeypatch, given, echoed):
-    """A ping (the main check in `handle`), a request with no method, a failure inside `handle`,
-    and a reply that is not strict JSON: all four carry the same id, null for one that is not a
-    string or a finite number that is not a bool."""
-    ping = _reply(source, {"jsonrpc": "2.0", "id": given, "method": "ping"})
-    assert ping["id"] == echoed and ("result" in ping) == (echoed is not None)
-    assert _reply(source, {"jsonrpc": "2.0", "id": given})["id"] == echoed
-
-    def broken(source, message):
-        raise RuntimeError("inside")
-
-    monkeypatch.setattr(mcp_server, "handle", broken)
-    failed = _reply(source, {"jsonrpc": "2.0", "id": given, "method": "ping"})
-    assert failed["id"] == echoed and failed["error"]["code"] == -32603
-    monkeypatch.setattr(mcp_server, "handle", lambda source, message: {"jsonrpc": "2.0", "id": message.get("id"),
-                                                                        "result": {"x": float("nan")}})
-    unstrict = _reply(source, {"jsonrpc": "2.0", "id": given, "method": "ping"})
-    assert unstrict["id"] == echoed and unstrict["error"]["code"] == -32603
-
-
-@pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity"])
-def test_an_id_that_is_no_json_number_is_null_in_every_reply(source, monkeypatch, text):
-    """Python's JSON reader takes NaN and Infinity, which no reply can carry."""
-    for line in (f'{{"jsonrpc": "2.0", "id": {text}, "method": "ping"}}', f'{{"jsonrpc": "2.0", "id": {text}}}'):
-        assert json.loads(mcp_server.handle_line(source, line.encode()))["id"] is None
-    monkeypatch.setattr(mcp_server, "handle", lambda source, message: 1 / 0)
-    line = f'{{"jsonrpc": "2.0", "id": {text}, "method": "ping"}}'
-    assert json.loads(mcp_server.handle_line(source, line.encode()))["id"] is None
-
-
-def test_the_rule_is_the_one_helper():
-    assert all(mcp_server._is_request_id(given) == (echoed is not None) for given, echoed in IDS.values())
-    assert not any(mcp_server._is_request_id(v) for v in (float("nan"), float("inf"), float("-inf")))

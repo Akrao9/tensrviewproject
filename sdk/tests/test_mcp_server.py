@@ -18,8 +18,10 @@ What these tests hold it to:
   and the server answers the next request.
 
 Only the last test needs `pyarrow` and the server binary; it is skipped without them. Its ranks'
-reports are the judge's, written beside a server started through `python -m tensorquill serve`. The
-rest need what the SDK needs.
+reports are the judge's, written beside a server started through `python -m tensorquill serve`.
+Every test that starts a server needs the `mcp` package (the server runs on the MCP SDK since
+Dec 4, 2026; `Client` skips without it, here and in the files that import it); the tests of `fit`
+and of the instructions need what the SDK needs.
 """
 
 from __future__ import annotations
@@ -69,6 +71,9 @@ class Client:
     WAIT = 60
 
     def __init__(self, path: Path, *options: str, cwd: Path, log: Path) -> None:
+        # The server runs on the MCP Python SDK since Dec 4, 2026: without the `mcp` extra it exits with code 2,
+        # so every test that starts one (here and in the files that import this class) is skipped without it.
+        pytest.importorskip("mcp")
         self.log = log.open("wb")  # a pipe nobody reads would block the server once it fills
         self.process = subprocess.Popen(
             [sys.executable, "-m", "tensorquill.mcp_server", str(path), *options],
@@ -97,7 +102,8 @@ class Client:
         assert line.endswith(b"\n") and b"\n" not in line[:-1]
         assert len(line) <= mcp_server.MAX_ANSWER_BYTES, f"a reply of {len(line)} bytes"
         self.largest = max(self.largest, len(line))
-        return json.loads(line.decode("ascii"), parse_constant=_no_constants)
+        # UTF-8 since the SDK writes the lines (Dec 4, 2026); the hand-written server escaped every other character.
+        return json.loads(line.decode("utf-8"), parse_constant=_no_constants)
 
     def request(self, method: str, params: dict | None = None) -> dict:
         self.last_id += 1
@@ -107,7 +113,7 @@ class Client:
         assert reply["jsonrpc"] == "2.0" and reply["id"] == self.last_id
         return reply
 
-    def initialize(self, version: str = mcp_server.PROTOCOL_VERSION) -> dict:
+    def initialize(self, version: str = "2025-06-18") -> dict:
         result = self.request("initialize", {
             "protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "test", "version": "0"},
         })["result"]
@@ -307,15 +313,17 @@ def test_the_tool_list_is_exactly_the_six_read_only_tools(start, tmp_path):
     assert client.close() == 0
 
 
+# Through the server since it moved onto the MCP SDK (Dec 4, 2026), which negotiates: every handshake revision it
+# knows is the client's, 2025-11-25 is new, and the answer to an unknown one is its newest, 2025-11-25 (it was
+# 2025-06-18). `initialize` with no protocolVersion, answered 2025-06-18 before, is the SDK's to refuse.
 @pytest.mark.parametrize("asked, given", [
-    ("2025-06-18", "2025-06-18"), ("2025-03-26", "2025-03-26"), ("2024-11-05", "2024-11-05"),
-    ("2099-01-01", "2025-06-18"), (None, "2025-06-18"),
+    ("2025-11-25", "2025-11-25"), ("2025-06-18", "2025-06-18"), ("2025-03-26", "2025-03-26"), ("2024-11-05", "2024-11-05"),
+    ("2099-01-01", "2025-11-25"),
 ])
-def test_the_protocol_version_is_the_clients_when_known_and_this_servers_otherwise(asked, given):
-    params = {"capabilities": {}, **({"protocolVersion": asked} if asked else {})}
-    line = json.dumps({"jsonrpc": "2.0", "id": "a", "method": "initialize", "params": params}).encode()
-    reply = json.loads(mcp_server.handle_line(mcp_server.Source("absent"), line))
-    assert reply["id"] == "a" and reply["result"]["protocolVersion"] == given
+def test_the_protocol_version_is_the_clients_when_known_and_this_servers_otherwise(asked, given, start, tmp_path):
+    client = start(tmp_path / "absent.jsonl", hello=False)
+    assert client.initialize(asked)["protocolVersion"] == given
+    assert client.close() == 0
 
 
 def test_the_module_can_only_read():
@@ -324,8 +332,9 @@ def test_the_module_can_only_read():
     for word in ("subprocess", "socket", "urllib", "http", "write_text", "write_bytes", "write_evidence",
                  "os.replace", "os.remove", "os.system", "unlink", "rmtree", "mkdir", "Popen", "watch(", "export_rerun",
                  "detectors=", "flight_recorder=str", "open("):
-        assert word not in text.replace("os.fdopen(", "").replace(".open(", "").replace("def open(", ""), word
-    assert text.count("os.fdopen(") == 1  # the reply stream itself
+        assert word not in text.replace(".open(", "").replace("def open(", ""), word
+    # The reply stream is the MCP SDK's since Dec 4, 2026 (its stdio transport): the module opens none of its own.
+    assert "fdopen" not in text and "dup2" not in text
 
 
 def test_a_session_changes_no_file(start, store, tmp_path):
@@ -782,18 +791,16 @@ def test_bad_requests_get_clear_errors_and_the_server_keeps_answering(start, tmp
     wrong = client.error("get_incident", id="grad_spike@41")
     assert "no incident has the id 'grad_spike@41'" in wrong and listed["incidents"][0]["id"] in wrong
 
-    # Lines that are not requests: each gets the JSON-RPC error for it, or silence for a notification.
-    for line, code in ((b"{not json", -32700), (b'"text"', -32600), (b"[]", -32600), (b'{"jsonrpc":"2.0","id":null,"method":"ping"}', -32600),
-                       (b'{"id":5,"method":"ping"}', -32600), (b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":[]}', -32602)):
+    # Lines that are not requests, a notification, a reply to nothing, an empty line and a batch: since the server
+    # moved onto the MCP SDK (Dec 4, 2026) none of them is answered (the hand-written server answered the first six
+    # with -32700, -32600 or -32602 and the batch with a list), and the server goes on.
+    for line in (b"{not json", b'"text"', b"[]", b'{"jsonrpc":"2.0","id":null,"method":"ping"}', b'{"id":5,"method":"ping"}',
+                 b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":[]}',
+                 b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}',
+                 b'{"jsonrpc":"2.0","id":7,"result":{}}', b"",
+                 b'[{"jsonrpc":"2.0","id":8,"method":"ping"},{"jsonrpc":"2.0","id":9,"method":"nothing"}]'):
         client.send_line(line)
-        assert client.read()["error"]["code"] == code, line
-    client.send_line(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}')
-    client.send_line(b'{"jsonrpc":"2.0","id":7,"result":{}}')  # a reply to a request this server never sent
-    client.send_line(b"")
-    client.send_line(b'[{"jsonrpc":"2.0","id":8,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},'
-                     b'{"jsonrpc":"2.0","id":9,"method":"nothing"}]')
-    batch = client.read()  # the first thing said since: nothing answered the three lines before it
-    assert [(reply["id"], "result" in reply) for reply in batch] == [(8, True), (9, False)]
+    assert client.request("ping") == {"jsonrpc": "2.0", "id": client.last_id, "result": {}}  # the first thing said since
 
     assert client.call("list_incidents")["incident_count"] == listed["incident_count"]
     assert client.process.poll() is None and client.close() == 0

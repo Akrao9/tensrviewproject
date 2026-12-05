@@ -42,6 +42,9 @@ huggingface = ["transformers>=4.46", "accelerate>=1.0"]
 flight = ["pyarrow>=17"]
 # NVML readings for `init(..., system=True)`: temperature, clocks, power, ECC, throttling, Xid.
 nvml = ["nvidia-ml-py"]
+# The MCP server (`tensorquill-mcp`) runs on the MCP Python SDK. The 2.3 line is the last that allows Python 3.10;
+# read the next release before raising the bound.
+mcp = ["mcp>=2.3.0,<2.4"]
 
 [project.scripts]
 tensorquill = "tensorquill.evidence:main"

@@ -50,6 +50,9 @@ def _with_the_sdks_client(mode: str, cwd: Path) -> dict:
         async with Client(server, mode=mode) as client:
             seen["version"] = client.protocol_version
             seen["instructions"] = client.instructions
+            if mode != "auto":  # a client pinned to a revision makes up its discovery result: ask for the real one
+                assert seen["instructions"] is None
+                seen["instructions"] = (await client.session.send_discover(mode))["instructions"]
             listed = await client.list_tools()
             seen["tools"] = [tool.model_dump(by_alias=True, mode="json", exclude_none=True) for tool in listed.tools]
             for params, _ in _calls():

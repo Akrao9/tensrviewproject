@@ -23,6 +23,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tensorquill import __version__, mcp_server
 
 from test_mcp_server import child_env
@@ -73,7 +75,9 @@ def test_call_tool_answers_each_call_of_the_fixture_as_written():
 
 def test_the_server_answers_the_fixture_over_its_standard_input_and_output(tmp_path):
     """Each request sent once the one before it is answered, `notifications/initialized` after `initialize`;
-    every reply read back as JSON and compared whole with the fixture's."""
+    every reply read back as JSON and compared whole with the fixture's. Needs the `mcp` package since the server
+    runs on the MCP SDK (Dec 4, 2026); it passed on the hand-written server before."""
+    pytest.importorskip("mcp")
     log = (tmp_path / "server.log").open("wb")
     process = subprocess.Popen([sys.executable, "-m", "tensorquill.mcp_server", str(CAPTURE)], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=log, cwd=tmp_path, env=child_env())

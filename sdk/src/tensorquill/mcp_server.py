@@ -25,10 +25,12 @@ run. An answer is at most `MAX_ANSWER_BYTES` long: a series is thinned to `DEFAU
 points with the stride reported, and anything else that is too long is cut, with a note of
 where.
 
-The part of the protocol the server needs is written out here, so that the SDK needs no
-package beyond `torch`: JSON-RPC 2.0, one message a line, with `initialize`,
-`notifications/initialized`, `ping`, `tools/list` and `tools/call`, as revision 2025-06-18
-of the Model Context Protocol specifies them.
+The protocol is the MCP Python SDK's, since Dec 4, 2026: its low-level `Server` over stdio, from the
+`mcp` extra (`pip install 'tensorquill[mcp]'`), imported only when the server starts. One process
+answers `initialize` for the handshake revisions up to 2025-11-25 and the 2026-07-28 revision, which
+has no handshake. This module gives it the tool list and the answers (`TOOLS`, `call_tool`), which
+need no package beyond `torch`: the module imports without `mcp`, and without it the server says so
+in one line and exits with code 2.
 """
 
 from __future__ import annotations
@@ -38,7 +40,6 @@ import copy
 import difflib
 import json
 import math
-import os
 import statistics
 import sys
 import traceback
@@ -89,10 +90,6 @@ from .evidence import (
 )
 
 SERVER_NAME = "tensorquill"
-# The revision this file follows, and the older ones whose `initialize`, `ping`, `tools/list`
-# and `tools/call` are the same. A client that asks for any other gets PROTOCOL_VERSION back.
-PROTOCOL_VERSION = "2025-06-18"
-SUPPORTED_PROTOCOL_VERSIONS = (PROTOCOL_VERSION, "2025-03-26", "2024-11-05")
 
 MAX_ANSWER_BYTES = 50_000  # one whole reply line, so a long run cannot flood an agent's context
 DEFAULT_POINTS = 200
@@ -2663,150 +2660,86 @@ def call_tool(source: Source, request_id: Any, params: Mapping[str, Any]) -> dic
         return _tool_reply(request_id, text, True)
 
 
-def _is_request_id(value: Any) -> bool:
-    """Whether `value` is an id a reply carries: a string, or a finite number that is not a bool.
-    JSON-RPC 2.0 allows a number with a fraction (it SHOULD NOT have one) and allows null, which
-    MCP forbids and this server refuses; NaN and Infinity, which Python's JSON reader takes, are no
-    JSON, so no reply could carry them. The one rule of `handle`'s check and of every error reply
-    that echoes an id (wave AP, AO-05: those took a bool and dropped a fraction)."""
-    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-        return False
-    return not isinstance(value, float) or math.isfinite(value)  # never `isfinite` of an int: 10**400 raises
-
-
 def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def handle(source: Source, message: Any) -> dict[str, Any] | None:
-    """The reply to one JSON-RPC message, or None for a notification or a client's own reply."""
+def handle_line(source: Source, line: bytes) -> bytes:
+    """For tests: the reply line to one request line, as the server answers `tools/list` and `tools/call`,
+    through the same `TOOLS` and `call_tool`, with nothing of the protocol around them (no `initialize`, no
+    `ping`, no batch, no notification: those are the MCP SDK's since Dec 4, 2026). Any other method is
+    answered "Method not found". It needs no MCP package, so the tests of the answers run without one."""
+    try:
+        message = _json_loads(line.decode("utf-8"))
+    except ValueError as error:
+        return _line(_error(None, PARSE_ERROR, f"Parse error: the line is not JSON ({error})."))
     if not isinstance(message, dict):
-        return _error(None, INVALID_REQUEST, "A message must be a JSON object.")
-    request_id = message.get("id")
-    has_id = "id" in message
-    method = message.get("method")
-    if not isinstance(method, str):
-        if has_id and ("result" in message or "error" in message):
-            return None  # a reply to a request; this server sends none
-        return _error(request_id if _is_request_id(request_id) else None, INVALID_REQUEST, "A request needs a `method`.")
-    if not has_id:
-        return None  # a notification, `notifications/initialized` among them: never answered
-    if not _is_request_id(request_id):
-        return _error(None, INVALID_REQUEST, "A request's `id` must be a string or a finite number.")
-    if message.get("jsonrpc") != "2.0":
-        return _error(request_id, INVALID_REQUEST, 'A request needs "jsonrpc": "2.0".')
+        return _line(_error(None, INVALID_REQUEST, "A message must be a JSON object."))
+    request_id, method = message.get("id"), message.get("method")
     params = message.get("params")
     if params is None:
         params = {}
     if not isinstance(params, dict):
-        return _error(request_id, INVALID_PARAMS, "`params` must be an object.")
-    if method == "initialize":
-        asked = params.get("protocolVersion")
-        return {"jsonrpc": "2.0", "id": request_id, "result": {
-            "protocolVersion": asked if asked in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION,
-            "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": SERVER_NAME, "title": "TensorQuill evidence (read-only)", "version": __version__},
-            "instructions": INSTRUCTIONS,
-        }}
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": request_id, "result": {}}
+        return _line(_error(request_id, INVALID_PARAMS, "`params` must be an object."))
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": list(TOOLS)}}
+        return _line({"jsonrpc": "2.0", "id": request_id, "result": {"tools": list(TOOLS)}})
     if method == "tools/call":
-        return call_tool(source, request_id, params)
-    return _error(request_id, METHOD_NOT_FOUND, f"Method not found: {method}. This server has initialize, ping, tools/list and tools/call.")
+        return _line(call_tool(source, request_id, params))
+    return _line(_error(request_id, METHOD_NOT_FOUND, f"Method not found: {method}. handle_line has tools/list and tools/call."))
 
 
-def _fits_line(line: bytes) -> bool:
-    return len(line) + 1 <= MAX_ANSWER_BYTES  # the newline is part of the reply line
+# --- The server, on the MCP Python SDK --------------------------------------------------------
+
+NEEDS_PACKAGE = "tensorquill: the MCP server needs the mcp package: pip install 'tensorquill[mcp]'"
 
 
-def _cut_to_fit(text: str, build: Callable[[str], dict[str, Any]]) -> bytes | None:
-    """The line of `build(text)` with `text` cut, and marked cut, until the line fits; None when
-    not even an empty text fits. Measured on the line as written, where a character outside
-    ASCII is six or twelve bytes."""
-    if _fits_line(line := _line(build(text))):
-        return line
-    low, high = 0, len(text)  # `low` characters and the mark fit, `high` do not (or are the whole)
-    if not _fits_line(_line(build(" …"))):
-        return None
-    while high - low > 1:
-        middle = (low + high) // 2
-        if _fits_line(_line(build(text[:middle] + " …"))):
-            low = middle
-        else:
-            high = middle
-    return _line(build(text[:low] + " …"))
+def _sdk_server(source: Source) -> Any:
+    """The SDK's low-level `Server` with the two handlers this server has: `tools/list` gives `TOOLS` as
+    written, and `tools/call` gives `call_tool`'s text, or its protocol error (an unknown tool) as the
+    same code and message. The SDK serves `initialize`, `server/discover`, `ping` and the revisions; a tool's
+    answer is text only (no structured content, no output schema). `call_tool` runs in a worker thread, one
+    call at a time, so a long read does not hold up the SDK's own work on the connection. Raises ImportError
+    without the `mcp` package."""
+    import anyio
+    import anyio.to_thread
+    import mcp.types as types
+    from mcp.server.lowlevel import Server
+    from mcp.shared.exceptions import MCPError
+
+    tools = [types.Tool.model_validate(tool) for tool in TOOLS]
+    one_at_a_time = anyio.Lock()
+
+    async def list_tools(ctx: Any, params: Any) -> Any:
+        return types.ListToolsResult(tools=tools)
+
+    async def answer(ctx: Any, params: Any) -> Any:
+        asked = {"name": params.name, "arguments": params.arguments}
+        async with one_at_a_time:
+            reply = await anyio.to_thread.run_sync(call_tool, source, ctx.request_id, asked)
+        if "error" in reply:  # an unknown tool: cut as a tool's error is, since the message repeats the name asked for
+            raise MCPError(code=reply["error"]["code"], message=reply["error"]["message"][:4000])
+        result = reply["result"]
+        return types.CallToolResult(content=[types.TextContent(text=block["text"]) for block in result["content"]],
+                                    is_error=result["isError"])
+
+    return Server(SERVER_NAME, version=__version__, title="TensorQuill evidence (read-only)", instructions=INSTRUCTIONS,
+                  on_list_tools=list_tools, on_call_tool=answer)
 
 
-def _reply_line(reply: Any) -> bytes:
-    """One reply as its line, within `MAX_ANSWER_BYTES` whatever it holds (BUG-25, wave AO). A tool's
-    answer is already fitted (`fit`); what can still be too long is an error's or a tool error's
-    text, which is cut, and the request's id, which every reply carries: an answer that cannot fit
-    with its id says so to that id, and one that cannot fit any reply with it is said with no id,
-    as JSON-RPC answers a request whose id it could not read."""
-    if isinstance(reply, list):  # a batch: the cap is per answer
-        return b"[" + b",".join(_reply_line(item) for item in reply) + b"]"
-    try:
-        line = _line(reply)
-    except ValueError:  # a value strict JSON has no form for, which `_strict` did not see
-        traceback.print_exc(file=sys.stderr)
-        kept = reply.get("id") if isinstance(reply, dict) else None
-        reply = _error(kept if _is_request_id(kept) else None, -32603,
-                       "Internal error (the reply is not strict JSON). The server is still running.")
-        line = _line(reply)
-    if _fits_line(line):
-        return line
-    request_id = reply.get("id")
-    cut: bytes | None = None
-    if isinstance(reply.get("error"), dict) and isinstance(reply["error"].get("message"), str):
-        error = reply["error"]
-        cut = _cut_to_fit(error["message"], lambda text: {**reply, "error": {**error, "message": text}})
-    elif isinstance(reply.get("result"), dict) and reply["result"].get("isError") is True:
-        text = reply["result"]["content"][0]["text"]
-        cut = _cut_to_fit(text, lambda shown: _tool_reply(request_id, shown, True))
-    if cut is not None:
-        return cut
-    size = len(_line(request_id))
-    message = (f"The answer to this request is longer than {MAX_ANSWER_BYTES} bytes with its id, which is {size}"
-               " bytes as JSON. Send the request again with a shorter id.")
-    line = _line(_error(request_id, INVALID_REQUEST, message))
-    return line if _fits_line(line) else _line(_error(None, INVALID_REQUEST, message))
+def serve(source: Source) -> None:
+    """Serve `source` over this process's standard input and output until the input ends. While it serves,
+    the SDK points the descriptors of standard input and output at the null device and at standard error, so
+    nothing a library prints can reach the client. Raises ImportError without the `mcp` package."""
+    import anyio
+    from mcp.server.stdio import stdio_server
 
+    server = _sdk_server(source)
 
-def handle_line(source: Source, line: bytes) -> bytes | None:
-    """The reply line to one line of input, without its newline, or None when there is none. It is
-    at most `MAX_ANSWER_BYTES` long with its newline (`_reply_line`); a batch's, an answer each."""
-    try:
-        message = _json_loads(line.decode("utf-8"))
-    except ValueError as error:
-        return _reply_line(_error(None, PARSE_ERROR, f"Parse error: the line is not JSON ({error})."))
-    try:
-        if isinstance(message, list):  # a batch, which revision 2025-03-26 lets a client send (the cap is per answer)
-            if not message:
-                return _reply_line(_error(None, INVALID_REQUEST, "An empty batch."))
-            replies = [reply for reply in (handle(source, item) for item in message) if reply is not None]
-            return _reply_line(replies) if replies else None
-        reply = handle(source, message)
-    except (Exception, SystemExit) as error:
-        traceback.print_exc(file=sys.stderr)
-        request_id = message.get("id") if isinstance(message, dict) and _is_request_id(message.get("id")) else None
-        reply = _error(request_id, -32603, f"Internal error ({type(error).__name__}). The server is still running.")
-    return _reply_line(reply) if reply is not None else None
+    async def run() -> None:
+        async with stdio_server() as (read, write):
+            await server.run(read, write, server.create_initialization_options())
 
-
-def serve(source: Source, reader: Any, writer: Any) -> None:
-    """Answer requests from `reader`, a line each, on `writer`, until `reader` ends."""
-    while True:
-        line = reader.readline()
-        if not line:
-            return
-        if not line.strip():
-            continue
-        reply = handle_line(source, line)
-        if reply is not None:
-            writer.write(reply + b"\n")
-            writer.flush()
+    anyio.run(run)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2814,7 +2747,7 @@ def main(argv: list[str] | None = None) -> None:
         # The installed command (`tensorquill-mcp`) names itself; the module run with -m is named here.
         prog=None if Path(sys.argv[0]).name.startswith("tensorquill-mcp") else "python -m tensorquill.mcp_server",
         description="A read-only MCP server (stdio) over one run's TensorQuill evidence, and the runs kept beside it: "
-        "six tools, no write action.",
+        "six tools, no write action. Needs the mcp package (pip install 'tensorquill[mcp]').",
     )
     parser.add_argument(
         "path", type=Path,
@@ -2832,16 +2765,13 @@ def main(argv: list[str] | None = None) -> None:
         "PATH is in, or the runs/ folder of the store for a run folder)",
     )
     args = parser.parse_args(argv)
-    # Only protocol messages may reach the client: anything a library prints goes to stderr.
-    reader, writer = sys.stdin.buffer, sys.stdout.buffer
     try:
-        writer = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
-        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-    except (OSError, ValueError, AttributeError):
-        pass
-    sys.stdout = sys.stderr
+        import mcp.server.lowlevel  # noqa: F401  (only to fail here, in one line, when the package is missing)
+    except ImportError:
+        print(NEEDS_PACKAGE, file=sys.stderr)
+        raise SystemExit(2) from None
     try:
-        serve(Source(args.path, args.records, args.runs), reader, writer)
+        serve(Source(args.path, args.records, args.runs))
     except (BrokenPipeError, KeyboardInterrupt):
         pass
 

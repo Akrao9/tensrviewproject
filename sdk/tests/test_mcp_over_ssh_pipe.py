@@ -19,7 +19,8 @@ What these tests hold:
 - the same text on standard error leaves the protocol untouched.
 
 The first test needs `pyarrow` and the server binary and is skipped without them; the rest
-read a capture file and need what the SDK needs.
+read a capture file. Every test needs the `mcp` package (the server runs on the MCP SDK since
+Dec 4, 2026) and is skipped without it.
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ from pathlib import Path
 import pytest
 
 from tensorquill import evidence as ev
-from tensorquill import mcp_server
 
 from test_mcp_server import TOOLS, Client, child_env, dense, write_capture
 
@@ -58,6 +58,7 @@ class Remote(Client):
     included. `read` holds every line to be strict JSON within the cap; `raw` reads a line as it came."""
 
     def __init__(self, line: str, *, cwd: Path, log: Path) -> None:
+        pytest.importorskip("mcp")  # the server runs on the MCP SDK since Dec 4, 2026, and exits with code 2 without it
         self.log = log.open("wb")
         self.log_path = log
         self.process = subprocess.Popen(
@@ -99,7 +100,7 @@ def remote(tmp_path):
 
 def hello() -> bytes:
     return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": mcp_server.PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "test", "version": "0"},
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"},
     }}).encode()
 
 
@@ -156,7 +157,7 @@ def test_all_six_tools_answer_through_a_plain_pipe_on_a_real_store(remote, store
     client = remote(server_line(store))
     # The first line the client reads is the reply to `initialize`: the server prints nothing before it.
     started = client.initialize()
-    assert started["serverInfo"]["name"] == "tensorquill" and started["protocolVersion"] == mcp_server.PROTOCOL_VERSION
+    assert started["serverInfo"]["name"] == "tensorquill" and started["protocolVersion"] == "2025-06-18"
     assert [tool["name"] for tool in client.request("tools/list")["result"]["tools"]] == TOOLS
 
     listed = client.call("list_incidents")
