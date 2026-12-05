@@ -367,3 +367,105 @@ def test_a_zero_grad_not_from_main_grad_is_not_named_so():
     records = [r for r in sink.records if "step" in r]
     assert records[-1]["grad_norms"]["unused.weight"] == 0.0
     _healthy(records)
+
+
+# ---- Megatron-LM's distributed optimizer (Dec 5, 2026) -----------------------------------------------------------
+# Under `--use-distributed-optimizer` the gradient sync is a reduce-scatter: only this rank's shard of the buffer is
+# reduced, the rest is this rank's own gradient (`param_and_grad_buffer.py` lines 772-786 at `4b11b8168`). Megatron's
+# own gradient norm is taken over each rank's reduced shard and summed across the ranks of the optimizer
+# (`get_grad_stats_parallel_group` in `distrib_optimizer.py`): a per-parameter norm would need that collective. The
+# optimizer marks only 16-bit weights `main_param_sharded` (lines 620 and 965); a float32 weight carries no mark, and
+# its `main_grad` was read as if it were the gradient. Now, where the distributed optimizer is known to be in use
+# (the model given to `init` is the wrapper whose `ddp_config.use_distributed_optimizer` is True, or any weight of
+# the session is marked), no weight's `main_grad` is read: each is named with why. Not run on Megatron (CUDA).
+
+MIXED = ("its gradient is in main_grad, and Megatron-LM's distributed optimizer is in use, whose gradient sync "
+         "reduces only this rank's shard of the buffer: main_grad mixes reduced gradients and this rank's own, so "
+         "its norm is not the gradient's")
+
+
+class Wrapped(nn.Module):
+    """A stand-in for Megatron's DistributedDataParallel: the model under `module`, and its `ddp_config`."""
+
+    def __init__(self, module: nn.Module, distributed: bool) -> None:
+        super().__init__()
+        self.module = module
+        self.ddp_config = type("Config", (), {"use_distributed_optimizer": distributed})()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.module(x)
+
+
+def test_float32_weights_under_the_distributed_optimizer_are_named_not_read():
+    model = Wrapped(_net(), distributed=True)
+    flat = _megatron_buffer(model.parameters())
+    records, said = _train(model, flat)
+    assert all(r["grad_norms"] == {} and r["grad_norm"] is None for r in records)
+    named = {name: (r["step"], why) for r in records for name, why in (r.get("grads_not_read") or {}).items()}
+    assert named == {f"module.{name}": (0, MIXED) for name in TRAINED + UNUSED}
+    evidence = build_evidence(records)
+    assert evidence["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert evidence["run_state"]["state"] == "degraded"
+    assert said == []
+
+
+def test_a_float32_weight_beside_a_marked_one_is_named_not_read():
+    # b is marked (a 16-bit weight there); a and c carry no mark, as float32 weights do: none is read.
+    model = _net()
+    flat = _megatron_buffer(model.parameters(), main_grad=lambda p, view: view)
+    for p in model.b.parameters():
+        p.main_param_sharded = True
+    records, said = _train(model, flat)
+    assert all(r["grad_norms"] == {} for r in records)
+    named = {name: why for r in records for name, why in (r.get("grads_not_read") or {}).items()}
+    sharded = ("its gradient is in main_grad, which Megatron-LM's distributed optimizer reduces only in this rank's "
+               "shard")
+    assert named == {**{name: MIXED for name in TRAINED + UNUSED if not name.startswith("b.")},
+                     "b.weight": sharded, "b.bias": sharded}
+    assert build_evidence(records)["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert said == []
+
+
+def test_the_wrapper_without_the_distributed_optimizer_is_read_as_before():
+    model = Wrapped(_net(), distributed=False)
+    flat = _megatron_buffer(model.parameters())
+    records, said = _train(model, flat)
+    reference = _reference()
+    for got, want in zip(records, reference):
+        assert {k.removeprefix("module."): v for k, v in got["grad_norms"].items() if k[7:] in TRAINED} == want["grad_norms"]
+    _healthy(records)
+    assert len(said) == 1
+
+
+def test_a_grad_that_is_there_is_still_read_under_the_distributed_optimizer():
+    # Only main_grad is refused: a .grad left where it is (no wrapper hook) is the gradient, read as before.
+    model = Wrapped(_net(), distributed=True)
+    for p in model.parameters():
+        p.main_grad = torch.zeros_like(p)
+    records, said = _train(model, None)
+    reference = _reference()
+    for got, want in zip(records, reference):
+        assert {k[7:]: v for k, v in got["grad_norms"].items()} == want["grad_norms"]
+    # The unused layer has no .grad, and its main_grad is not read.
+    named = {name: why for r in records for name, why in (r.get("grads_not_read") or {}).items()}
+    assert named == {f"module.{name}": MIXED for name in UNUSED}
+
+
+def test_every_reader_gives_the_distributed_optimizers_reason(tmp_path):
+    # build_evidence, a RankJudge fed in pieces, and the report a judge writes read back from the store: one entry,
+    # the same reason for each weight.
+    from tensorquill import evidence as ev
+    from test_judge_report import _read_back
+
+    model = Wrapped(_net(), distributed=True)
+    flat = _megatron_buffer(model.parameters())
+    records, _ = _train(model, flat)
+    want = [i for i in build_evidence(records).get("not_checked", []) if i["check"] == "gradients"]
+    assert len(want) == 1 and want[0]["reason"].count(MIXED) == len(TRAINED + UNUSED)
+    judge = ev.RankJudge(samples=False)
+    for i in range(0, len(records), 3):
+        assert judge.feed(records[i:i + 3]) == "ok"
+    assert [i for i in judge.evidence().get("not_checked", []) if i["check"] == "gradients"] == want
+    got, built, _ = _read_back(tmp_path, records)
+    assert [i for i in got.get("not_checked", []) if i["check"] == "gradients"] == want
+    assert got["kind_checks"]["grad_spike"]["value"] == built["kind_checks"]["grad_spike"]["value"] == "unavailable"

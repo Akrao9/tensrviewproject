@@ -1,0 +1,488 @@
+"""Each optimizer's parameters have their gradient norms read at that optimizer's own step.
+
+Before, gradients were read once a step, at the step of the optimizer that ends it (the lead, the first that
+ever stepped, `ends_step=`, or the scaler's update). A parameter only another optimizer steps, on a gradient made
+after that read and cleared before the next (a GAN's generator stepped after its critic), had no gradient norm
+and was named under `grads_not_read`; one whose gradient at the read was not the one its optimizer stepped on (a
+critic read at the generator's step under `ends_step=`, a head trained by a second loss in Lightning's manual
+optimization) was recorded with the wrong norm. Now the global optimizer step hooks read, at each optimizer's step,
+the parameters that optimizer holds, on the device, into the same step's record; the step still ends once, where
+it did. A parameter no optimizer seen stepping holds is read at the step's end, as before. An optimizer that steps
+several times in one step (`n_critic` critic steps before the generator ends the step) leaves its last read, as a
+second `record_grads()` in one step does. A parameter two optimizers hold keeps the later read that found a
+gradient.
+
+With `auto_step=False` the session learns which parameters an optimizer holds from the same global hooks, which
+fire whoever calls `optimizer.step()`, or from `init(optimizers=...)` for a stepper whose step fires none: an EMA
+target no known optimizer holds is then not named, as with automatic steps; with neither, whether an optimizer
+holds it stays not known. With several optimizers the drift check's observation of a step is completed after each
+later optimizer's step, for that optimizer's parameters, into the same record.
+
+All on the CPU (an Apple M1 Pro, Dec 5, 2026). No GPU, no real DDP.
+"""
+
+from __future__ import annotations
+
+import warnings
+from datetime import timedelta
+
+import pytest
+import torch
+from torch import nn
+
+import tensorquill
+from tensorquill import distributed as D
+from tensorquill.evidence import build_evidence
+
+STEPS = 16  # weight checks at steps 3, 7, 11 and 15 with weights=4
+
+
+def _norms(module: nn.Module, prefix: str) -> dict[str, float]:
+    return {f"{prefix}.{name}": float(torch.linalg.vector_norm(p.grad)) for name, p in module.named_parameters()
+            if p.grad is not None}
+
+
+def _records(sink: tensorquill.MemorySink) -> list[dict]:
+    return [r for r in sink.records if "step" in r]
+
+
+def _said(records: list[dict]) -> dict[str, str]:
+    return {name: why for r in records for name, why in (r.get("grads_not_read") or {}).items()}
+
+
+def _healthy(records: list[dict]) -> None:
+    assert _said(records) == {}
+    evidence = build_evidence(records)
+    assert evidence["kind_checks"]["grad_spike"]["value"] == "checked"
+    assert evidence["run_state"]["state"] == "healthy"
+
+
+def _read_as(record: dict, want: dict[str, float]) -> None:
+    got = {name: record["grad_norms"].get(name) for name in want}
+    assert got == pytest.approx(want, rel=1e-6), record["step"]
+
+
+class Gan(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.generator = nn.Sequential(nn.Linear(2, 8), nn.ReLU(), nn.Linear(8, 4))
+        self.critic = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 1))
+
+
+GENERATOR = ["generator.0.bias", "generator.0.weight", "generator.2.bias", "generator.2.weight"]
+CRITIC = ["critic.0.bias", "critic.0.weight", "critic.2.bias", "critic.2.weight"]
+
+
+def _gan(n_critic: int, iterations: int, *, ends_step: bool = False, compiled: bool = False):
+    """A GAN loop: n_critic critic steps, then one generator step whose backward also leaves gradients on the
+    critic, cleared after it. Returns the records and, for each optimizer step, which optimizer stepped and the
+    norms of the gradients it stepped on."""
+    torch.manual_seed(0)
+    model = Gan()
+    o_critic = torch.optim.Adam(model.critic.parameters(), lr=1e-3)
+    o_generator = torch.optim.Adam(model.generator.parameters(), lr=1e-3)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None,
+                               **({"ends_step": o_generator} if ends_step else {}))
+    generator, critic = model.generator, model.critic
+    if compiled:
+        # The critic only: its two calls an iteration take inputs of one shape. (Two submodules compiled apart run
+        # the capture's forward hook under two input shapes, which recompiles it, before and after this change.)
+        critic = torch.compile(model.critic, backend="aot_eager")
+    stepped: list[tuple[str, dict[str, float]]] = []
+    torch.manual_seed(1)
+    for _ in range(iterations):
+        for _ in range(n_critic):
+            fake = generator(torch.randn(8, 2)).detach()
+            (critic(fake).mean() - critic(torch.randn(8, 4)).mean()).backward()
+            stepped.append(("critic", _norms(model.critic, "critic")))
+            o_critic.step()
+            o_critic.zero_grad()
+        (-critic(generator(torch.randn(8, 2))).mean()).backward()
+        stepped.append(("generator", _norms(model.generator, "generator")))
+        o_generator.step()
+        o_generator.zero_grad()
+        o_critic.zero_grad()
+    session.close()
+    return _records(sink), stepped
+
+
+@pytest.mark.parametrize("n_critic", [1, 5])
+def test_a_gan_generator_is_read_at_its_own_step(n_critic):
+    # The critic leads: each critic step ends a step. The generator steps after it and its read is written on
+    # the step it follows, the iteration's last critic step; the critic's own norms are its step's.
+    records, stepped = _gan(n_critic, 4 if n_critic > 1 else STEPS)
+    critic_steps = [norms for who, norms in stepped if who == "critic"]
+    assert len(records) == len(critic_steps)
+    generator_reads = iter(norms for who, norms in stepped if who == "generator")
+    for i, (record, critic) in enumerate(zip(records, critic_steps)):
+        _read_as(record, critic)
+        if i % n_critic == n_critic - 1:
+            _read_as(record, next(generator_reads))
+        else:
+            assert not set(GENERATOR) & set(record["grad_norms"]), record["step"]
+    _healthy(records)
+
+
+@pytest.mark.parametrize("n_critic", [1, 5])
+def test_with_the_generator_ending_the_step_the_critic_keeps_its_last_read(n_critic):
+    # ends_step=generator: one step an iteration. The critic steps n_critic times in it, and its norms are those
+    # of its last step, not the gradients the generator's loss left on it at the generator's step.
+    records, stepped = _gan(n_critic, 4 if n_critic > 1 else STEPS, ends_step=True)
+    assert len(records) == len(stepped) // (n_critic + 1)
+    for i, record in enumerate(records):
+        block = stepped[i * (n_critic + 1):(i + 1) * (n_critic + 1)]
+        _read_as(record, block[n_critic - 1][1])  # the critic's last step
+        _read_as(record, block[n_critic][1])  # the generator's
+    _healthy(records)
+
+
+def test_a_compiled_gan_is_read_at_each_step_with_no_recompile():
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        records, stepped = _gan(1, 8, compiled=True)
+    assert dict(torch._dynamo.utils.counters["graph_break"]) == {}
+    assert torch._dynamo.utils.counters["frames"]["ok"] >= 1
+    for record, (critic, generator) in zip(records, zip(stepped[::2], stepped[1::2])):
+        assert {k: v for k, v in record["grad_norms"].items() if k in GENERATOR} == pytest.approx(generator[1], rel=1e-5)
+        assert {k: v for k, v in record["grad_norms"].items() if k in CRITIC} == pytest.approx(critic[1], rel=1e-5)
+    _healthy(records)
+
+
+class Three(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.a, self.b, self.c = nn.Linear(4, 4), nn.Linear(4, 4), nn.Linear(4, 4)
+
+
+def test_three_optimizers_each_read_at_its_step():
+    torch.manual_seed(0)
+    model = Three()
+    parts = [("a", model.a), ("b", model.b), ("c", model.c)]
+    optimizers = [torch.optim.SGD(part.parameters(), lr=1e-2) for _, part in parts]
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    wanted = []
+    for _ in range(STEPS):
+        step: dict[str, float] = {}
+        for (name, part), opt in zip(parts, optimizers):
+            part(torch.randn(8, 4)).pow(2).mean().backward()
+            step.update(_norms(part, name))
+            opt.step()
+            opt.zero_grad()
+        wanted.append(step)
+    session.close()
+    records = _records(sink)
+    assert len(records) == STEPS
+    for record, want in zip(records, wanted):
+        assert set(record["grad_norms"]) == set(want)
+        _read_as(record, want)
+    _healthy(records)
+
+
+def test_a_layer_two_optimizers_hold_keeps_the_later_read():
+    # first holds a and b, second b and c. One iteration: a loss through a and b, first steps; a loss through b
+    # and c adds to b's gradient, second steps on it; then both clear. b keeps second's read, the gradient second
+    # stepped on; c, which had no gradient at first's step, is read at second's.
+    torch.manual_seed(0)
+    model = Three()
+    first = torch.optim.SGD([*model.a.parameters(), *model.b.parameters()], lr=1e-2)
+    second = torch.optim.SGD([*model.b.parameters(), *model.c.parameters()], lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    wanted = []
+    for _ in range(STEPS):
+        model.b(model.a(torch.randn(8, 4))).pow(2).mean().backward()
+        step = _norms(model.a, "a")
+        first.step()
+        model.c(model.b(torch.randn(8, 4))).pow(2).mean().backward()
+        step.update({**_norms(model.b, "b"), **_norms(model.c, "c")})
+        second.step()
+        first.zero_grad()
+        second.zero_grad()
+        wanted.append(step)
+    session.close()
+    records = _records(sink)
+    assert len(records) == STEPS
+    for record, want in zip(records, wanted):
+        _read_as(record, want)
+    _healthy(records)
+
+
+def test_amp_with_two_optimizers_reads_each_at_its_step():
+    # A GradScaler on CPU autocast steps both optimizers; scaler.update() ends the step. Each optimizer's
+    # gradients are read at its step, after scaler.step unscaled them.
+    torch.manual_seed(0)
+    model = Gan()
+    o_critic = torch.optim.SGD(model.critic.parameters(), lr=1e-3)
+    o_generator = torch.optim.SGD(model.generator.parameters(), lr=1e-3)
+    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None,
+                               scaler=scaler)
+    torch.manual_seed(1)
+    wanted = []
+    for _ in range(STEPS):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            fake = model.generator(torch.randn(8, 2)).detach()
+            loss = model.critic(fake).float().mean() - model.critic(torch.randn(8, 4)).float().mean()
+        scaler.scale(loss).backward()
+        scaler.unscale_(o_critic)
+        step = _norms(model.critic, "critic")
+        scaler.step(o_critic)
+        o_critic.zero_grad()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = -model.critic(model.generator(torch.randn(8, 2))).float().mean()
+        scaler.scale(loss).backward()
+        scaler.unscale_(o_generator)
+        step.update(_norms(model.generator, "generator"))
+        scaler.step(o_generator)
+        o_generator.zero_grad()
+        o_critic.zero_grad()
+        scaler.update()
+        wanted.append(step)
+    session.close()
+    records = _records(sink)
+    assert len(records) == STEPS
+    for record, want in zip(records, wanted):
+        assert set(record["grad_norms"]) == set(want)
+        _read_as(record, want)
+    _healthy(records)
+
+
+@pytest.mark.parametrize("every", [50, 1])
+def test_lightning_manual_optimization_reads_each_optimizer_at_its_step(tmp_path, monkeypatch, every):
+    L = pytest.importorskip("lightning.pytorch")
+    from tensorquill.lightning import TensorQuillCallback
+
+    class TwoLosses(L.LightningModule):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(0)
+            self.body = nn.Linear(4, 8)
+            self.head = nn.Linear(8, 1)
+            self.automatic_optimization = False
+            self.wanted = []
+
+        def training_step(self, batch, batch_idx):
+            first, second = self.optimizers()
+            loss = self.head(torch.tanh(self.body(batch))).pow(2).mean()  # trains the body; leaves the head a gradient
+            first.zero_grad()
+            self.manual_backward(loss)
+            step = _norms(self.body, "body")
+            first.step()
+            other = (self.head(torch.tanh(self.body(batch)).detach()) - 1).pow(2).mean()  # the head's own loss
+            second.zero_grad()
+            self.manual_backward(other)
+            step.update(_norms(self.head, "head"))
+            second.step()
+            self.wanted.append(step)
+
+        def configure_optimizers(self):
+            return (torch.optim.AdamW(self.body.parameters(), lr=1e-2),
+                    torch.optim.AdamW(self.head.parameters(), lr=1e-2))
+
+        def train_dataloader(self):
+            torch.manual_seed(0)
+            return torch.utils.data.DataLoader(torch.randn(32, 4), batch_size=8)
+
+    monkeypatch.chdir(tmp_path)
+    sink = tensorquill.MemorySink()
+    module = TwoLosses()
+    trainer = L.Trainer(
+        default_root_dir=tmp_path, max_epochs=1, callbacks=[TensorQuillCallback(sink=sink, every=every)],
+        enable_checkpointing=False, enable_progress_bar=False, enable_model_summary=False, logger=False,
+        accelerator="cpu", devices=1,
+    )
+    trainer.fit(module)
+    records = _records(sink)
+    assert [r["step"] for r in records] == [0, 1, 2, 3]
+    for record, want in zip(records, module.wanted):
+        # The head's norm is that of the gradient the second optimizer stepped on, not the first loss's.
+        _read_as(record, want)
+
+
+# ---- auto_step=False: which parameters an optimizer holds --------------------------------------------
+
+
+class Online(nn.Module):
+    """An online network and an EMA target of it with requires_grad left on (BYOL, MoCo)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.online = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+        self.target = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.online(x)
+
+
+class HandSGD:
+    """A stepper that is not a torch.optim.Optimizer: its step fires no optimizer hook."""
+
+    def __init__(self, params, lr: float = 1e-2) -> None:  # noqa: ANN001
+        self.param_groups = [{"params": list(params), "lr": lr}]
+
+    @torch.no_grad()
+    def step(self) -> None:
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    p.add_(p.grad, alpha=-group["lr"])
+
+    def zero_grad(self) -> None:
+        for group in self.param_groups:
+            for p in group["params"]:
+                p.grad = None
+
+
+TARGET = ["target.0.bias", "target.0.weight", "target.2.bias", "target.2.weight"]
+
+
+def _ema_run(make_opt, **init_kwargs) -> list[dict]:  # noqa: ANN001
+    torch.manual_seed(0)
+    model = Online()
+    opt = make_opt(model.online.parameters())
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, auto_step=False,
+                               heartbeat_seconds=None, **({"optimizers": [opt]} if init_kwargs.pop("given", False) else {}),
+                               **init_kwargs)
+    torch.manual_seed(1)
+    for _ in range(STEPS):
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        opt.step()
+        session.step()
+        opt.zero_grad()
+        with torch.no_grad():
+            for t, o in zip(model.target.parameters(), model.online.parameters()):
+                t.lerp_(o, 0.01)
+    session.close()
+    return _records(sink)
+
+
+def test_an_ema_target_with_manual_steps_is_not_named_when_the_hooks_see_the_optimizer():
+    records = _ema_run(lambda params: torch.optim.SGD(params, lr=1e-2))
+    _healthy(records)
+    assert records[-1]["optimizer_ownership"]["state"] == "known"
+    assert sorted(records[-1]["optimizer_ownership"]["unheld"]) == TARGET
+
+
+def test_an_ema_target_with_manual_steps_is_not_named_when_its_stepper_is_given():
+    records = _ema_run(HandSGD, given=True)
+    _healthy(records)
+    assert sorted(records[-1]["optimizer_ownership"]["unheld"]) == TARGET
+
+
+def test_an_ema_target_with_neither_stays_not_known():
+    records = _ema_run(HandSGD)
+    said = _said(records)
+    assert sorted(said) == TARGET
+    assert all("whether an optimizer holds it is not known" in why for why in said.values())
+    assert records[-1]["optimizer_ownership"]["state"] == "unknown"
+    evidence = build_evidence(records)
+    assert evidence["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert evidence["run_state"]["state"] == "degraded"
+
+
+def test_the_manual_hooks_count_no_step_and_read_nothing():
+    # With auto_step=False the hooks only learn what an optimizer holds: optimizer.step() ends no step and
+    # reads no gradient; session.step() does both.
+    torch.manual_seed(0)
+    model = Online()
+    opt = torch.optim.SGD(model.online.parameters(), lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, every=1, auto_step=False, heartbeat_seconds=None)
+    for _ in range(3):
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        opt.step()
+        opt.zero_grad()  # before session.step(): nothing left to read
+        session.step()
+    session.close()
+    records = _records(sink)
+    assert [r["step"] for r in records] == [0, 1, 2]
+    assert all(r["grad_norms"] == {} for r in records)
+
+
+@pytest.mark.parametrize("bad", ["not a list", [object()], [torch.nn.Linear(2, 2)]])
+def test_optimizers_that_are_not_optimizers_are_refused_at_init(bad):
+    with pytest.raises((TypeError, ValueError)):
+        tensorquill.init(Online(), sink=tensorquill.MemorySink(), auto_step=False, heartbeat_seconds=None,
+                         optimizers=bad)
+
+
+def test_optimizers_is_refused_with_automatic_steps():
+    model = Online()
+    opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+    with pytest.raises(ValueError, match="auto_step=False"):
+        tensorquill.init(model, sink=tensorquill.MemorySink(), heartbeat_seconds=None, optimizers=[opt])
+
+
+def test_manual_hooks_under_warnings_as_errors():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        records = _ema_run(lambda params: torch.optim.SGD(params, lr=1e-2), quiet=True)
+    _healthy(records)
+
+
+# ---- the drift check with several optimizers ------------------------------------------------------
+
+
+@pytest.fixture
+def world1(tmp_path):
+    dist = torch.distributed
+    if not dist.is_available():
+        pytest.skip("needs torch.distributed")
+    if dist.is_initialized():
+        pytest.skip("a process group is already initialized in this process")
+    dist.init_process_group("gloo", store=dist.FileStore(str(tmp_path / "store1"), 1), rank=0, world_size=1,
+                            timeout=timedelta(seconds=15))
+    try:
+        yield dist.group.WORLD
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(("every", "replica_every"), [(1, 1), (2, 2), (4, 2), (3, 5)])
+def test_the_drift_observation_holds_the_second_optimizers_step(world1, every, replica_every):
+    # The observation is made when the lead's step ends; the second optimizer's parameters are observed again
+    # after its step, into the same record, so every parameter is as the whole iteration left it.
+    torch.manual_seed(0)
+    model = Three()
+    first = torch.optim.SGD([*model.a.parameters()], lr=0.1)
+    second = torch.optim.SGD([*model.b.parameters(), *model.c.parameters()], lr=0.1)
+    sink = tensorquill.MemorySink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        session = tensorquill.init(model, run_id="g2", sink=sink, replica_group=world1, heartbeat_seconds=None,
+                                   stack_seconds=None, every=every, replica_every=replica_every)
+    after: list[dict[str, tuple[float, float]]] = []
+    torch.manual_seed(1)
+    for _ in range(11):
+        model.c(model.b(model.a(torch.randn(8, 4)))).pow(2).mean().backward()
+        first.step()
+        second.step()
+        first.zero_grad()
+        second.zero_grad()
+        after.append({name: (float(torch.linalg.vector_norm(p.detach(), dtype=torch.float64)),
+                             float(p.detach().sum(dtype=torch.float64))) for name, p in model.named_parameters()})
+    session.close()
+    observed = {r["step"]: r["replica"] for r in sink.records if "replica" in r}
+    assert sorted(observed) == [s for s in range(11) if (s + 1) % replica_every == 0]
+    for step, obs in observed.items():
+        assert obs["unread"] == {}
+        assert list(obs["params"]) == ["a.weight", "a.bias", "b.weight", "b.bias", "c.weight", "c.bias"]
+        for name, entry in obs["params"].items():
+            assert entry["fp"][0] == pytest.approx(after[step][name][0], rel=1e-12), (step, name)
+            assert entry["fp"][1] == pytest.approx(after[step][name][1], rel=1e-12, abs=1e-12), (step, name)
+            p = dict(model.named_parameters())[name]
+            assert entry["shape"] == list(p.shape)
+    # The signatures are those of the weights as the iteration left them: the last step's equal a fresh reading.
+    last = max(observed)
+    if last == 10:
+        for name, p in model.named_parameters():
+            total = D.fold64_sum(p.detach())
+            want = D.fold64_finish(int(total), "float32", list(p.shape))
+            assert observed[last]["params"][name]["sig"] == str(want), name

@@ -108,11 +108,9 @@ def test_every_gradient_moved_off_is_said_and_degrades_the_run(auto_step):
     said = _said(records)
     assert sorted(said) == sorted(TRAINED)  # the unused layer is not named
     assert {step for step, _ in said.values()} == {7}  # the second weight check, the first that compares
-    # With automatic steps the stepping optimizer is known to hold them; without, nothing says which it holds.
+    # The stepping optimizer is known to hold them: with automatic steps, and with auto_step=False too, where the
+    # global optimizer hooks still see it step (Dec 5, 2026; before, nothing said which it held).
     why = "weight changed, but no gradient was there when gradients were read at steps 4 to 7"
-    if not auto_step:
-        why += ("; whether an optimizer holds it is not known (optimizer hooks are off (auto_step=False)), so it "
-                "may have been changed outside an optimizer")
     assert all(text == why for _, text in said.values())
     evidence = build_evidence(records)
     checks = evidence["kind_checks"]
@@ -271,8 +269,10 @@ def test_weight_decay_by_hand_on_unused_parameters_is_not_named():
     _healthy_and_unnamed(_run_own_loop(model, opt, lambda step: [p.mul_(0.99) for p in model.unused.parameters()]))
 
 
-def test_an_ema_target_without_automatic_steps_is_named_as_not_known():
-    # auto_step=False: which parameters an optimizer holds is not known, so the check is not passed as made.
+def test_an_ema_target_without_automatic_steps_is_not_named():
+    # auto_step=False: the global optimizer hooks still see the optimizer step, so which parameters it holds is
+    # known and the target, which it does not hold, is not named (Dec 5, 2026; before, it was named as not known).
+    # A stepper whose step fires no hook, given to init or not, is held by test_gradients_read_at_each_optimizers_step.
     torch.manual_seed(0)
     model = Online()
     opt = torch.optim.SGD(model.online.parameters(), lr=1e-2)
@@ -281,13 +281,7 @@ def test_an_ema_target_without_automatic_steps_is_named_as_not_known():
         for t, o in zip(model.target.parameters(), model.online.parameters()):
             t.lerp_(o, 0.01)
 
-    records = _run_own_loop(model, opt, ema, auto_step=False)
-    said = _said(records)
-    assert sorted(said) == ["target.0.bias", "target.0.weight", "target.2.bias", "target.2.weight"]
-    assert all("whether an optimizer holds it is not known" in why for _, why in said.values())
-    evidence = build_evidence(records)
-    assert evidence["kind_checks"]["grad_spike"]["value"] == "unavailable"
-    assert evidence["run_state"]["state"] == "degraded"
+    _healthy_and_unnamed(_run_own_loop(model, opt, ema, auto_step=False))
 
 
 def test_a_weight_changed_by_hand_under_a_step_of_its_own_is_named():
@@ -347,19 +341,14 @@ def _gan(n_critic: int, iterations: int) -> list[dict]:
 
 
 @pytest.mark.parametrize(("n_critic", "iterations"), [(1, STEPS), (5, 4)])
-def test_a_gan_generator_stepped_after_the_read_is_named(n_critic, iterations):
-    # The generator's optimizer is not the one whose step ends each step, so its parameters had no
-    # gradient when gradients were read and are named: the gradient check could not be made for them.
+def test_a_gan_generator_stepped_after_the_lead_is_read_at_its_step(n_critic, iterations):
+    # The generator's optimizer is not the one whose step ends each step. Before Dec 5, 2026 its parameters had
+    # no gradient when gradients were read, at the critic's step, and were named. Now each optimizer's parameters
+    # are read at its own step, so the generator's are read and nothing is named; the norms themselves are held by
+    # test_gradients_read_at_each_optimizers_step.
     records = _gan(n_critic, iterations)
-    said = _said(records)
-    assert sorted(said) == GENERATOR
-    # Nothing was cleared early: the reason says only what was there when gradients were read, and where.
-    # Each critic step ends a step, so with n_critic=5 too the second weight check is at step 7.
-    assert {why for _, why in said.values()} == {
-        "weight changed, but no gradient was there when gradients were read at steps 4 to 7 "
-        "(with several optimizers, at the step of the one that ends each step)"
-    }
-    assert build_evidence(records)["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    assert any(set(GENERATOR) <= set(r["grad_norms"]) for r in records)
+    _healthy_and_unnamed(records)
 
 
 def test_a_layer_two_optimizers_share_is_read_at_each_of_their_steps():
@@ -429,10 +418,11 @@ def test_a_pytorch_optimizer_made_anew_mid_run_still_exempts_its_weights():
     _healthy_and_unnamed([r for r in sink.records if "step" in r])
 
 
-def test_a_weight_the_ending_optimizer_shares_with_another_is_named():
-    # ends_step=second: the second optimizer's step ends each step and gradients are read there. The first
-    # steps a and b and clears their gradients before that, so b, which the second holds too, had no gradient
-    # at the read though the first stepped it on one: it is named with a, and not taken as read at the step.
+def test_a_weight_the_ending_optimizer_shares_with_another_is_read_at_the_other_s_step():
+    # ends_step=second: the second optimizer's step ends each step. The first steps a and b and clears their
+    # gradients before that. Before Dec 5, 2026 gradients were read only at the second's step, where a and b had
+    # none, and both were named. Now the first's parameters are read at its own step, so a and b are read there;
+    # b, which had no gradient at the second's step, keeps the first's read, and nothing is named.
     model = _net()
     first = torch.optim.SGD([*model.a.parameters(), *model.b.parameters()], lr=1e-2)
     second = torch.optim.SGD([*model.b.parameters(), *model.c.parameters()], lr=1e-2)
@@ -448,8 +438,9 @@ def test_a_weight_the_ending_optimizer_shares_with_another_is_named():
         second.step()
         second.zero_grad()
     session.close()
-    said = _said([r for r in sink.records if "step" in r])
-    assert sorted(said) == ["a.bias", "a.weight", "b.bias", "b.weight"]
+    records = [r for r in sink.records if "step" in r]
+    assert all({"a.weight", "a.bias", "b.weight", "b.bias", "c.weight", "c.bias"} <= set(r["grad_norms"]) for r in records)
+    _healthy_and_unnamed(records)
 
 
 class MixedNet(nn.Module):

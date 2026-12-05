@@ -556,9 +556,24 @@ def test_every_parameter_no_optimizer_holds_is_recorded_not_just_the_first_twent
         tensorquill.build_evidence(sink.records))
 
 
+class _HandStepper:
+    """Steps with no torch.optim.Optimizer, so no optimizer hook ever sees it."""
+
+    def __init__(self, params) -> None:  # noqa: ANN001
+        self.param_groups = [{"params": list(params)}]
+
+    def zero_grad(self) -> None:
+        for p in self.param_groups[0]["params"]:
+            p.grad = None
+
+    def step(self) -> None:
+        pass
+
+
 def test_ownership_is_unknown_when_it_cannot_be_established(toy_moe):
-    # Hooks off: nothing was seen stepping.
-    sink = _run_with_optimizer(toy_moe, lambda m: torch.optim.SGD(m.parameters(), lr=0.0), auto_step=False)
+    # auto_step=False and a stepper no optimizer hook sees, not given to init: nothing was seen stepping. (With a
+    # torch optimizer the global hooks see it step under auto_step=False too, since Dec 5, 2026.)
+    sink = _run_with_optimizer(toy_moe, lambda m: _HandStepper(m.parameters()), auto_step=False)
     hit = tensorquill.detect_stalled_weights(sink.records)
     assert hit["optimizer"]["state"] == "unknown" and "auto_step=False" in hit["optimizer"]["reason"]
     summary = tensorquill.incident_summary(tensorquill.build_evidence(sink.records))
