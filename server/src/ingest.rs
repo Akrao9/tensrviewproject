@@ -113,14 +113,16 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::lock::locked;
-use crate::storage::{AttemptOrder, Storage};
+use crate::storage::{AttemptOrder, ObjectFamily, Storage};
 use crate::watchdog::{
     FolderBeat, RankEnd, RankReport, StreamClose, Watchdog, WatchdogConfig, DEFAULT_WATCHDOG_INTERVAL,
 };
 
-/// The batch metadata versions this server takes: 1, a protocol 4 sender's, and 2, protocol 5's
-/// layout (`WAVE_AL_CONTRACT.md` section 3, D6). Any other refuses the stream.
-pub const SCHEMA_VERSIONS: [i64; 2] = [1, 2];
+/// The batch metadata versions this server takes: 1, a protocol 4 sender's, 2, protocol 5's
+/// layout (`WAVE_AL_CONTRACT.md` section 3, D6), and 3, protocol 5's layout with the proof (each record's hash
+/// and place beside its row, `source_id` and `skipped` in the metadata; lane S2, Dec 2026, `proof.rs`). Any
+/// other refuses the stream.
+pub const SCHEMA_VERSIONS: [i64; 3] = [1, 2, crate::proof::PROOF_SCHEMA_VERSION];
 
 /// The one place that says which row versions a batch of each metadata version may hold, keyed by
 /// `SCHEMA_VERSIONS` in its order (the owner's decision of Nov 25, 2026): under metadata 1, a
@@ -130,9 +132,11 @@ pub const SCHEMA_VERSIONS: [i64; 2] = [1, 2];
 /// stored whatever the metadata: a protocol 4 sender sending a protocol 5 capture's scalar-only
 /// record (row version 2, no `seq` column) had it stored as a training step, and the step watermark
 /// it raised dropped the training steps after it.
-pub const ROW_VERSIONS: [(i64, &[i32]); 2] = [
+/// Metadata version 3 allows what 2 does.
+pub const ROW_VERSIONS: [(i64, &[i32]); 3] = [
     (SCHEMA_VERSIONS[0], &PROTOCOL_4_ROW_VERSIONS),
     (SCHEMA_VERSIONS[1], &SUPPORTED_ROW_VERSIONS),
+    (SCHEMA_VERSIONS[2], &SUPPORTED_ROW_VERSIONS),
 ];
 
 /// The row versions a protocol 4 sender writes: 0 for a record that named none, and 1.
@@ -372,6 +376,12 @@ struct BatchMetadata {
     /// `Ingest::confirm_refusal`); never an acknowledgement and never a position the server keeps.
     #[serde(default)]
     start_byte_offset: Option<i64>,
+    /// Version 3 (lane S2): the hex SHA-256 of the source's first unit, which names the source in a receipt.
+    #[serde(default)]
+    source_id: Option<String>,
+    /// Version 3: the units of `[start_byte_offset, end_byte_offset)` not sent as rows (`proof::parse_skipped`).
+    #[serde(default)]
+    skipped: Option<serde_json::Value>,
     // The end message's keys (`end_version`, `rank_end`) are not read here: this pass reads the metadata
     // as a server older than them does, so nothing in them can refuse a batch. [`end_keys`] reads them.
 }
@@ -728,6 +738,11 @@ struct RankBuffer {
     /// rank buffer lock, and read without it ([`Ingest::held`]). The same one for the buffer's life, a
     /// panic's reset included, so the copy `Ingest` keeps per rank is never another's.
     held: Arc<Mutex<Option<Held>>>,
+    /// The proof (lane S2, `ingest/proving.rs`): each attempt's ledger and what its next entry records, and the
+    /// verdicts since the last acknowledgement. A panic's reset drops it; the ledgers are opened again at their next use.
+    proofs: proving::Proofs,
+    /// The receipts of the buffered step rows, recorded once their part is created.
+    buffered: proving::Buffered,
 }
 
 /// A rank's buffered scalar-only rows: the rows whose `seq` is not null, of one attempt.
@@ -744,6 +759,8 @@ struct ScalarBuffer {
     /// Set when writing these rows failed: a `PUT` that reports failure may have stored the object,
     /// so no row is added until a write of them succeeds (as `RankBuffer::sealed` for a part).
     sealed: bool,
+    /// The receipts of these rows, recorded once their object is created (lane S2).
+    buffered: proving::Buffered,
 }
 
 impl RankBuffer {
@@ -1347,6 +1364,29 @@ impl Ingest {
         if ack.idle_release {
             self.recall(key).await?;
         }
+        // The proof (lane S2): a version 3 batch's columns, source and tiling are checked before anything of it is
+        // taken apart, placed or kept; a batch that does not tile its bytes is refused whole.
+        let mut checked = if question {
+            proving::BatchProof::default()
+        } else {
+            match proving::batch_proof(&batch, metadata) {
+                Ok(checked) => checked,
+                Err(proving::ProofRefused { refused, rows }) => {
+                    if let Some(column) = refused.column {
+                        self.batch_refused(key, column, end_byte_offset).await;
+                        self.confirm_refusal(key, column, end_byte_offset, claimed_start, ack)
+                            .await;
+                    }
+                    return Err(if rows { rows_refused(refused) } else { refused.status });
+                }
+            }
+        };
+        if checked.start.is_none() {
+            // A version 1 or 2 sender from before wave AE names no start: its batch begins where the stream's last
+            // accepted batch ended, when there is one.
+            let accepted = ack.tally.accepted.load(Ordering::SeqCst);
+            checked.start = (accepted >= 0).then_some(accepted);
+        }
         let DecodedRows {
             pieces,
             scalar_pieces,
@@ -1390,13 +1430,18 @@ impl Ingest {
         // alone (no read of the store): a lookup in the watchdog's ranks and in `let_go`, never for a
         // stream's batch.
         let let_go = ack.idle_release && self.remembered_let_go(key);
+        // The verdicts held for an acknowledgement on another stream go with that stream's offset (below): they
+        // were another sender's. Forgotten before this batch's are counted.
+        if !question && !buffer.ack.as_ref().is_some_and(|held| held.same_channel(ack)) {
+            buffer.proofs.forget_verdicts();
+        }
         // The owner attempt's highest step kept is its progress. Rows of any other attempt are
         // stored and counted, never progress (RS05; until Nov 19, 2026 the last attempt of the batch
         // to keep rows was taken as the rank's).
         let owner = self.watchdog.owner(key);
         let mut taken = Taken::default();
         if let Err(status) = self
-            .take_pieces(key, owner, pieces, scalar_pieces, &mut buffer, &mut taken)
+            .take_pieces(key, owner, pieces, scalar_pieces, &mut buffer, &mut taken, &checked)
             .await
         {
             // A piece of the batch could not be taken (the quota, a write or a read of the store that
@@ -1511,7 +1556,9 @@ impl Ingest {
         // and that flush kept 0 as the rank's last acknowledged offset, so a refusal that followed named its
         // bytes from byte 0 and the sender could not confirm it.)
         if question {
-            ack.acknowledge(0, self.acknowledgement(0));
+            let mut reply = self.acknowledgement(0);
+            proving::Proofs::default().acknowledged(&mut reply);
+            ack.acknowledge(0, put_result(&reply));
             return Ok(());
         }
         // An offset is acknowledged only on the stream that sent it. One held for another stream
@@ -1530,15 +1577,14 @@ impl Ingest {
     }
 
     /// The acknowledgement of `offset`: `{"end_byte_offset": N, "store_id": "..."}` (L3). The ID is known:
-    /// `accept` read it before it took anything the offset covers.
-    fn acknowledgement(&self, offset: i64) -> PutResult {
+    /// `accept` read it before it took anything the offset covers. The proof's keys (`verdicts`, `ledger`) are
+    /// added by the caller (`proving::Proofs::acknowledged`).
+    fn acknowledgement(&self, offset: i64) -> serde_json::Value {
         let mut reply = serde_json::json!({"end_byte_offset": offset});
         if let Some(id) = self.store_id.get() {
             reply["store_id"] = serde_json::json!(id);
         }
-        PutResult {
-            app_metadata: reply.to_string().into(),
-        }
+        reply
     }
 
     /// Tells the watchdog what a batch of the rank was (`accept`): rows dropped, rows of an attempt that
@@ -1561,6 +1607,7 @@ impl Ingest {
     /// Takes a batch's pieces into the rank's buffer, its step rows' pieces and then its scalar-only
     /// rows' (`accept`), and keeps in `taken` what each piece taken was, so that a piece that cannot
     /// be taken leaves the caller knowing what the pieces before it were.
+    #[allow(clippy::too_many_arguments)]
     async fn take_pieces(
         &self,
         key: &Key,
@@ -1569,9 +1616,10 @@ impl Ingest {
         scalar_pieces: Vec<(i64, RecordBatch)>,
         buffer: &mut RankBuffer,
         taken: &mut Taken,
+        checked: &proving::BatchProof,
     ) -> Result<(), Status> {
         for (attempt, batch) in pieces {
-            let (kept, discarded) = self.accept_attempt(key, attempt, batch, buffer).await?;
+            let (kept, discarded) = self.accept_attempt(key, attempt, batch, buffer, checked).await?;
             taken.not_newer += discarded;
             taken.kept |= kept.is_some();
             taken.kept_rows += kept.map_or(0, |(_, rows)| rows as u64);
@@ -1588,7 +1636,7 @@ impl Ingest {
         // `last_step`, not the step given to the watchdog, never in a part.
         for (attempt, batch) in scalar_pieces {
             let rows = batch.num_rows() as u64;
-            let (discarded, kept) = self.accept_scalars(key, attempt, batch, buffer).await?;
+            let (discarded, kept) = self.accept_scalars(key, attempt, batch, buffer, checked).await?;
             taken.scalars_not_newer += discarded;
             taken.kept |= kept;
             if kept {
@@ -1637,9 +1685,13 @@ impl Ingest {
         attempt: i64,
         batch: RecordBatch,
         buffer: &mut RankBuffer,
+        checked: &proving::BatchProof,
     ) -> Result<(Option<(i64, usize)>, u64), Status> {
         let watermark = self.step_watermark(key, attempt, buffer).await?;
-        let (batch, first, last, discarded) = keep_new_rows(key, batch, watermark)?;
+        // The attempt's ledger is opened at its first use, before any row of it is taken.
+        self.attempt_proof(key, attempt, &mut buffer.proofs).await?;
+        let sent = batch.clone();
+        let (batch, first, last, discarded, discarded_rows) = keep_new_rows(key, batch, watermark)?;
         // Where the part these rows go into began: the buffered part, when it is of this attempt, or
         // a part this batch begins.
         let open = buffer.attempt == attempt && !buffer.batches.is_empty();
@@ -1694,12 +1746,35 @@ impl Ingest {
             buffer.bytes += bytes;
             #[cfg(test)]
             injected::here(&key.0, injected::Point::Accept);
+            Self::note_kept(&mut buffer.proofs, &mut buffer.buffered, attempt, &batch, checked);
             buffer.batches.push(batch);
             buffer.note_held();
+            // The rows not kept are judged once the kept ones are held, so that a row sent twice in one batch is
+            // found among them.
+            self.judge(
+                key,
+                attempt,
+                ObjectFamily::Part,
+                &sent,
+                &discarded_rows,
+                buffer,
+                checked,
+            )
+            .await?;
             return Ok((Some((last, rows)), not_newer));
         }
         // No row kept: a step is confirmed late only behind a row of the open part (`open`).
         buffer.late_steps.append(&mut late);
+        self.judge(
+            key,
+            attempt,
+            ObjectFamily::Part,
+            &sent,
+            &discarded_rows,
+            buffer,
+            checked,
+        )
+        .await?;
         Ok((None, not_newer))
     }
 
@@ -1715,6 +1790,7 @@ impl Ingest {
         attempt: i64,
         batch: RecordBatch,
         buffer: &mut RankBuffer,
+        checked: &proving::BatchProof,
     ) -> Result<(u64, bool), Status> {
         let watermark = match buffer.seq_watermarks.get(&attempt) {
             Some(watermark) => *watermark,
@@ -1734,8 +1810,20 @@ impl Ingest {
                 stored
             }
         };
-        let (batch, first, last, discarded) = keep_new_seqs(key, batch, watermark)?;
+        self.attempt_proof(key, attempt, &mut buffer.proofs).await?;
+        let sent = batch.clone();
+        let (batch, first, last, discarded, discarded_rows) = keep_new_seqs(key, batch, watermark)?;
         if batch.num_rows() == 0 {
+            self.judge(
+                key,
+                attempt,
+                ObjectFamily::Scalars,
+                &sent,
+                &discarded_rows,
+                buffer,
+                checked,
+            )
+            .await?;
             return Ok((discarded, false));
         }
         // A write of the buffered rows that failed may have stored their object (a timeout after the
@@ -1768,12 +1856,29 @@ impl Ingest {
             // The timed flush writes the rank once its oldest row has waited, of either kind.
             buffer.since.get_or_insert_with(Instant::now);
         }
+        Self::note_kept(
+            &mut buffer.proofs,
+            &mut buffer.scalars.buffered,
+            attempt,
+            &batch,
+            checked,
+        );
         let scalars = &mut buffer.scalars;
         scalars.attempt = attempt;
         scalars.last_seq = last;
         scalars.rows += batch.num_rows();
         scalars.bytes += bytes;
         scalars.batches.push(batch);
+        self.judge(
+            key,
+            attempt,
+            ObjectFamily::Scalars,
+            &sent,
+            &discarded_rows,
+            buffer,
+            checked,
+        )
+        .await?;
         Ok((discarded, true))
     }
 
@@ -1781,9 +1886,9 @@ impl Ingest {
     /// On a store error the rows stay buffered and a later flush tries again.
     async fn flush(&self, key: &Key, buffer: &mut RankBuffer) -> Result<(), Status> {
         if !buffer.batches.is_empty() {
-            let written = self
+            let created = self
                 .storage
-                .write_part(
+                .create_part(
                     &key.0,
                     key.1,
                     buffer.attempt,
@@ -1792,12 +1897,37 @@ impl Ingest {
                     buffer.max_step,
                 )
                 .await;
-            if let Err(error) = written {
-                buffer.sealed = true;
-                return Err(Status::unavailable(format!("cannot write to the store: {error}")));
-            }
+            let created = match created {
+                Ok(created) => created,
+                Err(error) => {
+                    buffer.sealed = true;
+                    return Err(Status::unavailable(format!("cannot write to the store: {error}")));
+                }
+            };
             buffer.sealed = false;
-            {
+            // The proof (lane S2): a part created lists in the attempt's next entry with its rows' receipts; one whose
+            // name holds other rows (`Differs`; until lane S2 a sealed buffer tried it again for ever) makes its rows
+            // conflicts, recorded and acknowledged as such, and the buffer is let go.
+            let kept = self
+                .object_created(
+                    key,
+                    buffer.attempt,
+                    ObjectFamily::Part,
+                    &created,
+                    (buffer.min_step, buffer.max_step),
+                    &buffer.batches,
+                    &mut buffer.buffered,
+                    &mut buffer.proofs,
+                )
+                .await;
+            let kept = match kept {
+                Ok(kept) => kept,
+                Err(status) => {
+                    buffer.sealed = true;
+                    return Err(status);
+                }
+            };
+            if kept {
                 let part = (buffer.attempt, buffer.max_step);
                 let owner = self.watchdog.owner(key);
                 let report = locked(&self.reports).get(key).map(reported);
@@ -1831,8 +1961,12 @@ impl Ingest {
         // and only then the acknowledgement: an offset is acknowledged once every row before it is
         // stored, of both kinds; it waits for the next flush that stores the scalar rows.
         self.flush_scalars(key, buffer).await?;
+        // Then the ledger of each attempt (contract point 8), and only then the acknowledgement.
+        self.append_ledgers(key, &mut buffer.proofs).await?;
         if let (Some(offset), Some(ack)) = (buffer.pending_offset.take(), &buffer.ack) {
-            ack.acknowledge(offset, self.acknowledgement(offset));
+            let mut reply = self.acknowledgement(offset);
+            buffer.proofs.acknowledged(&mut reply);
+            ack.acknowledge(offset, put_result(&reply));
             buffer.acknowledged = Some(offset);
             if buffer
                 .unacknowledged
@@ -1869,9 +2003,9 @@ impl Ingest {
             return Ok(());
         }
         let scalars = &buffer.scalars;
-        let written = self
+        let created = self
             .storage
-            .write_scalars(
+            .create_scalars(
                 &key.0,
                 key.1,
                 scalars.attempt,
@@ -1880,12 +2014,36 @@ impl Ingest {
                 scalars.last_seq,
             )
             .await;
-        if let Err(error) = written {
+        let created = match created {
+            Ok(created) => created,
+            Err(error) => {
+                buffer.scalars.sealed = true;
+                buffer.since.get_or_insert_with(Instant::now);
+                let message = format!("cannot write the scalar rows to the store: {error}");
+                crate::say_err!("tensorquill-server: {} rank {}: {message}", key.0, key.1);
+                return Err(Status::unavailable(message));
+            }
+        };
+        // As for a part (`flush`): `Differs` makes the rows conflicts, recorded, and lets them go.
+        let range = (buffer.scalars.first_seq, buffer.scalars.last_seq);
+        let attempt = buffer.scalars.attempt;
+        let RankBuffer { scalars, proofs, .. } = &mut *buffer;
+        if let Err(status) = self
+            .object_created(
+                key,
+                attempt,
+                ObjectFamily::Scalars,
+                &created,
+                range,
+                &scalars.batches,
+                &mut scalars.buffered,
+                proofs,
+            )
+            .await
+        {
             buffer.scalars.sealed = true;
             buffer.since.get_or_insert_with(Instant::now);
-            let message = format!("cannot write the scalar rows to the store: {error}");
-            crate::say_err!("tensorquill-server: {} rank {}: {message}", key.0, key.1);
-            return Err(Status::unavailable(message));
+            return Err(status);
         }
         self.used.fetch_sub(buffer.scalars.bytes, Ordering::SeqCst);
         let attempt = buffer.scalars.attempt;
@@ -1988,6 +2146,7 @@ impl Ingest {
         if buffer.ack.as_ref().is_some_and(|held| held.same_channel(ack)) {
             buffer.ack = None;
             buffer.pending_offset = None;
+            buffer.proofs.forget_verdicts();
         }
     }
 
@@ -3806,7 +3965,7 @@ fn batch_metadata(key: &Key, app_metadata: &[u8]) -> Result<BatchMetadata, Statu
     })?;
     if !SCHEMA_VERSIONS.contains(&metadata.schema_version) {
         return Err(Status::invalid_argument(format!(
-            "schema_version {} is not supported; this server reads versions 1 and 2",
+            "schema_version {} is not supported; this server reads versions 1, 2 and 3",
             metadata.schema_version
         )));
     }
@@ -3934,8 +4093,9 @@ pub fn decode_put(messages: Vec<FlightData>) -> Result<Vec<DecodedBatch>, Status
     Ok(out)
 }
 
-/// The kept rows of a batch, their first and last step, and the steps of the rows not kept.
-type NewRows = (RecordBatch, i64, i64, Vec<i64>);
+/// The kept rows of a batch, their first and last step, the steps of the rows not kept, and those rows' places in
+/// the batch as given (for the proof, `ingest/proving.rs`).
+type NewRows = (RecordBatch, i64, i64, Vec<i64>, Vec<usize>);
 
 /// Drops rows whose step is not above `watermark` or above the rows before them. Returns
 /// the kept rows with their first and last step, and the step of every row dropped, in order.
@@ -3959,14 +4119,16 @@ fn keep_new_rows(key: &Key, batch: RecordBatch, watermark: Option<i64>) -> Resul
     let mut mark = watermark;
     let mut first = None;
     let mut discarded = Vec::new();
+    let mut discarded_rows = Vec::new();
     let mut keep = BooleanBuilder::with_capacity(steps.len());
-    for step in steps.values() {
+    for (row, step) in steps.values().iter().enumerate() {
         let new = mark.is_none_or(|mark| *step > mark);
         if new {
             mark = Some(*step);
             first.get_or_insert(*step);
         } else {
             discarded.push(*step);
+            discarded_rows.push(row);
         }
         keep.append_value(new);
     }
@@ -3976,11 +4138,12 @@ fn keep_new_rows(key: &Key, batch: RecordBatch, watermark: Option<i64>) -> Resul
     } else {
         filter_record_batch(&batch, &keep).map_err(|error| Status::internal(error.to_string()))?
     };
-    Ok((batch, first.unwrap_or(0), mark.unwrap_or(0), discarded))
+    Ok((batch, first.unwrap_or(0), mark.unwrap_or(0), discarded, discarded_rows))
 }
 
-/// The kept scalar-only rows of a batch, their first and last `seq`, and how many were not kept.
-type NewSeqs = (RecordBatch, i64, i64, u64);
+/// The kept scalar-only rows of a batch, their first and last `seq`, how many were not kept, and their places in the
+/// batch as given.
+type NewSeqs = (RecordBatch, i64, i64, u64, Vec<usize>);
 
 /// Drops scalar-only rows whose `seq` is not above `watermark` or above the rows before them
 /// (`WAVE_AL_CONTRACT.md` section 4.5), as `keep_new_rows` drops step rows by their step. Returns the
@@ -4008,14 +4171,16 @@ fn keep_new_seqs(key: &Key, batch: RecordBatch, watermark: Option<i64>) -> Resul
     let mut mark = watermark;
     let mut first = None;
     let mut discarded = 0;
+    let mut discarded_rows = Vec::new();
     let mut keep = BooleanBuilder::with_capacity(seqs.len());
-    for seq in seqs.values() {
+    for (row, seq) in seqs.values().iter().enumerate() {
         let new = mark.is_none_or(|mark| *seq > mark);
         if new {
             mark = Some(*seq);
             first.get_or_insert(*seq);
         } else {
             discarded += 1;
+            discarded_rows.push(row);
         }
         keep.append_value(new);
     }
@@ -4025,7 +4190,14 @@ fn keep_new_seqs(key: &Key, batch: RecordBatch, watermark: Option<i64>) -> Resul
     } else {
         filter_record_batch(&batch, &keep).map_err(|error| Status::internal(error.to_string()))?
     };
-    Ok((batch, first.unwrap_or(0), mark.unwrap_or(0), discarded))
+    Ok((batch, first.unwrap_or(0), mark.unwrap_or(0), discarded, discarded_rows))
+}
+
+/// `reply` as an acknowledgement's `PutResult`.
+fn put_result(reply: &serde_json::Value) -> PutResult {
+    PutResult {
+        app_metadata: reply.to_string().into(),
+    }
 }
 
 /// The bytes the batch's rows occupy. Not `get_array_memory_size`: the columns of a decoded
@@ -4376,6 +4548,8 @@ mod injected {
 
 mod judge_intake;
 
+mod proving;
+
 #[cfg(test)]
 mod stream_panic_tests;
 
@@ -4431,7 +4605,9 @@ mod tests {
     fn each_metadata_version_reads_its_own_row_versions_from_one_table() {
         assert_eq!(row_versions(1), [0, 1]);
         assert_eq!(row_versions(2), SUPPORTED_ROW_VERSIONS);
-        assert!(row_versions(3).is_empty() && row_versions(0).is_empty());
+        // Version 3 (lane S2, the proof) allows what 2 does.
+        assert_eq!(row_versions(3), SUPPORTED_ROW_VERSIONS);
+        assert!(row_versions(4).is_empty() && row_versions(0).is_empty());
         let keys: Vec<i64> = ROW_VERSIONS.iter().map(|(metadata, _)| *metadata).collect();
         assert_eq!(keys, SCHEMA_VERSIONS);
         for (_, rows) in ROW_VERSIONS {

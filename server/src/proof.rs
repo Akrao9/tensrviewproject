@@ -157,7 +157,11 @@ pub fn parse_skipped(value: Option<&serde_json::Value>) -> Result<Vec<Skipped>, 
                 end: *end,
                 line: i32::try_from(*line).map_err(|_| format!("skipped holds the line {line}, past an Int32"))?,
             }),
-            _ => return Err(format!("skipped holds {item}, which is neither [start, end] nor [start, end, line]")),
+            _ => {
+                return Err(format!(
+                    "skipped holds {item}, which is neither [start, end] nor [start, end, line]"
+                ))
+            }
         }
     }
     Ok(skipped)
@@ -185,7 +189,8 @@ impl ProofColumns {
 
     /// Row `row`'s place, none where any of its four columns is null.
     pub fn place(&self, row: usize) -> Option<Place> {
-        let null = self.starts.is_null(row) || self.ends.is_null(row) || self.lines.is_null(row) || self.counts.is_null(row);
+        let null =
+            self.starts.is_null(row) || self.ends.is_null(row) || self.lines.is_null(row) || self.counts.is_null(row);
         (!null).then(|| Place {
             start: self.starts.value(row),
             end: self.ends.value(row),
@@ -238,7 +243,10 @@ pub fn proof_columns(batch: &RecordBatch) -> Result<Option<ProofColumns>, Column
         if *column.data_type() != wanted {
             return Err(ColumnRefused {
                 column: name,
-                said: format!("column `{name}` is {}, not {wanted}; the batch is refused", column.data_type()),
+                said: format!(
+                    "column `{name}` is {}, not {wanted}; the batch is refused",
+                    column.data_type()
+                ),
             });
         }
         columns.push(column.clone());
@@ -291,7 +299,10 @@ pub fn check_tiling(
         }
         let cover = units.entry((place.start, place.end)).or_default();
         if cover.whole {
-            return Err(format!("row {row} is in [{}, {}), which is skipped whole", place.start, place.end));
+            return Err(format!(
+                "row {row} is in [{}, {}), which is skipped whole",
+                place.start, place.end
+            ));
         }
         if cover.lines.is_some_and(|lines| lines != place.lines) {
             return Err(format!(
@@ -313,11 +324,17 @@ pub fn check_tiling(
                 }
                 let cover = units.entry((from, to)).or_default();
                 if cover.whole || !cover.seen.is_empty() || cover.skipped_lines > 0 {
-                    return Err(format!("[{from}, {to}) is skipped whole and also sent or skipped by line"));
+                    return Err(format!(
+                        "[{from}, {to}) is skipped whole and also sent or skipped by line"
+                    ));
                 }
                 cover.whole = true;
             }
-            Skipped::Line { start: from, end: to, line } => {
+            Skipped::Line {
+                start: from,
+                end: to,
+                line,
+            } => {
                 if from >= to || line < 0 {
                     return Err(format!("skipped holds [{from}, {to}, {line}], which no line can be"));
                 }
@@ -527,7 +544,12 @@ mod tests {
             line: 1,
         }];
         assert_eq!(
-            check_tiling([member(0, 50, 0, 3), member(0, 50, 2, 3), member(50, 60, 0, 1)], &skipped, 0, 60),
+            check_tiling(
+                [member(0, 50, 0, 3), member(0, 50, 2, 3), member(50, 60, 0, 1)],
+                &skipped,
+                0,
+                60
+            ),
             Ok(())
         );
         let missing = check_tiling([member(0, 50, 0, 3), member(0, 50, 2, 3)], &[], 0, 50).unwrap_err();
@@ -556,7 +578,11 @@ mod tests {
         );
         assert_eq!(parse_skipped(None).unwrap(), vec![]);
         assert_eq!(parse_skipped(Some(&serde_json::Value::Null)).unwrap(), vec![]);
-        for bad in [serde_json::json!({}), serde_json::json!([[1]]), serde_json::json!([["a", 2]])] {
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!([[1]]),
+            serde_json::json!([["a", 2]]),
+        ] {
             assert!(parse_skipped(Some(&bad)).is_err(), "{bad}");
         }
     }

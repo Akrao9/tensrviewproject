@@ -45,14 +45,15 @@ async fn acks(server: &Binary, run_id: &str, step: i64, end: i64) -> Vec<serde_j
     put.finish().await
 }
 
-/// The one store ID the acknowledgements carry, after checking their shape: exactly
-/// `end_byte_offset` and `store_id`, the offset as an older sender reads it.
+/// The one store ID the acknowledgements carry, after checking their shape: `end_byte_offset` and `store_id`,
+/// the offset as an older sender reads it, and since lane S2 (Dec 2026) the proof's `ledger` and `verdicts`,
+/// which an older sender passes over.
 fn store_id_of(acks: &[serde_json::Value], end: i64) -> String {
     assert!(!acks.is_empty(), "no acknowledgement");
     let mut ids: Vec<String> = Vec::new();
     for ack in acks {
         let keys: Vec<&String> = ack.as_object().expect("an object").keys().collect();
-        assert_eq!(keys, ["end_byte_offset", "store_id"], "{ack}");
+        assert_eq!(keys, ["end_byte_offset", "ledger", "store_id", "verdicts"], "{ack}");
         let id = ack["store_id"].as_str().expect("a string").to_string();
         if !ids.contains(&id) {
             ids.push(id);

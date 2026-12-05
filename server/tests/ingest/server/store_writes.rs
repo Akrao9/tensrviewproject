@@ -352,13 +352,24 @@ async fn a_restart_costs_one_listing_and_one_footer_read_per_rank() {
         put.send(batch(rank, 150..200), 2000).await;
         assert_eq!(put.ack().await, Ok(2000));
     }
-    assert_eq!(lists.load(Ordering::SeqCst), 64, "one listing of the attempt per rank");
+    // Since lane S2 (Dec 2026) a rank's first batch also opens its attempt's ledger: one listing of the ledger's
+    // folder and the reads of its entries (here three: the newest delta, its checkpoint and the delta between),
+    // and one listing of the attempt's objects for the ledger's orphans (`Ledger::orphans`).
+    assert_eq!(
+        lists.load(Ordering::SeqCst),
+        3 * 64,
+        "per rank one listing of the attempt, one of its ledger and one of its objects"
+    );
     assert_eq!(
         range_gets.load(Ordering::SeqCst),
         64,
         "one suffix read of the newest part per rank"
     );
-    assert_eq!(gets.load(Ordering::SeqCst), 0, "no part is read whole");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        3 * 64,
+        "the ledger's three entries per rank; no part is read whole"
+    );
     // And one small read of each rank's `attempts.json`, which the first server wrote (contract 1):
     // the rank's order is known, so nothing is listed for it.
     assert_eq!(store.knobs.order_gets.load(Ordering::SeqCst), 64);

@@ -818,13 +818,15 @@ async fn a_create_that_meets_an_object_of_the_same_seq_range_counts_the_rows_sto
     server.ingest.shutdown().await.unwrap();
 }
 
-/// Section 4.5: a create that meets an object whose `seq` range is not the rows' own keeps the rows
-/// buffered, logs the error and acknowledges nothing; the object is left as it was (the server never
-/// replaces or deletes one). Here another writer put `scalars-00000001-00000002.parquet` holding
-/// `seq` 7 and 8 after the server read the attempt's watermark. Fails on the base: no `scalars-*`
-/// object is written, and the offset is acknowledged with the rows in a part.
+/// Section 4.5: a create that meets an object whose `seq` range is not the rows' own leaves the object as it
+/// was (the server never replaces or deletes one). Here another writer put `scalars-00000001-00000002.parquet`
+/// holding `seq` 7 and 8 after the server read the attempt's watermark. Fails on the base: no `scalars-*`
+/// object is written, and the offset is acknowledged with the rows in a part. Until lane S2 (Dec 2026) the rows
+/// were then kept buffered and nothing was acknowledged, for ever; since, each row is a conflict recorded in the
+/// attempt's ledger, the rows are let go and the offset is acknowledged with the conflicts counted (contract
+/// point 8, `proof/differs_and_races.rs`).
 #[tokio::test]
-async fn a_create_that_meets_an_object_of_another_seq_range_keeps_the_rows_and_acknowledges_nothing() {
+async fn a_create_that_meets_an_object_of_another_seq_range_records_the_rows_as_conflicts() {
     let run = "al2b_other_range";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -839,16 +841,24 @@ async fn a_create_that_meets_an_object_of_another_seq_range_keeps_the_rows_and_a
     write_parquet(&foreign, &batch(&[scalar_record(run, 1, 7), scalar_record(run, 1, 8)]));
     let before = std::fs::read(&foreign).unwrap();
     let sent = batch(&[scalar_record(run, 2, 1), scalar_record(run, 2, 2)]);
-    let refused = send_one(&server.address, run, sent, 3)
-        .await
-        .expect_err("nothing is acknowledged");
-    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+    assert_eq!(send_one(&server.address, run, sent, 3).await.unwrap(), 3);
     assert_eq!(std::fs::read(&foreign).unwrap(), before);
     assert_eq!(
         files(root, run, "scalars-"),
         ["scalars-00000000-00000000.parquet", "scalars-00000001-00000002.parquet"]
     );
-    server.ingest.shutdown().await.expect_err("the rows are still buffered");
+    let ledger = attempt_dir(root, run).join("ledger");
+    let mut conflicts = 0;
+    for entry in std::fs::read_dir(&ledger).unwrap() {
+        let entry: Value = serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap();
+        for finding in entry["findings"].as_array().cloned().unwrap_or_default() {
+            assert_eq!(finding["kind"], "conflict", "{finding}");
+            assert_eq!(finding["file"], "scalars-00000001-00000002.parquet", "{finding}");
+            conflicts += 1;
+        }
+    }
+    assert_eq!(conflicts, 2);
+    server.ingest.shutdown().await.unwrap();
 }
 
 /// The counts the rank's entry carries are what the tests above read; `scalars_not_newer` is absent
@@ -914,9 +924,11 @@ async fn the_scalar_rows_of_two_attempts_are_stored_apart() {
     assert_eq!(send_one(&server.address, run, sent, 3).await.unwrap(), 3);
     assert_eq!(stored_seqs(root, run), [0, 1]);
     let second = root.join("runs").join(run).join("rank=0").join("attempt=2");
+    // The objects of the attempt; its ledger's folder (`ledger/`, lane S2) is beside them.
     let names: Vec<String> = std::fs::read_dir(&second)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".parquet"))
         .collect();
     assert_eq!(names, ["scalars-00000000-00000000.parquet"]);
     server.ingest.shutdown().await.unwrap();
