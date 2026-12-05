@@ -2120,8 +2120,10 @@ impl Ingest {
         self.append_ledgers(key, &mut buffer.proofs).await?;
         // Each stream owed an offset is told it, with its own batches' counts, the stream that sent last told last.
         let mut owed = std::mem::take(&mut buffer.owed);
+        let mut told = false;
         for stream in &mut owed {
             let Some(offset) = stream.offset.take() else { continue };
+            told = true;
             let mut reply = self.acknowledgement(offset);
             buffer.proofs.acknowledged(stream.ack.id, &mut reply);
             stream.ack.acknowledge(offset, put_result(&reply));
@@ -2134,7 +2136,11 @@ impl Ingest {
                 buffer.unacknowledged = None;
             }
         }
-        buffer.proofs.acknowledgements_sent();
+        // The attempts touched are let go only once an acknowledgement named them, as before: a flush that tells no
+        // stream anything (one that makes room in the middle of a batch) keeps them for the batch's own.
+        if told {
+            buffer.proofs.acknowledgements_sent();
+        }
         // An idle folder's rows let go of the buffer once nothing they sent waits (round 3 of lane FR-4):
         // a field cleared under the lock already held, so the acknowledgement path holds it no longer.
         let idle = buffer.batches.is_empty() && buffer.scalars.batches.is_empty();
