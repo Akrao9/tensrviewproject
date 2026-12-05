@@ -1807,6 +1807,11 @@ impl Ingest {
             .max_step(&key.0, key.1, attempt)
             .await
             .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+        // The files the ledger names are the truth about what is stored (round 6 of lane S2, Dec 5, 2026): the
+        // watermark is never below the last step their names give (no I/O: the ledger's totals, adopted files and
+        // files waiting for its next entry), so a listing that leaves out a part the ledger names (LocalFileSystem's
+        // walk passes over what it cannot stat) never lowers it, and rows that part holds are not stored again.
+        let stored = stored.max(proving::named_last(&buffer.proofs, attempt, ObjectFamily::Part));
         buffer.watermarks.insert(attempt, stored);
         if let Some(step) = stored {
             self.watchdog.stored_step(key, attempt, step);
@@ -1834,9 +1839,13 @@ impl Ingest {
         buffer: &mut RankBuffer,
         checked: &proving::BatchProof,
     ) -> Result<(Option<(i64, usize)>, u64), Status> {
-        let watermark = self.step_watermark(key, attempt, buffer).await?;
-        // The attempt's ledger is opened at its first use, before any row of it is taken.
+        // The attempt's ledger is opened at its first use, before any row of it is taken and before its watermark is
+        // read (round 6 of lane S2, Dec 5, 2026): a watermark read while the ledger cannot be opened (an attempt folder
+        // of mode 644, whose walk passes every object over) was kept, as none, before the open failed, and the rows
+        // sent again once the folder was 755 were stored a second time; and the watermark is floored at what the
+        // ledger names (`step_watermark`).
         self.attempt_proof(key, attempt, &mut buffer.proofs).await?;
+        let watermark = self.step_watermark(key, attempt, buffer).await?;
         let sent = batch.clone();
         let (batch, first, last, discarded, discarded_rows) = keep_new_rows(key, batch, watermark)?;
         // Where the part these rows go into began: the buffered part, when it is of this attempt, or
@@ -1943,6 +1952,8 @@ impl Ingest {
         buffer: &mut RankBuffer,
         checked: &proving::BatchProof,
     ) -> Result<(u64, bool), Status> {
+        // The attempt's ledger first, as for step rows (`accept_attempt`, round 6): no watermark is kept before it opens.
+        self.attempt_proof(key, attempt, &mut buffer.proofs).await?;
         let watermark = match buffer.seq_watermarks.get(&attempt) {
             Some(watermark) => *watermark,
             None => {
@@ -1957,11 +1968,13 @@ impl Ingest {
                     .max_seq(&key.0, key.1, attempt)
                     .await
                     .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+                // Never below the last `seq` the ledger's scalars objects name (their names carry their `seq`
+                // range, and so do the ledger's entries of them), as the step watermark (`step_watermark`).
+                let stored = stored.max(proving::named_last(&buffer.proofs, attempt, ObjectFamily::Scalars));
                 buffer.seq_watermarks.insert(attempt, stored);
                 stored
             }
         };
-        self.attempt_proof(key, attempt, &mut buffer.proofs).await?;
         let sent = batch.clone();
         let (batch, first, last, discarded, discarded_rows) = keep_new_seqs(key, batch, watermark)?;
         if batch.num_rows() == 0 {

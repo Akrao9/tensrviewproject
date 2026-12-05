@@ -735,6 +735,27 @@ fn finding_of(
     })
 }
 
+/// The highest last key (step of a part, `seq` of a scalars object) the attempt's ledger names for `family`: its
+/// totals (every file listed, across its checkpoints), its adopted files and the files waiting for its next entry. No
+/// I/O. None when the attempt is not open here or its ledger names no such file (round 6 of lane S2, Dec 5, 2026: the
+/// floor of the step and seq watermarks).
+pub(super) fn named_last(proofs: &Proofs, attempt: i64, family: ObjectFamily) -> Option<i64> {
+    let held = proofs.attempts.get(&attempt)?;
+    let state = held.ledger.state();
+    let (counted, kind) = match family {
+        ObjectFamily::Part => (state.totals.part.last, FileKind::Part),
+        ObjectFamily::Scalars => (state.totals.scalars.last, FileKind::Scalars),
+    };
+    state
+        .adopt
+        .iter()
+        .chain(&held.pending.files)
+        .filter(|file| file.kind == kind)
+        .map(|file| file.last)
+        .chain(counted)
+        .max()
+}
+
 /// The finding of an object of the attempt that cannot be read: unproven, naming it, with no key.
 fn object_unproven(attempt: i64, name: String) -> Finding {
     Finding {
