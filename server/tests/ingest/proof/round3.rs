@@ -326,7 +326,7 @@ async fn a_dropped_row_goes_under_the_rank_s_attempt_and_with_none_known_the_bat
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(
         (found[0]["kind"].clone(), found[0]["reason"].clone()),
-        (json!("dropped"), json!("attempt"))
+        (json!("dropped"), json!("step"))
     );
     assert!(!dir
         .path()

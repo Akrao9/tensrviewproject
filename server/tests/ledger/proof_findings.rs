@@ -301,6 +301,6 @@ async fn a_member_received_across_a_checkpoint_joins_once_every_line_is_in() {
     reopened.append(whole).await.unwrap();
     let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
     assert_eq!(reopened.state().receipts["s"], vec![[0, 50]]);
-    assert!(reopened.state().receipt_lines.get("s").is_none());
-    assert!(reopened.state().member_lines.get("s").is_none());
+    assert!(!reopened.state().receipt_lines.contains_key("s"));
+    assert!(!reopened.state().member_lines.contains_key("s"));
 }

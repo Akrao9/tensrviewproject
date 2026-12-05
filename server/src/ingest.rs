@@ -694,7 +694,7 @@ impl Drop for HeldBuffer<'_> {
         // Saturating: the counts may be what the panic left. A panic between taking a batch's bytes
         // out of the quota and counting them in the buffer leaves them out of the quota until a
         // restart, at most one batch.
-        let held = buffer.bytes + buffer.scalars.bytes;
+        let held = buffer.bytes + buffer.scalars.bytes + proving::held_charge(buffer);
         let _ = self.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
             Some(used.saturating_sub(held))
         });
@@ -1361,6 +1361,11 @@ impl Ingest {
             .collect()
     }
 
+    /// Whether the quota has room for `bytes` more now (lane S2: a message read ahead, charged once read).
+    fn quota_room(&self, bytes: usize) -> bool {
+        self.used.load(Ordering::SeqCst) + bytes <= self.config.quota_bytes
+    }
+
     /// Takes the batch's bytes out of the quota, or says there is no room. A batch larger
     /// than the whole quota is let in when nothing else is buffered, so it cannot wait forever.
     fn reserve(&self, bytes: usize) -> bool {
@@ -1481,13 +1486,51 @@ impl Ingest {
         // The batch counts under its own number until it is taken whole (`proving::Proofs`); first its rows dropped.
         if !question {
             buffer.proofs.begin();
-            let attempt = sender.or(attempts.first().copied()).unwrap_or(0);
+            // The attempt a version 3 batch's dropped rows are recorded under (decided Dec 5, 2026): the one its
+            // sender names, else its rows', else the one the rank's rows are stored under; with none known, a batch
+            // that has a row to record is refused rather than filed under a made-up one.
+            let known = sender
+                .or(attempts.first().copied())
+                .or_else(|| self.watchdog.owner(key));
+            if known.is_none() && checked.proved && !dropped_rows.is_empty() {
+                let released = proving::abandon(&mut buffer);
+                self.used.fetch_sub(released, Ordering::SeqCst);
+                return Err(Status::invalid_argument(
+                    "a row of this batch cannot be stored and no attempt is known to record it under: the batch \
+                     names no sender_attempt, none of its rows names one, and the rank has none yet; the batch is \
+                     refused",
+                ));
+            }
+            let attempt = known.unwrap_or(0);
             if let Err(status) = self
                 .record_dropped(key, &sent_batch, &dropped_rows, attempt, &checked, &mut buffer.proofs)
                 .await
             {
-                proving::abandon(&mut buffer);
+                let released = proving::abandon(&mut buffer);
+                self.used.fetch_sub(released, Ordering::SeqCst);
                 return Err(status);
+            }
+            // A gzip member named with another line count than the first batch that named it gave refuses the batch
+            // whole (decided Dec 5, 2026), as a batch that does not tile its bytes is.
+            match self
+                .check_members(key, &sent_batch, &checked, attempt, &mut buffer.proofs)
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(said)) => {
+                    let released = proving::abandon(&mut buffer);
+                    self.used.fetch_sub(released, Ordering::SeqCst);
+                    drop(buffer);
+                    self.batch_refused(key, "source_lines", end_byte_offset).await;
+                    self.confirm_refusal(key, "source_lines", end_byte_offset, claimed_start, ack)
+                        .await;
+                    return Err(Status::invalid_argument(said));
+                }
+                Err(status) => {
+                    let released = proving::abandon(&mut buffer);
+                    self.used.fetch_sub(released, Ordering::SeqCst);
+                    return Err(status);
+                }
             }
         }
         // The owner attempt's highest step kept is its progress. Rows of any other attempt are
@@ -1519,8 +1562,9 @@ impl Ingest {
                 told.kept_rows += taken.kept_rows;
                 told.kept_scalars += taken.kept_scalars;
             }
-            // Its counts go: the batch sent again counts what it finds (lane S2).
-            proving::abandon(&mut buffer);
+            // Its counts go: the batch sent again counts what it finds (lane S2), and its held rows' charge.
+            let released = proving::abandon(&mut buffer);
+            self.used.fetch_sub(released, Ordering::SeqCst);
             if !let_go || taken.kept {
                 let attempt = taken.attempt(owner, buffer.attempt);
                 self.told(key, Comeback::Attempt(attempt), || {
@@ -1628,7 +1672,8 @@ impl Ingest {
         }
         buffer.ack = Some(ack.clone());
         buffer.pending_offset = Some(end_byte_offset.max(buffer.pending_offset.unwrap_or(0)));
-        if buffer.batches.is_empty() || buffer.rows >= self.config.flush_steps {
+        // Rows held against the buffer count toward the flush by size (decided Dec 5, 2026).
+        if buffer.batches.is_empty() || buffer.rows + proving::held_rows(&buffer) >= self.config.flush_steps {
             self.flush(key, &mut buffer).await?;
         }
         Ok(())
@@ -1713,16 +1758,43 @@ impl Ingest {
         if let Some(watermark) = buffer.watermarks.get(&attempt) {
             return Ok(*watermark);
         }
-        let stored = self
-            .storage
-            .max_step(&key.0, key.1, attempt)
-            .await
-            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+        let stored = match self.storage.max_step(&key.0, key.1, attempt).await {
+            Ok(stored) => stored,
+            // A part fetched and not readable stops nothing (decided Dec 5, 2026): the watermark is read from the
+            // parts' names, which the server gave them.
+            Err(error) if crate::ledger::is_unreadable(error.as_ref()) => {
+                self.named_watermark(key, attempt, ObjectFamily::Part).await?
+            }
+            Err(error) => return Err(Status::unavailable(format!("cannot read the store: {error}"))),
+        };
         buffer.watermarks.insert(attempt, stored);
         if let Some(step) = stored {
             self.watchdog.stored_step(key, attempt, step);
         }
         Ok(stored)
+    }
+
+    /// The highest last step (a part) or `seq` (a scalars object) the names of the attempt's objects of `family` give:
+    /// the watermark when an object's footer cannot be read (lane S2, Dec 5, 2026). One listing.
+    async fn named_watermark(&self, key: &Key, attempt: i64, family: ObjectFamily) -> Result<Option<i64>, Status> {
+        let folder = self.storage.attempt_dir(&key.0, key.1, attempt);
+        let objects = self
+            .storage
+            .list_folder(&folder)
+            .await
+            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+        Ok(objects
+            .iter()
+            .filter_map(|object| match family {
+                ObjectFamily::Part => crate::storage::is_part(&object.location)
+                    .then(|| crate::storage::name_steps(&object.location))
+                    .flatten(),
+                ObjectFamily::Scalars => crate::storage::is_scalars(&object.location)
+                    .then(|| crate::storage::name_seqs(&object.location))
+                    .flatten(),
+            })
+            .map(|(_, last)| last)
+            .max())
     }
 
     /// Buffers the new rows of a batch whose rows all belong to one attempt. Returns the last step
@@ -1809,7 +1881,24 @@ impl Ingest {
             buffer.note_held();
             // The rows not kept are judged once the kept ones are held, so that a row sent twice in one batch is
             // found among them.
-            self.judge(
+            let holding = self
+                .judge(
+                    key,
+                    attempt,
+                    ObjectFamily::Part,
+                    &sent,
+                    &discarded_rows,
+                    buffer,
+                    checked,
+                )
+                .await?;
+            self.hold_judgements(key, ObjectFamily::Part, holding, buffer).await?;
+            return Ok((Some((last, rows)), not_newer));
+        }
+        // No row kept: a step is confirmed late only behind a row of the open part (`open`).
+        buffer.late_steps.append(&mut late);
+        let holding = self
+            .judge(
                 key,
                 attempt,
                 ObjectFamily::Part,
@@ -1819,20 +1908,7 @@ impl Ingest {
                 checked,
             )
             .await?;
-            return Ok((Some((last, rows)), not_newer));
-        }
-        // No row kept: a step is confirmed late only behind a row of the open part (`open`).
-        buffer.late_steps.append(&mut late);
-        self.judge(
-            key,
-            attempt,
-            ObjectFamily::Part,
-            &sent,
-            &discarded_rows,
-            buffer,
-            checked,
-        )
-        .await?;
+        self.hold_judgements(key, ObjectFamily::Part, holding, buffer).await?;
         Ok((None, not_newer))
     }
 
@@ -1859,11 +1935,13 @@ impl Ingest {
                 // is read with it, for the rank's `last_step` (`step_watermark`): scalar-only rows bring
                 // no step of their own.
                 self.step_watermark(key, attempt, buffer).await?;
-                let stored = self
-                    .storage
-                    .max_seq(&key.0, key.1, attempt)
-                    .await
-                    .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
+                let stored = match self.storage.max_seq(&key.0, key.1, attempt).await {
+                    Ok(stored) => stored,
+                    Err(error) if crate::ledger::is_unreadable(error.as_ref()) => {
+                        self.named_watermark(key, attempt, ObjectFamily::Scalars).await?
+                    }
+                    Err(error) => return Err(Status::unavailable(format!("cannot read the store: {error}"))),
+                };
                 buffer.seq_watermarks.insert(attempt, stored);
                 stored
             }
@@ -1872,16 +1950,19 @@ impl Ingest {
         let sent = batch.clone();
         let (batch, first, last, discarded, discarded_rows) = keep_new_seqs(key, batch, watermark)?;
         if batch.num_rows() == 0 {
-            self.judge(
-                key,
-                attempt,
-                ObjectFamily::Scalars,
-                &sent,
-                &discarded_rows,
-                buffer,
-                checked,
-            )
-            .await?;
+            let holding = self
+                .judge(
+                    key,
+                    attempt,
+                    ObjectFamily::Scalars,
+                    &sent,
+                    &discarded_rows,
+                    buffer,
+                    checked,
+                )
+                .await?;
+            self.hold_judgements(key, ObjectFamily::Scalars, holding, buffer)
+                .await?;
             return Ok((discarded, false));
         }
         // A write of the buffered rows that failed may have stored their object (a timeout after the
@@ -1927,16 +2008,19 @@ impl Ingest {
         scalars.rows += batch.num_rows();
         scalars.bytes += bytes;
         scalars.batches.push(batch);
-        self.judge(
-            key,
-            attempt,
-            ObjectFamily::Scalars,
-            &sent,
-            &discarded_rows,
-            buffer,
-            checked,
-        )
-        .await?;
+        let holding = self
+            .judge(
+                key,
+                attempt,
+                ObjectFamily::Scalars,
+                &sent,
+                &discarded_rows,
+                buffer,
+                checked,
+            )
+            .await?;
+        self.hold_judgements(key, ObjectFamily::Scalars, holding, buffer)
+            .await?;
         Ok((discarded, true))
     }
 
@@ -2227,10 +2311,18 @@ impl Ingest {
         // a batch waiting on a slow store is answered at once (lane S2, contract point 9) and anything else waits its
         // turn in order.
         let mut queued: Option<Result<DecodedFlightData, Status>> = None;
+        // The quota's charge of the message read ahead (decided Dec 5, 2026), given back once it is taken in turn.
+        let mut queued_charge = Charge {
+            used: &self.used,
+            bytes: 0,
+        };
         let mut ended = false;
         loop {
             let message = match queued.take() {
-                Some(message) => message?,
+                Some(message) => {
+                    queued_charge.release();
+                    message?
+                }
                 None if ended => break,
                 None => {
                     let Some(data) = stream.next().await else { break };
@@ -2277,6 +2369,13 @@ impl Ingest {
             let key = key
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("the first message needs a FlightDescriptor"))?;
+            // The message read ahead of this batch is charged to the quota as it is read (decided Dec 5, 2026). Nothing
+            // is read ahead until the batch has been taking 20 ms (a batch taken at once reads nothing ahead, and its
+            // own charges come first) and the quota has room for a message of this batch's size; with the quota full
+            // the stream waits there, looking again every 20 ms. A message read is charged whole.
+            let inner = &message.inner;
+            let allowance = inner.data_header.len() + inner.data_body.len() + inner.app_metadata.len();
+            let mut armed = false;
             let take = self.take_batch(
                 key,
                 Some(stream_id),
@@ -2290,7 +2389,10 @@ impl Ingest {
                 tokio::select! {
                     biased;
                     taken = &mut take => break taken?,
-                    next = stream.next(), if queued.is_none() && !ended => match next {
+                    _ = tokio::time::sleep(Duration::from_millis(20)), if queued.is_none() && !ended && !armed => {
+                        armed = self.quota_room(allowance);
+                    }
+                    next = stream.next(), if queued.is_none() && !ended && armed => match next {
                         None => ended = true,
                         Some(data) => match data.and_then(|data| {
                             self.messages.fetch_add(1, Ordering::SeqCst);
@@ -2306,7 +2408,12 @@ impl Ingest {
                                         tally.batches.fetch_add(1, Ordering::SeqCst);
                                         self.answer_keepalive(keepalive, ack);
                                     }
-                                    None => queued = Some(Ok(message)),
+                                    None => {
+                                        // Charged whole, read already; given back when it is taken in turn.
+                                        self.used.fetch_add(bytes, Ordering::SeqCst);
+                                        queued_charge.bytes = bytes;
+                                        queued = Some(Ok(message));
+                                    }
                                 }
                             }
                             Err(status) => queued = Some(Err(status)),
@@ -4340,6 +4447,24 @@ fn keep_new_seqs(key: &Key, batch: RecordBatch, watermark: Option<i64>) -> Resul
         filter_record_batch(&batch, &keep).map_err(|error| Status::internal(error.to_string()))?
     };
     Ok((batch, first.unwrap_or(0), mark.unwrap_or(0), discarded, discarded_rows))
+}
+
+/// Bytes charged to the ingest quota, given back when released or dropped (lane S2: the message read ahead).
+struct Charge<'a> {
+    used: &'a AtomicUsize,
+    bytes: usize,
+}
+
+impl Charge<'_> {
+    fn release(&mut self) {
+        self.used.fetch_sub(std::mem::take(&mut self.bytes), Ordering::SeqCst);
+    }
+}
+
+impl Drop for Charge<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// The keep-alive of a batch: its `keepalive` when it has no rows and the value is an integer.

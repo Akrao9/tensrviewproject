@@ -1,18 +1,18 @@
-//! A second review of lane S2 (Dec 5, 2026, at 1ec05f2e): attacks on the settlement of replays held against the
-//! buffer, the three additions on Differs, the gzip line receipts, the checked arithmetic, the dedupe of the new
-//! finding kinds and the ledger's growth. Each test says what it expects; one that fails shows a fault.
+//! The second independent review of lane S2 (Dec 5, 2026, at 1ec05f2e), moved here from its own program
+//! (server/tests/review2_s2): attacks on the settlement of replays held against the buffer, the three additions on
+//! Differs, the gzip line receipts, the checked arithmetic, the dedupe of the new finding kinds and the ledger's
+//! growth. Five failed at 1ec05f2e; d2 and f4 follow the coordinator's decisions made after it (a member named with
+//! another line count is refused; a dropped row of a batch with no attempt known refuses the batch, so f4 names its
+//! sender's attempt), and f4 now asserts the ledger's bounds where it measured.
 
-#[path = "../lane_aa3_support/mod.rs"]
-mod lane_aa3_support;
-#[path = "../ingest/proof/support.rs"]
-mod support;
+use crate::lane_aa3_support;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::support::*;
 use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
 use serde_json::{json, Value};
-use support::*;
 use tensorquill_server::ingest::IngestConfig;
 use tensorquill_server::proof::{hex, sha256, Place};
 
@@ -288,11 +288,11 @@ async fn d1_member_lines_out_of_order_across_a_restart_join_once() {
     assert_eq!(ledger.state().receipts[&source], vec![[0, 100]]);
 }
 
-/// A liar: one batch says the member [0, 100) has three lines (rows of lines 0 and 1, line 2 skipped), a later one
-/// says two (rows of lines 0 and 1, new steps). The second join takes the member whole; line 2 of three, sent later
-/// and stored nowhere, then reads as a gap (the receipt says it was taken) where it is late.
+/// A liar: one batch says the member [0, 100) has three lines (a row of line 0, lines 1 and 2 skipped), a later one
+/// says two. Decided after the review: the later batch is refused whole (INVALID_ARGUMENT naming source_lines), so no
+/// join takes the member whole, and line 2 of three, sent later and stored nowhere, is late.
 #[tokio::test]
-async fn d2_a_member_whose_line_count_differs_between_batches_makes_a_receipt_of_a_line_never_received() {
+async fn d2_a_member_whose_line_count_differs_between_batches_is_refused_and_its_missing_line_is_late() {
     let dir = tempfile::tempdir().unwrap();
     let server = lane_aa3_support::start(dir.path()).await;
     let mut put = open(&server, true).await;
@@ -307,16 +307,18 @@ async fn d2_a_member_whose_line_count_differs_between_batches_makes_a_receipt_of
         &member_meta(0, 100, json!([[0, 100, 0]])),
     )
     .await;
-    assert_eq!(verdicts(&put.reply().await.unwrap()), [1, 0, 0, 0, 0, 0]);
-    eprintln!("{:#?}", ledger_entries(dir.path(), ATTEMPT).last().unwrap()["receipts"]);
+    let said = put.reply().await.expect("the refusal before the status");
+    assert_eq!(said["refused"]["column"], json!("source_lines"), "{said}");
+    let status = put.reply().await.expect_err("refused");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
     // Line 2 of three, as step 5: below the watermark, stored nowhere.
+    let mut put = open(&server, true).await;
     put.send_meta(
         batch(&[member_row(5, 2, 3, 0, 100)]),
         &member_meta(0, 100, json!([[0, 100, 0], [0, 100, 1]])),
     )
     .await;
     let reply = put.reply().await.unwrap();
-    eprintln!("{reply}");
     assert_eq!(verdicts(&reply), [0, 0, 0, 0, 1, 0], "late expected: {reply}");
 }
 
@@ -571,61 +573,86 @@ async fn f3_a_conflicting_batch_resent_200_times_adds_no_entry() {
     assert_eq!(ledger_entries(dir.path(), ATTEMPT).len(), before + 1);
 }
 
-/// What 10,000 findings cost: rows dropped for a null step, each its own finding, in batches of 500 (20 batches),
-/// then 10,000 more. Prints each entry's bytes and the time of a batch; asserts nothing on size.
+/// What 20,000 findings cost (rows dropped for a null step, each its own finding, in 40 batches of 500, the sender
+/// naming its attempt): decided after the review, the largest ledger entry stays under three batches' findings, an
+/// append's time does not grow, the ledger's state after an open holds about one checkpoint's findings, and after a
+/// restart the same 40 batches sent again add no entry.
 #[tokio::test]
-async fn f4_ten_thousand_findings_grow_the_ledger_measure() {
+async fn f4_twenty_thousand_findings_keep_the_ledger_bounded() {
     let dir = tempfile::tempdir().unwrap();
-    let server = lane_aa3_support::start(dir.path()).await;
     let source = Source::plain((0..20_000).map(|n| step(n, 0.5)).collect());
-    let mut put = open(&server, true).await;
+    let meta = |from: usize, to: usize| {
+        let mut metadata: Value = serde_json::from_str(&source.metadata(from, to, &[])).unwrap();
+        metadata["sender_attempt"] = json!(ATTEMPT);
+        metadata.to_string()
+    };
     let mut times = Vec::new();
+    {
+        let server = lane_aa3_support::start(dir.path()).await;
+        let mut put = open(&server, true).await;
+        for chunk in 0..40 {
+            let (from, to) = (chunk * 500, chunk * 500 + 500);
+            let nulls: Vec<usize> = (from..to).collect();
+            let started = Instant::now();
+            put.send_meta(with_null_step(&source, from..to, &nulls), &meta(from, to))
+                .await;
+            let reply = put.reply().await.unwrap();
+            times.push(started.elapsed().as_secs_f64());
+            assert_eq!(dropped(&reply), 500, "{reply}");
+        }
+    }
+    let ledger = attempt_dir(dir.path(), ATTEMPT).join("ledger");
+    let mut sizes: Vec<u64> = std::fs::read_dir(&ledger)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .collect();
+    sizes.sort();
+    let entries = sizes.len();
+    let one_batch = serde_json::to_vec(&ledger_entries(dir.path(), ATTEMPT)[0]["findings"])
+        .unwrap()
+        .len() as u64;
+    eprintln!(
+        "entries {entries}, largest {} bytes, one batch's findings {one_batch} bytes",
+        sizes.last().unwrap()
+    );
+    assert!(*sizes.last().unwrap() < 3 * one_batch, "{sizes:?}");
+    let first: f64 = times[..5].iter().sum();
+    let last: f64 = times[35..].iter().sum();
+    eprintln!("5 first batches {first:.3} s, 5 last {last:.3} s");
+    assert!(last < 3.0 * first + 0.5, "{times:?}");
+    let opened = tensorquill_server::ledger::Ledger::open(
+        &tensorquill_server::storage::Storage::new(
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+            "".into(),
+        ),
+        RUN,
+        0,
+        ATTEMPT,
+        tensorquill_server::ledger::Writer::new("0123456789abcdef0123456789abcdef", "x"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        opened.state().findings.len() <= 1_500,
+        "{}",
+        opened.state().findings.len()
+    );
+    assert_eq!(opened.state().totals.findings.dropped, 20_000);
+    let server = lane_aa3_support::start(dir.path()).await;
+    let mut put = open(&server, true).await;
     for chunk in 0..40 {
         let (from, to) = (chunk * 500, chunk * 500 + 500);
         let nulls: Vec<usize> = (from..to).collect();
-        let started = Instant::now();
-        put.send_meta(
-            with_null_step(&source, from..to, &nulls),
-            &source.metadata(from, to, &[]),
-        )
-        .await;
-        let reply = put.reply().await.unwrap();
-        times.push(started.elapsed().as_millis());
-        assert_eq!(dropped(&reply), 500, "{reply}");
+        put.send_meta(with_null_step(&source, from..to, &nulls), &meta(from, to))
+            .await;
+        assert_eq!(dropped(&put.reply().await.unwrap()), 500);
     }
-    let dir_ledger = [attempt_dir(dir.path(), ATTEMPT), attempt_dir(dir.path(), 0)]
-        .into_iter()
-        .map(|dir| dir.join("ledger"))
-        .find(|dir| dir.exists())
-        .expect("a ledger");
-    eprintln!("ledger: {}", dir_ledger.display());
-    let mut sizes: Vec<(String, u64)> = std::fs::read_dir(&dir_ledger)
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.metadata().unwrap().len(),
-            )
-        })
-        .collect();
-    sizes.sort();
-    let total: u64 = sizes.iter().map(|(_, size)| size).sum();
-    let count = |attempt: i64| -> usize {
-        ledger_entries(dir.path(), attempt)
-            .iter()
-            .map(|entry| entry["findings"].as_array().map_or(0, Vec::len))
-            .max()
-            .unwrap_or(0)
-    };
-    eprintln!(
-        "findings in the largest entry, under ATTEMPT: {}, under attempt 0: {}",
-        count(ATTEMPT),
-        count(0)
+    assert_eq!(
+        std::fs::read_dir(&ledger).unwrap().count(),
+        entries,
+        "a resend of all 20,000 adds no entry"
     );
-    eprintln!("entries: {sizes:?}");
-    eprintln!("ledger bytes in all: {total}");
-    eprintln!("ms per batch of 500 findings: {times:?}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -776,11 +803,11 @@ fn wide_plain(steps: std::ops::Range<i64>, width: usize) -> RecordBatch {
     RecordBatch::try_new(plain.schema(), columns).unwrap()
 }
 
-/// Expected: what waits in memory for a flush is bounded by the quota. Run: held replays are neither counted in the
-/// quota nor bounded: 50 rows of 20 KB buffered (1 MB, quota 16 MiB), then
+/// What waits in memory for a flush is bounded by the quota (decided Dec 5, 2026; at 1ec05f2e held replays were
+/// neither counted in the quota nor bounded, +328 MiB): 50 rows of 20 KB buffered (1 MB, quota 16 MiB), then
 /// the same version 2 batch sent again N times while the rows wait. Prints the binary's RSS before and after.
 #[tokio::test]
-async fn g3_replays_held_against_the_buffer_are_outside_the_quota_measure() {
+async fn g3_replays_held_against_the_buffer_are_bounded_by_the_quota() {
     let dir = tempfile::tempdir().unwrap();
     let rounds: usize = std::env::var("REVIEW_ROUNDS")
         .ok()

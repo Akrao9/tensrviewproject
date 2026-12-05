@@ -255,7 +255,9 @@ async fn nothing_is_acknowledged_before_the_put_succeeds_and_the_quota_stays_hel
     let mut put = open(&server, 0).await;
     put.send(batch(0, 0..50), 500).await;
     assert_eq!(put.ack().await, Err(Code::Unavailable));
-    assert_eq!(server.ingest.buffered_bytes(), held);
+    // Since lane S2 (Dec 5, 2026) the rows sent again are held against the buffered ones until those are stored, and
+    // charged to the quota: more is held, never less, and all of it is given back once the part is stored.
+    assert!(server.ingest.buffered_bytes() >= held);
     let mut put = open(&server, 0).await;
     put.send(batch(0, 0..50), 500).await;
     assert_eq!(put.ack().await, Ok(500));
