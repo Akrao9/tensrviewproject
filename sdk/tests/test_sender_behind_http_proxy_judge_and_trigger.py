@@ -183,7 +183,9 @@ def test_an_https_webhook_is_tunnelled_and_the_proxy_sees_only_its_host(tmp_path
     with ConnectProxy(route_to="127.0.0.1") as proxy:
         delivery, _ = fire(tmp_path, f"https://{NAME}:{receiver.port}/hooks/tq?token=hook-secret",
                            {"HTTPS_PROXY": proxy.url()})
-        assert proxy.lines == [f"CONNECT {NAME}:{receiver.port} HTTP/1.1"]
+        # urllib's CONNECT is HTTP/1.0 on Python 3.10 and HTTP/1.1 on 3.12 (seen in CI on Dec 5, 2026 and locally).
+        assert len(proxy.lines) == 1 and proxy.lines[0].rsplit(" ", 1)[0] == f"CONNECT {NAME}:{receiver.port}", proxy.lines
+        assert proxy.lines[0].rsplit(" ", 1)[1] in ("HTTP/1.0", "HTTP/1.1")
     assert delivery["status"] == "gave_up"
     assert receiver.paths == []
 

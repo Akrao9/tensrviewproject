@@ -20,6 +20,8 @@ SENDER_ENV = ("TENSORQUILL_ENDPOINT", "TENSORQUILL_TOKEN", "TENSORQUILL_TLS_CA")
 def run(cwd: Path, *args: str, code: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
     child = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
     child["PYTHONPATH"] = os.pathsep.join([str(SRC), *filter(None, [os.environ.get("PYTHONPATH")])])
+    # Without NumPy (the plain CI jobs), importing PyTorch itself warns on standard error, which is not the command's.
+    child["PYTHONWARNINGS"] = "ignore:Failed to initialize NumPy"
     child.update(env or {})
     argv = ["-c", code, *args] if code is not None else ["-m", "tensorquill", "send", *args]
     return subprocess.run([sys.executable, *argv], cwd=cwd, env=child, capture_output=True, text=True, timeout=120)
