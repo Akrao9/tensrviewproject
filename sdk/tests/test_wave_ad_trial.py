@@ -205,8 +205,9 @@ def test_rs10_a_resend_from_byte_0_with_no_offset_file_meets_the_refusal_and_say
     """The file of the run above sent again from its first byte to the same server with no memory of the first sends:
     its offset file deleted, corrupt, or left behind when the file was moved to another folder. The resent batch (bytes
     0 to the end of C, one batch) is refused for good again, and the server answers
-    `{"end_byte_offset": E, "refused": {"start_byte_offset": E, "end_byte_offset": E}}`: what it holds of the rank,
-    refused bytes included, and an empty range. Until Dec 4, 2026 the sender took E as an ack of the batch refused in
+    `{"end_byte_offset": 0, "refused": {"start_byte_offset": E, "end_byte_offset": E}}`: nothing acknowledged to this
+    stream, and an empty range at the batch's end, because the server holds this same file to there (since Dec 5, 2026;
+    before, the outer offset was what the server held of the rank, refused bytes included). Until Dec 4, 2026 the sender took E as an ack of the batch refused in
     the same message, saved it and returned True with steps 3 and 4 never stored. Now a refusal confirms nothing of the
     batch it refuses; the empty range names no batch of this sender, so nothing moves, the bytes go again at the backoff
     and send_file returns False; a live sender sending them again says so once. With 122 lines more, the first batch

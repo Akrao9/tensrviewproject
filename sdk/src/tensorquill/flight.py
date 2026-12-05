@@ -1472,7 +1472,8 @@ def refusal_outcome(ack: Any, refused: Any, batches: Mapping[int, int], acked: i
     "end_byte_offset": E}}`, does to a sender whose confirmed offset is `acked` and whose batches sent and not yet
     confirmed are `batches` (end -> start): the offset it confirms (one at or below `acked` moves nothing), and
     whether the refusal is counted, when the sender saves E and goes on past it. E is the end of the batch the server
-    refused; `ack` is what the server holds of the rank after every earlier stream, refused bytes included. The one
+    refused; `ack` is what the server has acknowledged to this stream, 0 when nothing (a server before protocol 8 gave
+    what it held of the rank after every earlier stream, refused bytes included). The one
     rule, held by a table test (`test_rs10_sender.py`):
 
     - The ack confirms at most up to S.
