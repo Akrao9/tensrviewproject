@@ -167,6 +167,34 @@ async fn a_reconnect_s_counts_cover_what_it_sent_and_the_old_stream_is_told_its_
     assert_eq!(stored, 15, "every line stored once: {old_replies:?} {new_replies:?}");
 }
 
+/// The other way round, as the review met it: the old stream, whose rows wait in the buffer, is cancelled (its call
+/// dropped) while the new stream's replays of those rows are held against them. The new stream is told every row it
+/// sent, once; every line is stored once; the old stream's counts go with it.
+#[tokio::test]
+async fn a_reconnect_whose_old_stream_is_cancelled_while_its_replays_are_held_is_told_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = holding(dir.path(), 1000, 3_600_000).await;
+    let source = records(15);
+    let mut old = open(&server, true).await;
+    source.send(&mut old, 0, 5).await;
+    source.send(&mut old, 5, 10).await;
+    settle().await;
+    let mut new = open(&server, true).await;
+    source.send(&mut new, 0, 5).await;
+    source.send(&mut new, 5, 10).await;
+    settle().await;
+    drop(old);
+    settle().await;
+    source.send(&mut new, 10, 15).await;
+    let replies = new.finish().await;
+    assert_eq!(told(&replies), (15, source.starts[15]), "{replies:?}");
+    assert_eq!(
+        lane_aa3_support::stored_steps(dir.path(), RUN, 0),
+        (0..15).collect::<Vec<i64>>(),
+        "every line stored once"
+    );
+}
+
 /// A small generator of its own (xorshift64*), so a seed names one interleaving.
 struct Rng(u64);
 
