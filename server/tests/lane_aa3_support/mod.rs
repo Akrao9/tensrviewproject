@@ -158,6 +158,12 @@ impl Put {
         }
     }
 
+    /// Ends the requests of the stream (the client's half-close), keeping its replies to read (lane S2).
+    pub fn end_requests(&mut self) {
+        let (closed, _) = mpsc::unbounded_channel();
+        self.messages = closed;
+    }
+
     /// Sends one Flight message as it is (lane S2: an empty batch, which `FlightDataEncoder` does not send).
     pub fn push(&mut self, message: FlightData) {
         let _ = self.messages.send(Ok(message));

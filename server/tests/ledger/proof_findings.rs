@@ -262,3 +262,45 @@ async fn an_unreadable_object_is_named_and_passed_over_at_open_and_by_orphans() 
     assert!(orphans.is_empty());
     assert_eq!(unreadable, vec!["part-00000000-00000004.parquet".to_string()]);
 }
+
+/// A gzip member's lines received across a checkpoint (300 entries between its first line and its last) join into its
+/// range once each is in, and the line receipts and the member's count go, read back after an open.
+#[tokio::test]
+async fn a_member_received_across_a_checkpoint_joins_once_every_line_is_in() {
+    let storage = storage(Double::memory());
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    let line = |line: i64| {
+        let mut lines = BTreeMap::new();
+        lines.insert("s".to_string(), vec![[0, 50, line]]);
+        let mut members = BTreeMap::new();
+        members.insert("s".to_string(), vec![[0, 50, 2]]);
+        Additions {
+            receipt_lines: lines,
+            member_lines: members,
+            ..Additions::default()
+        }
+    };
+    ledger.append(line(0)).await.unwrap();
+    for at in 0..300 {
+        let mut receipts = BTreeMap::new();
+        receipts.insert("t".to_string(), vec![[at * 10, at * 10 + 5]]);
+        ledger
+            .append(Additions {
+                receipts,
+                ..Additions::default()
+            })
+            .await
+            .unwrap();
+    }
+    let mut reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    assert!(reopened.state().checkpoint > 1, "a checkpoint between");
+    assert_eq!(reopened.state().receipt_lines["s"], vec![[0, 50, 0]]);
+    assert_eq!(reopened.state().member_lines["s"], vec![[0, 50, 2]]);
+    let mut whole = line(1);
+    whole.receipts.insert("s".to_string(), vec![[0, 50]]);
+    reopened.append(whole).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer(), None).await.unwrap();
+    assert_eq!(reopened.state().receipts["s"], vec![[0, 50]]);
+    assert!(reopened.state().receipt_lines.get("s").is_none());
+    assert!(reopened.state().member_lines.get("s").is_none());
+}
