@@ -101,6 +101,17 @@ def captured(tmp_path: Path, run_id: str, steps: int) -> Path:
     return tmp_path / "tensorquill-out" / f"{run_id}.rank0.jsonl"
 
 
+def wait_for_status(run_dir: Path, ready, seconds: float = 15) -> dict:
+    deadline = time.monotonic() + seconds
+    status = None
+    while time.monotonic() < deadline:
+        status = tensorquill.evidence.read_watchdog(run_dir / "watchdog.json")
+        if status and ready(status):
+            return status
+        time.sleep(0.1)
+    raise AssertionError(f"timed out; last status {status}")
+
+
 def lines_of(out: str, name: str) -> list[str]:
     return [line for line in out.splitlines() if name in line]
 
@@ -127,6 +138,12 @@ def test_a_folder_of_two_ranks_is_sent_whole_and_a_second_send_sends_nothing(tmp
         assert stored_steps(store, "later", 1) == list(range(30))
         # Rank 0's manifest goes with it, as a live run's does: the store has the run's project and name.
         assert json.loads((store / "runs" / "later" / "run.json").read_text())["run_id"] == "later"
+        # Rank 0's end marker is told to the server as its live sender would have told it at close; rank 1, which has
+        # none, is sent with no end, as flight.send_file sends a file.
+        status = wait_for_status(store / "runs" / "later", lambda s: len(s["ranks"]) == 2
+                                 and all(r["state"] == "finished" for r in s["ranks"]))
+        ended = {r["rank"]: r.get("ended") for r in status["ranks"]}
+        assert ended[0] == {"state": "closed", "outcome": "closed"} and ended[1] is None
         stored = parts_of(store)
 
         again = send(tmp_path, "tensorquill-out", "--endpoint", server.endpoint)
@@ -161,17 +178,57 @@ def test_a_file_with_a_line_left_out_is_not_confirmed_and_says_so(tmp_path):
 def test_no_server_listening_is_exit_1_within_the_timeout(tmp_path):
     path = tmp_path / "nobody.rank0.jsonl"
     by_hand(path, "nobody", 0, range(5))
+    other = tmp_path / "nobody.rank1.jsonl"
+    by_hand(other, "nobody", 1, range(5))
     with socket.socket() as probe:  # a port nothing listens on once this socket is closed
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     started = time.monotonic()
-    done = send(tmp_path, str(path), "--endpoint", f"grpc://127.0.0.1:{port}", "--timeout", "2")
+    done = send(tmp_path, str(tmp_path), "--endpoint", f"grpc://127.0.0.1:{port}", "--timeout", "4")
     took = time.monotonic() - started
     assert done.returncode == 1, done.stdout + done.stderr
-    [line] = lines_of(done.stdout, path.name)
+    [line] = [line for line in done.stdout.splitlines() if line.startswith(f"{path}:")]
     assert "not confirmed" in line and "Traceback" not in done.stderr
-    # The timeout is per file; the rest is the interpreter starting and importing torch and pyarrow.
-    assert took < 2 + 20, took
+    # The server took no byte of the first file, so the second is not tried: the command waits one timeout, not two.
+    [second] = [line for line in done.stdout.splitlines() if line.startswith(f"{other}:")]
+    assert "not tried" in second and path.name in second
+    assert "0 sent whole, 0 already sent, 2 not confirmed" in done.stdout.splitlines()[-1]
+    # The rest is the interpreter starting and importing torch and pyarrow.
+    assert took < 4 + 20, took
+
+
+def test_jobs_sends_files_at_once_and_run_id_narrows_a_folder(tmp_path):
+    folder = tmp_path / "out"
+    for rank in range(3):
+        by_hand(folder / f"many.rank{rank}.jsonl", "many", rank, range(25))
+    by_hand(folder / "other.rank0.jsonl", "other", 0, range(5))
+    server = Server(tmp_path / "store")
+    try:
+        done = send(tmp_path, str(folder), "--run-id", "many", "--jobs", "3", "--endpoint", server.endpoint)
+    finally:
+        assert server.terminate() == 0
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len([line for line in done.stdout.splitlines() if "sent whole (" in line]) == 3
+    assert "other.rank0.jsonl" not in done.stdout and "3 files for" in done.stdout.splitlines()[-1]
+    for rank in range(3):
+        assert stored_steps(tmp_path / "store", "many", rank) == list(range(25))
+    assert not (tmp_path / "store" / "runs" / "other").exists()
+
+
+def test_a_second_writers_file_is_not_sent_and_the_exit_code_says_so(tmp_path):
+    first, second = tmp_path / "two.rank0.jsonl", tmp_path / "two.rank0.4242.jsonl"
+    by_hand(first, "two", 0, range(10))
+    by_hand(second, "two", 0, range(10, 20))
+    server = Server(tmp_path / "store")
+    try:
+        done = send(tmp_path, str(tmp_path), "--endpoint", server.endpoint)
+    finally:
+        assert server.terminate() == 0
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "sent whole" in lines_of(done.stdout, first.name)[0]
+    assert "not sent" in lines_of(done.stdout, second.name)[0]
+    assert done.stdout.splitlines()[-1].endswith("1 sent whole, 0 already sent, 0 not confirmed, 1 not sent")
+    assert stored_steps(tmp_path / "store", "two", 0) == list(range(10))
 
 
 def test_a_gzip_records_file_is_sent_whole(tmp_path):
