@@ -93,14 +93,22 @@ class _Folder:
                 self.process.wait(30)
 
 
+# A record's place in its file (the server's record proof, lane S2, Dec 2026): each form's own (a plain line's byte
+# range, a gzip member's range and the line's index in it), so left out when the two forms are compared; the
+# record's hash, record_sha256, is the line's whatever the form, and is kept.
+PLACE_COLUMNS = ("source_start", "source_end", "source_line", "source_lines")
+
+
 def _rows(store: Path, run_id: str) -> list[str]:
-    """Every stored row of the run (step parts and scalars objects), each as sorted JSON text, sorted."""
+    """Every stored row of the run (step parts and scalars objects), each as sorted JSON text, sorted, without its
+    place in its file (PLACE_COLUMNS)."""
     import pyarrow.parquet as pq
 
     rows = []
     for part in sorted((store / "runs" / run_id).rglob("*.parquet")):
-        rows.extend(json.dumps(row, sort_keys=True, default=str) for row in pq.read_table(part, partitioning=None)
-                    .to_pylist())
+        rows.extend(json.dumps({key: value for key, value in row.items() if key not in PLACE_COLUMNS}, sort_keys=True,
+                               default=str)
+                    for row in pq.read_table(part, partitioning=None).to_pylist())
     return sorted(rows)
 
 
