@@ -88,7 +88,9 @@ async fn a_batch_whose_places_do_not_tile_its_bytes_is_refused_whole_and_nothing
     assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
     assert!(status.message().contains("do not tile"), "{}", status.message());
     assert!(
-        status.message().contains(&format!("bytes {} to {}", source.starts[2], source.starts[3])),
+        status
+            .message()
+            .contains(&format!("bytes {} to {}", source.starts[2], source.starts[3])),
         "{}",
         status.message()
     );
@@ -111,7 +113,8 @@ async fn a_version_3_batch_without_the_proof_columns_of_their_types_is_refused_n
     let server = lane_aa3_support::start(dir.path()).await;
     let source = five();
     let mut put = open(&server, false).await;
-    put.send_meta(plain_batch(&source.recs), &source.metadata(0, 5, &[])).await;
+    put.send_meta(plain_batch(&source.recs), &source.metadata(0, 5, &[]))
+        .await;
     let status = loop {
         if let Err(status) = put.reply().await {
             break status;
@@ -128,7 +131,9 @@ async fn a_version_above_3_is_refused_as_before() {
     let server = lane_aa3_support::start(dir.path()).await;
     let source = five();
     let mut put = open(&server, true).await;
-    let metadata = source.metadata(0, 5, &[]).replace("\"schema_version\":3", "\"schema_version\":4");
+    let metadata = source
+        .metadata(0, 5, &[])
+        .replace("\"schema_version\":3", "\"schema_version\":4");
     put.send_meta(batch(&source.rows(0..5)), &metadata).await;
     let status = put.reply().await.expect_err("refused");
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
@@ -158,13 +163,26 @@ async fn the_read_api_reads_a_part_with_the_five_columns() {
         assert_eq!(row["step"], json!(i), "{row}");
         assert_eq!(row["grad_norm"], json!(0.5), "{row}");
     }
-    let query = RowsQuery::parse(&Query::parse(Some("columns=source_start,source_end,source_line,source_lines"))).unwrap();
+    let query = RowsQuery::parse(&Query::parse(Some(
+        "columns=source_start,source_end,source_line,source_lines",
+    )))
+    .unwrap();
     let page: Value = serde_json::from_str(&reader.rows(RUN, 0, &query, None).await.unwrap()).unwrap();
     for (i, row) in page["rows"].as_array().unwrap().iter().enumerate() {
         let place = source.place(i);
         assert_eq!(
-            (row["source_start"].clone(), row["source_end"].clone(), row["source_line"].clone(), row["source_lines"].clone()),
-            (json!(place.start), json!(place.end), json!(place.line), json!(place.lines)),
+            (
+                row["source_start"].clone(),
+                row["source_end"].clone(),
+                row["source_line"].clone(),
+                row["source_lines"].clone()
+            ),
+            (
+                json!(place.start),
+                json!(place.end),
+                json!(place.line),
+                json!(place.lines)
+            ),
             "{row}"
         );
     }

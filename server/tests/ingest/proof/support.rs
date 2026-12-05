@@ -86,7 +86,9 @@ pub(crate) fn scalar(seq: i64, step: i64, loss: f64) -> Rec {
 impl Rec {
     /// The record's line, newline included: its bytes are what the hash and the place are of.
     pub fn line(&self) -> Vec<u8> {
-        let seq = self.seq.map_or(String::new(), |seq| format!(",\"seq\":{seq},\"record\":\"scalars\""));
+        let seq = self
+            .seq
+            .map_or(String::new(), |seq| format!(",\"seq\":{seq},\"record\":\"scalars\""));
         format!(
             "{{\"run_id\":\"{RUN}\",\"rank\":0,\"attempt\":{},\"step\":{}{seq},\"loss\":{:.4}}}\n",
             self.attempt, self.step, self.loss
@@ -174,7 +176,8 @@ impl Source {
 
     /// Lines `from..to` sent as one version 3 batch on `put`, all of them rows.
     pub async fn send(&self, put: &mut Put, from: usize, to: usize) {
-        put.send_meta(batch(&self.rows(from..to)), &self.metadata(from, to, &[])).await;
+        put.send_meta(batch(&self.rows(from..to)), &self.metadata(from, to, &[]))
+            .await;
     }
 }
 
@@ -202,13 +205,24 @@ pub(crate) fn batch(rows: &[Row]) -> RecordBatch {
     let mut columns = base;
     let hashes: Vec<Option<[u8; 32]>> = rows.iter().map(|row| row.hash).collect();
     columns.push(Arc::new(
-        FixedSizeBinaryArray::try_from_sparse_iter_with_size(hashes.iter().map(|hash| hash.as_ref().map(|h| h.to_vec())), 32)
-            .unwrap(),
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            hashes.iter().map(|hash| hash.as_ref().map(|h| h.to_vec())),
+            32,
+        )
+        .unwrap(),
     ));
-    columns.push(Arc::new(Int64Array::from(rows.iter().map(|row| row.place.map(|p| p.start)).collect::<Vec<_>>())));
-    columns.push(Arc::new(Int64Array::from(rows.iter().map(|row| row.place.map(|p| p.end)).collect::<Vec<_>>())));
-    columns.push(Arc::new(Int32Array::from(rows.iter().map(|row| row.place.map(|p| p.line)).collect::<Vec<_>>())));
-    columns.push(Arc::new(Int32Array::from(rows.iter().map(|row| row.place.map(|p| p.lines)).collect::<Vec<_>>())));
+    columns.push(Arc::new(Int64Array::from(
+        rows.iter().map(|row| row.place.map(|p| p.start)).collect::<Vec<_>>(),
+    )));
+    columns.push(Arc::new(Int64Array::from(
+        rows.iter().map(|row| row.place.map(|p| p.end)).collect::<Vec<_>>(),
+    )));
+    columns.push(Arc::new(Int32Array::from(
+        rows.iter().map(|row| row.place.map(|p| p.line)).collect::<Vec<_>>(),
+    )));
+    columns.push(Arc::new(Int32Array::from(
+        rows.iter().map(|row| row.place.map(|p| p.lines)).collect::<Vec<_>>(),
+    )));
     RecordBatch::try_new(schema(true), columns).unwrap()
 }
 
@@ -231,10 +245,18 @@ fn plain_columns(rows: &[Row]) -> Vec<ArrayRef> {
         Arc::new(Int32Array::from(vec![2; n])),
         Arc::new(StringArray::from(vec![RUN; n])),
         Arc::new(Int32Array::from(vec![0; n])),
-        Arc::new(Int64Array::from(rows.iter().map(|row| row.rec.attempt).collect::<Vec<_>>())),
-        Arc::new(Int64Array::from(rows.iter().map(|row| row.rec.step).collect::<Vec<_>>())),
-        Arc::new(Float64Array::from(rows.iter().map(|row| row.rec.step as f64).collect::<Vec<_>>())),
-        Arc::new(Float64Array::from(rows.iter().map(|row| row.rec.loss).collect::<Vec<_>>())),
+        Arc::new(Int64Array::from(
+            rows.iter().map(|row| row.rec.attempt).collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from(
+            rows.iter().map(|row| row.rec.step).collect::<Vec<_>>(),
+        )),
+        Arc::new(Float64Array::from(
+            rows.iter().map(|row| row.rec.step as f64).collect::<Vec<_>>(),
+        )),
+        Arc::new(Float64Array::from(
+            rows.iter().map(|row| row.rec.loss).collect::<Vec<_>>(),
+        )),
         Arc::new(Int64Array::from(rows.iter().map(|row| row.rec.seq).collect::<Vec<_>>())),
         Arc::new(Int32Array::from(
             rows.iter()
@@ -252,7 +274,10 @@ pub(crate) async fn open(server: &TestServer, proof: bool) -> Put {
 
 /// The attempt's folder under `root`.
 pub(crate) fn attempt_dir(root: &Path, attempt: i64) -> PathBuf {
-    root.join("runs").join(RUN).join("rank=0").join(format!("attempt={attempt}"))
+    root.join("runs")
+        .join(RUN)
+        .join("rank=0")
+        .join(format!("attempt={attempt}"))
 }
 
 /// The names of the parquet objects of the attempt (parts and scalars objects), sorted.
