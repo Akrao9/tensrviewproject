@@ -450,13 +450,18 @@ def _next_member(file: Any, after: int, size: int, most: int) -> tuple[int, byte
 
 def read_members(
     file: Any, offset: int, size: int, *, most_bytes: int | None = None, most_lines: int | None = None,
-    final: bool = False, most: int = MEMBER_MOST_BYTES,
+    final: bool = False, most: int = MEMBER_MOST_BYTES, units: list[tuple[int, int, bytes, bool]] | None = None,
 ) -> MembersRead:
     """The members of a gzip records file `file` (opened for reading in binary) from `offset`, a member's
     start, to `size`, by the reading rule above: complete members until their text reaches `most_bytes` or
     `most_lines` lines (at least one member is read), a `CUT_LINE` for each cut member passed over. With
     `final` (a reader of the whole file), a member that is not complete at the end counts as one cut
-    line and the end is `size`; without it the read stops there, `waiting`. Raises what reading raises."""
+    line and the end is `size`; without it the read stops there, `waiting`. Raises what reading raises.
+
+    `units`, when given, gets each unit read, in order, as `(start, end, text, cut)`: a complete member's
+    range in the file and its text (a newline added when it had none), or a cut member's range, from its start
+    to the start of the complete member after it (or to `size`, with `final`), with `CUT_LINE` as its text.
+    The flight sender places each line it sends by them (the upload proof's `source_start` and `source_end`)."""
     pieces: list[bytes] = []
     total = lines = members = cut = 0
     at = offset
@@ -472,6 +477,8 @@ def read_members(
                 if final:
                     pieces.append(CUT_LINE)
                     cut += 1
+                    if units is not None:
+                        units.append((at, size, CUT_LINE, True))
                     at = size
                 else:
                     waiting = True
@@ -480,13 +487,17 @@ def read_members(
             cut += 1
             total += len(CUT_LINE)
             lines += 1
-            _, text, end = found
+            if units is not None:
+                units.append((at, found[0], CUT_LINE, True))
+            at, text, end = found
         if text and not text.endswith(b"\n"):
             text += b"\n"
         pieces.append(text)
         total += len(text)
         lines += text.count(b"\n")
         members += 1
+        if units is not None:
+            units.append((at, end, text, False))
         at = end
     return MembersRead(b"".join(pieces), at, cut, members, waiting)
 

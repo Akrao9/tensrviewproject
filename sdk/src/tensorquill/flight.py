@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, NamedTuple
 
 from .jsontext import loads as _json_loads
 from .identity import (
@@ -38,8 +38,29 @@ from .sink import _finite, beside_records, is_gzip_records, is_records_path, rea
 # INVALID_ARGUMENT and acknowledges nothing (D6), which the sender says once (`OlderServer`).
 # `ROW_VERSION` is a row's `schema_version` column in protocol 5's layout (D7), and the record's own
 # version travels beside it in `record_version` (Q1 a). Readers tell a layout by its columns.
-SCHEMA_VERSION = 2
+# The batch metadata is version 3 since Dec 4, 2026 (the upload proof, the wave-1 contract of that day, points
+# 1 to 4): each row carries its record's hash and place
+# (`PROOF_COLUMNS`, `sent_schema`) and each batch its file's `source_id` and the units it does not send
+# (`skipped`). A server that reads only 1 and 2 refuses the stream, and this sender sends it no older version:
+# a sender that needs the proof does not send to a server that cannot give it (`OlderServer`, said once).
+# The row's own `schema_version` (`ROW_VERSION`) stays 2: the proof's columns are transport columns.
+SCHEMA_VERSION = 3
 ROW_VERSION = 2
+# The proof's columns, after `flight_schema()`'s on every row sent: the SHA-256 of the record's line (its bytes
+# without the final newline; for a `.jsonl.gz` file, the line of the member's text) and its place in the file.
+PROOF_COLUMNS = ("record_sha256", "source_start", "source_end", "source_line", "source_lines")
+# What a server of the proof says of each record its acknowledgement covers (`"verdicts"`, counts by kind), and
+# the kinds that are neither stored nor proven the same as stored: any of them makes `close()` False.
+VERDICTS = ("stored", "replayed", "conflict", "gap", "late", "unproven")
+NOT_PROVEN = ("conflict", "gap", "late", "unproven")
+# The keep-alive (the contract's point 9): after this long with nothing written on the stream, the sender writes
+# an empty batch with `"keepalive": k`, which a server answers; two in a row with no answer end the stream, which is
+# opened again. Behind nginx a quiet stream was cut by the proxy's idle timers although gRPC PINGs it every 30 s,
+# since only a frame the server answers counts there. 0 turns it off; `KEEPALIVE_ENV` sets it for every sender.
+KEEPALIVE_SECONDS = 15.0
+KEEPALIVE_ENV = "TENSORQUILL_KEEPALIVE_SECONDS"
+KEEPALIVE_KEY = "keepalive"
+KEEPALIVE_MISSED = 2
 BATCH_STEPS = 50
 BATCH_SECONDS = 2.0
 BATCH_BYTES = 4 * 1024 * 1024
@@ -257,6 +278,25 @@ def flight_schema() -> Any:
             pa.field("extra_json", pa.string()),
         ]
     )
+
+
+def sent_schema() -> Any:
+    """The Arrow schema of the rows this sender sends: `flight_schema()` and then the upload proof's five columns
+    (`PROOF_COLUMNS`), each nullable: `record_sha256` (`FixedSizeBinary(32)`), `source_start` and `source_end`
+    (Int64, the record's unit in the file: a plain line's byte range, newline included, or a gzip member's range in
+    the file's compressed bytes) and `source_line` and `source_lines` (Int32: the line's index in its unit and the
+    unit's count of lines, 0 of 1 for a plain line). A server stores them beside the record's columns; a reader of
+    parts passes over them (`row_to_record` reads the record's columns only)."""
+    import pyarrow as pa
+
+    return pa.schema([
+        *flight_schema(),
+        pa.field("record_sha256", pa.binary(32)),
+        pa.field("source_start", pa.int64()),
+        pa.field("source_end", pa.int64()),
+        pa.field("source_line", pa.int32()),
+        pa.field("source_lines", pa.int32()),
+    ])
 
 
 def record_to_row(
@@ -983,6 +1023,24 @@ def _refused_of(document: Mapping[str, Any]) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+def _verdicts_of(document: Mapping[str, Any]) -> dict[str, int]:
+    """The records answered with a verdict of `NOT_PROVEN` before the offset, by kind, as an offset file keeps them
+    (`FlightSender.verdicts_in_file`): the kinds with an integer above 0, else none (a file written before the key)."""
+    value = document.get("verdicts")
+    if not isinstance(value, dict):
+        return {}
+    return {kind: n for kind, n in value.items()
+            if kind in NOT_PROVEN and isinstance(n, int) and not isinstance(n, bool) and n > 0}
+
+
+def _source_of(document: Mapping[str, Any]) -> str | None:
+    """The source ID an offset file keeps: 64 lowercase hex digits, else None."""
+    value = document.get("source_id")
+    if isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value):
+        return value
+    return None
+
+
 def read_offset(path: Path) -> int:
     return read_binding(path)["offset"]
 
@@ -1022,12 +1080,33 @@ def read_batch(path: Path, offset: int, max_lines: int, max_bytes: int) -> tuple
     their newlines for a plain file, the members' own (compressed) bytes for a `.jsonl.gz` file, which
     the offset file's identity windows are taken over (`FlightSender._sent`). A gzip member cut short
     is passed over once a member follows it, as one line that is not JSON (`sink.CUT_LINE`): the
-    sender skips and counts it as it does a torn line (`skipped_lines`)."""
+    sender skips and counts it as it does a torn line (`skipped_lines`). `read_units`'s lines, joined."""
+    units, end, raw = read_units(path, offset, max_lines, max_bytes)
+    return [line for unit in units for line in unit.lines], end, raw
+
+
+class Unit(NamedTuple):
+    """One unit of a records file as the upload proof places it: a plain file's line (its byte range, newline
+    included, and the line without it) or a gzip file's member (its range in the file's compressed bytes and the
+    lines of its text, without their newlines). A cut member (`sink.CUT_LINE`'s bytes, from its start to the next
+    complete member) is a unit of one line that is not JSON, `cut`."""
+
+    start: int
+    end: int
+    lines: list[bytes]
+    cut: bool = False
+
+
+def read_units(path: Path, offset: int, max_lines: int, max_bytes: int) -> tuple[list[Unit], int, bytes]:
+    """`read_batch`'s read as units (`Unit`), in the file's order from `offset`, the offset after them and the
+    file's bytes `[offset, end)`: the units tile that range. A plain file's units are its complete lines, a gzip
+    file's its members as `sink.read_members` reads them (a member cut short and passed over is a unit of its own)."""
     if is_gzip_records(path):
+        found: list[tuple[int, int, bytes, bool]] = []
         try:
             with open(path, "rb") as file:
                 got = read_members(file, offset, os.fstat(file.fileno()).st_size, most_bytes=max_bytes,
-                                   most_lines=max_lines)
+                                   most_lines=max_lines, units=found)
                 if got.end <= offset:
                     return [], offset, b""
                 file.seek(offset)
@@ -1036,9 +1115,83 @@ def read_batch(path: Path, offset: int, max_lines: int, max_bytes: int) -> tuple
             return [], offset, b""
         if len(raw) != got.end - offset:
             return [], offset, b""
-        return got.data.split(b"\n")[:-1], got.end, raw
+        return [Unit(start, end, text.split(b"\n")[:-1], cut) for start, end, text, cut in found], got.end, raw
     lines, end = _read_plain_lines(path, offset, max_lines, max_bytes)
-    return lines, end, b"".join(line + b"\n" for line in lines)
+    units, at = [], offset
+    for line in lines:
+        units.append(Unit(at, at + len(line) + 1, [line]))
+        at += len(line) + 1
+    return units, end, b"".join(line + b"\n" for line in lines)
+
+
+def unit_places(units: Iterable[Unit]) -> list[tuple[int, int, int, int, bytes]]:
+    """Each line of `units` with its place: `(start, end, line, lines, the line's bytes)`, `line` its index in its
+    unit and `lines` the unit's count of lines."""
+    return [(unit.start, unit.end, index, len(unit.lines), line)
+            for unit in units for index, line in enumerate(unit.lines)]
+
+
+def record_sha256(line: bytes) -> bytes:
+    """A record's hash in the upload proof: SHA-256 over its line's bytes without the final newline."""
+    return hashlib.sha256(line[:-1] if line.endswith(b"\n") else line).digest()
+
+
+def first_unit_id(units: list[Unit], raw: bytes, start: int) -> str | None:
+    """The source ID (hex SHA-256 of the file's first unit: its first line with the newline, or its first member's
+    bytes) when `units` and their bytes `raw` begin at the file's start, else None."""
+    if start != 0 or not units or units[0].start != 0 or len(raw) < units[0].end:
+        return None
+    return _digest(raw[:units[0].end])
+
+
+def source_id_of(path: str | Path) -> str | None:
+    """The source ID of the records file at `path` (see `first_unit_id`), read from the file: None while it has no
+    complete first unit, or when it cannot be read."""
+    path = Path(path)
+    try:
+        if is_gzip_records(path):
+            found: list[tuple[int, int, bytes, bool]] = []
+            with open(path, "rb") as file:
+                read_members(file, 0, os.fstat(file.fileno()).st_size, most_bytes=1, most_lines=1, units=found)
+                if not found:
+                    return None
+                file.seek(0)
+                first = file.read(found[0][1])
+            return _digest(first) if len(first) == found[0][1] else None
+        digest = hashlib.sha256()
+        with open(path, "rb") as file:
+            while True:
+                block = file.read(1 << 20)
+                if not block:
+                    return None  # no complete first line yet
+                cut = block.find(b"\n")
+                if cut >= 0:
+                    digest.update(block[: cut + 1])
+                    return digest.hexdigest()
+                digest.update(block)
+    except OSError:
+        return None
+
+
+def _source_in(head: bytes, gzip: bool) -> str | None:
+    """The source ID when the file's first bytes `head` (the identity window the offset file's `head` digest is
+    taken over) hold the whole first unit, else None. For a gzip file only a first member that is complete there:
+    where a cut member's end falls is decided by the members after it, which the window may not hold whole."""
+    if not head:
+        return None
+    if not gzip:
+        cut = head.find(b"\n")
+        return _digest(head[: cut + 1]) if cut >= 0 else None
+    import io
+
+    found: list[tuple[int, int, bytes, bool]] = []
+    try:
+        read_members(io.BytesIO(head), 0, len(head), most_bytes=1, most_lines=1, units=found)
+    except Exception:  # noqa: BLE001  the file is read instead
+        return None
+    if not found or found[0][3]:
+        return None
+    return _digest(head[: found[0][1]])
 
 
 def _read_plain_lines(path: Path, offset: int, max_lines: int, max_bytes: int) -> tuple[list[bytes], int]:
@@ -1222,6 +1375,73 @@ def rows_to_send(
     return batch, [row["step"] for row in rows if row["seq"] is None], skipped
 
 
+class BatchProof(NamedTuple):
+    """A batch as `prove_batch` builds it: `batch` (of `sent_schema()`), the training steps it holds, the lines that
+    are not records of the run (`parse_lines`' count) and the records left out for a key (`rows_to_send`'s), the
+    `skipped` entries of its metadata, and what the sender says of the batch: the records, the lines read, each
+    record's index among them, the fields moved to `extra_json` and the records left out."""
+
+    batch: Any
+    steps: list[int]
+    skipped: int
+    unstorable: int
+    skipped_units: list[list[int]]
+    records: list[dict[str, Any]]
+    lines: list[bytes]
+    places: list[int]
+    moved: list[tuple[int, str]]
+    refused: list[tuple[int, str, Any]]
+
+
+def prove_batch(units: list[Unit], run_id: str, schema: Any = None) -> BatchProof:
+    """The batch the sender sends for `units` (`read_units`), with the upload proof: each row its record's hash
+    and place (`sent_schema`), and `skipped_units` every unit or line of a unit not sent: a unit none of whose
+    lines is sent as `[start, end]` (a blank, torn or foreign plain line, a line left out for a key, a cut member, a
+    member with no line or none of the run), and a line not sent of a unit that has one sent as `[start, end, line]`
+    (a row of that unit gives its count of lines). So the rows' places and `skipped_units` tile `[units[0].start,
+    units[-1].end)` exactly, with no hole and no overlap. `schema` is the rows' schema before the proof's columns
+    (`flight_schema()` when not given). Raises RuntimeError if a row could not be matched to its line, which no
+    batch has done in the tests."""
+    import pyarrow as pa
+
+    lines: list[bytes] = []
+    where: list[tuple[int, int]] = []  # each line's unit and index in it
+    for unit_index, unit in enumerate(units):
+        for line_index, line in enumerate(unit.lines):
+            lines.append(line)
+            where.append((unit_index, line_index))
+    places: list[int] = []
+    records, skipped = parse_lines(lines, run_id, places)
+    moved: list[tuple[int, str]] = []
+    refused: list[tuple[int, str, Any]] = []
+    batch, steps, unstorable = rows_to_send(records, schema if schema is not None else flight_schema(), moved, refused)
+    left = {index for index, _, _ in refused}
+    sent = [places[index] for index in range(len(records)) if index not in left]
+    if len(sent) != batch.num_rows:
+        raise RuntimeError(f"{batch.num_rows} rows were made of {len(sent)} lines sent: the proof cannot place them")
+    sent_in: dict[int, set[int]] = {}
+    for line in sent:
+        unit_index, line_index = where[line]
+        sent_in.setdefault(unit_index, set()).add(line_index)
+    skipped_units: list[list[int]] = []
+    for unit_index, unit in enumerate(units):
+        held = sent_in.get(unit_index)
+        if not held:
+            skipped_units.append([unit.start, unit.end])
+        else:
+            skipped_units.extend([unit.start, unit.end, index] for index in range(len(unit.lines)) if index not in held)
+    placed = [units[where[line][0]] for line in sent]
+    columns = [
+        pa.array([record_sha256(lines[line]) for line in sent], type=pa.binary(32)),
+        pa.array([unit.start for unit in placed], type=pa.int64()),
+        pa.array([unit.end for unit in placed], type=pa.int64()),
+        pa.array([where[line][1] for line in sent], type=pa.int32()),
+        pa.array([len(unit.lines) for unit in placed], type=pa.int32()),
+    ]
+    proven = pa.RecordBatch.from_arrays([*batch.columns, *columns], schema=sent_schema())
+    return BatchProof(proven, steps, skipped, unstorable, skipped_units, records, lines, places, moved, refused)
+
+
 def refusal_outcome(ack: Any, refused: Any, batches: Mapping[int, int], acked: int) -> tuple[int, bool]:
     """What a message that refuses a batch, `{"end_byte_offset": ack, "refused": {"start_byte_offset": S,
     "end_byte_offset": E}}`, does to a sender whose confirmed offset is `acked` and whose batches sent and not yet
@@ -1267,6 +1487,29 @@ class OlderServer(ConnectionError):
     protocol than this tensorquill (`WAVE_AL_CONTRACT.md` section 5; D6). The sender's `last_error` while
     it does, said once on stderr. Nothing is acknowledged, so every line stays in the local file and
     goes once the server is upgraded; the sender keeps trying."""
+
+
+class KeepAliveUnanswered(ConnectionError):
+    """The server answered none of `KEEPALIVE_MISSED` keep-alives in a row on a quiet stream (the contract's point 9):
+    the stream is taken as dead (a proxy between may have cut it without a word) and the sender opens another
+    through its usual path, from the confirmed offset. The sender's `last_error` then; said once per sender."""
+
+
+def keepalive_seconds_from_env() -> float:
+    """The keep-alive interval `KEEPALIVE_ENV` sets: a number of seconds of 0 or more (0 turns the keep-alive off), or
+    `KEEPALIVE_SECONDS` when it is not set. A value that is not such a number is said once here and passed over."""
+    text = os.environ.get(KEEPALIVE_ENV)
+    if text is None or not text.strip():
+        return KEEPALIVE_SECONDS
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _say(f"tensorquill: {KEEPALIVE_ENV}={text!r} is not a number of seconds of 0 or more, so a quiet stream's "
+             f"keep-alive is sent after {KEEPALIVE_SECONDS:g} s, as by default (0 turns it off).", stacklevel=3)
+        return KEEPALIVE_SECONDS
+    return value
 
 
 class OverTheLimit(ConnectionError):
@@ -1567,6 +1810,7 @@ class FlightSender:
         hold: threading.Event | None = None,
         await_attempt: bool = False,
         sends_end: bool = False,
+        keepalive_seconds: float | None = None,
         _said_from: int = 1,
     ) -> None:
         import pyarrow.flight  # noqa: F401  fail here, at init, when pyarrow is missing
@@ -1612,6 +1856,32 @@ class FlightSender:
         self._said_cleared = False
         self._said_refused = False
         self._said_older = False  # a server of an older protocol (`OlderServer`) is said once per sender
+        # The upload proof's acknowledgements (`VERDICTS`): this sender's counts of every kind, the last ledger entry
+        # a server named, and the records of `NOT_PROVEN` kinds in the part of the file the confirmed offset covers,
+        # kept in the offset file (`verdicts`) as `refused` is, so a later sender or `send_file` of the file says
+        # False too. Each kind is said once per sender.
+        self.verdicts: dict[str, int] = dict.fromkeys(VERDICTS, 0)
+        self.last_ledger: int | None = None
+        self._verdicts_acked: dict[str, int] = {}
+        self._verdicts_unsaved = False
+        self._said_verdicts: set[str] = set()
+        self._saved: tuple[int, dict[str, Any]] | None = None  # the offset and identity this stream last wrote
+        # The source ID (`first_unit_id`) of the file this stream sends, stated on each batch and kept in the offset
+        # file; worked out once a stream knows where it starts (`_source_at_start`).
+        self._source_id: str | None = None
+        # The keep-alive (`KEEPALIVE_SECONDS`): the interval, and the keep-alives this sender has written.
+        if keepalive_seconds is None:
+            self._keepalive = keepalive_seconds_from_env()
+        elif (isinstance(keepalive_seconds, (int, float)) and not isinstance(keepalive_seconds, bool)
+              and math.isfinite(keepalive_seconds) and keepalive_seconds >= 0):
+            self._keepalive = float(keepalive_seconds)
+        else:
+            _say(f"tensorquill: keepalive_seconds={keepalive_seconds!r} is not a number of seconds of 0 or more, so "
+                 f"a quiet stream's keep-alive is sent after {KEEPALIVE_SECONDS:g} s (0 turns it off).",
+                 stacklevel=1 + _said_from)
+            self._keepalive = KEEPALIVE_SECONDS
+        self.keepalives_sent = 0
+        self._said_keepalive = False
         self._said_malformed = False  # a batch the server could not decode (`MalformedBatch`), once per sender
         self._stopped_for_good: RunIdRefused | None = None  # the server refused the run ID: the sender has stopped
         self._life: dict[str, Any] | None = None  # the stream now open: when, and what it carried
@@ -1737,6 +2007,15 @@ class FlightSender:
         server that names no store) or because the file is not the one the offset was saved for; that is said once."""
         return self._refused_acked
 
+    @property
+    def verdicts_in_file(self) -> dict[str, int]:
+        """Records of the file before the confirmed offset (`acked_offset`) that a server of the upload proof answered
+        with a verdict of `NOT_PROVEN` (conflict, gap, late, unproven), by kind, counted by every sender of the file
+        to the same destination and kept in the offset file (`verdicts`) as `refused_in_file` is. While any is
+        counted, `close()` returns False: the store does not hold those records as this file has them, or cannot
+        show it does. This sender's own are also in `verdicts`."""
+        return dict(self._verdicts_acked)
+
     def unacked_bytes(self) -> int | None:
         """Bytes of the local file the server has not confirmed; None when the file cannot be
         read, which is not "nothing left to send"."""
@@ -1811,7 +2090,18 @@ class FlightSender:
                 "steps; the local file has them. sender.refused_in_file counts them.",
                 file=sys.stderr,
             )
-        return left == 0 and left_out == 0 and refused == 0
+        # Records the store does not hold as this file has them, or cannot show it does (the upload proof's verdicts):
+        # said once per kind when this sender met them (`_take_verdicts`); counted by an earlier sender, said here.
+        unproven = {kind: n for kind, n in self._verdicts_acked.items() if n}
+        if unproven and not self._said_verdicts:
+            counts = ", ".join(f"{n} {kind}" for kind, n in unproven.items())
+            print(
+                f"tensorquill: when an earlier send of {self.path} reached {self.endpoint}, it answered {counts} for "
+                "records of the file: the store does not hold them as this file has them, or cannot show it does. The "
+                "local file has them; sender.verdicts_in_file counts them.",
+                file=sys.stderr,
+            )
+        return left == 0 and left_out == 0 and refused == 0 and not unproven
 
     # Everything below runs on the sender thread.
 
@@ -2066,7 +2356,8 @@ class FlightSender:
                 f"the server at {self.endpoint} speaks an older protocol: upgrade tensorquill-server "
                 f"(pip install -U tensorquill-server). It reads batch schema_version{'s' if ' ' in reads else ''} "
                 f"{reads} and this tensorquill "
-                f"sends version {SCHEMA_VERSION}, so it acknowledges nothing; {self.path} keeps every line, and "
+                f"sends version {SCHEMA_VERSION}, the upload proof's, and sends no older version to a server that cannot "
+                f"check the proof, so it acknowledges nothing; {self.path} keeps every line, and "
                 "they are sent once the server is upgraded")
         except Exception:  # noqa: BLE001  explaining a failure must never be one
             return None
@@ -2160,9 +2451,8 @@ class FlightSender:
             batches = dict(self._starts)
         if identity is None or not refusal_outcome(self._acked, refused, batches, self._acked)[1]:
             return
-        store = {"store_id": self._store_id} if self._store_id is not None else {}
         refused_now = self._refused_acked + 1
-        write_offset(self.offset_path, end, {**self._destination, **identity, **store, "refused": refused_now})
+        self._save(end, identity, refused_now)
         self._acked = end
         self._refused_acked = refused_now
         self._left_out_acked = identity.get("left_out", 0)
@@ -2286,9 +2576,7 @@ class FlightSender:
             if "left_out" not in identity and self._left_out_acked:
                 # An offset this stream did not send: the count confirmed so far, never more than is known.
                 identity = {**identity, "left_out": self._left_out_acked}
-            store = {"store_id": self._store_id} if self._store_id is not None else {}
-            refused = {"refused": self._refused_acked} if self._refused_acked else {}
-            write_offset(self.offset_path, offset, {**self._destination, **identity, **store, **refused})
+            self._save(offset, identity)
             self._acked = offset
             self._left_out_acked = identity.get("left_out", 0)
             with self._pending_lock:
@@ -2297,6 +2585,95 @@ class FlightSender:
                     self._starts.pop(end, None)
             self._progress = True
             self.last_error = None
+
+    def _save(self, offset: int, identity: Mapping[str, Any], refused: int | None = None) -> None:
+        """Write the offset file at `offset` with the file's `identity` there and what it keeps beside: the store, the
+        batches refused for good (`refused` when given, else the count so far), the verdicts of `NOT_PROVEN` kinds
+        and the source ID. Runs on the ack thread."""
+        refused = self._refused_acked if refused is None else refused
+        verdicts = {kind: n for kind, n in self._verdicts_acked.items() if n}
+        write_offset(self.offset_path, offset, {
+            **self._destination, **identity,
+            **({"store_id": self._store_id} if self._store_id is not None else {}),
+            **({"refused": refused} if refused else {}),
+            **({"verdicts": verdicts} if verdicts else {}),
+            **({"source_id": self._source_id} if self._source_id is not None else {}),
+        })
+        self._saved = (offset, dict(identity))
+        self._verdicts_unsaved = False
+
+    def _take_verdicts(self, document: Mapping[str, Any]) -> None:
+        """Count the upload proof's `verdicts` of an acknowledgement (records by kind; a count that is not an integer
+        above 0, or a kind not in `VERDICTS`, is passed over) and its `ledger`, and say each kind of `NOT_PROVEN` the
+        first time this sender meets it. An answer without them (a server before the proof, a keep-alive's) changes
+        nothing. Runs on the ack thread, before the ack's offset is taken, so the counts are written with it."""
+        ledger = document.get("ledger")
+        if isinstance(ledger, int) and not isinstance(ledger, bool):
+            self.last_ledger = ledger
+        verdicts = document.get("verdicts")
+        if not isinstance(verdicts, dict):
+            return
+        new: list[tuple[str, int]] = []
+        for kind in VERDICTS:
+            n = verdicts.get(kind)
+            if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+                continue
+            self.verdicts[kind] += n
+            if kind in NOT_PROVEN:
+                self._verdicts_acked[kind] = self._verdicts_acked.get(kind, 0) + n
+                self._verdicts_unsaved = True
+                if kind not in self._said_verdicts:
+                    self._said_verdicts.add(kind)
+                    new.append((kind, n))
+        for kind, n in new:
+            records = "1 record" if n == 1 else f"{n} records"
+            what = {
+                "conflict": f"already holds {records} of {self.path} at the same step with other bytes or another place "
+                            "than this file's line (conflict): the store's copy is not this file's",
+                "gap": f"has lost {records} of {self.path} that it had acknowledged before (gap)",
+                "late": f"did not store {records} of {self.path} that came after it had stored later steps (late)",
+                "unproven": f"cannot compare {records} of {self.path} with what it holds, stored without the proof "
+                            "(unproven)",
+            }[kind]
+            try:
+                print(f"tensorquill: {self.endpoint} {what}. The stream goes on, the local file keeps every line, and "
+                      "close() returns False. Said once; sender.verdicts counts them.", file=sys.stderr)
+            except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+                pass
+
+    def _resave(self) -> None:
+        """Write the verdict counts an acknowledgement added when it did not move the offset: at the offset this
+        stream last wrote, or the saved one it resumed from. Runs on the ack thread."""
+        if not self._verdicts_unsaved or not self._acked:
+            return
+        if self._saved is not None and self._saved[0] == self._acked:
+            self._save(*self._saved)
+        elif self._binding.get("offset") == self._acked and "head" in self._binding and "tail" in self._binding:
+            identity = {"head": self._binding["head"], "tail": self._binding["tail"],
+                        **({"left_out": self._left_out_acked} if self._left_out_acked else {})}
+            self._save(self._acked, identity)
+
+    def _say_keepalive_unanswered(self) -> None:
+        """Once per sender: a quiet stream's keep-alives went unanswered, so it is opened again. Never raises."""
+        if self._said_keepalive:
+            return
+        self._said_keepalive = True
+        try:
+            print(f"tensorquill: {self.endpoint} answered none of the last {KEEPALIVE_MISSED} keep-alives on the quiet "
+                  f"stream of {self.path} ({self._keepalive:g} s apart), so the stream is taken as dead (a proxy "
+                  "between may have cut it) and opened again from the confirmed offset. Training continues; said once.",
+                  file=sys.stderr)
+        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+            pass
+
+    def _source_at_start(self, start: int) -> str | None:
+        """The source ID of a stream that starts at `start`: None at 0 (the first batch's bytes give it); else from
+        the identity window `_resume` read when it holds the first unit (so it agrees with the offset file's `head`
+        digest, taken over the same bytes), else the one the offset file keeps, else read from the file."""
+        if start == 0:
+            return None
+        found = _source_in(self._head, is_gzip_records(self.path))
+        return found or _source_of(self._binding) or source_id_of(self.path)
 
     def _stream(self) -> None:
         import pyarrow as pa
@@ -2311,12 +2688,17 @@ class FlightSender:
         self._acked = 0
         self._left_out_acked = 0
         self._refused_acked = 0  # until the saved offset is taken: a stream from byte 0 is judged afresh
+        self._verdicts_acked = {}  # the same for the upload proof's verdicts
+        self._verdicts_unsaved = False
+        self._saved = None
+        self._source_id = None
         if self.replayed is not None:
             self._say_cleared(self.replayed)
         left_out = 0  # lines of this run left out from byte 0 to `sent` (`left_out_lines`)
         self._store_id = None
         sent = 0
-        schema = flight_schema()
+        schema = flight_schema()  # the record's columns, which `prove_batch` follows with the proof's
+        wire = sent_schema()
         if self._from_serve:
             self._token = served_token(self._location)
         headers = [(b"authorization", f"Bearer {self._token}".encode())] if self._token else []
@@ -2328,7 +2710,7 @@ class FlightSender:
         client = flight.FlightClient(self._location, **client_kwargs)
         try:
             descriptor = flight.FlightDescriptor.for_path("runs", self.run_id, f"rank={self.rank}")
-            writer, reader = client.do_put(descriptor, schema, flight.FlightCallOptions(headers=headers))
+            writer, reader = client.do_put(descriptor, wire, flight.FlightCallOptions(headers=headers))
             life["opened"] = time.monotonic()
             failure: list[BaseException] = []
             ended = threading.Event()
@@ -2346,6 +2728,7 @@ class FlightSender:
                         life["acks"] += 1
                         document = _json_loads(buffer.to_pybytes())
                         offset, store_id = int(document["end_byte_offset"]), _store_of(document)
+                        self._take_verdicts(document)  # before the offset is taken, so both are written together
                         if probing and not answered.is_set():
                             named.append(store_id)
                             answered.set()
@@ -2360,6 +2743,7 @@ class FlightSender:
                         self._ack(offset, store_id)
                         if refused is not None:
                             self._refusal(refused)
+                        self._resave()  # verdicts on an answer that moved no offset
                 except BaseException as error:  # noqa: BLE001
                     failure.append(error)
                     life["ack_error"] = self._brief(error)  # text only: an error's traceback holds this stream
@@ -2372,7 +2756,8 @@ class FlightSender:
             first_batch = True
 
             def metadata_for(end: int, steps: list[int], asking: bool = False, start: int | None = None,
-                             ending: Mapping[str, Any] | None = None) -> bytes:
+                             ending: Mapping[str, Any] | None = None, skipped: list[list[int]] | None = None,
+                             keepalive: int | None = None) -> bytes:
                 """A batch's metadata. The empty batch that asks for the store (`asking`) carries no
                 manifest: that rides on the stream's first batch of rows, as before the question.
                 A batch of rows states where its bytes begin (`start`, RS10, wave AE): a server that
@@ -2380,7 +2765,11 @@ class FlightSender:
                 from there. It is the same number `_starts` holds, so a refusal that names it is one
                 `_refusal` can confirm; the asking batch claims no bytes and states none. The end batch
                 (`ending`, the rank's end) claims none either: it carries no start and no manifest, and
-                `end_byte_offset` is where the rows sent end."""
+                `end_byte_offset` is where the rows sent end.
+
+                The upload proof's keys come last: a batch of rows names its file (`source_id`) and the units of its
+                bytes it does not send (`skipped`, `prove_batch`); a keep-alive is the store question's metadata with
+                `keepalive`, its number on this stream from 1."""
                 nonlocal first_batch
                 asking = asking or ending is not None
                 metadata = {
@@ -2400,6 +2789,9 @@ class FlightSender:
                     # The end message (section 9): declared on every batch, the end on the last one only.
                     **({END_VERSION_KEY: END_VERSION} if self._sends_end else {}),
                     **({RANK_END_KEY: dict(ending)} if ending is not None else {}),
+                    **({"source_id": self._source_id, "skipped": skipped or []} if start is not None and not asking
+                       else {}),
+                    **({KEEPALIVE_KEY: keepalive} if keepalive is not None else {}),
                 }
                 first_batch = first_batch and asking
                 return json.dumps(metadata).encode()
@@ -2409,7 +2801,7 @@ class FlightSender:
                     try:
                         # No rows and no bytes claimed: the server answers it at once with what it
                         # already holds (an offset of 0 on this stream) and, when it has one, its store ID.
-                        empty = pa.RecordBatch.from_pylist([], schema=schema)
+                        empty = pa.RecordBatch.from_pylist([], schema=wire)
                         writer.write_with_metadata(empty, pa.py_buffer(metadata_for(0, [], asking=True)))
                         while not answered.is_set() and not ended.is_set():
                             if self._closing.is_set() and time.monotonic() >= self._deadline:
@@ -2426,6 +2818,7 @@ class FlightSender:
                             self._acked = sent = saved
                             self._left_out_acked = left_out = _left_out_of(self._binding)
                             self._refused_acked = _refused_of(self._binding)
+                            self._verdicts_acked = _verdicts_of(self._binding)
                             life["start"] = life["sent"] = saved
                         else:
                             self._replay(reason)
@@ -2433,54 +2826,89 @@ class FlightSender:
                         chose.append(True)
                     finally:
                         decided.set()
+                self._source_id = self._source_at_start(sent)
+                # The keep-alive (`KEEPALIVE_SECONDS`): written by this thread alone, between the batches it writes, so
+                # it never races a data batch on the writer. `quiet_since` is the last write; `asked_at` the count of
+                # answers when the last keep-alive went, so any answer after it counts as alive.
+                quiet_since = time.monotonic()
+                keepalives = unanswered = 0
+                asked_at: int | None = None
                 # The ack reader returning is how a stream the server ended shows up here;
                 # the server's status (such as "ingest buffer full") is raised by close().
                 while not ended.is_set():
                     closing = self._closing.is_set()  # read before the file, so nothing is missed
-                    lines, end, raw = read_batch(self.path, sent, self._batch_steps, self._batch_bytes)
+                    units, end, raw = read_units(self.path, sent, self._batch_steps, self._batch_bytes)
+                    lines = [line for unit in units for line in unit.lines]
                     now = time.monotonic()
-                    if lines and waiting_since is None:
+                    if units and waiting_since is None:
                         waiting_since = now
                     # The lines' bytes, not the file's: a gzip file's offsets count its compressed bytes, and its
                     # batch is whole members (`read_batch`), so it may pass the step and byte caps by one member.
                     full = (len(lines) >= self._batch_steps
                             or sum(len(line) + 1 for line in lines) >= self._batch_bytes)
-                    if lines and (full or closing or now - waiting_since >= self._batch_seconds):
-                        places: list[int] = []
-                        records, skipped = parse_lines(lines, self.run_id, places)
-                        moved: list[tuple[int, str]] = []
-                        refused: list[tuple[int, str, Any]] = []
-                        batch, steps, unstorable = rows_to_send(records, schema, moved, refused)
-                        self.skipped_lines += skipped + unstorable
-                        left_out += unstorable
-                        if moved:
-                            self._say_moved(moved)
-                        if refused:
-                            self._say_skipped(sent, lines, places, refused,
-                                              [r.get("step", MalformedRecordError.ABSENT) for r in records])
+                    if units and (full or closing or now - waiting_since >= self._batch_seconds):
+                        proof = prove_batch(units, self.run_id, schema)
+                        self.skipped_lines += proof.skipped + proof.unstorable
+                        left_out += proof.unstorable
+                        if proof.moved:
+                            self._say_moved(proof.moved)
+                        if proof.refused:
+                            self._say_skipped(sent, proof.lines, proof.places, proof.refused,
+                                              [r.get("step", MalformedRecordError.ABSENT) for r in proof.records])
                         start = self._sent(raw, end, left_out)
-                        metadata = metadata_for(end, steps, start=start)
-                        writer.write_with_metadata(batch, pa.py_buffer(metadata))
+                        if self._source_id is None:
+                            self._source_id = first_unit_id(units, raw, start) or source_id_of(self.path)
+                        metadata = metadata_for(end, proof.steps, start=start, skipped=proof.skipped_units)
+                        writer.write_with_metadata(proof.batch, pa.py_buffer(metadata))
                         sent = life["sent"] = end
                         life["batches"] += 1
-                        life["arrow_bytes"] += batch.nbytes
+                        life["arrow_bytes"] += proof.batch.nbytes
                         waiting_since = None
+                        quiet_since, asked_at, unanswered = time.monotonic(), None, 0
                         continue
-                    if closing and not lines:
+                    if closing and not units:
                         break
+                    if self._keepalive > 0 and not closing and now - quiet_since >= self._keepalive:
+                        if asked_at is not None:
+                            unanswered = unanswered + 1 if life["acks"] == asked_at else 0
+                            if unanswered >= KEEPALIVE_MISSED:
+                                self._say_keepalive_unanswered()
+                                raise KeepAliveUnanswered(
+                                    f"the server answered none of {KEEPALIVE_MISSED} keep-alives sent "
+                                    f"{self._keepalive:g} s apart on a quiet stream, so the stream is taken as dead "
+                                    "and opened again")
+                        keepalives += 1
+                        asked_at = life["acks"]
+                        empty = pa.RecordBatch.from_pylist([], schema=wire)
+                        writer.write_with_metadata(empty, pa.py_buffer(metadata_for(0, [], asking=True,
+                                                                                    keepalive=keepalives)))
+                        self.keepalives_sent += 1
+                        life["keepalives"] = keepalives
+                        quiet_since = time.monotonic()
+                        continue
                     ended.wait(self._poll_seconds) if closing else self._closing.wait(self._poll_seconds)
                 if not ended.is_set() and self._sends_end:
                     # The sender's own close, every row sent: the rank's end, on an empty last batch before
                     # `done_writing()` (section 9). Never on the error path, which raised before this line and
                     # opens the stream again; nor on a stream the server ended (`ended`).
                     life["end_sent"] = True
-                    empty = pa.RecordBatch.from_pylist([], schema=schema)
+                    empty = pa.RecordBatch.from_pylist([], schema=wire)
                     ending = self._rank_end if self._rank_end is not None else CLOSED_END
                     writer.write_with_metadata(empty, pa.py_buffer(metadata_for(sent, [], ending=ending)))
                 if not ended.is_set():
                     life["done_writing"] = True  # from here an ending is the sender's own close
                     writer.done_writing()  # the server stores what it holds and sends the last ack
                     ended.wait(max(0.0, self._deadline - time.monotonic()))
+            except KeepAliveUnanswered:
+                # The writing side is ended before the writer is closed: with the ack reader blocked in `reader.read()` on
+                # a server that answers nothing, `writer.close()` alone waited for good (pyarrow 26.0.1, Apple M1 Pro,
+                # Dec 4, 2026; `done_writing()` first returned at once and the close after it too).
+                try:
+                    writer.done_writing()
+                    writer.close()
+                except BaseException as error:  # noqa: BLE001  the stream is let go of either way
+                    life["close_error"] = self._brief(error)
+                raise
             except BaseException:
                 try:
                     writer.close()

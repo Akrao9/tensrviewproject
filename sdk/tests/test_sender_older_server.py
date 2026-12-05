@@ -93,7 +93,7 @@ def _check_said_once(sender: FlightSender, server: Server, path: Path, capfd) ->
     assert sender.close(timeout=0.3) is False
     text = str(sender.last_error)
     assert f"the server at {server.endpoint} {SAID}" in text
-    assert "reads batch schema_version 1" in text and "sends version 2" in text
+    assert "reads batch schema_version 1" in text and "sends version 3" in text
     err = capfd.readouterr().err
     said = [line for line in err.splitlines() if line.startswith("tensorquill: the server at") and SAID in line]
     assert len(said) == 1, err
@@ -132,13 +132,13 @@ def test_a_resumed_stream_to_an_older_server_says_so_once(tmp_path, capfd):
 
 
 def test_a_server_of_protocol_5_is_sent_metadata_version_2_and_typed_rows(tmp_path, capfd):
-    server = Server(reads=(1, 2))
+    server = Server(reads=(1, 2, 3))
     try:
         path = tmp_path / "old.rank0.jsonl"
         _lines(path, range(3))
         sender = _sender(path, server.endpoint)
         assert sender.close(timeout=10) is True
-        assert {m["schema_version"] for m in server.metadata} == {2}
+        assert {m["schema_version"] for m in server.metadata} == {3}
         assert [r["step"] for r in server.rows] == [0, 1, 2]
         assert all(r["schema_version"] == 2 and r["record_version"] == 1 for r in server.rows)
         assert [name for name, _ in server.rows[0]["layers"]] == ["b.2", "b.10"]
@@ -148,6 +148,6 @@ def test_a_server_of_protocol_5_is_sent_metadata_version_2_and_typed_rows(tmp_pa
 
 
 def test_the_older_servers_refusal_is_told_by_its_text():
-    assert tq_flight._older_server_reads(RECORDED) == "1"
+    assert tq_flight._older_server_reads(RECORDED, sent=2) == "1"
     assert tq_flight._older_server_reads("schema_version 1 is not supported; this server reads version 0") is None
     assert tq_flight._older_server_reads("ingest buffer full") is None

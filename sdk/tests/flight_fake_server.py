@@ -218,7 +218,9 @@ class ProofServer(flight.FlightServerBase):
                     counts = self._judge(rows)
                     if self.extra_verdicts is not None:
                         for kind, n in (self.extra_verdicts(metadata, rows) or {}).items():
-                            counts[kind] = counts.get(kind, 0) + n
+                            # A count that is not an integer replaces the kind's, as a broken server's answer would.
+                            whole = isinstance(n, int) and not isinstance(n, bool)
+                            counts[kind] = counts.get(kind, 0) + n if whole else n
                     if self.with_verdicts:
                         self.ledger += 1
                         answer.update(verdicts=counts, ledger=self.ledger)

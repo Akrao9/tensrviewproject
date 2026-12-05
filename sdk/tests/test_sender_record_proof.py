@@ -161,7 +161,10 @@ def test_lines_the_sender_leaves_out_for_a_key_are_named_as_skipped():
                           rows) is None
 
 
+# The cases read with the reader's own bound on a member's text (`sink.MEMBER_MOST_BYTES`): the sender reads with no
+# other, so a case made with a smaller one (`over_the_bound`) is not the sender's to read.
 GZ_CASES = json.loads((Path(__file__).parent / "fixtures" / "gz_members" / "cases.json").read_text(encoding="utf-8"))
+GZ_CASES["cases"] = [case for case in GZ_CASES["cases"] if case["most"] == sink.MEMBER_MOST_BYTES]
 
 
 @pytest.mark.parametrize("case", GZ_CASES["cases"], ids=lambda case: case["name"])
@@ -301,7 +304,8 @@ def test_a_server_that_reads_versions_1_and_2_is_refused_in_one_line_and_never_s
     assert isinstance(sender.last_error, flight.OlderServer)
     text = str(sender.last_error)
     assert "reads batch schema_versions 1 and 2" in text and "sends version 3" in text
-    said = [line for line in capfd.readouterr().err.splitlines() if "speaks an older protocol" in line]
+    said = [line for line in capfd.readouterr().err.splitlines()
+            if line.startswith("tensorquill: the server at") and "speaks an older protocol" in line]
     assert len(said) == 1
 
 
@@ -331,7 +335,8 @@ def test_the_base_server_binary_refuses_version_3_and_the_sender_says_it_is_olde
         process.stdout.close()
     assert "sends version 3" in str(sender.last_error)
     assert "reads batch schema_versions 1 and 2" in str(sender.last_error)
-    assert len([l for l in capfd.readouterr().err.splitlines() if "speaks an older protocol" in l]) == 1
+    assert len([line for line in capfd.readouterr().err.splitlines()
+                if line.startswith("tensorquill: the server at") and "speaks an older protocol" in line]) == 1
 
 
 # --- reading a stored part back -----------------------------------------------------------------------------------

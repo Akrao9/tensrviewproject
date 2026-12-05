@@ -119,7 +119,7 @@ def _plain_record(**more) -> dict:
 
 
 def test_the_row_carries_version_2_and_the_records_own_version():
-    assert flight.SCHEMA_VERSION == 2  # the batch metadata (D6)
+    assert flight.SCHEMA_VERSION == 3  # the batch metadata (D6; 3 since the upload proof, Dec 4, 2026)
     row = record_to_row(_plain_record())
     assert (row["schema_version"], row["record_version"]) == (2, 1)
     assert row_to_record(row) == _plain_record()

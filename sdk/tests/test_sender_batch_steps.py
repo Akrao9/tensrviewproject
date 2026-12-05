@@ -68,8 +68,9 @@ def _sent(tmp_path: Path, records: list[dict]) -> list[bytes]:
 
 def test_a_batch_of_training_rows_alone_is_byte_for_byte_what_it_was(tmp_path):
     [metadata] = _sent(tmp_path, [_training(step) for step in range(10, 15)])
-    assert metadata == (b'{"schema_version": 2, "run_id": "meta", "rank": 0, "min_step": 10, "max_step": 14, '
-                        b'"end_byte_offset": 535, "start_byte_offset": 0}')
+    assert metadata == (b'{"schema_version": 3, "run_id": "meta", "rank": 0, "min_step": 10, "max_step": 14, '
+                        b'"end_byte_offset": 535, "start_byte_offset": 0, '
+                        b'"source_id": "e9278867e3db643bae2c3abd38a1bc09c999186128f613f1d03e670ad6f04f76", "skipped": []}')
 
 
 @pytest.mark.parametrize("scalar_steps", [(1000,), (0,), (0, 1000), (12,)], ids=repr)
@@ -81,15 +82,16 @@ def test_scalar_only_rows_never_widen_a_batch_s_steps(tmp_path, scalar_steps):
     document = json.loads(metadata)
     assert (document["min_step"], document["max_step"]) == (10, 14)
     assert list(document) == ["schema_version", "run_id", "rank", "min_step", "max_step", "end_byte_offset",
-                              "start_byte_offset"]
+                              "start_byte_offset", "source_id", "skipped"]
 
 
 def test_a_batch_of_scalar_only_rows_alone_sends_null_for_both_as_a_batch_with_no_steps_does(tmp_path):
     records = [_scalar(0, 1000), _scalar(1, 3)]
     [metadata] = _sent(tmp_path, records)
     end = sum(len(json.dumps(r)) + 1 for r in records)
-    assert json.loads(metadata) == {"schema_version": 2, "run_id": RUN, "rank": 0, "min_step": None, "max_step": None,
-                                    "end_byte_offset": end, "start_byte_offset": 0}
+    assert json.loads(metadata) == {"schema_version": 3, "run_id": RUN, "rank": 0, "min_step": None, "max_step": None,
+                                    "end_byte_offset": end, "start_byte_offset": 0,
+                                    "source_id": "8caad212535774f6c127f6114b4af44c3880272f3dad1ec6191e9c273620e32c", "skipped": []}
     assert b'"min_step": null, "max_step": null' in metadata
 
 
