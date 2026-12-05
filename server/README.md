@@ -47,7 +47,7 @@ reads them without their layers, MoE statistics and scalar-only records: once a 
 protocol 5 parts, keep the server and the package at protocol 5 or later.
 
 Since protocol 8 (Dec 5, 2026) the same holds one step on: a sender of protocols 5 to 7 (batch metadata
-version 1 or 2) streams to this server and its batches are stored as sent, with no hash or place, so a
+version 2; protocol 4 and before send 1) streams to this server and its batches are stored as sent, with no hash or place, so a
 replay of its rows is compared row by row; a server of protocol 7 or before refuses a protocol 8 sender's
 batch metadata version 3 and stores nothing, and the sender does not fall back to an older version.
 

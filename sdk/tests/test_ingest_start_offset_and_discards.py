@@ -153,7 +153,8 @@ def _without_the_claim(monkeypatch) -> None:
     """Makes the production sender send the metadata of a sender older than lane AE1: every batch
     without `start_byte_offset`. Only the JSON it writes is changed; it reads as before. Since the upload proof
     (protocol 8, Dec 5, 2026) a batch of metadata version 3 must name its start, so a sender older than the claim is
-    one of metadata version 2: its batches go as version 2, without the proof's `source_id` and `skipped`."""
+    one of metadata version 2: its batches go as version 2, without the proof's `source_id` and `skipped`. Their rows
+    still carry the proof's five columns, which the server takes in a batch of version 2."""
     def dumps(value, *args, **kwargs):
         if isinstance(value, dict) and "start_byte_offset" in value and "run_id" in value:
             value = {k: v for k, v in value.items() if k not in ("start_byte_offset", "source_id", "skipped")}

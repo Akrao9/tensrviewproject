@@ -556,7 +556,8 @@ def _parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "One line per file as it finishes (sent whole, already sent, or not confirmed and why), then a summary.\n"
-            "A file with no end marker beside it is sent as it is, and its line says the run does not look finished.\n"
+            "A file with no end marker beside it is sent with no end, which the server records as closed without\n"
+            "notice, and its line says the run does not look finished.\n"
             "Exit code: 0 when every file was confirmed whole by the server, 1 when any was not, 2 for a usage error\n"
             "or when pyarrow (the SDK's flight extra) is not installed."
         ),
