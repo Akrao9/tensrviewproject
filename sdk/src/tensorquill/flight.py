@@ -51,8 +51,14 @@ ROW_VERSION = 2
 PROOF_COLUMNS = ("record_sha256", "source_start", "source_end", "source_line", "source_lines")
 # What a server of the proof says of each record its acknowledgement covers (`"verdicts"`, counts by kind), and
 # the kinds that are neither stored nor proven the same as stored: any of them makes `close()` False.
-VERDICTS = ("stored", "replayed", "conflict", "gap", "late", "unproven")
-NOT_PROVEN = ("conflict", "gap", "late", "unproven")
+# On the Flight route "replayed" means the server found the same hash and place for a key it holds: it proves the
+# sender presented the same line, since the server has no line of its own to hash there. "dropped" is a row the server
+# could not store (a null key, say). A server of the proof sends all seven counts on each acknowledgement, for the
+# batches its offset covers (rows that replay rows still in its buffer are counted on the ack after that buffer is
+# stored), with "ledger" (an entry's number, or null when the batch needed none) and "ledgers" ({attempt: number})
+# when more than one attempt was touched.
+VERDICTS = ("stored", "replayed", "conflict", "gap", "late", "unproven", "dropped")
+NOT_PROVEN = ("conflict", "gap", "late", "unproven", "dropped")
 # The keep-alive (the contract's point 9): after this long with nothing written on the stream, the sender writes
 # an empty batch with `"keepalive": k`, which a server answers; two in a row with no answer end the stream, which is
 # opened again. Behind nginx a quiet stream was cut by the proxy's idle timers although gRPC PINGs it every 30 s,
@@ -1638,6 +1644,18 @@ def _is_loopback(host: str) -> bool:
         return host.lower() in ("localhost", "localhost.")
 
 
+def _no_proxy_for_loopback(location: str) -> list[tuple[str, int]]:
+    """gRPC's channel option that turns its HTTP proxy off, for a `location` whose host is loopback as written
+    (`_is_loopback`); none for any other. gRPC reads `https_proxy`, `http_proxy` and `grpc_proxy` and makes no
+    exception for loopback, so without it a stream to a local server, its token among its headers, went through the
+    proxy (seen on Dec 4, 2026, Apple M1 Pro, pyarrow 26.0.1: the proxy's listener was asked for the connection)."""
+    try:
+        host = _host_and_port(location)[0]
+    except Exception:  # noqa: BLE001  a location that cannot be read: the channel is made as before
+        return []
+    return [("grpc.enable_http_proxy", 0)] if _is_loopback(host) else []
+
+
 # The token `python -m tensorquill serve` gives the server it starts and hands to the senders of the same user on
 # the same host (`judge.serve_main`): a file of one line, `<state>/tensorquill/serve/serve-<port>.token`, with
 # <state> `$XDG_STATE_HOME` or `~/.local/state` (where the server keeps its catalog). `serve/` is a folder of serve's
@@ -1810,6 +1828,7 @@ class FlightSender:
         hold: threading.Event | None = None,
         await_attempt: bool = False,
         sends_end: bool = False,
+        end_unknown: bool = False,
         keepalive_seconds: float | None = None,
         _said_from: int = 1,
     ) -> None:
@@ -1938,6 +1957,9 @@ class FlightSender:
         # (`send_file`, a sender made by hand) neither key is sent, as before: a stream that declared the
         # version and then closed cleanly with no end would read as a dropped one.
         self._sends_end = bool(sends_end)
+        # A send made after the job (`end_unknown`): the end message is declared (`sends_end`), but a close given no
+        # end sends none, so the server records the rank as closed without notice instead of finished.
+        self._end_unknown = bool(end_unknown)
         self._rank_end: dict[str, Any] | None = None
         # A rank or world size the server refuses (lane AR-7): nothing is sent, so no thread is started
         # and no connection made, said once here, at the call that made the sender (`_said_from`
@@ -1973,7 +1995,7 @@ class FlightSender:
     def rank_end(self) -> dict[str, Any] | None:
         """The rank's end state the sender's own close sends (`sends_end`): `{"state": "closed", "outcome":
         "closed" | "raised", "exception"?}` or `{"state": "capture_stopped", "reason", "step"}`; None until
-        the session sets it, when the close sends `CLOSED_END`."""
+        the session sets it, when the close sends `CLOSED_END` (or, with `end_unknown`, no end)."""
         return None if self._rank_end is None else dict(self._rank_end)
 
     @rank_end.setter
@@ -2634,6 +2656,7 @@ class FlightSender:
                 "late": f"did not store {records} of {self.path} that came after it had stored later steps (late)",
                 "unproven": f"cannot compare {records} of {self.path} with what it holds, stored without the proof "
                             "(unproven)",
+                "dropped": f"could not store {records} of {self.path} (dropped)",
             }[kind]
             try:
                 print(f"tensorquill: {self.endpoint} {what}. The stream goes on, the local file keeps every line, and "
@@ -2703,7 +2726,8 @@ class FlightSender:
             self._token = served_token(self._location)
         headers = [(b"authorization", f"Bearer {self._token}".encode())] if self._token else []
         client_kwargs: dict[str, Any] = {
-            "generic_options": [("grpc.keepalive_time_ms", 30_000), ("grpc.keepalive_timeout_ms", 10_000)],
+            "generic_options": [("grpc.keepalive_time_ms", 30_000), ("grpc.keepalive_timeout_ms", 10_000),
+                                *_no_proxy_for_loopback(self._location)],
         }
         if self._tls_root_certs is not None:
             client_kwargs["tls_root_certs"] = self._tls_root_certs
@@ -2727,6 +2751,13 @@ class FlightSender:
                             return
                         life["acks"] += 1
                         document = _json_loads(buffer.to_pybytes())
+                        if (isinstance(document, dict) and KEEPALIVE_KEY in document
+                                and "end_byte_offset" not in document):
+                            # A keep-alive's answer from a server of the proof: `{"keepalive": k, "store_id"}`, no
+                            # offset (the store ID absent until the server has read it). Counted as alive above; its
+                            # store is checked as an ack's is, and nothing moves.
+                            self._ack(0, _store_of(document))
+                            continue
                         offset, store_id = int(document["end_byte_offset"]), _store_of(document)
                         self._take_verdicts(document)  # before the offset is taken, so both are written together
                         if probing and not answered.is_set():
@@ -2887,7 +2918,7 @@ class FlightSender:
                         quiet_since = time.monotonic()
                         continue
                     ended.wait(self._poll_seconds) if closing else self._closing.wait(self._poll_seconds)
-                if not ended.is_set() and self._sends_end:
+                if not ended.is_set() and self._sends_end and not (self._end_unknown and self._rank_end is None):
                     # The sender's own close, every row sent: the rank's end, on an empty last batch before
                     # `done_writing()` (section 9). Never on the error path, which raised before this line and
                     # opens the stream again; nor on a stream the server ended (`ended`).
@@ -3238,6 +3269,8 @@ class Heartbeat:
                 kwargs: dict[str, Any] = {}
                 if self._tls_root_certs is not None:
                     kwargs["tls_root_certs"] = self._tls_root_certs
+                if _no_proxy_for_loopback(self._location):
+                    kwargs["generic_options"] = _no_proxy_for_loopback(self._location)
                 client = flight.FlightClient(self._location, **kwargs)
             stopped = self.capture_stopped  # read once: the same value is sent and marked told
             stopped_step = self.capture_stopped_step  # set before the reason (`stop_capture`)
