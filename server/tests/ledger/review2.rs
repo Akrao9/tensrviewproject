@@ -162,7 +162,7 @@ async fn a_key_in_the_window_with_other_facts_is_refused_naming_it() {
         .await
         .unwrap();
     assert_eq!(ledger.state().totals.files(), 1);
-    assert_eq!(all_keys(&ledger).await, [a.key.clone()]);
+    assert_eq!(all_keys(&ledger).await, std::slice::from_ref(&a.key));
 }
 
 /// A window holding a key twice (a checkpoint written so) keeps `orphans` off its short cut, so a stored part in no
