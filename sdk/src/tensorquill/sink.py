@@ -578,12 +578,19 @@ def not_writable(error: BaseException) -> bool:
     return isinstance(error, OSError) and error.errno in NOT_WRITABLE_ERRNOS
 
 
-def fallback_folder() -> tuple[Path, bool]:
-    """The folder a records file goes to when its own cannot be written, and whether this call made it:
-    `<tempfile.gettempdir()>/tensorquill-out`, made with mode 0700 when it is not there. A shared temporary folder (`/tmp`) is writable by every user,
-    so a folder found there is taken only when it is a real folder (not a link), belongs to this user and no
-    one else may write it; otherwise `tensorquill-out-<uid>` beside it, under the same rule. The name is fixed,
-    not made up at each start, so a run started again falls back to the same file and appends to it.
+def fallback_folder() -> tuple[Path, tuple[int, int]]:
+    """The folder a records file goes to when its own cannot be written, and what tells it apart (its device
+    and inode, for `fallback_folder_unchanged`): `<tempfile.gettempdir()>/tensorquill-out`, made with mode 0700
+    when it is not there. A shared temporary folder (`/tmp`) is writable by every user, so a folder found there
+    is taken only when it is a real folder (not a link), belongs to this user and no one else may read, write or
+    enter it (no group or other bit); otherwise `tensorquill-out-<uid>` beside it, under the same rule. The name
+    is fixed, not made up at each start, so a run started again falls back to the same file and appends to it.
+    A temporary folder that every user may write and that has no sticky bit (`/tmp` has it, mode 1777) is not
+    used at all: there any user may rename or remove another's folder.
+
+    The folder is never removed once made, not even when `init` is undone: another process (another rank)
+    may have checked it and be about to open its own file in it. The caller checks it again once its file is
+    open (`fallback_folder_unchanged`), since the open makes a missing folder again at the umask's mode.
 
     `tempfile.gettempdir()` tries TMPDIR, TEMP and TMP, then the platform's places (`/tmp`, `/var/tmp`,
     `/usr/tmp` on POSIX), then the working folder, and takes the first in which it can make and write a file
@@ -594,28 +601,50 @@ def fallback_folder() -> tuple[Path, bool]:
     no entry in its password file.
 
     Raises the `OSError` that stops it (no temporary folder, one that cannot be written, or a
-    `PermissionError` when neither name is this user's own folder). Where Python has no `os.getuid`
-    (Windows), the user's temporary folder is the user's own, and `tensorquill-out` there is taken."""
+    `PermissionError` for a temporary folder without the sticky bit, or when neither name is this user's own
+    folder). Where Python has no `os.getuid` (Windows), the user's temporary folder is the user's own, and
+    `tensorquill-out` there is taken with no look at modes, which Windows does not keep."""
     base = Path(tempfile.gettempdir())
     shared = base / OUTPUT_FOLDER
     getuid = getattr(os, "getuid", None)
     if getuid is None:  # pragma: no cover  Windows
-        made = not shared.exists()
         shared.mkdir(mode=0o700, exist_ok=True)
-        return shared, made
+        return shared, _identity(os.lstat(shared))
+    held = os.stat(base)
+    if held.st_mode & _stat.S_IWOTH and not held.st_mode & _stat.S_ISVTX:
+        raise PermissionError(errno.EACCES, f"the temporary folder {base} can be written by every user and has no "
+                                            "sticky bit, so any user could remove or replace a folder made there")
     uid = getuid()
     own = base / f"{OUTPUT_FOLDER}-{uid}"
     for folder in (shared, own):
         try:
             folder.mkdir(mode=0o700)
-            return folder, True
         except FileExistsError:
-            pass
-        info = os.lstat(folder)
-        if _stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o022:
-            return folder, False
+            info = os.lstat(folder)
+            if _stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o077:
+                return folder, _identity(info)
+        else:
+            return folder, _identity(os.lstat(folder))
     raise PermissionError(errno.EACCES, f"neither {shared} nor {own} is a folder of this user's own that no one "
-                                        "else may write (each is another user's, a link, or writable by others)")
+                                        "else may read or write (each is another user's, a link, or open to others)")
+
+
+def fallback_folder_unchanged(folder: Path, identity: tuple[int, int]) -> bool:
+    """Whether `folder` is still the folder `fallback_folder` gave (same device and inode, a real folder) and
+    still closed to others (no group or other bit; not looked at where there is no `os.getuid`). False when it
+    was removed and made again (by an open's `mkdir`, at the umask's mode), replaced, or cannot be read. Never
+    raises."""
+    try:
+        info = os.lstat(folder)
+        if not _stat.S_ISDIR(info.st_mode) or _identity(info) != identity:
+            return False
+        return not hasattr(os, "getuid") or not info.st_mode & 0o077
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
 
 
 def _try_lock(file: Any) -> tuple[str, BaseException | None]:

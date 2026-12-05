@@ -281,11 +281,12 @@ def test_the_warnings_point_at_the_line_that_called_init(place):
         with warnings.catch_warnings(record=True) as said:
             warnings.simplefilter("always")
             tensorquill.init(model, run_id=RUN, every=1, quiet=True).close()
-            with denied(temp / "tensorquill-out", 0o555):
+            with denied(temp / "tensorquill-out", 0o500):
                 tensorquill.init(model, run_id="fb2", every=1, quiet=True).close()
     ours = [w for w in said if "tensorquill" in str(w.message).lower()]
     assert len(ours) == 2, [str(w.message) for w in ours]
     assert [w.filename for w in ours] == [__file__, __file__], [(w.filename, str(w.message)) for w in ours]
+    assert "stopped capturing" in str(ours[1].message), str(ours[1].message)
 
 
 def test_an_error_at_opening_that_is_not_a_permission_raises_as_before(place, monkeypatch):
@@ -574,7 +575,7 @@ def test_capture_never_raises_under_warnings_as_errors(place):
             _train(model, opt)
             session.close()
         assert _steps(temp / "tensorquill-out" / NAME) == [0, 1, 2]
-        with denied(temp / "tensorquill-out", 0o555):
+        with denied(temp / "tensorquill-out", 0o500):
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
                 session = tensorquill.init(model, run_id="fb2", every=1, quiet=True)
