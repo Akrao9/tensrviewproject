@@ -73,7 +73,10 @@ class NamesByteZero(Refusing):
                     raise pa.ArrowInvalid(REFUSED)
                 self.stored += [s for s in steps if s not in self.stored]
                 self.held = end
-            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": end}).encode()))
+            # Every row accounted for, as a server of the upload proof answers (close() is True only then, Dec 5, 2026).
+            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": end, "verdicts": {
+                "stored": len(steps), "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0,
+                "dropped": 0}}).encode()))
 
 
 @pytest.fixture
@@ -94,7 +97,7 @@ def test_every_batch_of_rows_states_where_it_begins_and_the_store_query_states_n
     """The claim the server reads: each batch of rows states `start_byte_offset`, the end of the
     batch before it on the stream (the saved offset for a stream's first), which is the start a
     refusal of it must name for `_refusal` to confirm it. The store query, which claims no bytes,
-    states none. Fails before lane AE1: no batch stated a start."""
+    states its end as its start (until Dec 5, 2026 it stated none). Fails before lane AE1: no batch stated a start."""
     one = stand_in(None)
     path = tmp_path / "run-a.rank0.jsonl"
     append(path, [record(step) for step in A])
@@ -110,7 +113,9 @@ def test_every_batch_of_rows_states_where_it_begins_and_the_store_query_states_n
     asked = [m for m in one.metadata if m["max_step"] is None]
     assert [m["start_byte_offset"] for m in rows] == [0, after_a, one.batches[1]["end"]]
     assert [m["end_byte_offset"] for m in rows] == [b["end"] for b in one.batches]
-    assert asked and all("start_byte_offset" not in m for m in asked)
+    # Since the server's second round of the upload proof (Dec 5, 2026) the store query names its start too, equal
+    # to its end: it claims no bytes.
+    assert asked and all(m["start_byte_offset"] == m["end_byte_offset"] for m in asked)
     assert one.stored == [*A, *B, *C]
 
 
