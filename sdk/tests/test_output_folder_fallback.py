@@ -235,6 +235,56 @@ def test_a_disk_under_the_reserve_stops_capture_as_before(place, monkeypatch):
 # ==== Step 2: the fall back ======================================================================
 
 
+def test_a_folder_made_before_the_file_failed_to_open_is_removed(place, monkeypatch):
+    """The output folder could be made but the file in it not opened (simulated: the open raises EACCES
+    for a path under the working folder): the folder made for it is not left behind, empty."""
+    work, temp = place
+    real = _sink.JsonlSink._open
+
+    def refused(self, path):
+        if os.path.abspath(path).startswith(str(work)):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real(self, path)
+
+    monkeypatch.setattr(_sink.JsonlSink, "_open", refused)
+    session, said, error = _run()
+    assert error is None, f"init raised {error!r}"
+    assert not (work / "tensorquill-out").exists()
+    assert Path(session._sink.path) == temp / "tensorquill-out" / NAME and len(said) == 1, said
+
+
+def test_a_rejected_init_after_a_fall_back_leaves_no_folder_it_made(place, monkeypatch):
+    """`init` undoes what it opened when a later step raises (here the stream's attach, made to raise): the
+    fall back folder this call made is removed with the empty file in it."""
+    work, temp = place
+    import tensorquill.flight as flight
+
+    def refused(*args, **kwargs):
+        raise ValueError("refused for the test")
+
+    monkeypatch.setattr(flight, "attach", refused)
+    with denied(work, 0o555):
+        session, said, error = _run()
+    assert isinstance(error, ValueError) and session is None
+    assert not (temp / "tensorquill-out").exists(), _files(temp)
+
+
+def test_the_warnings_point_at_the_line_that_called_init(place):
+    """As every warning `init` gives (`test_init_warning_location.py`): the fall back's, and the stop's when the
+    fall back cannot be written either."""
+    work, temp = place
+    model, _ = _model()
+    with denied(work, 0o555):
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            tensorquill.init(model, run_id=RUN, every=1, quiet=True).close()
+            with denied(temp / "tensorquill-out", 0o555):
+                tensorquill.init(model, run_id="fb2", every=1, quiet=True).close()
+    ours = [w for w in said if "tensorquill" in str(w.message).lower()]
+    assert len(ours) == 2, [str(w.message) for w in ours]
+    assert [w.filename for w in ours] == [__file__, __file__], [(w.filename, str(w.message)) for w in ours]
+
+
 def test_a_writable_output_folder_is_used_as_before(place):
     work, temp = place
     session, said, error = _run()
@@ -377,11 +427,17 @@ def test_a_read_only_folder_whose_records_file_is_writable_is_not_left(place):
     work, temp = place
     _run()
     kept = work / "tensorquill-out" / NAME
-    with denied(work / "tensorquill-out", 0o555):
+    with denied(work / "tensorquill-out", 0o555):  # the folder only: the file stays writable
         session, said, error = _run()
     assert error is None and Path(session._sink.path) == Path("tensorquill-out") / NAME
     assert len(_steps(kept)) == 6
     assert not (temp / "tensorquill-out").exists()
+    # What the user sees, as before this lane: the run manifest and the end marker could not be written (one
+    # warning each), the beat file neither (a line on the tensorquill logger). The first attempt's end
+    # marker could not be removed either: it stays, for a file that has grown past it since.
+    assert len(said) == 2, said
+    assert any("run manifest" in m for m in said) and any("end marker" in m and "not closed" in m for m in said)
+    assert (work / "tensorquill-out" / f"{RUN}.rank0.end.json").exists()
 
 
 def test_the_gzip_form_falls_back_in_its_own_form(place):
@@ -443,7 +499,11 @@ def test_a_job_under_python_w_error_falls_back_and_trains(place):
     env.update(TMPDIR=str(temp), PYTHONPATH=os.pathsep.join([str(Path(tensorquill.__file__).parents[1]),
                                                              env.get("PYTHONPATH", "")]))
     with denied(work, 0o555):
-        done = subprocess.run([sys.executable, "-W", "error", "-c", SCRIPT], cwd=work, env=env,
+        # Without NumPy, importing PyTorch itself warns ("Failed to initialize NumPy"), which -W error would make
+        # an import error before the code under test runs: that one warning is let through (as in
+        # test_cleartext_token.py).
+        done = subprocess.run([sys.executable, "-W", "error", "-W", "ignore:Failed to initialize NumPy", "-c", SCRIPT],
+                              cwd=work, env=env,
                               capture_output=True, text=True, timeout=300)
     assert done.returncode == 0 and "TRAINED" in done.stdout, done.stderr
     written = temp / "tensorquill-out" / NAME

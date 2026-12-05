@@ -578,16 +578,17 @@ def not_writable(error: BaseException) -> bool:
     return isinstance(error, OSError) and error.errno in NOT_WRITABLE_ERRNOS
 
 
-def fallback_folder() -> Path:
-    """The folder a records file goes to when its own cannot be written: `<tempfile.gettempdir()>/tensorquill-out`,
-    made with mode 0700 when it is not there. A shared temporary folder (`/tmp`) is writable by every user,
+def fallback_folder() -> tuple[Path, bool]:
+    """The folder a records file goes to when its own cannot be written, and whether this call made it:
+    `<tempfile.gettempdir()>/tensorquill-out`, made with mode 0700 when it is not there. A shared temporary folder (`/tmp`) is writable by every user,
     so a folder found there is taken only when it is a real folder (not a link), belongs to this user and no
     one else may write it; otherwise `tensorquill-out-<uid>` beside it, under the same rule. The name is fixed,
     not made up at each start, so a run started again falls back to the same file and appends to it.
 
-    `tempfile.gettempdir()` reads TMPDIR, TEMP and TMP, then the platform's places (`/tmp`, `/var/tmp`,
-    `/usr/tmp` on POSIX), then the working folder, taking the first it can make a file in (Python's
-    documentation of `tempfile.gettempdir`, read Dec 4, 2026). PyTorch's compile cache makes
+    `tempfile.gettempdir()` tries TMPDIR, TEMP and TMP, then the platform's places (`/tmp`, `/var/tmp`,
+    `/usr/tmp` on POSIX), then the working folder, and takes the first in which it can make and write a file
+    (`tempfile._candidate_tempdir_list` and `_get_default_tempdir`, read in Python 3.12's source on Dec 4,
+    2026); the answer is kept for the process, so TMPDIR is read once. PyTorch's compile cache makes
     `torchinductor_<user>` under it for the same reason (`torch/_inductor/runtime/cache_dir_utils.py`); the
     uid is used here, not the user name, which can fail to resolve in a container that runs under a uid with
     no entry in its password file.
@@ -599,19 +600,20 @@ def fallback_folder() -> Path:
     shared = base / OUTPUT_FOLDER
     getuid = getattr(os, "getuid", None)
     if getuid is None:  # pragma: no cover  Windows
+        made = not shared.exists()
         shared.mkdir(mode=0o700, exist_ok=True)
-        return shared
+        return shared, made
     uid = getuid()
     own = base / f"{OUTPUT_FOLDER}-{uid}"
     for folder in (shared, own):
         try:
             folder.mkdir(mode=0o700)
-            return folder
+            return folder, True
         except FileExistsError:
             pass
         info = os.lstat(folder)
         if _stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o022:
-            return folder
+            return folder, False
     raise PermissionError(errno.EACCES, f"neither {shared} nor {own} is a folder of this user's own that no one "
                                         "else may write (each is another user's, a link, or writable by others)")
 

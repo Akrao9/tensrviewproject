@@ -7443,10 +7443,17 @@ def _open_records_file(run: RunInfo, compress: str | None,
         base: str | None = tempfile.gettempdir()
     except Exception:  # noqa: BLE001  no temporary folder: said below as the fall back's error
         base = None
+    folder: Path | None = None
     try:
-        path, said = resolve_records_path(fallback_folder() / name, compress)
+        folder, made = fallback_folder()
+        if made:  # a fall back folder this call made goes again, if still empty, when `init` is undone
+            undo.append(lambda: _remove_empty(folder))
+        path, said = resolve_records_path(folder / name, compress)
         sink = _open_default_sink(path, undo)
     except Exception as error:  # noqa: BLE001  capture stops; nothing is raised into training
+        if folder is not None and made:
+            undo.pop()
+            _remove_empty(folder)
         temporary = f"under the temporary folder {base}" if base else "under a temporary folder (none was found)"
         return None, (
             f"TensorQuill stopped capturing for this session: tensorquill.init could not write {name} in {where} "
@@ -7464,6 +7471,14 @@ def _open_records_file(run: RunInfo, compress: str | None,
         "is kept by starting the job in a writable working folder or passing sink=tensorquill.JsonlSink(path) to "
         "tensorquill.init. TMPDIR moves this fall back.", stacklevel=3)
     return sink, None, None
+
+
+def _remove_empty(folder: Path) -> None:
+    """`folder` removed when it is empty; left as it is otherwise. Never raises."""
+    try:
+        folder.rmdir()
+    except OSError:
+        pass
 
 
 def _brief_error(error: BaseException) -> str:
