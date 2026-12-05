@@ -43,11 +43,11 @@ SENDER_ENV = ("TENSORQUILL_ENDPOINT", "TENSORQUILL_TOKEN", "TENSORQUILL_TLS_CA")
 
 
 class Server:
-    def __init__(self, store: Path) -> None:
+    def __init__(self, store: Path, *extra: str) -> None:
         env = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
         self.process = subprocess.Popen(
             [str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store), "--flush-seconds", "0.2",
-             "--watchdog-seconds", "0.2"],
+             "--watchdog-seconds", "0.2", *extra],
             stdout=subprocess.PIPE, text=True, env=env,
         )
         line = self.process.stdout.readline()  # "tensorquill-server listening on 127.0.0.1:PORT"
@@ -60,8 +60,10 @@ class Server:
         return code
 
 
-def send(cwd: Path, *args: str, timeout: float = 120) -> subprocess.CompletedProcess:
+def send(cwd: Path, *args: str, timeout: float = 120, token: str | None = None) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
+    if token is not None:
+        env["TENSORQUILL_TOKEN"] = token
     env["PYTHONPATH"] = os.pathsep.join([str(SRC), *filter(None, [os.environ.get("PYTHONPATH")])])
     return subprocess.run([sys.executable, "-m", "tensorquill", "send", *args], cwd=cwd, env=env,
                           capture_output=True, text=True, timeout=timeout)
@@ -136,8 +138,10 @@ def test_a_folder_of_two_ranks_is_sent_whole_and_a_second_send_sends_nothing(tmp
         assert "2 sent whole" in first.stdout.splitlines()[-1]
         assert stored_steps(store, "later", 0) == [r["step"] for r in tensorquill.load_records(rank0)] == list(range(30))
         assert stored_steps(store, "later", 1) == list(range(30))
-        # Rank 0's manifest goes with it, as a live run's does: the store has the run's project and name.
-        assert json.loads((store / "runs" / "later" / "run.json").read_text())["run_id"] == "later"
+        # Rank 0's manifest is not sent: the server offers no way, over its Flight endpoint, to see whether it holds one
+        # for the run, and a send made later must not replace one a live stream stored. The line says so.
+        assert not (store / "runs" / "later" / "run.json").exists()
+        assert "manifest" in line0 and "not sent" in line0 and "manifest" not in line1
         # Rank 0's end marker is told to the server as its live sender would have told it at close. (Rank 1, which has
         # none, is sent with no end, as flight.send_file sends a file; what the server then reads of it is not held here.)
         status = wait_for_status(store / "runs" / "later", lambda s: any(r["rank"] == 0 and r.get("ended")
@@ -286,3 +290,36 @@ def test_a_last_line_cut_short_is_named_and_the_whole_lines_are_stored(tmp_path)
     [line] = lines_of(done.stdout, path.name)
     assert "not confirmed" in line and "no newline" in line and "does not look finished" in line
     assert stored_steps(tmp_path / "store", "cut", 0) == list(range(12))
+
+
+def test_a_wrong_token_is_said_as_the_token_and_never_printed(tmp_path):
+    for rank in range(2):
+        by_hand(tmp_path / "out" / f"tok.rank{rank}.jsonl", "tok", rank, range(5))
+    server = Server(tmp_path / "store", "--token", "right-token-1234")
+    try:
+        done = send(tmp_path, "out", "--endpoint", server.endpoint, "--timeout", "5", token="wrong-token-5678")
+    finally:
+        assert server.terminate() == 0
+    assert done.returncode == 1, done.stdout + done.stderr
+    first, second = [line for line in done.stdout.splitlines() if ": run tok, rank" in line]
+    assert "TENSORQUILL_TOKEN" in first and "not confirmed" in first
+    # The files after it would meet the same refusal: not tried, and said as the token, not as a server out of reach.
+    assert "not tried" in second and "token" in second and "could not be reached" not in second
+    assert "wrong-token-5678" not in done.stdout + done.stderr and "right-token-1234" not in done.stdout + done.stderr
+
+
+def test_not_tried_never_says_bytes_were_not_taken_when_the_offset_came_from_another_store(tmp_path):
+    for rank in range(2):
+        by_hand(tmp_path / "out" / f"gone.rank{rank}.jsonl", "gone", rank, range(5))
+    first = Server(tmp_path / "store-a")
+    try:
+        assert send(tmp_path, "out", "--endpoint", first.endpoint).returncode == 0
+    finally:
+        assert first.terminate() == 0
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    done = send(tmp_path, "out", "--endpoint", f"grpc://127.0.0.1:{port}", "--timeout", "3")
+    assert done.returncode == 1, done.stdout + done.stderr
+    second = [line for line in done.stdout.splitlines() if line.startswith(str(Path("out") / "gone.rank1.jsonl"))][0]
+    assert "not tried" in second and "could not be reached" in second and "byte" not in second

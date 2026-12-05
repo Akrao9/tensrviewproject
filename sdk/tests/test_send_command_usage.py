@@ -94,3 +94,12 @@ def test_help_names_the_command_and_its_options(tmp_path):
     assert done.returncode == 0, done.stderr
     for word in ("--endpoint", "--timeout", "--run-id", "--tls-ca", "TENSORQUILL_TOKEN", "tensorquill-out"):
         assert word in done.stdout, word
+
+
+def test_timeout_and_jobs_are_bounded(tmp_path):
+    path = records(tmp_path / "r.rank0.jsonl")
+    for option, value in (("--timeout", "0"), ("--timeout", "1e9"), ("--timeout", "nan"), ("--jobs", "0"),
+                          ("--jobs", "1000")):
+        done = run(tmp_path, str(path), "--endpoint", "grpc://127.0.0.1:1", option, value)
+        assert done.returncode == 2, (option, value, done.stdout + done.stderr)
+        assert option in done.stderr and "Traceback" not in done.stderr and done.stdout == ""
