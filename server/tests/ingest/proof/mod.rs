@@ -8,6 +8,7 @@ mod review2;
 mod round3;
 mod row_comparison;
 mod shared_cases;
+mod streams;
 mod support;
 mod v3_batches;
 mod verdicts;
