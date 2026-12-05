@@ -1331,7 +1331,13 @@ impl Storage {
     /// object whose name is neither a part's nor a scalars object's, or whose key or proof column has another type, is
     /// an error that names it.
     pub async fn part_proofs(&self, location: &Path) -> Result<PartProofs, Error> {
-        proofs::read(self.store.clone(), location).await
+        proofs::read(self.store.clone(), location, None).await
+    }
+
+    /// [`Storage::part_proofs`] of an object whose size the caller knows (a HEAD it has just made, round 6 of lane
+    /// S2): no second HEAD.
+    pub(crate) async fn part_proofs_sized(&self, location: &Path, size: Option<u64>) -> Result<PartProofs, Error> {
+        proofs::read(self.store.clone(), location, size).await
     }
 
     /// The highest step already stored for this attempt of this rank, from the `step` column statistics in
@@ -1706,7 +1712,11 @@ mod proofs {
         }
     }
 
-    pub(super) async fn read(store: Arc<dyn ObjectStore>, location: &Path) -> Result<PartProofs, Error> {
+    pub(super) async fn read(
+        store: Arc<dyn ObjectStore>,
+        location: &Path,
+        size: Option<u64>,
+    ) -> Result<PartProofs, Error> {
         let (family, key) = if is_part(location) {
             (ObjectFamily::Part, "step")
         } else if is_scalars(location) {
@@ -1714,7 +1724,11 @@ mod proofs {
         } else {
             return Err(format!("{location} is neither a part nor a scalars object").into());
         };
-        let size = store.head(location).await?.size;
+        // The object's size, for the footer's place: asked for (HEAD) unless the caller has just asked (round 6).
+        let size = match size {
+            Some(size) => size,
+            None => store.head(location).await?.size,
+        };
         let file = ObjectFile {
             store,
             path: location.clone(),

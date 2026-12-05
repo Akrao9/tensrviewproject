@@ -9,6 +9,16 @@
 //!   (`Differs`) judges each row against the object found there: the same hash and place (or the same row), replayed;
 //!   another, a conflict; a key the object does not hold, late (not stored). A batch of metadata version 1 or 2 has no
 //!   places: its `[start, end)` is kept as unplaced.
+//! - **The fault model** (decided Dec 5, 2026, round 6 of lane S2): the files the attempt's ledger names are the truth
+//!   about what is stored. A listing may leave out objects that exist (LocalFileSystem passes over what it cannot
+//!   stat; a store may shorten a listing), so a listing is used only to find what the ledger does not name (orphans,
+//!   and an attempt stored before the ledger), never alone as the ground for a gap, a late row or a low watermark:
+//!   the step and seq watermarks are floored at the last key the ledger's files name (`named_last`), the ledger is
+//!   opened before a watermark is read, and a row about to be told late or gap asks for the ledger's files that cover
+//!   its key and that the listing did not show, each once for the attempt (`Ingest::ask_named`). A stated limit, not
+//!   fixed: an attempt with no ledger entry (stored before the ledger, or a crash between its first object and its
+//!   first entry) under a listing that leaves objects out is outside what the server can prove; a replay of its rows
+//!   is told late.
 //! - **Rows at or below the watermark** are judged on their key: first against the buffer (rows not stored yet),
 //!   then against the attempt's stored objects, found by the ranges their names give (the attempt's folder is
 //!   listed once, at the first need, and every object a create meets is added to that list), each read for its key,
@@ -306,6 +316,8 @@ struct Listed {
     location: Path,
     family: ObjectFamily,
     range: Option<(i64, i64)>,
+    /// The object's size when a HEAD of it gave it (`Ingest::ask_named`), so reading it asks no second HEAD.
+    size: Option<u64>,
 }
 
 /// One object's proofs, held in memory, with its rows found by `(attempt, key)`.
@@ -343,6 +355,11 @@ pub(super) struct AttemptProof {
     unreadable: HashSet<Path>,
     /// The line count of each gzip member taken in part, by source and range, fixed by the first batch that named it.
     members: HashMap<(Arc<str>, i64, i64), i32>,
+    /// The files the attempt's ledger names, by name, with their family and key range: read once, at the first row
+    /// about to be told gap or late (`Ingest::ask_named`, round 6).
+    named: Option<HashMap<String, (ObjectFamily, i64, i64)>>,
+    /// Files the ledger names that a HEAD found absent: not asked again (round 6).
+    gone: HashSet<String>,
 }
 
 /// The two objects' proofs held in memory for a rank, the newest last.
@@ -837,6 +854,8 @@ impl Ingest {
                 .map(|name| folder.clone().join(name.as_str()))
                 .collect(),
             members,
+            named: None,
+            gone: HashSet::new(),
         });
         // An object of the attempt that cannot be read stops nothing (decided Dec 5, 2026): one finding unproven
         // naming it, with no key, recorded once (the ledger dedupes it at every later open).
@@ -846,19 +865,19 @@ impl Ingest {
         Ok(held)
     }
 
-    /// The attempt's part and scalars objects as its folder lists them, and whether that listing can be kept for the
-    /// attempt's later lookups (lane S2, round 5, Dec 5, 2026). A failure of the listing is the store's: UNAVAILABLE.
-    /// A listing that misses an object the attempt's ledger names (its window, its adopted files and the files waiting
-    /// for the next entry, and every file its checkpoints name whenever the listing holds fewer objects than the
-    /// ledger counts or misses one of those) is never the ground for a gap and is not kept: that object is asked for by name (HEAD); found, the
-    /// listing was wrong and the object is used, for this lookup only; not found, it is gone, as the listing says;
-    /// any other failure is UNAVAILABLE. Until round 5 a listing taken while the folder could not be searched (mode
-    /// 644: LocalFileSystem passes over what it cannot stat) was kept for the server's life, and replays of sound
-    /// parts were told gap, with findings written for good.
-    async fn list_attempt(&self, run: &Key, attempt: i64, held: &AttemptProof) -> Result<(Vec<Listed>, bool), Status> {
+    /// The attempt's part and scalars objects as its folder lists them, kept for the attempt's later lookups. A failure
+    /// of the listing is the store's: UNAVAILABLE. Under the fault model of round 6 of lane S2 (Dec 5, 2026) the
+    /// files the attempt's ledger names are the truth about what is stored, and a listing may leave out objects that
+    /// exist (LocalFileSystem passes over what it cannot stat; a store can shorten a listing): a listing is used to
+    /// find what the ledger does not name (orphans, an attempt stored before the ledger), and never alone as the
+    /// ground for a gap or a late row (`Ingest::ask_named`). Round 5 compared the listing's count with the ledger's
+    /// and walked every checkpoint, asking every named file not listed by name, for each row (15,050 HEADs for one
+    /// batch of 50 rows over 300 parts left out of listings, again every batch), and an orphan in the listing made the
+    /// count match and hid a missing part; that is gone.
+    async fn list_attempt(&self, run: &Key, attempt: i64) -> Result<Vec<Listed>, Status> {
         let folder = self.storage.attempt_dir(&run.0, run.1, attempt);
         let objects = self.storage.list_folder(&folder).await.map_err(status)?;
-        let mut listing: Vec<Listed> = objects
+        Ok(objects
             .into_iter()
             .filter_map(|object| {
                 let location = object.location;
@@ -868,6 +887,7 @@ impl Ingest {
                         location,
                         family: ObjectFamily::Part,
                         range,
+                        size: None,
                     })
                 } else if crate::storage::is_scalars(&location) {
                     let range = name_seqs(&location);
@@ -875,53 +895,83 @@ impl Ingest {
                         location,
                         family: ObjectFamily::Scalars,
                         range,
+                        size: None,
                     })
                 } else {
                     None
                 }
             })
-            .collect();
-        let names: HashSet<String> = listing
+            .collect())
+    }
+
+    /// Just before a row would be told late or gap: the files the attempt's ledger names whose key range covers `key`
+    /// and which its listing did not show, each asked for by name (HEAD) at most once for the attempt for the server's
+    /// life (round 6 of lane S2, Dec 5, 2026). Found: the listing left it out; it is added to the attempt's listing and
+    /// its location returned, to be read. Not found: remembered as gone, and the row is gap or late as before. Any
+    /// other failure: UNAVAILABLE, nothing remembered. The ledger's files are read once for the attempt, at the first
+    /// such row (every checkpoint's, `Ledger::all_files`, with its adopted files and those waiting for its next
+    /// entry), and kept as names and key ranges: memory grows with the attempt's files, one entry each.
+    async fn ask_named(
+        &self,
+        run: &Key,
+        attempt: i64,
+        family: ObjectFamily,
+        key: i64,
+        held: &mut AttemptProof,
+    ) -> Result<Vec<(Path, Option<u64>)>, Status> {
+        if held.named.is_none() {
+            let mut named: HashMap<String, (ObjectFamily, i64, i64)> = HashMap::new();
+            let mut every = held.ledger.all_files().await.map_err(status)?;
+            let mut files: Vec<FileEntry> = Vec::new();
+            while let Some(file) = futures::StreamExt::next(&mut every).await {
+                files.push(file.map_err(status)?);
+            }
+            drop(every);
+            let state = held.ledger.state();
+            for file in files.iter().chain(&state.adopt).chain(&held.pending.files) {
+                let family = match file.kind {
+                    FileKind::Part => ObjectFamily::Part,
+                    FileKind::Scalars => ObjectFamily::Scalars,
+                };
+                named.insert(file.key.clone(), (family, file.first, file.last));
+            }
+            held.named = Some(named);
+        }
+        let shown: HashSet<String> = held
+            .listed
             .iter()
+            .flatten()
             .filter_map(|listed| listed.location.filename().map(String::from))
             .collect();
-        let state = held.ledger.state();
-        let mut named: Vec<FileEntry> = state
-            .files
+        let covering: Vec<(String, (ObjectFamily, i64, i64))> = held
+            .named
             .iter()
-            .chain(&state.adopt)
-            .chain(&held.pending.files)
-            .cloned()
+            .flatten()
+            .filter(|(name, (of, first, last))| {
+                *of == family && *first <= key && key <= *last && !shown.contains(*name) && !held.gone.contains(*name)
+            })
+            .map(|(name, range)| (name.clone(), *range))
             .collect();
-        let expected = state.totals.files() + state.adopt.len() as u64 + held.pending.files.len() as u64;
-        if (names.len() as u64) < expected || named.iter().any(|file| !names.contains(&file.key)) {
-            // Fewer objects than the ledger counts, or a file it names missing: the listing is not to be trusted, so
-            // every file its checkpoints name is looked for, not only those of its window.
-            let mut every = held.ledger.all_files().await.map_err(status)?;
-            while let Some(file) = futures::StreamExt::next(&mut every).await {
-                named.push(file.map_err(status)?);
+        let folder = self.storage.attempt_dir(&run.0, run.1, attempt);
+        let mut found = Vec::new();
+        for (name, (family, first, last)) in covering {
+            let location = folder.clone().join(name.as_str());
+            match self.storage.head(&location).await.map_err(status)? {
+                Some(meta) => {
+                    held.listed.get_or_insert_with(Vec::new).push(Listed {
+                        location: location.clone(),
+                        family,
+                        range: Some((first, last)),
+                        size: Some(meta.size),
+                    });
+                    found.push((location, Some(meta.size)));
+                }
+                None => {
+                    held.gone.insert(name);
+                }
             }
         }
-        let mut trusted = true;
-        let mut asked: HashSet<String> = HashSet::new();
-        for file in named {
-            if names.contains(&file.key) || !asked.insert(file.key.clone()) {
-                continue;
-            }
-            let location = folder.clone().join(file.key.as_str());
-            if self.storage.head(&location).await.map_err(status)?.is_some() {
-                trusted = false;
-                listing.push(Listed {
-                    location,
-                    family: match file.kind {
-                        FileKind::Part => ObjectFamily::Part,
-                        FileKind::Scalars => ObjectFamily::Scalars,
-                    },
-                    range: Some((file.first, file.last)),
-                });
-            }
-        }
-        Ok((listing, trusted))
+        Ok(found)
     }
 
     /// The stored twin of `(attempt, key)` among the attempt's stored objects of `family`, if any: its object's proofs
@@ -929,7 +979,8 @@ impl Ingest {
     /// and not readable (`ledger::is_unreadable`, asked of that object's get or decode alone) is kept in the attempt's
     /// `unreadable` and never read again: a key only such an object could hold (its name's range covers it) is
     /// `Found::Unreadable`, whose row is unproven; a failure to fetch (the store down) is UNAVAILABLE, to be tried
-    /// again (decided Dec 5, 2026). The attempt's listing is [`Ingest::list_attempt`]'s, kept only when it can be.
+    /// again (decided Dec 5, 2026). The attempt's listing is [`Ingest::list_attempt`]'s, kept for the attempt; a key it shows no object for is looked
+    /// for among the ledger's files by [`Ingest::ask_named`] before it is called gap or late (round 6).
     async fn find_stored(
         &self,
         run: &Key,
@@ -946,36 +997,45 @@ impl Ingest {
                 }
             }
         }
-        let mut this_lookup: Option<Vec<Listed>> = None;
         if held.listed.is_none() {
-            let (listing, trusted) = self.list_attempt(run, attempt, held).await?;
-            if trusted {
-                held.listed = Some(listing);
-            } else {
-                this_lookup = Some(listing);
-            }
+            held.listed = Some(self.list_attempt(run, attempt).await?);
         }
-        let listed = if this_lookup.is_some() {
-            &mut this_lookup
-        } else {
-            &mut held.listed
-        };
-        let unreadable = &mut held.unreadable;
-        let candidates: Vec<Path> = listed
+        let candidates: Vec<(Path, Option<u64>)> = held
+            .listed
             .iter()
             .flatten()
             .filter(|listed| listed.family == family)
             .filter(|listed| listed.range.is_none_or(|(first, last)| first <= key && key <= last))
             .filter(|listed| !recent.iter().any(|held| held.proofs.location == listed.location))
-            .map(|listed| listed.location.clone())
+            .map(|listed| (listed.location.clone(), listed.size))
             .collect();
+        match self.read_candidates(attempt, key, candidates, held, recent).await? {
+            Found::Nothing => {}
+            found => return Ok(found),
+        }
+        // About to be gap or late: the ledger's files that cover the key and that the listing did not show.
+        let named = self.ask_named(run, attempt, family, key, held).await?;
+        self.read_candidates(attempt, key, named, held, recent).await
+    }
+
+    /// The first of `candidates` (stored objects) that holds `(attempt, key)`, read in turn (`find_stored`).
+    async fn read_candidates(
+        &self,
+        attempt: i64,
+        key: i64,
+        candidates: Vec<(Path, Option<u64>)>,
+        held: &mut AttemptProof,
+        recent: &mut VecDeque<Arc<Held>>,
+    ) -> Result<Found, Status> {
+        let listed = &mut held.listed;
+        let unreadable = &mut held.unreadable;
         let mut unreadable_here: Option<String> = None;
-        for location in candidates {
+        for (location, size) in candidates {
             if unreadable.contains(&location) {
                 unreadable_here.get_or_insert_with(|| location.filename().unwrap_or_default().to_string());
                 continue;
             }
-            let read = match self.storage.part_proofs(&location).await {
+            let read = match self.storage.part_proofs_sized(&location, size).await {
                 Ok(read) => read,
                 Err(error) if is_missing(&error) => {
                     if let Some(listed) = listed.as_mut() {
@@ -1478,6 +1538,7 @@ impl Ingest {
                     location: created.location.clone(),
                     family,
                     range: Some(range),
+                    size: None,
                 });
             }
         }
