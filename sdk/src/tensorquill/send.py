@@ -437,7 +437,8 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
             # line says its end is not told, or it would read as a finished run the server shows ended without notice.
             why = ("its records name no attempt" if newest is None
                    else f"the newest attempt among the rank's files sent is {newest}")
-            notes.append(f"its end marker's end (attempt {attempt}) was not told to the server: {why}, and an end is "
+            of = f"attempt {attempt}" if isinstance(attempt, int) and not isinstance(attempt, bool) else "no attempt named"
+            notes.append(f"its end marker's end ({of}) was not told to the server: {why}, and an end is "
                          "told only for that attempt, so the server shows this rank ended without notice unless "
                          "another file tells its end")
         # The sender's first connection waits for `hold`, so the offset file it reads is the scratch one, set here.

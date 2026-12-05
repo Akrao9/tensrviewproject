@@ -29,6 +29,14 @@ THROUGH, AROUND = ("https_proxy", "127.0.0.1:3128"), None
     (NAME, {"grpc_proxy": ""}, AROUND),  # an empty grpc_proxy wins and means no proxy
     ("127.0.0.1", {}, AROUND),  # loopback is never proxied by this SDK
     ("localhost", {}, AROUND),
+    # Read against gRPC 1.81.1's source by a review of Dec 5, 2026 and run against a real proxy in
+    # test_review_proxy_named_against_grpc.py:
+    (NAME, {"no_proxy": "other.example, "}, AROUND),  # a piece of blanks matches every host
+    (NAME, {"no_proxy": "other.example,,"}, THROUGH),  # an empty piece is skipped
+    (TEST_NET, {"no_proxy": TEST_NET + "/33"}, AROUND),  # more bits than the address has: all of them
+    ("[2001:db8::7]", {"no_proxy": "2001:db8::/32"}, AROUND),
+    ("[2001:db8::7]", {"no_proxy": "2001:db9::/32"}, THROUGH),
+    ("[2001:db8::7]", {"no_proxy": "192.0.2.0/24"}, THROUGH),
 ])
 def test_the_proxy_named_is_the_one_grpc_was_measured_to_use(host, env, way):
     assert flight.proxy_named(f"grpc://{host}:50051", {"https_proxy": PROXY, **env}) == way
@@ -38,6 +46,11 @@ def test_the_proxy_named_is_the_one_grpc_was_measured_to_use(host, env, way):
     ({"http_proxy": PROXY}, ("http_proxy", "127.0.0.1:3128")),
     ({"grpc_proxy": PROXY, "https_proxy": "http://other:1"}, ("grpc_proxy", "127.0.0.1:3128")),
     ({"https_proxy": PROXY, "http_proxy": "http://other:1"}, ("https_proxy", "127.0.0.1:3128")),
+    ({"https_proxy": "HTTP://127.0.0.1:3128"}, ("https_proxy", "127.0.0.1:3128")),  # the scheme in either case
+    ({"https_proxy": "http://user:p?ss@127.0.0.1:3128"}, None),  # gRPC ends the address at the "?": not this proxy
+    ({"https_proxy": "http://user:pa/ss@127.0.0.1:3128"}, None),  # and at the "/": the user is never printed
+    ({"https_proxy": "http://user:pa#ss@127.0.0.1:3128"}, None),
+    ({"https_proxy": "http://127.0.0.1:3128/path?x=1"}, ("https_proxy", "127.0.0.1:3128")),
     ({"HTTPS_PROXY": PROXY}, None),  # upper case is not read
     ({"https_proxy": "127.0.0.1:3128"}, None),  # only an http:// URL is taken
     ({"https_proxy": "https://127.0.0.1:3128"}, None),
@@ -54,5 +67,7 @@ def test_the_proxys_user_and_password_are_never_in_the_line():
 
 
 def test_what_cannot_be_read_names_no_proxy():
-    assert flight.proxy_named("not a location", {"https_proxy": PROXY}) in (None, ("https_proxy", "127.0.0.1:3128"))
+    assert flight.proxy_named("", {"https_proxy": PROXY}) is None
+    assert flight.proxy_named(f"grpc://{NAME}:1", {"https_proxy": "http://"}) is None
+    assert flight.proxy_named(f"grpc://{NAME}:1", {"https_proxy": "http://user:pw@"}) is None
     assert flight.proxy_named(f"grpc://{NAME}:1", {"https_proxy": PROXY, "no_proxy": "10.0.0.0/99,,/"}) == THROUGH

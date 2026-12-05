@@ -1720,14 +1720,21 @@ PROXY_VARIABLES = ("grpc_proxy", "https_proxy", "http_proxy")
 def proxy_named(location: str, environ: Mapping[str, str] | None = None) -> tuple[str, str] | None:
     """The HTTP proxy gRPC will send a stream to `location` through, as `(variable, "host:port")` without the
     proxy URL's user and password, or None when it goes direct. It reads the environment as gRPC 1.81 does
-    (`tests/test_sender_behind_http_proxy.py` holds each rule by a run against a real proxy, pyarrow 26.0.1, Dec 2026):
-    the first of `grpc_proxy`, `https_proxy`, `http_proxy` that is set, in lower case only, an empty one meaning no
-    proxy; only an `http://` URL is taken; the exceptions are `no_grpc_proxy` when set, else `no_proxy`, each entry
-    matched as a suffix of the host as written or as a CIDR block against an IPv4 address written as one ("*" is no
-    wildcard). A loopback host is never proxied (`_no_proxy_for_loopback`). It only names the proxy for a line a
-    person reads: nothing is decided by it, and a location or variable it cannot read gives None."""
+    (`tests/test_sender_behind_http_proxy.py` and `tests/test_review_proxy_named_against_grpc.py` hold each rule by
+    a run against a real proxy, pyarrow 26.0.1, Dec 2026): the first of `grpc_proxy`, `https_proxy`, `http_proxy`
+    that is set, in lower case only, an empty one meaning no proxy; only an `http://` URL is taken, its scheme in
+    either case, and its address ends at the first `/`, `?` or `#`; the exceptions are `no_grpc_proxy` when set,
+    else `no_proxy`, split at commas, each piece that is not empty stripped and matched as a suffix of the host as
+    written (so a piece of blanks matches every host) or as a CIDR block, IPv4 or IPv6, against an address written
+    as one, with more bits than the address has read as all of them ("*" is no wildcard). A loopback host is never
+    proxied (`_no_proxy_for_loopback`). A URL with an `@` after its address ended (a `/`, `?` or `#` in the
+    password, not percent-encoded) names nothing: gRPC then takes part of the user and password for the proxy's
+    address, which this must never print. It only names the proxy for a line a person reads: nothing is decided by
+    it, and a location or variable it cannot read gives None."""
     try:
+        import ipaddress
         import os
+        import re
 
         env = os.environ if environ is None else environ
         host = _host_and_port(location)[0]
@@ -1737,24 +1744,34 @@ def proxy_named(location: str, environ: Mapping[str, str] | None = None) -> tupl
         if variable is None:
             return None
         url = env[variable]
-        if not url.startswith("http://"):
+        if url[: len("http://")].lower() != "http://":
             return None
-        where = url[len("http://"):].split("/", 1)[0].rpartition("@")[2]
+        address, *rest = re.split(r"[/?#]", url[len("http://"):], maxsplit=1)
+        if rest and "@" in rest[0]:
+            return None
+        where = address.rpartition("@")[2]
         if not where:
             return None
         listed = env["no_grpc_proxy"] if "no_grpc_proxy" in env else env.get("no_proxy", "")
-        name = host.lower()
-        four = _ipv4(name)
-        for entry in (item.strip().lower() for item in listed.split(",")):
-            if not entry:
+        name = host.lower().strip("[]")
+
+        def number(text: str):
+            try:
+                return ipaddress.ip_address(text)
+            except ValueError:
+                return None
+
+        mine = number(name)
+        for piece in listed.split(","):
+            if not piece:
                 continue
+            entry = piece.strip().lower()
             block, slash, bits = entry.partition("/")
             if slash:
-                base = _ipv4(block)
-                if four is not None and base is not None and bits.isdigit() and int(bits) <= 32:
-                    shift = 32 - int(bits)
-                    number = lambda parts: (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]  # noqa: E731
-                    if number(four) >> shift == number(base) >> shift:
+                base = number(block.strip("[]"))
+                if mine is not None and base is not None and mine.version == base.version and bits.isdigit():
+                    shift = mine.max_prefixlen - min(int(bits), mine.max_prefixlen)
+                    if int(mine) >> shift == int(base) >> shift:
                         return None
             elif name.endswith(entry):
                 return None
