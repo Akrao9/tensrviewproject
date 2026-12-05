@@ -99,14 +99,14 @@ class _Folder:
 PLACE_COLUMNS = ("source_start", "source_end", "source_line", "source_lines")
 
 
-def _rows(store: Path, run_id: str) -> list[str]:
-    """Every stored row of the run (step parts and scalars objects), each as sorted JSON text, sorted, without its
-    place in its file (PLACE_COLUMNS)."""
+def _rows(store: Path, run_id: str, without: tuple[str, ...] = PLACE_COLUMNS) -> list[str]:
+    """Every stored row of the run (step parts and scalars objects), each as sorted JSON text, sorted, without the
+    columns `without` (by default its place in its file, PLACE_COLUMNS)."""
     import pyarrow.parquet as pq
 
     rows = []
     for part in sorted((store / "runs" / run_id).rglob("*.parquet")):
-        rows.extend(json.dumps({key: value for key, value in row.items() if key not in PLACE_COLUMNS}, sort_keys=True,
+        rows.extend(json.dumps({key: value for key, value in row.items() if key not in without}, sort_keys=True,
                                default=str)
                     for row in pq.read_table(part, partitioning=None).to_pylist())
     return sorted(rows)
