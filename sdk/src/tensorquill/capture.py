@@ -2569,6 +2569,7 @@ class Session:
         self._read_now: set[int] = set()
         self._read_all = False
         self._grads_partial = False
+        self._by_hand = self._newest_by_hand = False  # `record_grads` called for the pending step, for the newest
         self._others_at_lead: tuple[Any, ...] = ()
         self._dist_opt_seen = False
         self._shards_judged: weakref.WeakKeyDictionary[Any, tuple[int, ...]] = weakref.WeakKeyDictionary()
@@ -2870,7 +2871,7 @@ class Session:
         self._owned[optimizer] = (owned, sizes)
         return owned
 
-    def _optimizer_ownership(self) -> dict[str, Any]:
+    def _optimizer_ownership(self, raw: bool = False) -> dict[str, Any]:
         """Whether an optimizer that has stepped holds each trainable parameter, read at a
         weight check. Ownership can only be established from optimizers seen stepping, so it
         is reported as unknown, never as "not held", when that is not the case: the optimizer
@@ -2888,6 +2889,14 @@ class Session:
                                                       "parameters was seen stepping or given as optimizers="}
             return {"state": "unknown", "reason": "no optimizer that has stepped holds this model's parameters"}
         held = {id(p) for optimizer in holding for group in optimizer.param_groups for p in group["params"]}
+        if not raw and held - self._model_param_ids:
+            # Dec 5, 2026: an optimizer that also holds tensors outside the model (float32 master copies of 16-bit
+            # weights, another module's weights) may step a weight it does not hold through one of them, so "held by
+            # none" would be false for such a weight. Before, this read known and listed those weights as unheld.
+            # (`raw`: what is held all the same, for `_moved_without_grad`, which says that case itself.)
+            return {"state": "unknown", "reason": "an optimizer that stepped holds tensors that are not this model's "
+                                                  "parameters, master copies or another module's weights, through "
+                                                  "which a weight it does not hold may be stepped"}
         unheld = [name for name, p in zip(self.param_names, self._params) if id(p) not in held]
         return {"state": "known", "unheld": unheld, "unheld_count": len(unheld)}
 
@@ -2933,7 +2942,8 @@ class Session:
                 )
         except Exception:  # noqa: BLE001
             read_at_step = frozenset()
-        return {"ownership": self._optimizer_ownership(), "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit,
+        return {"ownership": self._optimizer_ownership(), "held": self._optimizer_ownership(raw=True),
+                "dtypes": self._weight_dtypes, "sixteen": self._weight_16bit,
                 "holders": holders, "foreign": foreign, "read_at_step": read_at_step,
                 "from_main": frozenset(self.param_names[i] for i in self.__dict__.get("_main_read", ()))}
 
@@ -3477,6 +3487,9 @@ class Session:
             self._grad.zero_()
         self._read_grads(None, self._grad)
         self._grads_recorded = self._read_all = True
+        # A read made here, before clipping say, is the step's: a later optimizer's own read only fills what it
+        # did not find (`_read_own_grads`).
+        self._by_hand = True
 
     @torch.no_grad()
     def _read_grads(self, indices: Sequence[int] | None, into: torch.Tensor) -> None:
@@ -3610,19 +3623,13 @@ class Session:
             if not self._commit_on_update and bool(self._steps) and self._ends_step is None:
                 if not (self._ring_grad_seen and self._ring_grad_seen[-1]):
                     return
-                row = self._grad_ring()[self._newest_row()]
-                scratch = self._grad_scratch
-                if scratch is None or scratch.shape[0] != row.shape[0]:
-                    scratch = self._grad_scratch = torch.zeros(row.shape[0], 2, dtype=row.dtype, device=row.device)
-                if row.shape[0] != len(self._params):
-                    return  # a parameter unfrozen since: the rows do not match yet
-                self._read_grads(indices, scratch)
-                with torch.no_grad():
-                    row[:, :2].copy_(torch.where(scratch[:, 1:2] > 0, scratch, row[:, :2]))
-                    scratch.zero_()
+                self._merge_read(indices, self._grad_ring()[self._newest_row()], self._newest_by_hand)
                 self._mark_held("gradread")
             elif self._grads_wanted():
-                self._read_grads(indices, self._grad)
+                if self._by_hand:
+                    self._merge_read(indices, self._grad, True)
+                else:
+                    self._read_grads(indices, self._grad)
                 self._read_now.update(indices)
                 self._grads_partial = True
         except Exception as error:  # noqa: BLE001  nothing here may stop a run
@@ -3630,6 +3637,23 @@ class Session:
                 self._own_read_said = True
                 _warn(f"TensorQuill could not read the gradients of an optimizer that does not end the step "
                       f"({_short(error)}); its parameters' norms are left out where it raised.", stacklevel=4)
+
+    @torch.no_grad()
+    def _merge_read(self, indices: Sequence[int], row: torch.Tensor, fill_only: bool) -> None:
+        """Read the gradients at `indices` into a scratch and merge them into `row` (a step's `[n, >=2]` rows) where
+        a gradient was found; with `fill_only` (the step was read by hand, `record_grads`), only into rows that hold
+        no read yet. On the device, no sync."""
+        if row.shape[0] != len(self._params):
+            return  # a parameter unfrozen since: the rows do not match yet
+        scratch = self._grad_scratch
+        if scratch is None or scratch.shape[0] != row.shape[0] or scratch.device != row.device:
+            scratch = self._grad_scratch = torch.zeros(row.shape[0], 2, dtype=row.dtype, device=row.device)
+        self._read_grads(indices, scratch)
+        take = scratch[:, 1:2] > 0
+        if fill_only:
+            take = take & (row[:, 1:2] == 0)
+        row[:, :2].copy_(torch.where(take, scratch, row[:, :2]))
+        scratch.zero_()
 
     def _read_rest(self) -> None:
         """At `scaler.update()`, which ends the step: the parameters no optimizer's step read this step (every one
@@ -3920,7 +3944,7 @@ class Session:
                 since, said = state["since"], state["said"]
                 if state["every"] and since is not None:
                     seen = weight_seen[i] if isinstance(weight_seen[i], dict) else {}
-                    ownership = seen.get("ownership") or {}
+                    ownership = seen.get("held") or seen.get("ownership") or {}
                     # Short: the evidence's reason joins one for each parameter named.
                     # True whether the loop cleared or moved the gradient first or another optimizer stepped
                     # on a gradient made after the read: gradients are read once a step, at the step of the
@@ -5259,6 +5283,7 @@ class Session:
         if hooked:
             _restore_versions(hooked, hooked_versions)
         self._grads_recorded = self._grads_partial = self._read_all = False
+        self._newest_by_hand, self._by_hand = self._by_hand, False
         self._read_now.clear()
         self._spread_recorded = 0
         probe_due = self._cadence_probe()
@@ -5358,7 +5383,7 @@ class Session:
             self._next_step, self._steps_committed, self._probe_off_written = current, steps_committed, probe_off_written
         # The host's pending values first: plain stores, which cannot fail.
         self._grads_recorded = self._clip_recorded = self._update_recorded = False
-        self._grads_partial = self._read_all = False
+        self._grads_partial = self._read_all = self._by_hand = False
         self._read_now.clear()
         self._clip_unread = None
         self._spread_recorded, self._spread_scope, self._clip_step_calls = 0, None, 0
