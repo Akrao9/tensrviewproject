@@ -491,6 +491,39 @@ def test_weights_stepped_through_master_copies_outside_the_model_are_named():
 
 
 
+@pytest.mark.parametrize("auto_step", [True, False])
+def test_ownership_is_not_known_where_the_optimizer_also_holds_master_copies(auto_step):
+    # The optimizer holds the LayerNorm's weights and float32 copies of the bfloat16 ones. A bfloat16 weight is
+    # stepped through its copy, so "no optimizer holds it" would be false: whether one holds it is not known,
+    # with automatic steps and with auto_step=False (where the optimizer hooks see it step since Dec 5, 2026).
+    torch.manual_seed(0)
+    model = MixedNet()
+    sixteen = [p for p in model.parameters() if p.dtype == torch.bfloat16]
+    masters = [p.detach().float().requires_grad_() for p in sixteen]
+    opt = torch.optim.AdamW([*model.norm.parameters(), *masters], lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None,
+                               auto_step=auto_step)
+    torch.manual_seed(1)
+    for _ in range(8):
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        for p, master in zip(sixteen, masters):
+            master.grad = p.grad.float()
+        opt.step()
+        if not auto_step:
+            session.step()
+        opt.zero_grad()
+        for p in sixteen:
+            p.grad = None
+        with torch.no_grad():
+            for p, master in zip(sixteen, masters):
+                p.copy_(master)
+    session.close()
+    ownership = [r["optimizer_ownership"] for r in sink.records if "optimizer_ownership" in r]
+    assert ownership and all(o["state"] == "unknown" for o in ownership), ownership
+    assert all("not this model's parameters" in o["reason"] for o in ownership)
+
+
 def _given_back(how: str) -> list[dict]:
     """Each .grad is moved off after backward and set again between the session's read and the step: by the
     optimizer's own step pre-hook, or a global step pre-hook registered after the session's. A PyTorch SGD

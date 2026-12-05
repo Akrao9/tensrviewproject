@@ -451,7 +451,7 @@ def test_a_grad_that_is_there_is_still_read_under_the_distributed_optimizer():
     assert named == {f"module.{name}": MIXED for name in UNUSED}
 
 
-def test_every_reader_gives_the_distributed_optimizers_reason(tmp_path):
+def test_every_reader_gives_the_distributed_optimizers_reason(tmp_path, monkeypatch, capsys):
     # build_evidence, a RankJudge fed in pieces, and the report a judge writes read back from the store: one entry,
     # the same reason for each weight.
     from tensorquill import evidence as ev
@@ -466,9 +466,27 @@ def test_every_reader_gives_the_distributed_optimizers_reason(tmp_path):
     for i in range(0, len(records), 3):
         assert judge.feed(records[i:i + 3]) == "ok"
     assert [i for i in judge.evidence().get("not_checked", []) if i["check"] == "gradients"] == want
-    got, built, _ = _read_back(tmp_path, records)
+    got, built, _ = _read_back(tmp_path / "store", records)
     assert [i for i in got.get("not_checked", []) if i["check"] == "gradients"] == want
     assert got["kind_checks"]["grad_spike"]["value"] == built["kind_checks"]["grad_spike"]["value"] == "unavailable"
+    # The command line on the records file, its evidence file, and the MCP server's view of the same file.
+    import json
+    import sys
+
+    from tensorquill import mcp_server
+
+    path = tmp_path / "run.rank0.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    out = tmp_path / "evidence.json"
+    monkeypatch.setattr(sys, "argv", ["tensorquill", str(path), "-o", str(out)])
+    ev.main()
+    printed = capsys.readouterr().out
+    cli = json.loads(out.read_text(encoding="utf-8"))
+    assert [i for i in cli.get("not_checked", []) if i["check"] == "gradients"] == want
+    assert "grad_spike" in printed or "gradient" in printed
+    mcp = mcp_server.Source(path).open(None)["evidence"]
+    assert [i for i in mcp.get("not_checked", []) if i["check"] == "gradients"] == want
+    assert mcp["kind_checks"]["grad_spike"]["value"] == "unavailable"
 
 
 def _shard_run(model: nn.Module, *, copies: bool) -> list[dict]:

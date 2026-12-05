@@ -534,3 +534,39 @@ def test_the_drift_observation_holds_the_second_optimizers_step(world1, every, r
             total = D.fold64_sum(p.detach())
             want = D.fold64_finish(int(total), "float32", list(p.shape))
             assert observed[last]["params"][name]["sig"] == str(want), name
+
+
+def test_a_read_by_hand_before_clipping_is_kept_when_a_later_optimizer_steps():
+    # session.record_grads() by hand, before clipping, records the unclipped norms (its documented use). A later
+    # optimizer's own read, after the clip, fills only what that read did not find: every norm stays unclipped.
+    torch.manual_seed(0)
+    model = Three()
+    first = torch.optim.SGD(model.a.parameters(), lr=1e-2)
+    second = torch.optim.SGD([*model.b.parameters(), *model.c.parameters()], lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    wanted = []
+    for _ in range(STEPS):
+        model.c(model.b(model.a(torch.randn(8, 4)))).pow(2).mean().backward()
+        wanted.append({**_norms(model.a, "a"), **_norms(model.b, "b"), **_norms(model.c, "c")})
+        session.record_grads()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1e-3)
+        first.step()
+        second.step()
+        first.zero_grad()
+        second.zero_grad()
+    session.close()
+    records = _records(sink)
+    for record, want in zip(records, wanted):
+        _read_as(record, want)
+
+
+def test_a_gan_under_warnings_as_errors():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        records, stepped = _gan(1, STEPS, quiet=True)
+    generator = [norms for who, norms in stepped if who == "generator"]
+    for record, want in zip(records, generator):
+        _read_as(record, want)
+    _healthy(records)
