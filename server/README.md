@@ -136,6 +136,32 @@ rows, an estimate); the decoded rows of one object only while one batch's compar
 against rows not yet stored, its key, hashes and place (and a copy of the row when a side has no hash), charged to
 the ingest quota.
 
+What the proof rests on, and its limits (decided Dec 5, 2026). The files the ledger names are the truth about what
+an attempt holds; a listing of the folder serves only to find objects no entry names and to take up an attempt
+stored before the ledger. So a listing that leaves out a part the ledger names costs nothing: the step watermark is
+never below the last step the ledger's file names give, and before a row is called `gap` or `late` the files that
+cover its key are asked for by name, once an attempt for the server's life (50 parts a listing left out, of 2,000:
+50 requests for the first batch that needed them and none after, on local disk on an Apple M1 Pro). A stored object
+that cannot be opened (bytes that do not decode, or permission denied on that one object) makes the rows compared
+with it `unproven`, with one finding naming it; a listing that fails, and any other error of the store, is
+`UNAVAILABLE`, and nothing is acknowledged or kept on the strength of it. The limits:
+
+- An attempt with no ledger entry (stored before the ledger, or left by a crash between its first part and its
+  first entry) under a listing that leaves its parts out cannot be proven: a replay of its rows is told `late`.
+- A ledger folder that cannot be listed when the server takes the rank up (seen with the folder at mode 644 on
+  local disk) stops that rank until the server is started again: nothing is acknowledged meanwhile, no row is lost,
+  and after the restart a replay is told `replayed`.
+- A stored object found unreadable, or asked for by name and not found, is held so until the server is started
+  again, also when it comes back.
+- An object whose name says a later last step than it holds, and that cannot be read, makes new rows at or below
+  that step `unproven`, not stored.
+- A batch that claims no start (a sender from before `start_byte_offset`), refused on a stream the server has
+  acknowledged nothing, is named from the offset last acknowledged for the rank.
+- `refused_batches` in the status counts a resend that was held back with an empty range, which the sender does
+  not count.
+
+Not run: any of this on S3 or GCS.
+
 The ID is written with a create that fails if the file already exists, so servers that start at
 once on an empty store agree on one. Local disk and GCS always support that, and so does S3 unless
 `AWS_CONDITIONAL_PUT=disabled` is set. On a backend that cannot, the server will not write
