@@ -7,5 +7,6 @@ mod log;
 mod log_local;
 mod probe;
 mod proofs;
+mod review;
 mod staging;
 mod support;

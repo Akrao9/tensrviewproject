@@ -300,6 +300,13 @@ async fn an_attempt_stored_before_the_ledger_is_listed_by_its_first_entry_a_chec
     );
     let one = entry(double.inner.as_ref(), 1).await;
     assert_eq!(one["files"].as_array().unwrap().len(), 3);
+    // Taken from the store, so marked adopted, with no receipt and no unplaced range (the coordinator's word of
+    // Dec 5, 2026, in place of the contract's "source ranges unplaced").
+    assert!(one["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|file| file["adopted"] == true));
     assert_eq!(one["receipts"], serde_json::json!({}));
     assert_eq!(one["unplaced"], serde_json::json!([]));
     let state = open(&storage, "b").await.state().clone();
@@ -350,8 +357,10 @@ async fn a_part_in_no_entry_is_an_orphan_until_an_entry_lists_it() {
 }
 
 /// 10,000 appends of small deltas whose state stays small (receipts that join): every entry is kept, and
-/// opening reads at most `CHECKPOINT_EVERY` objects and at most twice the newest checkpoint's bytes, here under
-/// 4 KiB.
+/// opening reads at most `CHECKPOINT_EVERY` objects and at most the newest checkpoint, plus deltas of at most the
+/// larger of that checkpoint and 64 KiB, plus one delta: here under 80 KiB. (Until the review of Dec 5, 2026 the
+/// deltas were held to the checkpoint's own size, under 4 KiB here, which wrote a checkpoint nearly every other
+/// entry.)
 #[tokio::test]
 async fn ten_thousand_small_deltas_open_by_a_bounded_read() {
     let double = Double::memory();
@@ -367,14 +376,15 @@ async fn ten_thousand_small_deltas_open_by_a_bounded_read() {
     assert_eq!(reopened.state().last, 10_000);
     assert_eq!(reopened.state().receipts["s"], vec![[0, 100_000]]);
     assert!(gets as u64 <= CHECKPOINT_EVERY, "{gets} objects read");
-    assert!(bytes <= 4096, "{bytes} bytes read");
+    assert!(bytes <= 80 * 1024, "{bytes} bytes read");
     assert_eq!(reopened.state(), ledger.state());
 }
 
-/// 10,000 appends that each add a file, so the state grows: opening still reads at most `CHECKPOINT_EVERY` objects,
-/// and at most twice the newest checkpoint's bytes (the deltas after a checkpoint never outgrow it).
+/// 10,000 appends that each add a file: opening still reads at most `CHECKPOINT_EVERY` objects, and at most the
+/// newest checkpoint plus deltas of at most the larger of it and 64 KiB plus one delta; every file is read back on
+/// demand.
 #[tokio::test]
-async fn ten_thousand_growing_deltas_open_by_at_most_twice_the_checkpoint() {
+async fn ten_thousand_growing_deltas_open_by_a_bounded_read() {
     let double = Double::memory();
     let storage = storage(double.clone());
     let mut ledger = open(&storage, "a").await;
@@ -399,12 +409,15 @@ async fn ten_thousand_growing_deltas_open_by_at_most_twice_the_checkpoint() {
     double.reset_reads();
     let reopened = open(&storage, "b").await;
     let (gets, bytes) = double.reads();
-    assert_eq!(reopened.state().files.len(), 10_000);
     assert!(gets as u64 <= CHECKPOINT_EVERY, "{gets} objects read");
     assert!(
-        bytes <= 2 * checkpoint_bytes,
+        bytes <= checkpoint_bytes + checkpoint_bytes.max(64 * 1024) + 4096,
         "{bytes} bytes read, checkpoint {checkpoint_bytes}"
     );
+    let every: Vec<_> = futures::TryStreamExt::try_collect(reopened.all_files().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(every.len(), 10_000);
     assert_eq!(reopened.state(), ledger.state());
     // Opened from the checkpoint the caller knows, by listing after it only.
     let from = Ledger::open(&storage, "r", 0, 1, writer("c"), Some(last_checkpoint))

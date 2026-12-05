@@ -3,7 +3,7 @@
 //! reports failure), a counter of reads, and the rows the tests write.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, FixedSizeBinaryArray, Float64Array, Int32Array, Int64Array, StringArray};
@@ -32,6 +32,9 @@ pub struct Knobs {
     /// A create fails as `LocalFileSystem` fails it on a filesystem without hard links (an exFAT volume on Dec 4,
     /// 2026: "Unable to rename file: Operation not supported").
     pub link_fails: AtomicBool,
+    /// The operating system's error number under that failure (`std::io::Error::from_raw_os_error`, which
+    /// `LocalFileSystem` keeps as the source of its error); 0 for a failure that exposes none.
+    pub link_errno: AtomicI32,
     /// The next this-many puts whose path holds `only_paths_with` (all when empty) are stored, and then reported
     /// as failed: the reply was lost.
     pub land_then_fail: AtomicUsize,
@@ -87,16 +90,25 @@ impl Double {
 
 /// The error `LocalFileSystem` gives when its hard link fails for a reason other than an existing name: its own
 /// `UnableToRenameFile`, which `object_store` hands on as `Generic` with the store `LocalFileSystem`.
+/// With an error number its source is the `std::io::Error`, as `LocalFileSystem`'s own error keeps it; without one it
+/// says what an exFAT volume said and exposes no source.
 #[derive(Debug)]
-struct UnableToRename;
+struct UnableToRename(Option<std::io::Error>);
 
 impl fmt::Display for UnableToRename {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Unable to rename file: Operation not supported (os error 45)")
+        match &self.0 {
+            Some(io) => write!(f, "Unable to rename file: {io}"),
+            None => write!(f, "Unable to rename file: Operation not supported (os error 45)"),
+        }
     }
 }
 
-impl std::error::Error for UnableToRename {}
+impl std::error::Error for UnableToRename {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.as_ref().map(|io| io as &(dyn std::error::Error + 'static))
+    }
+}
 
 impl ObjectStore for Double {
     fn put_opts<'life0, 'life1, 'async_trait>(
@@ -122,7 +134,10 @@ impl ObjectStore for Double {
                 if self.knobs.link_fails.load(Ordering::SeqCst) {
                     return Err(object_store::Error::Generic {
                         store: "LocalFileSystem",
-                        source: Box::new(UnableToRename),
+                        source: Box::new(UnableToRename(match self.knobs.link_errno.load(Ordering::SeqCst) {
+                            0 => None,
+                            errno => Some(std::io::Error::from_raw_os_error(errno)),
+                        })),
                     });
                 }
                 if self.knobs.create_overwrites.load(Ordering::SeqCst) {
