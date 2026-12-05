@@ -287,7 +287,7 @@ async fn the_append_after_entry_u64_max_is_an_error_naming_it() {
         double.inner.as_ref(),
         n,
         format!(
-            r#"{{"ledger":1,"n":{n},"kind":"checkpoint","folds":{},"prev":null,"writer":{{"server":"x","store_id":"y"}},"at_ms":0}}"#,
+            r#"{{"ledger":1,"n":{n},"kind":"checkpoint","folds":{},"prev":null,"writer":{{"server":"x","store_id":"y"}},"at_ms":0,"totals":{{"part":{{"files":0,"rows":0,"bytes":0,"first":null,"last":null}},"scalars":{{"files":0,"rows":0,"bytes":0,"first":null,"last":null}}}}}}"#,
             n - 1
         ),
     )
