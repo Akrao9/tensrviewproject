@@ -25,6 +25,25 @@ fn records(folder: &Path) {
     }
 }
 
+/// Stops the server `pid` when dropped if it is still running (SIGKILL), so that a test that fails, or one that only
+/// signals it, leaves no server behind: the servers here are orphans of a shell, whose parent is then process 1.
+struct Reaped(i32);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(self.0) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if alive(self.0) {
+            // SAFETY: the pid is the server this test started, still alive.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 checks that the process exists and sends nothing.
     unsafe { libc::kill(pid, 0) == 0 }
@@ -88,6 +107,7 @@ fn a_server_whose_parent_ends_stops_as_at_sigterm_with_its_last_flush_stored() {
         .output()
         .unwrap();
     let pid: i32 = String::from_utf8_lossy(&shell.stdout).trim().parse().unwrap();
+    let _reaped = Reaped(pid);
     let ended = Instant::now();
     #[cfg(target_os = "linux")]
     let status = {
@@ -193,6 +213,9 @@ fn without_the_flag_a_server_outlives_its_parent() {
         .output()
         .unwrap();
     let pid: i32 = String::from_utf8_lossy(&shell.stdout).trim().parse().unwrap();
+    // Until Dec 5, 2026 the server was sent SIGTERM and not waited for: one still stopping when the test process
+    // ended stayed, a child of process 1 (found by the review of lane S2). It is now waited for, and killed past 10 s.
+    let _reaped = Reaped(pid);
     std::thread::sleep(Duration::from_secs(2));
     let running = alive(pid);
     // SAFETY: stops the server this test started; the pid is that process's while it is alive.

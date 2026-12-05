@@ -69,13 +69,14 @@ fn spawn_under(store: &Path, args: &[&str], token: Option<&str>, limit: &str) ->
     if let Some(token) = token {
         command.env("TENSORQUILL_TOKEN", token);
     }
-    let mut child = command.spawn().unwrap();
+    // Held at once, so that a start that fails below kills it when the test ends (lane S2, Dec 5, 2026).
+    let mut child = Child(command.spawn().unwrap(), state);
     let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
+    BufReader::new(child.0.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
     let address = line.trim().rsplit(' ').next().unwrap().parse().unwrap();
-    (Child(child, state), address)
+    (child, address)
 }
 
 /// Raises this test process's own soft limit on open descriptors to at least `files`, for its many connections.
