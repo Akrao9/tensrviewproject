@@ -380,12 +380,11 @@ def test_a_file_named_otherwise_holding_two_runs_is_not_sent_whole_with_one_runs
     assert has_y or (result.returncode == 1 and "sent whole" not in result.stdout), (result.returncode, result.stdout)
 
 
-@pytest.mark.xfail(strict=True, reason="needs a FlightSender option to declare the end message and close with no "
-                   "end; send.py's _end_options is where it is passed, once the sender has one")
 def test_a_rank_with_no_end_marker_does_not_read_finished_on_the_server(tmp_path):
-    # A preempted job's rank: no end marker. At 7c4c3baa it is sent with no end declared, the stream closes cleanly,
-    # and the server reads the rank "finished", as a rank whose session closed; a live stream of the same job read
-    # dropped. Declaring the end message and sending none would read "without_notice" (watchdog.rs, DeclaredWithoutEnd).
+    # A preempted job's rank: no end marker. At 7c4c3baa it was sent with no end declared, the stream closed cleanly,
+    # and the server read the rank "finished", as a rank whose session closed; a live stream of the same job read
+    # dropped. Since Dec 5, 2026 send declares the end message and sends none (FlightSender(end_unknown=True)), and the
+    # server records the rank as closed without notice (watchdog.rs, DeclaredWithoutEnd).
     _lines(tmp_path / "out" / "r.rank0.jsonl", "r", 0, 2000, range(10))
     server = Server(tmp_path / "store")
     try:
@@ -394,7 +393,43 @@ def test_a_rank_with_no_end_marker_does_not_read_finished_on_the_server(tmp_path
     finally:
         server.terminate()
     assert result.returncode == 0, result.stdout
-    assert not (rank.get("state") == "finished" and not rank.get("ended")), rank
+    assert "sent whole" in result.stdout and "does not look finished" in result.stdout, result.stdout
+    # What the server's status reads for it: the rank ended without notice, seen as a clean close that sent no end,
+    # and its stream dropped; its state is not finished (it was "reconnecting" when read 0.2 s after, Dec 5, 2026, and
+    # follows the server's silence rules from there).
+    assert rank["ended"] == {"seen": "clean_close_without_end", "state": "without_notice"}, rank
+    assert (rank["stream"], rank["last_step"]) == ("dropped", 9), rank
+    assert rank["state"] != "finished", rank
+
+
+def test_a_resend_whose_record_differs_from_the_stored_one_is_not_confirmed_and_names_the_conflict(tmp_path):
+    # The upload proof (Dec 5, 2026): a file sent whole, then one record's value changed in place (its step kept, the
+    # file's size the same) and the file sent again with --from-start. The server stores nothing over the stored row:
+    # it answers the changed record "conflict" and the other nine "replayed", and records the conflict in the rank's
+    # ledger. The command's line says the file is not confirmed and names the one conflict; exit 1.
+    path = tmp_path / "out" / "c.rank0.jsonl"
+    by_hand(path, "c", 0, range(10))
+    store = tmp_path / "store"
+    server = Server(store)
+    try:
+        first = send(tmp_path, "out", "--endpoint", server.endpoint, "--timeout", "20")
+        assert first.returncode == 0 and "sent whole" in first.stdout, first.stdout + first.stderr
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        changed = lines[4].replace('"grad_norm": 0.5', '"grad_norm": 0.6')
+        assert changed != lines[4] and len(changed) == len(lines[4]) and json.loads(changed)["step"] == 4
+        path.write_text("".join([*lines[:4], changed, *lines[5:]]), encoding="utf-8")
+        again = send(tmp_path, "out", "--endpoint", server.endpoint, "--timeout", "20", "--from-start")
+    finally:
+        server.terminate()
+    assert again.returncode == 1, again.stdout + again.stderr
+    [line] = lines_of(again.stdout, path.name)
+    assert "not confirmed" in line and "the server answered 1 conflict for records of the file" in line, line
+    assert "sent whole" not in line, line
+    findings = [finding for entry in sorted((store / "runs" / "c").glob("rank=0/attempt=*/ledger/*.json"))
+                for finding in json.loads(entry.read_text(encoding="utf-8")).get("findings", [])]
+    assert [(f["kind"], f["step"]) for f in findings] == [("conflict", 4)], findings
+    assert findings[0]["sent_sha256"] != findings[0]["stored_sha256"], findings
+    assert stored_steps(store, "c", 0) == list(range(10))  # the stored rows stay as first sent
 
 
 def test_an_earlier_attempts_end_marker_is_not_told_as_the_later_attempts_end(tmp_path):

@@ -247,12 +247,13 @@ def _manifest_of(file: _File) -> dict[str, Any] | None:
 def _end_options(told: dict[str, Any] | None) -> dict[str, Any]:
     """The sender's keyword arguments for how the rank's end is told: with an end, the end message is declared
     (`sends_end`) and the first connection waits for the attempt the end is of (`await_attempt`, set right after the
-    sender is made). Without one, nothing is declared, as `flight.send_file` sends a file, and the server then reads a
-    clean close as finished. The one place a sender option to declare the end message and close with none (so a file
-    with no end marker reads as ended without notice) is to be passed, once the sender has one: the `return {}`."""
+    sender is made). Without one (no end marker, one that cannot be read, a file written after its session closed, or
+    a marker of an earlier attempt than the rank's newest), the end message is declared and none is sent
+    (`end_unknown`, since Dec 5, 2026), so the server records the rank as closed without notice instead of reading
+    the clean close as finished, as it did for `flight.send_file`'s way of sending a file."""
     if told is not None:
         return {"sends_end": True, "await_attempt": True}
-    return {}
+    return {"end_unknown": True}
 
 
 def _not_let_through(error: BaseException | None) -> str | None:
@@ -395,7 +396,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     end is told only when its marker is of that attempt. `stop`, once set, ends this send where it is (another file's
     verdict, above, or Ctrl-C); what the server confirmed until then is kept. `flights` gets this send's `_Flight`
     while it runs, for Ctrl-C to keep."""
-    from .flight import FlightSender, OverTheLimit, RunIdRefused, read_binding, read_lines
+    from .flight import NOT_PROVEN, FlightSender, OverTheLimit, RunIdRefused, read_binding, read_lines
     from .sink import is_gzip_records
 
     path = file.path
@@ -495,6 +496,19 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
                        "take, such as a step past Int64; the local file keeps them)")
     if sender.refused_in_file:
         reasons.append(f"{_plural(sender.refused_in_file, 'batch', 'batches')} refused for good by the server")
+    # The upload proof's verdicts (since Dec 5, 2026): records the server answered with a kind other than stored or
+    # replayed, counted by every send of the file to this store since it was last sent from its first byte.
+    verdicts = sender.verdicts_in_file
+    unproven = [(kind, verdicts[kind]) for kind in (*NOT_PROVEN, *sorted(set(verdicts) - set(NOT_PROVEN)))
+                if verdicts.get(kind)]
+    if unproven:
+        counts = ", ".join(f"{count:,} {kind}" for kind, count in unproven)
+        reasons.append(f"the server answered {counts} for records of the file (the store does not hold them as this "
+                       "file has them, or cannot show it does; the local file keeps them)")
+    unaccounted = sender.unaccounted_records
+    if unaccounted:
+        reasons.append(f"{_plural(abs(unaccounted), 'record')} {'more' if unaccounted < 0 else 'fewer'} counted by the "
+                       "server's verdicts than it acknowledged, so the file is not known to be whole there")
     left = sender.unacked_bytes()
     unreadable = _cannot_read(path, acked) if left is not None else None
     owed = left is not None and unreadable is None and bool(read_lines(path, acked, 1, 64 * 1024 * 1024)[0])
