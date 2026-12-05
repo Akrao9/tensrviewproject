@@ -73,7 +73,7 @@ GENERATOR = ["generator.0.bias", "generator.0.weight", "generator.2.bias", "gene
 CRITIC = ["critic.0.bias", "critic.0.weight", "critic.2.bias", "critic.2.weight"]
 
 
-def _gan(n_critic: int, iterations: int, *, ends_step: bool = False, compiled: bool = False):
+def _gan(n_critic: int, iterations: int, *, ends_step: bool = False, compiled: bool = False, **init_kwargs):
     """A GAN loop: n_critic critic steps, then one generator step whose backward also leaves gradients on the
     critic, cleared after it. Returns the records and, for each optimizer step, which optimizer stepped and the
     norms of the gradients it stepped on."""
@@ -83,12 +83,13 @@ def _gan(n_critic: int, iterations: int, *, ends_step: bool = False, compiled: b
     o_generator = torch.optim.Adam(model.generator.parameters(), lr=1e-3)
     sink = tensorquill.MemorySink()
     session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None,
-                               **({"ends_step": o_generator} if ends_step else {}))
+                               **({"ends_step": o_generator} if ends_step else {}), **init_kwargs)
     generator, critic = model.generator, model.critic
     if compiled:
-        # The critic only: its two calls an iteration take inputs of one shape. (Two submodules compiled apart run
-        # the capture's forward hook under two input shapes, which recompiles it, before and after this change.)
-        critic = torch.compile(model.critic, backend="aot_eager")
+        # The generator only: each of its calls takes an input of one shape that needs no gradient. (The critic is
+        # called on inputs that need a gradient and on ones that do not, which Dynamo compiles twice with or without
+        # TensorQuill.)
+        generator = torch.compile(model.generator, backend="aot_eager")
     stepped: list[tuple[str, dict[str, float]]] = []
     torch.manual_seed(1)
     for _ in range(iterations):
@@ -107,11 +108,20 @@ def _gan(n_critic: int, iterations: int, *, ends_step: bool = False, compiled: b
     return _records(sink), stepped
 
 
-@pytest.mark.parametrize("n_critic", [1, 5])
-def test_a_gan_generator_is_read_at_its_own_step(n_critic):
+@pytest.mark.parametrize(("n_critic", "pinned"), [(1, False), (5, False), (1, True)])
+def test_a_gan_generator_is_read_at_its_own_step(n_critic, pinned, monkeypatch):
     # The critic leads: each critic step ends a step. The generator steps after it and its read is written on
-    # the step it follows, the iteration's last critic step; the critic's own norms are its step's.
-    records, stepped = _gan(n_critic, 4 if n_critic > 1 else STEPS)
+    # the step it follows, the iteration's last critic step; the critic's own norms are its step's. With every=4
+    # the step a full ring keeps back takes the generator's read after it was flushed, on the blocking path and
+    # on the pinned one (its copier stood in on the CPU, as test_pinned_flush does).
+    if pinned:
+        from test_pinned_flush import FakeCopies
+
+        from tensorquill import capture
+
+        copies = FakeCopies("late")
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: copies)
+    records, stepped = _gan(n_critic, 4 if n_critic > 1 else STEPS, **({"pinned_flush": True} if pinned else {}))
     critic_steps = [norms for who, norms in stepped if who == "critic"]
     assert len(records) == len(critic_steps)
     generator_reads = iter(norms for who, norms in stepped if who == "generator")
@@ -251,6 +261,35 @@ def test_amp_with_two_optimizers_reads_each_at_its_step():
         assert set(record["grad_norms"]) == set(want)
         _read_as(record, want)
     _healthy(records)
+
+
+def test_an_optimizer_the_scaler_skips_is_read_at_the_update():
+    # Two optimizers through one GradScaler; at step 5 the second's gradient holds an Inf, so the scaler skips that
+    # optimizer (its hooks never run) and steps the first. The second's parameters are read at scaler.update(), the
+    # step's end, so the Inf that made the scaler skip it is in the record, beside the scaler's verdict.
+    torch.manual_seed(0)
+    model = Three()
+    first = torch.optim.SGD(model.a.parameters(), lr=1e-2)
+    second = torch.optim.SGD(model.b.parameters(), lr=1e-2)
+    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**4)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None,
+                               scaler=scaler)
+    torch.manual_seed(1)
+    for step in range(8):
+        first.zero_grad()
+        second.zero_grad()
+        scaler.scale(model.b(model.a(torch.randn(8, 4))).pow(2).mean()).backward()
+        if step == 5:
+            model.b.weight.grad.view(-1)[0] = float("inf")
+        scaler.step(first)
+        scaler.step(second)
+        scaler.update()
+    session.close()
+    records = _records(sink)
+    assert records[5]["grad_norms"]["b.weight"] == float("inf")
+    assert all(set(r["grad_norms"]) == {"a.weight", "a.bias", "b.weight", "b.bias"} for r in records)
+    assert records[5]["step_skipped"] is True
 
 
 @pytest.mark.parametrize("every", [50, 1])
@@ -445,8 +484,9 @@ def world1(tmp_path):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize(("every", "replica_every"), [(1, 1), (2, 2), (4, 2), (3, 5)])
-def test_the_drift_observation_holds_the_second_optimizers_step(world1, every, replica_every):
+@pytest.mark.parametrize(("every", "replica_every", "pinned"), [(1, 1, False), (2, 2, False), (4, 2, False),
+                                                                (3, 5, False), (2, 2, True), (4, 4, True)])
+def test_the_drift_observation_holds_the_second_optimizers_step(world1, every, replica_every, pinned, monkeypatch):
     # The observation is made when the lead's step ends; the second optimizer's parameters are observed again
     # after its step, into the same record, so every parameter is as the whole iteration left it.
     torch.manual_seed(0)
@@ -454,10 +494,18 @@ def test_the_drift_observation_holds_the_second_optimizers_step(world1, every, r
     first = torch.optim.SGD([*model.a.parameters()], lr=0.1)
     second = torch.optim.SGD([*model.b.parameters(), *model.c.parameters()], lr=0.1)
     sink = tensorquill.MemorySink()
+    if pinned:
+        from test_pinned_flush import FakeCopies
+
+        from tensorquill import capture
+
+        copies = FakeCopies("late")
+        monkeypatch.setattr(capture, "_pinned_backend", lambda device: copies)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         session = tensorquill.init(model, run_id="g2", sink=sink, replica_group=world1, heartbeat_seconds=None,
-                                   stack_seconds=None, every=every, replica_every=replica_every)
+                                   stack_seconds=None, every=every, replica_every=replica_every, pinned_flush=pinned)
+    assert session.pinned_flush is pinned
     after: list[dict[str, tuple[float, float]]] = []
     torch.manual_seed(1)
     for _ in range(11):
