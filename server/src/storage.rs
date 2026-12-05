@@ -47,7 +47,8 @@ fn no_conditional_create(path: &Path) -> String {
          write their own and give one store two IDs. Either provision the ID once by putting a \
          {STORE_FILE} at the store root (the object `{path}`) holding {{\"store_id\": \"<32 lowercase \
          hex digits, such as `openssl rand -hex 16` prints>\"}}, or turn on conditional writes for the backend (on S3, AWS_CONDITIONAL_PUT=etag, \
-         its default, on a service that honours If-None-Match)"
+         its default, on a service that honours If-None-Match); the second is needed to store anything, since every part \
+         and scalars object is created only if no object has its name"
     )
 }
 
@@ -612,7 +613,9 @@ impl Storage {
     ///
     /// A backend that cannot create conditionally (`NotImplemented`: S3 with `AWS_CONDITIONAL_PUT`
     /// set to `disabled`; none of the supported backends by default) gets no `store.json` written:
-    /// the call fails with an error that says how to provision the ID or turn conditional writes on.
+    /// the call fails with an error that says how to provision the ID or turn conditional writes on. Since Dec 4,
+    /// 2026 such a backend can hold an ID but no part or scalars object (each is created only; `write_part`), so
+    /// the error says that turning conditional writes on is needed to store anything.
     /// Until Nov 20, 2026 it wrote plainly and read back, and two servers starting at once could each
     /// read back their own ID and acknowledge two IDs for one store. A `store.json` that is not a store
     /// ID is an error, never replaced: replacing it would make every sender start its file again for
