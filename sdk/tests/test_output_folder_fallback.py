@@ -470,6 +470,30 @@ def test_the_files_beside_the_records_under_the_fall_back_are_for_this_user_alon
     assert set(modes.values()) == {"0o600"}, modes
 
 
+def test_a_ranks_settings_and_stop_notice_under_the_fall_back_are_for_this_user_alone(place, monkeypatch):
+    """Rank 1 writes its settings file beside its records; a write that fails (ENOSPC, simulated) leaves a stop
+    notice there. Both are 0600 in a fall back folder whatever the umask."""
+    work, temp = place
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+
+    def full(self, records):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(_sink.JsonlSink, "write", full)
+    old = os.umask(0o022)
+    try:
+        with denied(work, 0o555):
+            session, said, error = _run(min_free_bytes=0)
+    finally:
+        os.umask(old)
+    assert error is None and session._stopped
+    folder = temp / "tensorquill-out"
+    modes = {name: oct(stat.S_IMODE((folder / name).stat().st_mode))
+             for name in (f"{RUN}.rank1.settings.json", f"{RUN}.rank1.stop.json", f"{RUN}.rank1.jsonl")}
+    assert set(modes.values()) == {"0o600"}, modes
+
+
 def test_a_start_in_a_writable_folder_names_the_file_an_earlier_start_fell_back_to(place):
     """A run that fell back once and can write the working folder at its next start writes a second file there:
     one warning names both, and nothing is moved or merged."""
