@@ -8,8 +8,8 @@ the store outlives a restart. While `<store_dir>/full` exists every batch is ref
 
 Since Dec 4, 2026 (the upload proof, the wave-1 contract's points 1 to 4) it also checks, on every data batch
 of metadata version 3, that the rows' places and the batch's `skipped` entries tile the batch's byte range
-(`tiling_problem`, written apart from the sender's own code), and writes what it found as `"tiles"` on the
-batch's line. A row's `record_sha256` is kept as hex text. `ProofServer` is an in-process stand-in for the
+(`tiling_problem`, written apart from the sender's own code), and writes what it found, one line a batch, to
+`tiles.jsonl` (null when the batch tiles). A row's `record_sha256` is kept as hex text. `ProofServer` is an in-process stand-in for the
 sender's tests of the proof: it judges each row against what it holds by step and hash, as the contract's table
 does, answers `verdicts` and `ledger`, and answers a keep-alive.
 """
@@ -113,11 +113,11 @@ class FakeServer(flight.FlightServerBase):
                     kept.append(row)
             with (self.store / "rows.jsonl").open("a") as file:
                 file.writelines(json.dumps(_jsonable(row)) + "\n" for row in kept)
-            line = {**metadata, "rows": len(rows)}
-            if metadata.get("schema_version", 0) >= 3 and "start_byte_offset" in metadata:
-                line["tiles"] = tiling_problem(metadata, rows) or True
             with (self.store / "batches.jsonl").open("a") as file:
-                file.write(json.dumps(line) + "\n")
+                file.write(json.dumps({**metadata, "rows": len(rows)}) + "\n")
+            if metadata.get("schema_version", 0) >= 3 and "start_byte_offset" in metadata:
+                with (self.store / "tiles.jsonl").open("a") as file:
+                    file.write(json.dumps(tiling_problem(metadata, rows)) + "\n")  # null: the batch tiles
             writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"]}).encode()))
 
 
