@@ -7778,8 +7778,13 @@ def init(
             steps, for debugging (+4.15% on the same run). Defaults to `"routers"` when
             `routers` are given and `"full"` otherwise. `layers`, `grads` and `weights`
             override the mode's settings.
-        sink: where records go. Defaults to a JSON Lines file under `tensorquill-out/`. Any object
-            with `write(records)` and `close()` methods; another (a path, say) is refused with ValueError.
+        sink: where records go. Defaults to a JSON Lines file under `tensorquill-out/` in the working folder.
+            When that file or its folder cannot be made or opened at the start for a permission or a read-only
+            file system, the same file name under `<tempfile.gettempdir()>/tensorquill-out/` (`sink.fallback_folder`),
+            said once; every line and file that names the records file then names that one. When neither can
+            be opened, nothing is raised: capture is stopped from the start with one warning. Any object
+            with `write(records)` and `close()` methods; another (a path, say) is refused with ValueError. A
+            `JsonlSink` given here is opened where its path says, with no fall back.
         endpoint: also stream the local file to a `tensorquill-server`, as `grpc://host:port`
             or `grpcs://host:port`. Defaults to `TENSORQUILL_ENDPOINT`; when neither is set
             no socket is opened. For custom/self-signed server certificates under `grpcs://`,
