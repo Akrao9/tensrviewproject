@@ -34,6 +34,8 @@ KNOWN: dict[str, str] = {
     "TENSORQUILL_ENDPOINT": "init: the server to stream to",
     "TENSORQUILL_TOKEN": "the sender's and the server's token",
     "TENSORQUILL_TLS_CA": "the sender: the CA of a grpcs:// server",
+    "TENSORQUILL_KEEPALIVE_SECONDS": ("the sender: seconds without a write before a quiet stream's keep-alive; 15 by "
+                                      "default, 1 at least (a lower positive value is raised to 1), 0 for none"),
     "TENSORQUILL_COMPRESS": "init: the records file's form",
     "TENSORQUILL_PROJECT": "init: the run's project",
     "TENSORQUILL_RUN_NAME": "init: the run's name",
