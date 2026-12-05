@@ -4,6 +4,7 @@
 
 mod create_only;
 mod log;
+mod log_local;
 mod probe;
 mod proofs;
 mod staging;
