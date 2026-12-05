@@ -3,6 +3,7 @@
 
 mod differs_and_races;
 mod row_comparison;
+mod shared_cases;
 mod support;
 mod v3_batches;
 mod verdicts;

@@ -45,7 +45,10 @@ async fn a_part_created_again_after_a_lost_reply_is_listed_in_the_ledger_once() 
     let mut put = open(&server, 0).await;
     put.send(batch(0, 0..5), 5).await;
     assert_eq!(put.ack().await, Err(Code::Unavailable));
-    assert!(listed(&store).await.is_empty(), "nothing is listed before the part is known to be stored");
+    assert!(
+        listed(&store).await.is_empty(),
+        "nothing is listed before the part is known to be stored"
+    );
     // Sent again: the held rows are written again under their name, which holds them (Same).
     let mut put = open(&server, 0).await;
     put.send(batch(0, 0..5), 5).await;
@@ -58,6 +61,9 @@ async fn a_part_created_again_after_a_lost_reply_is_listed_in_the_ledger_once() 
     assert_eq!(put.ack().await, Ok(8));
     assert_eq!(
         listed(&store).await,
-        vec!["part-00000000-00000004.parquet".to_string(), "part-00000005-00000007.parquet".to_string()]
+        vec![
+            "part-00000000-00000004.parquet".to_string(),
+            "part-00000005-00000007.parquet".to_string()
+        ]
     );
 }
