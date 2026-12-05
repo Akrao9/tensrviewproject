@@ -151,10 +151,13 @@ def test_the_new_sender_holds_when_a_server_names_the_refused_bytes_from_byte_0(
 
 def _without_the_claim(monkeypatch) -> None:
     """Makes the production sender send the metadata of a sender older than lane AE1: every batch
-    without `start_byte_offset`. Only the JSON it writes is changed; it reads as before."""
+    without `start_byte_offset`. Only the JSON it writes is changed; it reads as before. Since the upload proof
+    (protocol 8, Dec 5, 2026) a batch of metadata version 3 must name its start, so a sender older than the claim is
+    one of metadata version 2: its batches go as version 2, without the proof's `source_id` and `skipped`."""
     def dumps(value, *args, **kwargs):
         if isinstance(value, dict) and "start_byte_offset" in value and "run_id" in value:
-            value = {k: v for k, v in value.items() if k != "start_byte_offset"}
+            value = {k: v for k, v in value.items() if k not in ("start_byte_offset", "source_id", "skipped")}
+            value["schema_version"] = 2
         return json.dumps(value, *args, **kwargs)
 
     monkeypatch.setattr(flight, "json", types.SimpleNamespace(dumps=dumps, loads=json.loads))

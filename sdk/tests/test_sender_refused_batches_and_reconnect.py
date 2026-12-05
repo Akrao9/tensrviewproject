@@ -75,9 +75,9 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
     written: list[tuple[int, int, str]] = []   # (from, to, why it was allowed), as each was written
     batches: set[tuple[int, int]] = set()      # the byte ranges of the batches appended, as the test made them
 
-    def heard_ack(self, offset, store_id=None):
+    def heard_ack(self, offset, store_id=None, counts=None):  # counts: the upload proof's verdicts (Dec 5, 2026)
         acked.add(offset)
-        return good_ack(self, offset, store_id)
+        return good_ack(self, offset, store_id, counts)
 
     def heard_refusal(self, answer):
         try:
@@ -93,6 +93,11 @@ def _the_run(tmp_path: Path, monkeypatch, refusals: int) -> dict[str, Any]:
             why = "acknowledged"
         elif (before, offset) in refused and (before, offset) in batches:
             why = "refused exactly"
+        elif offset == before:
+            # A write that does not move the offset, which confirms nothing: since the upload proof (Dec 5, 2026) the
+            # sender writes its offset file again at the offset it holds, as it does to keep the verdict counts an
+            # answer added (`FlightSender._resave`).
+            why = "not moved"
         else:
             why = "UNCONFIRMED"
         written.append((before, offset, why))
