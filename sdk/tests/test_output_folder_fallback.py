@@ -1,0 +1,451 @@
+"""Where the records file goes when the output folder cannot be written (lane F, Dec 2026).
+
+The records file is the source of truth, and in containers and on managed services the working folder
+is often read-only. Read on the base of this lane (4bad9d3), on an Apple M1 Pro, macOS, Dec 4, 2026:
+with the default sink, an output folder that cannot be made (its parent read-only), a folder that
+exists and is read-only, and a records file that exists and is not writable each made
+`tensorquill.init` raise `PermissionError` into the training script, with nothing written anywhere
+(a folder made before the failure stayed behind, empty). A disk that is full at the first write (a
+write raising ENOSPC, simulated: no disk was filled) was already handled: `init` returned, capture
+stopped at the next step with one warning, the file stayed without its end marker and a stop notice
+was written beside it.
+
+What these tests hold: for a permission or read-only reason (EACCES, EPERM, EROFS) at the start of a
+run, `init`'s default sink writes the same file name under `<tempfile.gettempdir()>/tensorquill-out`
+(or `tensorquill-out-<uid>` beside it when that folder is not this user's own), says so in one warning,
+and everything that names the records file names the one really written. When that cannot be written
+either, nothing is raised: one warning, and capture is stopped from the start.
+
+Every test points the temporary folder into pytest's own (`tempfile.tempdir`, which `gettempdir`
+returns when set; `TMPDIR` for a child process), so nothing is written outside it. Modes are denied
+with chmod; a test skips where chmod does not deny (root).
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import warnings
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+import tensorquill
+from tensorquill import capture
+from tensorquill import sink as _sink
+
+pytestmark = pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX modes and owners only")
+
+RUN = "fb"
+NAME = f"{RUN}.rank0.jsonl"
+
+
+@pytest.fixture
+def place(tmp_path, monkeypatch):
+    """A working folder and a temporary folder of the test's own: (work, temp)."""
+    work, temp = tmp_path / "work", tmp_path / "temp"
+    work.mkdir()
+    temp.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    for name in ("TENSORQUILL_ENDPOINT", "TENSORQUILL_COMPRESS", "TENSORQUILL_QUIET", "TENSORQUILL_DISABLED",
+                 "RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        monkeypatch.delenv(name, raising=False)
+    yield work, temp
+    for folder in (work, temp):  # a test that failed half way leaves no folder pytest cannot clean
+        for path in [folder, *folder.rglob("*")]:
+            try:
+                if not path.is_symlink():
+                    path.chmod(0o700 if path.is_dir() else 0o600)
+            except OSError:
+                pass
+
+
+@contextmanager
+def denied(path: Path, mode: int):
+    """`path` at `mode` while the block runs; skips where the mode does not deny writing."""
+    before = stat.S_IMODE(path.stat().st_mode)
+    path.chmod(mode)
+    try:
+        if os.access(path, os.W_OK):
+            pytest.skip(f"this user can write a path of mode {oct(mode)} (root, or a file system without modes)")
+        yield
+    finally:
+        path.chmod(before)
+
+
+def _model():
+    torch.manual_seed(0)
+    model = nn.Linear(4, 4)
+    return model, torch.optim.SGD(model.parameters(), lr=0.1)
+
+
+def _train(model, opt, steps=3):
+    for _ in range(steps):
+        opt.zero_grad()
+        model(torch.randn(2, 4)).sum().backward()
+        opt.step()
+
+
+def _ours(said):
+    return [str(w.message) for w in said if "tensorquill" in str(w.message).lower()]
+
+
+def _run(**init):
+    """`init`, three steps and `close`, the warnings recorded: (session, warnings, error raised by init)."""
+    model, opt = _model()
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        try:
+            session = tensorquill.init(model, run_id=RUN, every=1, quiet=True, **init)
+        except Exception as error:  # noqa: BLE001  today's behaviour, read by the test
+            return None, _ours(said), error
+        _train(model, opt)
+        session.close()
+    return session, _ours(said), None
+
+
+def _steps(path: Path):
+    out = []
+    for line in path.read_text().splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and "step" in record and record.get("seq") is None:
+            out.append(record["step"])
+    return out
+
+
+def _files(folder: Path):
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
+
+
+def _check_fell_back(work, temp, session, said, error, denied_folder):
+    assert error is None, f"init raised {error!r}"
+    written = temp / "tensorquill-out" / NAME
+    assert Path(session._sink.path) == written
+    assert _steps(written) == [0, 1, 2]
+    assert (temp / "tensorquill-out" / f"{RUN}.rank0.end.json").exists()
+    assert len(said) == 1, said
+    message = said[0]
+    assert str(denied_folder) in message  # the folder that could not be written
+    assert "PermissionError" in message  # the reason
+    assert str(written) in message  # the file now written, in full
+    assert "not kept" in message and "sink=tensorquill.JsonlSink" in message  # kept or not, and what to set
+    assert not any(p.is_file() for p in work.rglob("*")), _files(work)
+
+
+# ==== Step 1: the three cases that raised, and the full disk ======================================
+
+
+def test_an_output_folder_that_cannot_be_made_falls_back_to_the_temporary_folder(place):
+    """The parent of `tensorquill-out` is read-only, so the folder cannot be made. Before: PermissionError
+    out of `init`, nothing written."""
+    work, temp = place
+    with denied(work, 0o555):
+        session, said, error = _run()
+    _check_fell_back(work, temp, session, said, error, work / "tensorquill-out")
+
+
+def test_a_read_only_output_folder_falls_back_to_the_temporary_folder(place):
+    """`tensorquill-out` exists and is read-only. Before: PermissionError out of `init`."""
+    work, temp = place
+    (work / "tensorquill-out").mkdir()
+    with denied(work / "tensorquill-out", 0o555):
+        session, said, error = _run()
+    _check_fell_back(work, temp, session, said, error, work / "tensorquill-out")
+
+
+def test_a_records_file_that_cannot_be_written_falls_back_to_the_temporary_folder(place):
+    """The folder is writable, the rank's records file exists and is not. Before: PermissionError out of
+    `init`. The file in the working folder is left as it was."""
+    work, temp = place
+    (work / "tensorquill-out").mkdir()
+    old = work / "tensorquill-out" / NAME
+    old.write_text('{"step": 0}\n')
+    with denied(old, 0o444):
+        session, said, error = _run()
+        assert old.read_text() == '{"step": 0}\n'
+    assert error is None, f"init raised {error!r}"
+    written = temp / "tensorquill-out" / NAME
+    assert Path(session._sink.path) == written and _steps(written) == [0, 1, 2]
+    assert len(said) == 1 and str(work / "tensorquill-out") in said[0] and str(written) in said[0], said
+
+
+def test_a_read_only_file_system_falls_back_as_a_permission_does(place, monkeypatch):
+    """EROFS is a plain OSError, not a PermissionError (as transformers' hub utilities note,
+    `utils/hub.py`): a read-only root file system, which chmod cannot make, is simulated at `mkdir`."""
+    work, temp = place
+    real = Path.mkdir
+
+    def read_only(self, *args, **kwargs):
+        if os.path.abspath(self).startswith(str(work)):
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS), str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", read_only)
+    session, said, error = _run()
+    assert error is None, f"init raised {error!r}"
+    written = temp / "tensorquill-out" / NAME
+    assert Path(session._sink.path) == written and _steps(written) == [0, 1, 2]
+    assert len(said) == 1 and "Errno 30" in said[0], said
+
+
+def test_a_full_disk_at_the_first_write_stops_capture_as_before(place, monkeypatch):
+    """Simulated: the sink's write raises ENOSPC (no disk was filled). Passed before this lane: `init`
+    returns, capture stops at the next step with one warning, the file is left without its end marker and
+    the stop notice is written beside it. No fall back: a failure once the file is open is not one."""
+    work, temp = place
+
+    def full(self, records):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(_sink.JsonlSink, "write", full)
+    session, said, error = _run(min_free_bytes=0)
+    assert error is None
+    path = work / "tensorquill-out" / NAME
+    assert Path(session._sink.path) == Path("tensorquill-out") / NAME and path.exists() and _steps(path) == []
+    assert session._stopped and isinstance(session.writer_error, OSError)
+    assert len(said) == 1 and "stopped capturing" in said[0], said
+    assert not (work / "tensorquill-out" / f"{RUN}.rank0.end.json").exists()
+    assert (work / "tensorquill-out" / f"{RUN}.rank0.stop.json").exists()
+    assert not (temp / "tensorquill-out").exists()
+
+
+def test_a_disk_under_the_reserve_stops_capture_as_before(place, monkeypatch):
+    """The free-space reserve (`min_free_bytes`, 1 GiB by default) sees a full disk before the first write:
+    passed before this lane, unchanged by it."""
+    work, temp = place
+    monkeypatch.setattr(capture, "_free_bytes", lambda folder: 0)
+    session, said, error = _run()
+    assert error is None and session._stopped and session._stop_reason == "disk_reserve"
+    assert len(said) == 1 and "stopped capturing" in said[0], said
+    assert not (temp / "tensorquill-out").exists()
+
+
+# ==== Step 2: the fall back ======================================================================
+
+
+def test_a_writable_output_folder_is_used_as_before(place):
+    work, temp = place
+    session, said, error = _run()
+    assert error is None and said == []
+    assert Path(session._sink.path) == Path("tensorquill-out") / NAME
+    assert _steps(work / "tensorquill-out" / NAME) == [0, 1, 2]
+    assert not (temp / "tensorquill-out").exists()
+
+
+def test_the_fall_back_folder_is_made_for_this_user_alone(place):
+    work, temp = place
+    with denied(work, 0o555):
+        _run()
+    assert stat.S_IMODE((temp / "tensorquill-out").stat().st_mode) == 0o700
+
+
+def test_a_fall_back_folder_of_another_user_is_passed_over_for_one_of_this_users(place, monkeypatch):
+    """A shared temporary folder is writable by everyone: a `tensorquill-out` there that belongs to another user
+    is not written into. Another owner is simulated by giving `os.getuid` another number."""
+    work, temp = place
+    (temp / "tensorquill-out").mkdir(mode=0o700)
+    other = os.getuid() + 4242
+    monkeypatch.setattr(os, "getuid", lambda: other)
+    with denied(work, 0o555):
+        session, said, error = _run()
+    assert error is None
+    written = temp / f"tensorquill-out-{other}" / NAME
+    assert Path(session._sink.path) == written and _steps(written) == [0, 1, 2]
+    assert _files(temp / "tensorquill-out") == []
+    assert len(said) == 1 and str(written) in said[0], said
+
+
+def test_a_fall_back_folder_others_can_write_or_a_link_is_passed_over(place):
+    """`tensorquill-out` is this user's but writable by others, and `tensorquill-out-<uid>` is a link: neither
+    is used, nothing is written anywhere, and capture stops with one warning."""
+    work, temp = place
+    (temp / "tensorquill-out").mkdir()
+    (temp / "tensorquill-out").chmod(0o777)
+    elsewhere = temp / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    (temp / f"tensorquill-out-{os.getuid()}").symlink_to(elsewhere)
+    with denied(work, 0o555):
+        session, said, error = _run()
+    assert error is None, f"init raised {error!r}"
+    assert session._stopped and session.writer_error is not None
+    assert _files(temp) == [], _files(temp)
+    assert len(said) == 1, said
+
+
+def test_everything_that_names_the_records_file_names_the_one_written(place, monkeypatch, capsys):
+    """The start and close lines on standard error, the run manifest, the end marker, the beat file and the
+    file the stream sender is given all name the file under the temporary folder."""
+    work, temp = place
+    given = []
+
+    def attach(sink, *args, **kwargs):
+        given.append(_sink.records_file_of(sink))
+        return sink
+
+    import tensorquill.flight as flight
+
+    monkeypatch.setattr(flight, "attach", attach)
+    model, opt = _model()
+    with denied(work, 0o555):
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            session = tensorquill.init(model, run_id=RUN, every=1, heartbeat_seconds=0.05)
+            _train(model, opt)
+            session.close()
+    folder = temp / "tensorquill-out"
+    written = folder / NAME
+    assert given == [written]
+    err = capsys.readouterr().err
+    assert f"to {written}." in err and f"are in {written}" in err, err
+    assert (folder / f"{RUN}.run.json").exists() and (folder / f"{RUN}.rank0.end.json").exists()
+    assert any(name.endswith(".beat.json") for name in _files(folder)), _files(folder)
+    assert not any(p.is_file() for p in work.rglob("*"))
+
+
+def test_a_second_writer_of_the_run_writes_beside_the_first_in_the_fall_back_folder(place):
+    """As in the working folder: the second writer finds the file held and writes `<name>.<pid>.jsonl` beside it,
+    saying so once, beside the fall back's own warning."""
+    work, temp = place
+    one_model, one_opt = _model()
+    two_model, two_opt = _model()
+    with denied(work, 0o555):
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            one = tensorquill.init(one_model, run_id=RUN, every=1, quiet=True)
+            first = len(_ours(said))
+            two = tensorquill.init(two_model, run_id=RUN, every=1, quiet=True)
+            _train(one_model, one_opt)
+            _train(two_model, two_opt)
+            two.close()
+            one.close()
+    folder = temp / "tensorquill-out"
+    assert Path(one._sink.path) == folder / NAME
+    assert Path(two._sink.path) == folder / f"{RUN}.rank0.{os.getpid()}.jsonl"
+    assert Path(two._sink.other_writer) == folder / NAME
+    messages = _ours(said)[first:]
+    assert len(messages) == 2, messages
+    assert any(str(two._sink.path) in m and "not kept" in m for m in messages), messages
+    assert any("held by another writer" in m for m in messages), messages
+
+
+def test_a_run_started_again_appends_to_the_file_it_fell_back_to(place):
+    work, temp = place
+    with denied(work, 0o555):
+        _run()
+        written = temp / "tensorquill-out" / NAME
+        before = written.read_bytes()
+        session, said, error = _run()
+    assert error is None and Path(session._sink.path) == written
+    after = written.read_bytes()
+    assert after.startswith(before) and len(_steps(written)) == 6
+    assert len(said) == 1, said
+
+
+def test_a_start_that_could_write_and_one_that_could_not_write_two_files(place):
+    """One attempt in the working folder, the next (its file now not writable) under the temporary folder:
+    two files of the same run and rank, each with its own attempt's steps. Nothing joins them: a reader
+    given one file reads that attempt alone."""
+    work, temp = place
+    _run()
+    kept = work / "tensorquill-out" / NAME
+    before = kept.read_bytes()
+    with denied(kept, 0o444):
+        session, said, error = _run()
+    assert error is None, f"init raised {error!r}"
+    assert kept.read_bytes() == before
+    assert _steps(temp / "tensorquill-out" / NAME) == [0, 1, 2]
+    assert len(said) == 1 and str(work / "tensorquill-out") in said[0], said
+
+
+def test_a_read_only_folder_whose_records_file_is_writable_is_not_left(place):
+    """The rank's file is there from an earlier attempt and can still be appended to, though its folder is
+    read-only: the file opens, so the records go on into it, as before this lane (the file is where it was,
+    so the attempts stay in one file). What cannot be written beside it (the beat file, the end marker) is
+    said as before; nothing goes to the temporary folder."""
+    work, temp = place
+    _run()
+    kept = work / "tensorquill-out" / NAME
+    with denied(work / "tensorquill-out", 0o555):
+        session, said, error = _run()
+    assert error is None and Path(session._sink.path) == Path("tensorquill-out") / NAME
+    assert len(_steps(kept)) == 6
+    assert not (temp / "tensorquill-out").exists()
+
+
+def test_the_gzip_form_falls_back_in_its_own_form(place):
+    work, temp = place
+    with denied(work, 0o555):
+        session, said, error = _run(compress="gzip")
+    assert error is None, f"init raised {error!r}"
+    assert Path(session._sink.path) == temp / "tensorquill-out" / f"{RUN}.rank0.jsonl.gz"
+
+
+def test_with_the_fall_back_unwritable_too_capture_stops_with_one_warning(place):
+    work, temp = place
+    with denied(work, 0o555), denied(temp, 0o555):
+        session, said, error = _run()
+    assert error is None, f"init raised {error!r}"
+    assert session._stopped and isinstance(session.writer_error, OSError)
+    assert len(said) == 1, said
+    assert str(work / "tensorquill-out") in said[0] and str(temp) in said[0], said
+    assert _files(work) == [] and _files(temp) == []
+
+
+def test_capture_never_raises_under_warnings_as_errors(place):
+    """Under a filter that makes a RuntimeWarning an error (as `python -W error`), the fall back's warning is
+    logged instead and capture goes on; with the fall back unwritable too, capture stops and nothing raises."""
+    work, temp = place
+    model, opt = _model()
+    with denied(work, 0o555):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            session = tensorquill.init(model, run_id=RUN, every=1, quiet=True)
+            _train(model, opt)
+            session.close()
+        assert _steps(temp / "tensorquill-out" / NAME) == [0, 1, 2]
+        with denied(temp, 0o555):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                session = tensorquill.init(model, run_id="fb2", every=1, quiet=True)
+                _train(model, opt)
+                session.close()
+    assert session._stopped
+
+
+SCRIPT = """
+import torch, tensorquill
+from torch import nn
+model = nn.Linear(4, 4)
+opt = torch.optim.SGD(model.parameters(), lr=0.1)
+session = tensorquill.init(model, run_id="fb", every=1)
+for _ in range(3):
+    opt.zero_grad(); model(torch.randn(2, 4)).sum().backward(); opt.step()
+session.close()
+print("TRAINED")
+"""
+
+
+def test_a_job_under_python_w_error_falls_back_and_trains(place):
+    work, temp = place
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TENSORQUILL_")}
+    env.update(TMPDIR=str(temp), PYTHONPATH=os.pathsep.join([str(Path(tensorquill.__file__).parents[1]),
+                                                             env.get("PYTHONPATH", "")]))
+    with denied(work, 0o555):
+        done = subprocess.run([sys.executable, "-W", "error", "-c", SCRIPT], cwd=work, env=env,
+                              capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0 and "TRAINED" in done.stdout, done.stderr
+    written = temp / "tensorquill-out" / NAME
+    assert _steps(written) == [0, 1, 2]
+    assert "not kept" in done.stderr and NAME in done.stderr, done.stderr
