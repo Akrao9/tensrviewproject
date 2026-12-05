@@ -828,8 +828,8 @@ impl Ingest {
     /// The attempt's part and scalars objects as its folder lists them, and whether that listing can be kept for the
     /// attempt's later lookups (lane S2, round 5, Dec 5, 2026). A failure of the listing is the store's: UNAVAILABLE.
     /// A listing that misses an object the attempt's ledger names (its window, its adopted files and the files waiting
-    /// for the next entry, every file its checkpoints name when the listing holds fewer objects than the ledger
-    /// counts) is never the ground for a gap and is not kept: that object is asked for by name (HEAD); found, the
+    /// for the next entry, and every file its checkpoints name whenever the listing holds fewer objects than the
+    /// ledger counts or misses one of those) is never the ground for a gap and is not kept: that object is asked for by name (HEAD); found, the
     /// listing was wrong and the object is used, for this lookup only; not found, it is gone, as the listing says;
     /// any other failure is UNAVAILABLE. Until round 5 a listing taken while the folder could not be searched (mode
     /// 644: LocalFileSystem passes over what it cannot stat) was kept for the server's life, and replays of sound
@@ -873,8 +873,9 @@ impl Ingest {
             .cloned()
             .collect();
         let expected = state.totals.files() + state.adopt.len() as u64 + held.pending.files.len() as u64;
-        if (names.len() as u64) < expected && named.iter().all(|file| names.contains(&file.key)) {
-            // Fewer objects than the ledger counts, none of its window missing: a file of an older checkpoint is.
+        if (names.len() as u64) < expected || named.iter().any(|file| !names.contains(&file.key)) {
+            // Fewer objects than the ledger counts, or a file it names missing: the listing is not to be trusted, so
+            // every file its checkpoints name is looked for, not only those of its window.
             let mut every = held.ledger.all_files().await.map_err(status)?;
             while let Some(file) = futures::StreamExt::next(&mut every).await {
                 named.push(file.map_err(status)?);
