@@ -263,3 +263,17 @@ def test_the_server_side_of_a_stream_is_never_silent_longer_than_the_interval(tm
     gaps = [b - a for a, b in zip(window, window[1:])]
     assert gaps and max(gaps) < 1.0 + 1.0, gaps
     assert server.streams == 1
+
+
+def test_a_stream_whose_data_is_answered_more_often_than_the_interval_sends_no_keepalive(tmp_path):
+    """Answers every 0.5 s or so at an interval of 1 s, over 5 s: each answer moves the keep-alive's time, so none is
+    sent."""
+    path = _file(tmp_path, range(1))
+    with _Serving(ProofServer()) as server:
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
+        for n in range(1, 11):
+            with path.open("ab") as file:
+                file.write(step(n))
+            time.sleep(0.5)
+        assert sender.close(timeout=10) is True
+    assert server.keepalives == [] and len(server.batches) >= 8

@@ -59,17 +59,20 @@ PROOF_COLUMNS = ("record_sha256", "source_start", "source_end", "source_line", "
 # when more than one attempt was touched.
 VERDICTS = ("stored", "replayed", "conflict", "gap", "late", "unproven", "dropped")
 NOT_PROVEN = ("conflict", "gap", "late", "unproven", "dropped")
-# The keep-alive (the contract's point 9): after this long with nothing written on the stream, the sender writes
-# an empty batch with `"keepalive": k`, which a server answers; two in a row with no answer end the stream, which is
-# opened again. Behind nginx a quiet stream was cut by the proxy's idle timers although gRPC PINGs it every 30 s,
-# since only a frame the server answers counts there. 0 turns it off; `KEEPALIVE_ENV` sets it for every sender.
+# The keep-alive (the contract's point 9): this long after the later of the server's last answer on the stream and the
+# last keep-alive sent, the sender writes an empty batch with `"keepalive": k`, which a server answers; two in a row
+# with no answer end the stream, which is opened again. Behind nginx a quiet stream was cut by the proxy's idle timers
+# although gRPC PINGs it every 30 s, since only a frame the server answers counts there. A data write does not put it
+# off (the coordinator's decision of Dec 5, 2026): behind nginx with every timer at 20 s, rows written after a quiet
+# gap put the keep-alive off by 15 s while the server's answer to them waited for its 10 s flush, and the proxy cut
+# the stream. 0 turns it off; `KEEPALIVE_ENV` sets it for every sender.
 KEEPALIVE_SECONDS = 15.0
 # The lowest interval taken: a positive one below it is raised to it, and said once (the coordinator's decision of
-# Dec 5, 2026). A dead stream is let go three intervals after the last write: the first keep-alive goes one interval
-# after it, the second one interval later, and one interval after that both are counted unanswered (45 s at the
-# default). The next stream opens once the old call has ended, or after `CALL_END_SECONDS` when the server holds it:
-# 5.04 to 5.05 s after the last write at an interval of 1 s against a stand-in that holds the call (3 intervals and
-# 2 s), three runs on an Apple M1 Pro, Dec 5, 2026.
+# Dec 5, 2026). A dead stream is let go three intervals after the server's last answer on it (or its start, before
+# any): the first keep-alive goes one interval after that answer, the second one interval later, and one interval after
+# that both are counted unanswered (45 s at the default). The next stream opens once the old call has ended, or after `CALL_END_SECONDS` when the server holds it:
+# 5.05 to 5.07 s after the server's last answer at an interval of 1 s against a stand-in that holds the call (3
+# intervals and 2 s), three runs on an Apple M1 Pro, Dec 5, 2026, with the keep-alive due from the last answer.
 KEEPALIVE_FLOOR = 1.0
 # How long a stream that ends waits for its writer to end (`FlightSender._end_call`) before the next stream opens.
 CALL_END_SECONDS = 2.0
@@ -2926,6 +2929,7 @@ class FlightSender:
             def take(buffer: Any) -> bool:
                 """One answer of this stream, taken under `_answers_lock`; False when the reader is to stop."""
                 life["acks"] += 1
+                life["answered_at"] = time.monotonic()  # the keep-alive is due from here (or from the last one sent)
                 document = _json_loads(buffer.to_pybytes())
                 if isinstance(document, dict) and KEEPALIVE_KEY in document and "end_byte_offset" not in document:
                     # A keep-alive's answer from a server of the proof: `{"keepalive": k, "store_id"}`, no offset (the
@@ -3037,9 +3041,13 @@ class FlightSender:
                 if sent == 0 or self._source_id is None:
                     self._source_id = self._source_at_start(sent)
                 # The keep-alive (`KEEPALIVE_SECONDS`): written by this thread alone, between the batches it writes, so
-                # it never races a data batch on the writer. `quiet_since` is the last write; `asked_at` the count of
-                # answers when the last keep-alive went, so any answer after it counts as alive.
-                quiet_since = time.monotonic()
+                # it never races a data batch on the writer. It is due an interval after the later of the server's last
+                # answer on this stream (`life["answered_at"]`, set by the ack reader) and the last keep-alive sent
+                # (`asked_since`), from the stream's start before either: a data write does not put it off, so neither
+                # side of the stream is silent for longer than the interval (and a round trip) whatever the server's
+                # flush time. `asked_at` is the count of answers when the last keep-alive went, so any answer after it
+                # counts as alive.
+                opened_at = asked_since = time.monotonic()
                 keepalives = unanswered = 0
                 asked_at: int | None = None
                 # The ack reader returning is how a stream the server ended shows up here;
@@ -3075,11 +3083,11 @@ class FlightSender:
                         life["batches"] += 1
                         life["arrow_bytes"] += proof.batch.nbytes
                         waiting_since = None
-                        quiet_since, asked_at, unanswered = time.monotonic(), None, 0
                         continue
                     if closing and not units:
                         break
-                    if self._keepalive > 0 and not closing and now - quiet_since >= self._keepalive:
+                    due_from = max(life.get("answered_at") or opened_at, asked_since)
+                    if self._keepalive > 0 and not closing and now - due_from >= self._keepalive:
                         if asked_at is not None:
                             unanswered = unanswered + 1 if life["acks"] == asked_at else 0
                             if unanswered >= KEEPALIVE_MISSED:
@@ -3095,7 +3103,7 @@ class FlightSender:
                                                                                     keepalive=keepalives)))
                         self.keepalives_sent += 1
                         life["keepalives"] = keepalives
-                        quiet_since = time.monotonic()
+                        asked_since = time.monotonic()
                         continue
                     ended.wait(self._poll_seconds) if closing else self._closing.wait(self._poll_seconds)
                 if not ended.is_set() and self._sends_end and not (self._end_unknown and self._rank_end is None):
