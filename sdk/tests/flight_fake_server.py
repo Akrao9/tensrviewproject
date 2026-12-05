@@ -5,14 +5,80 @@ It follows the server's `DoPut` contract: rows whose step is not above the last 
 `(run_id, rank, attempt)` are dropped, and each batch is answered with its `end_byte_offset`. Kept
 rows go to `<store_dir>/rows.jsonl` and one line per received batch to `batches.jsonl`, so
 the store outlives a restart. While `<store_dir>/full` exists every batch is refused.
+
+Since Dec 4, 2026 (the upload proof, the wave-1 contract's points 1 to 4) it also checks, on every data batch
+of metadata version 3, that the rows' places and the batch's `skipped` entries tile the batch's byte range
+(`tiling_problem`, written apart from the sender's own code), and writes what it found as `"tiles"` on the
+batch's line. A row's `record_sha256` is kept as hex text. `ProofServer` is an in-process stand-in for the
+sender's tests of the proof: it judges each row against what it holds by step and hash, as the contract's table
+does, answers `verdicts` and `ledger`, and answers a keep-alive.
 """
 
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.flight as flight
+
+PROOF_COLUMNS = ("record_sha256", "source_start", "source_end", "source_line", "source_lines")
+
+
+def tiling_problem(metadata, rows):
+    """What is wrong with a version-3 data batch's places, or None when the rows' places and `skipped` tile
+    `[start_byte_offset, end_byte_offset)` exactly. Written from the contract, not from the sender: a unit is a
+    byte range; a range named whole (`[start, end]` in `skipped`) holds nothing else; a range named by lines (a
+    row's `source_line` of `source_lines`, or `[start, end, line]` in `skipped`) has every line from 0 to its
+    count named exactly once, the count given by a row; the ranges follow one another with no hole and no
+    overlap."""
+    start, end = metadata.get("start_byte_offset"), metadata.get("end_byte_offset")
+    if not isinstance(start, int) or not isinstance(end, int):
+        return "the batch states no start_byte_offset or end_byte_offset"
+    whole, by_line, counts = {}, {}, {}
+    for row in rows:
+        place = tuple(row.get(name) for name in PROOF_COLUMNS[1:])
+        if any(value is None for value in place) or row.get("record_sha256") is None:
+            return f"a row has no place or hash: {place}"
+        s, e, line, lines = place
+        by_line.setdefault((s, e), []).append(line)
+        if counts.setdefault((s, e), lines) != lines:
+            return f"rows of {s}..{e} name {counts[(s, e)]} and {lines} lines"
+    skipped = metadata.get("skipped", [])
+    if not isinstance(skipped, list):
+        return "skipped is not a list"
+    for entry in skipped:
+        if not isinstance(entry, list) or len(entry) not in (2, 3) or not all(
+                isinstance(v, int) and not isinstance(v, bool) for v in entry):
+            return f"a skipped entry is not [start, end] or [start, end, line]: {entry!r}"
+        if len(entry) == 2:
+            if tuple(entry) in whole:
+                return f"{entry} is skipped twice"
+            whole[tuple(entry)] = True
+        else:
+            by_line.setdefault((entry[0], entry[1]), []).append(entry[2])
+    for key, lines in by_line.items():
+        if key in whole:
+            return f"{key} is skipped whole and named by line too"
+        if key not in counts:
+            return f"{key} is named by line with no row to give its count of lines"
+        if sorted(lines) != list(range(counts[key])):
+            return f"{key}: lines {sorted(lines)} named, of {counts[key]}"
+    ranges = sorted([*whole, *by_line])
+    at = start
+    for s, e in ranges:
+        if s != at:
+            return f"a {'hole' if s > at else 'overlap'} at byte {at} (next range {s}..{e})"
+        if e <= s:
+            return f"an empty or reversed range {s}..{e}"
+        at = e
+    if at != end:
+        return f"the ranges end at {at}, the batch at {end}"
+    return None
+
+
+def _jsonable(row):
+    return {key: (value.hex() if isinstance(value, bytes) else value) for key, value in row.items()}
 
 
 class FakeServer(flight.FlightServerBase):
@@ -46,10 +112,117 @@ class FakeServer(flight.FlightServerBase):
                     self.watermark[key] = row["step"]
                     kept.append(row)
             with (self.store / "rows.jsonl").open("a") as file:
-                file.writelines(json.dumps(row) + "\n" for row in kept)
+                file.writelines(json.dumps(_jsonable(row)) + "\n" for row in kept)
+            line = {**metadata, "rows": len(rows)}
+            if metadata.get("schema_version", 0) >= 3 and "start_byte_offset" in metadata:
+                line["tiles"] = tiling_problem(metadata, rows) or True
             with (self.store / "batches.jsonl").open("a") as file:
-                file.write(json.dumps({**metadata, "rows": len(rows)}) + "\n")
+                file.write(json.dumps(line) + "\n")
             writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"]}).encode()))
+
+
+class ProofServer(flight.FlightServerBase):
+    """An in-process server of the proof for the sender's tests (`grpc://127.0.0.1:<port>`, port chosen by the
+    system). Each data batch's metadata and rows are kept (`batches`, as `(metadata, rows)`), its tiling is
+    checked (`problems`), and its rows are judged by `(attempt, step)` against what it holds: a step above the
+    attempt's highest is stored; one at or below it is replayed when the same hash is held at that step, a conflict
+    when another is, late when none is. `extra_verdicts`, when set, is a callable of `(metadata, rows)` whose
+    dict of counts is added to the answer's. `answer_keepalive`: "new" answers `{"end_byte_offset": 0, "store_id",
+    "keepalive": k}`, "old" answers as a server before keep-alives answers the store question, "none" does not
+    answer. `with_verdicts=False` answers as a server before the proof does (no `verdicts`, no `ledger`)."""
+
+    def __init__(self, store_id="store-proof", answer_keepalive="new", with_verdicts=True, reads=(3,)):
+        super().__init__("grpc://127.0.0.1:0")
+        self.store_id = store_id
+        self.answer_keepalive = answer_keepalive
+        self.with_verdicts = with_verdicts
+        self.reads = reads
+        self.extra_verdicts = None
+        self.lock = threading.Lock()
+        self.batches = []
+        self.keepalives = []
+        self.keepalive_streams = []  # the stream (1, 2, ...) each keep-alive came on
+        self.refused_versions = []
+        self.questions = 0
+        self.streams = 0
+        self.problems = []
+        self.held = {}
+        self.highest = {}
+        self.ledger = 0
+        self.schemas = []
+
+    @property
+    def endpoint(self):
+        return f"grpc://127.0.0.1:{self.port}"
+
+    def _judge(self, rows):
+        counts = dict.fromkeys(("stored", "replayed", "conflict", "gap", "late", "unproven"), 0)
+        for row in rows:
+            key = (row.get("attempt", 0), row["step"], row.get("seq"))
+            digest = row.get("record_sha256")
+            if key in self.held or (row.get("seq") is None and row["step"] <= self.highest.get(row.get("attempt", 0), -1)):
+                if key not in self.held:
+                    counts["late"] += 1
+                elif self.held[key] == digest:
+                    counts["replayed"] += 1
+                else:
+                    counts["conflict"] += 1
+                continue
+            self.held[key] = digest
+            if row.get("seq") is None:
+                self.highest[row.get("attempt", 0)] = row["step"]
+            counts["stored"] += 1
+        return counts
+
+    def do_put(self, context, descriptor, reader, writer):
+        with self.lock:
+            self.streams += 1
+            number = self.streams
+            self.schemas.append(reader.schema)
+        while True:
+            try:
+                chunk = reader.read_chunk()
+            except StopIteration:
+                return
+            metadata = json.loads(chunk.app_metadata.to_pybytes())
+            if metadata.get("schema_version") not in self.reads:
+                with self.lock:
+                    self.refused_versions.append(metadata.get("schema_version"))
+                raise pa.ArrowInvalid(f"schema_version {metadata.get('schema_version')} is not supported; this server "
+                                      "reads versions 1 and 2")
+            rows = chunk.data.to_pylist() if chunk.data is not None else []
+            end = metadata["end_byte_offset"]
+            if not rows and end == 0:
+                if "keepalive" in metadata:
+                    with self.lock:
+                        self.keepalives.append(metadata)
+                        self.keepalive_streams.append(number)
+                    if self.answer_keepalive == "none":
+                        continue
+                    answer = {"end_byte_offset": 0, "store_id": self.store_id}
+                    if self.answer_keepalive == "new":
+                        answer["keepalive"] = metadata["keepalive"]
+                else:
+                    with self.lock:
+                        self.questions += 1
+                    answer = {"end_byte_offset": 0, "store_id": self.store_id}
+                writer.write(pa.py_buffer(json.dumps(answer).encode()))
+                continue
+            with self.lock:
+                self.batches.append((metadata, rows))
+                answer = {"end_byte_offset": end, "store_id": self.store_id}
+                if "start_byte_offset" in metadata:
+                    problem = tiling_problem(metadata, rows)
+                    if problem is not None:
+                        self.problems.append(problem)
+                    counts = self._judge(rows)
+                    if self.extra_verdicts is not None:
+                        for kind, n in (self.extra_verdicts(metadata, rows) or {}).items():
+                            counts[kind] = counts.get(kind, 0) + n
+                    if self.with_verdicts:
+                        self.ledger += 1
+                        answer.update(verdicts=counts, ledger=self.ledger)
+            writer.write(pa.py_buffer(json.dumps(answer).encode()))
 
 
 if __name__ == "__main__":
