@@ -761,7 +761,8 @@ struct RankBuffer {
     /// wrong guess moves nothing (`confirm_refusal`). Every other refusal is named from the stream's own position.
     last_told: Option<i64>,
     /// The highest offset told a stream of the rank whose batches name the source `source_id` (lane S2, round 5),
-    /// one entry per file sent to the rank. Read only to hold a refusal back: a refused batch that ends at or below
+    /// one entry per source sent to the rank (a plain file and its `.jsonl.gz` copy are two sources: the SDK hashes the
+    /// first line of the one and the first gzip member of the other). Read only to hold a refusal back: a refused batch that ends at or below
     /// what the server holds of its own file is named as an empty range at its end, which confirms nothing
     /// (`confirm_refusal`).
     told_by_source: HashMap<String, i64>,
@@ -1158,26 +1159,35 @@ impl Ingest {
     ///
     /// S, where the refused bytes begin, is the refused stream's own position (lane S2, round 5, Dec 5, 2026): the last
     /// offset this stream was told (`StreamTally::told`), else the start its first data batch claimed
-    /// (`StreamTally::claimed`, the offset its sender saved) when that is below E, else 0; never another stream's. The
-    /// message's own `end_byte_offset`, which every sender reads as an acknowledgement, is what this stream was told,
-    /// else 0: the server vouches for no byte on a sender's word, and for none it told another stream. Until round 5 a
-    /// stream that had been told nothing was named from the offset last told to any stream of the rank, which may be
-    /// another file's (a live sender and a `send` of a copy, a sender's old stream): the review met a stream refused
-    /// from 343, another stream's offset in another file's bytes, which the SDK's `refusal_outcome` would confirm as
-    /// an offset of its own file. Taking the stream's own claim covers what wave AG's rule did (a sender that read a
-    /// refusal saved its end, and its next stream's first batch claims to begin there) and RS10's restart rule; a
-    /// claim is no longer checked against the rank's last acknowledged offset, which is no stream's own. One
-    /// exception holds a sender back and never moves it: when another stream of the same file (`source_id`) was told an
-    /// offset at or past E, S is E, an empty range, which confirms nothing (`flight.refusal_outcome`): a sender with no
-    /// offset file that sends the file again from byte 0 is not told that bytes the server holds were refused (wave AD's
-    /// trial). A plain file and its gzip copy name one source in two byte spaces, so a refused batch of one may be held
-    /// back by what the other was told: it is sent again, never lost. A claim that is not below E is not taken (S is 0). A batch that claims no start at all (a sender from before wave AE, or a
-    /// raw client of metadata version 1 or 2) on a stream told nothing is named, as before round 5, from the last
-    /// offset told any stream of the rank (`RankBuffer::last_told`, its one use): the server has nothing of that
-    /// stream's own, and such a sender confirms only a range that is its own batch's. A sender confirms the refusal
-    /// only when S and E are the bytes it sent, so a wrong claim moves nothing. When the store cannot be written
-    /// nothing is said, and the sender keeps its offset. `store_id` is there because a sender reads every message on
-    /// the channel as an acknowledgement, and the first one names the store it binds to (L3).
+    /// (`StreamTally::claimed`, the offset its sender saved) when that is below E, else 0. The message's own
+    /// `end_byte_offset`, which every sender reads as an acknowledgement, is what this stream was told, else 0: the
+    /// server vouches for no byte on a sender's word, and for none it told another stream. Until round 5 a stream that
+    /// had been told nothing was named from the offset last told to any stream of the rank, which may be another file's
+    /// (a live sender and a `send` of a copy, a sender's old stream): the review met a stream refused from 343, another
+    /// stream's offset in another file's bytes, which the SDK's `refusal_outcome` would confirm as an offset of its own
+    /// file. Taking the stream's own claim covers what wave AG's rule did (a sender that read a refusal saved its end,
+    /// and its next stream's first batch claims to begin there) and RS10's restart rule; a claim is not checked against
+    /// what other streams were told. A claim that is not below E is not taken (S is 0).
+    ///
+    /// Two exceptions read what other streams of the rank were told:
+    ///
+    /// - One holds a sender back and never moves it: when another stream sending the same source (`source_id`) was
+    ///   told an offset at or past E, S is E, an empty range, which confirms nothing (`flight.refusal_outcome`): a
+    ///   sender with no offset file that sends the file again from byte 0 is not told that bytes the server holds were
+    ///   refused (wave AD's trial). A plain file and its `.jsonl.gz` copy do not share a `source_id` (the SDK hashes
+    ///   the first line of the one and the first gzip member of the other), so `told_by_source` covers streams of one
+    ///   file in one form: a sender's old stream and its reconnect, or a live sender and a `send` of the same file or
+    ///   of a byte-identical copy, whose offsets are offsets of the same bytes.
+    /// - A batch that claims no start at all (metadata version 1 or 2 without `start_byte_offset`: a sender from
+    ///   before wave AE, or a raw client of those versions) on a stream told nothing is named from the last offset told
+    ///   any stream of the rank (`RankBuffer::last_told`, its one use), as S and as the message's own
+    ///   `end_byte_offset` both, which is another stream's offset: it stays so by decision (Dec 5, 2026), for senders
+    ///   from before `start_byte_offset`, which have nothing of their own to be named from and confirm only a range
+    ///   that is their own batch's.
+    ///
+    /// A sender confirms the refusal only when S and E are the bytes it sent, so a wrong claim moves nothing. When the
+    /// store cannot be written nothing is said, and the sender keeps its offset. `store_id` is there because a sender
+    /// reads every message on the channel as an acknowledgement, and the first one names the store it binds to (L3).
     async fn confirm_refusal(
         &self,
         key: &Key,
