@@ -2690,7 +2690,8 @@ class FlightSender:
         `counts` it carries (`_counts_of`). An ack naming another store than this stream's first ack did ends the
         stream: its offset is not this store's to confirm. The counts are taken when the offset is acknowledged now or
         was before; counts with an offset this sender does not take (yet) are held by it, and taken once it is."""
-        self._take_offset(offset, store_id)
+        if self._take_offset(offset, store_id, counts):
+            return  # the counts were written with the offset they came with
         if counts:
             if offset <= self._acked:
                 self._count(counts)
@@ -2706,8 +2707,10 @@ class FlightSender:
         for offset in sorted(o for o in self._held if o <= self._acked):
             self._count(self._held.pop(offset))
 
-    def _take_offset(self, offset: int, store_id: str | None) -> None:
-        """`_ack`'s offset and store, as before the verdicts."""
+    def _take_offset(self, offset: int, store_id: str | None, counts: Mapping[str, int] | None = None) -> bool:
+        """`_ack`'s offset and store, as before the verdicts. When it moves the offset, the rows it covers, `counts` and
+        the counts held for offsets it reaches are taken before the offset file is written, in one write, so a crash
+        between leaves no file whose rows outrun its counts; returns whether it did."""
         if store_id is not None:
             if self._store_id is None:
                 self._store_id = store_id
@@ -2723,11 +2726,11 @@ class FlightSender:
                 # stream started again at byte 0 because the file was replaced, that offset is the
                 # old file's, so it is not taken. Otherwise it is this file's, if the file reaches it.
                 if self.replayed is not None:
-                    return
+                    return False
                 try:
                     identity = file_identity(self.path, offset)
                 except (OSError, ValueError):
-                    return  # later acks name the batches this stream sends
+                    return False  # later acks name the batches this stream sends
             if "left_out" not in identity and self._left_out_acked:
                 # An offset this stream did not send: the count confirmed so far, never more than is known.
                 identity = {**identity, "left_out": self._left_out_acked}
@@ -2735,6 +2738,10 @@ class FlightSender:
                 done = [end for end in self._pending if end <= offset]
                 rows = sum(self._batch_rows.pop(end, 0) for end in done)
             self._rows_acked += rows
+            if counts:
+                self._count(counts)
+            for reached in sorted(o for o in self._held if o <= offset):
+                self._count(self._held.pop(reached))
             self._save(offset, identity)
             self._acked = offset
             self._left_out_acked = identity.get("left_out", 0)
@@ -2744,6 +2751,8 @@ class FlightSender:
                     self._starts.pop(end, None)
             self._progress = True
             self.last_error = None
+            return True
+        return False
 
     def _save(self, offset: int, identity: Mapping[str, Any], refused: int | None = None) -> None:
         """Write the offset file at `offset` with the file's `identity` there and what it keeps beside: the store, the
@@ -3105,9 +3114,9 @@ class FlightSender:
                     while not ended.wait(self._poll_seconds):
                         if time.monotonic() >= self._deadline:
                             break
-                        if (self._acked >= sent and self._rows_acked == self._accounted and not self._held
-                                and not self._batch_rows):
-                            break
+                        if (not life.get("end_sent") and self._acked >= sent and self._rows_acked == self._accounted
+                                and not self._held and not self._batch_rows):
+                            break  # after the rank's end the server's own end of the call is waited for, as before
             except BaseException:
                 handed = True
                 if self._end_call(writer, client, life, bool(life.get("done_writing")))[0]:

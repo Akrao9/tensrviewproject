@@ -117,14 +117,19 @@ def test_the_sender_and_the_heartbeat_turn_the_proxy_off_for_loopback_alone(tmp_
     sender = flight.FlightSender(path, endpoint, RUN, 0, poll_seconds=0.02, backoff_base=0.01, backoff_cap=0.05,
                                  keepalive_seconds=0)
     beat = flight.Heartbeat(endpoint, RUN, 0, interval=0.05)
+    location = flight._location(endpoint)
+
+    def mine():  # clients made for this test's endpoint: a client an earlier test's sender makes is not judged
+        return [(where, kwargs) for where, kwargs in clients.made if where == location]
+
     deadline = time.monotonic() + 10
-    while len({location for location, _ in clients.made}) < 1 or len(clients.made) < 2:
+    while len(mine()) < 2:
         assert time.monotonic() < deadline
         time.sleep(0.02)
     beat.close()
     sender.close(timeout=0.2)
-    assert len(clients.made) >= 2
-    for location, kwargs in clients.made:
+    assert len(mine()) >= 2
+    for location, kwargs in mine():
         options = kwargs.get("generic_options") or []
         assert (NO_PROXY in options) is loopback, (location, options)
 

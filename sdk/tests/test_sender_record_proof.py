@@ -452,17 +452,21 @@ def test_the_stand_in_refuses_a_version_3_batch_without_its_source_or_columns(tm
         assert _put(server.endpoint, {**base, "source_id": "0" * 64}, proof.batch) == ""
 
 
-def test_how_large_skipped_gets_for_a_member_of_100000_lines_with_one_row_sent():
+@pytest.mark.parametrize("base, most", [(0, 1_700_000), (9_000_000_000, 3_300_000)])
+def test_how_large_skipped_gets_for_a_member_of_100000_lines_with_one_row_sent(base, most):
     """Measured on an Apple M1 Pro, Dec 5, 2026: a gzip member of 100,000 lines of which one is a record of the run
-    gives 99,999 `[start, end, line]` entries, about 2.1 MB of metadata as JSON: under gRPC's default 4 MiB message
-    limit, which a member of about 200,000 such lines would pass (a member's rows are never split across batches)."""
+    gives 99,999 `[start, end, line]` entries: 1,688,890 bytes of metadata as JSON for a member at byte 0, 3,288,874
+    for one at byte 9,000,000,000 (ten-digit offsets); 200,000 such lines gave 3,488,890 and 6,688,874. The server
+    takes messages of up to 64 MiB (`server/src/server.rs`, `MAX_MESSAGE_BYTES`), which about two million such
+    lines in one member would pass: a member's rows are never split across batches, so such a member (no writer of
+    this package makes one) could not be sent. Left open, as said in lane P's report."""
     text = step(0) + b"x\n" * 99_999
     member = sink.gzip_member(text)
-    units = [flight.Unit(0, len(member), text.split(b"\n")[:-1])]
+    units = [flight.Unit(base, base + len(member), text.split(b"\n")[:-1])]
     proof = flight.prove_batch(units, RUN)
     size = len(json.dumps({"skipped": proof.skipped_units}))
     assert len(proof.skipped_units) == 99_999
-    assert 1_500_000 < size < 4 << 20, size
+    assert most - 20_000 < size < most, size
 
 
 def test_every_empty_batch_names_its_start_and_the_stand_in_refuses_one_that_names_none_first(tmp_path):

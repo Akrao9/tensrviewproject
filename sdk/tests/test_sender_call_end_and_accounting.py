@@ -79,6 +79,7 @@ def _ours() -> list[threading.Thread]:
 
 
 def test_a_close_on_a_call_the_server_holds_returns_in_time_and_leaves_only_parked_daemon_threads(tmp_path):
+    before = set(_ours())  # threads of earlier tests' calls are not this test's
     path = _file(tmp_path)
     with _Serving(ProofServer()) as server:
         server.hold_open = True
@@ -87,7 +88,7 @@ def test_a_close_on_a_call_the_server_holds_returns_in_time_and_leaves_only_park
         started = time.monotonic()
         assert sender.close(timeout=6) is True
         took = time.monotonic() - started
-        left = _ours()
+        left = [t for t in _ours() if t not in before]
         alive_sender = [t for t in left if t.name == "tensorquill-flight-rank0"]
         assert took < 6 + 0.5 and not alive_sender, (took, [t.name for t in left])
         # The call the server holds keeps its closer (in writer.close()) and its ack reader (in reader.read())
@@ -95,7 +96,7 @@ def test_a_close_on_a_call_the_server_holds_returns_in_time_and_leaves_only_park
         assert all(t.daemon and t.name in ("tensorquill-flight-closer", "tensorquill-flight-acks") for t in left), [
             (t.name, t.daemon) for t in left]
         server.release.set()
-        assert _wait_for(lambda: not _ours(), 10), [t.name for t in _ours()]
+        assert _wait_for(lambda: not [t for t in _ours() if t not in before], 10), [t.name for t in _ours()]
 
 
 def test_the_server_ending_a_call_with_unavailable_opens_a_new_stream_at_once(tmp_path):
