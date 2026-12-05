@@ -1,0 +1,208 @@
+"""`python -m tensorquill send`: a finished run's records files sent to a server afterwards, as a person does from a
+cluster's login node once a job whose compute nodes had no outbound network has ended (lane L, Dec 4, 2026).
+
+Every test runs the command as a child process against the real `tensorquill-server`, and reads what it printed, its
+exit code and the store it filled. Needs the server binary (`cargo build --manifest-path server/Cargo.toml`) and
+pyarrow; skipped without them. The usage errors and the run without pyarrow are in test_send_command_usage.py, which
+needs neither.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import conftest
+
+pytest.importorskip("pyarrow.flight")
+import pyarrow.parquet as pq  # noqa: E402
+import torch  # noqa: E402
+
+import tensorquill  # noqa: E402
+from tensorquill.flight import row_to_record  # noqa: E402
+
+
+def _server_binary() -> Path | None:
+    named = os.environ.get(conftest.SERVER_BIN_ENV)
+    return Path(named) if named else conftest.built_server_binary()
+
+
+BINARY = _server_binary()
+pytestmark = pytest.mark.skipif(BINARY is None, reason="tensorquill-server is not built")
+
+SRC = Path(tensorquill.__file__).resolve().parents[1]
+SENDER_ENV = ("TENSORQUILL_ENDPOINT", "TENSORQUILL_TOKEN", "TENSORQUILL_TLS_CA")
+
+
+class Server:
+    def __init__(self, store: Path) -> None:
+        env = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
+        self.process = subprocess.Popen(
+            [str(BINARY), "--listen", "127.0.0.1:0", "--store", str(store), "--flush-seconds", "0.2",
+             "--watchdog-seconds", "0.2"],
+            stdout=subprocess.PIPE, text=True, env=env,
+        )
+        line = self.process.stdout.readline()  # "tensorquill-server listening on 127.0.0.1:PORT"
+        self.endpoint = f"grpc://127.0.0.1:{int(line.rsplit(':', 1)[1])}"
+
+    def terminate(self) -> int:
+        self.process.send_signal(signal.SIGTERM)
+        code = self.process.wait(20)
+        self.process.stdout.close()
+        return code
+
+
+def send(cwd: Path, *args: str, timeout: float = 120) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
+    env["PYTHONPATH"] = os.pathsep.join([str(SRC), *filter(None, [os.environ.get("PYTHONPATH")])])
+    return subprocess.run([sys.executable, "-m", "tensorquill", "send", *args], cwd=cwd, env=env,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def stored_steps(store: Path, run_id: str, rank: int) -> list[int]:
+    parts = sorted((store / "runs" / run_id / f"rank={rank}").glob("attempt=*/part-*.parquet"))
+    rows = [row_to_record(row) for part in parts for row in pq.read_table(part, partitioning=None).to_pylist()]
+    return sorted(r["step"] for r in rows)
+
+
+def parts_of(store: Path) -> list[str]:
+    return sorted(str(p.relative_to(store)) for p in (store / "runs").rglob("*.parquet"))
+
+
+def by_hand(path: Path, run_id: str, rank: int, steps: range, *, extra: str = "") -> None:
+    """Records as a rank writes them, one JSON line a step, with `extra` appended as written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as file:
+        for step in steps:
+            file.write(json.dumps({"schema_version": 1, "run_id": run_id, "rank": rank, "step": step,
+                                   "ts": 1.0, "grad_norm": 0.5}) + "\n")
+        file.write(extra)
+
+
+def captured(tmp_path: Path, run_id: str, steps: int) -> Path:
+    """Rank 0 of a run captured by `tensorquill.init` with no endpoint and closed: its records file, its manifest and
+    its end marker in tensorquill-out/, as a job on a compute node without a network leaves them."""
+    model = torch.nn.Linear(8, 1)
+    session = tensorquill.init(model, run_id=run_id, every=5, endpoint=None)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    for _ in range(steps):
+        optimizer.zero_grad()
+        model(torch.randn(4, 8)).pow(2).mean().backward()
+        optimizer.step()
+    session.close()
+    return tmp_path / "tensorquill-out" / f"{run_id}.rank0.jsonl"
+
+
+def lines_of(out: str, name: str) -> list[str]:
+    return [line for line in out.splitlines() if name in line]
+
+
+def test_a_folder_of_two_ranks_is_sent_whole_and_a_second_send_sends_nothing(tmp_path, monkeypatch):
+    for name in SENDER_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    rank0 = captured(tmp_path, "later", 30)
+    rank1 = tmp_path / "tensorquill-out" / "later.rank1.jsonl"
+    by_hand(rank1, "later", 1, range(30))  # no end marker beside it: a rank that does not look finished
+    store = tmp_path / "store"
+    server = Server(store)
+    try:
+        first = send(tmp_path, "--endpoint", server.endpoint)  # no path: the default folder, tensorquill-out
+        assert first.returncode == 0, first.stdout + first.stderr
+        [line0] = lines_of(first.stdout, rank0.name)
+        [line1] = lines_of(first.stdout, rank1.name)
+        assert "run later, rank 0" in line0 and "sent whole" in line0
+        assert "does not look finished" not in line0  # closed by session.close(): its end marker is there
+        assert "run later, rank 1" in line1 and "sent whole" in line1 and "does not look finished" in line1
+        assert "2 sent whole" in first.stdout.splitlines()[-1]
+        assert stored_steps(store, "later", 0) == [r["step"] for r in tensorquill.load_records(rank0)] == list(range(30))
+        assert stored_steps(store, "later", 1) == list(range(30))
+        # Rank 0's manifest goes with it, as a live run's does: the store has the run's project and name.
+        assert json.loads((store / "runs" / "later" / "run.json").read_text())["run_id"] == "later"
+        stored = parts_of(store)
+
+        again = send(tmp_path, "tensorquill-out", "--endpoint", server.endpoint)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert "already sent" in lines_of(again.stdout, rank0.name)[0]
+        assert "already sent" in lines_of(again.stdout, rank1.name)[0]
+        assert "2 already sent" in again.stdout.splitlines()[-1]
+        time.sleep(0.5)  # past the server's flush interval: a part written by the second send would be there
+        assert parts_of(store) == stored
+    finally:
+        assert server.terminate() == 0
+
+
+def test_a_file_with_a_line_left_out_is_not_confirmed_and_says_so(tmp_path):
+    path = tmp_path / "leftout.rank0.jsonl"
+    # A step past Int64: the sender cannot send its key, leaves the line out and counts it (left_out_lines).
+    by_hand(path, "leftout", 0, range(10), extra=json.dumps({"schema_version": 1, "run_id": "leftout", "rank": 0,
+                                                             "step": 2**63, "ts": 1.0}) + "\n")
+    by_hand(path, "leftout", 0, range(10, 20))
+    server = Server(tmp_path / "store")
+    try:
+        done = send(tmp_path, str(path), "--endpoint", server.endpoint)
+    finally:
+        assert server.terminate() == 0
+    assert done.returncode == 1, done.stdout + done.stderr
+    [line] = lines_of(done.stdout, path.name)
+    assert "not confirmed" in line and "1 line" in line and "left out" in line
+    assert "1 not confirmed" in done.stdout.splitlines()[-1]
+    assert stored_steps(tmp_path / "store", "leftout", 0) == list(range(20))
+
+
+def test_no_server_listening_is_exit_1_within_the_timeout(tmp_path):
+    path = tmp_path / "nobody.rank0.jsonl"
+    by_hand(path, "nobody", 0, range(5))
+    with socket.socket() as probe:  # a port nothing listens on once this socket is closed
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    started = time.monotonic()
+    done = send(tmp_path, str(path), "--endpoint", f"grpc://127.0.0.1:{port}", "--timeout", "2")
+    took = time.monotonic() - started
+    assert done.returncode == 1, done.stdout + done.stderr
+    [line] = lines_of(done.stdout, path.name)
+    assert "not confirmed" in line and "Traceback" not in done.stderr
+    # The timeout is per file; the rest is the interpreter starting and importing torch and pyarrow.
+    assert took < 2 + 20, took
+
+
+def test_a_gzip_records_file_is_sent_whole(tmp_path):
+    from tensorquill.sink import gzip_member
+
+    path = tmp_path / "zipped.rank0.jsonl.gz"
+    lines = [json.dumps({"schema_version": 1, "run_id": "zipped", "rank": 0, "step": s, "ts": 1.0}) + "\n"
+             for s in range(40)]
+    # Two members, as the sink writes one a flush.
+    path.write_bytes(gzip_member("".join(lines[:25]).encode()) + gzip_member("".join(lines[25:]).encode()))
+    server = Server(tmp_path / "store")
+    try:
+        done = send(tmp_path, str(path), "--endpoint", server.endpoint)
+    finally:
+        assert server.terminate() == 0
+    assert done.returncode == 0, done.stdout + done.stderr
+    [line] = lines_of(done.stdout, path.name)
+    assert "run zipped, rank 0" in line and "sent whole" in line
+    assert stored_steps(tmp_path / "store", "zipped", 0) == list(range(40))
+
+
+def test_a_last_line_cut_short_is_named_and_the_whole_lines_are_stored(tmp_path):
+    # A preempted job killed in the middle of a write: its last line has no newline, and no sender ever sends it.
+    path = tmp_path / "cut.rank0.jsonl"
+    by_hand(path, "cut", 0, range(12), extra='{"schema_version": 1, "run_id": "cut", "ra')
+    server = Server(tmp_path / "store")
+    try:
+        done = send(tmp_path, str(path), "--endpoint", server.endpoint, "--timeout", "10")
+    finally:
+        assert server.terminate() == 0
+    assert done.returncode == 1, done.stdout + done.stderr
+    [line] = lines_of(done.stdout, path.name)
+    assert "not confirmed" in line and "no newline" in line and "does not look finished" in line
+    assert stored_steps(tmp_path / "store", "cut", 0) == list(range(12))
