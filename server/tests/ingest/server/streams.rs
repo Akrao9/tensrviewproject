@@ -266,7 +266,7 @@ async fn a_heartbeat_names_the_phase_and_a_bad_one_is_refused() {
 /// L4. An offset is acknowledged only on the stream that sent it. A stream that ended in an error
 /// before its rows were stored left its offset held, and the next stream of the rank was told
 /// that offset (here 1,000, where it had sent 300). Two streams of one rank open at once are the
-/// same: each is told only its own offsets.
+/// same: each is told only its own offsets, and each its own (lane S2, Dec 5, 2026).
 #[tokio::test]
 async fn an_offset_is_acknowledged_only_on_the_stream_that_sent_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -290,8 +290,11 @@ async fn an_offset_is_acknowledged_only_on_the_stream_that_sent_it() {
     let mut second = open(&server, 1).await;
     second.send(batch(1, 10..15), 300).await;
     assert_eq!(second.finish().await, [300]);
-    // The first stream's rows were stored with the second's; it is told so once it sends again
-    // (a resend of rows the server has is acknowledged at once).
+    // The first stream's rows were stored with the second's, and the first, still open, is told its own offset
+    // then (lane S2, decided Dec 5, 2026: each open stream of a rank is owed its own offset; until then the second
+    // stream's batch dropped it, and the first was told only once it sent again). A resend of rows the server has
+    // is acknowledged at once, as before.
+    assert_eq!(first.ack().await, Ok(1000));
     first.send(batch(1, 0..10), 1000).await;
     assert_eq!(first.ack().await, Ok(1000));
     assert_eq!(first.finish().await, Vec::<i64>::new());

@@ -347,7 +347,17 @@ const RECENT: usize = 2;
 const LOOSE: u64 = u64::MAX;
 
 /// A rank's proof state, in its buffer: per attempt, the objects' proofs held, and the counts by batch with the
-/// attempts they touched.
+/// stream that sent each batch and the attempts they touched.
+///
+/// **Counts are kept per stream** (decided Dec 5, 2026, after the review of the joined tip): a batch's counts, and
+/// those of the replays it holds against the buffer, belong to the stream that sent it (`owners`), whenever they
+/// settle; an acknowledgement to a stream carries exactly the counts of that stream's batches taken whole, all of
+/// which its offset covers (an offset is acknowledged only once every row a stream sent before it is stored, so its
+/// batches' counts are settled by then); and a stream that ends forgets only its own counts not yet told
+/// ([`forget`]): its rows and findings are stored and recorded all the same, counted in no acknowledgement. Until
+/// then a batch of another stream forgot every count so far, while the offset later acknowledged to a stream still
+/// covered its earlier batches: two streams of one rank (a sender's old stream and its reconnect, or a live sender and
+/// a `send` of a copy of its file) left an honest complete send with rows no count accounted for.
 #[derive(Default)]
 pub(super) struct Proofs {
     attempts: HashMap<i64, AttemptProof>,
@@ -355,19 +365,23 @@ pub(super) struct Proofs {
     recent: VecDeque<Arc<Held>>,
     /// Counts by batch number, and whether that batch was taken whole.
     counts: Vec<(u64, Verdicts, bool)>,
+    /// The stream (`AckSender::id`) of each batch numbered and not yet acknowledged or forgotten.
+    owners: HashMap<u64, u64>,
     /// The batch being taken, and the last number given.
     current: Option<u64>,
     numbered: u64,
+    /// The attempts touched since the last acknowledgements were sent (all those of one flush name the same).
     touched: Vec<i64>,
     /// The lost race was said on stderr.
     lost_said: bool,
 }
 
 impl Proofs {
-    /// A batch begins to be taken: its number, under which it counts.
-    pub(super) fn begin(&mut self) -> u64 {
+    /// A batch of the stream `stream` begins to be taken: its number, under which it counts.
+    pub(super) fn begin(&mut self, stream: u64) -> u64 {
         self.numbered += 1;
         self.current = Some(self.numbered);
+        self.owners.insert(self.numbered, stream);
         self.numbered
     }
 
@@ -402,12 +416,6 @@ impl Proofs {
         }
     }
 
-    /// Forgets the verdicts held for an acknowledgement that will not be sent (its stream ended or another took it).
-    pub(super) fn forget_verdicts(&mut self) {
-        self.counts.retain(|(_, _, taken)| !taken);
-        self.touched.clear();
-    }
-
     fn touch(&mut self, attempt: i64) {
         if self.touched.last() != Some(&attempt) {
             self.touched.retain(|held| *held != attempt);
@@ -415,16 +423,26 @@ impl Proofs {
         }
     }
 
-    /// The keys an acknowledgement gains (contract point 7): `verdicts` (all seven counts of the batches taken since
-    /// the last acknowledgement) and `ledger`, the newest entry of the last attempt touched (null when it has none),
-    /// with `ledgers` by attempt when more than one was touched. Then the counts start again.
-    pub(super) fn acknowledged(&mut self, reply: &mut serde_json::Value) {
+    /// The keys an acknowledgement to the stream `stream` gains (contract point 7): `verdicts` (all seven counts of
+    /// that stream's batches taken since its last acknowledgement) and `ledger`, the newest entry of the last attempt
+    /// touched (null when it has none), with `ledgers` by attempt when more than one was touched. Then that stream's
+    /// counts start again; the attempts touched are let go by [`Proofs::acknowledgements_sent`], once every stream owed
+    /// one in the flush is told.
+    pub(super) fn acknowledged(&mut self, stream: u64, reply: &mut serde_json::Value) {
         let mut verdicts = Verdicts::default();
-        for (_, counts, taken) in &self.counts {
-            if *taken {
+        let owners = &self.owners;
+        let current = self.current;
+        self.counts.retain(|(batch, counts, taken)| {
+            let told = *taken && owners.get(batch) == Some(&stream);
+            if told {
                 verdicts.merge(counts);
             }
-        }
+            // A count of a batch no stream owns any more (none should be) is let go too, so none is kept for ever.
+            !told && owners.contains_key(batch)
+        });
+        // Every batch of the stream but the one being taken is covered by the offset told, and settled.
+        self.owners
+            .retain(|batch, owner| *owner != stream || current == Some(*batch));
         reply["verdicts"] = verdicts.to_json();
         let entry = |attempt: &i64| {
             self.attempts
@@ -441,7 +459,11 @@ impl Proofs {
                 .collect();
             reply["ledgers"] = serde_json::Value::Object(ledgers);
         }
-        self.forget_verdicts();
+    }
+
+    /// The acknowledgements of one flush are sent: the attempts touched start again.
+    pub(super) fn acknowledgements_sent(&mut self) {
+        self.touched.clear();
     }
 
     #[cfg(test)]
@@ -455,18 +477,34 @@ impl Proofs {
     }
 }
 
-/// The verdicts held for an acknowledgement that will not be sent (its stream ended, or another stream took the rank)
-/// are forgotten, and the rows waiting in the buffer, and the replays held with them, will be recorded but counted
-/// in no acknowledgement: the offsets that covered them were another stream's, whose sender sends them again and has
-/// them judged then (so a record is never counted both stored and replayed).
-pub(super) fn forget(buffer: &mut RankBuffer) {
-    buffer.proofs.forget_verdicts();
+/// The stream `stream` ended before what it sent was acknowledged: its counts not told are forgotten, and its rows
+/// waiting in the buffer, and the replays it holds against the buffer, will be stored and recorded (findings and all)
+/// but counted in no acknowledgement, since no offset of that stream will be told; its sender sends them again and has
+/// them judged then (so a record is never counted both stored and replayed). Other streams' counts are kept.
+pub(super) fn forget(buffer: &mut RankBuffer, stream: u64) {
+    let proofs = &mut buffer.proofs;
+    let current = proofs.current;
+    let mine: HashSet<u64> = proofs
+        .owners
+        .iter()
+        .filter(|(batch, owner)| **owner == stream && current != Some(**batch))
+        .map(|(batch, _)| *batch)
+        .collect();
+    if mine.is_empty() {
+        return;
+    }
+    proofs.counts.retain(|(batch, _, _)| !mine.contains(batch));
+    proofs.owners.retain(|batch, _| !mine.contains(batch));
     for buffered in [&mut buffer.buffered, &mut buffer.scalars.buffered] {
         for info in &mut buffered.batches {
-            info.batch = 0;
+            if mine.contains(&info.batch) {
+                info.batch = 0;
+            }
         }
         for held in &mut buffered.held {
-            held.batch = 0;
+            if mine.contains(&held.batch) {
+                held.batch = 0;
+            }
         }
     }
 }
@@ -479,6 +517,7 @@ pub(super) fn abandon(buffer: &mut RankBuffer) -> usize {
         return 0;
     };
     buffer.proofs.counts.retain(|(number, _, _)| *number != batch);
+    buffer.proofs.owners.remove(&batch);
     let mut released = 0;
     for buffered in [&mut buffer.buffered, &mut buffer.scalars.buffered] {
         released += buffered
@@ -1769,15 +1808,15 @@ mod tests {
     #[test]
     fn a_batch_that_fails_partway_leaves_no_count_and_a_batch_taken_whole_is_acknowledged() {
         let mut proofs = Proofs::default();
-        let first = proofs.begin();
+        let first = proofs.begin(1);
         proofs.count(first, Verdict::Stored, 5);
         proofs.commit();
-        let failed = proofs.begin();
+        let failed = proofs.begin(1);
         proofs.count(failed, Verdict::Replayed, 3);
         proofs.current = None;
         proofs.counts.retain(|(number, _, _)| *number != failed);
         let mut reply = serde_json::json!({});
-        proofs.acknowledged(&mut reply);
+        proofs.acknowledged(1, &mut reply);
         assert_eq!(reply["verdicts"]["stored"], 5);
         assert_eq!(reply["verdicts"]["replayed"], 0);
         assert_eq!(reply["verdicts"]["dropped"], 0);

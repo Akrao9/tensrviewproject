@@ -627,6 +627,8 @@ impl KeepaliveSlot {
 /// The response of one `DoPut` stream, and the tally of what was acknowledged on it.
 #[derive(Clone)]
 struct AckSender {
+    /// The stream's own number, under which its batches' counts are kept (`proving::Proofs`).
+    id: u64,
     responses: mpsc::UnboundedSender<Result<PutResult, Status>>,
     keepalive: Arc<KeepaliveSlot>,
     tally: Arc<StreamTally>,
@@ -635,6 +637,15 @@ struct AckSender {
     /// not hold its run from being let go of; its next batch is taken as a stream's next batch is. False
     /// for a stream, whose end lets it go (`Ingest::detach`), as before.
     idle_release: bool,
+}
+
+/// The next `AckSender::id`.
+static NEXT_ACK: AtomicU64 = AtomicU64::new(1);
+
+/// An offset owed to one stream of a rank: acknowledged once every row the stream sent before it is stored.
+struct Owed {
+    ack: AckSender,
+    offset: Option<i64>,
 }
 
 impl AckSender {
@@ -721,10 +732,11 @@ struct RankBuffer {
     min_step: i64,
     max_step: i64,
     since: Option<Instant>,
-    /// The sender's file offset covered once everything buffered is stored.
-    pending_offset: Option<i64>,
-    /// The open stream to acknowledge on.
-    ack: Option<AckSender>,
+    /// The open streams of the rank that sent a batch, each with the file offset it is owed once everything
+    /// buffered is stored, the stream that sent a batch last at the end. Each stream is told only its own offset,
+    /// with its own batches' counts (decided Dec 5, 2026; until then the rank held one stream, and a batch of
+    /// another took it: the offset owed to the first was dropped, and the counts so far forgotten).
+    owed: Vec<Owed>,
     /// Set when writing the buffer as a part failed. A `PUT` that reports failure may have
     /// stored the object (a timeout after the store committed it), so the buffer takes no more
     /// rows until a write of it succeeds: the retry is then the same part under the same name,
@@ -1478,14 +1490,10 @@ impl Ingest {
         // alone (no read of the store): a lookup in the watchdog's ranks and in `let_go`, never for a
         // stream's batch.
         let let_go = ack.idle_release && self.remembered_let_go(key);
-        // The verdicts held for an acknowledgement on another stream go with that stream's offset (below): they
-        // were another sender's. Forgotten before this batch's are counted.
-        if !question && !buffer.ack.as_ref().is_some_and(|held| held.same_channel(ack)) {
-            proving::forget(&mut buffer);
-        }
-        // The batch counts under its own number until it is taken whole (`proving::Proofs`); first its rows dropped.
+        // The batch counts under its own number, and its stream's, until it is taken whole (`proving::Proofs`); the
+        // counts of another stream's batches stay that stream's. First its rows dropped.
         if !question {
-            buffer.proofs.begin();
+            buffer.proofs.begin(ack.id);
             // The attempt a version 3 batch's dropped rows are recorded under (decided Dec 5, 2026): the one its
             // sender names, else its rows', else the one the rank's rows are stored under; with none known, a batch
             // that has a row to record is refused rather than filed under a made-up one.
@@ -1659,19 +1667,24 @@ impl Ingest {
         // bytes from byte 0 and the sender could not confirm it.)
         if question {
             let mut reply = self.acknowledgement(0);
-            proving::Proofs::default().acknowledged(&mut reply);
+            proving::Proofs::default().acknowledged(ack.id, &mut reply);
             ack.acknowledge(0, put_result(&reply));
             return Ok(());
         }
-        // An offset is acknowledged only on the stream that sent it. One held for another stream
-        // (one that ended before its rows were stored, or one of the same rank still open) is not
-        // this stream's to be told: its rows are stored all the same, and that sender learns of
-        // them when it sends again (L4; until Nov 19, 2026 the highest of both was sent here).
-        if !buffer.ack.as_ref().is_some_and(|held| held.same_channel(ack)) {
-            buffer.pending_offset = None;
-        }
-        buffer.ack = Some(ack.clone());
-        buffer.pending_offset = Some(end_byte_offset.max(buffer.pending_offset.unwrap_or(0)));
+        // An offset is acknowledged only on the stream that sent it (L4; until Nov 19, 2026 the highest of both was
+        // sent here), and each open stream of the rank is owed its own (decided Dec 5, 2026: until then a batch of
+        // another stream dropped the offset owed to the first, whose sender learnt of its rows only by sending them
+        // again). A stream that ended is owed nothing (`detach`).
+        let at = buffer.owed.iter().position(|owed| owed.ack.same_channel(ack));
+        let mut owed = match at {
+            Some(at) => buffer.owed.remove(at),
+            None => Owed {
+                ack: ack.clone(),
+                offset: None,
+            },
+        };
+        owed.offset = Some(end_byte_offset.max(owed.offset.unwrap_or(0)));
+        buffer.owed.push(owed);
         // Rows held against the buffer count toward the flush by size (decided Dec 5, 2026).
         if buffer.batches.is_empty() || buffer.rows + proving::held_rows(&buffer) >= self.config.flush_steps {
             self.flush(key, &mut buffer).await?;
@@ -2105,10 +2118,13 @@ impl Ingest {
         self.flush_scalars(key, buffer).await?;
         // Then the ledger of each attempt (contract point 8), and only then the acknowledgement.
         self.append_ledgers(key, &mut buffer.proofs).await?;
-        if let (Some(offset), Some(ack)) = (buffer.pending_offset.take(), &buffer.ack) {
+        // Each stream owed an offset is told it, with its own batches' counts, the stream that sent last told last.
+        let mut owed = std::mem::take(&mut buffer.owed);
+        for stream in &mut owed {
+            let Some(offset) = stream.offset.take() else { continue };
             let mut reply = self.acknowledgement(offset);
-            buffer.proofs.acknowledged(&mut reply);
-            ack.acknowledge(offset, put_result(&reply));
+            buffer.proofs.acknowledged(stream.ack.id, &mut reply);
+            stream.ack.acknowledge(offset, put_result(&reply));
             buffer.acknowledged = Some(offset);
             if buffer
                 .unacknowledged
@@ -2118,15 +2134,12 @@ impl Ingest {
                 buffer.unacknowledged = None;
             }
         }
+        buffer.proofs.acknowledgements_sent();
         // An idle folder's rows let go of the buffer once nothing they sent waits (round 3 of lane FR-4):
         // a field cleared under the lock already held, so the acknowledgement path holds it no longer.
-        if buffer.ack.as_ref().is_some_and(|ack| ack.idle_release)
-            && buffer.pending_offset.is_none()
-            && buffer.batches.is_empty()
-            && buffer.scalars.batches.is_empty()
-        {
-            buffer.ack = None;
-        }
+        let idle = buffer.batches.is_empty() && buffer.scalars.batches.is_empty();
+        owed.retain(|stream| !(stream.ack.idle_release && stream.offset.is_none() && idle));
+        buffer.owed = owed;
         Ok(())
     }
 
@@ -2285,11 +2298,11 @@ impl Ingest {
     async fn detach(&self, key: &Key, ack: &AckSender) {
         let buffer = self.buffer(key);
         let mut buffer = self.hold(&buffer).await;
-        if buffer.ack.as_ref().is_some_and(|held| held.same_channel(ack)) {
-            buffer.ack = None;
-            buffer.pending_offset = None;
-            proving::forget(&mut buffer);
+        if let Some(at) = buffer.owed.iter().position(|owed| owed.ack.same_channel(ack)) {
+            buffer.owed.remove(at);
         }
+        // Its counts not told go (another stream's stay); its rows waiting are stored and recorded, uncounted.
+        proving::forget(&mut buffer, ack.id);
     }
 
     async fn run_stream(
@@ -3040,6 +3053,7 @@ impl Ingest {
             ingest: self.clone(),
             key,
             ack: AckSender {
+                id: NEXT_ACK.fetch_add(1, Ordering::SeqCst),
                 responses,
                 keepalive: Arc::default(),
                 tally: Arc::new(StreamTally {
@@ -3497,11 +3511,7 @@ fn buffer_busy(buffer: &Arc<tokio::sync::Mutex<RankBuffer>>) -> bool {
     let Ok(held) = buffer.try_lock() else {
         return true;
     };
-    !held.batches.is_empty()
-        || !held.scalars.batches.is_empty()
-        || held.pending_offset.is_some()
-        || held.ack.is_some()
-        || held.sealed
+    !held.batches.is_empty() || !held.scalars.batches.is_empty() || !held.owed.is_empty() || held.sealed
 }
 
 /// A run pinned in what is remembered of the runs let go of ([`Ingest::pinned`]), until dropped.
@@ -4645,6 +4655,7 @@ impl FlightService for IngestService {
             held: response_held.clone(),
         };
         let ack = AckSender {
+            id: NEXT_ACK.fetch_add(1, Ordering::SeqCst),
             responses,
             keepalive,
             tally: Arc::new(StreamTally {
