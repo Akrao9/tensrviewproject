@@ -253,9 +253,11 @@ def test_a_folder_made_before_the_file_failed_to_open_is_removed(place, monkeypa
     assert Path(session._sink.path) == temp / "tensorquill-out" / NAME and len(said) == 1, said
 
 
-def test_a_rejected_init_after_a_fall_back_leaves_no_folder_it_made(place, monkeypatch):
+def test_a_rejected_init_after_a_fall_back_keeps_the_folder_and_removes_its_empty_file(place, monkeypatch):
     """`init` undoes what it opened when a later step raises (here the stream's attach, made to raise): the
-    fall back folder this call made is removed with the empty file in it."""
+    empty records file it made goes, and the fall back folder stays, at 0700 and empty. The folder is never
+    removed: another rank may have checked it and be about to open its own file in it, and a removal there
+    would let that open make the folder again at the umask's mode (the review of 80221cfa)."""
     work, temp = place
     import tensorquill.flight as flight
 
@@ -266,7 +268,8 @@ def test_a_rejected_init_after_a_fall_back_leaves_no_folder_it_made(place, monke
     with denied(work, 0o555):
         session, said, error = _run()
     assert isinstance(error, ValueError) and session is None
-    assert not (temp / "tensorquill-out").exists(), _files(temp)
+    assert (temp / "tensorquill-out").is_dir() and _files(temp) == [], _files(temp)
+    assert stat.S_IMODE((temp / "tensorquill-out").stat().st_mode) == 0o700
 
 
 def test_the_warnings_point_at_the_line_that_called_init(place):
@@ -283,6 +286,106 @@ def test_the_warnings_point_at_the_line_that_called_init(place):
     ours = [w for w in said if "tensorquill" in str(w.message).lower()]
     assert len(ours) == 2, [str(w.message) for w in ours]
     assert [w.filename for w in ours] == [__file__, __file__], [(w.filename, str(w.message)) for w in ours]
+
+
+def test_an_error_at_opening_that_is_not_a_permission_raises_as_before(place, monkeypatch):
+    """Only a permission or a read-only file system falls back: another error opening the first file (here
+    ENOSPC, simulated at the open) is raised out of `init`, as before this lane, and nothing goes to the
+    temporary folder."""
+    work, temp = place
+    real = _sink.JsonlSink._open
+
+    def full(self, path):
+        if os.path.abspath(path).startswith(str(work)):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+        return real(self, path)
+
+    monkeypatch.setattr(_sink.JsonlSink, "_open", full)
+    session, said, error = _run()
+    assert isinstance(error, OSError) and error.errno == errno.ENOSPC, error
+    assert not (temp / "tensorquill-out").exists()
+
+
+def test_with_an_endpoint_and_both_folders_unwritable_init_attaches_nothing(place, monkeypatch):
+    """With TENSORQUILL_ENDPOINT set there is no records file to stream once both places fail: `init` returns a
+    stopped session, starts no sender and raises nothing (`flight.attach` refuses a sink with no file)."""
+    work, temp = place
+    monkeypatch.setenv("TENSORQUILL_ENDPOINT", "grpc://127.0.0.1:9")
+    (temp / "tensorquill-out").mkdir(mode=0o700)
+    with denied(work, 0o555), denied(temp / "tensorquill-out", 0o500):
+        session, said, error = _run()
+    assert error is None, f"init raised {error!r}"
+    assert session._stopped and type(session._sink) is tensorquill.MemorySink
+    assert len(said) == 1 and "stopped capturing" in said[0], said
+
+
+def test_the_records_file_under_the_fall_back_is_for_this_user_alone(place):
+    """Whatever the umask, the records file made under the fall back is 0600 (the folder is 0700 too)."""
+    work, temp = place
+    old = os.umask(0o022)
+    try:
+        with denied(work, 0o555):
+            session, said, error = _run()
+    finally:
+        os.umask(old)
+    assert error is None
+    assert stat.S_IMODE(Path(session._sink.path).stat().st_mode) == 0o600
+
+
+def test_a_fall_back_folder_made_again_between_its_check_and_the_open_is_not_written_into(place, monkeypatch):
+    """The race the review of 80221cfa read: the folder is checked, then removed (by another process's undo, as
+    80221cfa did) before the open, whose mkdir makes it again at the umask's mode (0755 here). Simulated by
+    removing the folder right after the check. The folder is checked again once the file is open; one that is
+    no longer this user's alone is not written into: capture stops with one warning, the empty file goes."""
+    work, temp = place
+    real = capture.fallback_folder
+
+    def removed_after_the_check():
+        folder, made = real()
+        folder.rmdir()
+        return folder, made
+
+    monkeypatch.setattr(capture, "fallback_folder", removed_after_the_check)
+    old = os.umask(0o022)
+    try:
+        with denied(work, 0o555):
+            session, said, error = _run()
+    finally:
+        os.umask(old)
+    assert error is None, f"init raised {error!r}"
+    assert session._stopped and type(session._sink) is tensorquill.MemorySink
+    assert len(said) == 1 and "stopped capturing" in said[0], said
+    assert _files(temp) == [], _files(temp)
+
+
+def test_a_temporary_folder_every_user_can_write_without_the_sticky_bit_is_not_used(place):
+    """In a folder every user can write and that has no sticky bit, any user can rename or remove another's
+    folder: no fall back is made there. One warning that says so, capture stopped, nothing raised."""
+    work, temp = place
+    temp.chmod(0o777)
+    try:
+        with denied(work, 0o555):
+            session, said, error = _run()
+    finally:
+        temp.chmod(0o700)
+    assert error is None, f"init raised {error!r}"
+    assert session._stopped and len(said) == 1 and "sticky" in said[0], said
+    assert _files(temp) == [] and not (temp / "tensorquill-out").exists()
+
+
+def test_a_temporary_folder_with_the_sticky_bit_is_used(place):
+    """/tmp's usual mode, 1777: the fall back is made there."""
+    work, temp = place
+    temp.chmod(0o1777)
+    if not stat.S_IMODE(temp.stat().st_mode) & stat.S_ISVTX:
+        pytest.skip("the sticky bit could not be set on a folder here")
+    try:
+        with denied(work, 0o555):
+            session, said, error = _run()
+    finally:
+        temp.chmod(0o700)
+    assert error is None and Path(session._sink.path) == temp / "tensorquill-out" / NAME
+    assert len(said) == 1, said
 
 
 def test_a_writable_output_folder_is_used_as_before(place):
