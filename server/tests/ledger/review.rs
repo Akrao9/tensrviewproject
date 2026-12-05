@@ -410,6 +410,87 @@ async fn two_hundred_fifty_seven_entries_from_one_checkpoint_are_an_error_naming
     assert!(error.contains(entry_path(257).as_ref()), "{error}");
 }
 
+/// 600 real parts, one entry each, then one more part with no entry: the orphan is found by walking `prev` past
+/// the older checkpoints, marked adopted, and none once an entry lists it. The listing `orphans` makes names the
+/// attempt's objects, not the ledger's 600 entries.
+#[tokio::test]
+async fn an_orphan_behind_several_checkpoints_is_found_by_walking_prev() {
+    let double = Double::memory();
+    let storage = storage(double.clone());
+    let mut ledger = open(&storage, "a").await.unwrap();
+    for i in 0..600i64 {
+        let created = storage
+            .create_part("r", 0, 1, &[part_batch(1, &[i], &[1.0])], i, i)
+            .await
+            .unwrap();
+        let file = FileEntry {
+            key: created.location.filename().unwrap().to_string(),
+            kind: FileKind::Part,
+            first: i,
+            last: i,
+            rows: created.rows,
+            bytes: created.bytes,
+            hashed: created.hashed,
+            adopted: false,
+        };
+        ledger
+            .append(Additions {
+                files: vec![file],
+                ..Additions::default()
+            })
+            .await
+            .unwrap();
+    }
+    assert!(ledger.state().prev.is_some(), "more than one checkpoint");
+    assert!(ledger.orphans().await.unwrap().is_empty());
+    storage
+        .write_part("r", 0, 1, &[part_batch(1, &[600], &[1.0])], 600, 600)
+        .await
+        .unwrap();
+    double.knobs.listed.store(0, Ordering::SeqCst);
+    let orphans = ledger.orphans().await.unwrap();
+    let listed = double.knobs.listed.load(Ordering::SeqCst);
+    assert!(listed <= 601 + 1, "{listed} objects listed for 601 parts");
+    assert_eq!(orphans.len(), 1, "{orphans:?}");
+    assert_eq!(orphans[0].key, "part-00000600-00000600.parquet");
+    assert!(orphans[0].adopted);
+    ledger
+        .append(Additions {
+            files: orphans,
+            ..Additions::default()
+        })
+        .await
+        .unwrap();
+    assert!(ledger.orphans().await.unwrap().is_empty());
+    assert!(open(&storage, "b").await.unwrap().orphans().await.unwrap().is_empty());
+}
+
+/// A missing `prev` reached by the walk itself: opened from the newest checkpoint, whose listing does not show the
+/// hole, `all_files` names the missing checkpoint.
+#[tokio::test]
+async fn a_missing_prev_found_by_the_walk_is_an_error_naming_it() {
+    let double = Double::memory();
+    let storage = storage(double.clone());
+    let mut ledger = open(&storage, "a").await.unwrap();
+    for i in 0..600 {
+        ledger.append(one_part(i)).await.unwrap();
+    }
+    let (newest, prev) = (ledger.state().checkpoint, ledger.state().prev.unwrap());
+    double.inner.delete(&entry_path(prev)).await.unwrap();
+    let reopened = Ledger::open(&storage, "r", 0, 1, writer("b"), Some(newest))
+        .await
+        .unwrap();
+    let error = match reopened.all_files().await {
+        Err(error) => error.to_string(),
+        Ok(stream) => stream
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("a missing prev is an error")
+            .to_string(),
+    };
+    assert!(error.contains(entry_path(prev).as_ref()), "{error}");
+}
+
 /// A part of a store from before the ledger, and an orphan, are marked adopted and make no receipt or unplaced
 /// range; a file written through an entry carries no mark.
 #[tokio::test]

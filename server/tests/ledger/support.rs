@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
-use futures::{FutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -40,6 +40,8 @@ pub struct Knobs {
     pub land_then_fail: AtomicUsize,
     pub only_paths_with: std::sync::Mutex<String>,
     pub puts: AtomicUsize,
+    /// Objects returned by listings (`list`, `list_with_offset` and the objects of `list_with_delimiter`).
+    pub listed: AtomicUsize,
     /// Reads of objects (whole or ranges, not a `head`) and the bytes they returned.
     pub gets: AtomicUsize,
     pub got_bytes: AtomicU64,
@@ -210,7 +212,13 @@ impl ObjectStore for Double {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let knobs = self.knobs.clone();
+        self.inner
+            .list(prefix)
+            .inspect_ok(move |_| {
+                knobs.listed.fetch_add(1, Ordering::SeqCst);
+            })
+            .boxed()
     }
 
     fn list_with_offset(
@@ -218,7 +226,13 @@ impl ObjectStore for Double {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        let knobs = self.knobs.clone();
+        self.inner
+            .list_with_offset(prefix, offset)
+            .inspect_ok(move |_| {
+                knobs.listed.fetch_add(1, Ordering::SeqCst);
+            })
+            .boxed()
     }
 
     fn list_with_delimiter<'life0, 'life1, 'async_trait>(
@@ -230,7 +244,12 @@ impl ObjectStore for Double {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        self.inner.list_with_delimiter(prefix)
+        async move {
+            let listing = self.inner.list_with_delimiter(prefix).await?;
+            self.knobs.listed.fetch_add(listing.objects.len(), Ordering::SeqCst);
+            Ok(listing)
+        }
+        .boxed()
     }
 
     fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
