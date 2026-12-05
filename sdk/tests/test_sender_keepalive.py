@@ -91,7 +91,8 @@ def test_two_keepalives_with_no_answer_open_the_stream_again(tmp_path, capfd):
         sender = _sender(path, server.endpoint, keepalive_seconds=1)
         _wait(lambda: sender.acked_offset == path.stat().st_size)
         _wait(lambda: server.streams >= 2)
-        acked = sender.acked_offset
+        # The offset file, not acked_offset: a new stream reads 0 there until the server has named its store.
+        acked = json.loads(flight.offset_path(path).read_text())["offset"]
         _wait(lambda: 2 in server.keepalive_streams)
         assert sender.close(timeout=10) is True
     first = [k for k, s in zip(server.keepalives, server.keepalive_streams) if s == 1]
@@ -177,3 +178,30 @@ def test_a_dead_stream_is_let_go_three_intervals_after_the_last_write(tmp_path):
         took = time.monotonic() - acked
         assert sender.close(timeout=10) is True
     assert 2.5 <= took <= 3 + flight.CALL_END_SECONDS + 1.0, took
+
+
+def test_a_late_answer_inside_the_keepalive_window_keeps_the_stream(tmp_path):
+    """The data's answer comes 1.5 s late at an interval of 1 s: after the first keep-alive and before the second is
+    judged, so it counts as alive and the stream stays the one stream."""
+    path = _file(tmp_path)
+    with _Serving(ProofServer()) as server:
+        server.delay = 1.5
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
+        _wait(lambda: sender.acked_offset == path.stat().st_size)
+        time.sleep(2.5)
+        assert sender.close(timeout=10) is True
+    assert server.streams == 1 and sender.keepalives_sent >= 1
+
+
+def test_an_answer_later_than_the_keepalive_window_ends_the_stream_once(tmp_path):
+    """The first answer comes 3.5 s late at an interval of 1 s: two keep-alives go unanswered first, so the stream is
+    let go once; the next stream, answered at once, sends the file again and the late answer changes nothing."""
+    path = _file(tmp_path)
+    with _Serving(ProofServer()) as server:
+        server.delay = 3.5
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
+        _wait(lambda: server.streams >= 2)
+        server.delay = 0.0
+        _wait(lambda: sender.acked_offset == path.stat().st_size)
+        assert sender.close(timeout=10) is True
+    assert server.streams == 2 and server.problems == []

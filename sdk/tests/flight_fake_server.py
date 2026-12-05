@@ -178,6 +178,7 @@ class ProofServer(flight.FlightServerBase):
         self.refused_versions = []
         self.refused = []  # what was refused, as text
         self.questions = 0
+        self.asked = []  # the store questions' metadata
         self.streams = 0
         self.problems = []
         self.held = {}
@@ -263,6 +264,7 @@ class ProofServer(flight.FlightServerBase):
                 else:
                     with self.lock:
                         self.questions += 1
+                        self.asked.append(metadata)
                     answer = {"end_byte_offset": 0, "store_id": self.store_id}
                 writer.write(pa.py_buffer(json.dumps(answer).encode()))
                 continue

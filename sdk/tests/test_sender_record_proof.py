@@ -487,3 +487,25 @@ def test_every_empty_batch_names_its_start_and_the_stand_in_refuses_one_that_nam
                                       "max_step": None, "end_byte_offset": 5, "rank_end": flight.CLOSED_END}, empty)
         assert "names no start_byte_offset" in text
     assert server.questions == 1
+
+
+def test_an_empty_batch_as_a_streams_first_message_names_its_start(tmp_path):
+    """Wire detail (a) of the server's second round (Dec 5, 2026): the store question that opens a resumed stream,
+    and a keep-alive that opens a stream with nothing to send, each name start_byte_offset equal to their end."""
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(step(0))
+    with _Serving(ProofServer()) as server:
+        assert _sender(path, server.endpoint).close(timeout=20) is True
+        assert _sender(path, server.endpoint).close(timeout=20) is True  # resumed: the question comes first
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        quiet = empty / "r.rank0.jsonl"
+        quiet.write_bytes(b"")
+        sender = _sender(quiet, server.endpoint, keepalive_seconds=1)
+        deadline = time.monotonic() + 10
+        while not server.keepalives:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        sender.close(timeout=5)
+    assert [(m["start_byte_offset"], m["end_byte_offset"]) for m in server.asked] == [(0, 0)]
+    assert (server.keepalives[0]["start_byte_offset"], server.keepalives[0]["end_byte_offset"]) == (0, 0)
