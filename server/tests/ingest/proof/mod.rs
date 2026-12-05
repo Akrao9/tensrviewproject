@@ -10,6 +10,7 @@ mod review5;
 mod review6;
 mod round3;
 mod round4;
+mod round6;
 mod row_comparison;
 mod shared_cases;
 mod streams;

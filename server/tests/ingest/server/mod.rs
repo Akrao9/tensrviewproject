@@ -422,6 +422,11 @@ mod store {
         /// While set, a folder's listing (`list_with_delimiter`) leaves out its part and scalars objects, as a listing
         /// that passes over what it cannot stat does (lane S2, round 5, Dec 5, 2026); reads of each object still work.
         pub short_listings: AtomicBool,
+        /// Object names every listing (`list` and `list_with_delimiter`) leaves out, as LocalFileSystem's walk passes
+        /// over what it cannot stat (lane S2, round 6, Dec 5, 2026); a read or HEAD of each still works.
+        pub hidden: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// HEAD requests (a get with `head` set), counted apart from reads.
+        pub heads: AtomicUsize,
         /// Whole-object reads in progress, and the most at once.
         pub gets_in_flight: AtomicUsize,
         pub max_gets_in_flight: AtomicUsize,
@@ -597,6 +602,9 @@ mod store {
             Self: 'async_trait,
         {
             async move {
+                if options.head {
+                    self.knobs.heads.fetch_add(1, Ordering::SeqCst);
+                }
                 if location.as_ref() == "store.json" {
                     self.knobs.store_id_gets.fetch_add(1, Ordering::SeqCst);
                     return self.inner.get_opts(location, options).await;
@@ -643,7 +651,14 @@ mod store {
 
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.knobs.lists.fetch_add(1, Ordering::SeqCst);
-            self.inner.list(prefix)
+            let hidden = self.knobs.hidden.lock().unwrap().clone();
+            futures::StreamExt::boxed(futures::StreamExt::filter(self.inner.list(prefix), move |listed| {
+                let keep = match listed {
+                    Ok(meta) => !hidden.contains(meta.location.filename().unwrap_or_default()),
+                    Err(_) => true,
+                };
+                futures::future::ready(keep)
+            }))
         }
 
         fn list_with_delimiter<'life0, 'life1, 'async_trait>(
@@ -659,6 +674,10 @@ mod store {
                 self.knobs.lists.fetch_add(1, Ordering::SeqCst);
                 self.wait().await;
                 let mut listed = self.inner.list_with_delimiter(prefix).await?;
+                let hidden = self.knobs.hidden.lock().unwrap().clone();
+                listed
+                    .objects
+                    .retain(|object| !hidden.contains(object.location.filename().unwrap_or_default()));
                 if self.knobs.short_listings.load(Ordering::SeqCst) {
                     listed.objects.retain(|object| {
                         let name = object.location.filename().unwrap_or_default();
@@ -721,6 +740,7 @@ mod reports;
 mod review6_store;
 mod round3_store;
 mod round5_store;
+mod round6_store;
 mod store_writes;
 mod streams;
 mod watchdog;
