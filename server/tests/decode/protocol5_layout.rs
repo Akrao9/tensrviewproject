@@ -373,22 +373,23 @@ async fn the_refusal_of_an_unread_metadata_version_is_the_shared_fixtures_text()
 }
 
 /// Section 3: a protocol 5 server takes batch metadata versions 1 and 2, and refuses any other with
-/// `INVALID_ARGUMENT` naming both versions it reads, before storing or acknowledging anything. Fails
-/// on the base (`5c286ed`): version 2 is refused, "this server reads version 1" (D6).
+/// `INVALID_ARGUMENT` naming the versions it reads, before storing or acknowledging anything. Fails
+/// on the base (`5c286ed`): version 2 is refused, "this server reads version 1" (D6). Since lane S2 (Dec 2026) it
+/// reads version 3 too (the proof's, held by `server/tests/ingest/proof/`), and 4 is the first it refuses.
 #[tokio::test]
 async fn batch_metadata_versions_1_and_2_are_taken_and_any_other_is_refused_naming_both() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
     assert_eq!(send_one(&server, batch_v4(0..5, 1), 1, 100).await.unwrap(), 100);
     assert_eq!(send_one(&server, batch_v5(5..10, 2), 2, 200).await.unwrap(), 200);
-    for version in [0, 3, 5, -1] {
+    for version in [0, 4, 5, -1] {
         let refused = send_one(&server, batch_v5(10..15, 2), version, 300)
             .await
             .expect_err("refused");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
         assert_eq!(
             refused.message(),
-            format!("schema_version {version} is not supported; this server reads versions 1 and 2")
+            format!("schema_version {version} is not supported; this server reads versions 1, 2 and 3")
         );
     }
     let stored: Vec<i64> = parts(dir.path())

@@ -110,8 +110,10 @@ def test_the_server_keeps_one_row_version_list_read_by_ingest():
     assert "STORED_ROW_VERSIONS" not in ingest
     # What ingest stores (RS10): the versions its batch's metadata version allows, from the one table
     # (the owner's decision of Nov 25, 2026: 0 and 1 under metadata 1, the whole list under 2).
-    assert "pub const ROW_VERSIONS: [(i64, &[i32]); 2]" in ingest
+    # Metadata 3 (the proof's, lane S2, Dec 2026) allows what 2 does.
+    assert "pub const ROW_VERSIONS: [(i64, &[i32]); 3]" in ingest
     assert "(SCHEMA_VERSIONS[1], &SUPPORTED_ROW_VERSIONS)," in ingest
+    assert "(SCHEMA_VERSIONS[2], &SUPPORTED_ROW_VERSIONS)," in ingest
     assert "!readable.contains(" in ingest
 
 
@@ -139,7 +141,7 @@ def test_the_sender_of_this_package_says_an_older_server_reads_its_versions():
     stand_in = SimpleNamespace(endpoint="grpc://host:50051", path=Path("run.rank0.jsonl"), _life={})
     singular = str(flight.FlightSender._older(stand_in, ConnectionError(REFUSAL["protocol_4_server"]["text"])))
     assert "It reads batch schema_version 1 and this tensorquill sends version 2" in singular
-    plural = REFUSAL["this_server"]["text"].replace("schema_version 3 ", "schema_version 2 ").replace("1 and 2", "1 and 3")
+    plural = REFUSAL["this_server"]["text"].replace("schema_version 4 ", "schema_version 2 ").replace("1, 2 and 3", "1 and 3")
     said = str(flight.FlightSender._older(stand_in, ConnectionError(plural)))
     assert "It reads batch schema_versions 1 and 3 and this tensorquill sends version 2" in said
 
@@ -430,9 +432,11 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     assert "of version 2 that is not a whole scalar-only record" in record[2]
     # What the server takes and stores, as `ingest.rs` has it.
     ingest = server_source("ingest.rs")
-    assert "pub const SCHEMA_VERSIONS: [i64; 2] = [1, 2];" in ingest
+    # Since lane S2 (Dec 2026) the server reads metadata version 3 too, the proof's; the README's table is the
+    # coordinator's to change, and is read here as it stands.
+    assert "pub const SCHEMA_VERSIONS: [i64; 3] = [1, 2, crate::proof::PROOF_SCHEMA_VERSION];" in ingest
     assert "the server takes 1 and 2" in metadata[1]
-    assert "this server reads versions 1 and 2" in ingest and "this server reads versions 1 and 2" in metadata[2]
+    assert "this server reads versions 1, 2 and 3" in ingest and "this server reads versions 1 and 2" in metadata[2]
     assert "the server stores 0, 1 and 2" in row[1]
     assert "`unsupported_schema_version`" in row[2] and "detect" not in row[2]
 
