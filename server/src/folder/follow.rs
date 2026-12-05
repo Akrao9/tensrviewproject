@@ -654,6 +654,7 @@ fn with_proof(
     row_lines: &[usize],
     places: &[LinePlace],
     given: &[usize],
+    empty: &[(u64, u64)],
     rank: i32,
 ) -> (RecordBatch, u64, Value) {
     use arrow::array::{ArrayRef, FixedSizeBinaryArray};
@@ -702,6 +703,8 @@ fn with_proof(
         }
         at = next;
     }
+    // Units of no line (a gzip member of no text): skipped whole.
+    skipped.extend(empty.iter().map(|(start, end)| json!([start, end])));
     let hashes = FixedSizeBinaryArray::try_from_iter(rows.iter().map(|place| place.hash)).ok();
     let columns: Vec<ArrayRef> = vec![
         std::sync::Arc::new(hashes.unwrap_or_else(|| FixedSizeBinaryArray::new_null(32, 0))),
@@ -1502,6 +1505,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
             &chunk.converted.row_lines,
             &places,
             &given,
+            &[],
             self.key.rank,
         );
         if others > 0 {
@@ -1745,11 +1749,18 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
         let (chunk, data) = self.convert(data, count.max(1)).await?;
         let start = self.read_to;
         let source_id = self.source_id().await?;
+        let empty: Vec<(u64, u64)> = read
+            .units
+            .iter()
+            .filter(|unit| unit.lines == 0)
+            .map(|unit| (unit.start, unit.end))
+            .collect();
         let (batch, others, skipped) = with_proof(
             chunk.converted.batch,
             &chunk.converted.row_lines,
             &places,
             &given,
+            &empty,
             self.key.rank,
         );
         if others > 0 {
@@ -1824,6 +1835,7 @@ impl<S: FolderSink, O: Offsets> Follower<S, O> {
                 &chunk.converted.row_lines,
                 &places[index..=index],
                 &[0],
+                &[],
                 self.key.rank,
             );
             skipped += chunk.converted.lines_skipped;

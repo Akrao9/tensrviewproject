@@ -363,8 +363,10 @@ pub fn check_tiling(
                 ));
             };
             cover.seen.sort_unstable();
-            let whole: Vec<i32> = (0..lines).collect();
-            if cover.seen != whole {
+            // Each of 0..lines once, compared without building that list: `lines` is the sender's word.
+            let whole = cover.seen.len() == lines as usize
+                && cover.seen.iter().enumerate().all(|(index, line)| *line == index as i32);
+            if !whole {
                 return Err(format!(
                     "the lines of [{from}, {to}) sent and skipped are {:?}, not each of 0 to {} once",
                     cover.seen,

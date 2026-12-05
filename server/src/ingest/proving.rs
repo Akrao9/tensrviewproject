@@ -724,6 +724,17 @@ impl Ingest {
         let held = self.attempt_proof(key, attempt, proofs).await?;
         let buffered = std::mem::take(buffered);
         let name = created.location.filename().unwrap_or_default().to_string();
+        // The object holds keys of the attempt whatever the create found: once the attempt's folder is listed, the
+        // list knows it, so a later replay of those keys is judged against it.
+        if let Some(listed) = held.listed.as_mut() {
+            if !listed.iter().any(|listed| listed.location == created.location) {
+                listed.push(Listed {
+                    location: created.location.clone(),
+                    family,
+                    range: Some(range),
+                });
+            }
+        }
         if let Outcome::Differs(refused) = &created.outcome {
             crate::say_err!(
                 "tensorquill-server: {} rank {}: {refused}; its rows are recorded as conflicts in the ledger and \
@@ -812,13 +823,6 @@ impl Ingest {
                 hashed: created.hashed,
                 adopted: false,
             });
-            if let Some(listed) = held.listed.as_mut() {
-                listed.push(Listed {
-                    location: created.location.clone(),
-                    family,
-                    range: Some(range),
-                });
-            }
         }
         for (source, range) in buffered.receipts {
             add_range(held.pending.receipts.entry(source.to_string()).or_default(), range);
