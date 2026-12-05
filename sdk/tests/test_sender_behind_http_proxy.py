@@ -10,7 +10,9 @@ an http:// proxy URL is taken; user:password in it is sent as Proxy-Authorizatio
 no_grpc_proxy, else no_proxy (the first set wins, whole), each entry matched as a suffix of the endpoint's host as
 written, or as a CIDR block against an address written as one; the channel argument grpc.enable_http_proxy=0 turns all
 of it off for one channel. The names are read in lower case only (getenv). Every channel goes through the proxy with an
-HTTP CONNECT, cleartext or TLS alike, loopback included. The installed pyarrow 26.0.1 carries gRPC 1.81.1 (its
+HTTP CONNECT, cleartext or TLS alike; gRPC makes no exception for loopback, so since Dec 5, 2026 the sender and the
+heartbeat turn the proxy off (grpc.enable_http_proxy=0) for an endpoint whose host is loopback as written, and only
+for such an endpoint. The installed pyarrow 26.0.1 carries gRPC 1.81.1 (its
 libarrow_flight names the folder v1.81.1 of its build).
 
 What each test here measured is in its docstring; all of it was run with that pyarrow on an Apple M1 Pro (macOS),
@@ -18,8 +20,9 @@ Dec 2026, against the real server binary and a proxy of the tests' own (connect_
 process, so the variables are in place before gRPC starts, and the child starts from an environment with no proxy
 variable at all. The endpoints name a host that does not resolve ('.invalid'), which the proxy connects to the server
 on loopback: a stream that reached the server through it went through the proxy, and one that went direct fails to
-resolve the name, with nothing stored. Assertions hold outcomes and short fragments of gRPC's text, not whole sentences
-of the sender's, which lane P is rewriting.
+resolve the name, with nothing stored; the loopback endpoints show the proxy is passed over (the proxy sees no request
+and every row is stored). Assertions hold outcomes and short fragments of gRPC's text, not whole sentences of the
+sender's.
 """
 
 from __future__ import annotations
@@ -276,8 +279,10 @@ def test_a_proxy_url_that_is_not_http_is_passed_over_with_a_line_from_grpc(tmp_p
 @pytest.mark.parametrize("env", [{"no_proxy": "127.0.0.1,localhost"}, {"no_grpc_proxy": "127.0.0.1,localhost"}],
                          ids=["no_proxy", "no_grpc_proxy"])
 def test_no_proxy_keeps_a_loopback_endpoint_direct(tmp_path, server, env):
-    """Measured: the way around the proxy for a server on this host, today: name 127.0.0.1 (and localhost) in the
-    lower-case no_proxy or no_grpc_proxy. Every row arrives and the proxy sees nothing."""
+    """Measured: 127.0.0.1 (and localhost) named in the lower-case no_proxy or no_grpc_proxy keeps a loopback endpoint
+    direct too, as it did before Dec 5, 2026, when that was the only way around the proxy for a server on this host
+    (the sender now keeps every loopback endpoint off the proxy; the test below). Every row arrives and the proxy sees
+    nothing."""
     with ConnectProxy(route_to="127.0.0.1") as proxy:
         found, _, run_id = run_child(tmp_path, f"grpc://127.0.0.1:{server.port}", {"https_proxy": proxy.url(), **env})
         assert proxy.lines == []
@@ -287,42 +292,18 @@ def test_no_proxy_keeps_a_loopback_endpoint_direct(tmp_path, server, env):
 # --- Loopback --------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("host, env", [("127.0.0.1", {}), ("localhost", {"no_proxy": "127.0.0.1"})],
-                         ids=["127.0.0.1", "localhost-with-no_proxy-127.0.0.1"])
-def test_a_loopback_endpoint_is_sent_through_the_proxy_today(tmp_path, server, host, env):
-    """Measured: gRPC makes no exception for loopback, so with https_proxy set and no no_proxy naming the host as the
-    endpoint writes it, a loopback stream is sent to the proxy as a CONNECT to 127.0.0.1 (or localhost). This proxy
-    runs on this host and so reaches the server; a real proxy on another host would connect to its own loopback and
-    the stream would fail. no_proxy=127.0.0.1 does not cover an endpoint written as localhost: names are matched as
-    written, never resolved. The SDK says nothing (its cleartext warning is for hosts beyond loopback), yet the token
-    crosses the proxy readable.
-
-    This test records today's behaviour: once the change test_a_loopback_endpoint_never_goes_through_a_proxy asks for
-    is made, it fails, and it goes with the expected-failure mark of that test."""
-    with ConnectProxy(route_to="127.0.0.1") as proxy:
-        found, stderr, run_id = run_child(tmp_path, f"grpc://{host}:{server.port}", {"https_proxy": proxy.url(), **env})
-        assert connects(proxy, host, server.port) == 1
-        assert TOKEN.encode() in bytes(proxy.client_bytes)
-    assert (found["ok"], server.steps(run_id)) == (True, list(range(STEPS)))
-    assert told(stderr, tmp_path) == []
-
-
-LOOPBACK_DIRECT = (
-    "recommended, not made (flight.py is lane P's): a loopback endpoint (_is_loopback of the host as written) never "
-    "goes through a proxy, as the judge's http.client calls never do. In FlightSender._stream add "
-    "('grpc.enable_http_proxy', 0) to client_kwargs['generic_options'] when _is_loopback(_host_and_port(self._location)[0]); "
-    "in Heartbeat._beat pass generic_options=[('grpc.enable_http_proxy', 0)] to flight.FlightClient for the same hosts. "
-    "Checked by hand with pyarrow 26.0.1: that option keeps a FlightClient off https_proxy")
-
-
-@pytest.mark.xfail(strict=True, reason=LOOPBACK_DIRECT)
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
 @pytest.mark.parametrize("mode", ["send", "heartbeat"])
-def test_a_loopback_endpoint_never_goes_through_a_proxy(tmp_path, server, mode):
-    """What is recommended: a server on loopback is this host's, and no proxy can reach it, so a stream or heartbeat
-    to a loopback endpoint goes direct whatever the proxy variables say. Fails today: the proxy sees a CONNECT."""
+def test_a_loopback_endpoint_never_goes_through_a_proxy(tmp_path, server, mode, host):
+    """Measured: a server on loopback is this host's, and no proxy on another host can reach it, so a stream or
+    heartbeat to an endpoint whose host is loopback as written (127.0.0.1, localhost) goes direct whatever the proxy
+    variables say: the sender and the heartbeat give gRPC grpc.enable_http_proxy=0 for such a host (since Dec 5, 2026;
+    flight._no_proxy_for_loopback). The proxy sees nothing, every row arrives and the beats are taken. Before, gRPC sent
+    a loopback stream to the proxy as a CONNECT, its token readable in it on a cleartext endpoint."""
     with ConnectProxy(route_to="127.0.0.1") as proxy:
-        found, _, run_id = run_child(tmp_path, f"grpc://127.0.0.1:{server.port}",
-                                     {"https_proxy": proxy.url(), "http_proxy": proxy.url()}, mode=mode)
+        found, _, run_id = run_child(tmp_path, f"grpc://{host}:{server.port}",
+                                     {"https_proxy": proxy.url(), "http_proxy": proxy.url(), "grpc_proxy": proxy.url()},
+                                     mode=mode)
         assert proxy.lines == []
     if mode == "send":
         assert (found["ok"], server.steps(run_id)) == (True, list(range(STEPS)))
