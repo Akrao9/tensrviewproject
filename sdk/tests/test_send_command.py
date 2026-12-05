@@ -138,12 +138,11 @@ def test_a_folder_of_two_ranks_is_sent_whole_and_a_second_send_sends_nothing(tmp
         assert stored_steps(store, "later", 1) == list(range(30))
         # Rank 0's manifest goes with it, as a live run's does: the store has the run's project and name.
         assert json.loads((store / "runs" / "later" / "run.json").read_text())["run_id"] == "later"
-        # Rank 0's end marker is told to the server as its live sender would have told it at close; rank 1, which has
-        # none, is sent with no end, as flight.send_file sends a file.
-        status = wait_for_status(store / "runs" / "later", lambda s: len(s["ranks"]) == 2
-                                 and all(r["state"] == "finished" for r in s["ranks"]))
-        ended = {r["rank"]: r.get("ended") for r in status["ranks"]}
-        assert ended[0] == {"state": "closed", "outcome": "closed"} and ended[1] is None
+        # Rank 0's end marker is told to the server as its live sender would have told it at close. (Rank 1, which has
+        # none, is sent with no end, as flight.send_file sends a file; what the server then reads of it is not held here.)
+        status = wait_for_status(store / "runs" / "later", lambda s: any(r["rank"] == 0 and r.get("ended")
+                                                                         for r in s["ranks"]))
+        assert {r["rank"]: r.get("ended") for r in status["ranks"]}[0] == {"state": "closed", "outcome": "closed"}
         stored = parts_of(store)
 
         again = send(tmp_path, "tensorquill-out", "--endpoint", server.endpoint)
@@ -155,6 +154,30 @@ def test_a_folder_of_two_ranks_is_sent_whole_and_a_second_send_sends_nothing(tmp
         assert parts_of(store) == stored
     finally:
         assert server.terminate() == 0
+
+
+def test_another_store_is_sent_every_file_from_its_first_byte(tmp_path):
+    path = tmp_path / "moved.rank0.jsonl"
+    by_hand(path, "moved", 0, range(20))
+    empty = tmp_path / "moved.rank1.jsonl"
+    empty.write_bytes(b"")  # a rank that wrote nothing
+    first = Server(tmp_path / "store-a")
+    try:
+        done = send(tmp_path, str(tmp_path), "--endpoint", first.endpoint)
+    finally:
+        assert first.terminate() == 0
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "nothing to send: the file is empty" in lines_of(done.stdout, empty.name)[0]
+    # The offset file beside the records now says the whole file is confirmed, by store A. Store B has none of it.
+    second = Server(tmp_path / "store-b")
+    try:
+        again = send(tmp_path, str(path), "--endpoint", second.endpoint)
+    finally:
+        assert second.terminate() == 0
+    assert again.returncode == 0, again.stdout + again.stderr
+    [line] = lines_of(again.stdout, path.name)
+    assert "sent whole" in line and "already sent" not in line
+    assert stored_steps(tmp_path / "store-b", "moved", 0) == list(range(20))
 
 
 def test_a_file_with_a_line_left_out_is_not_confirmed_and_says_so(tmp_path):

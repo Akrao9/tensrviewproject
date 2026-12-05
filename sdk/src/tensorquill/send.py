@@ -195,6 +195,8 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     confirmed = sender.close(timeout, end=told) if told is not None else sender.close(timeout)
     acked = sender.acked_offset
     if confirmed:
+        if size == 0:
+            return {"outcome": "already", "words": "nothing to send: the file is empty", "unreached": False, "end": end}
         if before == size == acked and sender.replayed is None:
             words = f"already sent, nothing owed ({_plural(size, 'byte')} confirmed by an earlier send)"
             return {"outcome": "already", "words": words, "unreached": False, "end": end}
