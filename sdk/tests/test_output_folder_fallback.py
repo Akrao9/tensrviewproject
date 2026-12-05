@@ -389,6 +389,102 @@ def test_a_temporary_folder_with_the_sticky_bit_is_used(place):
     assert len(said) == 1, said
 
 
+def test_a_file_named_like_the_output_folder_falls_back(place):
+    """A file named tensorquill-out in the working folder: making the folder fails with EEXIST, and the records
+    go to the fall back (before Dec 5, 2026, FileExistsError out of init)."""
+    work, temp = place
+    (work / "tensorquill-out").write_text("not a folder\n")
+    session, said, error = _run()
+    assert error is None, f"init raised {error!r}"
+    assert Path(session._sink.path) == temp / "tensorquill-out" / NAME and _steps(Path(session._sink.path)) == [0, 1, 2]
+    assert len(said) == 1 and "FileExistsError" in said[0], said
+    assert (work / "tensorquill-out").read_text() == "not a folder\n"
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENOTDIR])
+def test_a_missing_or_not_a_folder_place_falls_back(place, monkeypatch, code):
+    """ENOENT (a working folder deleted under the job, a missing parent) and ENOTDIR at the open, simulated for a
+    path under the working folder: the records go to the fall back."""
+    work, temp = place
+    real = _sink.JsonlSink._open
+
+    def gone(self, path):
+        if os.path.abspath(path).startswith(str(work)):
+            raise OSError(code, os.strerror(code), str(path))
+        return real(self, path)
+
+    monkeypatch.setattr(_sink.JsonlSink, "_open", gone)
+    session, said, error = _run()
+    assert error is None, f"init raised {error!r}"
+    assert Path(session._sink.path) == temp / "tensorquill-out" / NAME and len(said) == 1, said
+
+
+def test_a_temporary_folder_its_group_can_write_without_the_sticky_bit_is_not_used(place):
+    """As for one every user can write: any user of the group could rename or remove another's folder there."""
+    work, temp = place
+    temp.chmod(0o770)
+    try:
+        with denied(work, 0o555):
+            session, said, error = _run()
+    finally:
+        temp.chmod(0o700)
+    assert error is None, f"init raised {error!r}"
+    assert session._stopped and len(said) == 1 and "sticky" in said[0], said
+    assert not (temp / "tensorquill-out").exists()
+
+
+def test_a_umask_that_takes_the_owners_bits_still_gives_a_usable_folder(place):
+    """Under umask 0277, mkdir(mode=0o700) gives 0500, which its owner cannot write: the folder is set to 0700
+    once made, and the run is recorded there."""
+    work, temp = place
+    old = os.umask(0o277)
+    try:
+        with denied(work, 0o555):
+            session, said, error = _run()
+    finally:
+        os.umask(old)
+    assert error is None and not session._stopped, said
+    folder = temp / "tensorquill-out"
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert _steps(folder / NAME) == [0, 1, 2]
+
+
+def test_the_files_beside_the_records_under_the_fall_back_are_for_this_user_alone(place):
+    """The run manifest, the end marker and the beat file in a fall back folder are 0600 whatever the umask, as
+    the records file is."""
+    work, temp = place
+    model, opt = _model()
+    old = os.umask(0o022)
+    try:
+        with denied(work, 0o555):
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                session = tensorquill.init(model, run_id=RUN, every=1, quiet=True, heartbeat_seconds=0.05)
+                _train(model, opt)
+                session.close()
+    finally:
+        os.umask(old)
+    folder = temp / "tensorquill-out"
+    names = [f"{RUN}.run.json", f"{RUN}.rank0.end.json", f"{RUN}.rank0.beat.json", NAME]
+    modes = {name: oct(stat.S_IMODE((folder / name).stat().st_mode)) for name in names}
+    assert set(modes.values()) == {"0o600"}, modes
+
+
+def test_a_start_in_a_writable_folder_names_the_file_an_earlier_start_fell_back_to(place):
+    """A run that fell back once and can write the working folder at its next start writes a second file there:
+    one warning names both, and nothing is moved or merged."""
+    work, temp = place
+    with denied(work, 0o555):
+        _run()
+    earlier = temp / "tensorquill-out" / NAME
+    before = earlier.read_bytes()
+    session, said, error = _run()
+    assert error is None and Path(session._sink.path) == Path("tensorquill-out") / NAME
+    assert len(said) == 1, said
+    assert str(earlier) in said[0] and str(work / "tensorquill-out" / NAME) in said[0], said
+    assert earlier.read_bytes() == before and _steps(work / "tensorquill-out" / NAME) == [0, 1, 2]
+
+
 def test_a_writable_output_folder_is_used_as_before(place):
     work, temp = place
     session, said, error = _run()
