@@ -6,6 +6,7 @@ mod folder_replay;
 mod matrix;
 mod review2;
 mod round3;
+mod round4;
 mod row_comparison;
 mod shared_cases;
 mod streams;

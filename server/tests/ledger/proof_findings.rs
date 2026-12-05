@@ -304,3 +304,80 @@ async fn a_member_received_across_a_checkpoint_joins_once_every_line_is_in() {
     assert!(!reopened.state().receipt_lines.contains_key("s"));
     assert!(!reopened.state().member_lines.contains_key("s"));
 }
+
+/// What an error of reading one stored object is, by kind (decided Dec 5, 2026, after the review of the joined tip):
+/// a missing object is not unreadable (it is missing); bytes fetched that do not decode, and permission denied on the
+/// get of the one object (the store's own `PermissionDenied`, or the local disk's I/O error of that kind), are
+/// unreadable; every other failure of the store (a timeout, a connection, a 5xx, `Generic`, `Unauthenticated`) is
+/// not: it is tried again.
+#[test]
+fn an_error_reading_one_object_is_unreadable_by_its_kind() {
+    use tensorquill_server::ledger::is_unreadable;
+    let boxed = |error: object_store::Error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) };
+    let io = |kind: std::io::ErrorKind| -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(std::io::Error::new(kind, "from the disk"))
+    };
+    let cases: Vec<(&str, Box<dyn std::error::Error + Send + Sync>, bool)> = vec![
+        (
+            "not found",
+            boxed(object_store::Error::NotFound {
+                path: "p".into(),
+                source: "gone".into(),
+            }),
+            false,
+        ),
+        (
+            "permission denied",
+            boxed(object_store::Error::PermissionDenied {
+                path: "p".into(),
+                source: "403".into(),
+            }),
+            true,
+        ),
+        (
+            "the local disk's permission denied",
+            boxed(object_store::Error::Generic {
+                store: "LocalFileSystem",
+                source: io(std::io::ErrorKind::PermissionDenied),
+            }),
+            true,
+        ),
+        (
+            "unauthenticated",
+            boxed(object_store::Error::Unauthenticated {
+                path: "p".into(),
+                source: "401".into(),
+            }),
+            false,
+        ),
+        (
+            "a timeout",
+            boxed(object_store::Error::Generic {
+                store: "S3",
+                source: io(std::io::ErrorKind::TimedOut),
+            }),
+            false,
+        ),
+        (
+            "a 5xx",
+            boxed(object_store::Error::Generic {
+                store: "S3",
+                source: "503 Slow Down".into(),
+            }),
+            false,
+        ),
+        (
+            "bytes that do not decode",
+            "Parquet magic bytes not found in footer".into(),
+            true,
+        ),
+        (
+            "the disk's permission denied, no store error",
+            io(std::io::ErrorKind::PermissionDenied),
+            true,
+        ),
+    ];
+    for (name, error, unreadable) in cases {
+        assert_eq!(is_unreadable(error.as_ref()), unreadable, "{name}");
+    }
+}
