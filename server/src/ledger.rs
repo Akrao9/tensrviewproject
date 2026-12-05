@@ -452,8 +452,11 @@ fn settle_all_lines(lines: &mut BTreeMap<String, Vec<[i64; 3]>>, receipts: &BTre
     lines.retain(|_, held| !held.is_empty());
 }
 
-/// Whether `error`, met reading one stored object, makes that object unreadable rather than missing or the store
-/// failing, decided by kind (lane S2, Dec 5, 2026; by kind exactly since the review of the joined tip):
+/// Whether `error`, met getting or decoding the one stored object `object`, makes that object unreadable rather than
+/// missing or the store failing, decided by kind (lane S2, Dec 5, 2026; by kind exactly since the review of the joined
+/// tip). Asked only about the get or the decode of one named object (round 5): a failure of a listing is always the
+/// store's, UNAVAILABLE, whatever its kind, since a listing refused for permission (a folder of mode 644) is no
+/// object's fault and says nothing of what the folder holds.
 ///
 /// - no `object_store` error anywhere in its chain: bytes fetched that do not decode (not Parquet, a footer or
 ///   column that does not parse, no key column): unreadable;
@@ -467,7 +470,10 @@ fn settle_all_lines(lines: &mut BTreeMap<String, Vec<[i64; 3]>>, receipts: &BTre
 /// would have given comes from the objects' names. A permission failure of the whole store is not taken for an
 /// unreadable object for long: it fails the writes too (the part, the ledger's entry), and nothing is acknowledged
 /// before those succeed, so no offset is ever acknowledged on the strength of it.
-pub fn is_unreadable(error: &(dyn std::error::Error + 'static)) -> bool {
+pub fn is_unreadable(object: &Path, error: &(dyn std::error::Error + 'static)) -> bool {
+    // The object's name is asked for so that a caller holds one: a listing, or anything not about one named object,
+    // has none to give, and its failure is the store's (lane S2, round 5, Dec 5, 2026).
+    let _ = object;
     let mut at: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = at {
         if let Some(store) = error.downcast_ref::<object_store::Error>() {
@@ -890,7 +896,7 @@ impl Ledger {
         for (name, meta) in unlisted {
             match self.describe(meta).await {
                 Ok(file) => orphans.push(file),
-                Err(error) if is_unreadable(error.as_ref()) => unreadable.push(name),
+                Err(error) if is_unreadable(&meta.location, error.as_ref()) => unreadable.push(name),
                 Err(error) => return Err(error),
             }
         }
@@ -1209,7 +1215,7 @@ impl Ledger {
             if let Some(name) = self.stored_name(&meta.location) {
                 match self.describe(meta).await {
                     Ok(file) => files.push(file),
-                    Err(error) if is_unreadable(error.as_ref()) => unreadable.push(name.to_string()),
+                    Err(error) if is_unreadable(&meta.location, error.as_ref()) => unreadable.push(name.to_string()),
                     Err(error) => return Err(error),
                 }
             }

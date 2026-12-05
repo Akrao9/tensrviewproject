@@ -378,6 +378,7 @@ fn an_error_reading_one_object_is_unreadable_by_its_kind() {
         ),
     ];
     for (name, error, unreadable) in cases {
-        assert_eq!(is_unreadable(error.as_ref()), unreadable, "{name}");
+        let object = object_store::path::Path::from("runs/r/rank=0/attempt=1/part-00000000-00000004.parquet");
+        assert_eq!(is_unreadable(&object, error.as_ref()), unreadable, "{name}");
     }
 }

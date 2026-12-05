@@ -825,58 +825,120 @@ impl Ingest {
         Ok(held)
     }
 
+    /// The attempt's part and scalars objects as its folder lists them, and whether that listing can be kept for the
+    /// attempt's later lookups (lane S2, round 5, Dec 5, 2026). A failure of the listing is the store's: UNAVAILABLE.
+    /// A listing that misses an object the attempt's ledger names (its window, its adopted files and the files waiting
+    /// for the next entry, every file its checkpoints name when the listing holds fewer objects than the ledger
+    /// counts) is never the ground for a gap and is not kept: that object is asked for by name (HEAD); found, the
+    /// listing was wrong and the object is used, for this lookup only; not found, it is gone, as the listing says;
+    /// any other failure is UNAVAILABLE. Until round 5 a listing taken while the folder could not be searched (mode
+    /// 644: LocalFileSystem passes over what it cannot stat) was kept for the server's life, and replays of sound
+    /// parts were told gap, with findings written for good.
+    async fn list_attempt(&self, run: &Key, attempt: i64, held: &AttemptProof) -> Result<(Vec<Listed>, bool), Status> {
+        let folder = self.storage.attempt_dir(&run.0, run.1, attempt);
+        let objects = self.storage.list_folder(&folder).await.map_err(status)?;
+        let mut listing: Vec<Listed> = objects
+            .into_iter()
+            .filter_map(|object| {
+                let location = object.location;
+                if crate::storage::is_part(&location) {
+                    let range = name_steps(&location);
+                    Some(Listed {
+                        location,
+                        family: ObjectFamily::Part,
+                        range,
+                    })
+                } else if crate::storage::is_scalars(&location) {
+                    let range = name_seqs(&location);
+                    Some(Listed {
+                        location,
+                        family: ObjectFamily::Scalars,
+                        range,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let names: HashSet<String> = listing
+            .iter()
+            .filter_map(|listed| listed.location.filename().map(String::from))
+            .collect();
+        let state = held.ledger.state();
+        let mut named: Vec<FileEntry> = state
+            .files
+            .iter()
+            .chain(&state.adopt)
+            .chain(&held.pending.files)
+            .cloned()
+            .collect();
+        let expected = state.totals.files() + state.adopt.len() as u64 + held.pending.files.len() as u64;
+        if (names.len() as u64) < expected && named.iter().all(|file| names.contains(&file.key)) {
+            // Fewer objects than the ledger counts, none of its window missing: a file of an older checkpoint is.
+            let mut every = held.ledger.all_files().await.map_err(status)?;
+            while let Some(file) = futures::StreamExt::next(&mut every).await {
+                named.push(file.map_err(status)?);
+            }
+        }
+        let mut trusted = true;
+        let mut asked: HashSet<String> = HashSet::new();
+        for file in named {
+            if names.contains(&file.key) || !asked.insert(file.key.clone()) {
+                continue;
+            }
+            let location = folder.clone().join(file.key.as_str());
+            if self.storage.head(&location).await.map_err(status)?.is_some() {
+                trusted = false;
+                listing.push(Listed {
+                    location,
+                    family: match file.kind {
+                        FileKind::Part => ObjectFamily::Part,
+                        FileKind::Scalars => ObjectFamily::Scalars,
+                    },
+                    range: Some((file.first, file.last)),
+                });
+            }
+        }
+        Ok((listing, trusted))
+    }
+
     /// The stored twin of `(attempt, key)` among the attempt's stored objects of `family`, if any: its object's proofs
     /// and row. An object listed and gone (deleted from under the server) is dropped from the list. An object fetched
-    /// and not readable (`ledger::is_unreadable`) is kept in `unreadable` and never read again: a key only such an
-    /// object could hold (its name's range covers it) is `Found::Unreadable`, whose row is unproven; a failure to
-    /// fetch (the store down) is UNAVAILABLE, to be tried again (decided Dec 5, 2026).
-    #[allow(clippy::too_many_arguments)]
+    /// and not readable (`ledger::is_unreadable`, asked of that object's get or decode alone) is kept in the attempt's
+    /// `unreadable` and never read again: a key only such an object could hold (its name's range covers it) is
+    /// `Found::Unreadable`, whose row is unproven; a failure to fetch (the store down) is UNAVAILABLE, to be tried
+    /// again (decided Dec 5, 2026). The attempt's listing is [`Ingest::list_attempt`]'s, kept only when it can be.
     async fn find_stored(
         &self,
         run: &Key,
         attempt: i64,
         family: ObjectFamily,
         key: i64,
-        listed: &mut Option<Vec<Listed>>,
+        held: &mut AttemptProof,
         recent: &mut VecDeque<Arc<Held>>,
-        unreadable: &mut HashSet<Path>,
     ) -> Result<Found, Status> {
-        for held in recent.iter() {
-            if held.proofs.family == family {
-                if let Some(row) = held.by_key.get(&(attempt, key)) {
-                    return Ok(Found::At(held.clone(), *row));
+        for object in recent.iter() {
+            if object.proofs.family == family {
+                if let Some(row) = object.by_key.get(&(attempt, key)) {
+                    return Ok(Found::At(object.clone(), *row));
                 }
             }
         }
-        if listed.is_none() {
-            let folder = self.storage.attempt_dir(&run.0, run.1, attempt);
-            let objects = self.storage.list_folder(&folder).await.map_err(status)?;
-            *listed = Some(
-                objects
-                    .into_iter()
-                    .filter_map(|object| {
-                        let location = object.location;
-                        if crate::storage::is_part(&location) {
-                            let range = name_steps(&location);
-                            Some(Listed {
-                                location,
-                                family: ObjectFamily::Part,
-                                range,
-                            })
-                        } else if crate::storage::is_scalars(&location) {
-                            let range = name_seqs(&location);
-                            Some(Listed {
-                                location,
-                                family: ObjectFamily::Scalars,
-                                range,
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-            );
+        let mut this_lookup: Option<Vec<Listed>> = None;
+        if held.listed.is_none() {
+            let (listing, trusted) = self.list_attempt(run, attempt, held).await?;
+            if trusted {
+                held.listed = Some(listing);
+            } else {
+                this_lookup = Some(listing);
+            }
         }
+        let listed = if this_lookup.is_some() {
+            &mut this_lookup
+        } else {
+            &mut held.listed
+        };
+        let unreadable = &mut held.unreadable;
         let candidates: Vec<Path> = listed
             .iter()
             .flatten()
@@ -899,16 +961,16 @@ impl Ingest {
                     }
                     continue;
                 }
-                Err(error) if crate::ledger::is_unreadable(error.as_ref()) => {
+                Err(error) if crate::ledger::is_unreadable(&location, error.as_ref()) => {
                     unreadable_here.get_or_insert_with(|| location.filename().unwrap_or_default().to_string());
                     unreadable.insert(location);
                     continue;
                 }
                 Err(error) => return Err(status(error)),
             };
-            let held = keep_recent(recent, &location, read);
-            if let Some(row) = held.by_key.get(&(attempt, key)) {
-                return Ok(Found::At(held.clone(), *row));
+            let object = keep_recent(recent, &location, read);
+            if let Some(row) = object.by_key.get(&(attempt, key)) {
+                return Ok(Found::At(object.clone(), *row));
             }
         }
         Ok(unreadable_here.map_or(Found::Nothing, Found::Unreadable))
@@ -1146,17 +1208,7 @@ impl Ingest {
                 });
                 continue;
             }
-            let found = self
-                .find_stored(
-                    key,
-                    attempt,
-                    family,
-                    value,
-                    &mut held.listed,
-                    recent,
-                    &mut held.unreadable,
-                )
-                .await?;
+            let found = self.find_stored(key, attempt, family, value, held, recent).await?;
             let (object, at) = match found {
                 Found::At(object, at) => (object, at),
                 Found::Unreadable(name) => {
@@ -1224,7 +1276,7 @@ impl Ingest {
                 let rows = match self.object_rows(&object.proofs.location, &mut read).await {
                     Ok(rows) => rows,
                     // An object fetched and not readable: its rows stay unproven (decided Dec 5, 2026).
-                    Err(error) if crate::ledger::is_unreadable(error.as_ref()) => {
+                    Err(error) if crate::ledger::is_unreadable(&object.proofs.location, error.as_ref()) => {
                         held.unreadable.insert(object.proofs.location.clone());
                         continue;
                     }

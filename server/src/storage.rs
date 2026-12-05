@@ -1304,6 +1304,16 @@ impl Storage {
         Ok(self.store.list_with_delimiter(Some(prefix)).await?.objects)
     }
 
+    /// The object at `path` asked for by name (HEAD): none when there is none (lane S2, round 5: a listing that misses
+    /// an object the ledger names is checked so).
+    pub(crate) async fn head(&self, path: &Path) -> Result<Option<ObjectMeta>, Error> {
+        match self.store.head(path).await {
+            Ok(meta) => Ok(Some(meta)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The bytes of the object at `path`; none when there is none.
     pub(crate) async fn read_object(&self, path: &Path) -> Result<Option<Bytes>, Error> {
         match self.store.get(path).await {
@@ -1328,6 +1338,14 @@ impl Storage {
     /// the Parquet footers. Only the parts whose file name claims the highest last step are
     /// opened; a part whose name gives no step range is always opened.
     ///
+    /// A failure of the listing is an error of the store, whatever its kind (lane S2, round 5, Dec 5, 2026): the
+    /// caller answers UNAVAILABLE and keeps nothing, and the next batch lists again. Only the read of one named part's
+    /// footer can find that part unreadable (`ledger::is_unreadable`, asked about that part alone): its name's last
+    /// step is taken for it (a part whose name gives none adds nothing). Until round 5 the caller asked
+    /// `is_unreadable` about whatever this returned, so a listing refused for permission (a folder of mode 644)
+    /// read as an unreadable part, and the watermark came from another listing that had passed every object over:
+    /// none, kept for the server's life, and rows stored twice.
+    ///
     /// The parts are those [`rank_parts`](Self::rank_parts) lists (`part-*.parquet`),
     /// and no other file: a row that only some other file holds would be below the watermark,
     /// dropped by ingest, and never read (RS09, lane V7, Nov 19, 2026). A part whose footer has
@@ -1343,8 +1361,13 @@ impl Storage {
         let newest = named.iter().filter_map(|(step, _, _)| *step).max();
         named.retain(|(step, _, _)| step.is_none() || *step == newest);
         let mut max = None;
-        for (_, path, size) in named {
-            max = max.max(self.footer_max(&path, size, "step").await?);
+        for (step, path, size) in named {
+            let held = match self.footer_max(&path, size, "step").await {
+                Ok(held) => held,
+                Err(error) if crate::ledger::is_unreadable(&path, error.as_ref()) => step,
+                Err(error) => return Err(error),
+            };
+            max = max.max(held);
         }
         Ok(max)
     }
@@ -1353,7 +1376,9 @@ impl Storage {
     /// watermark (`WAVE_AL_CONTRACT.md` section 4.5), from the names of the attempt's
     /// `scalars-<first>-<last>.parquet` objects, the highest last `seq` they name. An object whose
     /// name gives no `seq` range is read by its footer (the `seq` column's statistics, or the column
-    /// itself without them), as `max_step` reads a part. None when the attempt has no such object.
+    /// itself without them), as `max_step` reads a part. None when the attempt has no such object. As in
+    /// `max_step`, a failure of the listing is an error of the store, and only one named object's footer can be
+    /// unreadable: such an object, whose name gives no range, adds nothing.
     pub async fn max_seq(&self, run_id: &str, rank: i32, attempt: i64) -> Result<Option<i64>, Error> {
         let dir = self.attempt_dir(run_id, rank, attempt);
         let objects: Vec<_> = self.store.list(Some(&dir)).try_collect().await?;
@@ -1361,7 +1386,11 @@ impl Storage {
         for object in objects.into_iter().filter(|object| is_scalars(&object.location)) {
             let held = match name_seqs(&object.location) {
                 Some((_, last)) => Some(last),
-                None => self.footer_max(&object.location, object.size, SEQ).await?,
+                None => match self.footer_max(&object.location, object.size, SEQ).await {
+                    Ok(held) => held,
+                    Err(error) if crate::ledger::is_unreadable(&object.location, error.as_ref()) => None,
+                    Err(error) => return Err(error),
+                },
             };
             max = max.max(held);
         }

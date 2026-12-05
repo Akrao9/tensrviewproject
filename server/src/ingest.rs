@@ -1771,43 +1771,20 @@ impl Ingest {
         if let Some(watermark) = buffer.watermarks.get(&attempt) {
             return Ok(*watermark);
         }
-        let stored = match self.storage.max_step(&key.0, key.1, attempt).await {
-            Ok(stored) => stored,
-            // A part fetched and not readable stops nothing (decided Dec 5, 2026): the watermark is read from the
-            // parts' names, which the server gave them.
-            Err(error) if crate::ledger::is_unreadable(error.as_ref()) => {
-                self.named_watermark(key, attempt, ObjectFamily::Part).await?
-            }
-            Err(error) => return Err(Status::unavailable(format!("cannot read the store: {error}"))),
-        };
+        // A part fetched and not readable stops nothing (decided Dec 5, 2026): `max_step` takes its name's last step.
+        // Any other failure, a listing's above all, is the store's: UNAVAILABLE, and nothing is kept, so the next
+        // batch reads it again (round 5: a listing refused for permission was read as an unreadable part, and the
+        // watermark kept as none).
+        let stored = self
+            .storage
+            .max_step(&key.0, key.1, attempt)
+            .await
+            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
         buffer.watermarks.insert(attempt, stored);
         if let Some(step) = stored {
             self.watchdog.stored_step(key, attempt, step);
         }
         Ok(stored)
-    }
-
-    /// The highest last step (a part) or `seq` (a scalars object) the names of the attempt's objects of `family` give:
-    /// the watermark when an object's footer cannot be read (lane S2, Dec 5, 2026). One listing.
-    async fn named_watermark(&self, key: &Key, attempt: i64, family: ObjectFamily) -> Result<Option<i64>, Status> {
-        let folder = self.storage.attempt_dir(&key.0, key.1, attempt);
-        let objects = self
-            .storage
-            .list_folder(&folder)
-            .await
-            .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
-        Ok(objects
-            .iter()
-            .filter_map(|object| match family {
-                ObjectFamily::Part => crate::storage::is_part(&object.location)
-                    .then(|| crate::storage::name_steps(&object.location))
-                    .flatten(),
-                ObjectFamily::Scalars => crate::storage::is_scalars(&object.location)
-                    .then(|| crate::storage::name_seqs(&object.location))
-                    .flatten(),
-            })
-            .map(|(_, last)| last)
-            .max())
     }
 
     /// Buffers the new rows of a batch whose rows all belong to one attempt. Returns the last step
@@ -1948,13 +1925,11 @@ impl Ingest {
                 // is read with it, for the rank's `last_step` (`step_watermark`): scalar-only rows bring
                 // no step of their own.
                 self.step_watermark(key, attempt, buffer).await?;
-                let stored = match self.storage.max_seq(&key.0, key.1, attempt).await {
-                    Ok(stored) => stored,
-                    Err(error) if crate::ledger::is_unreadable(error.as_ref()) => {
-                        self.named_watermark(key, attempt, ObjectFamily::Scalars).await?
-                    }
-                    Err(error) => return Err(Status::unavailable(format!("cannot read the store: {error}"))),
-                };
+                let stored = self
+                    .storage
+                    .max_seq(&key.0, key.1, attempt)
+                    .await
+                    .map_err(|error| Status::unavailable(format!("cannot read the store: {error}")))?;
                 buffer.seq_watermarks.insert(attempt, stored);
                 stored
             }
