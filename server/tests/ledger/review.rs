@@ -193,17 +193,22 @@ async fn broken_prev(break_it: impl Fn(&serde_json::Value, &[u64]) -> (u64, Opti
         Some(body) => put(double.inner.as_ref(), target, body).await,
         None => double.inner.delete(&entry_path(target)).await.unwrap(),
     }
-    let error = match open(&storage, "b").await {
-        Err(error) => error.to_string(),
-        Ok(reopened) => match reopened.all_files().await {
+    // Bounded in time, so that a walk that would not end fails the test instead of hanging it.
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        match open(&storage, "b").await {
             Err(error) => error.to_string(),
-            Ok(stream) => stream
-                .try_collect::<Vec<_>>()
-                .await
-                .expect_err("a broken prev is an error")
-                .to_string(),
-        },
-    };
+            Ok(reopened) => match reopened.all_files().await {
+                Err(error) => error.to_string(),
+                Ok(stream) => stream
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .expect_err("a broken prev is an error")
+                    .to_string(),
+            },
+        }
+    })
+    .await
+    .expect("the walk of prev ends");
     (error, checkpoints)
 }
 

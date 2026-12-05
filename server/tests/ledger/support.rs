@@ -35,6 +35,9 @@ pub struct Knobs {
     /// The operating system's error number under that failure (`std::io::Error::from_raw_os_error`, which
     /// `LocalFileSystem` keeps as the source of its error); 0 for a failure that exposes none.
     pub link_errno: AtomicI32,
+    /// Every put fails before its hard link, at the staging file, as `LocalFileSystem` fails on a folder the server
+    /// may not write: `UnableToOpenFile` with this error number as its source; 0 for off.
+    pub open_fails_errno: AtomicI32,
     /// The next this-many puts whose path holds `only_paths_with` (all when empty) are stored, and then reported
     /// as failed: the reply was lost.
     pub land_then_fail: AtomicUsize,
@@ -112,6 +115,25 @@ impl std::error::Error for UnableToRename {
     }
 }
 
+/// `LocalFileSystem`'s `UnableToOpenFile` of a staging file: its text, and the io error as its source.
+#[derive(Debug)]
+struct UnableToOpen {
+    path: String,
+    io: std::io::Error,
+}
+
+impl fmt::Display for UnableToOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Unable to open file {}#1: {}", self.path, self.io)
+    }
+}
+
+impl std::error::Error for UnableToOpen {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.io)
+    }
+}
+
 impl ObjectStore for Double {
     fn put_opts<'life0, 'life1, 'async_trait>(
         &'life0 self,
@@ -126,6 +148,16 @@ impl ObjectStore for Double {
     {
         async move {
             self.knobs.puts.fetch_add(1, Ordering::SeqCst);
+            let errno = self.knobs.open_fails_errno.load(Ordering::SeqCst);
+            if errno != 0 {
+                return Err(object_store::Error::Generic {
+                    store: "LocalFileSystem",
+                    source: Box::new(UnableToOpen {
+                        path: location.to_string(),
+                        io: std::io::Error::from_raw_os_error(errno),
+                    }),
+                });
+            }
             if matches!(opts.mode, PutMode::Create) {
                 if self.knobs.no_create.load(Ordering::SeqCst) {
                     return Err(object_store::Error::NotImplemented {
