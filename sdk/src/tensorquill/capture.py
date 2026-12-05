@@ -2571,6 +2571,7 @@ class Session:
         self._grads_partial = False
         self._others_at_lead: tuple[Any, ...] = ()
         self._dist_opt_seen = False
+        self._shards_judged: weakref.WeakKeyDictionary[Any, tuple[int, ...]] = weakref.WeakKeyDictionary()
         self._held_at: weakref.WeakKeyDictionary[Any, tuple[Any, tuple[int, ...]]] = weakref.WeakKeyDictionary()
         self._lead_reads_cache: tuple[Any, tuple[int, ...] | None] | None = None
         self._grad_scratch: torch.Tensor | None = None
@@ -3023,6 +3024,7 @@ class Session:
             return
         if not self._owns(optimizer):
             self._foreign_stepped = True
+            self._note_shards(optimizer)
             if not self._stopped:
                 self._note_foreign_step(optimizer)
             return
@@ -3700,9 +3702,10 @@ class Session:
         itself as RUN_ON_YOUR_JOB.md passes it) has a `ddp_config` whose `use_distributed_optimizer` is True, or a
         parameter of the session is marked `main_param_sharded`, which that optimizer sets on each 16-bit weight
         when it is made (after `init`, so looked for here). Read from Megatron-LM's code at `4b11b8168`
-        (`distributed_data_parallel.py`, `distrib_optimizer.py` lines 620 and 965), not run. Once found, kept.
-        Host attribute reads only, one pass over the session's parameters at a read that meets a `main_grad`,
-        until found. Not found: a model of float32 weights only (no mark) given to `init` without the wrapper."""
+        (`distributed_data_parallel.py`, `distrib_optimizer.py` lines 620 and 965), not run; or an optimizer seen
+        stepping holds a view of part of a parameter's storage, as its float32 shards are (`_note_shards`, which
+        finds a model of float32 weights given to `init` without the wrapper). Once found, kept. Host attribute
+        reads only, one pass over the session's parameters at a read that meets a `main_grad`, until found."""
         if self._dist_opt_seen:
             return True
         found = False
@@ -3726,7 +3729,42 @@ class Session:
         if self._closed:
             return
         try:
-            self._owns(optimizer)
+            if not self._owns(optimizer):
+                self._note_shards(optimizer)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _note_shards(self, optimizer: Any) -> None:
+        """For an optimizer that holds none of this model's parameters: whether it holds a view of part of a
+        parameter's own storage, as Megatron-LM's distributed optimizer holds its float32 shards
+        (`model_param.detach().view(-1)[start:end]`, `distrib_optimizer.py` line 629 at `4b11b8168`, read, not
+        run). Then that optimizer, or one that shards the same way, is in use, and no `main_grad` is read
+        (`_distributed_optimizer`). A mixed-precision optimizer's float32 copies share no storage and are no such
+        view. Judged once for each optimizer and group sizes, on the host: one pass over its tensors and the
+        session's parameters' storages. Never raises."""
+        if self._dist_opt_seen:
+            return
+        try:
+            sizes = tuple(len(group["params"]) for group in optimizer.param_groups)
+            if self._shards_judged.get(optimizer) == sizes:
+                return
+            try:
+                self._shards_judged[optimizer] = sizes
+            except TypeError:
+                pass
+            storages = set()
+            for p in self._params:
+                local = unwrap_local(p)
+                if local.device.type != "meta" and local.numel() > 0:
+                    storages.add(local.untyped_storage().data_ptr())
+            storages.discard(0)
+            for group in optimizer.param_groups:
+                for t in group["params"]:
+                    if (isinstance(t, torch.Tensor) and id(t) not in self._model_param_ids
+                            and t.device.type != "meta" and t.numel() > 0
+                            and t.untyped_storage().data_ptr() in storages):
+                        self._dist_opt_seen = True
+                        return
         except Exception:  # noqa: BLE001
             pass
 
