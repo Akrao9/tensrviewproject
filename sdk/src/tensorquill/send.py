@@ -36,6 +36,11 @@ DEFAULT_SOURCE = "tensorquill-out"  # where `tensorquill.init` writes without a 
 # server that cannot be reached costs this long once, not once per file (the files after a file of which the server
 # took no byte are not tried; `send_one`'s `unreached`).
 DEFAULT_TIMEOUT = 120.0
+MOST_TIMEOUT = 86400.0  # a day: past it a wait is no longer one file's send (and Python's waits refuse a huge one)
+# Files sent at once, at most: each is a thread and a connection of its own, and a server takes two connections a
+# rank of a live run (its default cap is 8192); 64 is far below that and above any count of ranks one login node's
+# link would gain from. A choice, not measured.
+MOST_JOBS = 64
 ERROR_CHARS = 240  # an error's text as a line shows it: gRPC's run to 600 characters and more
 
 
@@ -53,10 +58,47 @@ class _File:
     form beside a plain one, `x.rank0.jsonl.gz` beside `x.rank0.jsonl`: passed over, as every reader reads the plain
     one, and the two share one offset file)."""
 
-    __slots__ = ("path", "run_id", "rank", "kind")
+    __slots__ = ("path", "run_id", "rank", "kind", "others", "attempt", "unreadable")
 
     def __init__(self, path: Path, run_id: str, rank: int, kind: str) -> None:
         self.path, self.run_id, self.rank, self.kind = path, run_id, rank, kind
+        self.others: dict[str, int] = {}  # records of another run than `run_id` (or of none), by run: never sent
+        self.attempt: int | None = None  # the newest attempt among the file's records of `run_id`
+        self.unreadable: str | None = None  # why the file cannot be read, when it cannot
+
+
+def _scan(file: _File) -> None:
+    """One pass over the file's lines with the readers' line reader (`sink.records_lines`, a member at a time for
+    `.jsonl.gz`): the records that name another run than the one it is sent as (the sender sends a line only when its
+    `run_id` is that run's, `flight.parse_lines`, so it passes over these and its offset still reaches the file's end),
+    and the newest attempt of its own run. A line that is not a JSON object (torn, blank, a gzip member cut short) is
+    neither, and a last line with no newline is not read: no sender sends it. A file that cannot be read is marked so."""
+    from .evidence import run_of
+    from .sink import records_lines
+    from .jsontext import loads
+
+    try:
+        with open(file.path, "rb") as opened:
+            opened.read(1)
+        for line in records_lines(file.path):
+            if not line.endswith(b"\n") or not line.strip():
+                continue
+            try:
+                record = loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if record.get("run_id") != file.run_id:
+                run = run_of(record)
+                file.others[run] = file.others.get(run, 0) + 1
+                continue
+            attempt = record.get("attempt")
+            if isinstance(attempt, int) and not isinstance(attempt, bool) and (file.attempt is None
+                                                                              or attempt > file.attempt):
+                file.attempt = attempt
+    except OSError as error:
+        file.unreadable = _words(error)
 
 
 def _files_at(path: Path) -> list[_File]:
@@ -92,11 +134,26 @@ def _files_at(path: Path) -> list[_File]:
 def find_files(paths: list[Path], run_ids: list[str] | None) -> list[_File]:
     """Every records file at `paths`, each once, in the order of run ID, rank and name; with `run_ids`, only those
     runs' files. Raises `_UsageError` when a path is neither a records file nor a folder, or nothing is found."""
+    from .flight import offset_path
+    from .sink import is_gzip_records
+
     seen: dict[str, _File] = {}
     for path in paths:
         for found in _files_at(path):
             seen.setdefault(os.path.realpath(found.path), found)
-    files = sorted(seen.values(), key=lambda f: (f.run_id, f.rank, f.kind != "send", f.path.name))
+    # Two files that share one offset file (`x.rank0.jsonl` and `x.rank0.jsonl.gz`, both given by name) are one file
+    # sent in two forms: each send would bind the offset to itself, so the plain one is sent and the other passed
+    # over, as a folder's listing passes it over.
+    sending: dict[str, _File] = {}
+    for found in sorted(seen.values(), key=lambda f: (is_gzip_records(f.path), f.path.name)):
+        if found.kind != "send":
+            continue
+        key = os.path.realpath(offset_path(found.path))
+        if key in sending:
+            found.kind = "other_form"
+        else:
+            sending[key] = found
+    files = list(seen.values())
     where = ", ".join(str(p) for p in paths)
     if run_ids:
         files = [f for f in files if f.run_id in run_ids]
@@ -105,7 +162,13 @@ def find_files(paths: list[Path], run_ids: list[str] | None) -> list[_File]:
             raise _UsageError(f"no records file of run {runs} in {where}")
     if not files:
         raise _UsageError(f"no records file (<run_id>.rank<N>.jsonl or .jsonl.gz) in {where}")
-    return files
+    for found in files:
+        if found.kind == "send":
+            _scan(found)
+    # A rank's files in the order of their attempts, oldest first (a file of no attempt first), so the newest
+    # attempt's rows and end go last, as they were written; then by name.
+    return sorted(files, key=lambda f: (f.run_id, f.rank, f.kind != "send",
+                                        -1 if f.attempt is None else f.attempt, f.path.name))
 
 
 # --- One file sent --------------------------------------------------------------------------------
@@ -169,42 +232,123 @@ def _manifest_of(file: _File) -> dict[str, Any] | None:
     return _manifest.find_manifest(_manifest.local_manifest_path(file.path, file.run_id), file.run_id)
 
 
-def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | None) -> dict[str, Any]:
+def _end_options(told: dict[str, Any] | None) -> dict[str, Any]:
+    """The sender's keyword arguments for how the rank's end is told: with an end, the end message is declared
+    (`sends_end`) and the first connection waits for the attempt the end is of (`await_attempt`, set right after the
+    sender is made). Without one, nothing is declared, as `flight.send_file` sends a file, and the server then reads a
+    clean close as finished. The one place a sender option to declare the end message and close with none (so a file
+    with no end marker reads as ended without notice) is to be passed, once the sender has one: the `return {}`."""
+    if told is not None:
+        return {"sends_end": True, "await_attempt": True}
+    return {}
+
+
+def _not_let_through(error: BaseException | None) -> str | None:
+    """`"token"` when `error` is the server refusing to let this command in (UNAUTHENTICATED, PERMISSION_DENIED),
+    `"unreachable"` when the server could not be reached (UNAVAILABLE, a refused connection, a call timed out before
+    any answer), and None for any other error: one the server gave for this file alone (a batch over its message limit,
+    a refusal for good), which the files after it need not meet. Read by type, and by the type's name at the start of
+    the text for an error the sender rewrote to keep a token out of it (`flight._scrubbed`)."""
+    if error is None:
+        return None
+    try:
+        import pyarrow.flight as flight
+    except ImportError:
+        return None
+    token = (flight.FlightUnauthenticatedError, flight.FlightUnauthorizedError)
+    unreachable = (flight.FlightUnavailableError, flight.FlightTimedOutError, ConnectionRefusedError)
+    if isinstance(error, token):
+        return "token"
+    if isinstance(error, unreachable):
+        return "unreachable"
+    text = f"{error}"
+    if any(text.startswith(kind.__name__ + ":") for kind in token):
+        return "token"
+    if any(text.startswith(kind.__name__ + ":") for kind in unreachable):
+        return "unreachable"
+    return None
+
+
+def _token_words() -> str:
+    if os.environ.get(TOKEN_ENV):
+        return f"the server did not accept the token in {TOKEN_ENV}"
+    return f"the server asks for a token: set {TOKEN_ENV} to the server's token"
+
+
+def _cannot_read(path: Path, at: int) -> str | None:
+    """Why `path` cannot be read from byte `at`, or None when it can."""
+    try:
+        with open(path, "rb") as opened:
+            opened.seek(at)
+            opened.read(1)
+    except OSError as error:
+        return _words(error)
+    return None
+
+
+def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | None,
+             newest: int | None = None) -> dict[str, Any]:
     """Send what `file` still owes the server, and say how it went: `{"outcome": "sent" | "already" | "not_confirmed",
-    "words": ..., "unreached": bool}`. `unreached` is True when no byte of the file was confirmed and the sender's last
-    error is a failure to reach or be let in by the server, which every file after it would meet as well."""
+    "words": ..., "unreached": None | "unreachable" | "token", "end": ..., "notes": [...]}`. `unreached` is set when
+    the server took nothing of the file and the sender's last error is a failure to reach it or to be let in
+    (`_not_let_through`), which every file after it would meet as well. `newest` is the newest attempt among the
+    rank's files being sent: the file's end is told only when its marker is of that attempt."""
     from .flight import FlightSender, OverTheLimit, RunIdRefused, offset_path, read_binding, read_lines
 
     path = file.path
     end = read_end_marker(path)
+    notes: list[str] = []
+    manifest = _manifest_of(file)
+    if manifest is not None and file.rank == 0:
+        # The server writes run.json from any manifest a stream carries and replaces one that differs, and offers no
+        # way over its Flight endpoint to see the one it holds; a send made later must not replace it, so none is sent.
+        notes.append("the run's manifest was not sent: the server offers no way to see whether it holds one, and a "
+                     "send made later must not replace it")
+
+    def result(outcome: str, words: str, unreached: str | None = None) -> dict[str, Any]:
+        return {"outcome": outcome, "words": words, "unreached": unreached, "end": end, "notes": notes}
+
+    unreadable = file.unreadable or _cannot_read(path, 0)
+    if unreadable is not None:
+        return result("not_confirmed", f"not confirmed: the file cannot be read ({unreadable})")
     try:
         size = path.stat().st_size
     except OSError as error:
-        return {"outcome": "not_confirmed", "words": f"not confirmed: the file cannot be read ({_words(error)})",
-                "unreached": False, "end": end}
+        return result("not_confirmed", f"not confirmed: the file cannot be read ({_words(error)})")
     before = read_binding(offset_path(path)).get("offset", 0)
-    manifest = _manifest_of(file)
     world_size = manifest.get("world_size") if manifest else None
     if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
         world_size = None
-    told = _rank_end(end)
-    sender = FlightSender(
-        path, endpoint, file.run_id, file.rank, tls_root_certs=tls_root_certs, world_size=world_size,
-        manifest=manifest if file.rank == 0 else None, sends_end=told is not None,
-    )
+    attempt = end.get("attempt")
+    of_newest = (isinstance(attempt, int) and not isinstance(attempt, bool) and newest is not None
+                 and attempt == newest)
+    told = _rank_end(end) if of_newest else None
+    sender = FlightSender(path, endpoint, file.run_id, file.rank, tls_root_certs=tls_root_certs,
+                          world_size=world_size, **_end_options(told))
+    if told is not None:
+        sender.attempt = attempt  # the end goes with the attempt it is of, never as another attempt's
     confirmed = sender.close(timeout, end=told) if told is not None else sender.close(timeout)
     acked = sender.acked_offset
+    others = file.others
+    if others:
+        # The sender passed over these lines as another run's and its offset reached the end all the same: the server
+        # holds none of them, on this send and every later one, so the file is never confirmed and never "already sent".
+        named = "; ".join(f"{_plural(count, 'record')} of {'no run (no run_id)' if run == '' else 'run ' + run} "
+                          for run, count in sorted(others.items()))
+        return result("not_confirmed", f"not confirmed: {named}are in this file and were not sent (it is sent as run "
+                      f"{file.run_id}; the local file keeps them)")
     if confirmed:
         if size == 0:
-            return {"outcome": "already", "words": "nothing to send: the file is empty", "unreached": False, "end": end}
+            return result("already", "nothing to send: the file is empty")
         if before == size == acked and sender.replayed is None:
-            words = f"already sent, nothing owed ({_plural(size, 'byte')} confirmed by an earlier send)"
-            return {"outcome": "already", "words": words, "unreached": False, "end": end}
+            return result("already", f"already sent, nothing owed ({_plural(size, 'byte')} confirmed by an earlier "
+                          "send)")
         sent = acked - before if sender.replayed is None and before <= acked else acked
         counted = (f"{_plural(sent, 'byte')} confirmed" if sent == acked
                    else f"{_plural(sent, 'byte')} confirmed now, {_plural(acked, 'byte')} in all")
-        return {"outcome": "sent", "words": f"sent whole ({counted})", "unreached": False, "end": end}
+        return result("sent", f"sent whole ({counted})")
     error = sender.last_error
+    kind = _not_let_through(error)
     reasons: list[str] = []
     if isinstance(error, (OverTheLimit, RunIdRefused)):
         reasons.append(_words(error))
@@ -214,11 +358,14 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
     if sender.refused_in_file:
         reasons.append(f"{_plural(sender.refused_in_file, 'batch', 'batches')} refused for good by the server")
     left = sender.unacked_bytes()
-    if left is None:
-        reasons.append(f"the file cannot be read ({_words(error) if error is not None else 'it is gone'})")
+    unreadable = _cannot_read(path, acked) if left is not None else None
+    if left is None or unreadable is not None:
+        reasons.append(f"the file cannot be read ({unreadable or (_words(error) if error else 'it is gone')})")
     elif left and not isinstance(error, (OverTheLimit, RunIdRefused)):
         whole, _ = read_lines(path, acked, 1, 64 * 1024 * 1024)
-        if not whole:
+        if kind == "token":
+            reasons.append(f"{_token_words()} ({_words(error)})")
+        elif not whole:
             # Nothing after the confirmed offset is a whole line: a last line with no newline, or a gzip member cut
             # short, which the writer can no longer finish once it has stopped. No sender sends it.
             reasons.append(f"the last {_plural(left, 'byte')} are a line with no newline (cut short when its writer "
@@ -229,11 +376,11 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
             reasons.append(f"{_plural(left, 'byte')} not confirmed within {timeout:g} s (--timeout)")
     if not reasons:  # a reason this command does not know by name: the sender said it on standard error
         reasons.append("not confirmed by the server" + (f" ({_words(error)})" if error is not None else ""))
-    unreached = (acked <= before and error is not None and not sender.left_out_lines and not sender.refused_in_file
-                 and not isinstance(error, (OverTheLimit, RunIdRefused)) and left is not None
-                 and bool(read_lines(path, acked, 1, 64 * 1024 * 1024)[0]))
-    return {"outcome": "not_confirmed", "words": "not confirmed: " + "; ".join(reasons), "unreached": unreached,
-            "end": end}
+    # Nothing of the file taken: no confirmed offset at all (a sender that never reached the server, or one that
+    # started again from the first byte for another store), or, for the store the offset file names, no progress.
+    nothing_taken = acked == 0 or (sender.replayed is None and acked <= before)
+    unreached = kind if (nothing_taken and not sender.left_out_lines and not sender.refused_in_file) else None
+    return result("not_confirmed", "not confirmed: " + "; ".join(reasons), unreached)
 
 
 # --- The command -----------------------------------------------------------------------------------
@@ -265,13 +412,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-id", action="append", metavar="ID", dest="run_ids",
                         help="send only this run's files from the folders given (repeat for several runs)")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
-                        help=f"the longest one file's send may take (default: {DEFAULT_TIMEOUT:g}); a file not "
+                        help=f"the longest one file's send may take (default: {DEFAULT_TIMEOUT:g}, at most "
+                             f"{MOST_TIMEOUT:g}); a file not "
                              "confirmed in time keeps its progress, and the command run again goes on from there")
     parser.add_argument("--tls-ca", metavar="FILE",
                         help=f"PEM file of the root certificates to trust for grpcs:// (default: {TLS_CA_ENV}, else "
                              "the system's)")
     parser.add_argument("--jobs", type=int, default=1, metavar="N",
-                        help="send N files at once, each on its own connection (default: 1, one after another)")
+                        help=f"send the files of N ranks at once, each on its own connection (default: 1, one file "
+                             f"after another; at most {MOST_JOBS}); one rank's files always go one after another")
     return parser
 
 
@@ -296,10 +445,11 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
         parser.error(f"no endpoint: give --endpoint grpc://host:port or set {ENDPOINT_ENV}")
     if not endpoint.startswith(("grpc://", "grpcs://")):
         parser.error(f"the endpoint must be grpc://host:port or grpcs://host:port, not {endpoint!r}")
-    if not (math.isfinite(args.timeout) and args.timeout > 0):
-        parser.error(f"--timeout must be a number of seconds above 0, not {args.timeout:g}")
-    if args.jobs < 1:
-        parser.error(f"--jobs must be 1 or more, not {args.jobs}")
+    if not (math.isfinite(args.timeout) and 0 < args.timeout <= MOST_TIMEOUT):
+        parser.error(f"--timeout must be a number of seconds above 0 and at most {MOST_TIMEOUT:g} (a day), "
+                     f"not {args.timeout:g}")
+    if not 1 <= args.jobs <= MOST_JOBS:
+        parser.error(f"--jobs must be from 1 to {MOST_JOBS}, not {args.jobs}")
     if args.tls_ca is not None and not Path(args.tls_ca).is_file():
         parser.error(f"--tls-ca {args.tls_ca}: no such file")
     paths = list(args.paths) or [Path(DEFAULT_SOURCE)]
@@ -315,7 +465,7 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
     say = out or (lambda line: print(line, flush=True))
     lock = threading.Lock()
     counts = {"sent": 0, "already": 0, "not_confirmed": 0, "not_sent": 0, "passed_over": 0}
-    unreached: list[_File] = []
+    unreached: list[tuple[_File, str]] = []
 
     def outcome_of(file: _File) -> tuple[str, str, str | None]:
         if file.kind == "second_writer":
@@ -328,17 +478,23 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
         with lock:
             gone = unreached[0] if unreached else None
         if gone is not None:
-            return "not_confirmed", (f"not tried: {endpoint} took no byte of {gone.path.name} (see its line), so the "
-                                     "files after it were not tried; run the command again once the server can be "
-                                     "reached"), None
+            stopped, why = gone
+            if why == "token":
+                said = (f"not tried: {endpoint} did not let this command in for {stopped.path.name} (the token, see "
+                        f"its line), so the files after it were not tried: they would be refused the same way")
+            else:
+                said = (f"not tried: {endpoint} could not be reached for {stopped.path.name} (see its line), so the "
+                        "files after it were not tried; run the command again once it can be")
+            return "not_confirmed", said, None
         try:
-            result = send_one(file, endpoint, args.timeout, args.tls_ca)
+            result = send_one(file, endpoint, args.timeout, args.tls_ca, newest.get((file.run_id, file.rank)))
         except Exception as error:  # noqa: BLE001  one file's failure is its line, never the end of the others
             return "not_confirmed", f"not confirmed: the send failed ({_words(error)})", None
         if result["unreached"]:
             with lock:
-                unreached.append(file)
-        return result["outcome"], result["words"], _end_note(result["end"])
+                unreached.append((file, result["unreached"]))
+        notes = [note for note in (_end_note(result["end"]), *result["notes"]) if note]
+        return result["outcome"], result["words"], "; ".join(notes) or None
 
     def one(file: _File) -> None:
         key, words, note = outcome_of(file)
@@ -346,17 +502,31 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
             counts[key] += 1
             say(f"{file.path}: run {file.run_id}, rank {file.rank}: {words}" + (f"; {note}" if note else ""))
 
-    if args.jobs == 1 or sum(f.kind == "send" for f in files) < 2:
+    # The newest attempt among each rank's files being sent: only an end marker of that attempt is told.
+    newest: dict[tuple[str, int], int] = {}
+    for file in files:
+        if file.kind == "send" and file.attempt is not None:
+            key = (file.run_id, file.rank)
+            newest[key] = max(newest.get(key, file.attempt), file.attempt)
+    # One rank's files are sent one after another, in the order `find_files` gives (oldest attempt first), also with
+    # --jobs, which sends that many ranks at once.
+    by_rank: dict[tuple[str, int], list[_File]] = {}
+    for file in files:
+        by_rank.setdefault((file.run_id, file.rank), []).append(file)
+
+    def rank_files(group: list[_File]) -> None:
+        for file in group:
+            one(file)
+
+    if args.jobs == 1 or len(by_rank) < 2:
         for file in files:
             one(file)
     else:
         with ThreadPoolExecutor(max_workers=args.jobs, thread_name_prefix="tensorquill-send") as pool:
-            list(pool.map(one, files))
-    parts = [f"{counts['sent']} sent whole", f"{counts['already']} already sent",
-             f"{counts['not_confirmed']} not confirmed"]
-    if counts["not_sent"]:
-        parts.append(f"{counts['not_sent']} not sent")
-    if counts["passed_over"]:
-        parts.append(f"{counts['passed_over']} passed over")
+            list(pool.map(rank_files, by_rank.values()))
+    # The counts that are not 0 only, so the summary never holds the words of an outcome no file had.
+    named = (("sent", "sent whole"), ("already", "already sent"), ("not_confirmed", "not confirmed"),
+             ("not_sent", "not sent"), ("passed_over", "passed over"))
+    parts = [f"{counts[key]} {words}" for key, words in named if counts[key]]
     say(f"{_plural(len(files), 'file')} for {endpoint}: " + ", ".join(parts))
     return 0 if counts["not_confirmed"] == 0 and counts["not_sent"] == 0 else 1

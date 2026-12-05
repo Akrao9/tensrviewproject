@@ -219,7 +219,7 @@ def test_no_server_listening_is_exit_1_within_the_timeout(tmp_path):
     # The server took no byte of the first file, so the second is not tried: the command waits one timeout, not two.
     [second] = [line for line in done.stdout.splitlines() if line.startswith(f"{other}:")]
     assert "not tried" in second and path.name in second
-    assert "0 sent whole, 0 already sent, 2 not confirmed" in done.stdout.splitlines()[-1]
+    assert done.stdout.splitlines()[-1].endswith(": 2 not confirmed")
     # The rest is the interpreter starting and importing torch and pyarrow.
     assert took < 4 + 20, took
 
@@ -254,7 +254,7 @@ def test_a_second_writers_file_is_not_sent_and_the_exit_code_says_so(tmp_path):
     assert done.returncode == 1, done.stdout + done.stderr
     assert "sent whole" in lines_of(done.stdout, first.name)[0]
     assert "not sent" in lines_of(done.stdout, second.name)[0]
-    assert done.stdout.splitlines()[-1].endswith("1 sent whole, 0 already sent, 0 not confirmed, 1 not sent")
+    assert done.stdout.splitlines()[-1].endswith(": 1 sent whole, 1 not sent")
     assert stored_steps(tmp_path / "store", "two", 0) == list(range(10))
 
 
