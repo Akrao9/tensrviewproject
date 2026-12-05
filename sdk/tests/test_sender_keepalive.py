@@ -205,3 +205,61 @@ def test_an_answer_later_than_the_keepalive_window_ends_the_stream_once(tmp_path
         _wait(lambda: sender.acked_offset == path.stat().st_size)
         assert sender.close(timeout=10) is True
     assert server.streams == 2 and server.problems == []
+
+
+# --- the keep-alive is due from the server's last answer (the coordinator's decision of Dec 5, 2026) ----------------
+# Behind nginx (every timer 20 s, keep-alive 15 s) a stream was cut 10 s after 5 rows were written at 103 s: the data
+# write put the next keep-alive off by 15 s, and the server's answer to the rows waited for its flush (10 s), so the
+# proxy saw nothing from the server for over 20 s. The keep-alive is now due an interval after the later of the last
+# answer and the last keep-alive, whatever was written since.
+
+
+def _answers_of(server: ProofServer, stream: int) -> list[float]:
+    with server.lock:
+        return sorted(at for number, at in server.answers if number == stream)
+
+
+def test_a_data_write_just_before_a_keepalive_is_due_does_not_put_it_off(tmp_path):
+    path = _file(tmp_path, range(1))
+    with _Serving(ProofServer()) as server:
+        server.answer_data_after = 1.6  # the rows' answer waits for a flush longer than the interval
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
+        _wait(lambda: sender.acked_offset == path.stat().st_size)
+        _wait(lambda: len(server.keepalives) >= 1)  # quiet now: keep-alives, answered at once
+        time.sleep(1.7)  # past the first data answer, which comes 1.6 s late
+        _wait(lambda: len(server.keepalive_times) >= 3)
+        last = _answers_of(server, 1)[-1]
+        time.sleep(max(0.0, last + 0.7 - time.monotonic()))  # before the next keep-alive is due
+        written = time.monotonic()
+        with path.open("ab") as file:
+            file.write(step(1))
+        _wait(lambda: any(at > written for at in server.keepalive_times))
+        last = max(at for at in _answers_of(server, 1) if at <= written)  # the server's last word before the write
+        first_after = min(at for at in server.keepalive_times if at > written)
+        assert sender.close(timeout=10) is True
+    assert first_after - last <= 1.0 + 0.3, first_after - last
+    assert server.streams == 1
+
+
+def test_the_server_side_of_a_stream_is_never_silent_longer_than_the_interval(tmp_path):
+    """Writes every 0.95 s, just before each keep-alive would be due, whose answers come 3 s late: the longest gap
+    between two answers the stand-in sends on the stream stays under the interval and 1 s over a run of 6 intervals."""
+    path = _file(tmp_path, range(1))
+    with _Serving(ProofServer()) as server:
+        server.answer_data_after = 3.0
+        sender = _sender(path, server.endpoint, keepalive_seconds=1)
+        _wait(lambda: sender.acked_offset == path.stat().st_size)
+        _wait(lambda: len(server.keepalives) >= 1)
+        started = time.monotonic()
+        n = 1
+        while time.monotonic() - started < 6.0:
+            with path.open("ab") as file:
+                file.write(step(n))
+            n += 1
+            time.sleep(0.95)
+        answers = _answers_of(server, 1)
+        assert sender.close(timeout=15) is True
+    window = [at for at in answers if at >= started - 1.5]
+    gaps = [b - a for a, b in zip(window, window[1:])]
+    assert gaps and max(gaps) < 1.0 + 1.0, gaps
+    assert server.streams == 1

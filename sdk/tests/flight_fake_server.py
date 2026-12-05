@@ -146,7 +146,8 @@ class ProofServer(flight.FlightServerBase):
     question (a server before keep-alives), "none" does not answer; `with_verdicts=False` answers as a server before
     the proof (no `verdicts`, no `ledger`); `defer_replays` counts replayed rows on the next answer instead (the
     server's rows that replay rows still in its buffer), and on a last answer when the sender ends its side;
-    `delay` seconds before each data answer; `unavailable` ends each call with UNAVAILABLE at its first data batch;
+    `delay` seconds before each data answer (reading nothing meanwhile); `answer_data_after` seconds before each data
+    answer, from a timer, while keep-alives are answered at once; `unavailable` ends each call with UNAVAILABLE at its first data batch;
     `hold_open` keeps a call open after the sender ends its side, until `release` is set (shutdown sets it).
 
     As the server's second round was built (Dec 5, 2026): an empty version-3 batch that names no start takes the end
@@ -175,8 +176,11 @@ class ProofServer(flight.FlightServerBase):
         self.batches = []
         self.keepalives = []
         self.keepalive_streams = []  # the stream (1, 2, ...) each keep-alive came on
+        self.keepalive_times = []  # when each came (time.monotonic())
         self.refused_versions = []
         self.refused = []  # what was refused, as text
+        self.answer_data_after = 0.0
+        self.answers = []  # (stream, time.monotonic()) of every answer sent but a refusal's
         self.questions = 0
         self.asked = []  # the store questions' metadata
         self.streams = 0
@@ -236,6 +240,15 @@ class ProofServer(flight.FlightServerBase):
             self.schemas.append(reader.schema)
         last_end = None
         stream_end = None  # the end of this stream's last batch
+        call_lock = threading.Lock()  # one writer of answers at a time on this call
+        timers = []
+
+        def send(answer):
+            with call_lock:
+                writer.write(pa.py_buffer(json.dumps(answer).encode()))
+                with self.lock:
+                    self.answers.append((number, time.monotonic()))
+
         while True:
             try:
                 chunk = reader.read_chunk()
@@ -255,6 +268,7 @@ class ProofServer(flight.FlightServerBase):
                     with self.lock:
                         self.keepalives.append(metadata)
                         self.keepalive_streams.append(number)
+                        self.keepalive_times.append(time.monotonic())
                     if self.answer_keepalive == "none":
                         continue
                     if self.answer_keepalive == "new":  # the server of the proof's answer, as built (lane S2)
@@ -266,7 +280,7 @@ class ProofServer(flight.FlightServerBase):
                         self.questions += 1
                         self.asked.append(metadata)
                     answer = {"end_byte_offset": 0, "store_id": self.store_id}
-                writer.write(pa.py_buffer(json.dumps(answer).encode()))
+                send(answer)
                 continue
             if metadata.get("schema_version") == 3 and "start_byte_offset" not in metadata:
                 # An empty batch naming no start takes its stream's last batch's end; with none before it, refused.
@@ -311,7 +325,14 @@ class ProofServer(flight.FlightServerBase):
                         answer.update(verdicts=counts, ledger=self.ledger)
                     self.acked = max(self.acked, end)
                     last_end = end
-            writer.write(pa.py_buffer(json.dumps(answer).encode()))
+            if data and self.answer_data_after:
+                timer = threading.Timer(self.answer_data_after, send, args=(answer,))
+                timers.append(timer)
+                timer.start()
+            else:
+                send(answer)
+        for timer in timers:
+            timer.join()
         with self.lock:
             last = None
             if self.defer_replays and self.deferred and last_end is not None and self.with_verdicts:
