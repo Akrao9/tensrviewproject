@@ -67,7 +67,9 @@ KEEPALIVE_SECONDS = 15.0
 # The lowest interval taken: a positive one below it is raised to it, and said once (the coordinator's decision of
 # Dec 5, 2026). A dead stream is let go three intervals after the last write: the first keep-alive goes one interval
 # after it, the second one interval later, and one interval after that both are counted unanswered (45 s at the
-# default; 3.0 to 3.2 s measured at 1 s, `test_sender_keepalive.py`, Apple M1 Pro, Dec 5, 2026).
+# default). The next stream opens once the old call has ended, or after `CALL_END_SECONDS` when the server holds it:
+# 5.04 to 5.05 s after the last write at an interval of 1 s against a stand-in that holds the call (3 intervals and
+# 2 s), three runs on an Apple M1 Pro, Dec 5, 2026.
 KEEPALIVE_FLOOR = 1.0
 # How long a stream that ends waits for its writer to end (`FlightSender._end_call`) before the next stream opens.
 CALL_END_SECONDS = 2.0
@@ -3133,8 +3135,9 @@ class FlightSender:
         its side: the sender waited in it for as long as the server held it, one call in 65 s (the review of e6309675,
         Apple M1 Pro, Dec 5, 2026, pyarrow 26.0.1), and pyarrow has no way to cancel a call. Past the bound the call is
         abandoned: its closer stays parked in `writer.close()` and its ack reader in `reader.read()` until the server
-        ends the call, both daemon threads (two threads for each such call, counted in `test_sender_call_end_and_
-        accounting.py`; `parked_calls` counts the calls), and the next stream opens. An answer read on it later changes
+        ends the call, both daemon threads: two threads for each such call (counted by name with `threading.enumerate`
+        after three runs of a stream let go by its keep-alives and a close, two parked calls and four threads each run,
+        Apple M1 Pro, Dec 5, 2026; `parked_calls` counts the calls), and the next stream opens. An answer read on it later changes
         nothing (`_stream_no`)."""
         finished = threading.Event()
         errors: list[BaseException] = []
