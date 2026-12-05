@@ -53,6 +53,17 @@ GATE_1 = ["seeded", "unseen-1", "unseen-2", "unseen-3", "unseen-4", "unseen-5", 
 RUN = "two-ranks"
 
 
+def needs_mcp() -> None:
+    """Skip unless the `mcp` package the server runs on is installed at 2.3 or later. `pytest.importorskip`'s
+    `minversion` cannot say: the package has no `__version__`, so its distribution's version is read."""
+    pytest.importorskip("mcp")
+    from importlib.metadata import version
+
+    found = version("mcp")
+    if tuple(int(part) for part in re.findall(r"\d+", found)[:2]) < (2, 3):
+        pytest.skip(f"mcp {found} is installed and the server needs 2.3 or later")
+
+
 def child_env() -> dict[str, str]:
     """The child imports this checkout's package, as pytest's `pythonpath` makes the tests do."""
     inherited = os.environ.get("PYTHONPATH")
@@ -73,7 +84,7 @@ class Client:
     def __init__(self, path: Path, *options: str, cwd: Path, log: Path) -> None:
         # The server runs on the MCP Python SDK since Dec 4, 2026: without the `mcp` extra it exits with code 2,
         # so every test that starts one (here and in the files that import this class) is skipped without it.
-        pytest.importorskip("mcp")
+        needs_mcp()
         self.log = log.open("wb")  # a pipe nobody reads would block the server once it fills
         self.process = subprocess.Popen(
             [sys.executable, "-m", "tensorquill.mcp_server", str(path), *options],

@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from test_mcp_server import TOOLS, child_env
+from test_mcp_server import TOOLS, child_env, needs_mcp
 from test_mcp_wire_fixture import CAPTURE, WIRE, differences
 
 
@@ -37,7 +37,7 @@ def _calls() -> list[tuple[dict, dict]]:
 def _with_the_sdks_client(mode: str, cwd: Path) -> dict:
     """List the tools and call each of the fixture's calls through `mcp.Client` in `mode`, over a child
     process's standard input and output. The texts are normalized as the fixture's are."""
-    pytest.importorskip("mcp")
+    needs_mcp()
     import anyio
     from mcp import Client, StdioServerParameters
     from mcp.shared.exceptions import MCPError
@@ -94,7 +94,7 @@ def test_a_client_of_the_2026_07_28_revision_only_lists_the_six_tools_and_gets_e
 
 def _hello(version: str | None, tmp_path: Path) -> dict:
     """The reply to one `initialize`, written by hand on the server's standard input."""
-    pytest.importorskip("mcp")
+    needs_mcp()
     params = {"capabilities": {}, "clientInfo": {"name": "test", "version": "0"}, **({"protocolVersion": version} if version else {})}
     line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}).encode() + b"\n"
     done = subprocess.run([sys.executable, "-m", "tensorquill.mcp_server", str(CAPTURE)], input=line, capture_output=True,

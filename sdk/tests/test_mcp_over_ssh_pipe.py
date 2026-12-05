@@ -38,7 +38,7 @@ import pytest
 
 from tensorquill import evidence as ev
 
-from test_mcp_server import TOOLS, Client, child_env, dense, write_capture
+from test_mcp_server import TOOLS, Client, child_env, dense, write_capture, needs_mcp
 
 SHELL = "/bin/sh"
 RUN, TWIN = "rm1", "rm1-twin"
@@ -58,7 +58,7 @@ class Remote(Client):
     included. `read` holds every line to be strict JSON within the cap; `raw` reads a line as it came."""
 
     def __init__(self, line: str, *, cwd: Path, log: Path) -> None:
-        pytest.importorskip("mcp")  # the server runs on the MCP SDK since Dec 4, 2026, and exits with code 2 without it
+        needs_mcp()  # the server runs on the MCP SDK since Dec 4, 2026, and exits with code 2 without it
         self.log = log.open("wb")
         self.log_path = log
         self.process = subprocess.Popen(

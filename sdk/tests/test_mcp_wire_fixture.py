@@ -31,7 +31,7 @@ import pytest
 
 from tensorquill import __version__, mcp_server
 
-from test_mcp_server import child_env
+from test_mcp_server import child_env, needs_mcp
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_wire"
 RECORDS = FIXTURE / "records"
@@ -117,7 +117,7 @@ def test_the_server_answers_the_fixture_over_its_standard_input_and_output(tmp_p
     every reply read back as JSON and compared whole with the fixture's, and a tool's text character for character
     with `call_tool`'s for the same request. Needs the `mcp` package since the server runs on the MCP SDK
     (Dec 4, 2026); it passed on the hand-written server before, compared then with the fixture exactly."""
-    pytest.importorskip("mcp")
+    needs_mcp()
     source = mcp_server.Source(CAPTURE)
     log = (tmp_path / "server.log").open("wb")
     process = subprocess.Popen([sys.executable, "-m", "tensorquill.mcp_server", str(CAPTURE)], stdin=subprocess.PIPE,

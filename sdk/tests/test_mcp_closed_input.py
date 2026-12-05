@@ -18,7 +18,7 @@ import sys
 
 import pytest
 
-from test_mcp_server import child_env
+from test_mcp_server import child_env, needs_mcp
 from test_mcp_wire_fixture import CAPTURE
 
 HELLO = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -33,9 +33,9 @@ def _piped(messages: list[dict], tmp_path) -> tuple[list[dict], int]:
     return [json.loads(line) for line in done.stdout.splitlines()], done.returncode
 
 
-@pytest.mark.parametrize("attempt", range(5))
+@pytest.mark.parametrize("attempt", range(20))
 def test_every_request_piped_before_the_input_closes_is_answered(attempt, tmp_path):
-    pytest.importorskip("mcp")
+    needs_mcp()
     calls = [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_series", "arguments": {"name": "loss"}}},
              {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
              {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "compare_runs", "arguments": {"runs": ["wire", "twin"]}}},
@@ -48,7 +48,7 @@ def test_every_request_piped_before_the_input_closes_is_answered(attempt, tmp_pa
 
 def test_a_request_the_client_cancelled_is_not_waited_for(tmp_path):
     """A request cancelled by the client is never answered (the SDK's rule), and the server does not wait for it."""
-    pytest.importorskip("mcp")
+    needs_mcp()
     calls = [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_incidents", "arguments": {}}},
              {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}},
              {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}]
