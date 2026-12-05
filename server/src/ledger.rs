@@ -47,7 +47,11 @@
 //! ([`Appended::LostRace`]), after which this handle publishes nothing more for the attempt; this writer's own is an
 //! earlier put whose reply was lost, success when it holds the same content (the time apart), and otherwise taken as
 //! written, with the new additions going into the next entry, so the number returned can be more than `last + 1`.
-//! The token tells processes apart, not two handles in one process.
+//! Each entry also stores, inside `"writer"`, a `"handle"`: 128 bits drawn at each [`Ledger::open`], which is what
+//! tells "my own entry" from another's. Two handles of one process, or of one `Writer`, on one attempt are two writers:
+//! the one that loses a race is told [`Appended::LostRace`] with the winner's `Writer` (which may equal its own). A
+//! lost reply is still known as one by the handle that wrote it. (Until the second review of Dec 5, 2026 the
+//! process's token alone was compared, and a stale handle took another handle's entries as its own.)
 //!
 //! **Files taken from the store.** An attempt with parts or scalars objects and no entry opens with those objects in
 //! [`LedgerState::adopt`]; the first entry written is a checkpoint that lists them, marked `adopted` (`hashed` where
@@ -57,11 +61,13 @@
 //! between the two) is listed by [`Ledger::orphans`], also marked adopted; one whose first entry was lost is taken as
 //! a store from before the ledger is, with no check of its hashes.
 //!
-//! **Files listed once.** An append drops a file whose key the files since the previous checkpoint already list (the
-//! window the state holds); a key listed before that would be listed again, so a caller adds a file only when it is
-//! not listed: a part just created (`Outcome::New`) or an orphan.
+//! **Files listed once.** An append drops a file whose key the window the state holds (the files since the previous
+//! checkpoint) already lists with the same facts, and refuses one listed there with other facts, an error naming the
+//! key. A key listed before the window is **not detected**: it would be listed again, the totals would count it twice,
+//! and [`Ledger::orphans`] could take its short cut on counts that agree and miss one stored part in no entry. So a
+//! caller adds a file only when it is not listed: a part just created (`Outcome::New`) or an orphan.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use bytes::Bytes;
@@ -300,7 +306,7 @@ struct Entry {
     /// A checkpoint's previous checkpoint: `Some(None)` is `"prev": null` (the first), `None` no key (a delta).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     prev: Option<Option<u64>>,
-    writer: Writer,
+    writer: StoredWriter,
     at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     totals: Option<Totals>,
@@ -312,6 +318,23 @@ struct Entry {
     unplaced: Vec<[i64; 2]>,
     #[serde(default)]
     findings: Vec<Finding>,
+}
+
+/// An entry's writer as stored: the process's [`Writer`] and the token of the handle that wrote it, drawn at each
+/// [`Ledger::open`] (second review, Dec 5, 2026: two handles of one process shared the process's token, so a stale
+/// one took the other's entries as its own and listed a file again). Entries written before have no handle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredWriter {
+    server: String,
+    store_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
+}
+
+impl StoredWriter {
+    fn writer(&self) -> Writer {
+        Writer::new(self.server.clone(), self.store_id.clone())
+    }
 }
 
 /// A key that is there, `null` or a number, as `Some`.
@@ -344,9 +367,13 @@ pub struct Ledger {
     attempt_dir: Path,
     folder: Path,
     writer: Writer,
+    /// This handle's token, 128 bits drawn at open: an entry of the same `Writer` and another handle is another
+    /// writer's.
+    handle: String,
     state: LedgerState,
-    /// The keys of `state.files`, and where in it the files of the deltas after the newest checkpoint start.
-    window: HashSet<String>,
+    /// The keys of `state.files`, each with the place of its first listing there, and where in it the files of the
+    /// deltas after the newest checkpoint start.
+    window: HashMap<String, usize>,
     since: usize,
     seen: HashSet<Finding>,
     /// The bytes of the newest checkpoint, and of the deltas written after it.
@@ -382,8 +409,9 @@ impl Ledger {
             attempt_dir,
             folder,
             writer,
+            handle: new_store_id()?,
             state: LedgerState::default(),
-            window: HashSet::new(),
+            window: HashMap::new(),
             since: 0,
             seen: HashSet::new(),
             checkpoint_bytes: 0,
@@ -498,21 +526,36 @@ impl Ledger {
         Ok(read.chain(held).boxed())
     }
 
+    /// The checkpoint `p` that checkpoint `at` names as its previous one, read and checked by the walk itself: `p`
+    /// before `at` (so that a walk always ends, even were the check made when an entry is read taken away), and a
+    /// checkpoint. An error names the object.
+    async fn previous(&self, at: u64, p: u64) -> Result<Entry, Error> {
+        if p >= at {
+            return Err(format!(
+                "ledger entry {} names entry {p} as its previous checkpoint, which is not before it",
+                self.entry_path(at)
+            )
+            .into());
+        }
+        let (entry, _) = self.read_entry(p).await?;
+        if entry.kind != EntryKind::Checkpoint {
+            return Err(format!(
+                "ledger entry {} is named as the previous checkpoint by {} but is a delta",
+                self.entry_path(p),
+                self.entry_path(at)
+            )
+            .into());
+        }
+        Ok(entry)
+    }
+
     /// The checkpoints before the newest, newest first, by walking `prev`.
     async fn older_checkpoints(&self) -> Result<Vec<u64>, Error> {
         let mut chain = Vec::new();
         let mut at = self.state.checkpoint;
         let mut prev = self.state.prev;
         while let Some(p) = prev {
-            let (entry, _) = self.read_entry(p).await?;
-            if entry.kind != EntryKind::Checkpoint {
-                return Err(format!(
-                    "ledger entry {} is named as the previous checkpoint by {} but is a delta",
-                    self.entry_path(p),
-                    self.entry_path(at)
-                )
-                .into());
-            }
+            let entry = self.previous(at, p).await?;
             chain.push(p);
             at = p;
             prev = entry.prev.flatten();
@@ -554,8 +597,8 @@ impl Ledger {
                 return Ok(Appended::Written { n, kind });
             }
             let (found, found_size) = self.read_entry(n).await?;
-            if found.writer != self.writer {
-                self.lost = Some((n, found.writer));
+            if found.writer != self.stored_writer() {
+                self.lost = Some((n, found.writer.writer()));
                 continue;
             }
             let same = Entry {
@@ -592,7 +635,8 @@ impl Ledger {
             .filter_map(|meta| self.stored_name(&meta.location))
             .collect();
         if stored.len() as u64 == self.state.totals.files() + self.state.adopt.len() as u64
-            && self.window.iter().all(|key| names.contains(key.as_str()))
+            && self.window.len() == self.state.files.len()
+            && self.window.keys().all(|key| names.contains(key.as_str()))
         {
             return Ok(Vec::new());
         }
@@ -601,7 +645,7 @@ impl Ledger {
             .into_iter()
             .filter_map(|meta| {
                 let name = self.stored_name(&meta.location)?;
-                (!self.window.contains(name) && !adopt.contains(name)).then(|| (name.to_string(), meta))
+                (!self.window.contains_key(name) && !adopt.contains(name)).then(|| (name.to_string(), meta))
             })
             .collect();
         if !unlisted.is_empty() {
@@ -611,15 +655,7 @@ impl Ledger {
                 if unlisted.is_empty() {
                     break;
                 }
-                let (entry, _) = self.read_entry(p).await?;
-                if entry.kind != EntryKind::Checkpoint {
-                    return Err(format!(
-                        "ledger entry {} is named as the previous checkpoint by {} but is a delta",
-                        self.entry_path(p),
-                        self.entry_path(at)
-                    )
-                    .into());
-                }
+                let entry = self.previous(at, p).await?;
                 for file in &entry.files {
                     unlisted.remove(&file.key);
                 }
@@ -643,13 +679,27 @@ impl Ledger {
         }
         let mut unplaced = additions.unplaced.clone();
         join(&mut unplaced);
-        let mut keys: HashSet<&str> = HashSet::new();
-        let files: Vec<FileEntry> = additions
-            .files
-            .iter()
-            .filter(|file| !self.window.contains(&file.key) && keys.insert(file.key.as_str()))
-            .cloned()
-            .collect();
+        // A key the window holds, or one these additions hold already, is dropped when its facts are the same and
+        // refused when they are not.
+        let mut files: Vec<FileEntry> = Vec::new();
+        for file in &additions.files {
+            let held = match self.window.get(&file.key) {
+                Some(&at) => Some(&self.state.files[at]),
+                None => files.iter().find(|held| held.key == file.key),
+            };
+            match held {
+                None => files.push(file.clone()),
+                Some(held) if held == file => {}
+                Some(held) => {
+                    return Err(format!(
+                        "the file {} is already listed by the ledger of {} with other facts ({held:?}, not {file:?}); \
+                         nothing is written",
+                        file.key, self.attempt_dir
+                    )
+                    .into())
+                }
+            }
+        }
         let mut new_findings = HashSet::new();
         let findings: Vec<Finding> = additions
             .findings
@@ -663,7 +713,7 @@ impl Ledger {
             kind: EntryKind::Delta,
             folds: self.state.checkpoint,
             prev: None,
-            writer: self.writer.clone(),
+            writer: self.stored_writer(),
             at_ms,
             totals: None,
             files,
@@ -736,7 +786,10 @@ impl Ledger {
                 self.state.unplaced = entry.unplaced;
                 self.seen = entry.findings.iter().cloned().collect();
                 self.state.findings = entry.findings;
-                self.window = entry.files.iter().map(|file| file.key.clone()).collect();
+                self.window = HashMap::new();
+                for (at, file) in entry.files.iter().enumerate() {
+                    self.window.entry(file.key.clone()).or_insert(at);
+                }
                 self.state.files = entry.files;
                 self.since = self.state.files.len();
                 self.state.adopt.clear();
@@ -747,7 +800,8 @@ impl Ledger {
             }
             EntryKind::Delta => {
                 for file in entry.files {
-                    if self.window.insert(file.key.clone()) {
+                    if !self.window.contains_key(&file.key) {
+                        self.window.insert(file.key.clone(), self.state.files.len());
                         self.state.totals.add(&file);
                         self.state.files.push(file);
                     }
@@ -770,7 +824,16 @@ impl Ledger {
             }
         }
         self.state.last = entry.n;
-        self.state.last_writer = Some(entry.writer);
+        self.state.last_writer = Some(entry.writer.writer());
+    }
+
+    /// This handle's writer as an entry stores it.
+    fn stored_writer(&self) -> StoredWriter {
+        StoredWriter {
+            server: self.writer.server.clone(),
+            store_id: self.writer.store_id.clone(),
+            handle: Some(self.handle.clone()),
+        }
     }
 
     fn entry_path(&self, n: u64) -> Path {
@@ -817,7 +880,13 @@ impl Ledger {
         }
         if entry.kind == EntryKind::Checkpoint {
             match entry.prev {
-                None => return Err(format!("ledger entry {path} is a checkpoint without prev").into()),
+                None => {
+                    return Err(format!(
+                        "ledger entry {path} is a checkpoint without prev, which only builds before Dec 5, 2026 wrote; \
+                         this server reads a ledger begun after that"
+                    )
+                    .into())
+                }
                 Some(Some(prev)) if prev >= n => {
                     return Err(format!(
                         "ledger entry {path} names entry {prev} as its previous checkpoint, which is not before it"
@@ -825,6 +894,9 @@ impl Ledger {
                     .into())
                 }
                 Some(_) => {}
+            }
+            if entry.totals.is_none() {
+                return Err(format!("ledger entry {path} is a checkpoint without totals").into());
             }
         }
         Ok((entry, bytes.len() as u64))

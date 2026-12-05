@@ -1523,6 +1523,18 @@ fn key_range(batch: &RecordBatch, name: &str) -> Option<(i64, i64)> {
     })
 }
 
+/// The operating system's error number of the first `std::io::Error` in `error`'s chain of sources, itself included.
+fn io_errno(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = at {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return io.raw_os_error();
+        }
+        at = error.source();
+    }
+    None
+}
+
 /// The sentence of a probe that failed with `error`: why, and the way out.
 fn probe_refusal(path: &Path, error: object_store::Error) -> String {
     match error {
@@ -1562,6 +1574,15 @@ fn probe_refusal(path: &Path, error: object_store::Error) -> String {
                 ),
             }
         }
+        // Any other step of a local put (the staging file, its folder) refused for permission or a read-only
+        // filesystem, before any hard link is tried.
+        object_store::Error::Generic {
+            store: "LocalFileSystem",
+            ref source,
+        } if io_errno(source.as_ref()).is_some_and(|errno| [libc::EACCES, libc::EROFS].contains(&errno)) => format!(
+            "the server may not write the probe {path} in the store's folder (\"{source}\"): give the server's user write \
+             access to the store's folder, or keep the store where it may write"
+        ),
         other => format!("the store could not be tried for create-only writes: the probe {path} gave {other}"),
     }
 }
