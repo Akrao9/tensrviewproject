@@ -4,6 +4,7 @@
 mod differs_and_races;
 mod folder_replay;
 mod matrix;
+mod refusal_offsets;
 mod review2;
 mod review5;
 mod round3;

@@ -243,6 +243,10 @@ async fn no_stream_is_told_an_offset_before_the_ledger_s_entry_is_written() {
     assert_eq!((rows, offset), (7, source.starts[12]), "{b_replies:?}");
 }
 
+/// One stream's plan in the interleavings test: its file, its batches as line ranges, and how it ends (0 at its last
+/// batch, 1 cleanly early, 2 dropped early).
+type Plan = (usize, Vec<(usize, usize)>, usize);
+
 /// A small generator of its own (xorshift64*), so a seed names one interleaving.
 struct Rng(u64);
 
@@ -315,7 +319,7 @@ async fn every_acknowledgement_of_every_stream_counts_the_rows_its_offset_covers
         let n = files[0].recs.len();
         // Per stream: its file, its batches cut at random, and where it stops (its batch count, and how: 0 runs to
         // the end, 1 ends cleanly early, 2 is dropped early).
-        let mut plans: Vec<(usize, Vec<(usize, usize)>, usize)> = Vec::new();
+        let mut plans: Vec<Plan> = Vec::new();
         for _ in 0..streams {
             let file = usize::from(rng.below(4) == 0);
             let mut cuts = Vec::new();

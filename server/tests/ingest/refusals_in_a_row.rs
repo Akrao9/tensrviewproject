@@ -151,16 +151,17 @@ fn count(root: &Path) -> Vec<i64> {
 
 /// A is stored (0 to 300); then three refused batches in a row, each claiming the end of the one
 /// before: each is named exactly from where it claims to begin. Then a valid batch, stored. The
-/// acknowledgement each refusal carries stays at what the server stored (300): it vouches for no
-/// byte it did not store. Fails on the base (`fa1aa9a`): the second was named from 300.
+/// acknowledgement each refusal carries is what the server told the refused stream, nothing here: 0
+/// (lane S2, round 5, Dec 5, 2026; until then 300, what it had told another stream of the rank). Fails
+/// on the base (`fa1aa9a`): the second was named from 300.
 #[tokio::test]
 async fn three_refused_batches_in_a_row_are_each_named_from_where_the_one_before_ended() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
     stored(&server.address, &[0, 1, 2], 0, 300).await;
-    assert_eq!(refused(&server.address, &[3, 4], 300, 500).await, ((300, 500), 300));
-    assert_eq!(refused(&server.address, &[5, 6], 500, 700).await, ((500, 700), 300));
-    assert_eq!(refused(&server.address, &[7, 8], 700, 900).await, ((700, 900), 300));
+    assert_eq!(refused(&server.address, &[3, 4], 300, 500).await, ((300, 500), 0));
+    assert_eq!(refused(&server.address, &[5, 6], 500, 700).await, ((500, 700), 0));
+    assert_eq!(refused(&server.address, &[7, 8], 700, 900).await, ((700, 900), 0));
     stored(&server.address, &[9, 10, 11], 900, 1200).await;
     assert_eq!(count(dir.path()), vec![0, 1, 2, 9, 10, 11]);
     let status = server.ingest.watchdog_statuses();
@@ -168,34 +169,33 @@ async fn three_refused_batches_in_a_row_are_each_named_from_where_the_one_before
 }
 
 /// A refusal whose confirmation was lost moves nothing: the sender, still at 300, sends the refused
-/// bytes again (from 300, and with more after them), and they are named from 300, its own offset. A
-/// claim that is neither what the server acknowledged nor the end of its last refusal is not taken:
-/// the range is named from what the server holds, which that sender cannot confirm. Passes on the
-/// base, which never took a claim once it had acknowledged anything.
+/// bytes again (from 300, and with more after them), and they are named from 300, its own offset.
+/// Since lane S2's round 5 (Dec 5, 2026) a stream told nothing is named from its own claim, whatever
+/// the server told other streams of the rank (which may be another file's offsets) or refused before:
+/// a claim at 600 is named from 600, and one at 800 after 700 to 1000 is stored from 800. Until then a
+/// claim that was neither what the server had acknowledged for the rank nor the end of its last
+/// refusal was not taken, and the range was named from the rank's last acknowledgement, another
+/// stream's. Each refusal's acknowledgement is 0: the refused stream was told nothing.
 #[tokio::test]
-async fn a_lost_confirmation_and_a_claim_the_server_never_named_move_nothing() {
+async fn a_lost_confirmation_moves_nothing_and_a_stream_s_claim_is_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
     stored(&server.address, &[0, 1, 2], 0, 300).await;
-    assert_eq!(refused(&server.address, &[3, 4], 300, 500).await, ((300, 500), 300));
+    assert_eq!(refused(&server.address, &[3, 4], 300, 500).await, ((300, 500), 0));
     // The confirmation did not reach the sender: it sends 300 to 700 (the refused bytes and more).
-    assert_eq!(
-        refused(&server.address, &[3, 4, 5, 6], 300, 700).await,
-        ((300, 700), 300)
-    );
-    // A claim at 600, which this server never named: named from 300.
-    assert_eq!(refused(&server.address, &[6], 600, 800).await, ((300, 800), 300));
-    // Once a valid batch is stored past the last refusal, its end is no longer taken: 700 was the
-    // end of the refusal before the store of 700 to 1000.
+    assert_eq!(refused(&server.address, &[3, 4, 5, 6], 300, 700).await, ((300, 700), 0));
+    // A claim at 600: the stream's own, taken.
+    assert_eq!(refused(&server.address, &[6], 600, 800).await, ((600, 800), 0));
     stored(&server.address, &[7, 8, 9], 700, 1000).await;
-    assert_eq!(refused(&server.address, &[10], 800, 1100).await, ((1000, 1100), 1000));
+    assert_eq!(refused(&server.address, &[10], 800, 1100).await, ((800, 1100), 0));
     assert_eq!(count(dir.path()), vec![0, 1, 2, 7, 8, 9]);
 }
 
 /// Across a restart: the kept end is in memory only, and a restarted server holds no acknowledged
 /// offset for the rank either, so it takes the batch's claim by RS10's restart rule (wave AE). After
 /// a valid batch is stored on the new server, refusals in a row are named as on a server that never
-/// stopped. What a sender sees: every refusal names the bytes it sent, and it moves across each.
+/// stopped. What a sender sees: every refusal names the bytes it sent, and it moves across each. Each
+/// refusal's acknowledgement is 0 since lane S2's round 5 (the refused stream was told nothing).
 /// The first half passes on the base (the restart rule); the refusals after the store fail on it.
 #[tokio::test]
 async fn across_a_restart_refused_batches_in_a_row_are_still_named_from_where_each_began() {
@@ -203,7 +203,7 @@ async fn across_a_restart_refused_batches_in_a_row_are_still_named_from_where_ea
     {
         let first = start(dir.path()).await;
         stored(&first.address, &[0, 1, 2], 0, 300).await;
-        assert_eq!(refused(&first.address, &[3, 4], 300, 500).await, ((300, 500), 300));
+        assert_eq!(refused(&first.address, &[3, 4], 300, 500).await, ((300, 500), 0));
         first.ingest.stop(std::iter::empty()).await.unwrap();
     }
     let second = start(dir.path()).await;
@@ -211,8 +211,8 @@ async fn across_a_restart_refused_batches_in_a_row_are_still_named_from_where_ea
     assert_eq!(refused(&second.address, &[5, 6], 500, 700).await, ((500, 700), 0));
     assert_eq!(refused(&second.address, &[7, 8], 700, 900).await, ((700, 900), 0));
     stored(&second.address, &[9, 10], 900, 1100).await;
-    assert_eq!(refused(&second.address, &[11], 1100, 1200).await, ((1100, 1200), 1100));
-    assert_eq!(refused(&second.address, &[12], 1200, 1300).await, ((1200, 1300), 1100));
+    assert_eq!(refused(&second.address, &[11], 1100, 1200).await, ((1100, 1200), 0));
+    assert_eq!(refused(&second.address, &[12], 1200, 1300).await, ((1200, 1300), 0));
     stored(&second.address, &[13], 1300, 1400).await;
     assert_eq!(count(dir.path()), vec![0, 1, 2, 9, 10, 13]);
 }

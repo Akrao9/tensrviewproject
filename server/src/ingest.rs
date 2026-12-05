@@ -590,6 +590,13 @@ struct StreamTally {
     bytes: AtomicU64,
     /// The last offset acknowledged on the stream, or -1 for none.
     acknowledged: std::sync::atomic::AtomicI64,
+    /// The last offset an acknowledgement of this stream's own batches told it (a flush's, never the answer to the
+    /// store question, which covers no byte), or -1 for none: where a refused batch of the stream is named from
+    /// (lane S2, round 5, Dec 5, 2026).
+    told: std::sync::atomic::AtomicI64,
+    /// The start the stream's first data batch claimed (`start_byte_offset`), or -1 for none: where a refused
+    /// batch of a stream that has been told nothing is named from (round 5).
+    claimed: std::sync::atomic::AtomicI64,
     /// The end offset of the last batch this stream sent that the server accepted, or -1 for none. The
     /// empty batch with offset 0 that a sender sends first to ask what the server holds is a question,
     /// not a position, and is not counted.
@@ -646,6 +653,8 @@ static NEXT_ACK: AtomicU64 = AtomicU64::new(1);
 struct Owed {
     ack: AckSender,
     offset: Option<i64>,
+    /// The source (`source_id`) of the stream's last version 3 batch: the offsets told it are offsets of that file.
+    source: Option<String>,
 }
 
 impl AckSender {
@@ -653,12 +662,14 @@ impl AckSender {
         self.responses.same_channel(&other.responses)
     }
 
-    /// Acknowledges `offset`, counted as acknowledged only if the response is still open.
-    fn acknowledge(&self, offset: i64, result: PutResult) {
+    /// Acknowledges `offset`, counted as acknowledged only if the response is still open; whether it was.
+    fn acknowledge(&self, offset: i64, result: PutResult) -> bool {
         // The sender may be gone; it resends from its offset.
-        if self.responses.send(Ok(result)).is_ok() {
+        let sent = self.responses.send(Ok(result)).is_ok();
+        if sent {
             self.tally.acknowledged.fetch_max(offset, Ordering::SeqCst);
         }
+        sent
     }
 }
 
@@ -743,20 +754,22 @@ struct RankBuffer {
     /// which replaces the earlier one, and no second, overlapping part with other bounds can
     /// be left beside it. The sender keeps the refused rows and sends them again.
     sealed: bool,
+    /// The last offset this server told any stream of the rank. Read for one purpose only: a refused batch that
+    /// claims no start (a sender from before wave AE, or one that sends metadata version 1 or 2 without
+    /// `start_byte_offset`) on a stream told nothing is named from it, as before lane S2's round 5, since the server
+    /// has nothing of that stream's own; such a sender confirms a refusal only when the range is its own batch's, so a
+    /// wrong guess moves nothing (`confirm_refusal`). Every other refusal is named from the stream's own position.
+    last_told: Option<i64>,
+    /// The highest offset told a stream of the rank whose batches name the source `source_id` (lane S2, round 5),
+    /// one entry per file sent to the rank. Read only to hold a refusal back: a refused batch that ends at or below
+    /// what the server holds of its own file is named as an empty range at its end, which confirms nothing
+    /// (`confirm_refusal`).
+    told_by_source: HashMap<String, i64>,
     /// The key column and end offset of the rank's last batch refused because no row of it could be
     /// read (RS10), on this buffer: the same batch sent again on it is not counted again. What a restart or
     /// a letting go keeps of it is the watchdog's (`Progress::last_refused`, carried in the status, round 7 of
     /// lane FR-4).
     last_refused: Option<(&'static str, i64)>,
-    /// The last offset this server acknowledged for the rank, on any of its streams: where a stream
-    /// whose own batches have not been accepted yet is taken to have begun (RS10's refusal).
-    acknowledged: Option<i64>,
-    /// The end of the last refused range this server confirmed for the rank (wave AG, section 9 of
-    /// `WAVE_AF_CONTRACT.md`): a sender that read that confirmation saved it as its offset, so a
-    /// refused batch that claims to begin there is named from it. In memory only: a restarted
-    /// server holds no acknowledged offset for the rank either, and takes the claim by RS10's
-    /// restart rule.
-    refused_end: Option<i64>,
     /// What the batches whose counts (rows dropped, of another attempt, not newer) were told and that are not
     /// acknowledged yet kept: not counted again when they come again (`accept`).
     unacknowledged: Option<Unacknowledged>,
@@ -1138,33 +1151,39 @@ impl Ingest {
     /// Tells the sender, before the status that ends its stream, which bytes were refused for good
     /// (RS10, `DETECTOR_RULES_CONTRACT.md` part 8): one message on the acknowledgement channel,
     /// `{"end_byte_offset": S, "refused": {"start_byte_offset": S, "end_byte_offset": E, "column"},
-    /// "store_id"}`, E being the end the refused batch claimed (the outer offset is 0, not S, when S
-    /// is the sender's own claim; below). First everything the rank holds is
-    /// stored, so S, and every row the stream sent before the refused batch, are stored: nothing is
-    /// acknowledged past the refused batch, and a sender that takes E as its offset loses no row the
-    /// server could have stored. S is where the refused batch began, as far as the server can know it:
-    /// the end of the last batch this stream sent that the server accepted; for a stream none of
-    /// whose batches was accepted yet, the last offset this server acknowledged for the rank (the one
-    /// the sender saved, if that acknowledgement reached it), unless the batch claims to begin at
-    /// the end of the last refusal this server confirmed for the rank, with nothing acknowledged
-    /// past it, and then there (wave AG: a sender that read that refusal saved its end); with
-    /// neither, the start the refused batch's metadata claims (`start_byte_offset`, senders from
-    /// wave AE on), when it is below E; else 0. The claim names the range only: the message's own `end_byte_offset`, which every
-    /// sender reads as an acknowledgement, stays at what the server holds (the stream's accepted end,
-    /// the rank's last acknowledged offset, or 0), so the server never vouches for bytes on a
-    /// sender's word. (Until wave AE a server that had started again since the sender's last
-    /// acknowledgement named the range from byte 0, and the sender, whose range begins at its saved
-    /// offset, sent the batch again at every stream.) A sender confirms the refusal only when S and
-    /// E are the bytes it sent, so a wrong guess, or a wrong claim, moves nothing. When the store
-    /// cannot be written nothing is said, and the sender keeps its offset. `store_id` is there because
-    /// a sender reads every message on the channel as an acknowledgement, and the first one names
-    /// the store it binds to (L3).
+    /// "store_id"}`, E being the end the refused batch claimed. First everything the rank holds is stored and
+    /// acknowledged, so every row the stream sent before the refused batch is stored and told: nothing is
+    /// acknowledged past the refused batch, and a sender that takes E as its offset loses no row the server could
+    /// have stored.
+    ///
+    /// S, where the refused bytes begin, is the refused stream's own position (lane S2, round 5, Dec 5, 2026): the last
+    /// offset this stream was told (`StreamTally::told`), else the start its first data batch claimed
+    /// (`StreamTally::claimed`, the offset its sender saved) when that is below E, else 0; never another stream's. The
+    /// message's own `end_byte_offset`, which every sender reads as an acknowledgement, is what this stream was told,
+    /// else 0: the server vouches for no byte on a sender's word, and for none it told another stream. Until round 5 a
+    /// stream that had been told nothing was named from the offset last told to any stream of the rank, which may be
+    /// another file's (a live sender and a `send` of a copy, a sender's old stream): the review met a stream refused
+    /// from 343, another stream's offset in another file's bytes, which the SDK's `refusal_outcome` would confirm as
+    /// an offset of its own file. Taking the stream's own claim covers what wave AG's rule did (a sender that read a
+    /// refusal saved its end, and its next stream's first batch claims to begin there) and RS10's restart rule; a
+    /// claim is no longer checked against the rank's last acknowledged offset, which is no stream's own. One
+    /// exception holds a sender back and never moves it: when another stream of the same file (`source_id`) was told an
+    /// offset at or past E, S is E, an empty range, which confirms nothing (`flight.refusal_outcome`): a sender with no
+    /// offset file that sends the file again from byte 0 is not told that bytes the server holds were refused (wave AD's
+    /// trial). A plain file and its gzip copy name one source in two byte spaces, so a refused batch of one may be held
+    /// back by what the other was told: it is sent again, never lost. A claim that is not below E is not taken (S is 0). A batch that claims no start at all (a sender from before wave AE, or a
+    /// raw client of metadata version 1 or 2) on a stream told nothing is named, as before round 5, from the last
+    /// offset told any stream of the rank (`RankBuffer::last_told`, its one use): the server has nothing of that
+    /// stream's own, and such a sender confirms only a range that is its own batch's. A sender confirms the refusal
+    /// only when S and E are the bytes it sent, so a wrong claim moves nothing. When the store cannot be written
+    /// nothing is said, and the sender keeps its offset. `store_id` is there because a sender reads every message on
+    /// the channel as an acknowledgement, and the first one names the store it binds to (L3).
     async fn confirm_refusal(
         &self,
         key: &Key,
         column: &'static str,
         end_byte_offset: i64,
-        claimed: Option<i64>,
+        source: Option<&str>,
         ack: &AckSender,
     ) {
         let Ok(store_id) = self.store_id().await else {
@@ -1175,31 +1194,27 @@ impl Ingest {
         if self.flush(key, &mut buffer).await.is_err() {
             return;
         }
-        let accepted = ack.tally.accepted.load(Ordering::SeqCst);
-        let held = match accepted {
-            accepted if accepted >= 0 => accepted,
-            _ => buffer.acknowledged.unwrap_or(0),
+        let told = ack.tally.told.load(Ordering::SeqCst);
+        let claimed = ack.tally.claimed.load(Ordering::SeqCst);
+        // What the server vouches for is what it told this stream; where the refused bytes begin is that, else the
+        // stream's own claim. Only a stream that claims no start, told nothing, is named from what the rank was told.
+        let (held, start) = if told >= 0 {
+            (told, told)
+        } else if (0..end_byte_offset).contains(&claimed) {
+            // Held back, never moved on: the server holds this file (its source) past the batch's end, told to another
+            // stream of it (a sender with no offset file sending from byte 0), so nothing of the batch is newly refused
+            // here: an empty range at its end, which confirms nothing (`flight.refusal_outcome`).
+            let held_past = source
+                .and_then(|source| buffer.told_by_source.get(source))
+                .is_some_and(|told| *told >= end_byte_offset);
+            (0, if held_past { end_byte_offset } else { claimed })
+        } else if claimed < 0 {
+            let legacy = buffer.last_told.unwrap_or(0);
+            (legacy, legacy)
+        } else {
+            (0, 0)
         };
-        // The claim is taken where the server holds nothing for the rank (RS10's restart rule), or
-        // where it is the end of the last refusal this server confirmed and nothing was acknowledged
-        // past it (wave AG): then it is a position the server itself named, never the sender's word
-        // alone. Until wave AG only the first held, and after one confirmed refusal the next refused
-        // batch was named from the last acknowledgement, which the sender, saved at the refusal's
-        // end, could not confirm: it sent that batch again for the rest of the run.
-        let named_by_this_server = buffer
-            .refused_end
-            .is_some_and(|end| Some(end) == claimed && buffer.acknowledged.is_none_or(|acked| acked <= end));
-        let start = match claimed {
-            Some(claimed)
-                if accepted < 0
-                    && (buffer.acknowledged.is_none() || named_by_this_server)
-                    && (0..end_byte_offset).contains(&claimed) =>
-            {
-                claimed
-            }
-            _ => held,
-        };
-        buffer.refused_end = Some(end_byte_offset);
+        drop(buffer);
         let reply = serde_json::json!({
             "end_byte_offset": held,
             "refused": {"start_byte_offset": start, "end_byte_offset": end_byte_offset, "column": column},
@@ -1410,6 +1425,14 @@ impl Ingest {
         // too, counted as a refused batch though it held no row, and the refusal named no bytes of
         // the sender's, so the sender kept its offset and its rows never left (RS10).
         let question = batch.num_rows() == 0 && end_byte_offset == 0;
+        // Where the stream's first data batch claims to begin: what a refusal names when the stream has been told
+        // nothing (`confirm_refusal`, round 5).
+        if let Some(claimed) = claimed_start.filter(|claimed| !question && *claimed >= 0) {
+            let _ = ack
+                .tally
+                .claimed
+                .compare_exchange(-1, claimed, Ordering::SeqCst, Ordering::SeqCst);
+        }
         // A folder's rows (never a stream's): the run is pinned in memory for the whole batch, so what is
         // remembered of it, or recalled from the store, is what the batch is judged against and what brings
         // the run back (round 6 of lane FR-4: until then another folder's recall could push it out between).
@@ -1431,7 +1454,7 @@ impl Ingest {
                 Err(proving::ProofRefused { refused, rows }) => {
                     if let Some(column) = refused.column {
                         self.batch_refused(key, column, end_byte_offset).await;
-                        self.confirm_refusal(key, column, end_byte_offset, claimed_start, ack)
+                        self.confirm_refusal(key, column, end_byte_offset, metadata.source_id.as_deref(), ack)
                             .await;
                     }
                     return Err(if rows { rows_refused(refused) } else { refused.status });
@@ -1460,7 +1483,7 @@ impl Ingest {
                 Err(refused) => {
                     if let Some(column) = refused.column {
                         self.batch_refused(key, column, end_byte_offset).await;
-                        self.confirm_refusal(key, column, end_byte_offset, claimed_start, ack)
+                        self.confirm_refusal(key, column, end_byte_offset, metadata.source_id.as_deref(), ack)
                             .await;
                     }
                     return Err(rows_refused(refused));
@@ -1530,7 +1553,7 @@ impl Ingest {
                     self.used.fetch_sub(released, Ordering::SeqCst);
                     drop(buffer);
                     self.batch_refused(key, "source_lines", end_byte_offset).await;
-                    self.confirm_refusal(key, "source_lines", end_byte_offset, claimed_start, ack)
+                    self.confirm_refusal(key, "source_lines", end_byte_offset, metadata.source_id.as_deref(), ack)
                         .await;
                     return Err(Status::invalid_argument(said));
                 }
@@ -1681,8 +1704,12 @@ impl Ingest {
             None => Owed {
                 ack: ack.clone(),
                 offset: None,
+                source: None,
             },
         };
+        if let Some(source) = &metadata.source_id {
+            owed.source = Some(source.clone());
+        }
         owed.offset = Some(end_byte_offset.max(owed.offset.unwrap_or(0)));
         buffer.owed.push(owed);
         // Rows held against the buffer count toward the flush by size (decided Dec 5, 2026).
@@ -2101,8 +2128,14 @@ impl Ingest {
             told = true;
             let mut reply = self.acknowledgement(offset);
             buffer.proofs.acknowledged(stream.ack.id, &mut reply);
-            stream.ack.acknowledge(offset, put_result(&reply));
-            buffer.acknowledged = Some(offset);
+            if stream.ack.acknowledge(offset, put_result(&reply)) {
+                stream.ack.tally.told.fetch_max(offset, Ordering::SeqCst);
+            }
+            buffer.last_told = Some(offset);
+            if let Some(source) = &stream.source {
+                let told = buffer.told_by_source.entry(source.clone()).or_insert(offset);
+                *told = (*told).max(offset);
+            }
             if buffer
                 .unacknowledged
                 .as_ref()
@@ -3039,6 +3072,8 @@ impl Ingest {
                 keepalive: Arc::default(),
                 tally: Arc::new(StreamTally {
                     acknowledged: std::sync::atomic::AtomicI64::new(-1),
+                    told: std::sync::atomic::AtomicI64::new(-1),
+                    claimed: std::sync::atomic::AtomicI64::new(-1),
                     accepted: std::sync::atomic::AtomicI64::new(-1),
                     ..StreamTally::default()
                 }),
@@ -4641,6 +4676,8 @@ impl FlightService for IngestService {
             keepalive,
             tally: Arc::new(StreamTally {
                 acknowledged: std::sync::atomic::AtomicI64::new(-1),
+                told: std::sync::atomic::AtomicI64::new(-1),
+                claimed: std::sync::atomic::AtomicI64::new(-1),
                 accepted: std::sync::atomic::AtomicI64::new(-1),
                 ..StreamTally::default()
             }),
