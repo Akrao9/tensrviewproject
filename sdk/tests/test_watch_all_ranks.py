@@ -597,6 +597,11 @@ def test_a_rank_that_appears_between_looks_joins_the_view_and_one_that_goes_is_u
         seen.append(evidence)
         if len(seen) == 1:
             run.send(2, steady(60, spike=(40, 8.0)))  # a new rank starts
+            # The judge puts the cross-rank object after the rank's own report, and its mark for the new
+            # rank is part of the view: a look between the two was followed by a fourth write when the mark
+            # came (seen once on a CI runner on Dec 5, 2026, and every time with a pause after the third
+            # write). So the next look waits for the mark.
+            wait_for_status(run, lambda s: ((s.get("replica") or {}).get("covers") or {}).get("2") == [1, 59])
         elif len(seen) == 2:
             shutil.rmtree(run.rank_folder(1))  # a folder is gone
 
