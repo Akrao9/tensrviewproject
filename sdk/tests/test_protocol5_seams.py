@@ -1,14 +1,15 @@
 """Wave AL, step 1's seam (`WAVE_AL_CONTRACT.md` sections 3, 5 and 9): what no lane owned, and the
 owner's answers to the lanes' decisions (Nov 24, 2026).
 
-1. The protocol: `judge.PROTOCOL` and `PROTOCOL` in `server/src/main.rs` are both 6 since the Rust detectors
-   were retired (5 from wave AL, D13), each side keeps its line saying what 5 changed, and this tree's binary
+1. The protocol: `judge.PROTOCOL` and `PROTOCOL` in `server/src/main.rs` are both 8 since the upload proof
+   (Dec 5, 2026; 7 and 6 from Nov 30, 5 from wave AL, D13), each side keeps its line saying what 5 changed, and this tree's binary
    prints the number. The pages give the number too.
 2. One row-version list in the server: `ingest::SUPPORTED_ROW_VERSIONS` is what ingest stores (0, 1 and 2);
    live, a batch of metadata version 1 may hold 0 and 1 of them only (`ingest::ROW_VERSIONS`, the owner's
    decision of Nov 25, 2026).
 3. One wording of the server's refusal of a batch metadata version, read by both sides from
-   `fixtures/wave_al/refusal.json`: the sender recognises a protocol 4 server's and this server's.
+   `fixtures/wave_al/refusal.json`: the sender recognises a protocol 4 server's, a protocol 5 to 7 server's and
+   this server's.
 4. A name Arrow cannot encode, through the Python reader: every layer of such a row is read back.
 5. Lane AL-1's row-version rule, its limit closed by step 2 (row S1): a scalar-only record of version 2 is
    stored apart and read back; a version 2 record without the mark is stored and its part refused.
@@ -126,11 +127,12 @@ def test_the_server_keeps_one_row_version_list_read_by_ingest():
 REFUSAL = json.loads((Path(__file__).parent / "fixtures" / "wave_al" / "refusal.json").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("server", ["protocol_4_server", "this_server"])
+@pytest.mark.parametrize("server", ["protocol_4_server", "protocols_5_to_7_server", "this_server"])
 def test_the_sender_recognises_both_wordings_of_the_refusal_and_reads_the_versions(server):
-    """A protocol 4 server's singular "reads version 1" and this server's plural "reads versions 1 and
-    2" (pinned on the server's side by server/tests/decode/protocol5_layout.rs) are both an older server to a sender
-    of the refused version, and the versions it reads are read out of each."""
+    """A protocol 4 server's singular "reads version 1", the plural "reads versions 1 and 2" of a server of
+    protocols 5 to 7, and this server's "reads versions 1, 2 and 3" (pinned on the server's side by
+    server/tests/decode/protocol5_layout.rs) are each an older server to a sender of the refused version, and the
+    versions it reads are read out of each."""
     case = REFUSAL[server]
     assert flight._older_server_reads(case["text"], case["sent"]) == case["reads"]
     wrapped = f"Flight returned invalid argument error, with message: {case['text']}. gRPC client debug context: x"
@@ -141,13 +143,16 @@ def test_the_sender_recognises_both_wordings_of_the_refusal_and_reads_the_versio
 def test_the_sender_of_this_package_says_an_older_server_reads_its_versions():
     from types import SimpleNamespace
 
-    assert REFUSAL["protocol_4_server"]["sent"] == flight.SCHEMA_VERSION
+    assert flight.SCHEMA_VERSION == 3
+    assert REFUSAL["protocol_4_server"]["sent"] == REFUSAL["protocols_5_to_7_server"]["sent"] == flight.SCHEMA_VERSION
     stand_in = SimpleNamespace(endpoint="grpc://host:50051", path=Path("run.rank0.jsonl"), _life={})
     singular = str(flight.FlightSender._older(stand_in, ConnectionError(REFUSAL["protocol_4_server"]["text"])))
-    assert "It reads batch schema_version 1 and this tensorquill sends version 2" in singular
-    plural = REFUSAL["this_server"]["text"].replace("schema_version 4 ", "schema_version 2 ").replace("1, 2 and 3", "1 and 3")
-    said = str(flight.FlightSender._older(stand_in, ConnectionError(plural)))
-    assert "It reads batch schema_versions 1 and 3 and this tensorquill sends version 2" in said
+    assert "It reads batch schema_version 1 and this tensorquill sends version 3" in singular
+    plural = str(flight.FlightSender._older(stand_in, ConnectionError(REFUSAL["protocols_5_to_7_server"]["text"])))
+    assert "It reads batch schema_versions 1 and 2 and this tensorquill sends version 3" in plural
+    assert "sends no older version" in plural
+    # This server's refusal of a later sender's 4 is not an older server to this sender.
+    assert flight.FlightSender._older(stand_in, ConnectionError(REFUSAL["this_server"]["text"])) is None
 
 
 # --- 4. A name Arrow cannot encode, through the Python reader --------------------------------------
@@ -366,7 +371,10 @@ def test_load_records_refuses_a_part_holding_a_record_version_it_does_not_take_u
     try:
         client = pa_flight.FlightClient(server.endpoint)
         writer, reader = client.do_put(pa_flight.FlightDescriptor.for_path("runs", run_id, "rank=0"), batch.schema)
-        metadata = {"schema_version": flight.SCHEMA_VERSION, "run_id": run_id, "rank": 0, "min_step": 0,
+        # Metadata version 2 written as a literal: the test is about row versions, not the upload proof, and a
+        # batch of version 3 (flight.SCHEMA_VERSION since Dec 5, 2026) must carry the proof's five columns, which
+        # these hand-built rows do not have. The server still reads version 2.
+        metadata = {"schema_version": 2, "run_id": run_id, "rank": 0, "min_step": 0,
                     "max_step": 4, "end_byte_offset": 5}
         writer.write_with_metadata(batch, pa.py_buffer(json.dumps(metadata).encode()))
         assert json.loads(reader.read().to_pybytes())["end_byte_offset"] == 5
@@ -383,13 +391,22 @@ def test_load_records_refuses_a_part_holding_a_record_version_it_does_not_take_u
 
 
 @needs_server
-def test_under_the_lane_s_rule_a_record_of_version_99_is_dropped_and_counted_and_the_rest_is_read(tmp_path):
+def test_under_the_lane_s_rule_a_record_of_version_99_is_dropped_and_counted_and_the_rest_is_read(tmp_path, capfd):
+    """The sender sends the version 99 record (row version 99, the record's own) with the rest; the server stores
+    the four others and drops it, counted under `unsupported_schema_version` and in the acknowledgement's verdicts
+    as `dropped`. Since the upload proof (Dec 5, 2026) a record the server dropped makes `send_file` False: the
+    store does not hold the file whole. The offset file keeps the count, and the file reads sent to its end."""
     store, run_id = tmp_path / "store", "v99rule"
     path = tmp_path / f"{run_id}.rank0.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in _records(run_id, {3: 99})))
     server = _Server(store)
     try:
-        assert flight.send_file(path, server.endpoint, run_id, 0, timeout=60) is True
+        assert flight.send_file(path, server.endpoint, run_id, 0, timeout=60) is False
+        binding = flight.read_binding(flight.offset_path(path))
+        assert (binding["offset"], binding.get("verdicts"), binding.get("left_out")) == (
+            path.stat().st_size, {"dropped": 1}, None), binding
+        said = capfd.readouterr().err
+        assert said.count("could not store 1 record of") == 1 and "(dropped)" in said, said
         time.sleep(1.5)
     finally:
         server.close()
@@ -428,7 +445,7 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     protocol, metadata, row, record = table.values()
     assert "`judge.PROTOCOL`" in protocol[0] and protocol[1].startswith(
         f"{judge.PROTOCOL} (7 from Nov 30, 2026; 6 earlier that day; 5 from Nov 24; 4 before)")
-    assert "`flight.SCHEMA_VERSION`" in metadata[0] and metadata[1].startswith(f"{flight.SCHEMA_VERSION} (1)")
+    assert "`flight.SCHEMA_VERSION`" in metadata[0] and metadata[1].startswith(f"{flight.SCHEMA_VERSION} since Dec 5, 2026 (2 from Nov 24, 2026; 1 before)")
     assert "`flight.ROW_VERSION`" in row[0] and row[1].startswith(f"{flight.ROW_VERSION} (0 or 1: the record's own), with the record's own version in `record_version`")
     assert "`identity.SCHEMA_VERSIONS`" in record[0]
     # Step 2: a step record stays 0 or 1, and 2 is the scalar-only record (section 3, Q1 a).
@@ -437,11 +454,14 @@ def test_the_version_table_gives_section_3_s_four_numbers_as_the_code_has_them()
     assert "of version 2 that is not a whole scalar-only record" in record[2]
     # What the server takes and stores, as `ingest.rs` has it.
     ingest = server_source("ingest.rs")
-    # Since lane S2 (Dec 2026) the server reads metadata version 3 too, the proof's; the README's table is the
-    # coordinator's to change, and is read here as it stands.
+    # Since lane S2 (Dec 5, 2026) the server reads metadata version 3 too, the proof's, and the sender sends it.
     assert "pub const SCHEMA_VERSIONS: [i64; 3] = [1, 2, crate::proof::PROOF_SCHEMA_VERSION];" in ingest
-    assert "the server takes 1 and 2" in metadata[1]
-    assert "this server reads versions 1, 2 and 3" in ingest and "this server reads versions 1 and 2" in metadata[2]
+    assert "the server takes 1, 2 and 3" in metadata[1]
+    for words in ("1 is protocol 4's JSON-text columns", "2 is protocol 5's typed columns",
+                  "3 is 2 plus each record's hash and place and the upload proof"):
+        assert words in metadata[1], words
+    assert "this server reads versions 1, 2 and 3" in ingest
+    assert '"schema_version 4 is not supported; this server reads versions 1, 2 and 3"' in metadata[2]
     assert "the server stores 0, 1 and 2" in row[1]
     assert "`unsupported_schema_version`" in row[2] and "detect" not in row[2]
 
@@ -452,10 +472,11 @@ def test_the_older_server_message_the_readme_quotes_is_the_senders():
     passage = flat(versions_passage())
     quoted = re.search(r"`(the server at <endpoint> speaks an older protocol[^`]*)`", passage).group(1)
     stand_in = SimpleNamespace(endpoint="grpc://host:50051", path=Path("run.rank0.jsonl"), _life={})
-    refused = ConnectionError("INVALID_ARGUMENT: schema_version 2 is not supported; this server reads version 1")
+    refused = ConnectionError(f"INVALID_ARGUMENT: {REFUSAL['protocols_5_to_7_server']['text']}")
     said = str(flight.FlightSender._older(stand_in, refused))
-    assert said.startswith(quoted.replace("<endpoint>", "grpc://host:50051")), (said, quoted)
-    for words in ("`schema_version 2 is not supported; this server reads version 1`", "stores nothing",
+    assert said == quoted.replace("<endpoint>", "grpc://host:50051").replace("<file>", "run.rank0.jsonl"), (said, quoted)
+    for words in (f"`{REFUSAL['protocols_5_to_7_server']['text']}`", f"`{REFUSAL['protocol_4_server']['text']}`",
+                  "stores nothing", "does not fall back to an older version",
                   "says once, on stderr and in `session._sink.sender.last_error`", "keeps every line",
                   "A sender older than protocol 5 streams to a protocol 5 server as before"):
         assert words in passage, words
