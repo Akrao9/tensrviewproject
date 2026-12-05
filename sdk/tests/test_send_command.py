@@ -154,9 +154,9 @@ def test_a_folder_of_two_ranks_is_sent_whole_and_a_second_send_sends_nothing(tmp
 
         again = send(tmp_path, "tensorquill-out", "--endpoint", server.endpoint)
         assert again.returncode == 0, again.stdout + again.stderr
-        assert "already sent" in lines_of(again.stdout, rank0.name)[0]
-        assert "already sent" in lines_of(again.stdout, rank1.name)[0]
-        assert "2 already sent" in again.stdout.splitlines()[-1]
+        assert "not sent again" in lines_of(again.stdout, rank0.name)[0]
+        assert "not sent again" in lines_of(again.stdout, rank1.name)[0]
+        assert "2 resting on a saved offset" in again.stdout.splitlines()[-1]
         time.sleep(0.5)  # past the server's flush interval: a part written by the second send would be there
         assert parts_of(store) == stored
     finally:
@@ -183,7 +183,7 @@ def test_another_store_is_sent_every_file_from_its_first_byte(tmp_path):
         assert second.terminate() == 0
     assert again.returncode == 0, again.stdout + again.stderr
     [line] = lines_of(again.stdout, path.name)
-    assert "sent whole" in line and "already sent" not in line
+    assert "sent whole" in line and "not sent again" not in line
     assert stored_steps(tmp_path / "store-b", "moved", 0) == list(range(20))
 
 

@@ -17,17 +17,20 @@ imported. Nothing in capture or in a training process changes.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
 from .flight import ENDPOINT_ENV, TLS_CA_ENV, TOKEN_ENV
-from .sink import is_records_path, read_end_marker
+from .sink import is_records_path, read_end_marker, records_file_parts
 
 DEFAULT_SOURCE = "tensorquill-out"  # where `tensorquill.init` writes without a sink (`runs.DEFAULT_SOURCE`)
 # Seconds a file's send may take before it is given up as not confirmed; its progress is kept in its offset file, so
@@ -116,6 +119,15 @@ def _files_at(path: Path) -> list[_File]:
     except (OSError, ValueError) as error:
         raise _UsageError(f"no records file can be read at {path} ({error})") from None
     found: list[_File] = []
+    if path.is_dir():
+        # A folder named like a records file is no records file (the listing passes over it unsaid): said, passed over.
+        try:
+            entries = sorted(entry for entry in path.iterdir() if is_records_path(entry) and entry.is_dir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            parts = records_file_parts(entry)
+            found.append(_File(entry, parts[0] if parts else entry.name, parts[1] if parts else 0, "not_a_file"))
     for run in runs:
         if run.get("source") != "local":
             continue
@@ -160,7 +172,7 @@ def find_files(paths: list[Path], run_ids: list[str] | None) -> list[_File]:
         if not files:
             runs = " or ".join(repr(r) for r in run_ids)
             raise _UsageError(f"no records file of run {runs} in {where}")
-    if not files:
+    if not any(f.kind != "not_a_file" for f in files):
         raise _UsageError(f"no records file (<run_id>.rank<N>.jsonl or .jsonl.gz) in {where}")
     for found in files:
         if found.kind == "send":
@@ -286,14 +298,105 @@ def _cannot_read(path: Path, at: int) -> str | None:
     return None
 
 
+def offset_place(path: Path, offsets: Path | None) -> Path:
+    """Where the offset of the records file `path` is kept: beside it, as every sender keeps it
+    (`flight.offset_path`), or with `--offsets DIR` in DIR as `<file name>.<12 hex digits>.offset`, the digits the
+    start of the SHA-256 of the file's absolute path, so two files of one name in two folders keep two offsets."""
+    from .flight import offset_path
+
+    if offsets is None:
+        return offset_path(path)
+    digest = hashlib.sha256(os.path.abspath(path).encode("utf-8", "surrogateescape")).hexdigest()[:12]
+    return offsets / f"{path.name}.{digest}.offset"
+
+
+class _Flight:
+    """One file's send under way: the offset file the sender writes (`scratch`, in a folder of its own under the
+    temporary folder, so a records folder that cannot be written does not stop the send) and the one it is copied to
+    as the server confirms more (`kept`, beside the file or under --offsets). `copied` holds what `kept` held when the
+    send began, so `kept` is replaced only by what this send confirmed."""
+
+    def __init__(self, kept: Path, from_start: bool) -> None:
+        self.kept = kept
+        self.folder = Path(tempfile.mkdtemp(prefix="tensorquill-send-"))
+        self.scratch = self.folder / kept.name
+        self.copied: bytes | None = None
+        self.unsaved: str | None = None  # why the last copy to `kept` failed, None once one has succeeded
+        self._lock = threading.Lock()
+        if not from_start:
+            try:
+                self.copied = kept.read_bytes()
+                self.scratch.write_bytes(self.copied)
+            except OSError:  # none yet, or one that cannot be read: the file is sent from its first byte
+                self.copied = None
+
+    def keep(self) -> None:
+        """Copy what the sender confirmed so far to `kept`, by a scratch file and a rename beside it; never raises."""
+        with self._lock:
+            try:
+                now = self.scratch.read_bytes()
+            except OSError:
+                return  # nothing confirmed by this send yet
+            if now == self.copied:
+                return
+            beside = self.kept.with_name(f"{self.kept.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                beside.write_bytes(now)
+                os.replace(beside, self.kept)
+                self.copied, self.unsaved = now, None
+            except OSError as error:
+                self.unsaved = _words(error)
+                try:
+                    beside.unlink()
+                except OSError:
+                    pass
+
+    def done(self) -> None:
+        self.keep()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+def _gzip_damage(path: Path, at: int) -> str | None:
+    """Why the bytes of a `.jsonl.gz` file from `at` on, which hold no whole member a reader takes, are damaged
+    rather than a last member cut short by a kill; None for a member that is only cut short (its data ends before its
+    end). Read a megabyte at a time, inflating at most a megabyte at a time."""
+    try:
+        with open(path, "rb") as file:
+            file.seek(at)
+            head = file.read(3)
+            if head[:2] != b"\x1f\x8b" and head:
+                return f"the file is damaged: the bytes from byte {at:,} on are no gzip member"
+            file.seek(at)
+            inflate = zlib.decompressobj(31)
+            while True:
+                chunk = file.read(1024 * 1024)
+                if not chunk:
+                    return None  # the member's data ends before its end: cut short
+                while chunk:
+                    inflate.decompress(chunk, 1024 * 1024)
+                    if inflate.eof:
+                        return (f"the file is damaged: the gzip member at byte {at:,} ends, but not as a member the "
+                                "readers take (its length or checksum does not match)")
+                    chunk = inflate.unconsumed_tail
+    except zlib.error as error:
+        return f"the file is damaged: the gzip data from byte {at:,} on cannot be read ({error})"
+    except OSError as error:
+        return f"the file cannot be read ({_words(error)})"
+
+
 def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | None,
-             newest: int | None = None) -> dict[str, Any]:
-    """Send what `file` still owes the server, and say how it went: `{"outcome": "sent" | "already" | "not_confirmed",
-    "words": ..., "unreached": None | "unreachable" | "token", "end": ..., "notes": [...]}`. `unreached` is set when
-    the server took nothing of the file and the sender's last error is a failure to reach it or to be let in
-    (`_not_let_through`), which every file after it would meet as well. `newest` is the newest attempt among the
-    rank's files being sent: the file's end is told only when its marker is of that attempt."""
-    from .flight import FlightSender, OverTheLimit, RunIdRefused, offset_path, read_binding, read_lines
+             newest: int | None = None, *, offsets: Path | None = None, from_start: bool = False,
+             stop: threading.Event | None = None, flights: dict[Path, _Flight] | None = None) -> dict[str, Any]:
+    """Send what `file` still owes the server, and say how it went: `{"outcome": "sent" | "already" | "empty" |
+    "not_confirmed", "words": ..., "unreached": None | "unreachable" | "silent" | "token", "end": ..., "notes": [...]}`.
+    `unreached` is set when the server took nothing of the file and the sender's last error is a failure to reach it
+    or to be let in (`_not_let_through`), or the server answered nothing at all within `timeout` ("silent"): every
+    file after it would meet the same. `newest` is the newest attempt among the rank's files being sent: the file's
+    end is told only when its marker is of that attempt. `stop`, once set, ends this send where it is (another file's
+    verdict, above, or Ctrl-C); what the server confirmed until then is kept. `flights` gets this send's `_Flight`
+    while it runs, for Ctrl-C to keep."""
+    from .flight import FlightSender, OverTheLimit, RunIdRefused, read_binding, read_lines
+    from .sink import is_gzip_records
 
     path = file.path
     end = read_end_marker(path)
@@ -304,6 +407,7 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         # way over its Flight endpoint to see the one it holds; a send made later must not replace it, so none is sent.
         notes.append("the run's manifest was not sent: the server offers no way to see whether it holds one, and a "
                      "send made later must not replace it")
+    where = "beside it" if offsets is None else f"in {offsets}"
 
     def result(outcome: str, words: str, unreached: str | None = None) -> dict[str, Any]:
         return {"outcome": outcome, "words": words, "unreached": unreached, "end": end, "notes": notes}
@@ -315,19 +419,48 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         size = path.stat().st_size
     except OSError as error:
         return result("not_confirmed", f"not confirmed: the file cannot be read ({_words(error)})")
-    before = read_binding(offset_path(path)).get("offset", 0)
-    world_size = manifest.get("world_size") if manifest else None
-    if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
-        world_size = None
-    attempt = end.get("attempt")
-    of_newest = (isinstance(attempt, int) and not isinstance(attempt, bool) and newest is not None
-                 and attempt == newest)
-    told = _rank_end(end) if of_newest else None
-    sender = FlightSender(path, endpoint, file.run_id, file.rank, tls_root_certs=tls_root_certs,
-                          world_size=world_size, **_end_options(told))
-    if told is not None:
-        sender.attempt = attempt  # the end goes with the attempt it is of, never as another attempt's
-    confirmed = sender.close(timeout, end=told) if told is not None else sender.close(timeout)
+    flight = _Flight(offset_place(path, offsets), from_start)
+    if flights is not None:
+        flights[path] = flight
+    try:
+        before = read_binding(flight.scratch).get("offset", 0)
+        world_size = manifest.get("world_size") if manifest else None
+        if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
+            world_size = None
+        attempt = end.get("attempt")
+        of_newest = (isinstance(attempt, int) and not isinstance(attempt, bool) and newest is not None
+                     and attempt == newest)
+        told = _rank_end(end) if of_newest else None
+        # The sender's first connection waits for `hold`, so the offset file it reads is the scratch one, set here.
+        hold = threading.Event()
+        sender = FlightSender(path, endpoint, file.run_id, file.rank, tls_root_certs=tls_root_certs,
+                              world_size=world_size, hold=hold, **_end_options(told))
+        sender.offset_path = flight.scratch
+        if told is not None:
+            sender.attempt = attempt  # the end goes with the attempt it is of, never as another attempt's
+        hold.set()
+        box: dict[str, bool] = {}
+        closed = threading.Event()
+
+        def close() -> None:
+            try:
+                box["confirmed"] = sender.close(timeout, end=told) if told is not None else sender.close(timeout)
+            finally:
+                closed.set()
+
+        threading.Thread(target=close, name="tensorquill-send-close", daemon=True).start()
+        while not closed.wait(0.25):
+            flight.keep()  # what is confirmed is kept as it comes, so an interrupt or a kill loses none of it
+            if stop is not None and stop.is_set():
+                return result("not_confirmed", "not confirmed: its send was ended when another file's showed the "
+                              f"server would not take it (see the line that says not tried); what {endpoint} "
+                              "confirmed until then is kept")
+        flight.keep()
+        confirmed = box.get("confirmed", False)
+    finally:
+        if flights is not None:
+            flights.pop(path, None)
+        flight.done()
     acked = sender.acked_offset
     others = file.others
     if others:
@@ -339,13 +472,18 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
                       f"{file.run_id}; the local file keeps them)")
     if confirmed:
         if size == 0:
-            return result("already", "nothing to send: the file is empty")
+            return result("empty", "nothing to send: the file is empty")
         if before == size == acked and sender.replayed is None:
-            return result("already", f"already sent, nothing owed ({_plural(size, 'byte')} confirmed by an earlier "
-                          "send)")
+            return result("already", f"not sent again: the offset saved {where} from an earlier send to this store "
+                          f"says the server has all {_plural(size, 'byte')}; --from-start sends it from its first "
+                          "byte, for the server to answer for every record")
         sent = acked - before if sender.replayed is None and before <= acked else acked
         counted = (f"{_plural(sent, 'byte')} confirmed" if sent == acked
                    else f"{_plural(sent, 'byte')} confirmed now, {_plural(acked, 'byte')} in all")
+        if flight.unsaved is not None:
+            option = "another --offsets folder" if offsets is not None else "--offsets DIR keeps them in another folder"
+            return result("sent", f"confirmed whole by the server ({counted}), but the offset could not be saved "
+                          f"{where} ({flight.unsaved}), so a later run sends it again; {option}")
         return result("sent", f"sent whole ({counted})")
     error = sender.last_error
     kind = _not_let_through(error)
@@ -359,17 +497,22 @@ def send_one(file: _File, endpoint: str, timeout: float, tls_root_certs: str | N
         reasons.append(f"{_plural(sender.refused_in_file, 'batch', 'batches')} refused for good by the server")
     left = sender.unacked_bytes()
     unreadable = _cannot_read(path, acked) if left is not None else None
+    owed = left is not None and unreadable is None and bool(read_lines(path, acked, 1, 64 * 1024 * 1024)[0])
+    if kind is None and error is None and acked == 0 and owed:
+        kind = "silent"  # nothing went wrong and nothing came back: the server answered nothing in the time given
     if left is None or unreadable is not None:
         reasons.append(f"the file cannot be read ({unreadable or (_words(error) if error else 'it is gone')})")
     elif left and not isinstance(error, (OverTheLimit, RunIdRefused)):
-        whole, _ = read_lines(path, acked, 1, 64 * 1024 * 1024)
         if kind == "token":
             reasons.append(f"{_token_words()} ({_words(error)})")
-        elif not whole:
+        elif kind == "silent":
+            reasons.append(f"{endpoint} answered nothing within {timeout:g} s (--timeout)")
+        elif not owed:
             # Nothing after the confirmed offset is a whole line: a last line with no newline, or a gzip member cut
-            # short, which the writer can no longer finish once it has stopped. No sender sends it.
-            reasons.append(f"the last {_plural(left, 'byte')} are a line with no newline (cut short when its writer "
-                           "stopped), which is never sent")
+            # short, which the writer can no longer finish once it has stopped; or, in a .jsonl.gz file, damage.
+            damage = _gzip_damage(path, acked) if is_gzip_records(path) else None
+            reasons.append(damage or f"the last {_plural(left, 'byte')} are a line with no newline (cut short when its "
+                           "writer stopped), which is never sent")
         elif error is not None:
             reasons.append(f"{_plural(left, 'byte')} not confirmed ({_words(error)})")
         else:
@@ -418,6 +561,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--tls-ca", metavar="FILE",
                         help=f"PEM file of the root certificates to trust for grpcs:// (default: {TLS_CA_ENV}, else "
                              "the system's)")
+    parser.add_argument("--from-start", action="store_true",
+                        help="send every file from its first byte, whatever offset was saved for it, so the server "
+                             "answers for every record (it drops what it already holds); the offset file is then "
+                             "replaced only by what this send confirms")
+    parser.add_argument("--offsets", type=Path, metavar="DIR",
+                        help="keep the offset files in DIR (made if missing) instead of beside the records files, "
+                             "for a records folder that cannot be written; each is named by its file's name and a "
+                             "short hash of the file's full path")
     parser.add_argument("--jobs", type=int, default=1, metavar="N",
                         help=f"send the files of N ranks at once, each on its own connection (default: 1, one file "
                              f"after another; at most {MOST_JOBS}); one rank's files always go one after another")
@@ -437,7 +588,8 @@ def _pyarrow_missing() -> str | None:
 
 def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
     """`python -m tensorquill send ...`: returns the exit code (0, 1 or 2; argparse exits 2 itself on a usage
-    error)."""
+    error). Ctrl-C ends it with code 130 and one line, within about a second, by `os._exit` once any file is being
+    sent: the senders are daemon threads in calls to the server that are not waited for."""
     parser = _parser()
     args = parser.parse_args(argv)
     endpoint = args.endpoint or os.environ.get(ENDPOINT_ENV)
@@ -452,11 +604,23 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
         parser.error(f"--jobs must be from 1 to {MOST_JOBS}, not {args.jobs}")
     if args.tls_ca is not None and not Path(args.tls_ca).is_file():
         parser.error(f"--tls-ca {args.tls_ca}: no such file")
+    if args.offsets is not None:
+        try:
+            args.offsets.mkdir(parents=True, exist_ok=True)
+            probe = Path(tempfile.mkstemp(prefix=".tensorquill-send-", dir=args.offsets)[1])
+            probe.unlink()
+        except OSError as error:
+            parser.error(f"--offsets {args.offsets}: no offset file can be written there ({_words(error)})")
+        args.offsets = args.offsets.resolve()
     paths = list(args.paths) or [Path(DEFAULT_SOURCE)]
     try:
         files = find_files(paths, args.run_ids)
     except _UsageError as error:
         parser.error(str(error))
+    except KeyboardInterrupt:
+        print("tensorquill send: interrupted before anything was sent; what was confirmed earlier is kept, and the "
+              "command can be run again", file=sys.stderr, flush=True)
+        return 130
     missing = _pyarrow_missing()
     if missing is not None:
         print(f"tensorquill send: error: sending needs pyarrow with its Flight module, the SDK's flight extra "
@@ -464,8 +628,10 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
         return 2
     say = out or (lambda line: print(line, flush=True))
     lock = threading.Lock()
-    counts = {"sent": 0, "already": 0, "not_confirmed": 0, "not_sent": 0, "passed_over": 0}
+    counts = {"sent": 0, "already": 0, "empty": 0, "not_confirmed": 0, "not_sent": 0, "passed_over": 0}
     unreached: list[tuple[_File, str]] = []
+    stop = threading.Event()  # set at the first verdict that the server cannot be reached, is silent or refuses us
+    flights: dict[Path, _Flight] = {}
 
     def outcome_of(file: _File) -> tuple[str, str, str | None]:
         if file.kind == "second_writer":
@@ -473,8 +639,10 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
                                 "would go into the first writer's rank, so it is never sent (a live session does not "
                                 "stream it either)"), None
         if file.kind == "other_form":
-            return "passed_over", ("passed over: the same rank's records in the other form; the plain file beside it "
-                                   "is the one sent"), None
+            return "passed_over", ("passed over: the same rank's records in the other form, which shares its offset "
+                                   "file; the plain file is the one sent"), None
+        if file.kind == "not_a_file":
+            return "passed_over", "passed over: a folder named like a records file, not a records file", None
         with lock:
             gone = unreached[0] if unreached else None
         if gone is not None:
@@ -482,17 +650,22 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
             if why == "token":
                 said = (f"not tried: {endpoint} did not let this command in for {stopped.path.name} (the token, see "
                         f"its line), so the files after it were not tried: they would be refused the same way")
+            elif why == "silent":
+                said = (f"not tried: {endpoint} answered nothing for {stopped.path.name} within --timeout (see its "
+                        "line), so the files after it were not tried; run the command again once it answers")
             else:
                 said = (f"not tried: {endpoint} could not be reached for {stopped.path.name} (see its line), so the "
                         "files after it were not tried; run the command again once it can be")
             return "not_confirmed", said, None
         try:
-            result = send_one(file, endpoint, args.timeout, args.tls_ca, newest.get((file.run_id, file.rank)))
+            result = send_one(file, endpoint, args.timeout, args.tls_ca, newest.get((file.run_id, file.rank)),
+                              offsets=args.offsets, from_start=args.from_start, stop=stop, flights=flights)
         except Exception as error:  # noqa: BLE001  one file's failure is its line, never the end of the others
             return "not_confirmed", f"not confirmed: the send failed ({_words(error)})", None
         if result["unreached"]:
             with lock:
                 unreached.append((file, result["unreached"]))
+            stop.set()
         notes = [note for note in (_end_note(result["end"]), *result["notes"]) if note]
         return result["outcome"], result["words"], "; ".join(notes) or None
 
@@ -509,24 +682,54 @@ def main(argv: list[str], *, out: Callable[[str], None] | None = None) -> int:
             key = (file.run_id, file.rank)
             newest[key] = max(newest.get(key, file.attempt), file.attempt)
     # One rank's files are sent one after another, in the order `find_files` gives (oldest attempt first), also with
-    # --jobs, which sends that many ranks at once.
+    # --jobs, which sends that many ranks at once. The workers are daemon threads, so the main thread only waits and
+    # takes Ctrl-C at once.
+    groups: list[list[_File]] = []
     by_rank: dict[tuple[str, int], list[_File]] = {}
     for file in files:
-        by_rank.setdefault((file.run_id, file.rank), []).append(file)
+        if (file.run_id, file.rank) not in by_rank:
+            by_rank[(file.run_id, file.rank)] = []
+            groups.append(by_rank[(file.run_id, file.rank)])
+        by_rank[(file.run_id, file.rank)].append(file)
+    if args.jobs == 1:
+        groups = [files]
+    queue = list(reversed(groups))
 
-    def rank_files(group: list[_File]) -> None:
-        for file in group:
-            one(file)
+    def worker() -> None:
+        while True:
+            with lock:
+                if not queue:
+                    return
+                group = queue.pop()
+            for file in group:
+                one(file)
 
-    if args.jobs == 1 or len(by_rank) < 2:
-        for file in files:
-            one(file)
-    else:
-        with ThreadPoolExecutor(max_workers=args.jobs, thread_name_prefix="tensorquill-send") as pool:
-            list(pool.map(rank_files, by_rank.values()))
+    workers = [threading.Thread(target=worker, name="tensorquill-send", daemon=True)
+               for _ in range(min(args.jobs, len(groups)))]
+    try:
+        for thread in workers:
+            thread.start()
+        for thread in workers:
+            while thread.is_alive():
+                thread.join(0.2)
+    except KeyboardInterrupt:
+        stop.set()
+        for flight in list(flights.values()):
+            flight.keep()
+        print("tensorquill send: interrupted; what the server confirmed until now is kept in the offset files, and "
+              "the command can be run again to send the rest", file=sys.stderr, flush=True)
+        sys.stdout.flush()
+        os._exit(130)
     # The counts that are not 0 only, so the summary never holds the words of an outcome no file had.
-    named = (("sent", "sent whole"), ("already", "already sent"), ("not_confirmed", "not confirmed"),
-             ("not_sent", "not sent"), ("passed_over", "passed over"))
+    named = (("sent", "sent whole"), ("already", "resting on a saved offset"), ("empty", "empty"),
+             ("not_confirmed", "not confirmed"), ("not_sent", "not sent"), ("passed_over", "passed over"))
     parts = [f"{counts[key]} {words}" for key, words in named if counts[key]]
     say(f"{_plural(len(files), 'file')} for {endpoint}: " + ", ".join(parts))
-    return 0 if counts["not_confirmed"] == 0 and counts["not_sent"] == 0 else 1
+    code = 0 if counts["not_confirmed"] == 0 and counts["not_sent"] == 0 else 1
+    if stop.is_set() and len(workers) > 1:
+        # A send ended at another file's verdict leaves its sender's thread in a call to the server, which is not
+        # waited for at the interpreter's exit.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+    return code
