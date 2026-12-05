@@ -314,7 +314,8 @@ async fn r7_a_named_file_found_absent_is_asked_for_once() {
     assert_eq!(asked[1], 0, "the absent files asked for again: {asked:?}");
 }
 
-/// The newest part the ledger names truly deleted (not one of the decided limits: a file gone, not a listing short).
+/// The newest part the ledger names truly deleted: a file gone, not a listing short. Its replay is told gap and is
+/// not stored again, a limit the server's README states since this review (Dec 5, 2026).
 /// Steps 0 to 4 and 5 to 9 stored as two parts, part 5 to 9 deleted, a server takes the rank up. Printed: what the
 /// replay of steps 5 to 9 is told, and what a new step 10 is told; asserted only that step 10 is stored.
 #[tokio::test]
