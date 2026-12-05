@@ -701,6 +701,7 @@ fn read_status(root: &Path) -> serde_json::Value {
 }
 
 mod binary;
+mod counted_once;
 mod keepalive;
 mod keepalive_answer;
 mod ledger_once;

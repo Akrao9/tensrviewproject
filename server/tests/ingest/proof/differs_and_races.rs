@@ -211,3 +211,27 @@ async fn on_differs_each_buffered_row_is_judged_against_the_object_found() {
         json!([[place.start, place.end]])
     );
 }
+
+/// An object met under the part's name that cannot be read as a part (not Parquet) is `Differs` (lane S1): its keys
+/// cannot be compared, so every buffered row is unproven, recorded naming the object, and acknowledged; nothing is
+/// tried again, and the shutdown has nothing left to write.
+#[tokio::test]
+async fn an_unreadable_object_under_the_part_s_name_makes_unproven_rows_and_no_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start_with(dir.path(), held_config()).await;
+    let source = Source::plain((0..5).map(|n| step(n, 0.5)).collect());
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 5).await;
+    while server.ingest.held(RUN, 0).is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    std::fs::create_dir_all(attempt_dir(dir.path(), ATTEMPT)).unwrap();
+    std::fs::write(attempt_dir(dir.path(), ATTEMPT).join("part-00000000-00000004.parquet"), b"not parquet").unwrap();
+    let replies = finish(put).await;
+    assert_eq!(summed(&replies), [0, 0, 0, 0, 0, 5], "{replies:?}");
+    let found = findings(dir.path(), ATTEMPT);
+    assert_eq!(found.len(), 5, "{found:?}");
+    assert!(found.iter().all(|finding| finding["kind"] == json!("unproven")
+        && finding["file"] == json!("part-00000000-00000004.parquet")));
+    server.ingest.shutdown().await.unwrap();
+}

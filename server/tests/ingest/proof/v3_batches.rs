@@ -305,3 +305,37 @@ async fn a_row_dropped_from_a_version_2_batch_is_counted_without_a_finding() {
     assert_eq!((verdicts(&reply), dropped(&reply)), ([4, 0, 0, 0, 0, 0], 1), "{reply}");
     assert!(findings(dir.path(), ATTEMPT).is_empty());
 }
+
+/// An empty version 3 batch that names no start: its start is the end of the stream's last batch taken, so the end
+/// batch of a stream that sent rows (`end_byte_offset` where its rows end) claims no bytes and is taken; one that
+/// names another end is refused; and on a stream that has sent nothing it is refused naming `start_byte_offset`
+/// (decided Dec 5, 2026: only a batch whose start equals its end skips the tiling check).
+#[tokio::test]
+async fn an_empty_version_3_batch_without_a_start_starts_where_the_stream_s_last_batch_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = lane_aa3_support::start(dir.path()).await;
+    let source = five();
+    let no_start = |end: i64| {
+        json!({"schema_version": 3, "run_id": RUN, "rank": 0, "end_byte_offset": end, "source_id": source.source_id()})
+            .to_string()
+    };
+    let mut put = open(&server, true).await;
+    source.send(&mut put, 0, 3).await;
+    put.reply().await.unwrap();
+    send_empty(&mut put, &no_start(source.starts[3]));
+    let reply = put.reply().await.unwrap();
+    assert_eq!(reply["end_byte_offset"], json!(source.starts[3]), "{reply}");
+    send_empty(&mut put, &no_start(source.starts[5]));
+    let (said, status) = refused_as(&mut put).await;
+    assert_eq!(said["refused"]["column"], json!("source_start"), "{said}");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    let mut put = open(&server, true).await;
+    send_empty(&mut put, &no_start(source.starts[5]));
+    let (said, status) = refused_as(&mut put).await;
+    assert_eq!(said["refused"]["column"], json!("start_byte_offset"), "{said}");
+    assert!(status.message().contains("start_byte_offset"), "{}", status.message());
+    // A start equal to the end claims no bytes, on any stream.
+    let mut put = open(&server, true).await;
+    send_empty(&mut put, &source.metadata(5, 5, &[]));
+    assert_eq!(put.reply().await.unwrap()["end_byte_offset"], json!(source.starts[5]));
+}
