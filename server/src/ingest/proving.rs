@@ -43,8 +43,13 @@
 //! A row held against the buffer keeps a copy of itself (one row) whenever a side has no hash, so that, should its
 //! buffered twin meet another object under its name (`Differs`), it is compared with that object's row as a row in a
 //! part would be; one held as the same line as its twin (both hashed, equal) is what its twin is against that object.
-//! An object fetched and not readable is never read again (its rows unproven, and one finding `unproven` naming it,
-//! no key); one that cannot be fetched (the store down) is UNAVAILABLE, tried again.
+//! An object that cannot be read is never read again (its rows unproven, and one finding `unproven` naming it, no
+//! key; a watermark its footer would give comes from the objects' names), and stalls nothing; what makes an object
+//! unreadable is decided by the error's kind (`ledger::is_unreadable`, Dec 5, 2026): bytes fetched that do not
+//! decode, or permission denied on the get of that one object (a part of mode 000 on a local store). Missing is
+//! missing, and every other failure of the store (a timeout, a connection, a 5xx) is UNAVAILABLE, tried again. A
+//! permission failure of the whole store fails the writes too (the part, the ledger's entry), and no offset is
+//! acknowledged before they succeed, so nothing is acknowledged on the strength of it.
 //!
 //! **What a rank holds in memory for the proof**, beside its buffered rows: per attempt seen, its ledger's state (the
 //! files of at most 256 entries, the receipts, unplaced ranges and findings whole) and the names and ranges of the
@@ -730,6 +735,22 @@ fn finding_of(
     })
 }
 
+/// The finding of an object of the attempt that cannot be read: unproven, naming it, with no key.
+fn object_unproven(attempt: i64, name: String) -> Finding {
+    Finding {
+        kind: FindingKind::Unproven,
+        source_id: None,
+        place: None,
+        attempt,
+        step: None,
+        seq: None,
+        sent_sha256: None,
+        stored_sha256: None,
+        file: Some(name),
+        reason: None,
+    }
+}
+
 /// Records `finding` for the attempt's next entry, once.
 fn record(held: &mut AttemptProof, finding: Option<Finding>) {
     if let Some(finding) = finding {
@@ -799,21 +820,7 @@ impl Ingest {
         // An object of the attempt that cannot be read stops nothing (decided Dec 5, 2026): one finding unproven
         // naming it, with no key, recorded once (the ledger dedupes it at every later open).
         for name in unreadable {
-            record(
-                held,
-                Some(Finding {
-                    kind: FindingKind::Unproven,
-                    source_id: None,
-                    place: None,
-                    attempt,
-                    step: None,
-                    seq: None,
-                    sent_sha256: None,
-                    stored_sha256: None,
-                    file: Some(name),
-                    reason: None,
-                }),
-            );
+            record(held, Some(object_unproven(attempt, name)));
         }
         Ok(held)
     }
@@ -1153,6 +1160,9 @@ impl Ingest {
             let (object, at) = match found {
                 Found::At(object, at) => (object, at),
                 Found::Unreadable(name) => {
+                    // The object itself is named once, as at the attempt's first use (an object the ledger lists,
+                    // met unreadable later: a part made unreadable while the server was stopped).
+                    record(held, Some(object_unproven(attempt, name.clone())));
                     judged.push(Judged {
                         row,
                         verdict: Verdict::Unproven,

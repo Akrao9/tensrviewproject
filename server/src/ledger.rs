@@ -452,18 +452,49 @@ fn settle_all_lines(lines: &mut BTreeMap<String, Vec<[i64; 3]>>, receipts: &BTre
     lines.retain(|_, held| !held.is_empty());
 }
 
-/// Whether `error` is of an object that was fetched and cannot be read (not Parquet, a footer or column that does
-/// not parse, no key column): no `object_store` error anywhere in its chain. A failure to fetch (the store down, a
-/// timeout, a missing object) is not: it is to be tried again (lane S2, Dec 5, 2026).
+/// Whether `error`, met reading one stored object, makes that object unreadable rather than missing or the store
+/// failing, decided by kind (lane S2, Dec 5, 2026; by kind exactly since the review of the joined tip):
+///
+/// - no `object_store` error anywhere in its chain: bytes fetched that do not decode (not Parquet, a footer or
+///   column that does not parse, no key column): unreadable;
+/// - the store's `PermissionDenied` on the get of the one object, or the local disk's I/O error of that kind under
+///   `Generic` (how `LocalFileSystem` says it: a part of mode 000): unreadable;
+/// - `NotFound`: not unreadable, missing (the callers ask that first);
+/// - every other error (a timeout, a connection, a 5xx, `Unauthenticated`, any other `Generic`): not unreadable, a
+///   failure of the store, UNAVAILABLE and tried again.
+///
+/// An unreadable object is named in a finding `unproven`, replays against it are unproven, and a watermark its footer
+/// would have given comes from the objects' names. A permission failure of the whole store is not taken for an
+/// unreadable object for long: it fails the writes too (the part, the ledger's entry), and nothing is acknowledged
+/// before those succeed, so no offset is ever acknowledged on the strength of it.
 pub fn is_unreadable(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut at: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = at {
-        if error.downcast_ref::<object_store::Error>().is_some() {
-            return false;
+        if let Some(store) = error.downcast_ref::<object_store::Error>() {
+            return match store {
+                object_store::Error::PermissionDenied { .. } => true,
+                object_store::Error::Generic { source, .. } => io_permission_denied(source.as_ref()),
+                _ => false,
+            };
         }
         at = error.source();
     }
     true
+}
+
+/// Whether an I/O error of kind `PermissionDenied` is in `error`'s chain.
+fn io_permission_denied(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = at {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            return true;
+        }
+        at = error.source();
+    }
+    false
 }
 
 /// A finding's digest for deduplication (lane S2, Dec 5, 2026): the first 16 bytes of SHA-256 over its kind, attempt,
