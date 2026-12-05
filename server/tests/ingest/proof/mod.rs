@@ -2,6 +2,7 @@
 //! rule of the wave-1 contract its tests hold.
 
 mod differs_and_races;
+mod folder_replay;
 mod row_comparison;
 mod shared_cases;
 mod support;
