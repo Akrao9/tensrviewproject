@@ -200,8 +200,7 @@ async fn broken_prev(break_it: impl Fn(&serde_json::Value, &[u64]) -> (u64, Opti
             Ok(stream) => stream
                 .try_collect::<Vec<_>>()
                 .await
-                .err()
-                .expect("a broken prev is an error")
+                .expect_err("a broken prev is an error")
                 .to_string(),
         },
     };
@@ -270,6 +269,31 @@ async fn an_entry_numbered_u64_max_makes_the_next_append_an_error_not_a_panic() 
         Ok(Ok(appended)) => panic!("appended after u64::MAX: {appended:?}"),
         Err(_) => panic!("panicked"),
     }
+}
+
+/// From a known checkpoint numbered u64::MAX - 1, the next append writes entry u64::MAX, and the one after is an
+/// error naming that entry (`checked_add`), not a panic or a wrap to 0.
+#[tokio::test]
+async fn the_append_after_entry_u64_max_is_an_error_naming_it() {
+    let double = Double::memory();
+    let storage = storage(double.clone());
+    let n = u64::MAX - 1;
+    put(
+        double.inner.as_ref(),
+        n,
+        format!(
+            r#"{{"ledger":1,"n":{n},"kind":"checkpoint","folds":{},"prev":null,"writer":{{"server":"x","store_id":"y"}},"at_ms":0}}"#,
+            n - 1
+        ),
+    )
+    .await;
+    let mut ledger = Ledger::open(&storage, "r", 0, 1, writer("a"), Some(n)).await.unwrap();
+    assert!(matches!(
+        ledger.append(Additions::default()).await.unwrap(),
+        Appended::Written { n: u64::MAX, .. }
+    ));
+    let error = ledger.append(Additions::default()).await.unwrap_err().to_string();
+    assert!(error.contains(entry_path(u64::MAX).as_ref()), "{error}");
 }
 
 /// The probe's first create is stored and its reply lost: the probe fails and leaves no object. (The review's third
