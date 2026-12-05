@@ -2573,6 +2573,8 @@ class Session:
         self._others_at_lead: tuple[Any, ...] = ()
         self._dist_opt_seen = False
         self._shards_judged: weakref.WeakKeyDictionary[Any, tuple[int, ...]] = weakref.WeakKeyDictionary()
+        self._one_views: tuple[torch.Tensor, dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]], dict[int, Any]] | None = None
+        self._obs_at: weakref.WeakKeyDictionary[Any, tuple[Any, list[int], torch.Tensor]] = weakref.WeakKeyDictionary()
         self._held_at: weakref.WeakKeyDictionary[Any, tuple[Any, tuple[int, ...]]] = weakref.WeakKeyDictionary()
         self._lead_reads_cache: tuple[Any, tuple[int, ...] | None] | None = None
         self._grad_scratch: torch.Tensor | None = None
@@ -2829,7 +2831,7 @@ class Session:
             # (`_learn_owner`), for `optimizer_ownership`. It ends no step and reads nothing. The global hooks fire
             # whoever calls `optimizer.step()`; a stepper that is no `torch.optim.Optimizer` fires none, and can be
             # given as `init(optimizers=...)`.
-            handle = register_optimizer_step_pre_hook(torch.compiler.disable(self._learn_owner))
+            handle = register_optimizer_step_pre_hook(_eager_only(torch.compiler.disable(self._learn_owner)))
             _PRE_HOOK_IDS.add(handle.id)  # not a hook that could give a gradient back (`_may_give_back`)
             self._optimizer_handles.append(handle)
             undo.append(handle.remove)
@@ -2863,7 +2865,7 @@ class Session:
         # given this model's parameters by `add_param_group` after its first step ends steps then.
         # Any of the model's parameters at `init` counts, frozen ones included (TrainCheck B1).
         groups = optimizer.param_groups
-        sizes = tuple(len(group["params"]) for group in groups)
+        sizes = _group_sizes(optimizer)
         found = self._owned.get(optimizer)
         if found is not None and found[1] == sizes:
             return found[0]
@@ -3249,11 +3251,7 @@ class Session:
     def _shares_with_lead(self, optimizer: Any, lead: Any) -> bool:
         """Whether `optimizer` holds a parameter `lead` holds. Kept for the pair and the sizes of
         both optimizers' parameter groups, and judged again when those change (as `_owns` is)."""
-        key = (
-            id(lead),
-            tuple(len(group["params"]) for group in lead.param_groups),
-            tuple(len(group["params"]) for group in optimizer.param_groups),
-        )
+        key = (id(lead), _group_sizes(lead), _group_sizes(optimizer))
         try:
             found = self._shares_lead.get(optimizer)
         except TypeError:
@@ -3453,8 +3451,9 @@ class Session:
         With `auto_step` this runs just before `optimizer.step()`, which is after any
         gradient clipping. Call it yourself before clipping to record unclipped norms. With
         several optimizers the hooks read each optimizer's parameters at its own step instead
-        (`_read_own_grads`, Dec 5, 2026), and a later optimizer's read of a parameter replaces
-        this one's; called by hand, this reads every parameter now.
+        (`_read_own_grads`, Dec 5, 2026). Called by hand, this reads every parameter now, and
+        that read stays the step's: a later optimizer's own read only fills a parameter it left
+        without a norm (`_merge_read`'s `fill_only`).
 
         Nothing here raises into training. A gradient that cannot be read is left out on its
         own, with no norm in `grad_norms` (so none in `grad_norm` either), and the others keep
@@ -3492,7 +3491,7 @@ class Session:
         self._by_hand = True
 
     @torch.no_grad()
-    def _read_grads(self, indices: Sequence[int] | None, into: torch.Tensor) -> None:
+    def _read_grads(self, indices: Sequence[int] | None, into: torch.Tensor, at: torch.Tensor | None = None) -> None:
         """The norms of the gradients of the parameters at `indices` of `_params` (None: every one), in columns 0
         (the norm) and 1 (1.0: read) of `into`'s rows at those positions; a parameter with no gradient leaves its row
         as it was. What `record_grads` reads and how, also for one optimizer's parameters at its own step
@@ -3505,7 +3504,12 @@ class Session:
         mark (a float32 weight) is named with `MIXED_MAIN_GRAD` (Dec 5, 2026: before, its norm was read and recorded
         as a gradient norm). Megatron's own gradient norm under that optimizer is taken over each rank's reduced
         shard and summed over the optimizer's ranks (`get_grad_stats_parallel_group`), a collective this capture
-        does not make. A `.grad` that is there is still read."""
+        does not make. A `.grad` that is there is still read.
+
+        `at`: `indices` as a device index tensor (`_held_index`), used when every one of them had a gradient of one
+        device and dtype, so that no index is made at the step. One parameter of float32 or 16 bits on `into`'s
+        device has its norm written straight into its row (review of 175e54e2: the general read cost an optimizer per
+        parameter about 8 ms a step more for 200 of them on the CPU)."""
         n_params = len(self._params)
         if n_params == 0:
             return
@@ -3514,12 +3518,15 @@ class Session:
         from_main = 0
         main_read: list[int] = []
         distributed: bool | None = None  # whether Megatron-LM's distributed optimizer is in use: looked up once a read
+        verdict: Any = _UNSET  # what a visible ddp_config says (`_ddp_verdict`): looked up once a read
         for index in range(n_params) if indices is None else indices:
             param = self._params[index]
             grad = param.grad
             if grad is None:
                 try:
-                    grad, why = _main_grad(param)
+                    if verdict is _UNSET:
+                        verdict = self._ddp_verdict()
+                    grad, why = _main_grad(param, marked_refused=verdict is not False)
                     if grad is not None:
                         if distributed is None:
                             distributed = self._distributed_optimizer()
@@ -3551,6 +3558,16 @@ class Session:
                 continue
             groups.setdefault((grad.device, grad.dtype), []).append((index, grad))
 
+        if (indices is not None and len(indices) == 1 and len(groups) == 1 and into.dtype == torch.float32):
+            ((device, dtype), items), = groups.items()
+            if device == into.device and (dtype == torch.float32 or dtype in _LOW_PRECISION) and not items[0][1].is_complex():
+                position, grad = items[0]
+                try:
+                    torch.linalg.vector_norm(grad, 2, dtype=torch.float32, out=into[position, 0])
+                    into[position, 1].fill_(1.0)
+                    groups = {}
+                except Exception:  # noqa: BLE001  the general read below says why
+                    pass
         for (_, dtype), items in groups.items():
             out = torch.float32 if dtype in _LOW_PRECISION else None
             try:
@@ -3570,7 +3587,8 @@ class Session:
                 into[:, 0].copy_(stacked)
                 into[:, 1].fill_(1.0)
             else:
-                idx = self._index(tuple(index for index, _ in items))
+                every = at is not None and indices is not None and len(items) == len(indices)
+                idx = at if every else self._index(tuple(index for index, _ in items))
                 into[:, :2].index_copy_(
                     0, idx, torch.stack((stacked, torch.ones_like(stacked)), dim=1)
                 )
@@ -3617,19 +3635,25 @@ class Session:
         that step reads gradients. A parameter read twice in one step keeps the later read that found a gradient:
         an optimizer that steps several times in one step leaves its last read. Never raises into training."""
         try:
-            indices = self._held_indices(optimizer)
+            entry = self._held_entry(optimizer)
+            indices = entry[1]
             if not indices:
                 return
             if not self._commit_on_update and bool(self._steps) and self._ends_step is None:
                 if not (self._ring_grad_seen and self._ring_grad_seen[-1]):
                     return
-                self._merge_read(indices, self._grad_ring()[self._newest_row()], self._newest_by_hand)
+                newest = self._newest_row()
+                if len(indices) == 1 and not self._newest_by_hand and self._read_one(indices[0], newest):
+                    self._mark_held("gradread")
+                    return
+                row = self._grad_ring()[newest]
+                self._merge_read(indices, row, self._newest_by_hand, self._held_index(optimizer))
                 self._mark_held("gradread")
             elif self._grads_wanted():
                 if self._by_hand:
-                    self._merge_read(indices, self._grad, True)
+                    self._merge_read(indices, self._grad, True, self._held_index(optimizer))
                 else:
-                    self._read_grads(indices, self._grad)
+                    self._read_grads(indices, self._grad, self._held_index(optimizer))
                 self._read_now.update(indices)
                 self._grads_partial = True
         except Exception as error:  # noqa: BLE001  nothing here may stop a run
@@ -3639,21 +3663,72 @@ class Session:
                       f"({_short(error)}); its parameters' norms are left out where it raised.", stacklevel=4)
 
     @torch.no_grad()
-    def _merge_read(self, indices: Sequence[int], row: torch.Tensor, fill_only: bool) -> None:
+    def _read_one(self, position: int, row: int) -> bool:
+        """The norm of one parameter's `.grad` written straight into ring row `row` at `position`, for an optimizer
+        that holds one parameter (an optimizer per parameter): two device operations into views kept for the ring
+        (`_one_views`), no scratch, no index. Only for a plain dense float32 or 16-bit `.grad` on the session's
+        device; False, with nothing written, for anything else (no `.grad`, `main_grad`, another layout, device or
+        dtype), which the general read then takes. Measured on an Apple M1 Pro's CPU, Dec 5, 2026, 200 optimizers
+        stepped in backward (16x16 weights, batch 8): see the commit."""
+        grad = self._params[position].grad
+        if type(grad) is not torch.Tensor:
+            return False
+        views = self._one_views
+        ring = self._ring_grad
+        if views is None or views[0] is not ring:
+            ring = self._grad_ring()
+            if ring.dtype != torch.float32 or ring.shape[1] != len(self._params):
+                return False
+            views = self._one_views = (ring, {}, {})
+        # A parameter's gradient keeps its dtype, layout and device: judged at its first read here, then by dtype.
+        if views[2].get(position) is not grad.dtype:
+            if grad.dtype not in _ONE_DTYPES or grad.layout != torch.strided or grad.device != ring.device:
+                return False
+            views[2][position] = grad.dtype
+        at = views[1].get((row, position))
+        if at is None:
+            at = views[1][(row, position)] = (ring[row, position, 0], ring[row, position, 1])
+        torch.linalg.vector_norm(grad, 2, dtype=torch.float32, out=at[0])
+        at[1].fill_(1.0)
+        return True
+
+    @torch.no_grad()
+    def _merge_read(self, indices: Sequence[int], row: torch.Tensor, fill_only: bool,
+                    index: torch.Tensor | None = None, scratch: torch.Tensor | None = None) -> None:
         """Read the gradients at `indices` into a scratch and merge them into `row` (a step's `[n, >=2]` rows) where
         a gradient was found; with `fill_only` (the step was read by hand, `record_grads`), only into rows that hold
-        no read yet. On the device, no sync."""
+        no read yet. Only the rows at `indices` are touched (through `index`, their device index, when given), so an
+        optimizer per parameter adds work of its own size. `scratch`: a read made already (a parked one), merged
+        as it is. On the device, no sync."""
         if row.shape[0] != len(self._params):
             return  # a parameter unfrozen since: the rows do not match yet
-        scratch = self._grad_scratch
-        if scratch is None or scratch.shape[0] != row.shape[0] or scratch.device != row.device:
-            scratch = self._grad_scratch = torch.zeros(row.shape[0], 2, dtype=row.dtype, device=row.device)
-        self._read_grads(indices, scratch)
-        take = scratch[:, 1:2] > 0
+        if scratch is None:
+            scratch = self._grad_scratch
+            if scratch is None or scratch.shape[0] != row.shape[0] or scratch.device != row.device:
+                scratch = self._grad_scratch = torch.zeros(row.shape[0], 2, dtype=row.dtype, device=row.device)
+            self._read_grads(indices, scratch, index)
+            clear = True
+        else:
+            clear = False
+        if len(indices) == 1:
+            position = indices[0]
+            new, old = scratch[position], row[position, :2]
+            take = new[1:2] > 0
+            if fill_only:
+                take = take & (old[1:2] == 0)
+            old.copy_(torch.where(take, new, old))
+            if clear:
+                new.zero_()
+            return
+        if index is None:
+            index = self._index(tuple(indices))
+        new, old = scratch.index_select(0, index), row[:, :2].index_select(0, index)
+        take = new[:, 1:2] > 0
         if fill_only:
-            take = take & (row[:, 1:2] == 0)
-        row[:, :2].copy_(torch.where(take, scratch, row[:, :2]))
-        scratch.zero_()
+            take = take & (old[:, 1:2] == 0)
+        row[:, :2].index_copy_(0, index, torch.where(take, new, old))
+        if clear:
+            scratch.index_fill_(0, index, 0.0)
 
     def _read_rest(self) -> None:
         """At `scaler.update()`, which ends the step: the parameters no optimizer's step read this step (every one
@@ -3676,10 +3751,17 @@ class Session:
         sizes and parameter count, so a step adds one pass over the stepping optimizers' group sizes on the host;
         None when it cannot be told."""
         try:
+            if self._commit_on_update:
+                # Under a loss scaler each optimizer's gradients are unscaled by `scaler.step` just before its own step,
+                # so the lead reads only what it holds; `scaler.update()` reads the rest (`_read_rest`), those of an
+                # optimizer the scaler skipped as `scaler.step` left them, unscaled. Before (review of 175e54e2), an
+                # optimizer skipped two steps in a row was read at the lead's step, still scaled.
+                mine = self._held_indices(lead)
+                return None if len(mine) == len(self._params) else mine
             others = [o for o in self._others_at_lead if o is not lead]
             if not others:
                 return None
-            sizes = lambda o: tuple(len(group["params"]) for group in o.param_groups)  # noqa: E731
+            sizes = _group_sizes
             key = (id(lead), sizes(lead), tuple((id(o), sizes(o)) for o in others), len(self._params))
             cached = self._lead_reads_cache
             if cached is not None and cached[0] == key:
@@ -3699,17 +3781,34 @@ class Session:
     def _held_indices(self, optimizer: Any) -> tuple[int, ...]:
         """The positions in `_params` of the parameters `optimizer` holds, kept with its group sizes and the
         parameter count and judged again when either changes. Host work only."""
-        key = (tuple(len(group["params"]) for group in optimizer.param_groups), len(self._params))
+        return self._held_entry(optimizer)[1]
+
+    def _held_entry(self, optimizer: Any) -> tuple[Any, tuple[int, ...], list[Any]]:
+        """`_held_indices`'s entry: the key it was judged at, the positions, and a one-item list that holds their
+        index tensor on the session's device once one was made (`_held_index`), kept with them so that an optimizer
+        per parameter (Hugging Face's layer-wise optimizers, PyTorch's optimizer-in-backward recipe) makes it once, not
+        once a step: on CUDA a device index made from host integers is a blocking copy (review of 175e54e2)."""
+        key = (_group_sizes(optimizer), len(self._params))
         found = self._held_at.get(optimizer)
         if found is not None and found[0] == key:
-            return found[1]
+            return found
         ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
-        held = tuple(i for i, p in enumerate(self._params) if id(p) in ids)
+        entry = (key, tuple(i for i, p in enumerate(self._params) if id(p) in ids), [None])
         try:
-            self._held_at[optimizer] = (key, held)
+            self._held_at[optimizer] = entry
         except TypeError:
             pass  # not weakly referenceable: judged at each step
-        return held
+        return entry
+
+    def _held_index(self, optimizer: Any) -> torch.Tensor | None:
+        """The positions `optimizer` holds as an index tensor on the session's device, made once for its group sizes
+        (`_held_entry`); None for one that holds none, or that cannot be kept (not weakly referenceable)."""
+        entry = self._held_entry(optimizer)
+        if not entry[1] or self._held_at.get(optimizer) is not entry:
+            return None
+        if entry[2][0] is None:
+            entry[2][0] = torch.tensor(entry[1], dtype=torch.int64, device=self._grad.device)
+        return entry[2][0]
 
     def _newest_row(self) -> int:
         """The ring row the newest step's device values sit in: its place in the ring, or, for the step kept back
@@ -3730,6 +3829,9 @@ class Session:
         stepping holds a view of part of a parameter's storage, as its float32 shards are (`_note_shards`, which
         finds a model of float32 weights given to `init` without the wrapper). Once found, kept. Host attribute
         reads only, one pass over the session's parameters at a read that meets a `main_grad`, until found."""
+        verdict = self._ddp_verdict()
+        if verdict is not None:
+            return verdict
         if self._dist_opt_seen:
             return True
         found = False
@@ -3746,6 +3848,27 @@ class Session:
             found = False
         self._dist_opt_seen = found
         return found
+
+    def _ddp_verdict(self) -> bool | None:
+        """What a visible `ddp_config` says (round 2 of the review of 175e54e2): True when a module of the model has
+        one whose `use_distributed_optimizer` is True, False when every one visible says otherwise, None when none is
+        visible. Where one is visible it alone decides: it is what makes Megatron-LM's gradient sync a reduce-scatter
+        rather than an all-reduce (`param_and_grad_buffer.py` line 772 at `4b11b8168`), and the `main_param_sharded`
+        mark is set by other optimizers too (`LayerWiseDistributedOptimizer` marks 16-bit weights while DDP all-reduces
+        every gradient), so a mark or a shard decides only where no ddp_config is visible. Host reads, a few modules."""
+        seen = False
+        try:
+            for ref in self._ddp_configs:
+                module = ref()
+                config = getattr(module, "ddp_config", None) if module is not None else None
+                if config is None:
+                    continue
+                seen = True
+                if getattr(config, "use_distributed_optimizer", False) is True:
+                    return True
+        except Exception:  # noqa: BLE001
+            return None
+        return False if seen else None
 
     def _learn_owner(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         """The global step pre-hook of a session with `auto_step=False`: what `optimizer` holds, kept for
@@ -3818,11 +3941,22 @@ class Session:
             seen = self._ring_obs_seen[-1] if self._ring_obs_seen else None
             if not isinstance(seen, dict) or self._ring_obs is None or self._ring_obs_sig is None:
                 return
-            ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
-            idx = [i for i, p in enumerate(self._replica_params) if id(p) in ids]
+            device = self._ring_obs.device
+            # Which compared parameters this optimizer holds, and their index on the observation's device, kept for its
+            # group sizes (round 2 of the review of 175e54e2: made at each observed step before, a blocking copy on CUDA).
+            sizes = tuple(len(group["params"]) for group in optimizer.param_groups)
+            kept = self._obs_at.get(optimizer)
+            if kept is None or kept[0] != sizes or kept[2].device != device:
+                ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
+                found = [i for i, p in enumerate(self._replica_params) if id(p) in ids]
+                kept = (sizes, found, torch.tensor(found, dtype=torch.int64, device=device))
+                try:
+                    self._obs_at[optimizer] = kept
+                except TypeError:
+                    pass
+            idx, index = kept[1], kept[2]
             if not idx:
                 return
-            device = self._ring_obs.device
             table, sums, reasons, metas = _observation_table(
                 [self._replica_params[i] for i in idx], [self._obs_seeds[i] for i in idx],
                 projection=self._replica_projection, device=device,
@@ -3834,7 +3968,6 @@ class Session:
             rows[:, :width].copy_(table[:, :width])
             rows[:, FINGERPRINT_WIDTH].copy_(table[:, width])
             row = self._newest_row()
-            index = torch.tensor(idx, dtype=torch.int64, device=device)
             self._ring_obs[row].index_copy_(0, index, rows)
             self._ring_obs_sig[row].index_copy_(0, index, sums.to(self._ring_obs_sig.dtype))
             names = [self.replica_names[i] for i in idx]
@@ -4009,7 +4142,9 @@ class Session:
         idx = cache.pop(key, None)
         if idx is None:
             idx = torch.tensor(key, dtype=torch.int64, device=self._grad.device)
-            if len(cache) >= INDEX_CACHE_SIZE:
+            # At least twice the optimizers seen stepping, so a cycle through one per parameter does not miss
+            # every time (review of 175e54e2); 32 with few.
+            if len(cache) >= max(INDEX_CACHE_SIZE, 2 * len(self._held_at)):
                 del cache[next(iter(cache))]  # the one used least recently
         cache[key] = idx
         return idx
@@ -7577,7 +7712,37 @@ MIXED_MAIN_GRAD = (
 )
 
 
-def _main_grad(param: torch.Tensor) -> tuple[torch.Tensor | None, str | None]:
+def _eager_only(hook: Callable[..., Any]) -> Callable[..., Any]:
+    """`hook`, skipped while Dynamo traces: the global optimizer step pre-hook of an `auto_step=False` session returns
+    at once inside a compiled function, which then compiles as with no session (review of 175e54e2: the disabled call
+    added frames, 131 against 110 in its test). What is not learned then: what an optimizer holds whose step runs only
+    inside compiled code (its ownership stays unknown unless given as `init(optimizers=...)`), and Megatron's sharded
+    optimizer seen only there. `torch.compiler.is_compiling` is there from PyTorch 2.3."""
+    compiling = getattr(torch.compiler, "is_compiling", None)
+
+    def eager(optimizer: Any, args: Any, kwargs: Any) -> None:
+        if compiling is not None and compiling():
+            return None
+        return hook(optimizer, args, kwargs)
+
+    return eager
+
+
+_UNSET = object()
+
+
+def _group_sizes(optimizer: Any) -> tuple[int, ...]:
+    """How many parameters each of `optimizer`'s groups holds, the key what it holds is kept under (`_owns`,
+    `_held_entry`, `_shares_with_lead`). One group, the common case, without a generator: this runs several times at
+    every optimizer's step, and an optimizer per parameter steps hundreds of times a step."""
+    groups = optimizer.param_groups
+    if len(groups) == 1:
+        return (len(groups[0]["params"]),)
+    return tuple(len(group["params"]) for group in groups)
+_ONE_DTYPES = frozenset((torch.float32, torch.bfloat16, torch.float16))  # `Session._read_one`
+
+
+def _main_grad(param: torch.Tensor, marked_refused: bool = True) -> tuple[torch.Tensor | None, str | None]:
     """The gradient kept in `param.main_grad`, for a parameter whose `.grad` is None, and why it is not
     read: `(tensor, None)` to read, `(None, why)` for a `main_grad` that is a tensor but is refused, and
     `(None, None)` when `main_grad` is missing or not a tensor (an unrelated attribute of that name is
@@ -7597,7 +7762,7 @@ def _main_grad(param: torch.Tensor) -> tuple[torch.Tensor | None, str | None]:
     main = getattr(param, "main_grad", None)
     if not isinstance(main, torch.Tensor):
         return None, None
-    if getattr(param, "main_param_sharded", False):
+    if marked_refused and getattr(param, "main_param_sharded", False):
         return None, (
             "its gradient is in main_grad, which Megatron-LM's distributed optimizer reduces only in "
             "this rank's shard"

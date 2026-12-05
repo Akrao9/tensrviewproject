@@ -591,20 +591,32 @@ def _count_device_tensors(monkeypatch):
 
 @pytest.mark.parametrize("count", [33, 200])
 @pytest.mark.parametrize("in_backward", [True, False])
-def test_an_optimizer_per_parameter_makes_no_device_index_after_warm_up(count, in_backward, monkeypatch):
-    # The review's file holds 48; here 33 (one past the session's 32 kept index sets) and 200. On CUDA a device index
-    # made from host integers is a blocking copy, a sync per optimizer per step.
+@pytest.mark.parametrize("held", [1, 2])
+def test_an_optimizer_per_parameter_makes_no_device_index_after_warm_up(count, in_backward, held, monkeypatch):
+    # The review's file holds 48; here 33 (one past the session's 32 kept index sets) and 200, each optimizer holding
+    # one parameter, or a layer's weight and bias (held=2: `count` layers). On CUDA a device index made from host
+    # integers is a blocking copy, a sync per optimizer per step.
     torch.manual_seed(0)
-    model = nn.Sequential(*[nn.Linear(4, 4, bias=False) for _ in range(count)])
+    model = nn.Sequential(*[nn.Linear(4, 4, bias=held == 2) for _ in range(count)])
     params = list(model.parameters())
-    optimizers = {p: torch.optim.SGD([p], lr=1e-3) for p in params}
+    if held == 2:
+        layers = {p: layer for layer in model for p in layer.parameters()}
+        by_layer = {layer: torch.optim.SGD(layer.parameters(), lr=1e-3) for layer in model}
+        optimizers = {p: by_layer[layers[p]] for p in params}
+    else:
+        optimizers = {p: torch.optim.SGD([p], lr=1e-3) for p in params}
     names = {id(p): name for name, p in model.named_parameters()}
     stepped: dict[str, float] = {}
 
     def step(p: torch.Tensor) -> None:
-        stepped[names[id(p)]] = float(torch.linalg.vector_norm(p.grad))
-        optimizers[p].step()
-        optimizers[p].zero_grad()
+        opt = optimizers[p]
+        if any(q.grad is None for group in opt.param_groups for q in group["params"]):
+            return  # a layer's optimizer steps once both its weight and bias have their gradient
+        for group in opt.param_groups:
+            for q in group["params"]:
+                stepped[names[id(q)]] = float(torch.linalg.vector_norm(q.grad))
+        opt.step()
+        opt.zero_grad()
 
     if in_backward:
         for p in params:
@@ -710,3 +722,4 @@ def test_a_later_optimizer_observed_again_makes_no_device_index_after_warm_up(wo
     monkeypatch.setattr(torch, "tensor", real)
     session.close()
     assert made == []
+
