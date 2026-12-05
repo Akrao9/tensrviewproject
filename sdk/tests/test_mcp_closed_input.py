@@ -6,7 +6,9 @@ reads a closed input as the client's shutdown, and the MCP SDK then cancels what
 the SDK alone such a script lost the answers still being worked on: with initialize, notifications/initialized
 and tools/list piped, tools/list was answered in 3 of 20 runs (an Apple M1 Pro, Dec 4, 2026). The hand-written
 server answered every line it had read. `serve` holds the end of the input back from the SDK until each request
-read before it is answered, for at most `ANSWER_WAIT_SECONDS`.
+read before it is answered, for at most `ANSWER_WAIT_SECONDS`. A cancel takes a request off that list by the SDK's
+rule for ids ("2" and 2 are one), and a cancel whose requestId is no id is ignored (both from the review of
+1004a4d0: there a list or an object stopped the server with a TypeError, and "2" held the end of the input).
 
 Needs the `mcp` package and is skipped without it.
 """
@@ -54,3 +56,23 @@ def test_a_request_the_client_cancelled_is_not_waited_for(tmp_path):
              {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}]
     replies, code = _piped(HELLO + calls, tmp_path)
     assert code == 0 and {1, 3} <= {reply["id"] for reply in replies} <= {1, 2, 3}
+
+
+def test_a_cancel_whose_request_id_is_not_an_id_is_ignored_and_the_server_goes_on(tmp_path):
+    needs_mcp()
+    for bad in ([1], {"a": 1}):
+        messages = HELLO + [{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": bad}},
+                            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}]
+        replies, code = _piped(messages, tmp_path)
+        assert code == 0 and sorted(reply["id"] for reply in replies) == [1, 3], (bad, code)
+
+
+def test_a_cancel_naming_the_id_as_a_string_is_not_waited_for(tmp_path):
+    """The SDK stops request 2 on a cancel of "2" and never answers it; the server must not wait for it. Here the wait
+    is 20 s and the tool takes 2 s."""
+    from test_mcp_process_life import call, child, piped
+
+    needs_mcp()
+    messages = HELLO + [call(2), {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "2"}}]
+    _, stderr, code, took = piped(child("time.sleep(2)\nreturn original(source, arguments)", wait=20.0), messages, tmp_path)
+    assert code == 0 and took < 15, (code, took, stderr[-1500:])
