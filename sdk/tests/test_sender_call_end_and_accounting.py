@@ -111,7 +111,7 @@ def test_the_server_ending_a_call_with_unavailable_opens_a_new_stream_at_once(tm
 
 class _LateAnswer(pa_flight.FlightServerBase):
     """Call 1 reads the batch and answers nothing until a second call has opened; then it answers there with an ack
-    that names another store, a far offset and a conflict, and holds the call. Later calls answer as a server of
+    of the batch's end, in the same store, counting five conflicts, and holds the call. Later calls answer as a server of
     the proof does."""
 
     def __init__(self) -> None:
@@ -133,6 +133,7 @@ class _LateAnswer(pa_flight.FlightServerBase):
         with self.lock:
             self.calls += 1
             number = self.calls
+        first_end = 0
         while True:
             try:
                 chunk = reader.read_chunk()
@@ -141,6 +142,8 @@ class _LateAnswer(pa_flight.FlightServerBase):
             metadata = json.loads(chunk.app_metadata.to_pybytes())
             rows = chunk.data.num_rows if chunk.data is not None else 0
             if number == 1:
+                if "start_byte_offset" in metadata and rows:
+                    first_end = metadata["end_byte_offset"]
                 continue
             if "keepalive" in metadata:
                 writer.write(pa.py_buffer(json.dumps({"keepalive": metadata["keepalive"], "store_id": "s"}).encode()))
@@ -154,7 +157,8 @@ class _LateAnswer(pa_flight.FlightServerBase):
             time.sleep(0.3)
             late = dict.fromkeys(ProofServer.KINDS, 0)
             late["conflict"] = 5
-            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": 10**9, "store_id": "another",
+            # The same store and the offset the new stream's batch ends at: taken, it would count five conflicts.
+            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": first_end, "store_id": "s",
                                                   "verdicts": late}).encode()))
             self.late_sent.set()
         self.release.wait(30)
