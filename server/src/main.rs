@@ -899,6 +899,14 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     if resumed > 0 {
         say_err!("tensorquill-server: watching {resumed} unfinished runs from the last server's status");
     }
+    // Before the first write: every part, scalars object and ledger entry is created only, so a store that cannot
+    // refuse a second create of one name (S3 with conditional puts off, a service that ignores the precondition, a
+    // filesystem without hard links) is refused here, with the probe's one sentence and its way out, and not at the
+    // first batch of a training job.
+    storage
+        .probe_create_only()
+        .await
+        .map_err(|error| format!("the store {} cannot be used: {error}", store_name(&store)))?;
     // The store's ID (L3), read from store.json at the store root or written there now, before any
     // batch: every acknowledgement carries it.
     let store_id = ingest

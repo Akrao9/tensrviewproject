@@ -172,10 +172,21 @@ async fn a_ledger_entry_beside_the_parts_is_passed_over_by_the_catalog_and_the_r
     let file = dir.path().join("catalog").join("c.sqlite3");
     let (catalog, fed) = start(&file, &storage, &store_id, &root).await;
     let reader = catalog.reader();
-    assert_eq!(reader.file_keys("r", 0).unwrap(), parts, "the build keeps the parts and no ledger entry");
-    assert_eq!(reader.file_keys("r", 1).unwrap(), Vec::<String>::new(), "a folder of only a ledger has no file");
+    assert_eq!(
+        reader.file_keys("r", 0).unwrap(),
+        parts,
+        "the build keeps the parts and no ledger entry"
+    );
+    assert_eq!(
+        reader.file_keys("r", 1).unwrap(),
+        Vec::<String>::new(),
+        "a folder of only a ledger has no file"
+    );
     let detail = reader.run("r").unwrap().unwrap();
-    assert_eq!(detail.summary.ranks, 1, "a folder of only a ledger is no rank of the run");
+    assert_eq!(
+        detail.summary.ranks, 1,
+        "a folder of only a ledger is no rank of the run"
+    );
     assert_eq!(detail.ranks.iter().map(|rank| rank.rank).collect::<Vec<_>>(), [0]);
     let report = reader.report("r", 0).unwrap().unwrap();
     assert_eq!(report.stored_last_step, Some(7));
@@ -185,25 +196,39 @@ async fn a_ledger_entry_beside_the_parts_is_passed_over_by_the_catalog_and_the_r
     put_ledger(&root, 0, 2);
     let mut with_third = parts.clone();
     with_third.push(third.to_string());
-    until("the third part is applied", || reader.file_keys("r", 0).unwrap() == with_third).await;
+    until("the third part is applied", || {
+        reader.file_keys("r", 0).unwrap() == with_third
+    })
+    .await;
     assert_eq!(catalog.status().stale, 0);
 
     // A crash, and the resync at the next start reads the rank folders again, ledger and all.
     catalog.halt().await;
     let (catalog, _fed) = start(&file, &storage, &store_id, &root).await;
     let reader = catalog.reader();
-    assert_eq!(reader.file_keys("r", 0).unwrap(), with_third, "the resync keeps the parts and no ledger entry");
+    assert_eq!(
+        reader.file_keys("r", 0).unwrap(),
+        with_third,
+        "the resync keeps the parts and no ledger entry"
+    );
     assert_eq!(reader.file_keys("r", 1).unwrap(), Vec::<String>::new());
     assert_eq!(reader.run("r").unwrap().unwrap().summary.ranks, 1);
     assert_eq!(reader.report("r", 0).unwrap().unwrap().stored_last_step, Some(11));
 
     // The read API, from the catalog and from the store alone: the same bodies, and every row of the three parts.
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&root).unwrap());
-    let with_catalog =
-        listen(Api::new(http_config(), store.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))))
-            .await;
+    let with_catalog = listen(
+        Api::new(http_config(), store.clone(), "".into()).with_index(Arc::new(CatalogIndex::new(catalog.reader()))),
+    )
+    .await;
     let store_only = listen(Api::new(http_config(), store.clone(), "".into()).with_index(Arc::new(NoIndex))).await;
-    for path in ["/v1/runs", "/v1/runs/r", "/v1/runs/r/ranks", "/v1/runs/r/incidents", "/v1/runs/r/ranks/0/report"] {
+    for path in [
+        "/v1/runs",
+        "/v1/runs/r",
+        "/v1/runs/r/ranks",
+        "/v1/runs/r/incidents",
+        "/v1/runs/r/ranks/0/report",
+    ] {
         let (catalog_status, catalog_body) = get(with_catalog, path).await;
         let (store_status, store_body) = get(store_only, path).await;
         assert_eq!(catalog_status, 200, "{path}: {catalog_body}");
