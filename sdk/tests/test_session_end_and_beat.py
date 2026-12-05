@@ -360,7 +360,10 @@ def _metadata_server(fail_first=False):
                     stream.append((metadata, rows))
                 if failing and rows:
                     raise pflight.FlightUnavailableError("the stand-in ends this stream")
-                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"]}).encode()))
+                # Every row accounted for, as a server of the upload proof answers (close() is True only then, Dec 5).
+                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"], "verdicts": {
+                    "stored": rows, "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0,
+                    "dropped": 0}}).encode()))
 
     return Server()
 
@@ -401,7 +404,9 @@ def test_a_closed_session_s_stream_ends_with_its_end(tmp_path):
     assert sum("rank_end" in m for m in batches) == 1
     sent_rows = [m for m, rows in streams[-1] if rows]
     assert metadata["end_byte_offset"] == sent_rows[-1]["end_byte_offset"]  # after the last rows
-    assert "start_byte_offset" not in metadata and "manifest" not in metadata
+    # The end claims no bytes: since the server's second round of the upload proof (Dec 5, 2026) it names its start,
+    # equal to its end (until then it named none).
+    assert metadata["start_byte_offset"] == metadata["end_byte_offset"] and "manifest" not in metadata
 
 
 def test_a_session_closed_by_an_exception_says_raised(tmp_path):
