@@ -703,6 +703,11 @@ def _wait(condition, timeout=60.0):
     return condition()
 
 
+# The columns the folder route writes beside a row since the upload proof (Dec 5, 2026): the SHA-256 of the record's
+# line without its newline, and the line's place in its file (as `test_lane_gz_server.PLACE_COLUMNS`).
+PROOF_COLUMNS = ("record_sha256", "source_start", "source_end", "source_line", "source_lines")
+
+
 def _as_values(row):
     """A stored row with its JSON text columns read as values, keeping key order (section 2.4 a)."""
     out = dict(row)
@@ -731,6 +736,10 @@ def test_the_server_stores_each_conversion_case_from_a_folder(tmp_path):
         assert _wait(lambda: all(_stored(store, c["run_id"]) for c in sent)), "not every row was stored"
         for case in sent:
             (row,) = _stored(store, case["run_id"])
+            # The upload proof's five columns (Dec 5, 2026), which the cases were written before: the record's hash,
+            # held below, and its place in its file, which no case states.
+            proof = {column: row.pop(column) for column in PROOF_COLUMNS}
+            assert proof["record_sha256"] == hashlib.sha256(line_bytes(case)).digest(), case["name"]  # FixedSizeBinary(32)
             assert same_row(_as_values(MAKE.encode_row(row)), _as_values(case["row"])), case["name"]
     finally:
         server.stop()
