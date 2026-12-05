@@ -195,6 +195,54 @@ async fn a_reconnect_whose_old_stream_is_cancelled_while_its_replays_are_held_is
     );
 }
 
+/// Nothing is acknowledged before the ledger's entry is written, whichever stream is owed (round 5 of lane S2, Dec 5,
+/// 2026: a test the review named as missing). Two streams of the rank have rows waiting; the attempt's ledger folder
+/// cannot be written into (mode 555), so the flush stores the part and fails at the entry: neither stream is told
+/// anything. With the folder writable again, the next flush writes the entry and only then tells the stream still
+/// open its own offset and rows. A server that told the offsets before the entry fails here.
+#[cfg(unix)]
+#[tokio::test]
+async fn no_stream_is_told_an_offset_before_the_ledger_s_entry_is_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let server = holding(dir.path(), 1000, 3_600_000).await;
+    let source = records(15);
+    // The attempt's ledger exists: a first stream's rows stored and acknowledged.
+    let mut first = open(&server, true).await;
+    source.send(&mut first, 0, 5).await;
+    let replies = first.finish().await;
+    assert_eq!(told(&replies), (5, source.starts[5]), "{replies:?}");
+    let ledger = attempt_dir(dir.path(), ATTEMPT).join("ledger");
+    let entries = || std::fs::read_dir(&ledger).unwrap().count();
+    let before = entries();
+    let mode = |bits: u32| std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(bits)).unwrap();
+    let mut a = super::review5::client(&server.address).await;
+    let mut b = super::review5::client(&server.address).await;
+    a.send(&source, 5, 10).await;
+    b.send(&source, 5, 12).await;
+    settle().await;
+    mode(0o555);
+    // The flush at a's end stores the part and cannot write the entry.
+    let (a_replies, a_error, _) = a.finish().await;
+    let b_early = b.next(Duration::from_millis(500)).await;
+    mode(0o755);
+    assert!(
+        a_replies.iter().all(|reply| reply.get("verdicts").is_none()),
+        "a was told an offset with no entry written: {a_replies:?} ({a_error:?})"
+    );
+    assert!(
+        b_early.is_none(),
+        "b was told before the entry was written: {b_early:?}"
+    );
+    assert_eq!(entries(), before, "no entry was written while the folder was 555");
+    // Writable again: b's end flushes, the entry is written, and b is told its own offset and rows.
+    let (b_replies, b_error, b_batches) = b.finish().await;
+    assert!(b_error.is_none(), "{b_error:?}");
+    assert!(entries() > before);
+    let (rows, offset) = super::review5::check_each_ack("b", &b_replies, &b_batches).unwrap();
+    assert_eq!((rows, offset), (7, source.starts[12]), "{b_replies:?}");
+}
+
 /// A small generator of its own (xorshift64*), so a seed names one interleaving.
 struct Rng(u64);
 
@@ -211,24 +259,65 @@ impl Rng {
     }
 }
 
-/// The invariant, over 200 seeds: 2 to 4 streams of one rank each send the file from offset 0 in batches cut at
-/// random, interleaved at random, with the flush by size and by time at random; each stream then ends, in a random
-/// order. For every stream, the seven counts it was told sum to the rows of its batches at or below the last offset
-/// acknowledged to it, and that offset is its last batch's end.
+/// The records of the file the streams send: steps of the attempt with a scalar-only row after every fourth, and
+/// then a second attempt's steps; with `differs`, the same lines but every third step's loss another (the same
+/// bytes long), so a stream of it and one of the first meet as conflicts.
+fn mixed(differs: bool) -> Source {
+    let mut recs = Vec::new();
+    for n in 0..16 {
+        let loss = if differs && n % 3 == 0 { 0.75 } else { 0.5 };
+        recs.push(step(n, loss));
+        if n % 4 == 3 {
+            recs.push(scalar(n, n, 0.25));
+        }
+    }
+    for n in 0..4 {
+        recs.push(Rec {
+            attempt: ATTEMPT + 1,
+            step: n,
+            seq: None,
+            loss: 0.5,
+        });
+    }
+    Source::plain(recs)
+}
+
+/// How many seeds the interleavings test runs: `STREAMS_SEEDS` in the environment, else 200.
+fn seeds() -> u64 {
+    std::env::var("STREAMS_SEEDS")
+        .ok()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(200)
+}
+
+/// The invariant at every acknowledgement (round 5 of lane S2, Dec 5, 2026), over `seeds()` seeds: 2 to 4 streams of
+/// one rank each send a file from offset 0 in batches cut at random, interleaved at random, with the flush by size
+/// and by time at random. The file has scalar-only rows and a second attempt's steps, and a stream sends, at random,
+/// another file whose lines differ (conflicts). A stream may end early, cleanly or by its call being dropped. At
+/// every acknowledgement a stream reads, the seven counts it has been told sum to the rows of its batches at or below
+/// the offset acknowledged (`review5::check_each_ack`); a stream that ends cleanly is told its last batch's end; no
+/// step or scalar row is stored twice. Each seed's server is stopped (its flusher with it) before the next starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_stream_is_told_the_rows_its_offset_covers_over_200_interleavings() {
-    for seed in 0..200u64 {
+async fn every_acknowledgement_of_every_stream_counts_the_rows_its_offset_covers() {
+    use super::review5::{check_each_ack, client, part_steps, Client};
+    let files = [mixed(false), mixed(true)];
+    let started = std::time::Instant::now();
+    for seed in 0..seeds() {
+        if seed % 100 == 0 {
+            eprintln!("seed {seed} at {:.1} s", started.elapsed().as_secs_f64());
+        }
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let dir = tempfile::tempdir().unwrap();
         let flush_steps = 1 + rng.below(40) as usize;
         let flush_ms = 5 + rng.below(60);
         let server = holding(dir.path(), flush_steps, flush_ms).await;
-        let n = 20;
-        let source = records(n as i64);
         let streams = 2 + rng.below(3) as usize;
-        // Each stream's batches, cut at random: (from, to).
-        let mut plans: Vec<Vec<(usize, usize)>> = Vec::new();
+        let n = files[0].recs.len();
+        // Per stream: its file, its batches cut at random, and where it stops (its batch count, and how: 0 runs to
+        // the end, 1 ends cleanly early, 2 is dropped early).
+        let mut plans: Vec<(usize, Vec<(usize, usize)>, usize)> = Vec::new();
         for _ in 0..streams {
+            let file = usize::from(rng.below(4) == 0);
             let mut cuts = Vec::new();
             let mut at = 0;
             while at < n {
@@ -236,23 +325,59 @@ async fn every_stream_is_told_the_rows_its_offset_covers_over_200_interleavings(
                 cuts.push((at, to));
                 at = to;
             }
-            plans.push(cuts);
-        }
-        let mut puts: Vec<Option<Put>> = Vec::new();
-        for _ in 0..streams {
-            puts.push(Some(open(&server, true).await));
-        }
-        let mut next = vec![0usize; streams];
-        while next.iter().zip(&plans).any(|(at, plan)| *at < plan.len()) {
-            let stream = rng.below(streams as u64) as usize;
-            if next[stream] == plans[stream].len() {
-                continue;
+            let how = match rng.below(6) {
+                0 => 1,
+                1 => 2,
+                _ => 0,
+            };
+            if how != 0 {
+                cuts.truncate(1 + rng.below(cuts.len() as u64) as usize);
             }
-            let (from, to) = plans[stream][next[stream]];
-            source.send(puts[stream].as_mut().unwrap(), from, to).await;
+            plans.push((file, cuts, how));
+        }
+        let mut clients: Vec<Option<Client>> = Vec::new();
+        for _ in 0..streams {
+            clients.push(Some(client(&server.address).await));
+        }
+        let mut replies: Vec<Vec<Value>> = vec![Vec::new(); streams];
+        let mut batches: Vec<Vec<(i64, i64, u64)>> = vec![Vec::new(); streams];
+        let mut next = vec![0usize; streams];
+        let label =
+            |stream: usize| format!("seed {seed}, stream {stream} of {streams} ({flush_steps} steps, {flush_ms} ms)");
+        loop {
+            let live: Vec<usize> = (0..streams)
+                .filter(|stream| clients[*stream].is_some() && next[*stream] < plans[*stream].1.len())
+                .collect();
+            if live.is_empty() {
+                break;
+            }
+            let stream = live[rng.below(live.len() as u64) as usize];
+            let (file, cuts, how) = &plans[stream];
+            let (from, to) = cuts[next[stream]];
+            let this = clients[stream].as_mut().unwrap();
+            this.send(&files[*file], from, to).await;
             next[stream] += 1;
             if rng.below(3) == 0 {
                 tokio::time::sleep(Duration::from_millis(rng.below(15))).await;
+            }
+            // What every stream has been told so far, read as it comes.
+            for (other, held) in clients.iter_mut().enumerate() {
+                let Some(held) = held.as_mut() else { continue };
+                while let Some(reply) = held.next(Duration::from_millis(1)).await {
+                    replies[other].push(reply.unwrap_or_else(|status| panic!("{}: {status:?}", label(other))));
+                }
+            }
+            if next[stream] == cuts.len() && *how != 0 {
+                let ended = clients[stream].take().unwrap();
+                if *how == 1 {
+                    let (rest, error, sent) = ended.finish().await;
+                    assert!(error.is_none(), "{}: {error:?}", label(stream));
+                    replies[stream].extend(rest);
+                    batches[stream] = sent;
+                } else {
+                    batches[stream] = ended.batches.clone();
+                    drop(ended);
+                }
             }
         }
         let mut order: Vec<usize> = (0..streams).collect();
@@ -260,22 +385,24 @@ async fn every_stream_is_told_the_rows_its_offset_covers_over_200_interleavings(
             order.swap(at, rng.below(at as u64 + 1) as usize);
         }
         for stream in order {
-            let replies = puts[stream].take().unwrap().finish().await;
-            assert!(
-                replies.iter().all(|reply| reply.get("refused").is_none()),
-                "seed {seed}: {replies:?}"
-            );
-            let (counted, offset) = told(&replies);
-            let covered: usize = plans[stream]
-                .iter()
-                .filter(|(_, to)| source.starts[*to] <= offset)
-                .map(|(from, to)| to - from)
-                .sum();
-            assert_eq!(
-                counted, covered as u64,
-                "seed {seed}, stream {stream} of {streams} (flush {flush_steps} steps, {flush_ms} ms): {replies:?}"
-            );
-            assert_eq!(offset, source.starts[n], "seed {seed}, stream {stream}: {replies:?}");
+            if let Some(ended) = clients[stream].take() {
+                let (rest, error, sent) = ended.finish().await;
+                assert!(error.is_none(), "{}: {error:?}", label(stream));
+                replies[stream].extend(rest);
+                batches[stream] = sent;
+            }
         }
+        for stream in 0..streams {
+            let (_, last) =
+                check_each_ack(&label(stream), &replies[stream], &batches[stream]).unwrap_or_else(|e| panic!("{e}"));
+            if plans[stream].2 != 2 {
+                let end = batches[stream].last().map_or(-1, |(_, end, _)| *end);
+                assert_eq!(last, end, "{}: {:?}", label(stream), replies[stream]);
+            }
+        }
+        server.ingest.shutdown().await.unwrap();
+        drop(server);
+        let twice: Vec<_> = part_steps(dir.path()).into_iter().filter(|(_, n)| *n > 1).collect();
+        assert!(twice.is_empty(), "seed {seed}: steps stored twice {twice:?}");
     }
 }

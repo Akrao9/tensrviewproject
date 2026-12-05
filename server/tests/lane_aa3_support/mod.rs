@@ -30,6 +30,17 @@ pub struct TestServer {
     pub address: String,
     pub ingest: Arc<Ingest>,
     _stop: oneshot::Sender<()>,
+    /// The timed flush's task, stopped when the server is dropped (lane S2, Dec 5, 2026): until then each server
+    /// left it running for the rest of the test's runtime, holding its `Ingest`, so a test that started servers in a
+    /// loop ran more flushers at each one (the review's 5,000 seeds in one process were still running after 29
+    /// minutes). The product stops it at shutdown (`Ingest::stop`); this is the tests' support only.
+    flusher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.flusher.abort();
+    }
 }
 
 /// A server in this process, storing under `root`; `flush_steps` 1, so each batch is stored and
@@ -42,7 +53,7 @@ pub async fn start(root: &Path) -> TestServer {
     };
     let store = LocalFileSystem::new_with_prefix(root).unwrap();
     let ingest = Ingest::new(Storage::new(Arc::new(store), "".into()), config);
-    ingest.spawn_flusher();
+    let flusher = ingest.spawn_flusher();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -58,6 +69,7 @@ pub async fn start(root: &Path) -> TestServer {
         address,
         ingest,
         _stop: stop,
+        flusher,
     }
 }
 
@@ -65,7 +77,7 @@ pub async fn start(root: &Path) -> TestServer {
 pub async fn start_with(root: &Path, config: IngestConfig) -> TestServer {
     let store = LocalFileSystem::new_with_prefix(root).unwrap();
     let ingest = Ingest::new(Storage::new(Arc::new(store), "".into()), config);
-    ingest.spawn_flusher();
+    let flusher = ingest.spawn_flusher();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -81,6 +93,7 @@ pub async fn start_with(root: &Path, config: IngestConfig) -> TestServer {
         address,
         ingest,
         _stop: stop,
+        flusher,
     }
 }
 
