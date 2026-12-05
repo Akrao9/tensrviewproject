@@ -62,9 +62,11 @@ async fn entries_are_numbered_objects_and_a_reopened_ledger_holds_what_was_appen
     // before it would be written as a checkpoint.
     let mut first = receipt("s1", 0, 100);
     for at in 0..20 {
-        first
-            .files
-            .push(file(&format!("part-{:08}-{:08}.parquet", at * 10, at * 10 + 9), at * 10, at * 10 + 9));
+        first.files.push(file(
+            &format!("part-{:08}-{:08}.parquet", at * 10, at * 10 + 9),
+            at * 10,
+            at * 10 + 9,
+        ));
     }
     assert_eq!(
         ledger.append(first).await.unwrap(),
@@ -157,8 +159,15 @@ async fn two_writers_on_one_entry_one_wins_and_the_loser_publishes_nothing_more(
         b.append(receipt("from-b", 10, 20)).await.unwrap(),
         Appended::LostRace { .. }
     ));
-    assert_eq!(double.knobs.puts.load(Ordering::SeqCst), puts, "the loser writes nothing more");
-    assert!(!b.state().receipts.contains_key("from-b"), "the loser's state does not hold its entry");
+    assert_eq!(
+        double.knobs.puts.load(Ordering::SeqCst),
+        puts,
+        "the loser writes nothing more"
+    );
+    assert!(
+        !b.state().receipts.contains_key("from-b"),
+        "the loser's state does not hold its entry"
+    );
     let state = open(&storage, "c").await.state().clone();
     assert!(state.receipts.contains_key("from-a"));
     assert!(!state.receipts.contains_key("from-b"));
@@ -262,7 +271,16 @@ async fn an_attempt_stored_before_the_ledger_is_listed_by_its_first_entry_a_chec
         .state()
         .adopt
         .iter()
-        .map(|file| (file.key.as_str(), file.kind, file.first, file.last, file.rows, file.hashed))
+        .map(|file| {
+            (
+                file.key.as_str(),
+                file.kind,
+                file.first,
+                file.last,
+                file.rows,
+                file.hashed,
+            )
+        })
         .collect();
     assert_eq!(
         adopt,
@@ -310,7 +328,10 @@ async fn a_part_in_no_entry_is_an_orphan_until_an_entry_lists_it() {
     assert_eq!(orphans.len(), 1, "{orphans:?}");
     let orphan = &orphans[0];
     assert_eq!(orphan.key, "part-00000000-00000003.parquet");
-    assert_eq!((orphan.kind, orphan.first, orphan.last, orphan.rows), (FileKind::Part, 0, 3, 4));
+    assert_eq!(
+        (orphan.kind, orphan.first, orphan.last, orphan.rows),
+        (FileKind::Part, 0, 3, 4)
+    );
     assert!(orphan.hashed);
     assert!(orphan.bytes > 0);
     // Reopened, the orphan is still found; once an entry lists it, it is none.
@@ -359,9 +380,11 @@ async fn ten_thousand_growing_deltas_open_by_at_most_twice_the_checkpoint() {
     let mut last_checkpoint = 0;
     for i in 0..10_000i64 {
         let mut additions = receipt("s", i * 10, i * 10 + 10);
-        additions
-            .files
-            .push(file(&format!("part-{:08}-{:08}.parquet", i * 10, i * 10 + 9), i * 10, i * 10 + 9));
+        additions.files.push(file(
+            &format!("part-{:08}-{:08}.parquet", i * 10, i * 10 + 9),
+            i * 10,
+            i * 10 + 9,
+        ));
         if let Appended::Written {
             n,
             kind: EntryKind::Checkpoint,
@@ -377,7 +400,10 @@ async fn ten_thousand_growing_deltas_open_by_at_most_twice_the_checkpoint() {
     let (gets, bytes) = double.reads();
     assert_eq!(reopened.state().files.len(), 10_000);
     assert!(gets as u64 <= CHECKPOINT_EVERY, "{gets} objects read");
-    assert!(bytes <= 2 * checkpoint_bytes, "{bytes} bytes read, checkpoint {checkpoint_bytes}");
+    assert!(
+        bytes <= 2 * checkpoint_bytes,
+        "{bytes} bytes read, checkpoint {checkpoint_bytes}"
+    );
     assert_eq!(reopened.state(), ledger.state());
     // Opened from the checkpoint the caller knows, by listing after it only.
     let from = Ledger::open(&storage, "r", 0, 1, writer("c"), Some(last_checkpoint))
@@ -435,6 +461,9 @@ fn a_process_has_one_writer_token_of_128_bits() {
     let two = Writer::of_this_process("id").unwrap();
     assert_eq!(one, two);
     assert_eq!(one.server.len(), 32);
-    assert!(one.server.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+    assert!(one
+        .server
+        .bytes()
+        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
     assert_eq!(one.store_id, "id");
 }

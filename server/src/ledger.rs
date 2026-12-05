@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::{
     is_part, is_scalars, leaf_index, name_seqs, name_steps, new_store_id, Error, FooterSuffixFetch, Storage,
-    RECORD_SHA256,
+    FOOTER_PREFETCH_BYTES, RECORD_SHA256,
 };
 
 /// The ledger's folder under an attempt's folder.
@@ -446,7 +446,10 @@ impl Ledger {
                         self.lost = Some((n, found.writer));
                         continue;
                     }
-                    let same = Entry { at_ms: 0, ..found.clone() } == Entry { at_ms: 0, ..entry };
+                    let same = Entry {
+                        at_ms: 0,
+                        ..found.clone()
+                    } == Entry { at_ms: 0, ..entry };
                     let kind = found.kind;
                     self.take(found, found_size);
                     if same {
@@ -526,7 +529,13 @@ impl Ledger {
         let mut seen = self.seen.clone();
         let adopt = std::mem::take(&mut whole.adopt);
         whole.add(&mut seen, &adopt, &BTreeMap::new(), &[], &[]);
-        whole.add(&mut seen, &delta.files, &delta.receipts, &delta.unplaced, &delta.findings);
+        whole.add(
+            &mut seen,
+            &delta.files,
+            &delta.receipts,
+            &delta.unplaced,
+            &delta.findings,
+        );
         let checkpoint = Entry {
             kind: EntryKind::Checkpoint,
             folds: n - 1,
@@ -635,6 +644,7 @@ impl Ledger {
             (FileKind::Scalars, name_seqs(location))
         };
         let metadata = ParquetMetaDataReader::new()
+            .with_prefetch_hint(Some(FOOTER_PREFETCH_BYTES))
             .load_via_suffix_and_finish(FooterSuffixFetch {
                 store: self.store.as_ref(),
                 path: location,

@@ -34,7 +34,7 @@ use crate::catalog::events::{layout_of, CatalogEvent, CatalogEvents};
 /// 7.2 to 7.7 KiB (measured Nov 14, 2026 on router-only and full captures), and longer
 /// statistics or more columns make them grow; 64 KiB leaves room and stays small next to
 /// a part. A larger footer costs a second read, never a wrong answer.
-const FOOTER_PREFETCH_BYTES: usize = 64 * 1024;
+pub(crate) const FOOTER_PREFETCH_BYTES: usize = 64 * 1024;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -1192,11 +1192,10 @@ impl Storage {
             Some(reason) => {
                 let holds = match family {
                     ObjectFamily::Part => "other rows".to_string(),
-                    ObjectFamily::Scalars => held
-                        .as_ref()
-                        .ok()
-                        .and_then(|held| key_range(held, SEQ))
-                        .map_or_else(|| "no seq".to_string(), |(first, last)| format!("seq {first} to {last}")),
+                    ObjectFamily::Scalars => held.as_ref().ok().and_then(|held| key_range(held, SEQ)).map_or_else(
+                        || "no seq".to_string(),
+                        |(first, last)| format!("seq {first} to {last}"),
+                    ),
                 };
                 Outcome::Differs(CreateRefused::Differs {
                     location: path.clone(),
@@ -1460,7 +1459,9 @@ fn key_range(batch: &RecordBatch, name: &str) -> Option<(i64, i64)> {
     let column = batch.column_by_name(name)?.as_any().downcast_ref::<Int64Array>()?;
     let values = column.iter().flatten();
     values.fold(None, |range, value| {
-        Some(range.map_or((value, value), |(low, high): (i64, i64)| (low.min(value), high.max(value))))
+        Some(range.map_or((value, value), |(low, high): (i64, i64)| {
+            (low.min(value), high.max(value))
+        }))
     })
 }
 
@@ -1622,7 +1623,10 @@ mod proofs {
                         .downcast_ref::<FixedSizeBinaryArray>()
                         .filter(|shas| shas.value_length() == 32)
                         .ok_or_else(|| {
-                            format!("{location}: its column {RECORD_SHA256} is {}, not FixedSizeBinary(32)", column.data_type())
+                            format!(
+                                "{location}: its column {RECORD_SHA256} is {}, not FixedSizeBinary(32)",
+                                column.data_type()
+                            )
                         })?,
                 ),
             };
@@ -3135,7 +3139,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(refused.downcast_ref::<CreateRefused>(), Some(CreateRefused::NotSupported { .. })),
+            matches!(
+                refused.downcast_ref::<CreateRefused>(),
+                Some(CreateRefused::NotSupported { .. })
+            ),
             "{refused}"
         );
         assert!(refused.to_string().contains("conditional create"), "{refused}");

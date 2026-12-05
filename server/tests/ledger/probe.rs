@@ -14,7 +14,10 @@ use crate::support::{names_under, storage, Double};
 
 fn one_sentence(said: &str) {
     assert!(!said.contains('\n'), "{said}");
-    assert!(!said.trim_end_matches('.').contains(". "), "more than one sentence: {said}");
+    assert!(
+        !said.trim_end_matches('.').contains(". "),
+        "more than one sentence: {said}"
+    );
 }
 
 #[tokio::test]
@@ -51,7 +54,11 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 async fn a_store_without_a_conditional_create_is_refused_with_the_way_out() {
     let double = Double::memory();
     double.knobs.no_create.store(true, Ordering::SeqCst);
-    let said = storage(double.clone()).probe_create_only().await.unwrap_err().to_string();
+    let said = storage(double.clone())
+        .probe_create_only()
+        .await
+        .unwrap_err()
+        .to_string();
     one_sentence(&said);
     for needed in ["conditional create", "AWS_CONDITIONAL_PUT=etag", "hard links"] {
         assert!(said.contains(needed), "{needed:?} not in {said}");
@@ -63,19 +70,30 @@ async fn a_store_without_a_conditional_create_is_refused_with_the_way_out() {
 async fn a_store_whose_second_create_succeeds_is_refused_with_the_way_out() {
     let double = Double::memory();
     double.knobs.create_overwrites.store(true, Ordering::SeqCst);
-    let said = storage(double.clone()).probe_create_only().await.unwrap_err().to_string();
+    let said = storage(double.clone())
+        .probe_create_only()
+        .await
+        .unwrap_err()
+        .to_string();
     one_sentence(&said);
     for needed in ["second create", "AWS_CONDITIONAL_PUT=etag", "hard links"] {
         assert!(said.contains(needed), "{needed:?} not in {said}");
     }
-    assert!(names_under(double.inner.as_ref(), "").await.is_empty(), "the probe is removed");
+    assert!(
+        names_under(double.inner.as_ref(), "").await.is_empty(),
+        "the probe is removed"
+    );
 }
 
 #[tokio::test]
 async fn a_local_filesystem_without_hard_links_is_refused_with_the_way_out() {
     let double = Double::memory();
     double.knobs.link_fails.store(true, Ordering::SeqCst);
-    let said = storage(double.clone()).probe_create_only().await.unwrap_err().to_string();
+    let said = storage(double.clone())
+        .probe_create_only()
+        .await
+        .unwrap_err()
+        .to_string();
     one_sentence(&said);
     for needed in ["hard link", "Unable to rename file: Operation not supported", "exFAT"] {
         assert!(said.contains(needed), "{needed:?} not in {said}");

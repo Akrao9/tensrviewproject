@@ -62,7 +62,10 @@ async fn a_part_without_them_gives_its_keys_and_says_what_it_lacks() {
     assert_eq!(proofs.missing, ALL_FIVE);
     let keys: Vec<Option<i64>> = proofs.rows.iter().map(|row| row.key).collect();
     assert_eq!(keys, [Some(0), Some(1), Some(2)]);
-    assert!(proofs.rows.iter().all(|row| row.sha256.is_none() && row.place.is_none()));
+    assert!(proofs
+        .rows
+        .iter()
+        .all(|row| row.sha256.is_none() && row.place.is_none()));
 }
 
 #[tokio::test]
@@ -105,7 +108,10 @@ async fn an_object_that_is_no_part_is_refused() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let storage = storage(store.clone());
     let path = Path::from("root/runs/r/rank=0/attempt=1/ledger/00000000000000000001.json");
-    store.put(&path, object_store::PutPayload::from_static(b"{}")).await.unwrap();
+    store
+        .put(&path, object_store::PutPayload::from_static(b"{}"))
+        .await
+        .unwrap();
     let error = storage.part_proofs(&path).await.unwrap_err();
     assert!(error.to_string().contains(path.as_ref()), "{error}");
 }

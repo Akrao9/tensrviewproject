@@ -55,7 +55,10 @@ async fn a_part_written_again_with_other_values_is_refused_and_the_stored_part_i
             .create_part("r", 0, 1, &[part_batch(1, &steps(0..10), &changed)], 0, 9)
             .await
             .unwrap();
-        assert!(matches!(created.outcome, Outcome::Differs(CreateRefused::Differs { .. })), "{name}: {created:?}");
+        assert!(
+            matches!(created.outcome, Outcome::Differs(CreateRefused::Differs { .. })),
+            "{name}: {created:?}"
+        );
         assert_eq!(created.rows, 10, "{name}: the stored object's rows");
         assert_eq!(bytes_of(store.as_ref(), &path).await, before, "{name}");
     }
@@ -71,16 +74,37 @@ async fn a_part_written_again_with_fewer_or_more_rows_is_refused_both_ways() {
         // Fewer rows over more, then more rows over fewer (another attempt, so another name holds them).
         for (attempt, stored, again) in [(1, &all, &fewer), (2, &fewer, &all)] {
             let path = storage
-                .write_part("r", 0, attempt, &[part_batch(attempt, stored, &values(stored.len()))], 0, 9)
+                .write_part(
+                    "r",
+                    0,
+                    attempt,
+                    &[part_batch(attempt, stored, &values(stored.len()))],
+                    0,
+                    9,
+                )
                 .await
                 .unwrap();
             let before = bytes_of(store.as_ref(), &path).await;
             let error = storage
-                .write_part("r", 0, attempt, &[part_batch(attempt, again, &values(again.len()))], 0, 9)
+                .write_part(
+                    "r",
+                    0,
+                    attempt,
+                    &[part_batch(attempt, again, &values(again.len()))],
+                    0,
+                    9,
+                )
                 .await
                 .unwrap_err();
-            assert!(matches!(refusal(&error), CreateRefused::Differs { .. }), "{name}: {error}");
-            assert_eq!(bytes_of(store.as_ref(), &path).await, before, "{name} attempt {attempt}");
+            assert!(
+                matches!(refusal(&error), CreateRefused::Differs { .. }),
+                "{name}: {error}"
+            );
+            assert_eq!(
+                bytes_of(store.as_ref(), &path).await,
+                before,
+                "{name} attempt {attempt}"
+            );
         }
     }
 }
@@ -90,7 +114,10 @@ async fn a_part_written_again_with_the_same_rows_is_success_and_one_object() {
     for (name, store, _folder) in both_stores() {
         let storage = storage(store.clone());
         let rows = part_batch(1, &steps(0..10), &values(10));
-        let created = storage.create_part("r", 0, 1, &[rows.clone()], 0, 9).await.unwrap();
+        let created = storage
+            .create_part("r", 0, 1, std::slice::from_ref(&rows), 0, 9)
+            .await
+            .unwrap();
         assert_eq!(created.outcome, Outcome::New, "{name}");
         assert_eq!(created.rows, 10);
         assert!(!created.hashed);
@@ -130,7 +157,11 @@ async fn rows_holding_nan_and_nulls_are_the_same_rows_again() {
     )
     .unwrap();
     assert_eq!(
-        storage.create_part("r", 0, 1, &[batch.clone()], 0, 2).await.unwrap().outcome,
+        storage
+            .create_part("r", 0, 1, std::slice::from_ref(&batch), 0, 2)
+            .await
+            .unwrap()
+            .outcome,
         Outcome::New
     );
     assert_eq!(
@@ -160,23 +191,36 @@ async fn rows_converted_from_records_are_the_same_again_and_differ_by_one_value(
     };
     let batch = convert(&lines);
     assert_eq!(batch.num_rows(), 20);
-    let created = storage.create_part("r", 0, 1, &[batch.clone()], 0, 19).await.unwrap();
+    let created = storage
+        .create_part("r", 0, 1, std::slice::from_ref(&batch), 0, 19)
+        .await
+        .unwrap();
     assert_eq!(created.outcome, Outcome::New);
     let before = bytes_of(store.as_ref(), &created.location).await;
     assert_eq!(
-        storage.create_part("r", 0, 1, &[convert(&lines)], 0, 19).await.unwrap().outcome,
+        storage
+            .create_part("r", 0, 1, &[convert(&lines)], 0, 19)
+            .await
+            .unwrap()
+            .outcome,
         Outcome::Same
     );
     let mut changed = lines.clone();
     changed[7] = changed[7].replace("\"grad_norm\":0.5", "\"grad_norm\":0.75");
     assert_ne!(changed[7], lines[7]);
-    let differs = storage.create_part("r", 0, 1, &[convert(&changed)], 0, 19).await.unwrap();
+    let differs = storage
+        .create_part("r", 0, 1, &[convert(&changed)], 0, 19)
+        .await
+        .unwrap();
     assert!(matches!(differs.outcome, Outcome::Differs(_)), "{differs:?}");
     let mut extra = lines.clone();
     extra[3] = extra[3].replace("[1,2,3]", "[1,2,4]");
     assert_ne!(extra[3], lines[3]);
     let differs = storage.create_part("r", 0, 1, &[convert(&extra)], 0, 19).await.unwrap();
-    assert!(matches!(differs.outcome, Outcome::Differs(_)), "a value inside extra_json: {differs:?}");
+    assert!(
+        matches!(differs.outcome, Outcome::Differs(_)),
+        "a value inside extra_json: {differs:?}"
+    );
     assert_eq!(bytes_of(store.as_ref(), &created.location).await, before);
 }
 
@@ -230,7 +274,10 @@ async fn a_scalars_object_missing_a_middle_row_is_refused_both_ways() {
                 .write_scalars("r", 0, attempt, &[scalars_batch(attempt, &again.0, &again.1)], 0, 4)
                 .await
                 .unwrap_err();
-            assert!(matches!(refusal(&error), CreateRefused::Differs { .. }), "{name}: {error}");
+            assert!(
+                matches!(refusal(&error), CreateRefused::Differs { .. }),
+                "{name}: {error}"
+            );
             assert_eq!(bytes_of(store.as_ref(), &path).await, before, "{name}");
         }
     }
@@ -266,12 +313,21 @@ async fn a_put_that_landed_before_its_failure_is_the_same_rows_on_the_retry() {
     let storage = storage(double.clone());
     let rows = part_batch(1, &steps(0..5), &values(5));
     double.knobs.land_then_fail.store(1, Ordering::SeqCst);
-    assert!(storage.write_part("r", 0, 1, &[rows.clone()], 0, 4).await.is_err());
-    let created = storage.create_part("r", 0, 1, &[rows.clone()], 0, 4).await.unwrap();
+    assert!(storage
+        .write_part("r", 0, 1, std::slice::from_ref(&rows), 0, 4)
+        .await
+        .is_err());
+    let created = storage
+        .create_part("r", 0, 1, std::slice::from_ref(&rows), 0, 4)
+        .await
+        .unwrap();
     assert_eq!(created.outcome, Outcome::Same);
     double.knobs.land_then_fail.store(1, Ordering::SeqCst);
     let scalars = scalars_batch(1, &[0, 1, 2], &[1.0, 2.0, 3.0]);
-    assert!(storage.write_scalars("r", 0, 1, &[scalars.clone()], 0, 2).await.is_err());
+    assert!(storage
+        .write_scalars("r", 0, 1, std::slice::from_ref(&scalars), 0, 2)
+        .await
+        .is_err());
     storage.write_scalars("r", 0, 1, &[scalars], 0, 2).await.unwrap();
     assert_eq!(names_under(double.inner.as_ref(), "root").await.len(), 2);
 }

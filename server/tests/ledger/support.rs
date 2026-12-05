@@ -16,8 +16,8 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use tensorquill_server::storage::Storage;
 
@@ -322,7 +322,8 @@ pub fn proof_batch(attempt: i64, steps: &[i64], at_null: Option<usize>, payload_
     let n = steps.len();
     let keep = |i: usize| Some(i) != at_null;
     let shas: Vec<Option<[u8; 32]>> = (0..n).map(|i| keep(i).then(|| fake_sha(steps[i]))).collect();
-    let sha_array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(shas.iter().map(|sha| sha.as_ref()), 32).unwrap();
+    let sha_array =
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(shas.iter().map(|sha| sha.as_ref()), 32).unwrap();
     let starts: Vec<Option<i64>> = (0..n).map(|i| keep(i).then_some(i as i64 * 100)).collect();
     let ends: Vec<Option<i64>> = (0..n).map(|i| keep(i).then_some(i as i64 * 100 + 99)).collect();
     let lines: Vec<Option<i32>> = (0..n).map(|i| keep(i).then_some(0)).collect();
