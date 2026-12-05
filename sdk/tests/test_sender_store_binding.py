@@ -100,6 +100,9 @@ class StandIn(pa_flight.FlightServerBase):
                         self.shelf.watermark[key] = row["step"]
                         self.shelf.rows.append(row)
             ack = {"end_byte_offset": metadata["end_byte_offset"]}
+            if rows:  # every row accounted for, as a server of the proof answers (close() is True only then, Dec 5)
+                ack["verdicts"] = {"stored": len(rows), "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0,
+                                   "dropped": 0}
             if self.store_id is not None:
                 ack["store_id"] = self.store_id
             writer.write(pa.py_buffer(json.dumps(ack).encode()))

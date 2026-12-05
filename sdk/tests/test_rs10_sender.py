@@ -83,7 +83,8 @@ class Refusing(pa_flight.FlightServerBase):
                     raise pa.ArrowInvalid(REFUSED)
                 self.stored += [s for s in steps if s not in self.stored]
                 self.held = self.settled = start = end
-            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": end}).encode()))
+            # Every row accounted for, as a server of the proof answers (close() is True only then, Dec 5, 2026).
+            writer.write(pa.py_buffer(json.dumps({"end_byte_offset": end, "verdicts": {"stored": len(steps), "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0, "dropped": 0}}).encode()))
 
     def seen(self, steps: range) -> int:
         """How many batches arrived that begin at the first of `steps`. A batch sent again after

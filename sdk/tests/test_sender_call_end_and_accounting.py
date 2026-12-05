@@ -289,3 +289,94 @@ def test_a_resend_to_another_store_says_which_kept_verdicts_it_drops(tmp_path, c
     said = [line for line in capfd.readouterr().err.splitlines() if "1 conflict" in line]
     assert len(said) == 1 and "store" in said[0], said
     assert sender.verdicts_in_file == {}
+
+
+# --- the cases of the review of e6309675 (Dec 5, 2026), kept here -----------------------------------------------------
+
+
+class HeldCall(pa_flight.FlightServerBase):
+    """Reads every batch and answers per "mode", and after the sender ends its side keeps the call open until
+    "release" is set (or 30 s): "silent" answers nothing; "bad_ack" answers a data batch with an answer that has no
+    end_byte_offset."""
+
+    def __init__(self, mode: str) -> None:
+        super().__init__("grpc://127.0.0.1:0")
+        self.mode = mode
+        self.calls = 0
+        self.release = threading.Event()
+        self.lock = threading.Lock()
+
+    @property
+    def endpoint(self) -> str:
+        return f"grpc://127.0.0.1:{self.port}"
+
+    def do_put(self, context, descriptor, reader, writer):
+        with self.lock:
+            self.calls += 1
+        while True:
+            try:
+                chunk = reader.read_chunk()
+            except StopIteration:
+                break
+            metadata = json.loads(chunk.app_metadata.to_pybytes())
+            if self.mode == "bad_ack" and "start_byte_offset" in metadata:
+                writer.write(pa.py_buffer(json.dumps({"no_offset": 1}).encode()))
+        self.release.wait(30)
+
+
+class _Held:
+    def __init__(self, server) -> None:
+        self.server = server
+        self.thread = threading.Thread(target=server.serve, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self.server
+
+    def __exit__(self, *_) -> None:
+        self.server.release.set()
+        self.server.shutdown()
+        self.thread.join(10)
+
+
+def test_unanswered_keepalives_on_a_call_the_server_holds_open_a_new_stream(tmp_path):
+    path = _file(tmp_path)
+    with _Held(HeldCall("silent")) as server:
+        sender = flight.FlightSender(path, server.endpoint, RUN, 0, batch_seconds=0.05, poll_seconds=0.02,
+                                     backoff_base=0.01, backoff_cap=0.05, keepalive_seconds=1)
+        try:
+            # Two unanswered keep-alives take about 3 s at the 1 s floor; the stream is opened again after them.
+            reopened = _wait_for(lambda: server.calls >= 2, 8.0)
+            keepalives = sender.keepalives_sent
+        finally:
+            server.release.set()
+            sender.close(timeout=5)
+    assert keepalives >= 2
+    assert reopened, f"one call in 8 s: the sender waits in writer.close() on the call the server holds ({sender._life})"
+
+
+def test_an_answer_the_sender_cannot_read_on_a_call_the_server_holds_opens_a_new_stream(tmp_path):
+    path = _file(tmp_path)
+    with _Held(HeldCall("bad_ack")) as server:
+        sender = flight.FlightSender(path, server.endpoint, RUN, 0, batch_seconds=0.05, poll_seconds=0.02,
+                                     backoff_base=0.01, backoff_cap=0.05, keepalive_seconds=0)
+        try:
+            reopened = _wait_for(lambda: server.calls >= 2, 8.0)
+        finally:
+            server.release.set()
+            sender.close(timeout=5)
+    assert reopened, f"one call in 8 s: the sender waits in writer.close() after its ack reader failed ({sender._life})"
+
+
+def test_close_is_false_when_the_verdicts_account_for_fewer_records_than_were_sent(tmp_path):
+    path = _file(tmp_path, 4)
+    with _Serving(ProofServer()) as server:
+        # The server stores the batch, acknowledges its end and counts one record fewer than it holds: it says
+        # nothing of one record (as the server under review did of a row dropped for a null step).
+        server.extra_verdicts = lambda metadata, rows: {"stored": -1}
+        sender = flight.FlightSender(path, server.endpoint, RUN, 0, batch_seconds=0.05, poll_seconds=0.02,
+                                     keepalive_seconds=0)
+        ok = sender.close(timeout=10)
+    rows = sum(len(rows) for metadata, rows in server.batches if "start_byte_offset" in metadata)
+    assert rows == 4 and sum(sender.verdicts.values()) == 3
+    assert ok is False, "close() is True although the server accounted for 3 of the 4 records sent"

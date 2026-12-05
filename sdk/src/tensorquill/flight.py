@@ -64,6 +64,13 @@ NOT_PROVEN = ("conflict", "gap", "late", "unproven", "dropped")
 # opened again. Behind nginx a quiet stream was cut by the proxy's idle timers although gRPC PINGs it every 30 s,
 # since only a frame the server answers counts there. 0 turns it off; `KEEPALIVE_ENV` sets it for every sender.
 KEEPALIVE_SECONDS = 15.0
+# The lowest interval taken: a positive one below it is raised to it, and said once (the coordinator's decision of
+# Dec 5, 2026). A dead stream is let go three intervals after the last write: the first keep-alive goes one interval
+# after it, the second one interval later, and one interval after that both are counted unanswered (45 s at the
+# default; 3.0 to 3.2 s measured at 1 s, `test_sender_keepalive.py`, Apple M1 Pro, Dec 5, 2026).
+KEEPALIVE_FLOOR = 1.0
+# How long a stream that ends waits for its writer to end (`FlightSender._end_call`) before the next stream opens.
+CALL_END_SECONDS = 2.0
 KEEPALIVE_ENV = "TENSORQUILL_KEEPALIVE_SECONDS"
 KEEPALIVE_KEY = "keepalive"
 KEEPALIVE_MISSED = 2
@@ -1030,13 +1037,20 @@ def _refused_of(document: Mapping[str, Any]) -> int:
 
 
 def _verdicts_of(document: Mapping[str, Any]) -> dict[str, int]:
-    """The records answered with a verdict of `NOT_PROVEN` before the offset, by kind, as an offset file keeps them
-    (`FlightSender.verdicts_in_file`): the kinds with an integer above 0, else none (a file written before the key)."""
+    """The records answered with a verdict other than stored or replayed before the offset, by kind, as an offset
+    file keeps them (`FlightSender.verdicts_in_file`): the kinds with an integer above 0, else none (a file written
+    before the key)."""
     value = document.get("verdicts")
     if not isinstance(value, dict):
         return {}
-    return {kind: n for kind, n in value.items()
-            if kind in NOT_PROVEN and isinstance(n, int) and not isinstance(n, bool) and n > 0}
+    return {kind: n for kind, n in value.items() if isinstance(kind, str) and kind not in ("stored", "replayed")
+            and isinstance(n, int) and not isinstance(n, bool) and n > 0}
+
+
+def _count_of(document: Mapping[str, Any], key: str) -> int:
+    """An integer of 0 or more an offset file keeps under `key` (`rows`, `accounted`), else 0."""
+    value = document.get(key, 0)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def _source_of(document: Mapping[str, Any]) -> str | None:
@@ -1515,6 +1529,16 @@ def keepalive_seconds_from_env() -> float:
         _say(f"tensorquill: {KEEPALIVE_ENV}={text!r} is not a number of seconds of 0 or more, so a quiet stream's "
              f"keep-alive is sent after {KEEPALIVE_SECONDS:g} s, as by default (0 turns it off).", stacklevel=3)
         return KEEPALIVE_SECONDS
+    return _keepalive_floor(value, f"{KEEPALIVE_ENV}={text!r}", 4)
+
+
+def _keepalive_floor(value: float, named: str, stacklevel: int) -> float:
+    """`value` (a number of seconds of 0 or more), raised to `KEEPALIVE_FLOOR` when it is positive and below it,
+    which is said."""
+    if 0 < value < KEEPALIVE_FLOOR:
+        _say(f"tensorquill: {named} is below the keep-alive's floor of {KEEPALIVE_FLOOR:g} s, so a quiet stream's "
+             f"keep-alive is sent after {KEEPALIVE_FLOOR:g} s (0 turns it off).", stacklevel=stacklevel)
+        return KEEPALIVE_FLOOR
     return value
 
 
@@ -1632,16 +1656,44 @@ def _host_and_port(location: str) -> tuple[str, int | None]:
 
 
 def _is_loopback(host: str) -> bool:
-    """Whether `host` is loopback as written: a literal address of 127.0.0.0/8 or `::1`, or the name `localhost`
-    (with or without its final dot), matched whole and never looked up. A name that merely starts with one
-    (`localhost.evil.example`, `127.0.0.1.evil.example`), one with a user part (`127.0.0.1@evil`), the
-    unspecified `0.0.0.0` and any other name that resolves to loopback are not."""
+    """Whether `host` is loopback as written, decided from its text alone and the same on every Python (the
+    `ipaddress` module's answers changed between versions, for an IPv4-mapped address in 3.13): after one pair of
+    brackets and one final dot are taken off and the text is lower-cased, the name `localhost`; an IPv4 address of
+    127.0.0.0/8 written as four decimal numbers of 0 to 255 with no leading zero; `::1`; or an IPv4-mapped IPv6
+    address (`::ffff:a.b.c.d` or `::ffff:7f00:1`) whose IPv4 part is in 127.0.0.0/8. Nothing is looked up: a name
+    that merely starts with one (`localhost.example`, `127.0.0.1.example`), one with a user part (`127.0.0.1@evil`)
+    or a zone (`::1%lo0`), the unspecified `0.0.0.0` and a name that resolves to loopback are not."""
+    text = host.strip().lower() if isinstance(host, str) else ""
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if text.endswith("."):
+        text = text[:-1]
+    if text == "localhost":
+        return True
+    four = _ipv4(text)
+    if four is not None:
+        return four[0] == 127
+    if ":" not in text or "%" in text or not all(c in "0123456789abcdef:." for c in text):
+        return False
     import ipaddress
 
     try:
-        return ipaddress.ip_address(host).is_loopback
+        packed = ipaddress.IPv6Address(text).packed  # parsing only; the decision is made here, from the bytes
     except ValueError:
-        return host.lower() in ("localhost", "localhost.")
+        return False
+    if packed == bytes(15) + b"\x01":
+        return True
+    return packed[:12] == bytes(10) + b"\xff\xff" and packed[12] == 127
+
+
+def _ipv4(text: str) -> tuple[int, ...] | None:
+    """The four numbers of a dotted IPv4 address written in decimal (0 to 255, no leading zero), else None."""
+    parts = text.split(".")
+    if len(parts) != 4 or not all(p.isdigit() and p.isascii() and (p == "0" or not p.startswith("0")) and len(p) <= 3
+                                  for p in parts):
+        return None
+    numbers = tuple(int(p) for p in parts)
+    return numbers if all(n <= 255 for n in numbers) else None
 
 
 def _no_proxy_for_loopback(location: str) -> list[tuple[str, int]]:
@@ -1882,6 +1934,19 @@ class FlightSender:
         self.verdicts: dict[str, int] = dict.fromkeys(VERDICTS, 0)
         self.last_ledger: int | None = None
         self._verdicts_acked: dict[str, int] = {}
+        # Every row accounted for (the coordinator's decision of Dec 5, 2026): the rows in batches whose offset the
+        # server acknowledged, and the sum of the counts received for them, both from byte 0 and kept in the offset
+        # file (`rows`, `accounted`); compared at close, after the last answer. Counts that came with an offset this
+        # sender could not take yet are held by that offset (`_held`) and counted once it is acknowledged; a new
+        # stream drops them, so a resend is never counted twice.
+        self._rows_acked = 0
+        self._accounted = 0
+        self._batch_rows: dict[int, int] = {}  # batch end offset -> its rows, until acknowledged
+        self._held: dict[int, dict[str, int]] = {}
+        # Each stream's number; an answer read for an earlier stream changes nothing (`_answers_lock`).
+        self._stream_no = 0
+        self._answers_lock = threading.Lock()
+        self.parked_calls = 0  # calls whose writer did not end within `CALL_END_SECONDS` and were left
         self._verdicts_unsaved = False
         self._said_verdicts: set[str] = set()
         self._saved: tuple[int, dict[str, Any]] | None = None  # the offset and identity this stream last wrote
@@ -1893,7 +1958,8 @@ class FlightSender:
             self._keepalive = keepalive_seconds_from_env()
         elif (isinstance(keepalive_seconds, (int, float)) and not isinstance(keepalive_seconds, bool)
               and math.isfinite(keepalive_seconds) and keepalive_seconds >= 0):
-            self._keepalive = float(keepalive_seconds)
+            self._keepalive = _keepalive_floor(float(keepalive_seconds), f"keepalive_seconds={keepalive_seconds!r}",
+                                               2 + _said_from)
         else:
             _say(f"tensorquill: keepalive_seconds={keepalive_seconds!r} is not a number of seconds of 0 or more, so "
                  f"a quiet stream's keep-alive is sent after {KEEPALIVE_SECONDS:g} s (0 turns it off).",
@@ -1956,7 +2022,7 @@ class FlightSender:
         # last batch: the one the session set (`rank_end`), or `CLOSED_END` when none was. Without it
         # (`send_file`, a sender made by hand) neither key is sent, as before: a stream that declared the
         # version and then closed cleanly with no end would read as a dropped one.
-        self._sends_end = bool(sends_end)
+        self._sends_end = bool(sends_end or end_unknown)
         # A send made after the job (`end_unknown`): the end message is declared (`sends_end`), but a close given no
         # end sends none, so the server records the rank as closed without notice instead of finished.
         self._end_unknown = bool(end_unknown)
@@ -2031,12 +2097,20 @@ class FlightSender:
 
     @property
     def verdicts_in_file(self) -> dict[str, int]:
-        """Records of the file before the confirmed offset (`acked_offset`) that a server of the upload proof answered
-        with a verdict of `NOT_PROVEN` (conflict, gap, late, unproven), by kind, counted by every sender of the file
-        to the same destination and kept in the offset file (`verdicts`) as `refused_in_file` is. While any is
-        counted, `close()` returns False: the store does not hold those records as this file has them, or cannot
-        show it does. This sender's own are also in `verdicts`."""
+        """The records of the file before the confirmed offset (`acked_offset`) that a server of the upload proof
+        answered with a verdict other than stored or replayed, by kind: the five of `NOT_PROVEN` (conflict, gap, late,
+        unproven, dropped) and any kind this tensorquill does not know, which is read as not proven. Counted by every
+        sender of the file to the same destination since the file was last sent from its first byte, and kept in the
+        offset file (`verdicts`). While any is counted, `close()` returns False. This sender's own counts of every
+        kind are in `verdicts`."""
         return dict(self._verdicts_acked)
+
+    @property
+    def unaccounted_records(self) -> int:
+        """Records in batches the server acknowledged that its verdicts do not account for (the rows acknowledged less
+        the seven counts received for them; below 0 when the counts add up to more). While it is not 0, `close()`
+        returns False."""
+        return self._rows_acked - self._accounted
 
     def unacked_bytes(self) -> int | None:
         """Bytes of the local file the server has not confirmed; None when the file cannot be
@@ -2113,7 +2187,7 @@ class FlightSender:
                 file=sys.stderr,
             )
         # Records the store does not hold as this file has them, or cannot show it does (the upload proof's verdicts):
-        # said once per kind when this sender met them (`_take_verdicts`); counted by an earlier sender, said here.
+        # said once per kind when this sender met them (`_count`); counted by an earlier sender, said here.
         unproven = {kind: n for kind, n in self._verdicts_acked.items() if n}
         if unproven and not self._said_verdicts:
             counts = ", ".join(f"{n} {kind}" for kind, n in unproven.items())
@@ -2123,7 +2197,25 @@ class FlightSender:
                 "local file has them; sender.verdicts_in_file counts them.",
                 file=sys.stderr,
             )
-        return left == 0 and left_out == 0 and refused == 0 and not unproven
+        # Every row of the batches the server acknowledged accounted for by its counts (compared here, after the last
+        # answer: counts for replays of rows in the server's buffer come with a later one).
+        unaccounted = self._rows_acked - self._accounted
+        if unaccounted > 0:
+            records = "1 record" if unaccounted == 1 else f"{unaccounted} records"
+            print(
+                f"tensorquill: {self.endpoint} acknowledged {records} without saying what it did with them (of "
+                f"{self._rows_acked} acknowledged records of {self.path}; its answers carried no verdicts, or counts "
+                "that cannot be read), so the file is not known to be whole there. The local file has them.",
+                file=sys.stderr,
+            )
+        elif unaccounted < 0:
+            print(
+                f"tensorquill: {self.endpoint}'s verdicts count {self._accounted} records where {self._rows_acked} "
+                f"were acknowledged of {self.path}, so the file is not known to be whole there. The local file has "
+                "them.",
+                file=sys.stderr,
+            )
+        return left == 0 and left_out == 0 and refused == 0 and not unproven and unaccounted == 0
 
     # Everything below runs on the sender thread.
 
@@ -2314,6 +2406,7 @@ class FlightSender:
     def _say_cleared(self, reason: str) -> None:
         """Once per sender: the file goes again from its first byte (`reason`) while its offset file counted batches
         refused for good (`refused_in_file`), so that count starts again from 0 with what this server takes."""
+        self._say_verdicts_dropped(reason)
         refused = _refused_of(self._binding)
         if not refused or self._said_cleared:
             return
@@ -2322,6 +2415,22 @@ class FlightSender:
             print(f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the {refused} batch(es) "
                   f"refused for good where its offset was saved are sent to {self.endpoint} again: "
                   "sender.refused_in_file counts only what this one refuses.", file=sys.stderr)
+        except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
+            pass
+
+    def _say_verdicts_dropped(self, reason: str) -> None:
+        """Once per sender: the file goes again from its first byte (`reason`) while its offset file kept verdicts
+        other than stored or replayed (`verdicts_in_file`), which are dropped: the counts start again from what this
+        server answers. Never raises."""
+        dropped = _verdicts_of(self._binding)
+        if not dropped or getattr(self, "_said_verdicts_dropped", False):
+            return
+        self._said_verdicts_dropped = True
+        try:
+            counts = ", ".join(f"{n} {kind}" for kind, n in dropped.items())
+            print(f"tensorquill: {reason}, so {self.path} is sent from its first byte, and the verdicts its offset file "
+                  f"kept from the earlier send ({counts}) are dropped: sender.verdicts_in_file counts only what "
+                  f"{self.endpoint} answers now.", file=sys.stderr)
         except Exception:  # noqa: BLE001  a closed stderr is not the stream's failure
             pass
 
@@ -2474,6 +2583,9 @@ class FlightSender:
         if identity is None or not refusal_outcome(self._acked, refused, batches, self._acked)[1]:
             return
         refused_now = self._refused_acked + 1
+        with self._pending_lock:
+            for done in [done for done in self._pending if done <= end]:
+                self._batch_rows.pop(done, None)  # a refused batch's rows are not acknowledged, so not accounted
         self._save(end, identity, refused_now)
         self._acked = end
         self._refused_acked = refused_now
@@ -2571,10 +2683,29 @@ class FlightSender:
             self._starts[end] = start  # where the batch that ends here began (RS10)
         return start
 
-    def _ack(self, offset: int, store_id: str | None = None) -> None:
-        """Take the server's ack of `offset`, which names `store_id` when the server names its store.
-        An ack naming another store than this stream's first ack did ends the stream: its offset
-        is not this store's to confirm."""
+    def _ack(self, offset: int, store_id: str | None = None, counts: Mapping[str, int] | None = None) -> None:
+        """Take the server's ack of `offset`, which names `store_id` when the server names its store, and the verdict
+        `counts` it carries (`_counts_of`). An ack naming another store than this stream's first ack did ends the
+        stream: its offset is not this store's to confirm. The counts are taken when the offset is acknowledged now or
+        was before; counts with an offset this sender does not take (yet) are held by it, and taken once it is."""
+        self._take_offset(offset, store_id)
+        if counts:
+            if offset <= self._acked:
+                self._count(counts)
+            else:
+                held = self._held.setdefault(offset, {})
+                for kind, n in counts.items():
+                    held[kind] = held.get(kind, 0) + n
+        self._release_held()
+        self._resave()
+
+    def _release_held(self) -> None:
+        """Count the held verdicts whose offset is now acknowledged."""
+        for offset in sorted(o for o in self._held if o <= self._acked):
+            self._count(self._held.pop(offset))
+
+    def _take_offset(self, offset: int, store_id: str | None) -> None:
+        """`_ack`'s offset and store, as before the verdicts."""
         if store_id is not None:
             if self._store_id is None:
                 self._store_id = store_id
@@ -2598,11 +2729,15 @@ class FlightSender:
             if "left_out" not in identity and self._left_out_acked:
                 # An offset this stream did not send: the count confirmed so far, never more than is known.
                 identity = {**identity, "left_out": self._left_out_acked}
+            with self._pending_lock:
+                done = [end for end in self._pending if end <= offset]
+                rows = sum(self._batch_rows.pop(end, 0) for end in done)
+            self._rows_acked += rows
             self._save(offset, identity)
             self._acked = offset
             self._left_out_acked = identity.get("left_out", 0)
             with self._pending_lock:
-                for end in [end for end in self._pending if end <= offset]:
+                for end in done:
                     del self._pending[end]
                     self._starts.pop(end, None)
             self._progress = True
@@ -2619,34 +2754,41 @@ class FlightSender:
             **({"store_id": self._store_id} if self._store_id is not None else {}),
             **({"refused": refused} if refused else {}),
             **({"verdicts": verdicts} if verdicts else {}),
+            **({"rows": self._rows_acked, "accounted": self._accounted}
+               if self._rows_acked or self._accounted else {}),
             **({"source_id": self._source_id} if self._source_id is not None else {}),
         })
         self._saved = (offset, dict(identity))
         self._verdicts_unsaved = False
 
-    def _take_verdicts(self, document: Mapping[str, Any]) -> None:
-        """Count the upload proof's `verdicts` of an acknowledgement (records by kind; a count that is not an integer
-        above 0, or a kind not in `VERDICTS`, is passed over) and its `ledger`, and say each kind of `NOT_PROVEN` the
-        first time this sender meets it. An answer without them (a server before the proof, a keep-alive's) changes
-        nothing. Runs on the ack thread, before the ack's offset is taken, so the counts are written with it."""
+    def _counts_of(self, document: Mapping[str, Any]) -> dict[str, int] | None:
+        """The verdict counts of an acknowledgement, by kind: each count that is an integer of 0 or more (a bool, a
+        negative number, text or a float is passed over, so its rows stay unaccounted), a kind not in `VERDICTS` kept
+        under its own name. None when the answer has no `verdicts` object. Its `ledger` is kept as `last_ledger`."""
         ledger = document.get("ledger")
         if isinstance(ledger, int) and not isinstance(ledger, bool):
             self.last_ledger = ledger
         verdicts = document.get("verdicts")
         if not isinstance(verdicts, dict):
-            return
+            return None
+        return {kind: n for kind, n in verdicts.items()
+                if isinstance(kind, str) and isinstance(n, int) and not isinstance(n, bool) and n >= 0}
+
+    def _count(self, counts: Mapping[str, int]) -> None:
+        """Count verdicts whose offset is acknowledged: every kind into `verdicts` and the rows accounted for; the
+        kinds other than stored and replayed (`NOT_PROVEN`'s five, and a kind this tensorquill does not know, read as
+        not proven) into `verdicts_in_file`, each said the first time this sender meets it. Runs on the ack thread."""
         new: list[tuple[str, int]] = []
-        for kind in VERDICTS:
-            n = verdicts.get(kind)
-            if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+        for kind, n in counts.items():
+            self.verdicts[kind] = self.verdicts.get(kind, 0) + n
+            self._accounted += n
+            self._verdicts_unsaved = True
+            if kind in ("stored", "replayed") or n <= 0:
                 continue
-            self.verdicts[kind] += n
-            if kind in NOT_PROVEN:
-                self._verdicts_acked[kind] = self._verdicts_acked.get(kind, 0) + n
-                self._verdicts_unsaved = True
-                if kind not in self._said_verdicts:
-                    self._said_verdicts.add(kind)
-                    new.append((kind, n))
+            self._verdicts_acked[kind] = self._verdicts_acked.get(kind, 0) + n
+            if kind not in self._said_verdicts:
+                self._said_verdicts.add(kind)
+                new.append((kind, n))
         for kind, n in new:
             records = "1 record" if n == 1 else f"{n} records"
             what = {
@@ -2657,7 +2799,8 @@ class FlightSender:
                 "unproven": f"cannot compare {records} of {self.path} with what it holds, stored without the proof "
                             "(unproven)",
                 "dropped": f"could not store {records} of {self.path} (dropped)",
-            }[kind]
+            }.get(kind, f"answered {records} of {self.path} with a verdict this tensorquill does not know ({kind!r}), "
+                        "read as not proven")
             try:
                 print(f"tensorquill: {self.endpoint} {what}. The stream goes on, the local file keeps every line, and "
                       "close() returns False. Said once; sender.verdicts counts them.", file=sys.stderr)
@@ -2703,18 +2846,26 @@ class FlightSender:
         import pyarrow.flight as flight
 
         life: dict[str, Any] = {"opened": None, "start": 0, "sent": 0, "batches": 0, "arrow_bytes": 0, "acks": 0}
+        # A new stream: from here no answer read for an earlier one changes anything (its reader checks the number
+        # under the same lock before it takes an answer).
+        with self._answers_lock:
+            self._stream_no += 1
+            number = self._stream_no
+            self._acked = 0
+            self._left_out_acked = 0
+            self._refused_acked = 0  # until the saved offset is taken: a stream from byte 0 is judged afresh
+            self._verdicts_acked = {}  # the same for the upload proof's verdicts and its accounting
+            self._rows_acked = self._accounted = 0
+            self._batch_rows = {}
+            self._held = {}
+            self._verdicts_unsaved = False
+            self._saved = None
+            self._source_id = None
         self._life = life  # read by `_note_stream_end` if this stream fails
         saved = self._resume()  # 0 when the file is not the one the offset was saved for
         # A saved offset is used once the server has named its store, in answer to an empty first
         # batch (L3): until then nothing past byte 0 is sent and nothing is counted as confirmed.
         probing = saved > 0
-        self._acked = 0
-        self._left_out_acked = 0
-        self._refused_acked = 0  # until the saved offset is taken: a stream from byte 0 is judged afresh
-        self._verdicts_acked = {}  # the same for the upload proof's verdicts
-        self._verdicts_unsaved = False
-        self._saved = None
-        self._source_id = None
         if self.replayed is not None:
             self._say_cleared(self.replayed)
         left_out = 0  # lines of this run left out from byte 0 to `sent` (`left_out_lines`)
@@ -2732,6 +2883,7 @@ class FlightSender:
         if self._tls_root_certs is not None:
             client_kwargs["tls_root_certs"] = self._tls_root_certs
         client = flight.FlightClient(self._location, **client_kwargs)
+        handed = False  # the client is ended with its call (`_end_call`), not here
         try:
             descriptor = flight.FlightDescriptor.for_path("runs", self.run_id, f"rank={self.rank}")
             writer, reader = client.do_put(descriptor, wire, flight.FlightCallOptions(headers=headers))
@@ -2749,37 +2901,46 @@ class FlightSender:
                         buffer = reader.read()
                         if buffer is None:
                             return
-                        life["acks"] += 1
-                        document = _json_loads(buffer.to_pybytes())
-                        if (isinstance(document, dict) and KEEPALIVE_KEY in document
-                                and "end_byte_offset" not in document):
-                            # A keep-alive's answer from a server of the proof: `{"keepalive": k, "store_id"}`, no
-                            # offset (the store ID absent until the server has read it). Counted as alive above; its
-                            # store is checked as an ack's is, and nothing moves.
-                            self._ack(0, _store_of(document))
-                            continue
-                        offset, store_id = int(document["end_byte_offset"]), _store_of(document)
-                        self._take_verdicts(document)  # before the offset is taken, so both are written together
-                        if probing and not answered.is_set():
-                            named.append(store_id)
-                            answered.set()
-                            decided.wait()  # its offset is taken once the stream knows where it starts
-                            if not chose:
-                                return  # the stream failed before it chose: nothing of this store is taken
-                        refused = document.get("refused")
-                        if refused is not None:
-                            with self._pending_lock:
-                                batches = dict(self._starts)
-                            offset = refusal_outcome(offset, refused, batches, self._acked)[0]
-                        self._ack(offset, store_id)
-                        if refused is not None:
-                            self._refusal(refused)
-                        self._resave()  # verdicts on an answer that moved no offset
+                        with self._answers_lock:
+                            if number != self._stream_no:
+                                return  # an answer on a stream already let go: nothing of it is taken
+                            if not take(buffer):
+                                return
                 except BaseException as error:  # noqa: BLE001
                     failure.append(error)
                     life["ack_error"] = self._brief(error)  # text only: an error's traceback holds this stream
                 finally:
                     ended.set()
+
+            def take(buffer: Any) -> bool:
+                """One answer of this stream, taken under `_answers_lock`; False when the reader is to stop."""
+                life["acks"] += 1
+                document = _json_loads(buffer.to_pybytes())
+                if isinstance(document, dict) and KEEPALIVE_KEY in document and "end_byte_offset" not in document:
+                    # A keep-alive's answer from a server of the proof: `{"keepalive": k, "store_id"}`, no offset (the
+                    # store ID absent until the server has read it). Counted as alive above; its store is checked as
+                    # an ack's is, and nothing moves.
+                    self._ack(0, _store_of(document))
+                    return True
+                offset, store_id = int(document["end_byte_offset"]), _store_of(document)
+                counts = self._counts_of(document)
+                if probing and not answered.is_set():
+                    named.append(store_id)
+                    answered.set()
+                    decided.wait()  # its offset is taken once the stream knows where it starts
+                    if not chose:
+                        return False  # the stream failed before it chose: nothing of this store is taken
+                refused = document.get("refused")
+                if refused is not None:
+                    with self._pending_lock:
+                        batches = dict(self._starts)
+                    offset = refusal_outcome(offset, refused, batches, self._acked)[0]
+                self._ack(offset, store_id, counts)
+                if refused is not None:
+                    self._refusal(refused)
+                    self._release_held()
+                    self._resave()
+                return True
 
             acks = threading.Thread(target=read_acks, name="tensorquill-flight-acks", daemon=True)
             acks.start()
@@ -2810,8 +2971,10 @@ class FlightSender:
                     "min_step": min(steps) if steps else None,
                     "max_step": max(steps) if steps else None,
                     "end_byte_offset": end,
-                    # Optional, and unknown to a server older than it, which ignores it.
-                    **({"start_byte_offset": start} if start is not None and not asking else {}),
+                    # Where the batch's bytes begin (RS10, wave AE): on every batch since the upload proof's second round
+                    # (Dec 5, 2026), an empty one claiming no bytes naming its end, since a server of the proof refuses
+                    # an empty version-3 batch that names none as its stream's first. A server older than it ignores it.
+                    "start_byte_offset": start if start is not None and not asking else end,
                     **({"world_size": self.world_size} if self.world_size else {}),
                     # Optional, and unknown to a server older than it, which ignores it.
                     **({"sender_attempt": self._attempt} if self._attempt is not None else {}),
@@ -2820,8 +2983,8 @@ class FlightSender:
                     # The end message (section 9): declared on every batch, the end on the last one only.
                     **({END_VERSION_KEY: END_VERSION} if self._sends_end else {}),
                     **({RANK_END_KEY: dict(ending)} if ending is not None else {}),
-                    **({"source_id": self._source_id, "skipped": skipped or []} if start is not None and not asking
-                       else {}),
+                    **({"source_id": self._source_id, "skipped": skipped or []}
+                       if (start is not None and not asking) or self._source_id is not None else {}),
                     **({KEEPALIVE_KEY: keepalive} if keepalive is not None else {}),
                 }
                 first_batch = first_batch and asking
@@ -2829,6 +2992,7 @@ class FlightSender:
 
             try:
                 if probing:
+                    self._source_id = self._source_at_start(saved)  # the question names the file too
                     try:
                         # No rows and no bytes claimed: the server answers it at once with what it
                         # already holds (an offset of 0 on this stream) and, when it has one, its store ID.
@@ -2850,6 +3014,8 @@ class FlightSender:
                             self._left_out_acked = left_out = _left_out_of(self._binding)
                             self._refused_acked = _refused_of(self._binding)
                             self._verdicts_acked = _verdicts_of(self._binding)
+                            self._rows_acked = _count_of(self._binding, "rows")
+                            self._accounted = _count_of(self._binding, "accounted")
                             life["start"] = life["sent"] = saved
                         else:
                             self._replay(reason)
@@ -2857,7 +3023,8 @@ class FlightSender:
                         chose.append(True)
                     finally:
                         decided.set()
-                self._source_id = self._source_at_start(sent)
+                if sent == 0 or self._source_id is None:
+                    self._source_id = self._source_at_start(sent)
                 # The keep-alive (`KEEPALIVE_SECONDS`): written by this thread alone, between the batches it writes, so
                 # it never races a data batch on the writer. `quiet_since` is the last write; `asked_at` the count of
                 # answers when the last keep-alive went, so any answer after it counts as alive.
@@ -2887,6 +3054,8 @@ class FlightSender:
                             self._say_skipped(sent, proof.lines, proof.places, proof.refused,
                                               [r.get("step", MalformedRecordError.ABSENT) for r in proof.records])
                         start = self._sent(raw, end, left_out)
+                        with self._pending_lock:
+                            self._batch_rows[end] = proof.batch.num_rows
                         if self._source_id is None:
                             self._source_id = first_unit_id(units, raw, start) or source_id_of(self.path)
                         metadata = metadata_for(end, proof.steps, start=start, skipped=proof.skipped_units)
@@ -2929,36 +3098,72 @@ class FlightSender:
                 if not ended.is_set():
                     life["done_writing"] = True  # from here an ending is the sender's own close
                     writer.done_writing()  # the server stores what it holds and sends the last ack
-                    ended.wait(max(0.0, self._deadline - time.monotonic()))
-            except KeepAliveUnanswered:
-                # The writing side is ended before the writer is closed: with the ack reader blocked in `reader.read()` on
-                # a server that answers nothing, `writer.close()` alone waited for good (pyarrow 26.0.1, Apple M1 Pro,
-                # Dec 4, 2026; `done_writing()` first returned at once and the close after it too).
-                try:
-                    writer.done_writing()
-                    writer.close()
-                except BaseException as error:  # noqa: BLE001  the stream is let go of either way
-                    life["close_error"] = self._brief(error)
-                raise
+                    # Until the server ends the call, or every batch is confirmed and every row of them accounted for: a
+                    # server that holds the call open after its last answer is not waited on to the deadline.
+                    while not ended.wait(self._poll_seconds):
+                        if time.monotonic() >= self._deadline:
+                            break
+                        if (self._acked >= sent and self._rows_acked == self._accounted and not self._held
+                                and not self._batch_rows):
+                            break
             except BaseException:
-                try:
-                    writer.close()
-                except BaseException as error:  # noqa: BLE001  the first failure is the one to report
-                    life["close_error"] = self._brief(error)
-                ended.wait(ACK_DRAIN_SECONDS)  # the answers sent before the status are taken first
+                handed = True
+                if self._end_call(writer, client, life, bool(life.get("done_writing")))[0]:
+                    ended.wait(ACK_DRAIN_SECONDS)  # the answers sent before the status are taken first
                 raise
-            try:
-                writer.close()
-            except BaseException as error:
-                life["close_error"] = self._brief(error)
+            handed = True
+            error = self._end_call(writer, client, life, bool(life.get("done_writing")))[1]
+            if error is not None:
                 ended.wait(ACK_DRAIN_SECONDS)
-                raise
+                raise error
             if failure:
                 raise failure[0]
             if self._acked < sent or not self._closing.is_set():
                 raise ConnectionError("the server ended the stream before confirming every batch")
         finally:
-            client.close()
+            if not handed:
+                _close_quietly(client)
+
+    def _end_call(self, writer: Any, client: Any, life: dict[str, Any], wrote_done: bool) -> tuple[bool, Any]:
+        """End a stream's call: `done_writing()` unless `wrote_done`, `writer.close()` and `client.close()`, on a daemon
+        thread of their own (`tensorquill-flight-closer`), waiting `CALL_END_SECONDS` at most (less at a close, to its
+        deadline). Returns whether they ended in that time, and what `writer.close()` raised (the server's status).
+
+        `writer.close()` waits for the server to end the call, and a server can hold a call open after the sender ends
+        its side: the sender waited in it for as long as the server held it, one call in 65 s (the review of e6309675,
+        Apple M1 Pro, Dec 5, 2026, pyarrow 26.0.1), and pyarrow has no way to cancel a call. Past the bound the call is
+        abandoned: its closer stays parked in `writer.close()` and its ack reader in `reader.read()` until the server
+        ends the call, both daemon threads (two threads for each such call, counted in `test_sender_call_end_and_
+        accounting.py`; `parked_calls` counts the calls), and the next stream opens. An answer read on it later changes
+        nothing (`_stream_no`)."""
+        finished = threading.Event()
+        errors: list[BaseException] = []
+
+        def end() -> None:
+            try:
+                if not wrote_done:
+                    try:
+                        writer.done_writing()
+                    except BaseException:  # noqa: BLE001  the close below says what the call ended with
+                        pass
+                writer.close()
+            except BaseException as error:  # noqa: BLE001  the server's status, read by the stream
+                errors.append(_without_traceback(error))
+            finally:
+                _close_quietly(client)
+                finished.set()
+
+        threading.Thread(target=end, name="tensorquill-flight-closer", daemon=True).start()
+        bound = CALL_END_SECONDS
+        if self._closing.is_set():
+            bound = min(bound, max(0.05, self._deadline - time.monotonic()))
+        if not finished.wait(bound):
+            life["parked"] = True
+            self.parked_calls += 1
+            return False, None
+        if errors:
+            life["close_error"] = self._brief(errors[0])
+        return True, (errors[0] if errors else None)
 
 
 # gRPC's status codes by name (`grpc/status.h`), for the name pyarrow puts in an error's text.

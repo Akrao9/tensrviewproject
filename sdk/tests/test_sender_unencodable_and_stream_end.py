@@ -76,7 +76,10 @@ def stand_in():
                             raise flight.FlightUnavailableError("going away")
                         return
                     self.rows.extend(chunk.data.to_pylist())
-                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"]}).encode()))
+                rows = chunk.data.num_rows if chunk.data is not None else 0
+                # Every row accounted for, as a server of the proof answers (close() is True only then, Dec 5, 2026).
+                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"],
+                                                      "verdicts": {"stored": rows, "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0, "dropped": 0}}).encode()))
 
     server = StandIn()
     thread = threading.Thread(target=server.serve, daemon=True)

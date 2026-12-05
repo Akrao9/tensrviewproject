@@ -76,8 +76,11 @@ def test_a_quiet_stream_sends_keepalives_and_an_answer_keeps_it(tmp_path, answer
     sent = server.keepalives[:4]
     assert [m["keepalive"] for m in sent] == [1, 2, 3, 4]
     for metadata in sent:
+        # The store question's keys, with the start every empty batch names since the server's second round (Dec 5,
+        # 2026: an empty batch that names none is refused as its stream's first) and the file it belongs to.
         assert {k: v for k, v in metadata.items() if k != "keepalive"} == {
-            "schema_version": 3, "run_id": RUN, "rank": 0, "min_step": None, "max_step": None, "end_byte_offset": 0}
+            "schema_version": 3, "run_id": RUN, "rank": 0, "min_step": None, "max_step": None, "end_byte_offset": 0,
+            "start_byte_offset": 0, "source_id": flight.source_id_of(path), "skipped": []}
     assert json.loads(flight.offset_path(path).read_text())["offset"] == path.stat().st_size
     assert sender.keepalives_sent >= 4
 

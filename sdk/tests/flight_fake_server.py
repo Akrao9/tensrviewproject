@@ -147,7 +147,14 @@ class ProofServer(flight.FlightServerBase):
     the proof (no `verdicts`, no `ledger`); `defer_replays` counts replayed rows on the next answer instead (the
     server's rows that replay rows still in its buffer), and on a last answer when the sender ends its side;
     `delay` seconds before each data answer; `unavailable` ends each call with UNAVAILABLE at its first data batch;
-    `hold_open` keeps a call open after the sender ends its side, until `release` is set (shutdown sets it)."""
+    `hold_open` keeps a call open after the sender ends its side, until `release` is set (shutdown sets it).
+
+    As the server's second round was built (Dec 5, 2026): an empty version-3 batch that names no start takes the end
+    of its stream's last batch as its start, and is refused when its stream sent none before it; a refusal sends its
+    range on the ack channel first, `{"end_byte_offset", "refused": {"start_byte_offset", "end_byte_offset", "column"},
+    "store_id"}` (column `source_start` for a tiling failure, `source_id` or `start_byte_offset` for those keys), then
+    INVALID_ARGUMENT; only a batch with no rows, nothing skipped and its start equal to its end skips the tiling check;
+    and an answer's counts cover the batch it answers."""
 
     KINDS = ("stored", "replayed", "conflict", "gap", "late", "unproven", "dropped")
     UNTILED = "the rows' places and the skipped units do not tile bytes {start} to {end} of the source"
@@ -213,12 +220,21 @@ class ProofServer(flight.FlightServerBase):
             self.refused.append(text)
         raise pa.ArrowInvalid(text)
 
+    def _refuse_range(self, writer, start, end, column, text):
+        """A refusal for good as the server of the proof sends it: the range on the ack channel first, then
+        INVALID_ARGUMENT."""
+        refusal = {"end_byte_offset": self.acked, "store_id": self.store_id,
+                   "refused": {"start_byte_offset": start, "end_byte_offset": end, "column": column}}
+        writer.write(pa.py_buffer(json.dumps(refusal).encode()))
+        self._refuse(text)
+
     def do_put(self, context, descriptor, reader, writer):
         with self.lock:
             self.streams += 1
             number = self.streams
             self.schemas.append(reader.schema)
         last_end = None
+        stream_end = None  # the end of this stream's last batch
         while True:
             try:
                 chunk = reader.read_chunk()
@@ -232,7 +248,8 @@ class ProofServer(flight.FlightServerBase):
                                       "reads versions 1 and 2")
             rows = chunk.data.to_pylist() if chunk.data is not None else []
             end = metadata["end_byte_offset"]
-            if not rows and end == 0:
+            if not rows and end == 0 and not metadata.get("skipped"):
+                stream_end = 0
                 if "keepalive" in metadata:
                     with self.lock:
                         self.keepalives.append(metadata)
@@ -249,20 +266,29 @@ class ProofServer(flight.FlightServerBase):
                     answer = {"end_byte_offset": 0, "store_id": self.store_id}
                 writer.write(pa.py_buffer(json.dumps(answer).encode()))
                 continue
-            data = "start_byte_offset" in metadata
+            if metadata.get("schema_version") == 3 and "start_byte_offset" not in metadata:
+                # An empty batch naming no start takes its stream's last batch's end; with none before it, refused.
+                if stream_end is None:
+                    self._refuse_range(writer, 0, end, "start_byte_offset",
+                                       "a version-3 batch names no start_byte_offset and its stream sent none before it")
+                metadata["start_byte_offset"] = stream_end
+            stream_end = end
+            start = metadata.get("start_byte_offset")
+            skipped = metadata.get("skipped") or []
+            data = start is not None and (bool(rows) or bool(skipped) or start != end)
             if data and metadata.get("schema_version") == 3:
                 names = set(chunk.data.schema.names) if chunk.data is not None else set()
-                if not isinstance(metadata.get("source_id"), str) or not set(PROOF_COLUMNS) <= names:
-                    self._refuse("a version-3 batch needs source_id and the columns " + ", ".join(PROOF_COLUMNS))
+                if not isinstance(metadata.get("source_id"), str):
+                    self._refuse_range(writer, start, end, "source_id", "a version-3 batch needs its source_id")
+                if not set(PROOF_COLUMNS) <= names:
+                    self._refuse_range(writer, start, end, "source_start",
+                                       "a version-3 batch needs the columns " + ", ".join(PROOF_COLUMNS))
                 problem = tiling_problem(metadata, rows)
                 if problem is not None:
-                    start = metadata["start_byte_offset"]
                     with self.lock:
                         self.problems.append(problem)
-                    refusal = {"end_byte_offset": self.acked, "store_id": self.store_id,
-                               "refused": {"start_byte_offset": start, "end_byte_offset": end}}
-                    writer.write(pa.py_buffer(json.dumps(refusal).encode()))
-                    self._refuse(self.UNTILED.format(start=start, end=end) + f": {problem}")
+                    self._refuse_range(writer, start, end, "source_start",
+                                       self.UNTILED.format(start=start, end=end) + f": {problem}")
             if data and self.unavailable:
                 raise flight.FlightUnavailableError("the stand-in is unavailable")
             if self.delay:

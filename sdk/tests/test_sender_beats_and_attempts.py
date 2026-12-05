@@ -85,7 +85,10 @@ def _beat_server(fail_beats: int = 0, fail_batches: int = 0):
                     self.metadata.append(metadata)
                     self.rows.extend(chunk.data.to_pylist())
                     self.seen.notify_all()
-                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"]}).encode()))
+                rows = chunk.data.num_rows if chunk.data is not None else 0
+                # Every row accounted for, as a server of the proof answers (close() is True only then, Dec 5, 2026).
+                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": metadata["end_byte_offset"],
+                                                      "verdicts": {"stored": rows, "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0, "dropped": 0}}).encode()))
 
         def wait_for(self, condition, timeout: float = DEADLINE) -> bool:
             with self.seen:

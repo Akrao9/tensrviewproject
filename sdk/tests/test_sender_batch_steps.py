@@ -51,7 +51,9 @@ def _sent(tmp_path: Path, records: list[dict]) -> list[bytes]:
                 data = chunk.app_metadata.to_pybytes()
                 self.metadata.append(data)
                 end = json.loads(data)["end_byte_offset"]
-                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": end}).encode()))
+                rows = chunk.data.num_rows if chunk.data is not None else 0
+                # Every row accounted for, as a server of the proof answers (close() is True only then, Dec 5, 2026).
+                writer.write(pa.py_buffer(json.dumps({"end_byte_offset": end, "verdicts": {"stored": rows, "replayed": 0, "conflict": 0, "gap": 0, "late": 0, "unproven": 0, "dropped": 0}}).encode()))
 
     path = tmp_path / f"{RUN}.rank0.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")

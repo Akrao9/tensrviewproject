@@ -445,10 +445,10 @@ def test_the_stand_in_refuses_a_version_3_batch_without_its_source_or_columns(tm
     base = {"schema_version": 3, "run_id": RUN, "rank": 0, "min_step": 0, "max_step": 0, "start_byte_offset": 0,
             "end_byte_offset": end, "skipped": []}
     with _Serving(ProofServer()) as server:
-        assert "needs source_id" in _put(server.endpoint, base, proof.batch)
+        assert "needs its source_id" in _put(server.endpoint, base, proof.batch)
         bare = pa.RecordBatch.from_arrays(proof.batch.columns[:len(flight.flight_schema())],
                                           schema=flight.flight_schema())
-        assert "needs source_id" in _put(server.endpoint, {**base, "source_id": "0" * 64}, bare)
+        assert "needs the columns" in _put(server.endpoint, {**base, "source_id": "0" * 64}, bare)
         assert _put(server.endpoint, {**base, "source_id": "0" * 64}, proof.batch) == ""
 
 
@@ -463,3 +463,23 @@ def test_how_large_skipped_gets_for_a_member_of_100000_lines_with_one_row_sent()
     size = len(json.dumps({"skipped": proof.skipped_units}))
     assert len(proof.skipped_units) == 99_999
     assert 1_500_000 < size < 4 << 20, size
+
+
+def test_every_empty_batch_names_its_start_and_the_stand_in_refuses_one_that_names_none_first(tmp_path):
+    """The server's second round (Dec 5, 2026): an empty version-3 batch that names no start takes its stream's last
+    batch's end, and is refused as a stream's first. The sender names one on every batch: the store question and
+    the end batch of a stream that sent no rows claim no bytes, start equal to end."""
+    path = tmp_path / "r.rank0.jsonl"
+    path.write_bytes(step(0))
+    with _Serving(ProofServer()) as server:
+        assert _sender(path, server.endpoint).close(timeout=20) is True
+        again = flight.FlightSender(path, server.endpoint, RUN, 0, batch_seconds=0.05, poll_seconds=0.02,
+                                    keepalive_seconds=0, sends_end=True)
+        assert again.close(timeout=20) is True
+        ends = [m for m, _ in server.batches if "rank_end" in m]
+        assert [(m["start_byte_offset"], m["end_byte_offset"]) for m in ends] == [(path.stat().st_size,) * 2]
+        empty = pa.RecordBatch.from_pylist([], schema=flight.sent_schema())
+        text = _put(server.endpoint, {"schema_version": 3, "run_id": RUN, "rank": 0, "min_step": None,
+                                      "max_step": None, "end_byte_offset": 5, "rank_end": flight.CLOSED_END}, empty)
+        assert "names no start_byte_offset" in text
+    assert server.questions == 1
