@@ -103,6 +103,93 @@ pub struct RankObject {
     pub bytes: u64,
 }
 
+/// Why a create-only write of a part or a scalars object was refused ([`Storage::write_part`],
+/// [`Storage::write_scalars`]). Returned inside the crate's boxed [`Error`], so a caller tells it from a store
+/// error with `error.downcast_ref::<CreateRefused>()`. Nothing was written or replaced in either case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateRefused {
+    /// An object of that name is stored and holds other rows than those written (compared as decoded rows, not
+    /// as file bytes): other values, fewer or more rows, or other columns. `said` is the sentence.
+    Differs {
+        location: Path,
+        family: ObjectFamily,
+        said: String,
+    },
+    /// The store answered that it cannot create an object only when none of its name exists (`NotImplemented`
+    /// to `PutMode::Create`, as S3 with conditional puts turned off does). [`Storage::probe_create_only`] at the
+    /// start keeps a server off such a store; this is what a write says if it meets one anyway.
+    NotSupported { location: Path, said: String },
+}
+
+impl std::fmt::Display for CreateRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CreateRefused::Differs { said, .. } | CreateRefused::NotSupported { said, .. } => f.write_str(said),
+        }
+    }
+}
+
+impl std::error::Error for CreateRefused {}
+
+/// What a create-only write found under the object's name ([`Storage::create_part`], [`Storage::create_scalars`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// No object had the name: these rows are stored now.
+    New,
+    /// An object of the name holds the same rows: an earlier put of them landed (a put that reported failure
+    /// after the store had committed it, tried again). Nothing was written.
+    Same,
+    /// An object of the name holds other rows; nothing was written or replaced.
+    Differs(CreateRefused),
+}
+
+/// A create-only write's result: the object's name, what was found, and the object's rows and bytes as stored
+/// (for `Same` and `Differs`, those of the object already there).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Created {
+    pub location: Path,
+    pub outcome: Outcome,
+    pub rows: u64,
+    pub bytes: u64,
+    /// Whether the rows written have the `record_sha256` column (the ledger's `hashed`).
+    pub hashed: bool,
+}
+
+/// The place of a record in its source, from a part's four place columns (contract point 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofPlace {
+    pub start: i64,
+    pub end: i64,
+    pub line: i32,
+    pub lines: i32,
+}
+
+/// One row of a part or scalars object as [`Storage::part_proofs`] reads it: its key, and its hash and place
+/// where the object has them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofRow {
+    pub attempt: i64,
+    /// The row's step (a part) or `seq` (a scalars object); none for a row whose key column is null.
+    pub key: Option<i64>,
+    pub sha256: Option<[u8; 32]>,
+    pub place: Option<ProofPlace>,
+}
+
+/// The key, hash and place columns of one stored object, in row order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartProofs {
+    pub location: Path,
+    pub family: ObjectFamily,
+    pub rows: Vec<ProofRow>,
+    /// Whether the object has the `record_sha256` column (every part stored before Dec 2026 has not).
+    pub hashed: bool,
+    /// Whether the object has all four place columns.
+    pub placed: bool,
+    /// The columns of `record_sha256`, `source_start`, `source_end`, `source_line` and `source_lines` the object
+    /// does not have, in that order: empty for an object written with the proof.
+    pub missing: Vec<&'static str>,
+}
+
 /// The file at the store root that names the store (L3, decided by the author on Nov 20, 2026):
 /// `{"store_id": "<32 lowercase hex digits>", "created_at_ms": <Unix milliseconds>}`. Written once,
 /// by the first server to find none, and returned with every acknowledgement, so a sender can tell
@@ -1030,6 +1117,44 @@ impl Storage {
             )
             .into()),
         }
+    }
+
+    /// Writes `batches` as one part, created only if no object has its name; see [`Outcome`].
+    pub async fn create_part(
+        &self,
+        run_id: &str,
+        rank: i32,
+        attempt: i64,
+        batches: &[RecordBatch],
+        min_step: i64,
+        max_step: i64,
+    ) -> Result<Created, Error> {
+        let _ = (run_id, rank, attempt, batches, min_step, max_step);
+        Err("create_part is not built yet".into())
+    }
+
+    /// Writes `batches` as one scalars object, created only if no object has its name; see [`Outcome`].
+    pub async fn create_scalars(
+        &self,
+        run_id: &str,
+        rank: i32,
+        attempt: i64,
+        batches: &[RecordBatch],
+        first_seq: i64,
+        last_seq: i64,
+    ) -> Result<Created, Error> {
+        let _ = (run_id, rank, attempt, batches, first_seq, last_seq);
+        Err("create_scalars is not built yet".into())
+    }
+
+    /// Whether the store refuses a second create of one name.
+    pub async fn probe_create_only(&self) -> Result<(), Error> {
+        Err("probe_create_only is not built yet".into())
+    }
+
+    /// The key, hash and place columns of one part or scalars object.
+    pub async fn part_proofs(&self, location: &Path) -> Result<PartProofs, Error> {
+        Err(format!("part_proofs of {location} is not built yet").into())
     }
 
     /// The lowest and highest `seq` in an object of scalar-only rows, read from its `seq` column
