@@ -644,32 +644,48 @@ def test_an_optimizer_per_parameter_makes_no_device_index_after_warm_up(count, i
 
 def test_an_optimizer_step_in_a_compiled_function_adds_no_frame_under_manual_steps():
     # auto_step=False: the hook that learns what an optimizer holds returns at once while Dynamo traces, so a
-    # compiled function that calls opt.step() compiles as many frames as with no session at all.
-    def run(with_session: bool) -> int:
-        torch._dynamo.reset()
-        torch._dynamo.utils.counters.clear()
-        torch.manual_seed(0)
-        model = nn.Linear(4, 4)
-        opt = torch.optim.SGD(model.parameters(), lr=1e-2)
-        session = (tensorquill.init(model, sink=tensorquill.MemorySink(), auto_step=False, heartbeat_seconds=None)
-                   if with_session else None)
+    # compiled function that calls opt.step() compiles as many frames as with no session at all. Each side runs in a
+    # process of its own (review of 4eb5d432): in one process the second side's compile of opt.step reuses what the
+    # first compiled, and the count held with the fix turned off.
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
 
-        @torch.compile(backend="aot_eager")
-        def train_step(x: torch.Tensor) -> None:
-            model(x).pow(2).mean().backward()
-            opt.step()
-            opt.zero_grad()
+    script = (
+        "import json, sys, warnings, torch\n"
+        "from torch import nn\n"
+        "import tensorquill\n"
+        "warnings.simplefilter('ignore')\n"
+        "torch.manual_seed(0)\n"
+        "model = nn.Linear(4, 4)\n"
+        "opt = torch.optim.SGD(model.parameters(), lr=1e-2)\n"
+        "session = (tensorquill.init(model, sink=tensorquill.MemorySink(), auto_step=False, heartbeat_seconds=None)\n"
+        "           if sys.argv[1] == 'session' else None)\n"
+        "@torch.compile(backend='aot_eager')\n"
+        "def train_step(x):\n"
+        "    model(x).pow(2).mean().backward()\n"
+        "    opt.step()\n"
+        "    opt.zero_grad()\n"
+        "for _ in range(3):\n"
+        "    train_step(torch.randn(8, 4))\n"
+        "    if session is not None:\n"
+        "        session.step()\n"
+        "if session is not None:\n"
+        "    session.close()\n"
+        "print(json.dumps(int(torch._dynamo.utils.counters['frames']['total'])))\n"
+    )
+    src = str(Path(tensorquill.__file__).resolve().parents[1])
+    env = {**os.environ, "PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")}
 
-        for _ in range(3):
-            train_step(torch.randn(8, 4))
-            if session is not None:
-                session.step()
-        if session is not None:
-            session.close()
-        return int(torch._dynamo.utils.counters["frames"]["total"])
+    def run(side: str) -> int:
+        done = subprocess.run([sys.executable, "-c", script, side], capture_output=True, text=True, env=env,
+                              timeout=300)
+        assert done.returncode == 0, done.stderr[-2000:]
+        return json.loads(done.stdout.strip().splitlines()[-1])
 
-    assert run(True) == run(False)
-
+    assert run("session") == run("none")
 
 def test_a_second_optimizer_the_scaler_skips_twice_is_read_unscaled():
     # No explicit unscale_: scaler.step unscales each optimizer's gradients just before its step. The second
@@ -723,3 +739,106 @@ def test_a_later_optimizer_observed_again_makes_no_device_index_after_warm_up(wo
     session.close()
     assert made == []
 
+
+
+
+# ---- Branches the review of 4eb5d432 found held by no test (Dec 5, 2026) ----------------------------------------------
+
+
+class Layers(nn.Module):
+    """Four layers in a chain; `skip` leaves `c` out of the forward (its parameters get no gradient)."""
+
+    def __init__(self, dtype: torch.dtype = torch.float32) -> None:
+        super().__init__()
+        self.a, self.b, self.c, self.d = (nn.Linear(4, 4).to(dtype) for _ in range(4))
+        self.skip = False
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.b(self.a(x))
+        if not self.skip:
+            x = self.c(x)
+        return self.d(x)
+
+
+def test_a_read_by_hand_stays_against_one_parameter_optimizers():
+    # The lead holds a; each of b's and c's four parameters has an optimizer of its own, stepping after the lead on the
+    # same backward. session.record_grads() by hand before clipping: every norm stays the unclipped one, the single-
+    # parameter optimizers' too (their straight read is not taken when the step was read by hand, and the one-row merge
+    # only fills a row that has no read).
+    torch.manual_seed(0)
+    model = Layers()
+    lead = torch.optim.SGD([*model.a.parameters(), *model.d.parameters()], lr=1e-2)
+    singles = [torch.optim.SGD([p], lr=1e-2) for p in [*model.b.parameters(), *model.c.parameters()]]
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    wanted = []
+    for _ in range(STEPS):
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        wanted.append({**_norms(model.a, "a"), **_norms(model.b, "b"), **_norms(model.c, "c"), **_norms(model.d, "d")})
+        session.record_grads()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1e-3)
+        lead.step()
+        for opt in singles:
+            opt.step()
+        lead.zero_grad()
+        for opt in singles:
+            opt.zero_grad()
+    session.close()
+    for record, want in zip(_records(sink), wanted):
+        _read_as(record, want)
+
+
+@pytest.mark.parametrize("held", [1, 2])
+def test_a_parameter_with_no_gradient_does_not_get_the_step_befores_norm(held):
+    # float64 weights, which the straight one-parameter read does not take, so every later optimizer's read goes
+    # through the scratch merge; c's optimizer (held=1: one per parameter; held=2: one for c's weight and bias) steps
+    # every iteration, and c is left out of the forward on odd steps: those records have no norm for c, not the one
+    # the step before read.
+    torch.manual_seed(0)
+    model = Layers(torch.float64)
+    lead = torch.optim.SGD([*model.a.parameters(), *model.b.parameters(), *model.d.parameters()], lr=1e-2)
+    later = ([torch.optim.SGD([p], lr=1e-2) for p in model.c.parameters()] if held == 1
+             else [torch.optim.SGD(model.c.parameters(), lr=1e-2)])
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    for step in range(STEPS):
+        model.skip = step % 2 == 1
+        model(torch.randn(8, 4, dtype=torch.float64)).pow(2).mean().backward()
+        lead.step()
+        for opt in later:
+            opt.step()
+        lead.zero_grad()
+        for opt in later:
+            opt.zero_grad()
+    session.close()
+    for record in _records(sink):
+        has = {"c.weight", "c.bias"} & set(record["grad_norms"])
+        assert has == (set() if record["step"] % 2 else {"c.weight", "c.bias"}), record["step"]
+
+
+def test_a_later_optimizer_with_a_parameter_left_without_a_gradient_keeps_its_other_norms():
+    # One later optimizer holds c's weight and d's weight; c is left out of the forward on odd steps, so there the
+    # optimizer's read finds one gradient of its two: d's weight is still read (the optimizer's whole index is used
+    # only when every one of its parameters had a gradient).
+    torch.manual_seed(0)
+    model = Layers()
+    lead = torch.optim.SGD([*model.a.parameters(), *model.b.parameters(), model.c.bias, model.d.bias], lr=1e-2)
+    later = torch.optim.SGD([model.c.weight, model.d.weight], lr=1e-2)
+    sink = tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=sink, capture="full", every=4, weights=4, heartbeat_seconds=None)
+    torch.manual_seed(1)
+    wanted = []
+    for step in range(STEPS):
+        model.skip = step % 2 == 1
+        model(torch.randn(8, 4)).pow(2).mean().backward()
+        wanted.append(float(torch.linalg.vector_norm(model.d.weight.grad)))
+        lead.step()
+        later.step()
+        lead.zero_grad()
+        later.zero_grad()
+    session.close()
+    records = _records(sink)
+    assert [r["grad_norms"].get("d.weight") for r in records] == pytest.approx(wanted, rel=1e-6)
+    assert all(("c.weight" in r["grad_norms"]) == (r["step"] % 2 == 0) for r in records)
