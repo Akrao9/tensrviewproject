@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 from test_mcp_server import TOOLS, child_env
-from test_mcp_wire_fixture import CAPTURE, WIRE, _normalized
+from test_mcp_wire_fixture import CAPTURE, WIRE, differences
 
 
 def _calls() -> list[tuple[dict, dict]]:
@@ -74,7 +74,7 @@ def _check(seen: dict) -> None:
     for answer, (params, reply) in zip(seen["answers"], _calls(), strict=True):
         expected = reply["result"]
         assert answer["content"] == [{"type": "text", "text": answer["content"][0]["text"]}]
-        assert _normalized({"result": answer})["result"]["content"] == expected["content"], params
+        assert not differences({"result": {"content": expected["content"]}}, {"result": {"content": answer["content"]}}), params
         assert answer["isError"] is expected["isError"], params
         assert "structuredContent" not in answer
     assert seen["unknown"] == WIRE["replies"][9]["error"]
