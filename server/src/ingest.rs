@@ -604,10 +604,31 @@ struct StreamTally {
     faults: AtomicU64,
 }
 
+/// The keep-alive answer a stream's response has not taken yet (lane S2, contract point 9): one at most, a newer one
+/// replacing it, since a sender needs only its latest `k`; so a sender that sends keep-alives and reads no answer
+/// makes the server hold one answer, not one each.
+#[derive(Default)]
+struct KeepaliveSlot {
+    answer: Mutex<Option<PutResult>>,
+    waker: futures::task::AtomicWaker,
+}
+
+impl KeepaliveSlot {
+    fn offer(&self, answer: PutResult) {
+        *locked(&self.answer) = Some(answer);
+        self.waker.wake();
+    }
+
+    fn take(&self) -> Option<PutResult> {
+        locked(&self.answer).take()
+    }
+}
+
 /// The response of one `DoPut` stream, and the tally of what was acknowledged on it.
 #[derive(Clone)]
 struct AckSender {
     responses: mpsc::UnboundedSender<Result<PutResult, Status>>,
+    keepalive: Arc<KeepaliveSlot>,
     tally: Arc<StreamTally>,
     /// A folder's rows ([`FolderRows`]), which may stay open for the server's life: the rank buffer lets
     /// it go once everything it sent is stored and acknowledged (`Ingest::flush`), so an idle one does
@@ -966,6 +987,9 @@ pub struct Ingest {
     intake: Mutex<HashMap<String, judge_intake::IntakeRun>>,
     intake_lock: tokio::sync::Mutex<()>,
     intake_version: std::sync::atomic::AtomicU64,
+    /// Every message read from a `DoPut` stream's transport since the server started (lane S2: a test sees that a
+    /// stream reads one message ahead of a batch being taken, and no more).
+    messages: AtomicU64,
 }
 
 impl Ingest {
@@ -1004,6 +1028,7 @@ impl Ingest {
             intake: Mutex::new(HashMap::new()),
             intake_lock: tokio::sync::Mutex::new(()),
             intake_version: std::sync::atomic::AtomicU64::new(0),
+            messages: AtomicU64::new(0),
             used: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             stopping: tokio::sync::watch::Sender::new(false),
@@ -1017,6 +1042,12 @@ impl Ingest {
     /// is not seen until the server starts again.
     pub async fn store_id(&self) -> Result<String, crate::storage::Error> {
         self.store_id.get_or_try_init(|| self.storage.store_id()).await.cloned()
+    }
+
+    /// Every message read from a `DoPut` stream's transport since the server started: a stream reads at most one
+    /// message ahead of the batch it is taking (`run_stream`), so a slow store holds back the sender (lane S2).
+    pub fn messages_received(&self) -> u64 {
+        self.messages.load(Ordering::SeqCst)
     }
 
     /// Rows dropped since the server started because a key of theirs was null, by the key
@@ -1395,11 +1426,14 @@ impl Ingest {
             let accepted = ack.tally.accepted.load(Ordering::SeqCst);
             checked.start = (accepted >= 0).then_some(accepted);
         }
+        // The batch as sent, for the rows dropped from it (an Arc's clone: no row is copied).
+        let sent_batch = batch.clone();
         let DecodedRows {
             pieces,
             scalar_pieces,
             dropped,
             attempts,
+            dropped_rows,
         } = if question {
             DecodedRows::default()
         } else {
@@ -1443,6 +1477,18 @@ impl Ingest {
         if !question && !buffer.ack.as_ref().is_some_and(|held| held.same_channel(ack)) {
             buffer.proofs.forget_verdicts();
         }
+        // The batch counts under its own number until it is taken whole (`proving::Proofs`); first its rows dropped.
+        if !question {
+            buffer.proofs.begin();
+            let attempt = sender.or(attempts.first().copied()).unwrap_or(0);
+            if let Err(status) = self
+                .record_dropped(key, &sent_batch, &dropped_rows, attempt, &checked, &mut buffer.proofs)
+                .await
+            {
+                proving::abandon(&mut buffer);
+                return Err(status);
+            }
+        }
         // The owner attempt's highest step kept is its progress. Rows of any other attempt are
         // stored and counted, never progress (RS05; until Nov 19, 2026 the last attempt of the batch
         // to keep rows was taken as the rank's).
@@ -1472,6 +1518,8 @@ impl Ingest {
                 told.kept_rows += taken.kept_rows;
                 told.kept_scalars += taken.kept_scalars;
             }
+            // Its counts go: the batch sent again counts what it finds (lane S2).
+            proving::abandon(&mut buffer);
             if !let_go || taken.kept {
                 let attempt = taken.attempt(owner, buffer.attempt);
                 self.told(key, Comeback::Attempt(attempt), || {
@@ -1484,6 +1532,7 @@ impl Ingest {
             }
             return Err(status);
         }
+        buffer.proofs.commit();
         let attempt = taken.attempt(owner, buffer.attempt);
         let Taken {
             progressed,
@@ -2184,6 +2233,7 @@ impl Ingest {
                 None if ended => break,
                 None => {
                     let Some(data) = stream.next().await else { break };
+                    self.messages.fetch_add(1, Ordering::SeqCst);
                     // A message is read from the transport first, then decoded on its own, so the guard around
                     // the decode covers Arrow's reader and nothing of the transport (`Decoder`). A malformed
                     // batch ends the stream here with `INVALID_ARGUMENT`, before anything of it is counted,
@@ -2241,7 +2291,10 @@ impl Ingest {
                     taken = &mut take => break taken?,
                     next = stream.next(), if queued.is_none() && !ended => match next {
                         None => ended = true,
-                        Some(data) => match data.and_then(|data| decoder.decode(data)) {
+                        Some(data) => match data.and_then(|data| {
+                            self.messages.fetch_add(1, Ordering::SeqCst);
+                            decoder.decode(data)
+                        }) {
                             Ok(None) => {}
                             Ok(Some(message)) => {
                                 let inner = &message.inner;
@@ -2355,8 +2408,9 @@ impl Ingest {
         if let Some(id) = self.store_id.get() {
             reply["store_id"] = serde_json::json!(id);
         }
-        // The sender may be gone; it asks again on its next stream.
-        let _ = ack.responses.send(Ok(put_result(&reply)));
+        // Held in the stream's one slot, a newer answer replacing an older one not taken (the sender may be gone, or
+        // not reading: it asks again).
+        ack.keepalive.offer(put_result(&reply));
     }
 
     /// The rank buffer `buffer`, locked, set back to what a restart leaves if a panic unwinds while it
@@ -2879,6 +2933,7 @@ impl Ingest {
             key,
             ack: AckSender {
                 responses,
+                keepalive: Arc::default(),
                 tally: Arc::new(StreamTally {
                     acknowledged: std::sync::atomic::AtomicI64::new(-1),
                     accepted: std::sync::atomic::AtomicI64::new(-1),
@@ -3735,8 +3790,13 @@ pub const ROWS_REFUSED_COLUMN_KEY: &str = "tensorquill-refused-column";
 ///
 /// A key column that is missing or of another type refuses the batch, naming the column: no row of
 /// it can be read then.
-fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordBatch, Dropped), Refused> {
+/// The rows dropped, by their place in the batch as given, each with the key it lacked (as `Dropped` counts it): what
+/// the proof records for a version 3 batch (lane S2).
+type DroppedRows = Vec<(usize, &'static str)>;
+
+fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordBatch, Dropped, DroppedRows), Refused> {
     let mut keep = vec![true; batch.num_rows()];
+    let mut reasons: Vec<Option<&'static str>> = vec![None; batch.num_rows()];
     let mut dropped = Vec::new();
     for (name, wanted) in &KEY_COLUMNS {
         let Some(column) = batch.column_by_name(name) else {
@@ -3764,6 +3824,7 @@ fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordB
         for (row, kept) in keep.iter_mut().enumerate() {
             if *kept && column.is_null(row) {
                 *kept = false;
+                reasons[row] = Some(*name);
                 rows += 1;
             }
         }
@@ -3779,6 +3840,7 @@ fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordB
     for (row, kept) in keep.iter_mut().enumerate() {
         if *kept && !readable.contains(&versions.value(row)) {
             *kept = false;
+            reasons[row] = Some(UNSUPPORTED_SCHEMA_VERSION);
             rows += 1;
         }
     }
@@ -3790,13 +3852,19 @@ fn drop_unstorable_rows(batch: RecordBatch, readable: &[i32]) -> Result<(RecordB
         dropped.push((SEQ_COLUMN, rows));
     }
     if dropped.is_empty() {
-        return Ok((batch, dropped));
+        return Ok((batch, dropped, Vec::new()));
     }
+    let dropped_rows: DroppedRows = keep
+        .iter()
+        .enumerate()
+        .filter(|(_, kept)| !**kept)
+        .map(|(row, _)| (row, reasons[row].unwrap_or(SEQ_COLUMN)))
+        .collect();
     let batch = filter_record_batch(&batch, &BooleanArray::from(keep)).map_err(|error| Refused {
         column: None,
         status: Status::internal(error.to_string()),
     })?;
-    Ok((batch, dropped))
+    Ok((batch, dropped, dropped_rows))
 }
 
 /// The column whose non-null value marks a scalar-only row (`WAVE_AL_CONTRACT.md` sections 4.2 to
@@ -3843,13 +3911,13 @@ fn drop_scalar_records_without_seq(batch: &RecordBatch, keep: &mut [bool]) -> u6
 /// scalar-only rows taken out of them (`split_scalar_rows`): the step rows, the rows dropped, the
 /// scalar-only rows if there are any, and the attempts of the rows kept, of both kinds, in the order
 /// they first appear in the batch (`attempts_in_row_order`).
-type ReadableRows = (RecordBatch, Dropped, Option<RecordBatch>, Vec<i64>);
+type ReadableRows = (RecordBatch, Dropped, Option<RecordBatch>, Vec<i64>, DroppedRows);
 
 fn readable_rows(batch: RecordBatch, readable: &[i32]) -> Result<ReadableRows, Refused> {
-    let (batch, dropped) = drop_unstorable_rows(batch, readable)?;
+    let (batch, dropped, dropped_rows) = drop_unstorable_rows(batch, readable)?;
     let attempts = attempts_in_row_order(&batch);
     let (batch, scalars) = split_scalar_rows(batch)?;
-    Ok((batch, dropped, scalars, attempts))
+    Ok((batch, dropped, scalars, attempts, dropped_rows))
 }
 
 /// The attempts of a batch's rows, each once, in the order they first appear (BUG-07, wave AO): the
@@ -4071,6 +4139,8 @@ struct DecodedRows {
     scalar_pieces: Vec<(i64, RecordBatch)>,
     dropped: Dropped,
     attempts: Vec<i64>,
+    /// The rows dropped, by their place in the batch as given, with the key each lacked.
+    dropped_rows: DroppedRows,
 }
 
 /// Takes a data batch of metadata version `schema_version` apart (`accept`). Rows that cannot be
@@ -4080,7 +4150,7 @@ struct DecodedRows {
 /// refuses the batch whole, with no column named.
 fn decoded_rows(batch: RecordBatch, schema_version: i64) -> Result<DecodedRows, Refused> {
     let plain = |status: Status| Refused { column: None, status };
-    let (batch, dropped, scalars, attempts) = readable_rows(batch, row_versions(schema_version))?;
+    let (batch, dropped, scalars, attempts, dropped_rows) = readable_rows(batch, row_versions(schema_version))?;
     refuse_negative_steps(&batch).map_err(plain)?;
     let scalar_pieces = match scalars {
         Some(scalars) => {
@@ -4102,6 +4172,7 @@ fn decoded_rows(batch: RecordBatch, schema_version: i64) -> Result<DecodedRows, 
         scalar_pieces,
         dropped,
         attempts,
+        dropped_rows,
     })
 }
 
@@ -4314,6 +4385,8 @@ const CONNECTION_GONE: &str = "the response was dropped before the call ended: i
 /// polls the response to its end; after a close, the response is dropped first.
 struct AckResponse {
     acks: UnboundedReceiverStream<Result<PutResult, Status>>,
+    /// The latest keep-alive answer not taken yet (`KeepaliveSlot`), given after the acknowledgements waiting.
+    keepalive: Arc<KeepaliveSlot>,
     ended: Option<oneshot::Sender<bool>>,
     held: Arc<AtomicBool>,
 }
@@ -4325,7 +4398,17 @@ impl futures::Stream for AckResponse {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let next = std::task::ready!(self.acks.poll_next_unpin(cx));
+        let next = match self.acks.poll_next_unpin(cx) {
+            std::task::Poll::Ready(next) => next,
+            std::task::Poll::Pending => {
+                // Registered before the slot is looked at, so an answer offered meanwhile wakes this.
+                self.keepalive.waker.register(cx.waker());
+                return match self.keepalive.take() {
+                    Some(answer) => std::task::Poll::Ready(Some(Ok(answer))),
+                    None => std::task::Poll::Pending,
+                };
+            }
+        };
         if next.is_none() {
             if let Some(ended) = self.ended.take() {
                 let _ = ended.send(true);
@@ -4428,13 +4511,16 @@ impl FlightService for IngestService {
         let (responses, acks) = mpsc::unbounded_channel();
         let (ended, response_ended) = oneshot::channel();
         let response_held = Arc::new(AtomicBool::new(true));
+        let keepalive: Arc<KeepaliveSlot> = Arc::default();
         let response = AckResponse {
             acks: UnboundedReceiverStream::new(acks),
+            keepalive: keepalive.clone(),
             ended: Some(ended),
             held: response_held.clone(),
         };
         let ack = AckSender {
             responses,
+            keepalive,
             tally: Arc::new(StreamTally {
                 acknowledged: std::sync::atomic::AtomicI64::new(-1),
                 accepted: std::sync::atomic::AtomicI64::new(-1),

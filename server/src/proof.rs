@@ -71,6 +71,12 @@ impl From<crate::storage::ProofPlace> for Place {
 }
 
 /// What one record at or below the watermark, or above it, was found to be (contract point 4).
+///
+/// **The limit of `Replayed` (decided Dec 5, 2026).** On the Flight route the server has no line to hash: `Replayed`
+/// there means that the sender presented, for a stored key, the same hash and place as stored, which proves that the
+/// sender claims the same line, not that the row it sent equals the row stored (a row sent again with the stored hash
+/// and place and another value reads replayed). On the folder route the server reads the line and hashes it itself,
+/// so there the hash is the line's. Where a side has no hash the rows themselves are compared, which proves the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Above the watermark: taken to be stored.
@@ -85,6 +91,8 @@ pub enum Verdict {
     Late,
     /// Stored, but neither the hashes nor the rows can be compared.
     Unproven,
+    /// Not stored: a row of the batch that could not be stored (a key null or unreadable, a version not read).
+    Dropped,
 }
 
 /// The counts of an acknowledgement's verdicts, every one always present in its JSON.
@@ -96,6 +104,7 @@ pub struct Verdicts {
     pub gap: u64,
     pub late: u64,
     pub unproven: u64,
+    pub dropped: u64,
 }
 
 impl Verdicts {
@@ -107,10 +116,22 @@ impl Verdicts {
             Verdict::Gap => self.gap += rows,
             Verdict::Late => self.late += rows,
             Verdict::Unproven => self.unproven += rows,
+            Verdict::Dropped => self.dropped += rows,
         }
     }
 
-    /// `{"stored", "replayed", "conflict", "gap", "late", "unproven"}`, all six.
+    /// Adds `other`'s counts to these.
+    pub fn merge(&mut self, other: &Verdicts) {
+        self.stored += other.stored;
+        self.replayed += other.replayed;
+        self.conflict += other.conflict;
+        self.gap += other.gap;
+        self.late += other.late;
+        self.unproven += other.unproven;
+        self.dropped += other.dropped;
+    }
+
+    /// `{"stored", "replayed", "conflict", "gap", "late", "unproven", "dropped"}`, all seven.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "stored": self.stored,
@@ -119,6 +140,7 @@ impl Verdicts {
             "gap": self.gap,
             "late": self.late,
             "unproven": self.unproven,
+            "dropped": self.dropped,
         })
     }
 }
