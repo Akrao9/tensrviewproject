@@ -530,6 +530,9 @@ impl Ledger {
     /// before `at` (so that a walk always ends, even were the check made when an entry is read taken away), and a
     /// checkpoint. An error names the object.
     async fn previous(&self, at: u64, p: u64) -> Result<Entry, Error> {
+        // A long walk over a store that answers at once never waits otherwise: it lets the runtime's other tasks
+        // (and a caller's timeout) run between checkpoints.
+        tokio::task::yield_now().await;
         if p >= at {
             return Err(format!(
                 "ledger entry {} names entry {p} as its previous checkpoint, which is not before it",
