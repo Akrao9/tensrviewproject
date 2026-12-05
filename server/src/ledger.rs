@@ -574,14 +574,15 @@ impl Ledger {
     /// be listed by the first one ([`LedgerState::adopt`]), in key order, marked adopted: those stored after an entry
     /// with no entry of their own (a crash between the object and its entry). An entry that lists one adopts it.
     ///
-    /// Cost: one listing of the attempt's folder, and nothing more when it holds as many parts and scalars objects as
+    /// Cost: one listing of the attempt's folder with a delimiter (its objects, not the ledger's entries below it), and
+    /// nothing more when it holds as many parts and scalars objects as
     /// the totals count and every file the state holds is among them. That rests on each file being listed once
     /// (module doc) and every listed file being stored, which the order of writes gives (an object before its entry,
     /// and nothing deletes either). Otherwise the objects the state's files do not name
     /// are looked for in the older checkpoints, walking `prev` until all are found or the chain ends (at worst every
     /// checkpoint read once), and each orphan's footer is read.
     pub async fn orphans(&self) -> Result<Vec<FileEntry>, Error> {
-        let listed = self.storage.list_under(&self.attempt_dir, None).await?;
+        let listed = self.storage.list_folder(&self.attempt_dir).await?;
         let stored: Vec<&ObjectMeta> = listed
             .iter()
             .filter(|meta| self.stored_name(&meta.location).is_some())
@@ -831,7 +832,7 @@ impl Ledger {
 
     /// Every part and scalars object in the attempt's folder, described and marked adopted, in key order.
     async fn stored_files(&self) -> Result<Vec<FileEntry>, Error> {
-        let listed = self.storage.list_under(&self.attempt_dir, None).await?;
+        let listed = self.storage.list_folder(&self.attempt_dir).await?;
         let mut files = Vec::new();
         for meta in &listed {
             if self.stored_name(&meta.location).is_some() {

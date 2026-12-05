@@ -1298,6 +1298,12 @@ impl Storage {
         })
     }
 
+    /// The objects directly in the folder `prefix`, not those in folders below it (`list_with_delimiter`): an attempt's
+    /// parts and scalars objects without its `ledger/` entries.
+    pub(crate) async fn list_folder(&self, prefix: &Path) -> Result<Vec<ObjectMeta>, Error> {
+        Ok(self.store.list_with_delimiter(Some(prefix)).await?.objects)
+    }
+
     /// The bytes of the object at `path`; none when there is none.
     pub(crate) async fn read_object(&self, path: &Path) -> Result<Option<Bytes>, Error> {
         match self.store.get(path).await {
