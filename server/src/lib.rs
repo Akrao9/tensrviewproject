@@ -14,8 +14,6 @@ mod lock;
 pub mod page;
 pub mod proof;
 pub mod read;
-#[cfg(feature = "query")]
-pub mod scan;
 pub mod server;
 pub mod storage;
 pub mod store_lock;

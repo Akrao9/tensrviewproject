@@ -63,10 +63,6 @@ flate2 = "1.1.10"
 # catalog off a network filesystem), signal masks, the parent process, socket options and a socket's
 # send queue. Already in the lock.
 libc = "0.2"
-# The query engine under the read API on cloud stores, behind the feature `query` (not a default yet:
-# nothing is wired to it). Version 56 is the release on this crate's arrow 60.1 and object_store 0.14.2.
-# Only the Parquet reader: no SQL parser, no expression packages, no compression codecs of its own.
-datafusion = { version = "56", default-features = false, features = ["parquet"], optional = true }
 
 [features]
 # Cloud stores are on by default: the server's job is to write to S3, GCS or local disk. A build
@@ -75,8 +71,6 @@ datafusion = { version = "56", default-features = false, features = ["parquet"],
 default = ["s3", "gcs"]
 s3 = ["object_store/aws"]
 gcs = ["object_store/gcp"]
-# `scan.rs`: reads over an explicit list of part files with DataFusion.
-query = ["dep:datafusion"]
 
 [dev-dependencies]
 tempfile = "3"
