@@ -786,3 +786,37 @@ def test_a_working_folder_whose_path_cannot_be_read_still_falls_back(tmp_path):
     if "GETCWD_WORKS" in done.stdout:
         pytest.skip("os.getcwd() needs no permission here")
     assert "RETURNED" in done.stdout, done.stdout + done.stderr
+
+
+# ==== Faults found by the second review, at 8118db3b (Dec 5, 2026) ==================================
+
+
+def test_a_deleted_working_folder_does_not_raise_into_training(tmp_path):
+    """From the second review (8118db3b): the working folder is deleted under the job, so os.getcwd() fails and
+    making tensorquill-out fails with ENOENT; init raised FileNotFoundError into training there. It falls back."""
+    script = """
+import os, sys, torch, tensorquill
+os.rmdir(os.getcwd())
+model = torch.nn.Linear(4, 1)
+session = tensorquill.init(model, run_id="gone", every=2, endpoint=None)
+optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+for _ in range(4):
+    optimizer.zero_grad()
+    model(torch.randn(2, 4)).sum().backward()
+    optimizer.step()
+session.close()
+print("TRAINED")
+"""
+    work = tmp_path / "work"
+    work.mkdir()
+    temporary = tmp_path / "tmp"
+    temporary.mkdir(mode=0o700)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TENSORQUILL_")}
+    env["PYTHONPATH"] = os.pathsep.join([str(Path(tensorquill.__file__).parents[1]),
+                                         *filter(None, [os.environ.get("PYTHONPATH")])])
+    env["TMPDIR"] = str(temporary)
+    done = subprocess.run([sys.executable, "-c", script], cwd=work, env=env, capture_output=True, text=True,
+                          timeout=300)
+    assert done.returncode == 0 and "TRAINED" in done.stdout, done.stderr[-2000:]
+    written = temporary / "tensorquill-out" / "gone.rank0.jsonl"
+    assert written.exists() and "could not write gone.rank0.jsonl" in done.stderr, done.stderr[-2000:]

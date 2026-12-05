@@ -1,4 +1,4 @@
-"""Faults found in an independent review of `python -m tensorquill send` and of init's fall back output folder at
+"""Faults found in an independent review of `python -m tensorquill send` at
 8118db3b (Dec 5, 2026). Each test fails at that commit, through a real server process or a real child process.
 
 - A store that keeps its store ID (store.json) but no longer holds the run (runs/ deleted): the offset file's saved
@@ -8,7 +8,6 @@
   every file waits its whole --timeout (the README says a server that is down costs one timeout). With --timeout 45
   gRPC's UNAVAILABLE comes first and the later files are "not tried", as they should be.
 - Ctrl-C during a send ends the command with a KeyboardInterrupt traceback and no summary line.
-- A working folder that was deleted under the job: init raises FileNotFoundError into the training script.
 Tests only.
 """
 
@@ -21,7 +20,6 @@ import signal
 import socket
 import subprocess
 import sys
-import textwrap
 import time
 from pathlib import Path
 
@@ -101,29 +99,3 @@ def test_ctrl_c_ends_a_send_without_a_traceback(tmp_path):
         assert server.terminate() == 0
     assert child.returncode != 0
     assert "Traceback" not in err, err[-2000:]
-
-
-def test_a_deleted_working_folder_does_not_raise_into_training(tmp_path):
-    script = textwrap.dedent("""
-        import os, sys, torch, tensorquill
-        os.rmdir(os.getcwd())
-        model = torch.nn.Linear(4, 1)
-        session = tensorquill.init(model, run_id="gone", every=2, endpoint=None)
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-        for _ in range(4):
-            optimizer.zero_grad()
-            model(torch.randn(2, 4)).sum().backward()
-            optimizer.step()
-        session.close()
-        print("TRAINED")
-    """)
-    work = tmp_path / "work"
-    work.mkdir()
-    temporary = tmp_path / "tmp"
-    temporary.mkdir(mode=0o700)
-    env = {k: v for k, v in os.environ.items() if k not in SENDER_ENV}
-    env["PYTHONPATH"] = os.pathsep.join([str(SRC), *filter(None, [os.environ.get("PYTHONPATH")])])
-    env["TMPDIR"] = str(temporary)
-    done = subprocess.run([sys.executable, "-c", script], cwd=work, env=env, capture_output=True, text=True,
-                          timeout=300)
-    assert done.returncode == 0 and "TRAINED" in done.stdout, done.stderr[-2000:]
