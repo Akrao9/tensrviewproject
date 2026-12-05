@@ -419,12 +419,16 @@ def test_a_resend_whose_record_differs_from_the_stored_one_is_not_confirmed_and_
         assert changed != lines[4] and len(changed) == len(lines[4]) and json.loads(changed)["step"] == 4
         path.write_text("".join([*lines[:4], changed, *lines[5:]]), encoding="utf-8")
         again = send(tmp_path, "out", "--endpoint", server.endpoint, "--timeout", "20", "--from-start")
+        # Sent again with no option: nothing is owed past the saved offset, and the count kept in the offset file says
+        # the same.
+        third = send(tmp_path, "out", "--endpoint", server.endpoint, "--timeout", "20")
     finally:
         server.terminate()
-    assert again.returncode == 1, again.stdout + again.stderr
-    [line] = lines_of(again.stdout, path.name)
-    assert "not confirmed" in line and "the server answered 1 conflict for records of the file" in line, line
-    assert "sent whole" not in line, line
+    for result in (again, third):
+        assert result.returncode == 1, result.stdout + result.stderr
+        [line] = lines_of(result.stdout, path.name)
+        assert "not confirmed" in line and "the server answered 1 conflict for records of the file" in line, line
+        assert "sent whole" not in line and "not sent again" not in line, line
     findings = [finding for entry in sorted((store / "runs" / "c").glob("rank=0/attempt=*/ledger/*.json"))
                 for finding in json.loads(entry.read_text(encoding="utf-8")).get("findings", [])]
     assert [(f["kind"], f["step"]) for f in findings] == [("conflict", 4)], findings
