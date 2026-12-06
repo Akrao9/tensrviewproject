@@ -177,10 +177,6 @@ struct Args {
     /// may be above 8,192, and is taken as at most what the process may open less what is kept back.
     #[arg(long)]
     max_connections: Option<usize>,
-    /// Streams one Flight connection may have open at once (a sender of the SDK opens one; none was set before, so any
-    /// number). A client with more long-lived streams on one connection waits for a place.
-    #[arg(long, default_value_t = 100)]
-    max_streams_per_connection: u32,
     /// Bytes of Flight messages being received at once, across every stream, in MiB (1 to 4095). A message of 16 KiB
     /// or more is read once its length fits; past this a new message waits until one before it has been taken, and
     /// is refused with RESOURCE_EXHAUSTED (which a sender retries) after waiting 10 s. A message larger than this is
@@ -314,7 +310,6 @@ fn keepalive(interval: f64, timeout: f64) -> Result<Keepalive, String> {
 /// The flags of [`flight_limits`].
 struct FlightFlags {
     max_connections: Option<usize>,
-    max_streams_per_connection: u32,
     receive_mib: u32,
     handshake_seconds: f64,
 }
@@ -401,8 +396,8 @@ fn flight_limits(args: &FlightFlags) -> Result<(Limits, String), String> {
     if !(1..=4095).contains(&args.receive_mib) {
         return Err(format!("--receive-mib {}: give 1 to 4095", args.receive_mib));
     }
-    if args.max_connections == Some(0) || args.max_streams_per_connection == 0 {
-        return Err("--max-connections and --max-streams-per-connection take 1 or more".into());
+    if args.max_connections == Some(0) {
+        return Err("--max-connections takes 1 or more".into());
     }
     let handshake = flag("--handshake-seconds", args.handshake_seconds)?;
     if handshake.is_zero() {
@@ -412,7 +407,6 @@ fn flight_limits(args: &FlightFlags) -> Result<(Limits, String), String> {
     Ok((
         Limits {
             connections,
-            streams: args.max_streams_per_connection,
             receive_bytes: args.receive_mib * 1024 * 1024,
             handshake,
             ..Limits::default()
@@ -739,7 +733,6 @@ async fn run(mut args: Args, listen_given: bool, ingest_flags: Vec<String>) -> R
     let keepalive = keepalive(args.keepalive_seconds, args.keepalive_timeout_seconds)?;
     let (limits, cap_line) = flight_limits(&FlightFlags {
         max_connections: args.max_connections,
-        max_streams_per_connection: args.max_streams_per_connection,
         receive_mib: args.receive_mib,
         handshake_seconds: args.handshake_seconds,
     })?;
@@ -1449,13 +1442,13 @@ fn main() -> ExitCode {
 
 /// The flags an ingest server reads and a viewer never does (its own are --store, --http-listen, --ui, --allow-host,
 /// --store-retry-seconds and --catalog off): Flight's (--tls-cert, --tls-key, --allow-unauthenticated, --token,
-/// --keepalive-seconds, --keepalive-timeout-seconds, --max-connections, --max-streams-per-connection, --receive-mib,
+/// --keepalive-seconds, --keepalive-timeout-seconds, --max-connections, --receive-mib,
 /// --handshake-seconds), the
 /// ingest's (--quota-mib, --flush-steps, --flush-seconds, --abandon-hours), the watchdog's (--silent-seconds,
 /// --silent-factor, --critical-seconds, --pause-seconds, --start-seconds, --watchdog-seconds), --no-fsync (a viewer
 /// writes nothing) and --no-detect, which changes nothing since Nov 30, 2026 and is still an ingest server's flag.
 /// --listen and --records make a server no viewer at all.
-const INGEST_ONLY: [&str; 22] = [
+const INGEST_ONLY: [&str; 21] = [
     "tls_cert",
     "tls_key",
     "allow_unauthenticated",
@@ -1473,7 +1466,6 @@ const INGEST_ONLY: [&str; 22] = [
     "keepalive_seconds",
     "keepalive_timeout_seconds",
     "max_connections",
-    "max_streams_per_connection",
     "receive_mib",
     "handshake_seconds",
     "no_fsync",

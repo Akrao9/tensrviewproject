@@ -8,7 +8,7 @@
 //! - A connection that has not sent the HTTP/2 preface and the header of its first frame (33 bytes) within
 //!   `handshake` is closed (`--handshake-seconds`); under TLS the TLS handshake is given the same time, and what
 //!   follows it inside TLS is not timed here.
-//! - A connection has at most `streams` streams open (`--max-streams-per-connection`; none was set before, so a
+//! - A connection has at most `streams` streams open (100, fixed; none was set before, so a
 //!   client could open any number on one connection), and HTTP/2's flow-control windows are fixed at [`WINDOW`] for
 //!   a connection and for each stream (hyper's adaptive window grew them to 16 MiB), so a connection can make the
 //!   server hold at most that much it has not read.

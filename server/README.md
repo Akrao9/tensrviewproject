@@ -375,7 +375,7 @@ connection holds:
   before that there was no cap.)
 - A connection that has not started HTTP/2 (its preface and first frame) within `--handshake-seconds` (10) is
   closed; under TLS the TLS handshake has that long, and what follows it inside TLS is not timed.
-- A connection has at most `--max-streams-per-connection` streams (100; none was set before); a client with more
+- A connection has at most 100 streams (none was set before); a client with more
   long-lived streams on one connection waits for a place. HTTP/2's flow-control windows are fixed at 1 MiB, for a
   connection and for each stream (the adaptive window grew them to 16 MiB).
 - A message of 16 KiB or more is read only once its whole length fits in one budget across every stream,
@@ -398,7 +398,7 @@ the others waiting), and 4 connections of 4 streams 128 MB once the streams wait
 connections held 967 MB before; 1,000 connections of one stream held 882 MB, about 0.75 MB a connection; 50 connections
 of 100 streams held 123 MB. So the cap is what bounds it, at about 0.75 MB a connection of one stream and up to about
 2.5 MB one of 100 streams that each stop in a message (a whole cap of connections taken that way was not measured);
-lower `--max-connections` or `--max-streams-per-connection` to bound it lower. A client without the token, sending the
+lower `--max-connections` to bound it lower. A client without the token, sending the
 same to a server that has one, made it hold 2 MB. Only a client allowed to send (on loopback with no token, or one with
 the token) can take the budget: one that declares messages and sends them slowly makes the others wait, and be refused
 after 10 s, while it does. The quota of decoded rows (`--quota-mib`) is apart from it.
