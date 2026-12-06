@@ -202,6 +202,12 @@ class TensorQuillCallback(TrainerCallback):
 
     def on_train_end(self, args: Any, state: Any, control: Any, **_: Any) -> None:
         self._training = None  # the loop finished: a clean close
+        best = getattr(state, "best_model_checkpoint", None)
+        if (self.session is not None and not isinstance(self.session, DisabledSession)
+                and getattr(args, "load_best_model_at_end", False) is True and isinstance(best, str)):
+            # The Trainer has loaded the best checkpoint's weights (`_load_best_model`, after the last step and
+            # before this event): a load inside the attempt, recorded on the last step (`after_step`) at close.
+            self.session.checkpoint_files(best, event="load")
         self._close()
 
     def close(self) -> None:

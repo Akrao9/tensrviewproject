@@ -28,10 +28,28 @@ LISTS = ("missing", "missing_frozen", "missing_buffers", "unexpected", "shape_di
 
 
 def test_the_file_holds_its_cases():
-    assert len(COVERAGE) == 39 and len(RECORDS) == 17
+    assert len(COVERAGE) == 39 and len(RECORDS) == 22  # 5 of loads inside an attempt since lane H1 (Dec 5, 2026)
     assert sum(body["status"] == "pin" for body in CASES.values()) == 4
     for name, body in CASES.items():
         assert body["status"] in ("pin", "new") and body["says"] and body["expected"]
+
+
+def test_the_generator_writes_the_file_as_it_is(tmp_path):
+    """`make_cases.py` run again gives the document `cases.json` holds: the file is what its generator writes. Lane H1
+    (Dec 5, 2026) found four records cases whose `today` a regeneration rewrote, though nothing of them had changed:
+    `today` was the rule of the day the file was written, which reads the load's tensors since this contract."""
+    import os
+    import subprocess
+    import sys
+
+    here = Path(__file__).parent / "fixtures" / "checkpoint"
+    (tmp_path / "sdk" / "tests" / "fixtures" / "checkpoint").mkdir(parents=True)
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    done = subprocess.run([sys.executable, str(here / "make_cases.py")], cwd=tmp_path, env=env, capture_output=True,
+                          text=True, timeout=600)
+    assert done.returncode == 0, done.stderr[-2000:]
+    written = (tmp_path / "sdk" / "tests" / "fixtures" / "checkpoint" / "cases.json").read_text()
+    assert json.loads(written) == DOCUMENT
 
 
 def test_no_list_names_more_than_the_page_allows_and_each_is_sorted():
@@ -89,4 +107,4 @@ def test_a_finding_names_what_its_record_names():
                 assert finding["count"] == load["tensors"][key]["count"]
                 assert finding["tensors"] == load["tensors"][key]["names"]
                 seen += 1
-    assert seen == 4
+    assert seen == 6

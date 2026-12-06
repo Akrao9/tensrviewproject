@@ -408,7 +408,8 @@ def test_lightning_and_nested_checkpoints_are_read_by_shape():
         "MixedPrecision": {"scale": 512.0, "growth_factor": 2.0, "_growth_tracker": 0}, "hyper_parameters": {},
         "training": {"rng": {"cpu": torch.get_rng_state()}},
     })
-    assert manifest["components"]["optimizer"] == {"entries": 0, "param_groups": 1, "count": 1, "keys": ["optimizer_states"]}
+    assert manifest["components"]["optimizer"] == {"entries": 0, "param_groups": 1, "lr": [0.1], "params": 2, "count": 1,
+                                                   "keys": ["optimizer_states"]}
     assert manifest["components"]["scheduler"]["last_epoch"] == 120
     assert manifest["components"]["data"]["keys"] == ["loops"]
     assert manifest["components"]["rng"]["keys"] == ["training.rng"]

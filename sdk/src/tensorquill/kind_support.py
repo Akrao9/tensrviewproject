@@ -82,10 +82,11 @@ _ROWS: dict[str, tuple[str, str, tuple[tuple[str, str], ...]]] = {
     ),
     "resume_incomplete": (
         "cpu",
-        "as resume_data_mismatch",
+        "as resume_data_mismatch; since Dec 5, 2026 its bad case also loads the checkpoint again inside the resumed attempt without a tensor and exits 1 unless that load is a change of the incident at its step naming the tensor, and its good case exits 1 unless that load rolled the optimizer back to the save (run on the CPU of an Apple M1 Pro that day, PASS for both cases; the A100 cells ran the script before that part)",
         (
             ("sdk/examples/data_checkpoint_check.py", "ok = set(found) == wanted"),
             ("sdk/examples/data_checkpoint_check.py", "return 1 if failed else 0"),
+            ("sdk/examples/data_checkpoint_check.py", "inside = [c for c in found[\"resume_incomplete\"][\"changes\"] if c[\"step\"] == RELOAD_AT]"),
             ("GPU_RUN_SHEET.md", "| \"PASS\" for the bad and the good case | dry-run |"),
         ),
     ),

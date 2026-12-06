@@ -8440,6 +8440,1072 @@
     "fires": false
    }
   },
+  "a_load_inside_an_attempt_with_every_tensor_verified": {
+   "group": "records",
+   "status": "new",
+   "says": "A checkpoint loaded inside one attempt (a rollback in the same process) that holds every tensor and component. Nothing is raised, and the evidence says the comparison was made.",
+   "records": [
+    {
+     "step": 0,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 1,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 2,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 3,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 4,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 5,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 6,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 7,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 8,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 9,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0,
+     "checkpoint": {
+      "load": {
+       "components": {
+        "model": {
+         "tensors": 7,
+         "keys_hash": "c0ffee",
+         "keys": [
+          "model"
+         ]
+        },
+        "optimizer": {
+         "entries": 7,
+         "param_groups": 1,
+         "step": 10,
+         "keys": [
+          "optimizer"
+         ]
+        },
+        "rng": {
+         "keys": [
+          "rng"
+         ]
+        },
+        "data": {
+         "keys": [
+          "sampler"
+         ]
+        }
+       },
+       "tensors": {
+        "state": "compared",
+        "entry": "model",
+        "by": "name",
+        "model": 7,
+        "trainable": 7,
+        "checkpoint": 7,
+        "matched": 7
+       }
+      }
+     }
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 12,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 13,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 14,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    }
+   ],
+   "expected": {
+    "fires": false,
+    "checkpoint_tensors": {
+     "resumes": 1,
+     "entries": [
+      {
+       "step": 10,
+       "rank": 0,
+       "attempt": 1000,
+       "state": "compared",
+       "entry": "model",
+       "by": "name",
+       "model": 7,
+       "trainable": 7,
+       "checkpoint": 7,
+       "matched": 7
+      }
+     ]
+    }
+   },
+   "today": {
+    "fires": false
+   }
+  },
+  "a_load_inside_an_attempt_with_two_tensors_missing": {
+   "group": "records",
+   "status": "new",
+   "says": "The same load without two trainable tensors: `resume_incomplete` names each at the load's step.",
+   "records": [
+    {
+     "step": 0,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 1,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 2,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 3,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 4,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 5,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 6,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 7,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 8,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 9,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0,
+     "checkpoint": {
+      "load": {
+       "components": {
+        "model": {
+         "tensors": 7,
+         "keys_hash": "c0ffee",
+         "keys": [
+          "model"
+         ]
+        },
+        "optimizer": {
+         "entries": 7,
+         "param_groups": 1,
+         "step": 10,
+         "keys": [
+          "optimizer"
+         ]
+        },
+        "rng": {
+         "keys": [
+          "rng"
+         ]
+        },
+        "data": {
+         "keys": [
+          "sampler"
+         ]
+        }
+       },
+       "tensors": {
+        "state": "compared",
+        "entry": "model",
+        "by": "name",
+        "model": 7,
+        "trainable": 7,
+        "checkpoint": 5,
+        "matched": 5,
+        "missing": {
+         "count": 2,
+         "names": [
+          "lstm.bias_hh_l0",
+          "lstm.weight_hh_l0"
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 12,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 13,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 14,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    }
+   ],
+   "expected": {
+    "fires": true,
+    "findings": [
+     {
+      "component": "model",
+      "finding": "missing_tensors",
+      "count": 2,
+      "tensors": [
+       "lstm.bias_hh_l0",
+       "lstm.weight_hh_l0"
+      ]
+     }
+    ],
+    "checkpoint_tensors": {
+     "resumes": 1,
+     "entries": [
+      {
+       "step": 10,
+       "rank": 0,
+       "attempt": 1000,
+       "state": "compared",
+       "entry": "model",
+       "by": "name",
+       "model": 7,
+       "trainable": 7,
+       "checkpoint": 5,
+       "matched": 5,
+       "missing": {
+        "count": 2,
+        "names": [
+         "lstm.bias_hh_l0",
+         "lstm.weight_hh_l0"
+        ]
+       }
+      }
+     ]
+    },
+    "words": "Checkpoint loaded at step 10 did not bring everything back"
+   },
+   "today": {
+    "fires": false
+   }
+  },
+  "a_load_inside_an_attempt_with_a_shape_that_differs": {
+   "group": "records",
+   "status": "new",
+   "says": "A tensor the checkpoint holds with another shape, loaded inside the attempt.",
+   "records": [
+    {
+     "step": 0,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 1,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 2,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 3,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 4,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 5,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 6,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 7,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 8,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 9,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0,
+     "checkpoint": {
+      "load": {
+       "components": {
+        "model": {
+         "tensors": 7,
+         "keys_hash": "c0ffee",
+         "keys": [
+          "model"
+         ]
+        },
+        "optimizer": {
+         "entries": 7,
+         "param_groups": 1,
+         "step": 10,
+         "keys": [
+          "optimizer"
+         ]
+        },
+        "rng": {
+         "keys": [
+          "rng"
+         ]
+        },
+        "data": {
+         "keys": [
+          "sampler"
+         ]
+        }
+       },
+       "tensors": {
+        "state": "compared",
+        "entry": "model",
+        "by": "name",
+        "model": 7,
+        "trainable": 7,
+        "checkpoint": 7,
+        "matched": 7,
+        "shape_differs": {
+         "count": 1,
+         "names": [
+          "head.weight"
+         ],
+         "shapes": {
+          "head.weight": {
+           "model": [
+            65,
+            32
+           ],
+           "checkpoint": [
+            10,
+            32
+           ]
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 12,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 13,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 14,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    }
+   ],
+   "expected": {
+    "fires": true,
+    "findings": [
+     {
+      "component": "model",
+      "finding": "shape_differs",
+      "count": 1,
+      "tensors": [
+       "head.weight"
+      ]
+     }
+    ],
+    "checkpoint_tensors": {
+     "resumes": 1,
+     "entries": [
+      {
+       "step": 10,
+       "rank": 0,
+       "attempt": 1000,
+       "state": "compared",
+       "entry": "model",
+       "by": "name",
+       "model": 7,
+       "trainable": 7,
+       "checkpoint": 7,
+       "matched": 7,
+       "shape_differs": {
+        "count": 1,
+        "names": [
+         "head.weight"
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "today": {
+    "fires": false
+   }
+  },
+  "a_load_inside_an_attempt_whose_model_was_not_identified": {
+   "group": "records",
+   "status": "new",
+   "says": "No entry of the checkpoint is the model's, loaded inside the attempt: no component is expected there, so nothing is named, and the comparison that could not be made is listed under `not_checked` (lane H1, round 4).",
+   "records": [
+    {
+     "step": 0,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 1,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 2,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 3,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 4,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 5,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 6,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 7,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 8,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 9,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0,
+     "checkpoint": {
+      "load": {
+       "components": {
+        "optimizer": {
+         "entries": 7,
+         "param_groups": 1,
+         "step": 10,
+         "keys": [
+          "optimizer"
+         ]
+        },
+        "rng": {
+         "keys": [
+          "rng"
+         ]
+        },
+        "data": {
+         "keys": [
+          "sampler"
+         ]
+        }
+       },
+       "tensors": {
+        "state": "unavailable",
+        "why": "not_identified"
+       }
+      }
+     }
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 12,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 13,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 14,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    }
+   ],
+   "expected": {
+    "fires": false,
+    "checkpoint_tensors": {
+     "resumes": 1,
+     "entries": [
+      {
+       "step": 10,
+       "rank": 0,
+       "attempt": 1000,
+       "state": "unavailable",
+       "why": "not_identified"
+      }
+     ]
+    },
+    "not_checked": [
+     "resume_state"
+    ]
+   },
+   "today": {
+    "fires": false
+   }
+  },
+  "a_load_inside_an_attempt_without_a_data_position": {
+   "group": "records",
+   "status": "new",
+   "says": "A rollback keeps its loader where it is: a checkpoint loaded inside the attempt with no data position lacks nothing.",
+   "records": [
+    {
+     "step": 0,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 1,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 2,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 3,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 4,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 5,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 6,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 7,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 8,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 9,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 10,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0,
+     "checkpoint": {
+      "load": {
+       "components": {
+        "model": {
+         "tensors": 7,
+         "keys_hash": "c0ffee",
+         "keys": [
+          "model"
+         ]
+        },
+        "optimizer": {
+         "entries": 7,
+         "param_groups": 1,
+         "step": 10,
+         "keys": [
+          "optimizer"
+         ]
+        },
+        "rng": {
+         "keys": [
+          "rng"
+         ]
+        }
+       },
+       "tensors": {
+        "state": "compared",
+        "entry": "model",
+        "by": "name",
+        "model": 7,
+        "trainable": 7,
+        "checkpoint": 7,
+        "matched": 7
+       }
+      }
+     }
+    },
+    {
+     "step": 11,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 12,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 13,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    },
+    {
+     "step": 14,
+     "rank": 0,
+     "attempt": 1000,
+     "lr": [
+      0.001
+     ],
+     "grad_norm": 1.0
+    }
+   ],
+   "expected": {
+    "fires": false,
+    "checkpoint_tensors": {
+     "resumes": 1,
+     "entries": [
+      {
+       "step": 10,
+       "rank": 0,
+       "attempt": 1000,
+       "state": "compared",
+       "entry": "model",
+       "by": "name",
+       "model": 7,
+       "trainable": 7,
+       "checkpoint": 7,
+       "matched": 7
+      }
+     ]
+    }
+   },
+   "today": {
+    "fires": false
+   }
+  },
   "a_missing_list_with_no_count": {
    "group": "records",
    "status": "new",

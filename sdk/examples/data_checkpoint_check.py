@@ -10,10 +10,12 @@ its scheduler does. Then `build_evidence` reads both attempts.
   holds the model and optimizer only; the resume forgets `optimizer.load_state_dict` and starts
   the epoch over, so it draws batches the run already trained on (`resume_data_mismatch`) and
   its optimizer starts empty, with no RNG state or data position in the checkpoint
-  (`resume_incomplete`).
+  (`resume_incomplete`). At step 20 of the resumed attempt the same checkpoint is loaded again
+  inside the attempt, a rollback in the same process, without the model's `bias`: that load is
+  a second change of `resume_incomplete`, at step 20, naming `bias` (since Dec 5, 2026).
 - `--case good`: `set_epoch` each epoch; the checkpoint is taken at the end of an epoch with the
-  model, optimizer, RNG state and the sampler's epoch; the resume restores all of it. None of
-  these kinds is reported.
+  model, optimizer, RNG state and the sampler's epoch; the resume restores all of it, and so does
+  a second load of it inside the resumed attempt at step 20. None of these kinds is reported.
 
 Prints a PASS or FAIL line per case and exits 1 if any fails.
 
@@ -35,6 +37,7 @@ import tensorquill
 
 KINDS = ("epoch_order_repeated", "resume_data_mismatch", "resume_incomplete", "data_stalled")
 EPOCH = 6  # batches an epoch
+RELOAD_AT = 20  # the step of the resumed attempt at which the checkpoint is loaded again
 
 
 def _attempt(case: str, out: Path, *, start: int, epochs: range, state: dict[str, Any] | None,
@@ -48,11 +51,14 @@ def _attempt(case: str, out: Path, *, start: int, epochs: range, state: dict[str
     session = tensorquill.init(model, run_id=f"data-{case}", every=4, start_step=start, heartbeat_seconds=None,
                                sink=tensorquill.JsonlSink(out / f"data-{case}.rank0.jsonl"))
     if state is not None:
-        model.load_state_dict(state["model"])
+        # A copy: torch's Optimizer.load_state_dict keeps the given step tensor (and moments on the same device), which
+        # the updates then move on, so the dict kept for the rollback below would no longer be the save.
+        loaded = copy.deepcopy(state)
+        model.load_state_dict(loaded["model"])
         if case == "good":
-            optimizer.load_state_dict(state["optimizer"])
-            torch.set_rng_state(state["rng"])
-        session.checkpoint(state, event="load")
+            optimizer.load_state_dict(loaded["optimizer"])
+            torch.set_rng_state(loaded["rng"])
+        session.checkpoint(loaded, event="load")
     loader = session.watch_loader(DataLoader(data, batch_size=6, sampler=sampler), epoch=epochs.start)
     saved = None
     step = start
@@ -60,6 +66,8 @@ def _attempt(case: str, out: Path, *, start: int, epochs: range, state: dict[str
         if case == "good":
             sampler.set_epoch(epoch)
         for x, y in loader:
+            if state is not None and step == RELOAD_AT:
+                _reload(case, session, model, optimizer, state)
             loss = ((model(x) - y) ** 2).mean()
             optimizer.zero_grad()
             loss.backward()
@@ -79,6 +87,21 @@ def _attempt(case: str, out: Path, *, start: int, epochs: range, state: dict[str
     return saved
 
 
+def _reload(case: str, session: Any, model: torch.nn.Module, optimizer: Any, state: dict[str, Any]) -> None:
+    """A rollback inside the resumed attempt: the checkpoint loaded again (a copy, as above), without the model's `bias`
+    in the bad case."""
+    state = copy.deepcopy(state)
+    if case == "good":
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        torch.set_rng_state(state["rng"])
+        session.checkpoint(state, event="load", model_state=state["model"])
+        return
+    reloaded = {"model": {k: v for k, v in state["model"].items() if k != "bias"}, "optimizer": state["optimizer"]}
+    model.load_state_dict(reloaded["model"], strict=False)
+    session.checkpoint(reloaded, event="load", model_state=reloaded["model"])
+
+
 def run(case: str, out: Path) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     (out / f"data-{case}.rank0.jsonl").unlink(missing_ok=True)
@@ -94,18 +117,35 @@ def run(case: str, out: Path) -> dict[str, Any]:
     return tensorquill.build_evidence(out / f"data-{case}.rank0.jsonl")
 
 
-def check(case: str, evidence: dict[str, Any]) -> tuple[bool, str]:
+def rolled_back(records: list[dict[str, Any]]) -> bool:
+    """Whether the good case's load inside the attempt rolled the optimizer back to the save: its step counter after the
+    step is the saved optimizer's (the save's record) plus one. Without the copies above it is not: the kept dict's step
+    had moved on with the updates since the resume."""
+    [save] = [r["checkpoint"]["save"] for r in records if "save" in (r.get("checkpoint") or {})]
+    [load] = [r for r in records if r["step"] == RELOAD_AT and "load" in (r.get("checkpoint") or {})]
+    saved = save["components"]["optimizer"].get("step")
+    after = (load["checkpoint"].get("optimizer") or {}).get("step_after")
+    return saved is not None and after == saved + 1
+
+
+def check(case: str, evidence: dict[str, Any], records: list[dict[str, Any]] | None = None) -> tuple[bool, str]:
+    """`records` (the good case's): its rollback is checked too (`rolled_back`)."""
     found = {i["kind"]: i for i in evidence["incidents"] if i["kind"] in KINDS}
     if case == "good":
-        return not found, f"data and checkpoint incidents: {sorted(found) or 'none'}"
+        back = records is None or rolled_back(records)
+        return not found and back, (f"data and checkpoint incidents: {sorted(found) or 'none'}"
+                                    + ("" if back else "; the optimizer was not rolled back at the load inside the attempt"))
     wanted = {"epoch_order_repeated", "resume_data_mismatch", "resume_incomplete"}
     ok = set(found) == wanted
     if ok:
         change = found["resume_data_mismatch"]["changes"][0]
         findings = {(f["component"], f["finding"]) for f in found["resume_incomplete"]["changes"][0]["findings"]}
+        inside = [c for c in found["resume_incomplete"]["changes"] if c["step"] == RELOAD_AT]
         ok = (found["epoch_order_repeated"]["step"] == EPOCH and change["finding"] == "repeated"
               and change["matched_step"] == 2 * EPOCH
               and {("optimizer", "empty"), ("rng", "missing"), ("data", "missing")} <= findings)
+        ok = ok and len(inside) == 1 and {"component": "model", "finding": "missing_tensors", "count": 1,
+                                          "tensors": ["bias"]} in inside[0]["findings"]
     return ok, f"found {sorted(found)}"
 
 
@@ -117,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     for case in ("bad", "good") if args.case == "both" else (args.case,):
         evidence = run(case, args.out)
-        ok, detail = check(case, evidence)
+        ok, detail = check(case, evidence, tensorquill.load_records(args.out / f"data-{case}.rank0.jsonl", all_attempts=True))
         failed |= not ok
         print(f"{'PASS' if ok else 'FAIL'} {case}: {detail}")
         if case == "bad":

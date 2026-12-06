@@ -16,6 +16,7 @@ import atexit
 import collections
 import contextlib
 import errno
+import itertools
 import logging
 import math
 import numbers
@@ -2617,6 +2618,11 @@ class Session:
         # optimizer came back with its state (`checkpoint.optimizer`). Once, so free.
         self._snapshot_due = start_step > 0
         self._snapshot_before: int | None = None
+        self._each_snapshot: dict[int, int | None] | None = None  # every optimizer's, after a load (lane H1, round 3)
+        self._each_lead_steps = 0
+        # Each tensor a checkpoint dict's optimizer state holds, numbered on first sight in this session (lane H1): an
+        # entry is dropped when its tensor is freed, so no address freed and used again is taken for the same tensor.
+        self._tensor_serials: Any = ({}, itertools.count(1))
         self._next_step = start_step
         self._steps_committed = 0
         self._grads_recorded = False
@@ -3168,6 +3174,13 @@ class Session:
             self._run_owed_probe()
         if self._leading and self._snapshot_due:
             self._snapshot_before = optimizer_entries(optimizer)
+        if self._each_snapshot is not None:
+            if self._leading:
+                self._each_lead_steps += 1
+                if self._each_lead_steps > 1:
+                    self._each_snapshot = None
+            if self._each_snapshot is not None and id(optimizer) not in self._each_snapshot:
+                self._each_snapshot[id(optimizer)] = optimizer_entries(optimizer)
         # With `step(closure)`, the closure runs forward and backward inside the step, so
         # gradients are read after it instead (Lightning steps this way).
         closure = kwargs.get("closure", args[1] if len(args) > 1 else None)
@@ -3221,6 +3234,14 @@ class Session:
             if follows:
                 self._follow()
                 self._observe_again(optimizer)
+            if self._each_snapshot is not None and isinstance(self._each_snapshot.get(id(optimizer)), int):
+                taken = _optimizer_snapshot(optimizer, self._each_snapshot[id(optimizer)])
+                self._each_snapshot[id(optimizer)] = None
+                if "load" in self._pending_checkpoint or not self._steps or not self._ring_checkpoint:
+                    self._pending_checkpoint.setdefault("optimizers", []).append(taken)
+                else:  # the load's step is committed: this optimizer stepped after the lead, on that step
+                    row = self._ring_checkpoint[-1] or {}
+                    self._ring_checkpoint[-1] = {**row, "optimizers": [*row.get("optimizers", ()), taken]}
             if not self._leading:
                 return
             if self._grads_after_step and not self._grads_recorded and self._grads_wanted():
@@ -4853,6 +4874,28 @@ class Session:
             self._late_said = False
             raise
 
+    def _attach_pending_load(self) -> None:
+        """At `close()`: a checkpoint load recorded after the last step, which no step follows (the Hugging Face
+        `Trainer`'s `load_best_model_at_end` loads after the last step and before `on_train_end`), goes on the newest
+        step in memory, as a save after it does, with `after_step` naming that step (lane H1, Dec 5, 2026; it was
+        dropped). The snapshot it armed is not taken: no optimizer step follows. With no step in memory (none since
+        the last flush), or a load already on that step, it is left out, as a save is with no step to carry it, and said
+        once in a warning."""
+        load = self._pending_checkpoint.get("load")
+        if load is None:
+            return
+        row = (self._ring_checkpoint[-1] or {}) if self._steps and self._ring_checkpoint else None
+        if row is None or "load" in row:
+            del self._pending_checkpoint["load"]
+            _warn("TensorQuill: a checkpoint load recorded after the last step was left out of the records: "
+                  + ("no step in memory to carry it (none since the last flush)" if row is None else
+                     "the last step already carries a load recorded before it"), stacklevel=3)
+            return
+        load["after_step"] = self._next_step - 1
+        self._ring_checkpoint[-1] = {**row, "load": load}
+        del self._pending_checkpoint["load"]
+        self._snapshot_due = False
+
     def _attach_pending(self) -> None:
         """At `close()`: what was logged since the last step ended goes on the newest step in memory,
         but for a name that step already holds (a loop that logs its loss after `optimizer.step()`
@@ -4999,13 +5042,15 @@ class Session:
 
     def checkpoint(self, state: Mapping[str, Any], *, event: str = "save", model_state: Any = None) -> None:
         """Record what a checkpoint holds: call it with the dict passed to `torch.save`
-        (`event="save"`) or the one loaded to resume (`event="load"`, before the first step).
+        (`event="save"`) or the one loaded to resume (`event="load"`, before the first step, or
+        before the next step for a rollback inside the run).
 
         The manifest names the components found (model, optimizer, scheduler, scaler, rng,
         data position) with cheap identities: counts, the optimizer's step, the scheduler's
         `last_epoch`, the loss scale. A save is recorded with the last step taken (as
         `after_step`); a load with the next step, the first of the resumed run. The detectors
-        then say what a resume did not restore.
+        then say what a resume did not restore, for a load inside an attempt too, compared at the
+        step it resumes at (`data_checks.ResumeState._loaded_inside`).
 
         At a load the checkpoint's tensors are also compared with the model given to `init`, by
         name and shape (`tensors` on the manifest; CHECKPOINT_TENSOR_CONTRACT.md): the model is
@@ -5017,10 +5062,35 @@ class Session:
         """
         if self._closed_call("checkpoint()"):
             return
-        if event == "load":
-            self._record_manifest(load_manifest(state, self._model, model_state=model_state), event)
-        else:
-            self._record_manifest(checkpoint_manifest(state), event)
+        try:
+            manifest = (load_manifest(state, self._model, model_state=model_state) if event == "load"
+                        else checkpoint_manifest(state))
+        except Exception:  # noqa: BLE001  nothing in the manifest may stop the training (lane H1, round 5)
+            return
+        try:
+            from .data import optimizer_state_id, shares_live  # here, not in the import block other lanes edit
+
+            live = shares_live(state, self._model, self._live_optimizers())
+            identity = optimizer_state_id(state, self._tensor_serials)
+        except Exception:  # noqa: BLE001  nothing here may stop the training
+            live = identity = None
+        if live:
+            manifest["shares_live"] = live
+        if identity:
+            manifest["state_id"] = identity
+        self._record_manifest(manifest, event)
+
+    def _live_optimizers(self) -> list[Any]:
+        """The lead optimizer and those seen stepping since it last did: the ones whose state a checkpoint dict may hold."""
+        found = []
+        lead = self._lead() if self._lead is not None else None
+        if lead is not None:
+            found.append(lead)
+        try:
+            found.extend(o for o in list(self._since_lead) if o is not lead)
+        except TypeError:
+            pass
+        return found
 
     def checkpoint_files(self, folder: str | Path, *, event: str = "save") -> None:
         """`checkpoint` for a checkpoint folder, as the Hugging Face `Trainer` and Accelerate's
@@ -5044,8 +5114,11 @@ class Session:
             return
         manifest = files_manifest(names)
         if event == "load":
-            from .data import folder_tensor_coverage  # here, not in the import block other lanes edit
+            from .data import folder_tensor_coverage, trainer_global_step  # here, not in the import block other lanes edit
 
+            step = trainer_global_step(folder, names)
+            if step is not None:
+                manifest["counters"] = {"global_step": step}
             try:
                 manifest["tensors"] = folder_tensor_coverage(folder, self._model, names)
             except Exception:  # noqa: BLE001  nothing here may stop the training
@@ -5070,7 +5143,13 @@ class Session:
                 self._ring_checkpoint[-1] = row
                 return
         else:
-            self._snapshot_due = self._snapshot_due or self._snapshot_before is None
+            # The optimizer's entries and step counter around the step that follows, at every load (until Dec 5,
+            # 2026 at the first one of a process only, so a second load in one attempt was judged without them).
+            self._snapshot_due = True
+            # And every optimizer's, where the checkpoint holds more than one (a GAN's; lane H1, round 3): each that
+            # steps before the lead's second step after the load, keyed by the optimizer, its entries before the step.
+            self._each_snapshot = {} if isinstance(manifest.get("optimizers"), list) else None
+            self._each_lead_steps = 0
         self._pending_checkpoint[event] = manifest
 
     def _ensure_spread_buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -7164,6 +7243,7 @@ class Session:
                 self._close_said = [] if self._close_said is None else self._close_said
                 self._take_traced_late()
                 self._attach_pending()  # logged after the last step ended: on that step (`log`)
+                self._attach_pending_load()  # a load after the last step (`load_best_model_at_end`): on that step
                 self._flush(hold_newest=False)  # the public `flush()` does nothing once closed
                 # No block of step records was left to carry them (no step since the last flush, or
                 # none at all): a block with no steps does (`_decode`).
@@ -7726,12 +7806,13 @@ _BLOCK_FIELDS = (
 
 def _checkpoints_to_cpu(rows: list[dict[str, Any] | None]) -> list[dict[str, Any] | None]:
     """The resumed optimizer's `step` as a number. A tensor on the device is read here, once
-    per session, with the rest of the block."""
+    per load (the snapshot is taken at the step after every load), with the rest of the block."""
     for row in rows:
-        snapshot = row.get("optimizer") if row else None
-        if snapshot is not None and isinstance(snapshot.get("step_after"), torch.Tensor):
-            value = snapshot["step_after"]
-            snapshot["step_after"] = value.item() if value.numel() == 1 else None
+        # The lead's snapshot and, after a load of a checkpoint holding several optimizers, each one's (lane H1).
+        for snapshot in [row.get("optimizer") if row else None, *((row or {}).get("optimizers") or ())]:
+            if isinstance(snapshot, dict) and isinstance(snapshot.get("step_after"), torch.Tensor):
+                value = snapshot["step_after"]
+                snapshot["step_after"] = value.item() if value.numel() == 1 else None
     return rows
 
 
@@ -7918,28 +7999,42 @@ def _scalars_settle(gathered: tuple[list[dict[str, Any]], list[Any]], values: li
     return rows
 
 
-def _checkpoints_gather(rows: list[dict[str, Any] | None], moves: _Moves) -> tuple[list[dict[str, Any] | None], list[tuple[int, int]]]:
+def _checkpoints_gather(rows: list[dict[str, Any] | None], moves: _Moves) -> tuple[list[dict[str, Any] | None], list[tuple[int, Any, int]]]:
     """`_checkpoints_to_cpu`'s first half: a resumed optimizer's `step` tensor added to `moves`, on a copy
     of its row (the training thread may still change the row of a held step)."""
     out: list[dict[str, Any] | None] = []
-    plan: list[tuple[int, int]] = []
+    plan: list[tuple[int, Any, int]] = []
     for row in rows:
         snapshot = row.get("optimizer") if row else None
         if snapshot is not None and isinstance(snapshot.get("step_after"), torch.Tensor):
             value = snapshot["step_after"]
             row = {**row, "optimizer": {**snapshot}}
             if value.numel() == 1:
-                plan.append((len(out), moves.add(value.detach().reshape(1))))
+                plan.append((len(out), "optimizer", moves.add(value.detach().reshape(1))))
             else:
                 row["optimizer"]["step_after"] = None
+        each = row.get("optimizers") if row else None
+        if isinstance(each, list) and any(isinstance(s, dict) and isinstance(s.get("step_after"), torch.Tensor)
+                                          for s in each):
+            # Each optimizer's step counter, after a load of a checkpoint holding several (lane H1): on any device,
+            # moved with the rest of the block, as the lead's is.
+            row = {**row, "optimizers": [dict(s) if isinstance(s, dict) else s for s in each]}
+            for j, snapshot in enumerate(row["optimizers"]):
+                value = snapshot.get("step_after") if isinstance(snapshot, dict) else None
+                if isinstance(value, torch.Tensor):
+                    if value.numel() == 1:
+                        plan.append((len(out), ("optimizers", j), moves.add(value.detach().reshape(1))))
+                    else:
+                        snapshot["step_after"] = None
         out.append(row)
     return out, plan
 
 
-def _checkpoints_settle(gathered: tuple[list[dict[str, Any] | None], list[tuple[int, int]]], values: list[torch.Tensor]) -> list[dict[str, Any] | None]:
+def _checkpoints_settle(gathered: tuple[list[dict[str, Any] | None], list[tuple[int, Any, int]]], values: list[torch.Tensor]) -> list[dict[str, Any] | None]:
     rows, plan = gathered
-    for i, index in plan:
-        rows[i]["optimizer"]["step_after"] = values[index].reshape(()).item()  # type: ignore[index]
+    for i, where, index in plan:
+        snapshot = rows[i]["optimizer"] if where == "optimizer" else rows[i]["optimizers"][where[1]]  # type: ignore[index]
+        snapshot["step_after"] = values[index].reshape(()).item()
     return rows
 
 
@@ -8255,6 +8350,20 @@ def _given_rates(lr: Any) -> Any:
     if any(isinstance(v, torch.Tensor) and v.device.type != "cpu" for v in values):
         return _ON_A_DEVICE
     return [float(v) for v in values]
+
+
+def _optimizer_snapshot(optimizer: Any, before: int) -> dict[str, Any]:
+    """One optimizer's state around the step after a load (lane H1, round 3): its entries before and after, its step
+    counter after (a detached one-element clone on any device, read at the flush with the lead's, lane H1 round 4), its
+    learning rates, and its
+    parameters' count and sizes, by which it is matched with the checkpoint's optimizer it should have loaded."""
+    step = optimizer_step_value(optimizer)  # a detached clone of a tensor, on any device: read at the flush
+    params = [p for group in optimizer.param_groups for p in group.get("params", ())]
+    return {"entries_before": before, "entries_after": optimizer_entries(optimizer),
+            "step_after": step if isinstance(step, torch.Tensor) or (
+                isinstance(step, (int, float)) and not isinstance(step, bool)) else None,
+            "lr": _learning_rates(optimizer), "params": len(params),
+            "sizes": [int(p.numel()) for p in params[:64]]}
 
 
 def _learning_rates(optimizer: Any) -> list[float] | None:

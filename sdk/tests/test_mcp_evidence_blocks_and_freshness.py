@@ -352,6 +352,20 @@ def test_freshness_is_absent_whenever_the_judgment_covers_the_newest_step():
                                        "why": "records_newer"}) == "as of step 40; records reach step 55"
 
 
+def test_a_report_step_or_attempt_that_is_not_a_whole_number_is_never_the_stored_one():
+    """Lane H1 (Dec 5, 2026): `_report_freshness` compared `(attempt, last_step)` with the stored part's by `==`, so a
+    report with `last_step: true` (or `1.0`) was taken for step 1 and lost its `records_newer` block. `read_server_report`
+    refuses an attempt that is not a whole number and dates a last step that is not one as none, so its looks do not
+    reach here with either; the helper no longer depends on that."""
+    for attempt, last in ((1, True), (1, 1.0), (True, 1), (1.0, 1)):
+        look = {"state": "behind", "stored": (1, 1), "report": {"attempt": attempt, "last_step": last, "steps": 2}}
+        judged = last if type(last) is int else None  # the block names a whole step only (`freshness_block`)
+        assert ev._report_freshness(look, True) == {
+            "current": False, "judged_to_step": judged, "records_to_step": 1, "why": "records_newer"}, (attempt, last)
+    look = {"state": "behind", "stored": (1, 1), "report": {"attempt": 1, "last_step": 1, "steps": 2}}
+    assert ev._report_freshness(look, True) is None
+
+
 def test_a_rank_that_judged_nothing_beside_a_current_one_leaves_the_judged_step_unnamed():
     """One rank's evidence judged through step 10, the run's newest, and another rank's judged nothing though its
     records reach step 5: the row is not current (`records_newer`, the judged rank's result kept), and the step it is

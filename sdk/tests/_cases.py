@@ -42,6 +42,23 @@ def lr_resumes() -> list[list[dict]]:
     ]
 
 
+def load_inside_an_attempt(*left_out: str, scheduler: bool = False) -> list[dict]:
+    """Thirty steps of one attempt with a checkpoint loaded at step 20 (a rollback in the same process) that holds the
+    model, optimizer, RNG state and data position and leaves `left_out` of the model's two tensors out (lane H1).
+    `scheduler`: it holds a scheduler at `last_epoch` 10 too, whose position a load inside an attempt cannot judge."""
+    held = 2 - len(left_out)
+    tensors = {"state": "compared", "entry": "model", "by": "loader", "model": 2, "trainable": 2, "checkpoint": held,
+               "matched": held, **({"missing": {"count": len(left_out), "names": sorted(left_out)}} if left_out else {})}
+    components = {"model": {"tensors": held, "keys": ["model"]}, "optimizer": {"entries": 2, "param_groups": 1,
+                  "keys": ["optimizer"]}, "rng": {"keys": ["rng"]}, "data": {"keys": ["sampler"]}}
+    out = [record(step, 1, grad_norm=wobble(step), grad_norms={"w": wobble(step), "b": wobble(step, 1)}, lr=[1e-3])
+           for step in range(30)]
+    if scheduler:
+        components["scheduler"] = {"last_epoch": 10, "step_count": 11, "keys": ["scheduler"]}
+    out[20]["checkpoint"] = {"load": {"components": components, "tensors": tensors}}
+    return out
+
+
 def growing(stretches) -> list[list[dict]]:
     sent: list[dict] = []
     return [list(sent := sent + stretch) for stretch in stretches]
@@ -74,6 +91,9 @@ def cases() -> dict[str, list[dict]]:
     unloadable = [row(s, 1, tag(s)) for s in range(10)]
     unloadable[3]["checkpoint"] = {"save": {"components": _data_cases.FULL, "after_step": 30}}
     out["a resume from a checkpoint it cannot have loaded"] = unloadable + [row(s, 2, tag(s)) for s in range(5, 12)]
+    out["a complete load inside an attempt"] = load_inside_an_attempt()
+    out["a load inside an attempt without a tensor"] = load_inside_an_attempt("b")
+    out["a load inside an attempt with a scheduler and without a tensor"] = load_inside_an_attempt("b", scheduler=True)
     out["no run id and no attempt"] = [{"step": s, "ts": float(s), "grad_norm": wobble(s)} for s in range(30)]
     # The size of the optimizer's update: each branch of its rule, and what could not be read.
     out.update(UPDATE_CASES)

@@ -47,6 +47,8 @@ from __future__ import annotations
 import collections
 import copyreg
 import hashlib
+import itertools
+import weakref
 import json
 
 from .jsontext import loads as _json_loads
@@ -466,6 +468,41 @@ def _optimizer_step(state: Mapping[Any, Any]) -> float | int | None:
     return None
 
 
+RATES_KEPT = 64  # a scheduler's or an optimizer's learning rates kept in a manifest: one per parameter group
+SIZES_KEPT = 64  # an optimizer's per-parameter state sizes kept in a manifest
+
+
+def _state_sizes(state: Mapping[Any, Any]) -> list[int] | None:
+    """The number of elements of each parameter's first state tensor, by the parameter's place in the optimizer (its
+    own key order), at most `SIZES_KEPT`: the shapes an optimizer that loads this state must have (no value is read)."""
+    sizes = []
+    for _, entry in sorted(((k, v) for k, v in state.items() if isinstance(k, int)), key=lambda kv: kv[0])[:SIZES_KEPT]:
+        tensor = next((v for v in entry.values() if isinstance(v, torch.Tensor) and v.dim() > 0), None) \
+            if isinstance(entry, Mapping) else None
+        if tensor is None:
+            return None
+        sizes.append(int(tensor.numel()))
+    return sizes or None
+
+
+def _rates(values: Any) -> list[float] | None:
+    """A list of learning rates as plain numbers (a CPU tensor of one element read as its value, never a device
+    tensor), or None when it is not one or holds more than `RATES_KEPT`."""
+    if not isinstance(values, (list, tuple)) or not values or len(values) > RATES_KEPT:
+        return None
+    out = []
+    for value in values:
+        if isinstance(value, torch.Tensor):
+            if value.device.type != "cpu" or value.numel() != 1:
+                return None
+            value = value.item()
+        number = _number(value)
+        if number is None:
+            return None
+        out.append(float(number))
+    return out
+
+
 def _extra_state_key(key: Any) -> bool:
     """A module's `get_extra_state` entry in its state dict (`<prefix>_extra_state`), any value."""
     return isinstance(key, str) and (key == "_extra_state" or key.endswith("._extra_state"))
@@ -581,11 +618,25 @@ def _classify(key: str, value: Any) -> tuple[str, dict[str, Any]] | None:
             step = _optimizer_step(state)
             if step is not None:
                 identity["step"] = step
+            # Lane H1, round 3: each group's learning rate, saved at the instant the scheduler's `_last_lr` was, and the
+            # number of parameters, by which the optimizer that loads it is told from another (a GAN's two).
+            rates = _rates([group.get("lr") if isinstance(group, Mapping) else None for group in groups])
+            if rates is not None:
+                identity["lr"] = rates
+            # Counted only where a group's params is a list or tuple: `len` of anything else may raise (lane H1, round 5).
+            identity["params"] = sum(len(group["params"]) for group in groups
+                                     if isinstance(group, Mapping) and isinstance(group.get("params"), (list, tuple)))
+            sizes = _state_sizes(state)
+            if sizes:
+                identity["sizes"] = sizes
             return "optimizer", identity
-        if "last_epoch" in value:
-            identity = {"last_epoch": _number(value["last_epoch"])}
+        if "last_epoch" in value or "_last_lr" in value:  # a ChainedScheduler's state holds `_last_lr` alone
+            identity = {"last_epoch": _number(value["last_epoch"])} if "last_epoch" in value else {}
             if "_step_count" in value:
                 identity["step_count"] = _number(value["_step_count"])
+            rates = _rates(value.get("_last_lr"))
+            if rates is not None:
+                identity["last_lr"] = rates
             return "scheduler", identity
         if "scale" in value and ("growth_factor" in value or "_growth_tracker" in value):
             return "scaler", {"scale": _number(value["scale"]), "growth_tracker": _number(value.get("_growth_tracker"))}
@@ -622,6 +673,7 @@ def checkpoint_manifest(state: Mapping[str, Any]) -> dict[str, Any]:
     components: dict[str, dict[str, Any]] = {}
     counters: dict[str, int] = {}
     other: list[str] = []
+    optimizers: list[dict[str, Any]] = []
 
     def visit(key: str, value: Any, depth: int) -> None:
         if key.lower() in _COUNTER_KEYS and _int_or_none(value) is not None:
@@ -630,6 +682,11 @@ def checkpoint_manifest(state: Mapping[str, Any]) -> dict[str, Any]:
         found = _classify(key, value)
         if found is not None:
             kind, identity = found
+            if kind == "optimizer" and isinstance(value, (list, tuple)):  # Lightning's `optimizer_states`
+                optimizers.extend({**_classify(key, item)[1], "key": f"{key}.{i}"}  # type: ignore[index]
+                                  for i, item in enumerate(value))
+            elif kind == "optimizer":
+                optimizers.append({**identity, "key": key})
             components.setdefault(kind, identity)
             components[kind].setdefault("keys", [])
             components[kind]["keys"].append(key)
@@ -649,7 +706,34 @@ def checkpoint_manifest(state: Mapping[str, Any]) -> dict[str, Any]:
         manifest["counters"] = counters
     if other:
         manifest["other"] = other[:_MAX_OTHER]
+    if len(optimizers) > 1:
+        # Each optimizer's identity in the order the checkpoint holds them (lane H1, round 3), where it holds more than
+        # one: `components.optimizer` is the first's.
+        manifest["optimizers"] = optimizers[:_MAX_OTHER]
     return manifest
+
+
+TRAINER_STATE_MOST_BYTES = 1 << 20  # a trainer_state.json larger than this is not read
+
+
+def trainer_global_step(folder: Any, names: Iterable[str]) -> int | None:
+    """The `global_step` of a checkpoint folder's `trainer_state.json`, as the Hugging Face `Trainer` writes it (its
+    count of optimizer steps done, which is the step a load of the folder resumes at), when it is a whole number of
+    0 or more; None for a folder without the file, a file over `TRAINER_STATE_MOST_BYTES` or one that cannot be
+    read, or a value that is no such number (a bool, a float, text). At a load only (lane H1, Dec 5, 2026)."""
+    if "trainer_state.json" not in names:
+        return None
+    try:
+        path = os.path.join(os.fspath(folder), "trainer_state.json")
+        found = os.stat(path)
+        if not stat.S_ISREG(found.st_mode) or found.st_size > TRAINER_STATE_MOST_BYTES:
+            return None
+        with open(path, "rb") as handle:
+            state = _json_loads(handle.read(TRAINER_STATE_MOST_BYTES + 1).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    step = state.get("global_step") if isinstance(state, Mapping) else None
+    return step if type(step) is int and step >= 0 else None
 
 
 def files_manifest(names: Iterable[str]) -> dict[str, Any]:
@@ -982,6 +1066,210 @@ def _model_table(model: Any) -> tuple[dict[str, tuple[list[int], str, int | None
     return names, None
 
 
+def _peft_model(model: Any) -> Any:
+    """The `peft` model inside `DataParallel`, DDP (`module`) or `torch.compile` (`_orig_mod`), or the model itself."""
+    for _ in range(4):
+        inner = next((vars(model).get("_modules", {}).get(name) for name in ("module", "_orig_mod")
+                      if isinstance(vars(model).get("_modules", {}).get(name), torch.nn.Module)), None)
+        if inner is None or getattr(model, "peft_config", None) is not None:
+            break
+        model = inner
+    return model
+
+
+def _peft_adapters(model: Any) -> tuple[str | None, list[str], Mapping[str, Any]]:
+    """A `peft` model's active adapter (its `active_adapter` when it is one of its `peft_config`'s names, else the one
+    name there is), every adapter's name, and `peft_config`; `(None, [], {})` for another model. Two attributes are
+    read, `peft_config` and `active_adapter`; `peft` is never imported, and a read that raises is no adapter."""
+    try:
+        model = _peft_model(model)
+        config = getattr(model, "peft_config", None)
+        if not isinstance(config, Mapping) or not config:
+            return None, [], {}
+        names = [name for name in config if isinstance(name, str)]
+        active = getattr(model, "active_adapter", None)
+        if isinstance(active, (list, tuple)) and active:
+            active = active[0]
+        if not (isinstance(active, str) and active in config):
+            active = names[0] if len(names) == 1 else None
+        return active, names, config
+    except Exception:  # noqa: BLE001  an attribute that raises says nothing
+        return None, [], {}
+
+
+def _peft_adapter(model: Any) -> str | None:
+    """The active adapter's name of a `peft` model (`_peft_adapters`), or None."""
+    return _peft_adapters(model)[0]
+
+
+def _saved_name(name: str, adapter: str) -> str | None:
+    """A model's tensor name as `peft` saves it for `adapter` (`get_peft_model_state_dict`, which `save_pretrained`
+    writes), or None for a tensor that is not the adapter's: the adapter's name taken out where peft's own
+    `_remove_adapter_name_from_state_dict_key` takes it out (the last part, or the one before it), and a
+    `ModulesToSaveWrapper`'s `modules_to_save.<adapter>.` (its `adapter_state_dict_load_map`)."""
+    wrapped = f".modules_to_save.{adapter}."
+    if wrapped in name:
+        return name.replace(wrapped, ".", 1)
+    parts = name.split(".")
+    if parts[-3:] == ["lora_magnitude_vector", adapter, "weight"]:
+        # DoRA's magnitude: peft 0.22.0 saves it as `...lora_magnitude_vector` (`LoraModel._get_adapter_state_dict`
+        # takes `.weight` off), lane H1, round 3.
+        return ".".join(parts[:-2])
+    if len(parts) >= 2 and parts[-1] == adapter:
+        return ".".join(parts[:-1])
+    if len(parts) >= 3 and parts[-2] == adapter:
+        return ".".join(parts[:-2] + parts[-1:])
+    return None
+
+
+def _peft_table(model: Any, names: dict[str, tuple[list[int], str, int | None]], adapter: str | None = None
+                ) -> tuple[str, dict[str, tuple[list[int], str, int | None]], dict[str, str]] | None:
+    """For a `peft` model: an adapter's name (the active one unless `adapter` names another), its tensors by the names
+    peft saves them under, and those names back to the model's (lane H1, round 2, Dec 5, 2026; peft 0.22.0 read). The
+    frozen base weights and any other adapter's tensors are left out: an adapter's checkpoint holds its own tensors
+    alone, by design, and two adapters' would fold onto one name. None for another model, or one whose names fold."""
+    adapter = adapter if adapter is not None else _peft_adapter(model)
+    if adapter is None:
+        return None
+    table: dict[str, tuple[list[int], str, int | None]] = {}
+    back: dict[str, str] = {}
+    for name, row in names.items():
+        saved = _saved_name(name, adapter)
+        if saved is None:
+            continue
+        if saved in table:
+            return None
+        table[saved], back[saved] = row, name
+    return (adapter, table, back) if table else None
+
+
+def _named_back(tensors: dict[str, Any], back: Mapping[str, str], adapter: str) -> dict[str, Any]:
+    """A comparison made against an adapter's saved names, its lists of the model's tensors named by the model's own
+    names again (`unexpected` is the checkpoint's), with `adapter` naming the adapter compared."""
+    out = {**tensors, "adapter": adapter}
+    for key in ("missing", "missing_frozen", "missing_buffers", "shape_differs", "tied"):
+        listed = out.get(key)
+        if isinstance(listed, Mapping):
+            renamed = {**listed, "names": sorted(back.get(name, name) for name in listed.get("names", ()))}
+            if isinstance(listed.get("shapes"), Mapping):
+                renamed["shapes"] = {back.get(name, name): shape for name, shape in listed["shapes"].items()}
+            out[key] = renamed
+    return out
+
+
+def _whole(tensors: Mapping[str, Any]) -> bool:
+    return tensors.get("state") == "compared" and "missing" not in tensors and "shape_differs" not in tensors
+
+
+def _as_adapter(model: Any, names: dict[str, tuple[list[int], str, int | None]], found: dict[str, Any],
+                compare: Callable[[dict[str, tuple[list[int], str, int | None]]], tuple[dict[str, Any], Any]]
+                ) -> tuple[dict[str, Any], Any] | None:
+    """For a comparison of a `peft` model that was not made against its own names: the same, against its active
+    adapter's saved names (`_peft_table`), when that one is made; else None, and the first stands. Where the active
+    adapter's comparison leaves a tensor missing or of another shape and another adapter of the model holds the
+    checkpoint whole, the checkpoint is that adapter's (`adapter`, with `adapters_active` and
+    `adapter_not_active`, lane H1 round 3): it was not the adapter being trained. No value is read."""
+    if found.get("state") == "compared":
+        return None
+    active, adapters, _ = _peft_adapters(model)
+    tried: tuple[dict[str, Any], Any] | None = None
+    for adapter in ([active] if active else []) + [a for a in adapters if a != active]:
+        peft = _peft_table(model, names, adapter)
+        if peft is None:
+            continue
+        _, table, back = peft
+        tensors, match = compare(table)
+        if tensors.get("state") != "compared":
+            continue
+        named = _named_back(tensors, back, adapter)
+        if active:
+            named["adapters_active"] = [active]
+        if adapter == active and (_whole(named) or len(adapters) == 1):
+            other = _storage_adapter(model, match, adapters, active)
+            if other is not None:
+                return {**named, "adapter": other, "adapter_not_active": True}, match
+            return named, match
+        if adapter != active and _whole(named):
+            return {**named, "adapter_not_active": True}, match
+        tried = tried or (named, match)
+    return tried
+
+
+def _storage_adapter(model: Any, match: Any, adapters: list[str], active: str) -> str | None:
+    """The adapter whose own parameters a checkpoint dict's tensors are views of, by storage (data pointers; no value
+    read), when it is another than the active one: `get_peft_model_state_dict(model, adapter_name=...)` with no copy
+    gives such a dict, whose names and shapes are those of any adapter of one configuration (lane H1, round 3). A copy
+    has storage of its own and is not told this way. The model's parameters are read through `torch.nn.Module`'s own
+    walk, as the comparison reads them."""
+    mapping = getattr(match, "mapping", None)
+    if not isinstance(mapping, Mapping) or len(adapters) < 2:
+        return None
+    pointers = {t.data_ptr() for t in mapping.values() if isinstance(t, torch.Tensor) and t.numel() > 0}
+    if not pointers:
+        return None
+    try:
+        rows = torch.nn.Module.named_parameters(_peft_model(model), remove_duplicate=False)
+        owners = {p.data_ptr(): name for name, p in rows if p.numel() > 0}
+    except Exception:  # noqa: BLE001  a model that cannot be walked says nothing
+        return None
+    for adapter in adapters:
+        if adapter == active:
+            continue
+        own = {ptr for ptr, name in owners.items() if f".{adapter}." in f".{name}."}
+        # Some tensor is this adapter's storage, and none is another parameter's.
+        if pointers & own and not pointers & (set(owners) - own):
+            return adapter
+    return None
+
+
+ADAPTER_CONFIG_KEYS = ("peft_type", "r", "lora_alpha", "target_modules", "use_dora", "use_rslora", "modules_to_save",
+                       "rank_pattern", "alpha_pattern", "bias", "layers_to_transform", "task_type")
+
+
+def _config_value(value: Any) -> Any:
+    """A configuration value as JSON holds it: an enum's value, a set as a sorted list, a list of strings sorted."""
+    value = getattr(value, "value", value)
+    if isinstance(value, (set, frozenset, tuple, list)):
+        items = [getattr(v, "value", v) for v in value]
+        return sorted(items, key=str) if all(isinstance(v, str) for v in items) else list(items)
+    if isinstance(value, Mapping):
+        return {str(k): _config_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    return value
+
+
+def adapter_config_identity(folder: Any, model: Any, adapter: str) -> dict[str, Any] | None:
+    """The folder's `adapter_config.json` (at most 1 MiB) against the live configuration of `adapter` (lane H1, round
+    3): `hash`, a SHA-256 of the keys that change what a load gives (`ADAPTER_CONFIG_KEYS`, and the base model's
+    name as its own hash, never the name, which can hold a local path), and `differs`, the keys whose values differ
+    (not the base model's name, which one base can have two of).
+    `inference_mode`, `auto_mapping` and `peft_version` are left out: they differ between a saved and a live
+    configuration that load the same (peft 0.22.0 read). None where the file is absent or unreadable."""
+    try:
+        path = os.path.join(os.fspath(folder), "adapter_config.json")
+        found = os.stat(path)
+        if not stat.S_ISREG(found.st_mode) or found.st_size > (1 << 20):
+            return None
+        with open(path, "rb") as handle:
+            saved = _json_loads(handle.read((1 << 20) + 1).decode("utf-8"))
+        if not isinstance(saved, Mapping):
+            return None
+        live = _peft_adapters(model)[2].get(adapter)
+        if live is None:
+            return None
+        digest = lambda v: hashlib.sha256(str(v).encode("utf-8")).hexdigest()[:16]  # noqa: E731
+        theirs = {k: _config_value(saved.get(k)) for k in ADAPTER_CONFIG_KEYS}
+        ours = {k: _config_value(getattr(live, k, None)) for k in ADAPTER_CONFIG_KEYS}
+        theirs["base_model"], ours["base_model"] = digest(saved.get("base_model_name_or_path")), digest(
+            getattr(live, "base_model_name_or_path", None))
+        # The base model's name is kept in the hash and not compared: one base is named by a hub name in one place and a
+        # local path in another.
+        differs = sorted(k for k in theirs if k != "base_model" and json.dumps(theirs[k], sort_keys=True, default=str)
+                         != json.dumps(ours[k], sort_keys=True, default=str))
+        return {"hash": digest(json.dumps(theirs, sort_keys=True, default=str)), "differs": differs}
+    except Exception:  # noqa: BLE001  nothing here may stop the training
+        return None
+
+
 def _compared_or_collides(match: _Match, by: str, names: dict[str, tuple[list[int], str, int | None]]
                           ) -> tuple[dict[str, Any], _Match | None]:
     """A comparison, unless two names became one on either side: then which name a tensor stands
@@ -1028,14 +1316,20 @@ def tensor_coverage(
     names, unavailable = _model_table(model)
     if unavailable is not None:
         return unavailable, None
-    # Rule 1: the loader named the entry (`model_state=`, the Lightning adapter): the very mapping
-    # given to `load_state_dict`, found among the entries by identity.
-    if isinstance(model_state, Mapping):
-        match = _Match(_key_of(state, model_state), model_state, _entry_shapes(model_state, loose=True) or {}, names)
-        if match.passes():
-            return _compared_or_collides(match, "loader", names)
-        return _unavailable("names_differ", closest=match.closest()), match
-    return _by_rules([_Match(key, mapping, shapes, names) for key, mapping, shapes in _entries(state)], names)
+
+    def compare(table: dict[str, tuple[list[int], str, int | None]]) -> tuple[dict[str, Any], _Match | None]:
+        # Rule 1: the loader named the entry (`model_state=`, the Lightning adapter): the very mapping
+        # given to `load_state_dict`, found among the entries by identity.
+        if isinstance(model_state, Mapping):
+            match = _Match(_key_of(state, model_state), model_state, _entry_shapes(model_state, loose=True) or {}, table)
+            if match.passes():
+                return _compared_or_collides(match, "loader", table)
+            return _unavailable("names_differ", closest=match.closest()), match
+        return _by_rules([_Match(key, mapping, shapes, table) for key, mapping, shapes in _entries(state)], table)
+
+    found = compare(names)
+    # A `peft` adapter's own checkpoint names its tensors without the adapter's name: compared against those.
+    return _as_adapter(model, names, found[0], compare) or found
 
 
 def _with_model_entry(manifest: dict[str, Any], tensors: Mapping[str, Any], match: _Match | None) -> dict[str, Any]:
@@ -1288,11 +1582,103 @@ def folder_tensor_coverage(folder: str | os.PathLike[str], model: Any, names: It
         table, unavailable = _model_table(model)
         if unavailable is not None:
             return unavailable
-        matches = [_Match(file, shapes, shapes, table) for file, shapes in listed["entries"].items()]
-        tensors, _ = _by_rules(matches, table, lambda key: _conventional(_weights_stem(key)))
+        def compare(names: dict[str, tuple[list[int], str, int | None]]) -> tuple[dict[str, Any], Any]:
+            matches = [_Match(file, shapes, shapes, names) for file, shapes in listed["entries"].items()]
+            return _by_rules(matches, names, lambda key: _conventional(_weights_stem(key)))
+
+        found = compare(table)
+        # `save_pretrained`'s `adapter_model.safetensors` of a `peft` model: compared against the adapter's saved names.
+        tensors = (_as_adapter(model, table, found[0], compare) or found)[0]
+        adapter = tensors.get("adapter") if isinstance(tensors, dict) else None
+        if isinstance(adapter, str):
+            tensors = dict(tensors)
+            identity = adapter_config_identity(folder, model, adapter)
+            if identity is not None:
+                tensors["adapter_config"] = identity
+            # `save_pretrained` writes a non-default adapter into a folder of its name.
+            own = os.path.basename(os.path.normpath(os.fspath(folder)))
+            active, adapters, _ = _peft_adapters(model)
+            if own in adapters and own != active:
+                tensors["adapter_folder"] = own
+                tensors.setdefault("adapters_active", [active] if active else [])
         return tensors
     except Exception:  # noqa: BLE001  nothing here may stop the training
         return _unavailable("error")
+
+
+def optimizer_state_id(state: Mapping[str, Any], serials: Any) -> str | None:
+    """Which tensor objects a checkpoint dict's optimizer state holds (lane H1): each tensor is numbered on first sight in
+    `serials` (a map the session keeps, each entry dropped by a finalizer when its tensor is freed, and a counter, so the
+    numbers are of one attempt, never given twice, and an address used again is a new number), and the digest is of the
+    numbers of the first 256 parameters' state, sorted. The same dict given twice gives the same digest, a copy (`copy.deepcopy`, `torch.load`) another. No value
+    is read."""
+    found: list[int] = []
+
+    numbers, counter = serials
+
+    def number(tensor: Any) -> int:
+        # Keyed by the tensor's id while it lives: a finalizer drops the entry when the tensor is freed, so an address
+        # used again is a new tensor with a new number. (A WeakKeyDictionary compares its keys with `==`, which a tensor
+        # answers element by element.)
+        seen = numbers.get(id(tensor))
+        if seen is None:
+            seen = numbers[id(tensor)] = next(counter)
+            weakref.finalize(tensor, numbers.pop, id(tensor), None)
+        return seen
+
+    def visit(value: Any, depth: int) -> None:
+        if depth > 3 or len(found) >= 1024:
+            return
+        if isinstance(value, Mapping):
+            if "state" in value and "param_groups" in value and isinstance(value["state"], Mapping):
+                found.extend(number(t) for entry in itertools.islice(value["state"].values(), 256)
+                             if isinstance(entry, Mapping) for t in entry.values() if isinstance(t, torch.Tensor))
+                return
+            for item in value.values():
+                if isinstance(item, (Mapping, list, tuple)):
+                    visit(item, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in value[:64]:
+                if isinstance(item, (Mapping, list, tuple)):
+                    visit(item, depth + 1)
+
+    visit(state, 0)
+    return hashlib.sha256(repr(sorted(found)).encode()).hexdigest()[:16] if found else None
+
+
+def shares_live(state: Mapping[str, Any], model: Any, optimizers: Iterable[Any]) -> dict[str, int] | None:
+    """How many optimizer-state tensors of a checkpoint dict ARE a live optimizer's own (by identity; no value read, no
+    sync) (lane H1, round 3). A dict taken with `state_dict()` and no copy is live from the start, and one given to
+    `Optimizer.load_state_dict` becomes so (torch keeps the given step tensor, and the moments on the same device and
+    dtype), so training moves it on. The model's tensors are not counted: a model state taken with `state_dict()` and
+    written to disk at once is the right use, and walking the model at every save cost 70 ms for 5,000 tensors (measured
+    on an Apple M1 Pro). `model` is not read; the first 256 parameters' state is read on each side. None when none
+    is found."""
+    own = {id(t) for optimizer in optimizers for entry in itertools.islice(getattr(optimizer, "state", {}).values(), 256)
+           if isinstance(entry, Mapping) for t in entry.values() if isinstance(t, torch.Tensor)}
+    if not own:
+        return None
+    count = 0  # over the first 256 parameters' state on each side: enough to say whether the dict is the live one
+
+    def visit(value: Any, depth: int) -> None:
+        nonlocal count
+        if depth > 3:
+            return
+        if isinstance(value, Mapping):
+            if "state" in value and "param_groups" in value and isinstance(value["state"], Mapping):
+                count += sum(1 for entry in itertools.islice(value["state"].values(), 256) if isinstance(entry, Mapping)
+                             for t in entry.values() if isinstance(t, torch.Tensor) and id(t) in own)
+                return
+            for item in value.values():
+                if isinstance(item, (Mapping, list, tuple)):
+                    visit(item, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in value[:64]:
+                if isinstance(item, (Mapping, list, tuple)):
+                    visit(item, depth + 1)
+
+    visit(state, 0)
+    return {"optimizer": count} if count else None
 
 
 def optimizer_entries(optimizer: Any) -> int:

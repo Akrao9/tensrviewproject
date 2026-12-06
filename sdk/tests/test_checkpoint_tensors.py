@@ -501,15 +501,16 @@ def test_lightning_compares_its_state_dict_at_a_resume(tmp_path):
         load = second.records[0]["checkpoint"]["load"]
         assert (load["tensors"]["entry"], load["tensors"]["by"]) == ("state_dict", "loader")
         evidence = tensorquill.build_evidence(first.records + second.records)
-        [hit] = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
-        findings = hit["changes"][0]["findings"]
+        hits = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
         assert evidence["checkpoint_tensors"]["entries"][0]["state"] == "compared"
         if drop:
             assert load["tensors"]["missing"] == {"count": 1, "names": ["net.0.bias"]}
-            assert findings[-1] == {"component": "model", "finding": "missing_tensors", "count": 1, "tensors": ["net.0.bias"]}
+            assert hits[0]["changes"][0]["findings"] == [
+                {"component": "model", "finding": "missing_tensors", "count": 1, "tensors": ["net.0.bias"]}]
         else:
+            # Lightning saves no RNG state by design (lane H1, round 3: no longer read as missing), and nothing else.
             assert "missing" not in load["tensors"] and load["tensors"]["matched"] == 4
-            assert findings == [{"component": "rng", "finding": "missing"}]  # Lightning saves no RNG state
+            assert hits == []
 
 
 # --- what does not change -------------------------------------------------------------------

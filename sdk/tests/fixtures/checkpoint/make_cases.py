@@ -16,6 +16,7 @@ today's answer; a `new` case differs from it, so it cannot pass before its rule 
 
 from __future__ import annotations
 
+import copy
 import json
 
 import torch
@@ -159,14 +160,31 @@ def resumed(load=None, *, save=None):
 
 
 def records_today(rows):
+    """What the rule answered before this contract: the same records with each load's `tensors` left out, which no
+    reader read then. Computed with the rule of the day the file is written, it was not deterministic: once the
+    contract's tensor rule was built, a regeneration rewrote four cases' `today` to their expectation (lane H1,
+    Dec 5, 2026), though nothing about them had changed."""
+    rows = copy.deepcopy(rows)
+    for row in rows:
+        checkpoint = row.get("checkpoint")
+        if isinstance(checkpoint, dict) and isinstance(checkpoint.get("load"), dict):
+            checkpoint["load"].pop("tensors", None)
     found = detect_resume_state([dict(r) for r in rows])[1]
     return {"fires": found is not None, **({"findings": found["changes"][0]["findings"]} if found else {})}
 
 
-def entry(tensors):
+def inside(load):
+    """Fifteen steps of one attempt, with `load` recorded at step 10: a checkpoint loaded inside the attempt (a rollback
+    in the same process; lane H1, Dec 5, 2026), judged as a resume at step 10 is."""
+    rows = [{"step": s, "rank": 0, "attempt": FIRST, "lr": [1e-3], "grad_norm": 1.0} for s in range(15)]
+    rows[10]["checkpoint"] = {"load": load}
+    return rows
+
+
+def entry(tensors, attempt=SECOND):
     """The evidence's entry for the resume at step 10: the `tensors` object as the readers pass it
     on (numbers, and each list's count and names)."""
-    out = {"step": 10, "rank": 0, "attempt": SECOND}
+    out = {"step": 10, "rank": 0, "attempt": attempt}
     for key in ("state", "why", "entry", "by", "model", "trainable", "checkpoint", "matched"):
         if key in tensors:
             out[key] = tensors[key]
@@ -456,6 +474,31 @@ cases = {
     "a_tensors_entry_that_is_not_an_object": records(
         "`tensors` is a string. It is ignored: no finding, no entry.",
         resumed({"components": COMPONENTS, "tensors": "compared"}), False),
+    "a_load_inside_an_attempt_with_every_tensor_verified": records(
+        "A checkpoint loaded inside one attempt (a rollback in the same process) that holds every tensor and"
+        " component. Nothing is raised, and the evidence says the comparison was made.",
+        inside({"components": COMPONENTS, "tensors": COMPLETE}), False, block=[entry(COMPLETE, FIRST)]),
+    "a_load_inside_an_attempt_with_two_tensors_missing": records(
+        "The same load without two trainable tensors: `resume_incomplete` names each at the load's step.",
+        inside({"components": COMPONENTS, "tensors": TWO_MISSING}), True, [MISSING_FINDING],
+        block=[entry(TWO_MISSING, FIRST)],
+        words="Checkpoint loaded at step 10 did not bring everything back"),
+    "a_load_inside_an_attempt_with_a_shape_that_differs": records(
+        "A tensor the checkpoint holds with another shape, loaded inside the attempt.",
+        inside({"components": COMPONENTS, "tensors": SHAPE}), True,
+        [{"component": "model", "finding": "shape_differs", "count": 1, "tensors": ["head.weight"]}],
+        block=[entry(SHAPE, FIRST)]),
+    "a_load_inside_an_attempt_whose_model_was_not_identified": records(
+        "No entry of the checkpoint is the model's, loaded inside the attempt: no component is expected there, so"
+        " nothing is named, and the comparison that could not be made is listed under `not_checked` (lane H1,"
+        " round 4).",
+        inside({"components": without(COMPONENTS, "model"), "tensors": unavailable("not_identified")}), False,
+        block=[entry(unavailable("not_identified"), FIRST)], not_checked=["resume_state"]),
+    "a_load_inside_an_attempt_without_a_data_position": records(
+        "A rollback keeps its loader where it is: a checkpoint loaded inside the attempt with no data position lacks"
+        " nothing.",
+        inside({"components": without(COMPONENTS, "data"), "tensors": COMPLETE}), False,
+        block=[entry(COMPLETE, FIRST)]),
     "a_missing_list_with_no_count": records(
         "`missing` has names and a count of zero. A list is read only with a positive whole count, so there"
         " is no finding; the entry is written without the list.",

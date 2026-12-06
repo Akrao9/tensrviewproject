@@ -3486,17 +3486,21 @@ def detect_resume_lr_changes(
     A difference is an observation, not a verdict: some restarts change the schedule on
     purpose, and a record cannot show the intent. A resume with no learning rate recorded
     on either side is added to `not_checked`.
+
+    A checkpoint loaded inside an attempt is compared too, at the step it resumes at, where that step is known exactly
+    (`data_checks.ResumeState.placed`: a save of this run the load is, or the checkpoint's `global_step`; lane H1).
     """
-    by_rank: dict[Any, dict[int, dict[int, list[float] | None]]] = {}
+    by_rank: dict[Any, dict[int, dict[int, Mapping[str, Any]]]] = {}
     for record in records:
         attempts = by_rank.setdefault(record.get("rank", 0), {})
-        attempts.setdefault(record.get("attempt", 0), {})[int(record["step"])] = _lr_values(record)
+        attempts.setdefault(record.get("attempt", 0), {})[int(record["step"])] = record
     changes: list[dict[str, Any]] = []
     for rank, attempts in sorted(by_rank.items(), key=lambda kv: str(kv[0])):
-        state = _ResumeLr(rank)
+        state, places = _ResumeLr(rank), ResumeState(rank)
         for attempt, steps in attempts.items():
             for step in sorted(steps):
-                state.row(attempt, step, steps[step])
+                places.row(attempt, step, steps[step])  # where a load inside the attempt resumes (lane H1)
+                state.row(attempt, step, _lr_values(steps[step]), places.placed)
         changes.extend(state.changes)
         if not_checked is not None:
             not_checked.extend(state.skipped)
@@ -3510,7 +3514,8 @@ class _ResumeLr:
     """`detect_resume_lr_changes`'s state for one rank, fed its rows attempt by attempt in the order
     the attempts first appear, each attempt's steps in order and each once (`row`). Kept per step:
     the learning rate of the run's history as it stands (every earlier attempt with each rollback
-    applied, and the attempt being read). `skipped` holds the rank's `not_checked` entries."""
+    applied, and the attempt being read). `skipped` holds the rank's `not_checked` entries. A row of a later attempt
+    is a resume; a row inside an attempt given `placed` is a checkpoint load there (lane H1)."""
 
     def __init__(self, rank: Any) -> None:
         self.rank = rank
@@ -3521,9 +3526,23 @@ class _ResumeLr:
         self.changes: list[dict[str, Any]] = []
         self.skipped: list[dict[str, Any]] = []
 
-    def row(self, attempt: Any, step: int, lr: list[float] | None) -> None:
+    def row(self, attempt: Any, step: int, lr: list[float] | None, placed: Mapping[str, Any] | None = None) -> None:
+        """`placed`: `{"step", "from"}`, the step a checkpoint loaded on this row inside the attempt resumes at
+        (`ResumeState.placed`, lane H1: a recorded save it repeats, or its `global_step`), where the rate is compared
+        with the history's as at a resume."""
         if self.attempt is _NO_ATTEMPT:
             self.attempt, self.run_start, self.first_lr = attempt, step, lr
+        elif attempt == self.attempt and placed is not None:
+            before = {k: v for k, v in self.history.items() if k < step}
+            result = _compare_resume(before, lr, int(placed["step"]), self.first_lr)
+            if isinstance(result, str):
+                self._skip(step, result)
+            elif result is not None and result["basis"] == "extrapolated" and not result["equals_first_lr"]:
+                self._skip(step, "the history recorded no learning rate at the step the load resumes at, so it"
+                           " cannot be compared there", expected_lr=result["expected_lr"], resumed_lr=result["resumed_lr"])
+            elif result is not None:
+                self.changes.append({"step": step, "rank": self.rank, "attempt": attempt, "inside": True,
+                                     "position": dict(placed), **result})
         elif attempt != self.attempt:
             # A later attempt: this row is its first step.
             self.attempt, resumed_at = attempt, step
@@ -7219,6 +7238,13 @@ def _thresholds_moved(look: Mapping[str, Any], judged: Mapping[str, Any] | None)
     return any(not _same_threshold(now[name], then[name]) for name in THRESHOLD_NAMES)
 
 
+def _same_place(reported: tuple[Any, Any], stored: Any) -> bool:
+    """Whether a report's `(attempt, last_step)` names the stored part's: each a whole number (`_whole_attempt`) and
+    equal. A bool or a float is never a step or an attempt here, where `==` took `True` and `1.0` for 1 (lane H1)."""
+    places = (*reported, *tuple(stored))
+    return len(places) == 4 and all(_whole_attempt(value) is not None for value in places) and tuple(reported) == tuple(stored)
+
+
 def _report_freshness(look: Mapping[str, Any], judged: bool) -> dict[str, Any] | None:
     """The `freshness` block of evidence built from `look`'s report (CLI-10, lane AD1), or None when
     the report covers the newest stored step: `records_newer` beside a report kept while the next
@@ -7229,7 +7255,7 @@ def _report_freshness(look: Mapping[str, Any], judged: bool) -> dict[str, Any] |
         return freshness_block(None, stored[1], "nothing_judged") if stored else None
     if look.get("state") == "current" or not stored:
         return None
-    if (report.get("attempt"), report.get("last_step")) == tuple(stored):
+    if _same_place((report.get("attempt"), report.get("last_step")), stored):
         return None  # e.g. a report torn for a moment, with nothing stored since the last current one
     return freshness_block(report.get("last_step"), stored[1], "records_newer")
 
@@ -11501,8 +11527,8 @@ class RankJudge:
             counted.append(record)
 
     def _resume_row(self, attempt: Any, step: int, record: Mapping[str, Any]) -> None:
-        self.resume_lr.row(attempt, step, _lr_values(record))
-        self.resume_state.row(attempt, step, record)
+        self.resume_state.row(attempt, step, record)  # first: a load inside the attempt places the rate's comparison
+        self.resume_lr.row(attempt, step, _lr_values(record), self.resume_state.placed)
 
     def _refused(self, records: list[dict[str, Any]]) -> str | None:
         """Why `records` cannot be judged forward, or None."""
@@ -12569,6 +12595,44 @@ _TENSOR_WORDS = {
 TENSORS_NAMED = 5
 
 
+_PLACED_FROM = {"save": "the save of this run it repeats"}
+
+
+def _num(value: Any) -> str:
+    """A number in words as `:g` gives it, and "unknown" for anything else (a null a report carries)."""
+    return f"{value:g}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "unknown"
+
+
+def _finding_words(finding: Mapping[str, Any]) -> str | None:
+    """A finding's words where they carry its numbers: the tensors (`_tensor_words`), a scheduler's position against
+    the step it resumes at or the optimizer's step counter of the same checkpoint, and an optimizer never loaded."""
+    kind = finding.get("finding")
+    if kind == "position" and "optimizer_step" in finding:
+        return (f"last_epoch {_num(finding.get('last_epoch'))} against the optimizer's step counter"
+                f" {_num(finding.get('optimizer_step'))} of the same checkpoint")
+    if kind == "position" and "saved_last_epoch" in finding:
+        return (f"last_epoch {_num(finding.get('last_epoch'))} where the save it repeats had"
+                f" {_num(finding.get('saved_last_epoch'))}: the scheduler is of another time than the weights")
+    if kind == "position" and "resumes_at" in finding:
+        return f"last_epoch {_num(finding.get('last_epoch'))} far from step {_num(finding.get('resumes_at'))}, where it resumes"
+    if kind == "not_loaded" and "steps_after" in finding:
+        return (f"step counters at {', '.join(map(_num, finding.get('steps_after') or ()))} after the step where the"
+                f" checkpoint's are {', '.join(map(_num, finding.get('checkpoint_steps') or ()))}: one optimizer's state was"
+                " not loaded")
+    if kind == "not_loaded":
+        return (f"step counter at {_num(finding.get('step_after'))} after the step where the checkpoint's is"
+                f" {_num(finding.get('checkpoint_step'))}: its state was not loaded")
+    if kind == "adapter_not_active":
+        active = finding.get("active")
+        return (f"checkpoint is adapter {finding.get('adapter')}'s, not the active adapter's"
+                + (f" ({', '.join(map(str, active))})" if isinstance(active, list) and active else ""))
+    if kind == "adapter_config_differs":
+        keys = finding.get("keys")
+        return ("adapter configuration differs from the adapter's in "
+                + (", ".join(map(str, keys)) if isinstance(keys, list) and keys else "unknown keys"))
+    return _tensor_words(finding)
+
+
 def _tensor_words(finding: Mapping[str, Any]) -> str | None:
     """ "2 trainable tensors not in the checkpoint: a, b"; past five names, "and 55 more"."""
     said = _TENSOR_WORDS.get(finding.get("finding"))  # type: ignore[arg-type]
@@ -12782,8 +12846,13 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         shown = ", ".join(f"{v:.3g}" for v in change["resumed_lr"])
         wanted = ", ".join(f"{v:.3g}" for v in change["expected_lr"])
         how = "at the same step" if change["basis"] == "same_step" else "continuing its recent slope"
+        if change.get("inside"):  # a checkpoint loaded inside an attempt, placed at an earlier step (lane H1)
+            placed = change.get("position") if isinstance(change.get("position"), Mapping) else {}
+            how = f"at step {placed.get('step')}, where the load resumes"
+        where = (f"the checkpoint loaded at step {change['step']}" if change.get("inside") else
+                 f"the resume at step {incident['step']}")
         return (
-            f"Learning rate after the resume at step {incident['step']} is {shown}; the earlier attempt"
+            f"Learning rate after {where} is {shown}; {'the run' if change.get('inside') else 'the earlier attempt'}"
             f" had {wanted} {how}"
             + (", and the resumed value equals the run's first learning rate (as when warmup starts over)"
                if change["equals_first_lr"] else "")
@@ -12792,13 +12861,18 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
         )
     if kind == "resume_data_mismatch":
         change = incident["changes"][0]
+        inside = bool(change.get("inside"))  # a checkpoint loaded inside an attempt, placed at an earlier step (lane H1)
         if change["finding"] == "differs":
-            what = "a different batch than the earlier attempt drew at that step, one the run drew nowhere else"
+            what = ("draws a different batch than the run drew at the step the load resumes at" if inside else
+                    "draws a different batch than the earlier attempt drew at that step") + ", one the run drew nowhere else"
         else:
             verb = "repeats the batch drawn" if change["finding"] == "repeated" else "skips ahead to the batch drawn"
             what = f"{verb} at step {change['matched_step']} ({change['batches_apart']} steps apart)"
+        placed = change.get("position") if isinstance(change.get("position"), Mapping) else {}
+        where = (f"the checkpoint loaded at step {change['step']}, resuming at step {placed.get('step')}" if inside
+                 else f"the resume at step {incident['step']}")
         return (
-            f"Data after the resume at step {incident['step']}: the resumed run draws {what}."
+            f"Data after {where}: the resumed run {what}."
             " The data position was not restored, unless the restart started its epoch over on purpose"
             + (f"; {incident['resumes']} resumes differ" if incident["resumes"] > 1 else "")
         )
@@ -12808,12 +12882,40 @@ def _describe(incident: Mapping[str, Any]) -> str | None:
                  "empty": "started empty", "empty_in_checkpoint": "empty in the checkpoint",
                  "step_reset": "step counter back at 1", "position": "last_epoch far from the step",
                  "initial_scale": "back at its initial value"}
-        found = "; ".join(f"{f['component']} {_tensor_words(f) or words.get(f['finding'], f['finding'])}"
-                          for f in change["findings"])
+        moved = next((f for f in change["findings"] if str(f.get("finding")).startswith("changed_since_")), None)
+        found = "; ".join(f"{f['component']}{' ' + str(f['key']) if f.get('key') else ''}"
+                          f" {_finding_words(f) or words.get(f['finding'], f['finding'])}"
+                          for f in change["findings"] if f is not moved)
+        if moved is not None:  # a checkpoint kept in memory that training moved on (lane H1, round 3)
+            loaded = moved.get("finding") == "changed_since_loaded"
+            then = (f"the one loaded at step {moved.get('first_loaded_at')}" if loaded else
+                    f"the one saved after step {moved.get('saved_after_step')}")
+            counted = (f"its optimizer's step counter is {_num(moved.get('step_now'))} where it was"
+                       f" {_num(moved.get('step_then'))} at that {'load' if loaded else 'save'}"
+                       if "step_now" in moved else "its optimizer's state is the training's own since")
+            return (
+                f"Checkpoint loaded at step {change['step']} is {then}, changed since: {counted}."
+                " torch's Optimizer.load_state_dict keeps the given tensors"
+                + ("" if loaded else ", and a state taken with state_dict() and no copy is the training's own")
+                + ", so training moved the kept checkpoint on; load a fresh copy (copy.deepcopy or torch.load) each time"
+                + (f"; also {found}" if found else "")
+                + (f"; {incident['resumes']} resumes affected" if incident["resumes"] > 1 else "")
+            )
         source = {"load": " (from the loaded checkpoint's manifest and the first step)",
                   "save": f" (assuming it loaded the save after step {change.get('saved_after_step')})"}.get(change["source"], "")
+        what = f"Resume at step {change['step']}"
+        if change.get("inside"):  # a load inside an attempt (lane H1): the step after it, and where it resumes
+            placed = change.get("position") if isinstance(change.get("position"), Mapping) else {}
+            what = f"Checkpoint loaded at step {change['step']}"
+            given = _PLACED_FROM.get(placed.get("from"), "the checkpoint's " + str(placed.get("from")))
+            source = (f" (from its manifest and the step after it; it resumes at step {placed.get('step')}, from {given})"
+                      if placed else " (from its manifest and the step after it)")
+        elif change.get("fresh"):
+            what = f"Checkpoint loaded at step {change['step']}"
+            source = (" (an attempt that starts the numbering again)" if change.get("fresh") == "restart" else
+                      " (the first step of these records)")
         return (
-            f"Resume at step {incident['step']} did not bring everything back{source}: {found}."
+            f"{what} did not bring everything back{source}: {found}."
             " Expected only if left out or reset on purpose"
             + (f"; {incident['resumes']} resumes affected" if incident["resumes"] > 1 else "")
         )

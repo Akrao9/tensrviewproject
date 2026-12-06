@@ -27,8 +27,10 @@ def test_a_forgotten_set_epoch_and_a_bad_resume_are_caught(tmp_path):
 
 def test_a_run_that_does_both_right_reports_nothing_of_them(tmp_path):
     evidence = data_checkpoint_check.run("good", tmp_path)
-    ok, detail = data_checkpoint_check.check("good", evidence)
+    records = tensorquill.load_records(tmp_path / "data-good.rank0.jsonl", all_attempts=True)
+    ok, detail = data_checkpoint_check.check("good", evidence, records)
     assert ok, detail
+    assert data_checkpoint_check.rolled_back(records)  # the rollback inside the attempt restored the save's optimizer
     assert evidence.get("not_checked", []) == []
 
 

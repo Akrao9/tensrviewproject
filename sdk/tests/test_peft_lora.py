@@ -12,9 +12,10 @@ only a plain `nn.Linear` head and refuses any other without raising; an adapter-
 is compared, its frozen absences raise nothing and a trainable tensor left out of it is named; and
 a resume from an adapter folder that left nothing out raises nothing. The adapter file that
 `save_pretrained` writes, and `get_peft_model_state_dict`'s dict, name their tensors without the
-adapter's name (`lora_A.weight`, where the model has `lora_A.default.weight`), so neither is
-compared with the model today: the last three tests pin what that gives, and are expected to
-change when `peft`'s saved names are mapped onto the model's.
+adapter's name (`lora_A.weight`, where the model has `lora_A.default.weight`); since lane H1's second round
+(Dec 5, 2026) the comparison maps the active adapter's tensors onto those names, as peft's own
+`_remove_adapter_name_from_state_dict_key` and `ModulesToSaveWrapper` do, so both are compared and a tensor left out is
+named by the model's own name (the last tests, which pinned that neither was compared).
 
 Each test takes `transformers` and `peft` with `pytest.importorskip` inside the test, so the file
 collects everywhere and skips test by test where either is absent.
@@ -252,9 +253,8 @@ def test_an_adapter_folder_resume_that_left_nothing_out_raises_nothing(monkeypat
     weights are left out on purpose), beside the optimizer's state and the other files the
     `Trainer` writes. A second attempt builds the base again, loads the adapter with
     `PeftModel.from_pretrained`, restores the optimizer and resumes. Nothing is raised, and nothing
-    of the model is named missing or of another shape. That the adapter file's tensors are not
-    compared with the model today is pinned below
-    (`test_a_lora_tensor_missing_from_a_peft_adapter_folder_is_not_named_today`)."""
+    of the model is named missing or of another shape, and the adapter file is compared with the model's adapter
+    (`adapter` names it)."""
     transformers, peft = _libraries(monkeypatch)
     model = _lora_model(transformers, peft)
     optimizer = _adamw(model)
@@ -292,6 +292,9 @@ def test_an_adapter_folder_resume_that_left_nothing_out_raises_nothing(monkeypat
     assert [r["step"] for r in records] == [0, 1, 2, 3, 4, 5]
     [load] = [r["checkpoint"]["load"] for r in second.records if "load" in r.get("checkpoint", {})]
     assert "model" in load["components"]
+    assert (load["tensors"]["state"], load["tensors"]["entry"], load["tensors"]["adapter"]) == (
+        "compared", "adapter_model.safetensors", "default")
+    assert load["tensors"]["matched"] == load["tensors"]["trainable"] == len(_trainable(model))
     evidence = ev.build_evidence(records, detectors="python")
     assert evidence["incidents"] == []
     assert evidence["checkpoint_tensors"]["resumes"] == 1
@@ -346,25 +349,22 @@ def test_an_adapter_tensor_left_out_of_an_adapter_only_state_dict_is_named(monke
     assert missing == [{"component": "model", "finding": "missing_tensors", "count": 1, "tensors": [dropped]}]
 
 
-# ---- what `peft`'s own saved names give today -------------------------------------------------
+# ---- `peft`'s own saved names ------------------------------------------------------------------
 #
 # `peft` saves its tensors without the adapter's name (`…q_proj.lora_A.weight`, where the model
-# holds `…q_proj.lora_A.default.weight`), so neither the folder `save_pretrained` writes nor
-# `get_peft_model_state_dict`'s dict is compared with the model. The three tests below pin that, as
-# the README says it; each is expected to change when `peft`'s saved names are mapped onto the
-# model's.
+# holds `…q_proj.lora_A.default.weight`). Until lane H1's second round neither the folder
+# `save_pretrained` writes nor `get_peft_model_state_dict`'s dict was compared with the model (three tests pinned
+# that); the active adapter's tensors are now set against those names, and a tensor left out is named by the model's.
 
 DROPPED_SAVED = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
 DROPPED_IN_MODEL = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.default.weight"
 
 
-def test_a_lora_tensor_missing_from_a_peft_adapter_folder_is_not_named_today(monkeypatch, tmp_path):
-    """Pins today's behaviour; expected to change when `peft`'s saved names are mapped.
-
-    The folder as the `Trainer` leaves it, with one LoRA tensor deleted from
+def test_a_lora_tensor_missing_from_a_peft_adapter_folder_is_named(monkeypatch, tmp_path):
+    """The folder as the `Trainer` leaves it, with one LoRA tensor deleted from
     `adapter_model.safetensors` before the resume. `peft` loads the rest and leaves that tensor as
-    the new base initialised it, so the resumed model really lost it. The load reads `unavailable`,
-    `not_identified`: nothing names the tensor, no incident is raised and the run reads healthy."""
+    the new base initialised it, so the resumed model really lost it. It read `unavailable`, `not_identified`, with
+    nothing named; the load now names it by the model's own name and `resume_incomplete` says it."""
     transformers, peft = _libraries(monkeypatch)
     safetensors_torch = pytest.importorskip("safetensors.torch")
     model = _lora_model(transformers, peft)
@@ -401,10 +401,11 @@ def test_a_lora_tensor_missing_from_a_peft_adapter_folder_is_not_named_today(mon
 
     [load] = [r["checkpoint"]["load"] for r in second.records if "load" in r.get("checkpoint", {})]
     assert "model" in load["components"]
-    assert load["tensors"] == {"state": "unavailable", "why": "not_identified"}
+    assert (load["tensors"]["state"], load["tensors"]["adapter"]) == ("compared", "default")
+    assert load["tensors"]["missing"] == {"count": 1, "names": [DROPPED_IN_MODEL]}
     evidence = ev.build_evidence(first.records + second.records, detectors="python")
-    assert [(e["state"], e["why"]) for e in evidence["checkpoint_tensors"]["entries"]] == [("unavailable", "not_identified")]
-    assert evidence["incidents"] == [] and evidence["run_state"]["state"] == "healthy"
+    assert _model_findings(evidence) == [{"component": "model", "finding": "missing_tensors", "count": 1,
+                                          "tensors": [DROPPED_IN_MODEL]}]
 
 
 def _peft_dict_resume(transformers, peft, *, model_state: bool):
@@ -439,32 +440,194 @@ def _peft_dict_resume(transformers, peft, *, model_state: bool):
     return load, ev.build_evidence(first.records + second.records, detectors="python")
 
 
-def test_a_healthy_resume_from_peft_s_own_dict_reports_the_model_not_identified_today(monkeypatch):
-    """Pins today's behaviour; expected to change when `peft`'s saved names are mapped.
-
-    Without `model_state=`, the dict's entry is not taken for the model's (it is listed under
-    `other`), so `resume_incomplete` gains `{"component": "model", "finding": "not_identified"}`,
-    an observation, and the run stays healthy. `rng` and `data` are named missing too, which is
-    true: this checkpoint holds neither."""
+def test_a_healthy_resume_from_peft_s_own_dict_is_compared_and_names_nothing_of_the_model(monkeypatch):
+    """Without `model_state=`, the dict's entry under `model` was not taken for the model's (`not_identified`, an
+    observation); now its names are the active adapter's and it is compared. `rng` and `data` are still named
+    missing, which is true: this checkpoint holds neither."""
     transformers, peft = _libraries(monkeypatch)
     load, evidence = _peft_dict_resume(transformers, peft, model_state=False)
-    assert sorted(load["components"]) == ["optimizer"]
-    assert load["other"] == ["model"]
-    assert load["tensors"] == {"state": "unavailable", "why": "not_identified"}
-    assert _model_findings(evidence) == [{"component": "model", "finding": "not_identified"}]
-    assert [i["kind"] for i in evidence["incidents"]] == ["resume_incomplete"]
-    assert ev.INCIDENT_CLASSES["resume_incomplete"] == "observation"
-    assert evidence["run_state"]["state"] == "healthy"
-
-
-def test_peft_s_own_dict_named_with_model_state_reads_names_differ_today(monkeypatch):
-    """Pins today's behaviour; expected to change when `peft`'s saved names are mapped.
-
-    With `model_state=` the entry is the model's, but none of its 8 names is one of the model's,
-    so the tensors read `unavailable`, `names_differ`, and nothing of the model is named."""
-    transformers, peft = _libraries(monkeypatch)
-    load, evidence = _peft_dict_resume(transformers, peft, model_state=True)
-    assert load["tensors"] == {"state": "unavailable", "why": "names_differ",
-                               "closest": {"entry": "model", "checkpoint": 8, "matched": 0}}
+    assert sorted(load["components"]) == ["model", "optimizer"]
+    assert (load["tensors"]["state"], load["tensors"]["by"], load["tensors"]["adapter"]) == ("compared", "name", "default")
+    assert "missing" not in load["tensors"] and "shape_differs" not in load["tensors"]
     assert _model_findings(evidence) == []
     assert evidence["run_state"]["state"] == "healthy"
+
+
+def test_peft_s_own_dict_named_with_model_state_is_compared_with_the_adapter(monkeypatch):
+    """With `model_state=` the entry is the model's; none of its 8 names was one of the model's (`names_differ`), and
+    each is now the active adapter's."""
+    transformers, peft = _libraries(monkeypatch)
+    load, evidence = _peft_dict_resume(transformers, peft, model_state=True)
+    tensors = load["tensors"]
+    assert (tensors["state"], tensors["by"], tensors["adapter"], tensors["matched"]) == ("compared", "loader", "default", 8)
+    assert _model_findings(evidence) == []
+    assert evidence["run_state"]["state"] == "healthy"
+
+
+def test_a_peft_model_inside_data_parallel_is_compared_with_its_adapter_and_the_evidence_says_which(monkeypatch):
+    """`DataParallel` (as DDP) holds the `peft` model as `module`: its adapter is found through the wrapper, and the
+    evidence's `checkpoint_tensors` entry carries `adapter`, so a reader knows why only the adapter's tensors count."""
+    transformers, peft = _libraries(monkeypatch)
+    model = _lora_model(transformers, peft)
+    saved = peft.get_peft_model_state_dict(model)
+    from tensorquill.data import load_manifest
+
+    wrapped = torch.nn.DataParallel(model)
+    tensors = load_manifest({"model": saved}, wrapped, model_state=saved)["tensors"]
+    assert (tensors["state"], tensors["adapter"], tensors["matched"]) == ("compared", "default", 8)
+    load, evidence = _peft_dict_resume(transformers, peft, model_state=True)
+    [entry] = evidence["checkpoint_tensors"]["entries"]
+    assert entry["adapter"] == "default"
+
+
+def test_two_adapters_on_one_model_are_told_apart_and_the_active_ones_tensor_left_out_is_named(monkeypatch):
+    """A second adapter (`add_adapter`) gives every LoRA layer a second set of tensors that peft's saved names would
+    fold onto the first's: only the active adapter's are set against the dict, so nothing collides, and one of its
+    tensors left out of its dict is named."""
+    transformers, peft = _libraries(monkeypatch)
+    model = _lora_model(transformers, peft)
+    model.add_adapter("second", peft.LoraConfig(r=2, lora_alpha=4, target_modules=TARGETS, lora_dropout=0.0))
+    assert model.active_adapter == "default"
+    saved = peft.get_peft_model_state_dict(model, adapter_name="default")
+    from tensorquill.data import load_manifest
+
+    tensors = load_manifest({"model": saved}, model, model_state=saved)["tensors"]
+    assert (tensors["state"], tensors["adapter"], tensors["matched"]) == ("compared", "default", 8)
+    assert "missing" not in tensors
+    del saved[DROPPED_SAVED]
+    tensors = load_manifest({"model": saved}, model, model_state=saved)["tensors"]
+    assert tensors["missing"] == {"count": 1, "names": [DROPPED_IN_MODEL]}
+
+
+# ---- which adapter a checkpoint was loaded into, and with what configuration (lane H1, round 3) ----------------------
+
+
+def _adapter_folder(transformers, peft, tmp_path, **lora):
+    model = _lora_model(transformers, peft, **lora)
+    folder = tmp_path / "adapter"
+    model.save_pretrained(folder)
+    return model, folder
+
+
+def test_an_adapter_folder_saved_with_the_models_configuration_says_nothing_of_it(monkeypatch, tmp_path):
+    """`save_pretrained`'s `adapter_config.json` differs from the live configuration in `inference_mode`, `auto_mapping`
+    and the order of `target_modules` alone (read on peft 0.22.0): none is a difference that changes what was loaded."""
+    transformers, peft = _libraries(monkeypatch)
+    model, folder = _adapter_folder(transformers, peft, tmp_path)
+    from tensorquill.data import folder_tensor_coverage
+
+    tensors = folder_tensor_coverage(folder, model)
+    assert tensors["state"] == "compared" and tensors["adapter_config"]["differs"] == []
+
+
+def test_an_adapter_folder_of_another_configuration_is_named(monkeypatch, tmp_path):
+    """The same names and shapes, another `lora_alpha` (the adapter's scale): loaded, it changes the model, though no
+    tensor is missing. Read from the folder's `adapter_config.json` against the active adapter's live configuration."""
+    transformers, peft = _libraries(monkeypatch)
+    _, folder = _adapter_folder(transformers, peft, tmp_path, lora_alpha=16)
+    model = _lora_model(transformers, peft)  # lora_alpha 8
+    first, second = tensorquill.MemorySink(), tensorquill.MemorySink()
+    session = tensorquill.init(model, sink=first, run_id="peft-config", **QUIET)
+    _train(model, _adamw(model), 2)
+    session.close()
+    time.sleep(0.01)
+    session = tensorquill.init(model, sink=second, run_id="peft-config", start_step=2, **QUIET)
+    session.checkpoint_files(folder, event="load")
+    _train(model, _adamw(model), 1, first=2)
+    session.close()
+    evidence = ev.build_evidence(first.records + second.records, detectors="python")
+    assert {"component": "model", "finding": "adapter_config_differs", "keys": ["lora_alpha"]} in _model_findings(evidence)
+    [hit] = [i for i in evidence["incidents"] if i["kind"] == "resume_incomplete"]
+    assert "model adapter configuration differs from the adapter's in lora_alpha" in ev.incident_line(hit)
+
+
+def test_a_checkpoint_of_an_adapter_that_is_not_active_is_named(monkeypatch):
+    """A model with two adapters, `default` active, given the dict of `second` (another rank, so other shapes): it is
+    no checkpoint of the active adapter; it is `second`'s, which is not the one training."""
+    transformers, peft = _libraries(monkeypatch)
+    model = _lora_model(transformers, peft)
+    model.add_adapter("second", peft.LoraConfig(r=2, lora_alpha=4, target_modules=TARGETS, lora_dropout=0.0))
+    saved = peft.get_peft_model_state_dict(model, adapter_name="second")
+    from tensorquill.data import load_manifest
+    from tensorquill.data_checks import _tensor_findings
+
+    tensors = load_manifest({"model": saved}, model, model_state=saved)["tensors"]
+    assert (tensors["state"], tensors["adapter"], tensors["adapters_active"]) == ("compared", "second", ["default"])
+    assert {"component": "model", "finding": "adapter_not_active", "adapter": "second", "active": ["default"]} in \
+        _tensor_findings({"tensors": tensors})
+
+
+def test_a_folder_named_for_an_adapter_that_is_not_active_is_named(monkeypatch, tmp_path):
+    """`save_pretrained` writes a non-default adapter into a folder of its name: a load from `<dir>/second` into a model
+    whose active adapter is `default`, with the same configuration and names, is `second`'s checkpoint."""
+    transformers, peft = _libraries(monkeypatch)
+    model = _lora_model(transformers, peft)
+    model.add_adapter("second", peft.LoraConfig(r=4, lora_alpha=8, target_modules=TARGETS, lora_dropout=0.0))
+    model.save_pretrained(tmp_path / "saved", selected_adapters=["second"])
+    folder = tmp_path / "saved" / "second"
+    assert (folder / "adapter_model.safetensors").exists()
+    from tensorquill.data import folder_tensor_coverage
+    from tensorquill.data_checks import _tensor_findings
+
+    tensors = folder_tensor_coverage(folder, model)
+    assert tensors["adapter_folder"] == "second"
+    assert {"component": "model", "finding": "adapter_not_active", "adapter": "second", "active": ["default"]} in \
+        _tensor_findings({"tensors": tensors})
+
+
+def test_an_uncopied_dict_of_another_adapter_of_one_configuration_is_told_by_its_storage(monkeypatch):
+    """Two adapters of one configuration have the same saved names and shapes. `get_peft_model_state_dict(model,
+    adapter_name="second")` with no copy holds tensors on the storage of `second`'s own parameters: given as the active
+    adapter's checkpoint, it is told by data pointers (no value read). A copy of it is not told: its values would have
+    to be read, which the comparison never does."""
+    transformers, peft = _libraries(monkeypatch)
+    model = _lora_model(transformers, peft)
+    model.add_adapter("second", peft.LoraConfig(r=4, lora_alpha=8, target_modules=TARGETS, lora_dropout=0.0))
+    saved = peft.get_peft_model_state_dict(model, adapter_name="second")
+    from tensorquill.data import load_manifest
+
+    tensors = load_manifest({"model": saved}, model, model_state=saved)["tensors"]
+    assert (tensors["adapter"], tensors.get("adapter_not_active")) == ("second", True)
+    copied = {k: v.clone() for k, v in saved.items()}
+    tensors = load_manifest({"model": copied}, model, model_state=copied)["tensors"]
+    assert tensors["adapter"] == "default" and "adapter_not_active" not in tensors
+
+
+def test_a_base_model_named_two_ways_is_no_configuration_difference(monkeypatch, tmp_path):
+    """A hub name in the saved `adapter_config.json` and a local path in the live configuration name one base model: the
+    base model's name is kept as a hash, and not compared."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    transformers = pytest.importorskip("transformers")
+    peft = pytest.importorskip("peft")
+    from tensorquill.data import folder_tensor_coverage
+
+    config = transformers.LlamaConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+                                      num_key_value_heads=2, vocab_size=32)
+    torch.manual_seed(0)
+    model = peft.get_peft_model(transformers.LlamaForCausalLM(config), peft.LoraConfig(r=2, target_modules=["q_proj"]))
+    model.peft_config["default"].base_model_name_or_path = "org/tiny-llama"
+    model.save_pretrained(tmp_path / "adapter")
+    model.peft_config["default"].base_model_name_or_path = str(tmp_path / "a-local-copy")
+    tensors = folder_tensor_coverage(tmp_path / "adapter", model)
+    assert tensors["adapter_config"]["differs"] == []
+
+
+@pytest.mark.parametrize("lora,saved,in_model", [
+    ({"use_dora": True}, "base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector",
+     "base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector.default.weight"),
+    ({"modules_to_save": ["lm_head"]}, "base_model.model.lm_head.weight",
+     "base_model.model.lm_head.modules_to_save.default.weight"),
+], ids=["dora_magnitude", "modules_to_save"])
+def test_a_tensor_peft_saves_under_its_own_name_is_named_when_left_out(monkeypatch, lora, saved, in_model):
+    """DoRA's magnitude (peft saves it without `.<adapter>.weight`) and a `modules_to_save` copy (saved without
+    `modules_to_save.<adapter>.`) are mapped to the model's names: a whole `get_peft_model_state_dict` matches, and
+    one left out is named by the model's name (round 5)."""
+    transformers, peft = _libraries(monkeypatch)
+    from tensorquill.data import load_manifest
+
+    model = _lora_model(transformers, peft, **lora)
+    whole = peft.get_peft_model_state_dict(model)
+    assert "missing" not in load_manifest({"model": dict(whole)}, model, model_state=whole)["tensors"]
+    left = {k: v for k, v in whole.items() if k != saved}
+    tensors = load_manifest({"model": left}, model, model_state=left)["tensors"]
+    assert tensors["missing"] == {"count": 1, "names": [in_model]}

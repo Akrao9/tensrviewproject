@@ -31,7 +31,7 @@ def _findings(evidence):
 
 
 def test_the_cases_over_records_are_all_here():
-    assert len(_RECORDS) == 17
+    assert len(_RECORDS) == 22
 
 
 @pytest.mark.parametrize("name,body", _RECORDS, ids=[n for n, _ in _RECORDS])
@@ -43,7 +43,12 @@ def test_a_checkpoint_case_gives_its_verdict_and_what_the_case_says(name, body):
     assert built.get("checkpoint_tensors") == expected["checkpoint_tensors"]
     # A finding is an observation: the run stays healthy whether or not the resume is reported.
     assert [(i["kind"], i["step"]) for i in built["incidents"]] == ([("resume_incomplete", 10)] if expected["fires"] else [])
-    assert built["run_state"]["state"] == "healthy" and "not_checked" not in built
     values = {kind: check["value"] for kind, check in built["kind_checks"].items()}
+    if "not_checked" in expected:
+        # A comparison that could not be made (lane H1, round 4): listed, and the run reads degraded.
+        assert [n["check"] for n in built["not_checked"]] == expected["not_checked"]
+        assert built["run_state"]["state"] == "degraded" and values["resume_incomplete"] == "unavailable"
+        return
+    assert built["run_state"]["state"] == "healthy" and "not_checked" not in built
     assert sorted(kind for kind, value in values.items() if value == "checked") == _CHECKED
     assert set(values.values()) == {"checked", "not_configured"}

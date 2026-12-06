@@ -719,8 +719,9 @@ def test_with_auto_step_off_the_gradients_are_read_at_session_step():
     assert "call it before `optimizer.zero_grad()`, or call `session.record_grads()` before clearing" in flat(README)
 
 
-def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_by_no_detector():
-    """AUD-3 of the correctness audit, run here first."""
+def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_at_its_step():
+    """AUD-3 of the correctness audit, run here first; judged since lane H1 (Dec 5, 2026), where it read `checked`
+    with no incident and no `checkpoint_tensors`."""
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 2))
     sink = MemorySink()
@@ -741,8 +742,12 @@ def test_a_checkpoint_loaded_inside_one_attempt_is_recorded_and_judged_by_no_det
     assert len({r["attempt"] for r in sink.records}) == 1
     found = ev.build_evidence(sink.records, detectors="python")
     assert found["kind_checks"]["resume_incomplete"]["value"] == "checked"
-    assert "resume_incomplete" not in [i["kind"] for i in found["incidents"]] and "checkpoint_tensors" not in found
-    assert "**Only a load at the start of a later attempt is judged.**" in flat(GUIDE) and "**Only a load at the start of a later attempt is judged.**" in flat(README)
+    [hit] = [i for i in found["incidents"] if i["kind"] == "resume_incomplete"]
+    assert hit["step"] == 20 and hit["changes"][0]["findings"][-1]["tensors"] == ["2.weight"]
+    assert [e["step"] for e in found["checkpoint_tensors"]["entries"]] == [20]
+    said = "**A checkpoint loaded inside one attempt is judged where the records show it.**"
+    assert said in flat(GUIDE) and said in flat(README)
+    assert "Only a load at the start of a later attempt is judged" not in flat(GUIDE) + flat(README)
 
 
 class CheckpointedMoE(nn.Module):

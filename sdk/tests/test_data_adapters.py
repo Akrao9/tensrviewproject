@@ -54,8 +54,8 @@ def test_lightning_records_its_checkpoints_and_the_resume_that_loads_one(tmp_pat
     assert resumed["step"] == 4 and list(resumed["checkpoint"]["load"]["components"]) == ["model", "optimizer", "data"]
     assert resumed["checkpoint"]["optimizer"]["entries_before"] == 2  # Lightning restored the optimizer
     _, hit = _resume_findings(first.records + second.records)
-    # Lightning saves no RNG state by default, and that is all the resume left out.
-    assert hit["changes"][0]["findings"] == [{"component": "rng", "finding": "missing"}]
+    # Lightning saves no RNG state by design, which is no longer read as missing (lane H1, round 3): nothing is left out.
+    assert hit is None
 
 
 def test_the_trainer_records_its_checkpoint_folders_and_a_complete_resume_finds_nothing(tmp_path):

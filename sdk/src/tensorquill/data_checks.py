@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 # A whole number is read as a count is: an integer within int64, never a bool (bounded at int64
@@ -366,8 +366,186 @@ def _compare_data(
     }
 
 
-def _expected_components(lr_varies: bool, scale_seen: bool) -> list[str]:
-    return ["model", "optimizer", *(["scheduler"] if lr_varies else []), *(["scaler"] if scale_seen else []), "rng", "data"]
+def _expected_components(lr_varies: bool, scale_seen: bool, data: bool = True, rng: bool = True) -> list[str]:
+    return ["model", "optimizer", *(["scheduler"] if lr_varies else []), *(["scaler"] if scale_seen else []),
+            *(["rng"] if rng else []), *(["data"] if data else [])]
+
+
+def _accelerate_folder(components: Mapping[str, Any]) -> bool:
+    """Whether a folder's manifest is one Accelerate's `save_state` wrote: its RNG states are `random_states_<n>.pkl`.
+    Accelerate writes a sampler's or a loader's file there only for a `SeedableRandomSampler` or a stateful loader
+    (`save_accelerator_state` in accelerate's checkpointing.py), so a folder without one lacks no data position by
+    design (lane H1, Dec 5, 2026)."""
+    rng = components.get("rng")
+    files = rng.get("files") if isinstance(rng, Mapping) else None
+    return isinstance(files, list) and any(isinstance(f, str) and f.lower().startswith("random_states") for f in files)
+
+
+def _lightning(manifest: Mapping[str, Any]) -> bool:
+    """Whether a manifest is of a Lightning checkpoint (its `pytorch-lightning_version` key): Lightning saves no RNG state
+    by design (it seeds with `seed_everything`), so its checkpoint lacks none (lane H1)."""
+    other = manifest.get("other")
+    return isinstance(other, list) and "pytorch-lightning_version" in other
+
+
+def _global_step_trusted(manifest: Mapping[str, Any]) -> bool:
+    """Whether a load's `global_step` is the step it resumes at: a Lightning checkpoint's, or a Hugging Face Trainer
+    folder's (its `trainer_state.json`), both a count of the optimizer steps done. In a dict of the caller's own it may be
+    the index of the last step taken, or anything, so it places nothing there (lane H1, round 5)."""
+    if _lightning(manifest):
+        return True
+    data = _components(manifest).get("data")
+    files = data.get("files") if isinstance(data, Mapping) else None
+    return isinstance(files, list) and "trainer_state.json" in files
+
+
+def _identity(components: Mapping[str, Any], name: str, key: str) -> float | None:
+    found = components.get(name)
+    return _number(found.get(key)) if isinstance(found, Mapping) else None
+
+
+def _optimizer_step(components: Mapping[str, Any]) -> float | None:
+    """The checkpoint's optimizer step counter, when it holds one optimizer."""
+    optimizer = components.get("optimizer")
+    if not isinstance(optimizer, Mapping):
+        return None
+    keys, count = optimizer.get("keys"), _int(optimizer.get("count"))
+    if (isinstance(keys, list) and len(keys) != 1) or (count is not None and count != 1):
+        return None
+    return _number(optimizer.get("step"))
+
+
+def _checkpoint_optimizers(manifest: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Each optimizer a manifest holds, in its order: `optimizers` where it holds several, else its one optimizer."""
+    found = manifest.get("optimizers")
+    if isinstance(found, list) and found:
+        return [o for o in found if isinstance(o, Mapping)]
+    optimizer = _components(manifest).get("optimizer")
+    if not isinstance(optimizer, Mapping):
+        return []
+    keys, count = optimizer.get("keys"), _int(optimizer.get("count"))
+    single = not (isinstance(keys, list) and len(keys) > 1) and count in (None, 1)
+    return [optimizer] if single else []
+
+
+def _presence(components: Mapping[str, Any], lr_varies: bool, scale_seen: bool, data: bool,
+              snapshot: Mapping[str, Any] | None, rng: bool = True) -> list[dict[str, Any]]:
+    """The components a resume's checkpoint lacks (`missing`, `not_identified` for the model), and an optimizer saved
+    with no state (`empty_in_checkpoint`) unless the snapshot shows the optimizer kept none after the step either: torch's
+    SGD with momentum 0 keeps no state at all (it writes `momentum_buffer` only with momentum), so its every checkpoint
+    is empty (lane H1)."""
+    findings: list[dict[str, Any]] = []
+    for name in _expected_components(lr_varies, scale_seen, data and not _accelerate_folder(components), rng):
+        if name not in components:
+            # Which entry is the model's state is found by a rule over names and keys, which can
+            # miss one that is there: not found is not absent (STEP_AND_EVIDENCE_CONTRACT.md,
+            # section 4). `missing` stays for the other components.
+            findings.append({"component": name, "finding": "not_identified" if name == "model" else "missing"})
+    optimizer = components.get("optimizer")
+    stateless = isinstance(snapshot, Mapping) and _int(snapshot.get("entries_after")) == 0
+    if isinstance(optimizer, Mapping) and _int(optimizer.get("entries")) == 0 and not stateless:
+        findings.append({"component": "optimizer", "finding": "empty_in_checkpoint"})
+    return findings
+
+
+def _tensor_findings(load: Any) -> list[dict[str, Any]]:
+    """The tensors a load compared with the model (CHECKPOINT_TENSOR_CONTRACT.md, section 4): only where it compared.
+    For a `peft` adapter's checkpoint (lane H1, round 3): one that is another adapter's than the active one
+    (`adapter_not_active`: it compares whole with that adapter, or its folder is named for it), and one whose
+    `adapter_config.json` differs from the adapter's live configuration in a key that changes what it loads
+    (`adapter_config_differs`)."""
+    tensors = load_tensors(load)
+    if tensors is None or tensors.get("state") != "compared":
+        return []
+    found = [{"component": "model", "finding": finding, **listed_as(listed, "tensors")}
+             for key, finding in TENSOR_FINDINGS if (listed := tensor_list(tensors.get(key))) is not None]
+    active = tensors.get("adapters_active")
+    if tensors.get("adapter_not_active") is True or isinstance(tensors.get("adapter_folder"), str):
+        found.append({"component": "model", "finding": "adapter_not_active",
+                      "adapter": tensors.get("adapter_folder") or tensors.get("adapter"),
+                      "active": list(active) if isinstance(active, list) else []})
+    config = tensors.get("adapter_config")
+    differs = config.get("differs") if isinstance(config, Mapping) else None
+    if isinstance(differs, list) and differs:
+        found.append({"component": "model", "finding": "adapter_config_differs",
+                      "keys": [str(k) for k in differs[:20]]})
+    return found
+
+
+def _not_loaded(step_after: float | None, checkpoint_step: float | None) -> dict[str, Any] | None:
+    """An optimizer whose step counter after the step is neither the checkpoint's nor one more (the step the loss scaler
+    skipped leaves it as loaded): the checkpoint's optimizer state was not loaded into it (lane H1)."""
+    if step_after is None or checkpoint_step is None or step_after in (checkpoint_step, checkpoint_step + 1):
+        return None
+    return {"component": "optimizer", "finding": "not_loaded", "step_after": step_after, "checkpoint_step": checkpoint_step}
+
+
+def _live_snapshots(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The snapshots of the live optimizers at the step after a load: each one's (`optimizers`) where the checkpoint holds
+    several, else the lead's (`optimizer`)."""
+    checkpoint = record.get("checkpoint") if isinstance(record.get("checkpoint"), Mapping) else {}
+    each = checkpoint.get("optimizers")
+    if isinstance(each, list) and each:
+        return [s for s in each if isinstance(s, Mapping)]
+    snapshot = checkpoint.get("optimizer")
+    return [snapshot] if isinstance(snapshot, Mapping) else []
+
+
+def _optimizer_findings(manifest: Mapping[str, Any], record: Mapping[str, Any], reset_at: Callable[[], bool],
+                        unjudged: list[str]) -> list[dict[str, Any]]:
+    """What each optimizer the checkpoint holds says against the live one that loaded it, inside an attempt (lane H1,
+    round 4). One and one are paired; several by their state's sizes, else their parameter count, where that is unique.
+    A pair: it started empty (`empty`); its step counter is back at 1 or less (`step_reset`: where the checkpoint's own
+    counter is past 1, else where `reset_at()` says the run is past its first steps, as a counter written as 0 says
+    nothing); its step counter after the step is neither the checkpoint's nor one more (`not_loaded`). An optimizer that
+    keeps state and no step counter (SGD with momentum, LBFGS) cannot be shown loaded or not: `unjudged`. One with no
+    state and no counter (SGD without momentum) holds nothing a load could lose. A live snapshot left unpaired is judged
+    alone for `empty`; where several optimizers paired none (two of one shape, a GAN's), their step counters are compared
+    as sorted lists, each live one the checkpoint's or one more."""
+    findings: list[dict[str, Any]] = []
+    theirs, live = _checkpoint_optimizers(manifest), _live_snapshots(record)
+    if not theirs or not live:
+        return findings
+    pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+    if len(theirs) == 1 and len(live) == 1:
+        pairs = [(theirs[0], live[0])]
+    else:
+        for ours in theirs:
+            sizes, params = ours.get("sizes"), ours.get("params")
+            twins = [s for s in live if isinstance(sizes, list) and s.get("sizes") == sizes]
+            if not twins and params is not None:
+                twins = [s for s in live if s.get("params") == params]
+            if len(twins) == 1:
+                pairs.append((ours, twins[0]))
+    paired = {id(s) for _, s in pairs}
+    for ours, snapshot in pairs:
+        named = {"key": ours["key"]} if len(theirs) > 1 and isinstance(ours.get("key"), str) else {}
+        before, after = _int(snapshot.get("entries_before")), _int(snapshot.get("entries_after"))
+        step_after, step = _number(snapshot.get("step_after")), _number(ours.get("step"))
+        if before == 0 and after is not None and after > 0:
+            # A checkpoint whose optimizer held no state (taken before the first step) restores just that (round 5).
+            if _int(ours.get("entries")) != 0:
+                findings.append({"component": "optimizer", "finding": "empty", "entries_after": after, **named})
+        elif step_after is not None and step_after <= 1:
+            if True if step is not None and step > 1 else reset_at():
+                findings.append({"component": "optimizer", "finding": "step_reset", "step_after": step_after, **named})
+        elif step_after is not None and step is not None:
+            if (found := _not_loaded(step_after, step)) is not None:
+                findings.append({**found, **named})
+        elif step is None and (_int(ours.get("entries")) or 0) > 0:
+            unjudged.append("whether the optimizer was loaded (it keeps state and no step counter)")
+    for snapshot in live:
+        if id(snapshot) not in paired:
+            before, after = _int(snapshot.get("entries_before")), _int(snapshot.get("entries_after"))
+            if before == 0 and after is not None and after > 0:
+                findings.append({"component": "optimizer", "finding": "empty", "entries_after": after})
+    if len(theirs) > 1 and not pairs:
+        steps = sorted(s for o in theirs if (s := _number(o.get("step"))) is not None)
+        after = sorted(s for o in live if (s := _number(o.get("step_after"))) is not None)
+        if steps and len(steps) == len(after) and any(a not in (s, s + 1) for s, a in zip(steps, after)):
+            findings.append({"component": "optimizer", "finding": "not_loaded", "steps_after": after,
+                             "checkpoint_steps": steps})
+    return findings
 
 
 def _state_findings(
@@ -379,32 +557,28 @@ def _state_findings(
     first_scale: float | None,
     previous_scale: float | None,
 ) -> tuple[list[dict[str, Any]], str | None, bool]:
-    """What a resume did not bring back, where the list came from, and whether anything was checked."""
+    """What a resume at an attempt's start did not bring back, where the list came from, and whether anything was
+    checked: the rule as it stood at 2fb75ebc, with three changes that each remove a false incident and lose no fault
+    (lane H1, round 4): an optimizer saved empty whose snapshot shows it keeps no state after the step either (SGD
+    without momentum) is no `empty_in_checkpoint`; a Lightning checkpoint lacks no RNG state; an Accelerate folder lacks
+    no data position."""
     checkpoint = first.get("checkpoint") if isinstance(first.get("checkpoint"), Mapping) else {}
     findings: list[dict[str, Any]] = []
     checked = False
     load = checkpoint.get("load")
+    snapshot = checkpoint.get("optimizer") if isinstance(checkpoint.get("optimizer"), Mapping) else None
     manifest, source = (load, "load") if isinstance(load, Mapping) else (
         (saved[1], "save") if saved is not None else (None, None)
     )
     if manifest is not None:
         checked = True
-        components = manifest.get("components") if isinstance(manifest.get("components"), Mapping) else {}
-        for name in _expected_components(lr_varies, first_scale is not None):
-            if name not in components:
-                # Which entry is the model's state is found by a rule over names and keys, which can
-                # miss one that is there: not found is not absent (STEP_AND_EVIDENCE_CONTRACT.md,
-                # section 4). `missing` stays for the other components.
-                findings.append({"component": name, "finding": "not_identified" if name == "model" else "missing"})
-        optimizer = components.get("optimizer")
-        if isinstance(optimizer, Mapping) and _int(optimizer.get("entries")) == 0:
-            findings.append({"component": "optimizer", "finding": "empty_in_checkpoint"})
+        components = _components(manifest)
+        findings += _presence(components, lr_varies, first_scale is not None, True, snapshot, not _lightning(manifest))
         scheduler = components.get("scheduler")
         last_epoch = _int(scheduler.get("last_epoch")) if isinstance(scheduler, Mapping) else None
         if last_epoch is not None and abs(last_epoch - resumed_at) > SCHEDULER_SLACK:
             findings.append({"component": "scheduler", "finding": "position", "last_epoch": last_epoch})
-    snapshot = checkpoint.get("optimizer")
-    if isinstance(snapshot, Mapping):
+    if snapshot is not None:
         checked = True
         before, after = _int(snapshot.get("entries_before")), _int(snapshot.get("entries_after"))
         step_after = _number(snapshot.get("step_after"))
@@ -418,14 +592,9 @@ def _state_findings(
         if scale == first_scale and previous_scale != first_scale:
             findings.append({"component": "scaler", "finding": "initial_scale", "scale": scale,
                              "expected_scale": previous_scale})
-    # Then the tensors the load compared with the model (CHECKPOINT_TENSOR_CONTRACT.md, section 4):
-    # from a load only, and only where it compared.
-    tensors = load_tensors(load) if source == "load" else None
-    if tensors is not None and tensors.get("state") == "compared":
-        for key, finding in TENSOR_FINDINGS:
-            listed = tensor_list(tensors.get(key))
-            if listed is not None:
-                findings.append({"component": "model", "finding": finding, **listed_as(listed, "tensors")})
+    # Then the tensors the load compared with the model: from a load only.
+    if source == "load":
+        findings += _tensor_findings(load)
     return findings, source, checked
 
 
@@ -433,7 +602,7 @@ def _state_findings(
 # passes on (`missing_frozen`, `missing_buffers` and `unexpected` raise nothing).
 TENSOR_FINDINGS = (("missing", "missing_tensors"), ("shape_differs", "shape_differs"))
 TENSOR_LISTS = ("missing", "missing_frozen", "missing_buffers", "unexpected", "shape_differs")
-_TENSOR_FIELDS = ("state", "why", "entry", "by", "model", "trainable", "checkpoint", "matched")
+_TENSOR_FIELDS = ("state", "why", "entry", "by", "adapter", "model", "trainable", "checkpoint", "matched")
 
 
 def load_tensors(load: Any) -> Mapping[str, Any] | None:
@@ -494,6 +663,7 @@ def detect_resume_state(
     that records the field at all, so a run without data or checkpoint capture adds nothing.
     Each judged resume whose load recorded a `tensors` object that is `compared` or
     `unavailable` is added to `tensors` (`tensor_entry`), whether or not anything fires.
+    A checkpoint load recorded on a later row of an attempt is judged too (`ResumeState._loaded_inside`).
     """
     by_rank: dict[Any, dict[int, dict[int, dict[str, Any]]]] = {}
     for record in records:
@@ -512,13 +682,78 @@ def detect_resume_state(
 
 
 _NO_ATTEMPT = object()
+# The counters of a checkpoint (`checkpoint_manifest`'s `counters`, a folder's `trainer_state.json`): `global_step` is
+# Lightning's and the Hugging Face Trainer's count of optimizer steps done, the step a load resumes at. `epoch` is never
+# one; the others are a caller's own, whose sense (done or next) is not known, so they place nothing alone.
+EXACT_COUNTERS = ("global_step",)
+NEAR_COUNTERS = ("step", "iteration", "steps", "global_steps")
+SAVES_KEPT = 4096  # the newest saves a rank's state keeps, each by its facts and component names
+UNPLACED = ('no recorded save or global_step places this load; record saves with session.checkpoint(event="save")')
+
+
+def _load(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """A record's `checkpoint.load` manifest, when both are objects."""
+    checkpoint = record.get("checkpoint")
+    load = checkpoint.get("load") if isinstance(checkpoint, Mapping) else None
+    return load if isinstance(load, Mapping) else None
+
+
+def _components(manifest: Mapping[str, Any]) -> Mapping[str, Any]:
+    found = manifest.get("components") if isinstance(manifest, Mapping) else None
+    return found if isinstance(found, Mapping) else {}
+
+
+def _place_facts(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """What a manifest says of where its state stands, but the scheduler's: the optimizer's step counter, the loss scale
+    and the step counters (not `epoch`), each present only when recorded."""
+    components = _components(manifest)
+    facts: dict[str, Any] = {}
+    for name, key in (("optimizer", "step"), ("scaler", "scale")):
+        value = _identity(components, name, key)
+        if value is not None:
+            facts[f"{name}.{key}"] = value
+    counters = manifest.get("counters")
+    for key in (*EXACT_COUNTERS, *NEAR_COUNTERS):
+        value = _int(counters.get(key)) if isinstance(counters, Mapping) else None
+        if value is not None:
+            facts[key] = value
+    return facts
+
+
+_STEPPED = {"optimizer.step", *EXACT_COUNTERS, *NEAR_COUNTERS}
+
+
+def _is_save(save: Mapping[str, Any], load: Mapping[str, Any]) -> bool:
+    """Whether a load repeats a save recorded in this run: every fact of its place both give (not the scheduler's, which
+    is compared with that save's afterwards) is the same, and they share one that moves with the steps (the optimizer's
+    counter or a step counter)."""
+    saved, loaded = _place_facts(save), _place_facts(load)
+    shared = set(saved) & set(loaded)
+    return bool(shared & _STEPPED) and all(saved[key] == loaded[key] for key in shared)
+
+
+def _slim(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """A save or load as the state keeps it (bounding the state): its components by name with their identities (no key
+    lists, no names, no tensors), its counters, optimizers and identity marks; not the caller's object."""
+    slim: dict[str, Any] = {"components": {
+        name: {k: copy.deepcopy(v) for k, v in body.items() if k not in ("keys", "keys_hash", "files", "tensors")}
+        if isinstance(body, Mapping) else {} for name, body in _components(manifest).items()}}
+    for key in ("counters", "optimizers", "other", "shares_live", "state_id"):
+        if key in manifest:
+            slim[key] = copy.deepcopy(manifest[key])
+    return slim
 
 
 class ResumeState:
     """`detect_resume_state`'s state for one rank, fed its rows attempt by attempt in the order the
     attempts first appear, each attempt's steps in order and each once (`row`). Kept per step, for
     the run's history as it stands (every earlier attempt with each rollback applied, and the attempt
-    being read): the batch hash, the loss scale and the learning rates; and the checkpoint saves."""
+    being read): the batch hash, the loss scale, the learning rates and the steps the loss scaler skipped; the
+    checkpoint saves (the newest `SAVES_KEPT`, each slim); and the loads of the attempt being read. Every row that
+    carries a checkpoint load is judged: an attempt's first row as a resume (`_resumed`), the rank's first row and an
+    attempt that restarts the numbering on the tensors (`_loaded_fresh`), and any other row as a load inside the attempt
+    (`_loaded_inside`). `placed` is `{"step", "from"}`, the step the last row fed resumes at and what gave it, when it is
+    a load inside an attempt placed with a scheduler in its checkpoint (for `resume_lr_change`), else None."""
 
     def __init__(self, rank: Any) -> None:
         self.rank = rank
@@ -531,20 +766,33 @@ class ResumeState:
         self.hashes: dict[int, tuple[str | None, Any]] = {}  # step -> (batch hash, attempt)
         self.scales: dict[int, float] = {}
         self.lrs: dict[int, tuple[float, ...]] = {}  # step -> learning rate, rolled back as the rest (DET-09)
-        self.saves: list[tuple[int, Mapping[str, Any]]] = []  # (after_step, manifest), in the order written
+        self.saves: list[tuple[int, Mapping[str, Any]]] = []  # (after_step, slim manifest), in the order written
+        self.loads: list[tuple[int, Mapping[str, Any]]] = []  # (step, slim manifest): the attempt's own loads
         self.data_changes: list[dict[str, Any]] = []
         self.state_changes: list[dict[str, Any]] = []
         self.data_skipped: list[dict[str, Any]] = []
         self.state_skipped: list[dict[str, Any]] = []
         self.tensors: list[dict[str, Any]] = []
+        self.placed: dict[str, Any] | None = None
 
     def row(self, attempt: Any, step: int, record: Mapping[str, Any]) -> None:
+        self.placed = None
+        load = _load(record)
         if self.attempt is _NO_ATTEMPT:
             self.attempt, self.run_start = attempt, step
+            if load is not None:
+                self._loaded_fresh(attempt, step, record, load)
         elif attempt != self.attempt:
             # A later attempt: this row is its first step.
             self.attempt, self.first_attempt = attempt, False
+            self.loads = []
             self._resumed(attempt, step, record)
+        elif load is not None:
+            # A checkpoint loaded inside the attempt (a rollback in the same process), judged before this row's own
+            # scale and learning rate join the history, as a resume is.
+            self._loaded_inside(attempt, step, record, load)
+        if load is not None:
+            self.loads = [*self.loads, (step, _slim(load))][-SAVES_KEPT:]
         if self.first_attempt and self.first_scale is None:
             self.first_scale = _number(record.get("grad_scale"))
         data = _data(record)
@@ -562,11 +810,222 @@ class ResumeState:
         save = checkpoint.get("save") if isinstance(checkpoint, Mapping) else None
         if isinstance(save, Mapping):
             after = _int(save.get("after_step"))
-            self.saves.append((step if after is None else after, copy.deepcopy(save)))  # not the caller's
+            self.saves = [*self.saves, (step if after is None else after, _slim(save))][-SAVES_KEPT:]
+
+    def _change(self, attempt: Any, step: int, findings: list[dict[str, Any]], **more: Any) -> None:
+        if findings:
+            self.state_changes.append({"step": step, "rank": self.rank, "attempt": attempt, "source": "load",
+                                       **more, "findings": findings})
+
+    def _entry(self, attempt: Any, step: int, load: Mapping[str, Any]) -> None:
+        loaded = load_tensors(load)
+        if loaded is not None and (found := tensor_entry(step, self.rank, attempt, loaded)) is not None:
+            self.tensors.append(found)
+
+    def _loaded_fresh(self, attempt: Any, step: int, record: Mapping[str, Any], load: Mapping[str, Any],
+                      where: str = "first_row") -> None:
+        """A load on the rank's first row, or at an attempt that starts at or before the run's first step (round 2;
+        before, neither was judged and a missing tensor read `checked` with nothing said). No earlier step of the run is
+        in hand to say which components it should restore, and a fine-tune from pretrained weights lacks them by
+        design: its tensors are judged, and the snapshot's `empty` past step 0 (an optimizer that a resumed job's
+        first step found with no state)."""
+        findings: list[dict[str, Any]] = []
+        checkpoint = record.get("checkpoint")
+        snapshot = checkpoint.get("optimizer") if isinstance(checkpoint, Mapping) else None
+        if step > 0 and isinstance(snapshot, Mapping):
+            before, after = _int(snapshot.get("entries_before")), _int(snapshot.get("entries_after"))
+            if before == 0 and after is not None and after > 0:
+                findings.append({"component": "optimizer", "finding": "empty", "entries_after": after})
+        findings += _tensor_findings(load)
+        self._entry(attempt, step, load)
+        self._change(attempt, step, findings, fresh=where)
+
+    def _place(self, load: Mapping[str, Any], step: int) -> tuple[int, str, Mapping[str, Any] | None] | None:
+        """The step a load inside an attempt resumes at, what gave it, and the save it repeats (lane H1, round 4): exactly
+        one save recorded in this run that it repeats (`_is_save`; its `after_step` + 1), else the checkpoint's
+        `global_step`. Two saves it repeats, or none and no `global_step`, place nothing: the comparisons that need a
+        place are then `not_checked`, never passed and never raised."""
+        matched = [(a, save) for a, save in self.saves if a < step and _is_save(save, load)]
+        if len({a for a, _ in matched}) == 1:
+            return matched[-1][0] + 1, "save", matched[-1][1]
+        counters = load.get("counters")
+        value = _int(counters.get("global_step")) if isinstance(counters, Mapping) else None
+        if value is not None and value >= 0 and not matched and _global_step_trusted(load):
+            return value, "global_step", None
+        return None
+
+    def _unplaced_why(self, load: Mapping[str, Any], step: int) -> str:
+        """Why `_place` placed nothing, for the `not_checked` entries: several recorded saves give the facts the load
+        repeats; or saves were recorded and the load holds no fact that moves with the steps (an optimizer with no step
+        counter, no counter of the checkpoint's own), so none can be shown to be the one loaded; else `UNPLACED`."""
+        matched = {a for a, save in self.saves if a < step and _is_save(save, load)}
+        if len(matched) > 1:
+            return f"{len(matched)} recorded saves give the facts it repeats, so which one was loaded is not known"
+        if self.saves and not set(_place_facts(load)) & _STEPPED:
+            return ("the checkpoint's manifest gives no optimizer step counter and no global_step, so no recorded"
+                    " save is shown to be the one loaded")
+        return UNPLACED
+
+    def _changed_since(self, step: int, load: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A checkpoint kept in memory that training moved on since an earlier load (or save) of it (lane H1): the same
+        dict object, by the identities of its optimizer state's tensors (`state_id`: each tensor numbered on first sight
+        in the session, its number dropped when the tensor is freed, so a copy's tensors are new numbers), loaded again after steps were taken, its
+        optimizer state now the training's own (`shares_live`). torch's `Optimizer.load_state_dict` keeps the given CPU
+        step tensor (and the moments on the same device and dtype), so a dict loaded once is the live optimizer's from
+        then on; a save is so from the start only where it was taken with `state_dict()` and no copy. Where both give a
+        step counter, the counter must have grown."""
+        identity = load.get("state_id")
+        live = load.get("shares_live")
+        if not isinstance(identity, str) or not (isinstance(live, Mapping) and (_int(live.get("optimizer")) or 0) > 0):
+            return None
+        now = _optimizer_step(_components(load))
+        for kind, earlier, at in ([("load", m, s) for s, m in reversed(self.loads)]
+                                  + [("save", m, a + 1) for a, m in reversed(self.saves)]):
+            if earlier.get("state_id") != identity or step - at <= 0:
+                continue
+            if kind == "save":
+                was = earlier.get("shares_live")
+                if not (isinstance(was, Mapping) and (_int(was.get("optimizer")) or 0) > 0):
+                    continue  # a copy saved, live only from a later load of it: that load is the one compared
+            then = _optimizer_step(_components(earlier))
+            if now is not None and then is not None and now <= then:
+                continue
+            return {"component": "optimizer",
+                    "finding": "changed_since_loaded" if kind == "load" else "changed_since_saved",
+                    **({"first_loaded_at": at} if kind == "load" else {"saved_after_step": at - 1}),
+                    **({"step_then": then, "step_now": now} if now is not None and then is not None else {})}
+        return None
+
+    def _loaded_inside(self, attempt: Any, step: int, record: Mapping[str, Any], load: Mapping[str, Any]) -> None:
+        """A load recorded on a later row of an attempt: a rollback in the same process, an EMA swap, a restore of the
+        best weights (lane H1, round 4). Only what the checkpoint holds is judged, and only where the records show it:
+
+        - Always: its tensors (`missing_tensors`, `shape_differs`, a peft adapter's identity and configuration); each
+          optimizer it holds against the live one that loaded it (`_optimizer_findings`); and a checkpoint kept in memory
+          and moved on by training since an earlier load or save of it (`_changed_since`). No component is expected: a
+          checkpoint of the model alone (an EMA swap) lacks nothing.
+        - Where a load is placed (`_place`: exactly one recorded save it repeats, or its `global_step`), what needs the
+          place, of what the checkpoint holds: the scheduler's `last_epoch` against the same scheduler's at that save
+          (a save only; never against a step count), the data position (a loader moved back, to the wrong batch), the
+          learning rate (with a scheduler in the checkpoint) and the loss scale (with a scaler in it).
+        - Where it is not placed, each of those with its input recorded is `not_checked` (`UNPLACED`).
+
+        A load after the last step (`after_step`, recorded at close: the Trainer's `load_best_model_at_end`, weights
+        only) is judged on its tensors alone."""
+        rank = self.rank
+        after = _int(load.get("after_step")) is not None
+        findings = _tensor_findings(load)
+        self._entry(attempt, step, load)
+        tensors = load_tensors(load)
+        if tensors is not None and tensors.get("state") == "unavailable":
+            # The tensors could not be compared (no entry identified as the model's, names that differ, several
+            # candidates, a model not readable): listed, as no component is expected inside an attempt to name it by.
+            self.state_skipped.append({
+                "check": "resume_state", "step": step, "rank": rank,
+                "reason": (f"the model's tensors of the checkpoint loaded inside attempt {attempt}, at step {step}, not"
+                           f" compared: {tensors.get('why') or 'unavailable'}"),
+            })
+        if after:
+            self._change(attempt, step, findings, inside=True, after_step=True)
+            return
+        components = _components(load)
+        place = self._place(load, step)
+        at, by, save = place if place is not None else (None, "", None)
+        unjudged: list[str] = []
+        unplaced: dict[str, list[str]] = {}
+        changed = self._changed_since(step, load)
+        if changed is not None:
+            findings.insert(0, changed)
+        else:
+            run_start = self.run_start
+            findings = _optimizer_findings(load, record, lambda: (at if at is not None else step) - run_start > 1,
+                                           unjudged) + findings
+        scheduler = components.get("scheduler")
+        last_epoch = _int(scheduler.get("last_epoch")) if isinstance(scheduler, Mapping) else None
+        if isinstance(scheduler, Mapping):
+            saved_epoch = _identity(_components(save), "scheduler", "last_epoch") if save is not None else None
+            if last_epoch is not None and saved_epoch is not None:
+                if last_epoch != saved_epoch:
+                    findings.append({"component": "scheduler", "finding": "position", "last_epoch": last_epoch,
+                                     "saved_last_epoch": saved_epoch, "resumes_at": at})
+            elif at is None:
+                unplaced.setdefault("resume_state", []).append("the scheduler")
+            else:
+                missing = ("the load is placed by its global_step, and only a recorded save holds a scheduler"
+                           " last_epoch to compare with" if save is None else
+                           "no scheduler last_epoch in the checkpoint or in the save it repeats (a scheduler that keeps"
+                           " none, as ChainedScheduler)")
+                self.state_skipped.append({
+                    "check": "resume_state", "step": step, "rank": rank,
+                    "reason": (f"the scheduler of the checkpoint loaded inside attempt {attempt}, at step {step}, not"
+                               f" compared: {missing}"),
+                })
+        scale = _number(record.get("grad_scale"))
+        first = self.first_scale
+        # The loss scale can read as reset only where it is back at the run's first after it had moved (a GradScaler
+        # grows only after 2,000 clean steps); elsewhere it reads the same at any place, and nothing needs comparing.
+        if ("scaler" in components and scale is not None and first is not None and scale == first
+                and any(value != first for s, value in self.scales.items() if s < step)):
+            if at is None:
+                unplaced.setdefault("resume_state", []).append("the loss scale")
+            else:
+                earlier = [s for s in self.scales if s <= at]
+                expected = self.scales[max(earlier)] if earlier else None
+                if expected is not None and expected != first:
+                    findings.append({"component": "scaler", "finding": "initial_scale", "scale": scale,
+                                     "expected_scale": expected})
+        if isinstance(scheduler, Mapping) and record.get("lr") is not None:
+            if at is None:
+                unplaced.setdefault("resume_lr", []).append("the learning rate")
+            else:
+                self.placed = {"step": at, "from": by}
+        if "data" in components:
+            self._data_inside(attempt, step, record, at, by, unplaced)
+        position = {"position": {"step": at, "from": by}} if at is not None else {}
+        self._change(attempt, step, findings, inside=True, **position)
+        if unjudged:
+            self.state_skipped.append({
+                "check": "resume_state", "step": step, "rank": rank,
+                "reason": f"a checkpoint loaded inside attempt {attempt}, at step {step}: {', '.join(unjudged)}",
+            })
+        why = self._unplaced_why(load, step) if unplaced else UNPLACED
+        for check, parts in unplaced.items():
+            entry = {"check": check, "step": step, "rank": rank,
+                     "reason": f"{', '.join(parts)} of the checkpoint loaded inside attempt {attempt}, at step {step},"
+                               f" not compared: {why}"}
+            (self.data_skipped if check == "resume_data" else self.state_skipped).append(entry)
+
+    def _data_inside(self, attempt: Any, step: int, record: Mapping[str, Any], at: int | None, by: str,
+                     unplaced: dict[str, list[str]]) -> None:
+        """The data after a load whose checkpoint holds a data position: where the loader was moved back (the batch after
+        the load is one the run drew before, and not the one that followed the batch before the load when the two were
+        drawn before, which is a loader going on in a repeating order), the batch is compared with the one drawn at the
+        place; with no place, that is `not_checked`. A batch the run never drew is a loader that went on."""
+        data = _data(record)
+        new = _hash(data) if data is not None else None
+        known = {s: v for s, v in self.hashes.items() if s < step and v[0] is not None}
+        again = [s for s, (digest, _) in known.items() if digest == new] if new is not None else []
+        if not again:
+            return
+        before = known.get(step - 1, (None, None))[0]
+        if before is not None and any(known.get(s - 1, (None, None))[0] == before for s in again):
+            return
+        if at is None:
+            unplaced.setdefault("resume_data", []).append("the data position")
+            return
+        result = _compare_data(known, new, at)
+        if isinstance(result, str):
+            self.data_skipped.append({"check": "resume_data", "step": step, "rank": self.rank, "reason": result})
+        elif result is not None:
+            self.data_changes.append({"step": step, "rank": self.rank, "attempt": attempt, "inside": True,
+                                      "position": {"step": at, "from": by}, **result})
 
     def _resumed(self, attempt: Any, resumed_at: int, first: Mapping[str, Any]) -> None:
         rank = self.rank
-        if resumed_at > self.run_start:
+        if resumed_at <= self.run_start and (load := _load(first)) is not None:
+            # An attempt that restarts the numbering and loads a checkpoint: its tensors are judged (round 2).
+            self._loaded_fresh(attempt, resumed_at, first, load, "restart")
+        elif resumed_at > self.run_start:
             hashes, scales, saves = self.hashes, self.scales, self.saves
             data = _data(first)
             has_data = self.seen_data or data is not None
