@@ -250,23 +250,6 @@ def test_a_fresh_run_at_the_same_path_fires_and_a_restarted_watcher_does_not(tmp
     assert len(_fired(sink)) == 2
 
 
-def test_a_state_file_in_the_old_format_is_still_read_by_run(tmp_path):
-    out, sink = tmp_path / "run.evidence.json", tmp_path / "sink.txt"
-    state = tmp_path / "run.evidence.fired.json"
-    # As main wrote it: no run_id in a firing, one episode, the run only in each id.
-    state.write_text(json.dumps({"version": 1, "evidence": str(out), "episode": None, "deliveries": [
-        {"id": "A/rank0/non_finite/0", "kind": "non_finite", "step": 0, "ranks": [0], "first_seen_ms": 1,
-         "command": {"status": "done", "attempts": 1, "exit_status": 0}},
-        {"id": "with/a/slash/rank0/non_finite/0", "kind": "non_finite", "step": 0, "ranks": [0], "first_seen_ms": 1,
-         "command": {"status": "done", "attempts": 1, "exit_status": 0}},
-    ]}))
-    _look("A", out, sink)  # a true restart of run A: its firing is in the file
-    _look("with/a/slash", out, sink)
-    assert _fired(sink) == []
-    _look("B", out, sink)  # a fresh run: fires
-    assert _fired(sink) == ["B B/rank0/non_finite/0"]
-
-
 def _stall(run: str, step: int) -> dict:
     stopped = {"rank": 0, "state": "silent", "last_step": step, "attempt": 1, "severity": "critical"}
     return {"run_id": run, "incidents": [{"kind": "job_stalled", "step": step, "severity": "critical",
@@ -282,16 +265,6 @@ def test_stall_episodes_are_kept_apart_by_run(tmp_path):
     assert _fired(sink) == ["A A/run/job_stalled/5", "B B/run/job_stalled/5"]  # main: B's held back by A's episode
     saved = json.loads((tmp_path / "run.evidence.fired.json").read_text())
     assert sorted(saved["episodes"]) == ["A", "B"] and saved["episode"]["delivery"] == "B/run/job_stalled/5"
-    # A file with one episode, as main wrote it: the episode is its firing's run's.
-    saved["episode"] = saved.pop("episodes")["A"]
-    for delivery in saved["deliveries"]:
-        delivery.pop("run_id")
-    (tmp_path / "run.evidence.fired.json").write_text(json.dumps(saved))
-    for run in ("A", "C"):
-        trigger = Trigger(_sink_command(sink), log=lambda _: None)
-        trigger.look(_stall(run, 5), out, rank=None)
-        trigger.close(wait=10)
-    assert _fired(sink)[2:] == ["C C/run/job_stalled/5"]
 
 
 def test_an_earlier_runs_failed_firing_is_never_sent_with_this_runs_incident(tmp_path):

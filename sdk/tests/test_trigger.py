@@ -749,56 +749,6 @@ def test_a_stall_named_at_warning_does_not_fire_again_at_critical_in_its_episode
     assert run.fired() == [("rank_silent", 40)]
 
 
-def test_state_files_of_both_earlier_keys_load_and_their_stall_is_the_open_episode(tmp_path, hook):
-    """A file keyed by rank, kind and step (before Nov 17, 2026) and one keyed by the run (Nov 17)
-    hold no episode: the first stall seen is taken as theirs, without firing; progress re-arms it.
-    Of two firings with tries left, only the episode's is sent."""
-    command, calls = hook
-    for name, ids in (("per-rank", ["r/rank0/rank_silent/40", "r/rank0/rank_silent/30"]),
-                      ("per-run", ["r/rank0/rank_silent/40"])):
-        run = _Looks(tmp_path, command, calls, name=name)
-        before = len(calls())
-        deliveries = [{"id": i, "kind": "rank_silent", "step": int(i.rsplit("/", 1)[1]), "ranks": [0],
-                       "first_seen_ms": 1, "command": {"status": "failed", "attempts": 1}} for i in ids]
-        state_path_for(run.path).write_text(json.dumps({"version": 1, "evidence": str(run.path), "deliveries": deliveries}))
-        run.trigger = Trigger(command(), retry_seconds=0.0)
-        assert run.look("stalled", _ranked(0, "silent", 99), _ranked(1, "silent", 30)) == 0
-        _settle(run.trigger, lambda: all(d["command"]["status"] in ("done", "gave_up") for d in run.trigger.deliveries[-1:]), 5)
-        # The retry left is made once, for the stall as it reads now, under the last firing's id;
-        # an earlier firing's is not.
-        sent = [c["payload"]["id"] for c in calls()[before:]]
-        assert sent == [ids[-1]], sent
-        assert run.look("stalled", _ranked(0, "silent", 99), _ranked(1, "silent", 30)) == 0
-        assert run.look("stalled", _ranked(0, "silent", 150), _ranked(1, "silent", 150)) == 1
-        assert json.loads(state_path_for(run.path).read_text())["episode"]["run_step"] == 150
-
-
-def test_a_state_file_of_the_earlier_key_still_loads_and_its_stall_does_not_fire_again(tmp_path, hook):
-    """A `fired.json` written before Nov 17, 2026 holds a stall under (rank, kind, step); read
-    now, it is the run's stall, and the stall it becomes fires nothing."""
-    command, calls = hook
-    path = tmp_path / "e.evidence.json"
-    written = {"version": 1, "evidence": str(path), "deliveries": [
-        {"id": "r/rank0/rank_silent/40", "kind": "rank_silent", "step": 40, "ranks": [0], "first_seen_ms": 1,
-         "command": {"status": "done", "attempts": 1, "exit_status": 0, "at_ms": 1}},
-        {"id": "r/rank0/non_finite/12", "kind": "non_finite", "step": 12, "ranks": [0], "first_seen_ms": 1,
-         "command": {"status": "done", "attempts": 1, "exit_status": 0, "at_ms": 1}},
-    ]}
-    state_path_for(path).write_text(json.dumps(written))
-    trigger = Trigger(command())
-    stalled = _status("stalled", _rank(0, "silent", "critical", 90), _rank(1, "silent", "critical", 40))
-    evidence = {"run_id": "r", "incidents": [
-        *detect_watchdog_incidents(stalled), {"kind": "non_finite", "step": 12, "layers": [], "gradients": []},
-        {"kind": "non_finite", "step": 14, "layers": [], "gradients": []},
-    ]}
-    trigger.look(evidence, path, rank=0)
-    assert _settle(trigger, lambda: len(calls()) == 1)
-    trigger.close(wait=5)
-    # Only the NaN at a step that had not fired: the old key holds for every other kind.
-    assert [(c["payload"]["kind"], c["payload"]["step"]) for c in calls()] == [("non_finite", 14)]
-    assert [d["id"] for d in trigger.deliveries] == ["r/rank0/rank_silent/40", "r/rank0/non_finite/12", "r/rank0/non_finite/14"]
-
-
 def test_a_state_file_given_by_name_is_read_before_the_first_tick_can_write_it(tmp_path, hook):
     """DET-01 (Nov 18, 2026): both watchers call `tick()` before their first `look()`, and a
     trigger given `state_path=` used to save its empty state at that tick, before reading the

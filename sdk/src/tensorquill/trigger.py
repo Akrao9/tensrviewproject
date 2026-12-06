@@ -60,9 +60,7 @@ server restart is neither progress nor an attempt: the stall is not listed durin
 ranks' fresh window, and nothing is decided until it is. (`wandb`'s `run.alert` holds an alert
 back by its title and a wait time, not by the step it was raised at.) The status is
 the only source: a watcher of a local file given a status with `watchdog=` reads the same
-fields from it, and the records' own `attempt` is not used. A state file written before episodes
-were kept (keyed by rank, kind and step, or by the run) loads: its last stall is the open
-episode, which takes the first stall it sees as its own without firing.
+fields from it, and the records' own `attempt` is not used.
 
 **A lost connection.** A stall's `assessment` says what the server saw: `suspected_hang` when a
 stopped rank's stream is still open (it is connected and does not step), `lost_connection` when
@@ -75,9 +73,7 @@ summary says the connection was lost and that this is not read as a hang.
 `run.evidence.compact.json` both give `run.evidence.fired.json`), so a watcher that is
 restarted does not fire again. What has fired and each open stall episode are kept by run (from
 Nov 19, 2026), so a new run whose evidence is written to the same path fires its own incidents,
-even one at the same rank, kind and step as the run before. A state file written before that is
-read with each firing's run taken from the start of its id (`<run_id>/...`).
-Delete the file to start over.
+even one at the same rank, kind and step as the run before. Delete the file to start over.
 
 **The compact file.** On the command line a trigger turns on `--compact` (decided Nov 17, 2026),
 so the agent that is woken reads the compact evidence: the watcher writes the full file as
@@ -343,21 +339,9 @@ def _who_key(ranks: Iterable[Any]) -> str:
 
 
 def _delivery_run(delivery: Mapping[str, Any]) -> str | None:
-    """The run a saved firing is of: its `run_id`, or for a state file written before that was
-    kept, the start of its id, which is `<run_id>/<ranks>/<kind>/<step>` (and `/<n>` for a later
-    stall episode at the same step). None when the id is not one of those."""
+    """The run a saved firing is of: its `run_id`, or None when it holds none."""
     run = delivery.get("run_id")
-    if isinstance(run, str):
-        return run
-    found = delivery.get("id")
-    if not isinstance(found, str):
-        return None
-    tail = f"/{_who_key(delivery.get('ranks') or ())}/{delivery.get('kind')}/{delivery.get('step')}"
-    head, slash, number = found.rpartition("/")
-    for candidate in (found, head if slash and number.isdecimal() else None):
-        if candidate is not None and candidate.endswith(tail) and len(candidate) > len(tail):
-            return candidate[: -len(tail)]
-    return None
+    return run if isinstance(run, str) else None
 
 
 def _number(value: Any) -> int | None:
@@ -769,11 +753,6 @@ class Trigger:
         if episode is None:
             return
         stopped = _stopped(stall)
-        if episode.get("legacy"):
-            # From a state file that kept no baseline: the first stall seen is taken as the
-            # episode's, without firing (a stall listed in the file has fired).
-            self._episode = {**self._open_episode(stall, episode.get("delivery")), "adopted": True}
-            return
         if episode_ended_by(episode, stall) is not None:
             self._episode = None
             return
@@ -989,7 +968,7 @@ class Trigger:
                 delivery["step"] = _step_key(delivery["step"])
                 if delivery["kind"] in STALL_KINDS:
                     continue
-                run = _delivery_run(delivery)  # a file written before the run was kept: from the id
+                run = _delivery_run(delivery)
                 for rank in delivery["ranks"]:
                     self._fired.add(_fired_key(run, rank, delivery["kind"], delivery["step"]))
             by_id = {d.get("id"): d for d in deliveries}
@@ -1002,29 +981,15 @@ class Trigger:
                     and episode.get("delivery") in by_id and run_of(episode) is not None
 
             episodes = document.get("episodes")
-            episode = document.get("episode")
-            stalls = [d for d in deliveries if d["kind"] in STALL_KINDS]
             if isinstance(episodes, dict):
-                # Each run's open episode (from Nov 19, 2026), filed under the run its firing is of.
+                # Each run's open episode, filed under the run its firing is of. One whose firing was removed from the
+                # file (to try a given-up stall again), or that cannot be read, is no open episode.
                 for found in episodes.values():
                     if readable(found):
                         self._episodes[run_of(found)] = found
                     else:
                         self._log(f"trigger: {self._state_path}: the stall episode it lists has no firing in it, or"
                                   " cannot be read; a stall may fire again")
-            elif readable(episode):
-                # One episode, written before the run was kept: the run of its firing's id.
-                self._episodes[run_of(episode)] = episode
-            elif episode is not None:
-                # Its firing was removed from the file (to try a given-up stall again), or it is
-                # not an episode this version reads: no stall episode is open.
-                self._log(f"trigger: {self._state_path}: the stall episode it lists has no firing in it, or cannot be"
-                          " read; a stall may fire again")
-            elif "episode" not in document and stalls:
-                # Written before episodes were kept (keyed by rank, kind and step, or by the run):
-                # its last stall is the open episode of that stall's run, with no baseline yet.
-                legacy = {"legacy": True, "delivery": stalls[-1]["id"], "kind": stalls[-1]["kind"]}
-                self._episodes[_delivery_run(stalls[-1]) or ""] = legacy
         except (ValueError, KeyError, TypeError) as error:
             self._fired.clear()
             self._episodes = {}
@@ -1038,8 +1003,8 @@ class Trigger:
         # ended, and the file read at the start (a `state_path` given) is left as it was.
         if self._state_path is None or self._evidence_path is None:
             return
-        # `episodes`: each run's open episode, by run. `episode`, the one of the run looked at now,
-        # is still written for a trigger older than Nov 19, 2026 that reads the same version.
+        # `episodes`: each run's open episode, by run, which is what is read back. `episode`: the one of the run looked
+        # at now.
         document = {"version": STATE_VERSION, "evidence": str(self._evidence_path), "deliveries": self._deliveries,
                     "episode": self._episode, "episodes": self._episodes}
         text = json.dumps(json_safe(document), indent=1, default=str, allow_nan=False) + "\n"
