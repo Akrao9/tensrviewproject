@@ -6010,8 +6010,7 @@ class Session:
     def _probe(self) -> dict[str, Any]:
         # Runs after this step's statistics are in the ring; the capture hooks fire during
         # the probe's forward pass too, so their buffers are cleared again afterwards.
-        # Every parameter's and buffer's device, frozen ones too, for the generators the probe forks (AUDIT B-18).
-        devices = sorted({t.device for t in (*self._model.parameters(), *self._model.buffers())}, key=str) or [self.device]
+        devices = sorted({p.device for p in self._params}, key=str) or [self.device]
         hooked = [b for b in (self._act, *self._counts_list, *self._entropy_list) if b.numel() > 0]
         versions = [b._version for b in hooked]  # put back after the zeroing below, as `_commit` does (AUDIT A-15)
         try:

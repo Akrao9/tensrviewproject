@@ -1071,7 +1071,10 @@ def run_probe(
     the histograms count without `histc` (`_histc_counts`) and `index_add_` takes PyTorch's
     deterministic path on CUDA, so the probe's own work runs either way."""
     training = {module: module.training for module in model.modules()}
-    cuda = [d for d in devices if d.type == "cuda"]
+    # The generators forked: of every parameter's and buffer's device, frozen ones too (AUDIT B-18); `devices` alone
+    # still says where the compare ran.
+    held = {t.device for t in (*model.parameters(), *model.buffers())} | set(devices)
+    cuda = sorted((d for d in held if d.type == "cuda"), key=str)
     state.histograms, state.attention, state.block = {}, {}, None
     state.histograms_unread = {}  # left after the probe for the session to read
     state.head_calls, state.head_problem = [], None
@@ -1084,7 +1087,7 @@ def run_probe(
             _note_buffers(state, model)  # as they are when the forward starts
         with contextlib.ExitStack() as stack:
             stack.enter_context(torch.random.fork_rng(devices=cuda))
-            if any(d.type == "mps" for d in devices):  # fork_rng forks one device type a call (AUDIT B-18)
+            if any(d.type == "mps" for d in held):  # fork_rng forks one device type a call (AUDIT B-18)
                 stack.enter_context(torch.random.fork_rng(devices=["mps"], device_type="mps"))
             numpy = stack.enter_context(_fork_host_rng())
             if state.compare:
