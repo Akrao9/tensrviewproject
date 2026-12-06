@@ -10,10 +10,7 @@
 from .capture import Router, Session, init
 from .disabled import DisabledSession
 from .data import batch_hash, checkpoint_manifest
-from .data_checks import (
-    detect_duplicate_batches,
-    detect_resume_state,
-)
+from .data_checks import detect_duplicate_batches
 from .distributed import parameter_fingerprints, replica_spread, spread_from_fingerprints
 from .evidence import (
     DEAD_COLOR,
@@ -63,7 +60,6 @@ __all__ = [
     "checkpoint_manifest",
     "compare_runs",
     "detect_duplicate_batches",
-    "detect_resume_state",
     "detect_non_finite",
     "detect_activation_anomalies",
     "detect_grad_spikes",

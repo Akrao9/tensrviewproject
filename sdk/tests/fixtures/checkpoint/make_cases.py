@@ -21,8 +21,8 @@ import json
 
 import torch
 
+import tensorquill
 from tensorquill.data import checkpoint_manifest, files_manifest
-from tensorquill.data_checks import detect_resume_state
 
 # --- the models ----------------------------------------------------------------------------
 
@@ -169,7 +169,8 @@ def records_today(rows):
         checkpoint = row.get("checkpoint")
         if isinstance(checkpoint, dict) and isinstance(checkpoint.get("load"), dict):
             checkpoint["load"].pop("tensors", None)
-    found = detect_resume_state([dict(r) for r in rows])[1]
+    found = next((i for i in tensorquill.build_evidence([dict(r) for r in rows])["incidents"]
+                  if i["kind"] == "resume_incomplete"), None)
     return {"fires": found is not None, **({"findings": found["changes"][0]["findings"]} if found else {})}
 
 

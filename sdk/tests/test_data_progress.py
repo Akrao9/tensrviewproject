@@ -13,10 +13,7 @@ from torch.utils.data import DataLoader, DistributedSampler, IterableDataset, Te
 
 import tensorquill
 from tensorquill.data import batch_hash, checkpoint_manifest, files_manifest
-from tensorquill.data_checks import (
-    detect_duplicate_batches,
-    detect_resume_state,
-)
+from tensorquill.data_checks import detect_duplicate_batches
 
 
 def hx(tag: object) -> str:
@@ -146,9 +143,16 @@ def run(attempt: int, steps, tag=lambda s: s, **fields) -> list[dict]:
     return [rec(s, attempt, data=drew(tag(s)), **{k: v(s) if callable(v) else v for k, v in fields.items()}) for s in steps]
 
 
+def resumed(records: list[dict], kind: str) -> tuple[dict | None, list[dict]]:
+    """The `kind` incident `build_evidence` gives for `records`, or None, and the evidence's `resume_data` and
+    `resume_state` entries of `not_checked`."""
+    evidence = tensorquill.build_evidence(records)
+    hit = next((i for i in evidence["incidents"] if i["kind"] == kind), None)
+    return hit, [n for n in evidence.get("not_checked", []) if n["check"] in ("resume_data", "resume_state")]
+
+
 def data_changes(records):
-    not_checked: list = []
-    hit, _ = detect_resume_state(records, not_checked=not_checked)
+    hit, not_checked = resumed(records, "resume_data_mismatch")
     return hit, [n for n in not_checked if n["check"] == "resume_data"]
 
 
@@ -191,8 +195,8 @@ def test_a_later_attempt_rolls_back_what_it_replaced_before_the_next_resume_is_j
 def test_a_restart_of_the_numbering_and_a_run_without_data_are_not_judged():
     assert data_changes(run(1, range(20)) + run(2, range(0, 5), tag=lambda s: 99)) == (None, [])
     plain = [rec(s, 1) for s in range(10)] + [rec(s, 2) for s in range(5, 10)]
-    not_checked: list = []
-    assert detect_resume_state(plain, not_checked=not_checked) == (None, None) and not_checked == []
+    (mismatch, not_checked), (incomplete, _) = resumed(plain, "resume_data_mismatch"), resumed(plain, "resume_incomplete")
+    assert (mismatch, incomplete) == (None, None) and not_checked == []
 
 
 FULL = {"model": {"tensors": 4}, "optimizer": {"entries": 4, "param_groups": 1, "step": 10},
@@ -200,8 +204,7 @@ FULL = {"model": {"tensors": 4}, "optimizer": {"entries": 4, "param_groups": 1, 
 
 
 def state(records):
-    not_checked: list = []
-    _, hit = detect_resume_state(records, not_checked=not_checked)
+    hit, not_checked = resumed(records, "resume_incomplete")
     return hit, [n for n in not_checked if n["check"] == "resume_state"]
 
 

@@ -59,7 +59,6 @@ from .data_checks import (
     DataStalled,
     EpochOrder,
     ResumeState,
-    detect_resume_state,
     resume_state_result,
     _hash as _batch_hash,
     _int as _data_int,

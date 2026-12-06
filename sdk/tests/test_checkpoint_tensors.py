@@ -4,7 +4,7 @@ Every `coverage` case of `fixtures/checkpoint/cases.json` is run through a sessi
 `torch.nn.Module` built from the case's rows, a real checkpoint of tensors with the case's
 shapes, `session.checkpoint(state, event="load")` (or `checkpoint_files`, or a save), one step,
 and the load's manifest read back from the written record. Every `records` case is run through
-`detect_resume_state` and `build_evidence()`. Then the regressions the author
+`build_evidence()`. Then the regressions the author
 named, the Lightning adapter, and what does not change.
 """
 
@@ -20,7 +20,6 @@ from torch import nn
 import tensorquill
 from tensorquill import evidence as ev
 from tensorquill.data import checkpoint_manifest, files_manifest, load_manifest
-from tensorquill.data_checks import detect_resume_state
 
 DOCUMENT = json.loads((Path(__file__).parent / "fixtures" / "checkpoint" / "cases.json").read_text())
 CASES = DOCUMENT["cases"]
@@ -219,7 +218,7 @@ def test_a_coverage_case_is_what_the_session_records(tmp_path, name, body):
 @pytest.mark.parametrize("name,body", RECORDS, ids=[n for n, _ in RECORDS])
 def test_a_records_case_is_what_the_python_detectors_say(name, body):
     expected = body["expected"]
-    found = detect_resume_state([dict(r) for r in body["records"]])[1]
+    found = next((i for i in ev.build_evidence([dict(r) for r in body["records"]])["incidents"] if i["kind"] == "resume_incomplete"), None)
     assert (found is not None) == expected["fires"]
     if found is not None:
         assert found["changes"][0]["findings"] == expected["findings"]
@@ -621,7 +620,7 @@ def _with_load(tensors_object, records=COMPLETE_RECORDS, **checkpoint):
 
 
 def _judged(rows):
-    found = detect_resume_state([dict(r) for r in rows])[1]
+    found = next((i for i in ev.build_evidence([dict(r) for r in rows])["incidents"] if i["kind"] == "resume_incomplete"), None)
     block = ev.build_evidence(rows).get("checkpoint_tensors")
     return (found["changes"][0]["findings"] if found else []), block
 

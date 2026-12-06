@@ -16,7 +16,6 @@ import torch
 from torch import nn
 
 import tensorquill
-from tensorquill.data_checks import detect_resume_state
 
 
 def _steps(model: nn.Module, optimizer: torch.optim.Optimizer, n: int) -> None:
@@ -111,7 +110,8 @@ def test_a_resume_from_a_checkpoint_saved_at_a_multiple_of_every_is_compared_wit
         _steps(resumed_model, resumed_optimizer, 3)
     records = first.records + second.records
     assert first.records[0]["attempt"] != second.records[0]["attempt"]
-    _, incomplete = detect_resume_state(records)
+    incomplete = next((i for i in tensorquill.build_evidence(records)["incidents"] if i["kind"] == "resume_incomplete"),
+                      None)
     assert incomplete is not None
     change = incomplete["changes"][0]
     assert (change["step"], change["source"], change["saved_after_step"]) == (50, "save", 49)

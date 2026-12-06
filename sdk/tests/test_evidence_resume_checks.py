@@ -93,6 +93,14 @@ NEW = ["v2:cd09ce7a08834a9e", "v2:a509725585dcb271", "v2:725ba8bc00013ae4", "v2:
        "v2:d547b7bb4c4d0e14", "v2:235f294e1bb20aad"]  # the same batches I0..I5, by the writer after C16
 
 
+def _mismatch(records: list[dict]) -> tuple[dict | None, list[dict]]:
+    """The `resume_data_mismatch` incident `build_evidence` gives for `records`, or None, and the evidence's
+    `resume_data` and `resume_state` entries of `not_checked`."""
+    evidence = tensorquill.build_evidence(records)
+    hit = next((i for i in evidence["incidents"] if i["kind"] == "resume_data_mismatch"), None)
+    return hit, [n for n in evidence.get("not_checked", []) if n["check"] in ("resume_data", "resume_state")]
+
+
 def _drawn(attempt: int, steps, hashes) -> list[dict]:
     return [{"schema_version": 1, "run_id": "c16", "rank": 0, "attempt": attempt, "step": s, "ts": float(s),
              "data": {"batches": 1, "batch_hash": h}} for s, h in zip(steps, hashes)]
@@ -101,8 +109,7 @@ def _drawn(attempt: int, steps, hashes) -> list[dict]:
 def test_c16_a_resume_across_the_encoding_change_is_not_compared():
     # The old writer drew I0..I5; the resumed attempt, by the new writer, draws I3..I5 again from step 3.
     records = _drawn(0, range(6), OLD) + _drawn(1, range(3, 6), NEW[3:])
-    not_checked: list[dict] = []
-    mismatch, _ = dc.detect_resume_state(records, not_checked=not_checked)
+    mismatch, not_checked = _mismatch(records)
     assert mismatch is None  # never a difference
     assert [(i["check"], i["step"]) for i in not_checked] == [("resume_data", 3)]
     assert not_checked[0]["reason"] == "the batch hashes before and after the resume are of different kinds"
@@ -112,22 +119,21 @@ def test_c16_a_resume_compares_the_hashes_of_its_own_kind_when_both_are_there():
     # Attempt 0 by the old writer; attempt 1 by the new one ran 3..5 and was cut short; attempt 2
     # resumes at 4 with I4, which attempt 1 drew there in its kind: compared, a match.
     records = _drawn(0, range(6), OLD) + _drawn(1, range(3, 6), NEW[3:]) + _drawn(2, [4, 5], NEW[4:])
-    not_checked: list[dict] = []
-    mismatch, _ = dc.detect_resume_state(records, not_checked=not_checked)
+    mismatch, not_checked = _mismatch(records)
     assert mismatch is None and [i["step"] for i in not_checked] == [3]
     # And in its kind a different batch is still a difference.
     records = _drawn(0, range(6), OLD) + _drawn(1, range(3, 6), NEW[3:]) + _drawn(2, [4, 5], [NEW[0], NEW[5]])
-    mismatch, _ = dc.detect_resume_state(records, not_checked=[])
+    mismatch, _ = _mismatch(records)
     assert mismatch is not None and mismatch["changes"][-1]["step"] == 4
 
 
 @pytest.mark.parametrize("hashes", [OLD, NEW])
 def test_c16_hashes_of_one_kind_are_compared_as_before(hashes):
     same = _drawn(0, range(6), hashes) + _drawn(1, range(3, 6), hashes[3:])
-    not_checked: list[dict] = []
-    assert dc.detect_resume_state(same, not_checked=not_checked)[0] is None and not_checked == []
+    mismatch, not_checked = _mismatch(same)
+    assert mismatch is None and not_checked == []
     other = _drawn(0, range(6), hashes) + _drawn(1, range(3, 6), [hashes[0], *hashes[4:]])
-    assert dc.detect_resume_state(other, not_checked=[])[0]["changes"][0]["finding"] == "repeated"
+    assert _mismatch(other)[0]["changes"][0]["finding"] == "repeated"
 
 
 def test_c16_hash_kinds():

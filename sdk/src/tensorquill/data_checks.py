@@ -640,38 +640,6 @@ def tensor_entry(step: int, rank: Any, attempt: Any, tensors: Mapping[str, Any])
     return out
 
 
-def detect_resume_state(
-    records: list[dict[str, Any]], *, not_checked: list[dict[str, Any]] | None = None,
-    tensors: list[dict[str, Any]] | None = None,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """`resume_data_mismatch` and `resume_incomplete` over every attempt
-    (`load_records(..., all_attempts=True)`), or None for either.
-
-    At the first step S of each later attempt that resumed from a checkpoint (it starts after
-    the run's first step; a restart of the numbering is `repeated_steps`), the run's history
-    as it stood before that attempt (every earlier attempt with each rollback applied) is
-    the reference. A resume that cannot be compared is listed in `not_checked`, only for a run
-    that records the field at all, so a run without data or checkpoint capture adds nothing.
-    Each judged resume whose load recorded a `tensors` object that is `compared` or
-    `unavailable` is added to `tensors` (`tensor_entry`), whether or not anything fires.
-    A checkpoint load recorded on a later row of an attempt is judged too (`ResumeState._loaded_inside`).
-    """
-    by_rank: dict[Any, dict[int, dict[int, dict[str, Any]]]] = {}
-    for record in records:
-        attempts = by_rank.setdefault(record.get("rank", 0), {})
-        attempts.setdefault(record.get("attempt", 0), {})[int(record["step"])] = record
-    states = []
-    for rank, attempts in sorted(by_rank.items(), key=lambda kv: str(kv[0])):
-        state = ResumeState(rank)
-        for attempt, steps in attempts.items():
-            for step in sorted(steps):
-                state.row(attempt, step, steps[step])
-        states.append(state)
-    if tensors is not None:
-        tensors.extend(found for state in states for found in state.tensors)
-    return resume_state_result(states, not_checked)
-
-
 _NO_ATTEMPT = object()
 # The counters of a checkpoint (`checkpoint_manifest`'s `counters`, a folder's `trainer_state.json`): `global_step` is
 # Lightning's and the Hugging Face Trainer's count of optimizer steps done, the step a load resumes at. `epoch` is never
@@ -736,7 +704,15 @@ def _slim(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class ResumeState:
-    """`detect_resume_state`'s state for one rank, fed its rows attempt by attempt in the order the
+    """`resume_data_mismatch` and `resume_incomplete`: at the first step S of each later attempt that resumed from a
+    checkpoint (it starts after the run's first step; a restart of the numbering is `repeated_steps`), the run's
+    history as it stood before that attempt (every earlier attempt with each rollback applied) is the reference. A
+    resume that cannot be compared is listed in `not_checked`, only for a run that records the field at all, so a run
+    without data or checkpoint capture adds nothing. Each judged resume whose load recorded a `tensors` object that is
+    `compared` or `unavailable` is kept in `tensors` (`tensor_entry`), whether or not anything fires. A checkpoint
+    load recorded on a later row of an attempt is judged too (`_loaded_inside`).
+
+    The state for one rank, fed its rows attempt by attempt in the order the
     attempts first appear, each attempt's steps in order and each once (`row`). Kept per step, for
     the run's history as it stands (every earlier attempt with each rollback applied, and the attempt
     being read): the batch hash, the loss scale, the learning rates and the steps the loss scaler skipped; the
@@ -1061,7 +1037,7 @@ class ResumeState:
 def resume_state_result(
     states: Iterable[ResumeState], not_checked: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """`detect_resume_state`'s two incidents from each rank's state, its `not_checked` entries
+    """`ResumeState`'s two incidents from each rank's state, its `not_checked` entries
     added to `not_checked`: every rank's data entries, then every rank's state entries."""
     states = list(states)
     if not_checked is not None:

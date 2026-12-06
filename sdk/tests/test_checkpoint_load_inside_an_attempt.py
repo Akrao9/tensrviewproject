@@ -37,7 +37,6 @@ import tensorquill
 from tensorquill import evidence as ev
 from tensorquill import judge as jd
 from tensorquill import kind_support
-from tensorquill.data_checks import detect_resume_state
 from tensorquill.sink import MemorySink
 
 from _reader_helpers import call
@@ -417,14 +416,6 @@ def test_an_optimizer_that_started_empty_is_judged_inside_an_attempt_and_its_ste
     assert _incident(evidence)["changes"][0]["findings"] == [
         {"component": "optimizer", "finding": "empty", "entries_after": 2}]
     assert evidence["kind_checks"][KIND]["value"] == "checked"
-
-
-def test_detect_resume_state_judges_a_load_inside_an_attempt_as_build_evidence_does():
-    records = rows([(FIRST, range(30))], {(FIRST, 20): load(compared("a"))})
-    tensors: list[dict[str, Any]] = []
-    found = detect_resume_state([dict(r) for r in records], tensors=tensors)[1]
-    assert found is not None and found["changes"] == _incident(ev.build_evidence(records))["changes"]
-    assert [t["step"] for t in tensors] == [20]
 
 
 # --- every reader -----------------------------------------------------------------------------
