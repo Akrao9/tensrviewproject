@@ -21,7 +21,10 @@ export async function read(path, options) {
   const missing = Boolean(options && options.missing);
   let answer;
   try {
-    answer = await fetch(path, { method: "GET", headers: { Accept: "application/json" }, cache: "no-store", credentials: "same-origin" });
+    // Given up after 20 s (a server stopped, a connection left half open by a sleep): a read that never ends would
+    // leave the view never read again. The wait covers the body too, which then fails to parse below.
+    answer = await fetch(path, { method: "GET", headers: { Accept: "application/json" }, cache: "no-store", credentials: "same-origin",
+      signal: AbortSignal.timeout(20000) });
   } catch (error) {
     throw new ReadFailure(path, 0, "no_answer", "the server did not answer");
   }

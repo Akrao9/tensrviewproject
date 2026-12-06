@@ -36,6 +36,7 @@ export function makeShell(options) {
       current: () => shown === token && token.alive,
       read: (live) => {
         if (!ctx.current()) return;
+        token.answered = true;
         token.live = live;
         token.drawn = true;
         token.failures = 0;
@@ -45,6 +46,7 @@ export function makeShell(options) {
       },
       failedRead: (error) => {
         if (!ctx.current()) return;
+        token.answered = true;
         token.failures += 1;
         const wait = retryDelay(token.failures, POLL_MS);
         // The retry and the trouble line come first, so that nothing that fails while the view is drawn again can stop
@@ -111,8 +113,14 @@ export function makeShell(options) {
     token.reading = true;
     // A read again rebuilds the view when what it read changed, or after a failure: the focus is given back.
     const mark = focusMark();
+    token.answered = false;
     try {
       await token.view.render(token.target, token.route, token.ctx, token.drawn);
+    } catch (error) {
+      // A view that failed before saying how its read went (an answer of an unexpected shape) is a failed read, so
+      // that it is said and tried again; the error still goes on.
+      if (!token.answered) token.ctx.failedRead(error);
+      throw error;
     } finally {
       token.reading = false;
       if (token.alive) focusBack(mark);

@@ -336,10 +336,66 @@ export const tests = {
       globalThis.setTimeout = real;
     }
     check(thrown instanceof TypeError, "the drawing's error is not swallowed");
+    check(token.failures === 1, "the failed read is counted once: " + token.failures);
     check(!token.trouble.hidden && token.trouble.textContent.startsWith("The server did not answer"), "the trouble line is shown");
     const said = Number(token.trouble.textContent.match(/trying again in (\d+) s/)[1]) * 1000;
     check(token.timer !== null && token.timer !== before && waits.includes(said), "the retry is scheduled for the wait it names: " + waits);
     shell.leave();
+  },
+
+  async "a read that never answers is given up after 20 s and said as a failed read, so the view is read again"() {
+    const realFetch = globalThis.fetch;
+    const realTimeout = AbortSignal.timeout;
+    const asked = [];
+    // A fetch that answers nothing until its signal aborts, as a browser's does; the 20 s wait asked for is cut short.
+    AbortSignal.timeout = (ms) => {
+      asked.push(ms);
+      return realTimeout.call(AbortSignal, 5);
+    };
+    globalThis.fetch = (path, init) => new Promise((resolve, reject) => {
+      if (init && init.signal) init.signal.addEventListener("abort", () => reject(init.signal.reason));
+    });
+    const main = element("main");
+    const shell = makeShell({ main, crumbs: element("ol"), forRoute: () => runs, visible: () => true, clock: () => "8:00:00 PM" });
+    try {
+      await Promise.race([shell.show({ view: "runs" }), new Promise((resolve) => setTimeout(resolve, 500))]);
+      const token = shell.shown();
+      check(asked.includes(20000), "the read asks to be given up after 20 s: " + asked);
+      check(!token.reading, "the read is still waited for");
+      check(token.failures === 1 && token.timer !== null, "a failed read with its retry: failures " + token.failures);
+      check(!token.trouble.hidden && token.trouble.textContent.startsWith("The server did not answer"), "the trouble line: " + token.trouble.textContent);
+    } finally {
+      shell.leave();
+      globalThis.fetch = realFetch;
+      AbortSignal.timeout = realTimeout;
+    }
+  },
+
+  async "a view that fails outside its own reads is said as a failed read and read again, and its error is not swallowed"() {
+    const main = element("main");
+    let calls = 0;
+    const view = {
+      async render(target, route, ctx) {
+        calls += 1;
+        if (calls === 1) ctx.read(false);
+        else throw new TypeError("Cannot read properties of null (reading 'runs')");
+      },
+    };
+    const shell = makeShell({ main, crumbs: element("ol"), forRoute: () => view, visible: () => true, clock: () => "8:00:00 PM" });
+    const token = await shell.show({ view: "runs" });
+    let thrown = null;
+    try {
+      await shell.refresh();
+    } catch (error) {
+      thrown = error;
+    }
+    try {
+      check(thrown instanceof TypeError, "the view's error is not swallowed");
+      check(token.failures === 1 && token.timer !== null, "a failed read with its retry: failures " + token.failures);
+      check(!token.trouble.hidden && /trying again in 5 s/.test(token.trouble.textContent), "the trouble line: " + token.trouble.textContent);
+    } finally {
+      shell.leave();
+    }
   },
 
   async "a rebuild gives the focus back to the same incident link, or to the view"() {
