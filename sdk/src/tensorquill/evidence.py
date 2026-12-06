@@ -63,6 +63,8 @@ from .data_checks import (
     detect_epoch_order_repeated,
     detect_resume_state,
     resume_state_result,
+    _hash as _batch_hash,
+    _int as _data_int,
 )
 from .evidence_system import (
     INPUT_WINDOW,
@@ -4818,6 +4820,7 @@ INPUT_NEEDS: dict[str, str] = {
     "loss_scale": "step_skipped (scaler=)",
     "lr": "lr",
     "data": "data (session.watch_loader)",
+    "data_hash": "data with a batch hash (session.watch_loader; ids= for an IterableDataset)",
     "checkpoint": "checkpoint, or grad_scale (scaler=)",
     "layers": "layers (full capture)",
     "attention": "probe with attention (probe=)",
@@ -4833,8 +4836,8 @@ INPUT_NEEDS: dict[str, str] = {
 KIND_INPUTS: dict[str, str] = {
     "moe_imbalance": "moe", "starved_experts": "moe", "grad_spike": "grad_total",
     "update_spike": "update", "stalled_weights": "weight_check", "repeated_steps": "steps", "loss_scale_trouble": "loss_scale", "resume_lr_change": "lr",
-    "resume_data_mismatch": "data", "resume_incomplete": "checkpoint", "data_stalled": "data",
-    "epoch_order_repeated": "data", "activation_spike": "layers", "activation_drift": "layers",
+    "resume_data_mismatch": "data_hash", "resume_incomplete": "checkpoint", "data_stalled": "data",
+    "epoch_order_repeated": "data_hash", "activation_spike": "layers", "activation_drift": "layers",
     "dead_activations": "layers", "attention_collapse": "attention", "attention_uniform": "attention",
     "attention_logit_growth": "attention", "non_finite": "numbers", "replica_drift": "replica_spread",
     "memory_growth": "cuda", "memory_pressure": "cuda", "allocator_retries": "cuda", "hardware_errors": "nvml",
@@ -5305,7 +5308,11 @@ class _InputCounts:
             counts["loss_scale"] += record.get("step_skipped") is not None and (
                 skipped_by(record) != "caller" or record.get("scaler_applied") is True)
             counts["lr"] += _lr_values(record) is not None
-            counts["data"] += isinstance(record.get("data"), Mapping)
+            data = record.get("data")
+            counts["data"] += isinstance(data, Mapping)
+            # What the epoch-order and resume rules compare: a drawn batch's hash (an IterableDataset without ids= has none).
+            counts["data_hash"] += isinstance(data, Mapping) and _batch_hash(data) is not None and (
+                _data_int(data.get("batches")) or 0) > 0
             # `resume_incomplete` judges a resume from a checkpoint manifest or from the loss scale
             # (E3): either is its input.
             counts["checkpoint"] += isinstance(record.get("checkpoint"), Mapping) or _finite(record.get("grad_scale")) is not None

@@ -159,11 +159,12 @@ BOUNDS = {f"{field} at {name}": (make, n) for field, make in FIELDS.items() for 
 
 
 # What `build_evidence` gave on each, Nov 30, 2026: (state, incidents, not_checked, unavailable, checked).
+# Since Dec 6, 2026 data with no batch hash, or with no batch drawn, leaves epoch_order_repeated and resume_data_mismatch
+# not configured: both compare batch hashes only (AUDIT.md A-2). Seven verdicts below changed with it.
 AGREE_VERDICT = {
     "AQ5-D2 system with an oversized integer": ("healthy", [], [], [],
         ["allocator_retries", "memory_growth", "memory_pressure", "repeated_steps"]),
-    "AQ5-D2 data with an oversized integer": ("healthy", [], [], [],
-        ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
+    "AQ5-D2 data with an oversized integer": ("healthy", [], [], [], ["data_stalled", "repeated_steps"]),
     "AQ5-D2 probe with an oversized integer": ("healthy", [], [], [],
         ["attention_collapse", "attention_logit_growth", "attention_uniform", "repeated_steps"]),
     "AQ5-D2 checkpoint with an oversized integer": ("healthy", [], [], [], ["repeated_steps", "resume_incomplete"]),
@@ -173,8 +174,7 @@ AGREE_VERDICT = {
         ["gpu_throttled", "hardware_errors", "repeated_steps"]),
     "data: a stall beside an oversized sampler_epoch": ("unhealthy", [("data_stalled", 1)], [], [],
         ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
-    "data: an oversized batch_hash is no hash": ("healthy", [], [], [],
-        ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
+    "data: an oversized batch_hash is no hash": ("healthy", [], [], [], ["data_stalled", "repeated_steps"]),
     "probe: an attention collapse beside oversized logits": ("unhealthy", [("attention_collapse", 6)], [], [],
         ["attention_collapse", "attention_logit_growth", "attention_uniform", "repeated_steps"]),
     "probe: head numbers beside an oversized one": ("healthy", [], [], [], ["repeated_steps"]),
@@ -186,8 +186,7 @@ AGREE_VERDICT = {
         [("data_stalled", 1), ("allocator_retries", 0)], [], [], ["allocator_retries", "attention_collapse",
         "attention_logit_growth", "attention_uniform", "data_stalled", "epoch_order_repeated", "memory_growth",
         "memory_pressure", "repeated_steps", "resume_data_mismatch", "resume_incomplete"]),
-    "data: an oversized batches count": ("healthy", [], [], [],
-        ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
+    "data: an oversized batches count": ("healthy", [], [], [], ["data_stalled", "repeated_steps"]),
     "checkpoint: an oversized scheduler last_epoch": ("degraded", [("resume_incomplete", 2)], ["resume_lr"],
         ["resume_lr_change"], ["repeated_steps", "resume_incomplete"]),
 }
@@ -195,14 +194,10 @@ AGREE_VERDICT = {
 BOUNDS_VERDICT = {
     "batches at 2**63 - 1": ("unhealthy", [("data_stalled", 1)], [], [],
         ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
-    "batches at 2**63": ("healthy", [], [], [],
-        ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
-    "batches at -(2**63)": ("healthy", [], [], [],
-        ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
-    "batches at -(2**63) - 1": ("healthy", [], [], [],
-        ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
-    "batches at 2**64": ("healthy", [], [], [],
-        ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
+    "batches at 2**63": ("healthy", [], [], [], ["data_stalled", "repeated_steps"]),
+    "batches at -(2**63)": ("healthy", [], [], [], ["data_stalled", "repeated_steps"]),
+    "batches at -(2**63) - 1": ("healthy", [], [], [], ["data_stalled", "repeated_steps"]),
+    "batches at 2**64": ("healthy", [], [], [], ["data_stalled", "repeated_steps"]),
     "epoch at 2**63 - 1": ("unhealthy", [("epoch_order_repeated", 3)], [], [],
         ["data_stalled", "epoch_order_repeated", "repeated_steps", "resume_data_mismatch"]),
     "epoch at 2**63": ("healthy", [], [], [],

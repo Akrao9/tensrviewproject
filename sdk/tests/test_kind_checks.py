@@ -231,6 +231,23 @@ def test_no_scaler_and_no_replica_group_mean_no_loss_scale_and_no_drift_check():
     assert evidence["run_state"]["state"] == "healthy"
 
 
+def test_data_without_a_batch_hash_leaves_the_kinds_that_compare_hashes_not_configured():
+    """What `watch_loader` writes for an `IterableDataset` without `ids=` (`{"batches": N}`, no hash), then a resume.
+    Until Dec 6, 2026 `epoch_order_repeated` and `resume_data_mismatch` read `checked` on it, though both compare batch
+    hashes only and cannot fire without one (AUDIT.md A-2); `data_stalled`, which can (`no_batch`), stays checked."""
+    def record(step: int, attempt: int) -> dict:
+        return {"run_id": "r", "rank": 0, "attempt": attempt, "step": step, "grad_norm": 1.0, "lr": [1e-3],
+                "data": {"batches": 1, "epoch": step // 20, "shuffle": True}}
+
+    records = [record(step, 1) for step in range(100)] + [record(step, 2) for step in range(50, 120)]
+    kinds = ("data_stalled", "epoch_order_repeated", "resume_data_mismatch")
+    checks = tensorquill.build_evidence(records)["kind_checks"]
+    assert [checks[kind]["value"] for kind in kinds] == ["checked", "not_configured", "not_configured"]
+    hashed = [{**r, "data": {**r["data"], "batch_hash": f"v2:{r['step']:016x}"}} for r in records]
+    checks = tensorquill.build_evidence(hashed)["kind_checks"]
+    assert [checks[kind]["value"] for kind in kinds] == ["checked", "checked", "checked"]
+
+
 def test_what_counts_as_carrying_an_input():
     def count(record: dict) -> dict[str, int]:
         return {name: n for name, n in ev.input_counts([{"step": 0, **record}]).items() if n and name != "steps"}
@@ -249,6 +266,8 @@ def test_what_counts_as_carrying_an_input():
     assert count({"step_skipped": False}) == {"loss_scale": 1}
     assert count({"lr": [1e-3]}) == {"lr": 1} and count({"lr": []}) == {} and count({"lr": ["nan"]}) == {}
     assert count({"data": {"batches": 1}}) == {"data": 1} and count({"checkpoint": {"save": {}}}) == {"checkpoint": 1}
+    assert count({"data": {"batches": 1, "batch_hash": "v2:aa"}}) == {"data": 1, "data_hash": 1}
+    assert count({"data": {"batches": 0, "batch_hash": "v2:aa"}}) == {"data": 1}  # no batch drawn: nothing compared
     assert count({"layers": {"blocks.0": {"std": 1.0}}}) == {"layers": 1, "numbers": 1}
     assert count({"probe": {"attention": {"a": {}}}}) == {"attention": 1}
     assert count({"probe": {"attention": {}}}) == {} and count({"probe": {"error": "x", "attention": {"a": {}}}}) == {}
@@ -1133,7 +1152,8 @@ def test_duplicate_batches_is_checked_on_the_ranks_the_servers_status_says_it_co
     both = hand_store(tmp_path / "both", {0: steps(60, **data), 1: steps(60, **data)}, ranks_compared=[0, 1])
     evidence, compared_summary, _ = three_ways(both, tmp_path)
     assert evidence["kind_checks"]["duplicate_batches"] == {"value": "checked", "enough_history": True, "needs": needs}
-    assert count_line(compared_summary) == "10 of 35 kinds checked on both ranks, 25 not configured"
+    # (These records draw no batch, so the two kinds that compare a drawn batch's hash are not configured, AUDIT.md A-2.)
+    assert count_line(compared_summary) == "8 of 35 kinds checked on both ranks, 27 not configured"
     # Right after a restart the server has read no rank's store: nothing was compared, so nothing
     # is checked, and the ranks that recorded data are named. It degrades nothing.
     restarted = hand_store(tmp_path / "restarted", {0: steps(60, **data), 1: steps(60, **data)}, ranks_compared=[])
@@ -1144,7 +1164,7 @@ def test_duplicate_batches_is_checked_on_the_ranks_the_servers_status_says_it_co
                 " stores it has read since it started (none right after a restart), and only batches with a batch hash",
     }
     assert evidence["run_state"]["state"] == "healthy"
-    assert count_line(summary) == "9 of 35 kinds checked on both ranks, 26 not configured"
+    assert count_line(summary) == "7 of 35 kinds checked on both ranks, 28 not configured"
     # One rank not compared yet: the worst rank's value, with the ranks by value and the one named.
     some = hand_store(tmp_path / "some", {n: steps(60, **data) for n in range(3)}, ranks_compared=[0, 1])
     evidence, summary, status = three_ways(some, tmp_path)
