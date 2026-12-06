@@ -108,12 +108,13 @@ turn (after `COMMAND_WAIT_SECONDS` the next is started beside one that is still 
 incident counts as fired once its command has started, which is what a restarted watcher
 goes by; a command that cannot be started or exits with a status other than 0 is a failed try.
 
-**The webhook** is one `POST` of `application/json` with the standard library, `--webhook-timeout`
-seconds for the whole exchange (10 by default), to http or https only. A redirect is not
-followed, since it leads to a host the user did not name, and counts as a failure; any 2xx
-answer is a delivery. Headers: `X-TensorQuill-Event: incident` and `X-TensorQuill-Delivery`,
-the same id on every try (as `mlflow`'s webhooks carry a delivery id), so a receiver can drop
-a repeat. The body:
+**The webhook** is one `POST` of `application/json` with the standard library, to http or https
+only, with a timeout of `WEBHOOK_TIMEOUT` (10 s) on each connection attempt and each read or write
+of the socket, not on the exchange as a whole: a server that answers a few bytes at a time holds
+the watcher's thread longer. A redirect is not followed, since it leads to a host the user did
+not name, and counts as a failure; any 2xx answer is a delivery. Headers:
+`X-TensorQuill-Event: incident` and `X-TensorQuill-Delivery`, the same id on every try (as
+`mlflow`'s webhooks carry a delivery id), so a receiver can drop a repeat. The body:
 
     {"event": "incident", "version": 1, "id": "<run_id>/rank0/non_finite/412",
      "mcp_id": "<run_id>/rank0/non_finite@412", "attempt": 1,
@@ -1082,13 +1083,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--webhook",
         metavar="URL",
         help="with --watch: an http(s) URL that gets one POST of JSON for each new incident (the same document "
-        "the command gets on standard input), with --webhook-timeout seconds, no redirects followed, and the same "
-        "tries as --on-incident. Turns on --compact, as --on-incident does. Nothing is sent anywhere without this "
-        "option",
-    )
-    parser.add_argument(
-        "--webhook-timeout", type=float, default=WEBHOOK_TIMEOUT, metavar="SECONDS",
-        help=f"seconds one POST to --webhook may take (default: {WEBHOOK_TIMEOUT:g})",
+        f"the command gets on standard input), with a timeout of {WEBHOOK_TIMEOUT:g} s on each connection attempt and "
+        "each read of the socket (not on the whole exchange), no redirects followed, and the same tries as "
+        "--on-incident. Turns on --compact, as --on-incident does. Nothing is sent anywhere without this option",
     )
     parser.add_argument(
         "--fire-anomalies",
@@ -1124,7 +1121,7 @@ def from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Trig
     try:
         trigger = Trigger(
             args.on_incident, args.webhook, anomalies=args.fire_anomalies, kinds=args.fire_kind,
-            webhook_timeout=args.webhook_timeout, compact_window=beside,
+            compact_window=beside,
         )
     except ValueError as error:
         parser.error(str(error))
