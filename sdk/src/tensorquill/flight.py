@@ -2564,6 +2564,15 @@ class FlightSender:
         self._thread.join(timeout)
         if self._stopped_for_good is not None:
             return False  # the server refused the run ID for good, said once when it did; the local file has it all
+        try:
+            shorter = self.path.stat().st_size < self._acked  # cut or replaced since the server confirmed its bytes
+        except OSError:
+            shorter = False  # said below as a file that cannot be read
+        if shorter:
+            with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
+                print(f"tensorquill: {self.path} is shorter than the {self._acked} bytes {self.endpoint} confirmed (cut or "
+                      "replaced since they were sent), so whether it has all of the file is not known.", file=sys.stderr)
+            return False
         left = self.unacked_bytes()
         if left is None:
             with contextlib.suppress(Exception):  # a closed stderr is not the close's failure
@@ -2664,7 +2673,7 @@ class FlightSender:
             except BaseException as error:  # noqa: BLE001  the stream must never raise into training
                 # What the failure is, worked out first and set once: a reader of `last_error` (a test, a close on
                 # another thread) never sees the raw error that one of the readings below replaces.
-                found: BaseException = _without_traceback(error)
+                found: BaseException = _scrubbed(_without_traceback(error), self._token)
                 if isinstance(found, ProxyUnusable):
                     # A refusal for good, made before any connection: said once (with the heartbeat's), nothing more
                     # is tried. Training is not told; the local file keeps every line.

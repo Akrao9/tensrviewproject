@@ -473,3 +473,48 @@ def test_end_marker_without_its_records_file_is_not_closed(tmp_path):
     found = read_end_marker(path)
     assert found["state"] == "unreadable"
     assert "cannot be read" in found["detail"]
+
+
+# --- B-15 (audit of Dec 6, 2026): the sender's answers at the edges -----------------------------
+
+
+def test_b15_close_is_false_when_the_file_is_shorter_than_the_offset_the_server_confirmed(tmp_path, store, server, capfd):
+    """`close()` said True when the file had been replaced by a shorter one after the server confirmed its bytes: the
+    offset left nothing "unconfirmed", and the new file's lines were never sent."""
+    path = tmp_path / "run-a.rank0.jsonl"
+    append(path, [record(step) for step in range(40)])
+    sender = fast(path, server.endpoint)
+    wait_for(lambda: sender.acked_offset == path.stat().st_size)
+    path.unlink()
+    append(path, [record(step) for step in range(100, 103)])  # a shorter file, with other steps
+    assert sender.close() is False
+    assert store.steps() == list(range(40))  # the new file's steps were never sent
+    assert f"{path} is shorter than the" in capfd.readouterr().err
+
+
+def test_b15_an_error_that_echoes_the_token_is_kept_and_said_without_it(tmp_path, monkeypatch, capfd):
+    """The stream's error was kept as `last_error` and said in the outage line as it came, while `send` says the
+    sender cuts the token out of what it keeps (the real server never echoes it; a proxy or another server might)."""
+    token = "made-up-token-0123456789"
+    path = tmp_path / "run-a.rank0.jsonl"
+    append(path, [record(0)])
+    with monkeypatch.context() as patched:
+        patched.setattr(FlightSender, "_run", lambda self: None)  # no thread: the loop runs below
+        sender = FlightSender(path, "grpc://127.0.0.1:9", "run-a", 0, token=token)
+    closing = FakeClosing()
+    sender._closing = closing
+    tries = [0]
+
+    def echo() -> None:
+        tries[0] += 1
+        if tries[0] > 1:
+            sender._deadline = 0.0
+            closing.set()
+        raise ConnectionError(f"bad credentials: Bearer {token} is not this server's")
+
+    sender._stream = echo
+    FlightSender._run(sender)
+    assert "<token>" in f"{sender.last_error}"
+    assert token not in f"{sender.last_error}" and token not in repr(sender.last_error)
+    said = capfd.readouterr().err
+    assert "streaming to grpc://127.0.0.1:9 is failing" in said and token not in said
