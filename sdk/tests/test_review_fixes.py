@@ -170,10 +170,13 @@ def test_a_step_that_raised_does_not_stop_later_steps_from_counting():
     assert [r["step"] for r in sink.records] == [0, 1]
 
 
-def test_a_step_that_raised_leaves_no_gradient_norm_on_the_next_record():
+@pytest.mark.parametrize("by_hand", [False, True], ids=["hooks", "record_grads-then-clip"])
+def test_a_step_that_raised_leaves_no_gradient_norm_on_the_next_record(by_hand):
     """AUDIT B-21: the pre-step hook read the gradients of a step that then raised, and the next step, starting afresh,
     took them as read: its record had the raised step's gradient norm (4471.89 for its own 4.47 with a loss scaled by
-    1000). Not covered: a clipping norm recorded before the raised step still adds to the next one's."""
+    1000). A read the next iteration makes by hand (`record_grads()` before clipping) is kept. Not covered: a
+    clipping norm recorded before the raised step still adds to the next one's, and a read by hand made before the
+    raised step and not made again stays the next step's."""
     torch.manual_seed(0)
     model = nn.Linear(4, 1)
 
@@ -195,6 +198,9 @@ def test_a_step_that_raised_leaves_no_gradient_norm_on_the_next_record():
     opt.zero_grad()
     model(torch.ones(1, 4)).sum().backward()
     own = torch.linalg.vector_norm(torch.cat([p.grad.flatten() for p in model.parameters()])).item()
+    if by_hand:
+        session.record_grads()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 0.1)  # the hooks' read would see the clipped gradients
     opt.step()
     session.close()
     assert sink.records[0]["grad_norm"] == pytest.approx(own, rel=1e-6)

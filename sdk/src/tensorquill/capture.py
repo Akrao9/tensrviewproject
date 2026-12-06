@@ -3125,7 +3125,7 @@ class Session:
             if self._step_depth and _on_stack(self._outer_frame, wrapper.f_back):
                 self._step_depth += 1
                 return
-            if self._step_depth:  # the outer call raised: the gradients it read belong to no step (AUDIT B-21)
+            if self._step_depth and not self._by_hand:  # the outer call raised: its read belongs to no step (B-21)
                 self._grads_recorded = self._grads_partial = self._read_all = False
                 self._read_now.clear()
             self._step_depth, self._outer_frame = 1, wrapper
