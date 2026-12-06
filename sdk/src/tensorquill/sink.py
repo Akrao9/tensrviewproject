@@ -240,7 +240,8 @@ def writers_block(path: str | Path) -> dict[str, Any] | None:
 #
 # - A member starts at the file's start or where the one before it ended. It is complete when its
 #   deflate data ends exactly where its header's length says (or, for a member with no `TQ` field, a
-#   `gzip` tool's, where its deflate data ends), and its trailer's CRC-32 and length match the text.
+#   `gzip` tool's, where its deflate data ends), and its trailer's CRC-32 and length match the text (and its
+#   header's CRC-16, when it has one: zlib checks it, the server's folder reader does not).
 #   Its text is at most `MEMBER_MOST_BYTES` (256 MiB, the converter's largest batch); one longer is not
 #   complete, and is read no further than that, so a hostile or broken file cannot make a reader inflate
 #   more of one member (the reader's peak is about twice a member's text). A complete member whose text does not end in a newline (no writer of ours makes one) is read
@@ -281,7 +282,6 @@ CUT_LINE = b"tensorquill: a gzip member cut short (a killed write) was passed ov
 _TQ_MAGIC = b"\x1f\x8b\x08\x04"  # ID1 ID2, CM deflate, FLG with FEXTRA alone
 _TQ_EXTRA = b"\x08\x00TQ\x04\x00"  # XLEN 8, subfield TQ of 4 bytes
 _TQ_HEADER = 20
-_HEADER_MOST = 128 * 1024  # a member header longer than this (a name or comment that never ends) is not one
 _READ_BLOCK = 1 << 20
 
 
@@ -328,54 +328,15 @@ def _read_at(file: Any, at: int, size: int) -> bytes:
     return file.read(size)
 
 
-def _header_at(file: Any, at: int, size: int) -> tuple[str, int, int | None]:
-    """The member header at `at`: `("ok", its length, the TQ length or None)`, `("short", 0, None)`
-    when the file ends inside it, or `("bad", 0, None)` when it is not a gzip member's header."""
-    head = _read_at(file, at, min(size - at, _HEADER_MOST))
-    whole = at + len(head) >= size  # the read reached the file's end
-    if len(head) < 10:
-        return ("short", 0, None) if b"\x1f\x8b\x08".startswith(head[:3]) else ("bad", 0, None)
-    if head[:3] != b"\x1f\x8b\x08" or head[3] & 0xE0:
-        return "bad", 0, None
-    flags, pos, declared = head[3], 10, None
-    if flags & 0x04:
-        if len(head) < pos + 2:
-            return ("short", 0, None) if whole else ("bad", 0, None)
-        (xlen,) = struct.unpack_from("<H", head, pos)
-        pos += 2
-        if len(head) < pos + xlen:
-            return ("short", 0, None) if whole else ("bad", 0, None)
-        extra, i = head[pos:pos + xlen], 0
-        while i + 4 <= xlen:
-            (length,) = struct.unpack_from("<H", extra, i + 2)
-            if i + 4 + length > xlen:
-                return "bad", 0, None
-            if extra[i:i + 2] == b"TQ" and length == 4:
-                (declared,) = struct.unpack_from("<I", extra, i + 4)
-            i += 4 + length
-        pos += xlen
-    for flag in (0x08, 0x10):  # FNAME, FCOMMENT: text ending in a zero byte
-        if flags & flag:
-            nul = head.find(b"\x00", pos)
-            if nul < 0:
-                return ("short", 0, None) if whole else ("bad", 0, None)
-            pos = nul + 1
-    if flags & 0x02:  # FHCRC
-        pos += 2
-        if len(head) < pos:
-            return ("short", 0, None) if whole else ("bad", 0, None)
-    if declared is not None and declared < pos + 10:
-        return "bad", 0, None
-    return "ok", pos, declared
-
-
-def _inflate(file: Any, at: int, stop: int, most: int) -> tuple[str, bytes, int]:
-    """Raw deflate data from `at`, read no further than `stop`: `("done", text, the offset after the
-    deflate data)`, `("short", b"", 0)` when `stop` came first, or `("bad", b"", 0)` for data that is not
-    deflate or a text longer than `most`. No text past `most` + 1 bytes is inflated; the pieces and the
+def _inflate(file: Any, at: int, stop: int, most: int, wbits: int = -zlib.MAX_WBITS) -> tuple[str, bytes, int]:
+    """Deflate data from `at`, read no further than `stop`: raw by default, or with `wbits` `16 + zlib.MAX_WBITS`
+    a whole gzip member, whose header zlib reads and whose trailer's CRC-32 and length it checks (as mlflow's OTLP
+    intake inflates a gzip body, `mlflow/tracing/utils/otlp.py`). `("done", text, the offset after the data)`,
+    `("short", b"", 0)` when `stop` came first, or `("bad", b"", 0)` for data zlib refuses or a text longer than
+    `most`. No text past `most` + 1 bytes is inflated; the pieces and the
     text joined from them are held together for a moment, so the peak is about twice the text (211 MiB
     for a member of 101 MiB of text, measured by the lane's review on Nov 29, 2026)."""
-    inflater = zlib.decompressobj(-15)
+    inflater = zlib.decompressobj(wbits)
     pieces: list[bytes] = []
     total = 0
     pos = at
@@ -399,30 +360,20 @@ def _inflate(file: Any, at: int, stop: int, most: int) -> tuple[str, bytes, int]
 
 def _member_at(file: Any, at: int, size: int, most: int) -> tuple[str, bytes, int]:
     """The member at `at`: `("done", its text, its end)`, `("short", b"", 0)` (not complete, and the file
-    ends inside it) or `("bad", b"", 0)` (not complete, and more bytes will not make it so)."""
-    state, length, declared = _header_at(file, at, size)
-    if state != "ok":
-        return state, b"", 0
-    if declared is not None:
+    ends inside it) or `("bad", b"", 0)` (not complete, and more bytes will not make it so). zlib reads the
+    header, the deflate data and the trailer; a member with the sink's fixed header must end where its `TQ`
+    length says."""
+    head = _read_at(file, at, _TQ_HEADER)
+    declared = None
+    if len(head) == _TQ_HEADER and head[:4] == _TQ_MAGIC and head[10:16] == _TQ_EXTRA:
+        (declared,) = struct.unpack_from("<I", head, 16)
         if at + declared > size:
             return "short", b"", 0
-        stop = at + declared - 8
-        state, text, ended = _inflate(file, at + length, stop, most)
-        if state != "done" or ended != stop:
-            return "bad", b"", 0
-    else:
-        state, text, stop = _inflate(file, at + length, size, most)
-        if state != "done":
-            return state, b"", 0
-        if stop + 8 > size:
-            return "short", b"", 0
-    trailer = _read_at(file, stop, 8)
-    if len(trailer) != 8:
-        return "short", b"", 0
-    crc, length_mod = struct.unpack("<II", trailer)
-    if crc != zlib.crc32(text) & 0xFFFFFFFF or length_mod != len(text) & 0xFFFFFFFF:
+    stop = size if declared is None else at + declared
+    state, text, end = _inflate(file, at, stop, most, 16 + zlib.MAX_WBITS)
+    if declared is not None and (state != "done" or end != stop):
         return "bad", b"", 0
-    return "done", text, stop + 8
+    return state, text, end
 
 
 def _next_member(file: Any, after: int, size: int, most: int) -> tuple[int, bytes, int] | None:
