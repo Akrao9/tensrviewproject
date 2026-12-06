@@ -188,7 +188,12 @@ impl Catalog {
             )
         };
         if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
-            if let Err(error) = std::fs::create_dir_all(folder) {
+            // Made private, as the temporary folder is (`prepare_tmp_folder`), whatever the umask (AUDIT.md B-16).
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            if let Err(error) = builder.create(folder) {
                 return off(
                     &inbox,
                     OffReason::Unusable,

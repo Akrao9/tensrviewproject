@@ -729,3 +729,32 @@ async fn the_writer_thread_holds_the_lock_until_it_ends() {
         CatalogStart::Off { line, .. } => panic!("{line}"),
     }
 }
+
+/// The folder the catalog's default place needs is made private (mode 0700), as the temporary folder it falls back to
+/// is (`prepare_tmp_folder`), whatever the umask. Until Dec 6, 2026 it was made with the default mode, 0755 under the
+/// usual umask of 022 (AUDIT.md B-16).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_state_folder_made_for_the_catalog_is_private() {
+    use super::place::{Place, PlaceFrom};
+    use super::{Catalog, CatalogConfig, CatalogStart};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let plain = Storage::from_url(dir.path().join("store").to_str().unwrap()).unwrap();
+    let store_id = plain.store_id().await.unwrap();
+    let config = CatalogConfig::default();
+    let (_events, inbox) = channel(config.queue);
+    let folder = dir.path().join("state").join("tensorquill");
+    let place = Place::File {
+        path: folder.join("c.sqlite3"),
+        from: PlaceFrom::State,
+    };
+    let started = Catalog::start_at(&config, inbox, plain, &store_id, place)
+        .await
+        .unwrap();
+    assert!(matches!(started, CatalogStart::On(_)));
+    for made in [dir.path().join("state"), folder] {
+        let mode = std::fs::metadata(&made).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", made.display());
+    }
+}
